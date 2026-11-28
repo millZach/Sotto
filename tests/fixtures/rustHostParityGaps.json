@@ -7,6 +7,9 @@
         "bring-changes-back",
         "browser",
         "check-queue-views",
+        "client-update-not-listed",
+        "client-update-outcomes",
+        "client-updates",
         "delegation-branch-starts",
         "delegation-relay",
         "delegation-relay-send",
@@ -51,6 +54,9 @@
         "agents-view",
         "bring-changes-back",
         "browser",
+        "client-update-not-listed",
+        "client-update-outcomes",
+        "client-updates",
         "next-prompts",
         "plugin-meshy-phone",
         "provider-deepseek",
@@ -83,6 +89,10 @@
       "node": "refused",
       "rust": "invalid_request"
     },
+    "cancel-client-updates": {
+      "node": "refused",
+      "rust": "forbidden"
+    },
     "continue-agent": {
       "node": "refused",
       "rust": "invalid_request"
@@ -90,6 +100,10 @@
     "fork-thread": {
       "node": "refused",
       "rust": "invalid_request"
+    },
+    "queue-client-updates": {
+      "node": "refused",
+      "rust": "forbidden"
     }
   },
   "operations": {

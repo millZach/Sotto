@@ -85,9 +85,6 @@ pub fn advertised_features() -> Vec<String> {
         "atomic-send".into(),
         "draft-revisions".into(),
         "owlets".into(),
-        "client-updates".into(),
-        "client-update-outcomes".into(),
-        "client-update-not-listed".into(),
         // `refresh-thread-worktree` takes `background`, the window's own refresh, as Node offers it to every client.
         "background-refresh".into(),
         "detail-read-held".into(),
@@ -2327,6 +2324,20 @@ async fn dispatch_ws_request(
     )
 }
 
+async fn hides_thread_cached(
+    state: &HostState,
+    wire: &ClientWireState,
+    thread_id: &str,
+    cache: &mut HashMap<String, bool>,
+) -> bool {
+    if let Some(&hidden) = cache.get(thread_id) {
+        return hidden;
+    }
+    let hidden = hides_thread(state, wire, thread_id).await;
+    cache.insert(thread_id.to_string(), hidden);
+    hidden
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_ws_request(
     state: &HostState,
@@ -2374,9 +2385,10 @@ async fn handle_ws_request(
             wire.apply_hello(accepts);
             watcher_peer.reset();
             // Clear a previously selected thread and prune observed threads if a narrower re-hello now hides them
-            // (`socketServer.ts:2129-2130`).
+            // (`socketServer.ts:2129-2130`). Memoize `hides_thread` per page so each thread takes at most one lookup.
+            let mut hidden_cache: HashMap<String, bool> = HashMap::new();
             if let Some(selected_tid) = wire.selected_thread_id.clone() {
-                if hides_thread(state, wire, &selected_tid).await {
+                if hides_thread_cached(state, wire, &selected_tid, &mut hidden_cache).await {
                     wire.selected_thread_id = None;
                     wire.editing_thread_id = None;
                 }
@@ -2385,7 +2397,7 @@ async fn handle_ws_request(
                 let before_len = wire.observed.len();
                 let mut kept = Vec::with_capacity(before_len);
                 for tid in wire.observed.iter().cloned().collect::<Vec<_>>() {
-                    if !hides_thread(state, wire, &tid).await {
+                    if !hides_thread_cached(state, wire, &tid, &mut hidden_cache).await {
                         kept.push(tid);
                     }
                 }
@@ -2416,7 +2428,9 @@ async fn handle_ws_request(
                 if !allow_aliases && ev.event.get("kind").and_then(Value::as_str) == Some("message-aliased") {
                     continue;
                 }
-                if !ev.thread_id.is_empty() && hides_thread(state, wire, &ev.thread_id).await {
+                if !ev.thread_id.is_empty()
+                    && hides_thread_cached(state, wire, &ev.thread_id, &mut hidden_cache).await
+                {
                     continue;
                 }
                 events.push(ev);
@@ -2503,8 +2517,9 @@ async fn handle_ws_request(
                 .map(ToString::to_string)
                 .collect();
             let mut thread_ids = Vec::with_capacity(raw_ids.len());
+            let mut hidden_cache: HashMap<String, bool> = HashMap::new();
             for tid in raw_ids {
-                if !hides_thread(state, wire, &tid).await {
+                if !hides_thread_cached(state, wire, &tid, &mut hidden_cache).await {
                     thread_ids.push(tid);
                 }
             }
@@ -2586,13 +2601,16 @@ async fn handle_ws_request(
                 Ok((raw_events, has_more, latest_seq)) => {
                     let allow_aliases = wire.has("message-aliases");
                     let mut events = Vec::with_capacity(raw_events.len());
+                    let mut hidden_cache: HashMap<String, bool> = HashMap::new();
                     for ev in raw_events {
                         if !allow_aliases
                             && ev.event.get("kind").and_then(Value::as_str) == Some("message-aliased")
                         {
                             continue;
                         }
-                        if !ev.thread_id.is_empty() && hides_thread(state, wire, &ev.thread_id).await {
+                        if !ev.thread_id.is_empty()
+                            && hides_thread_cached(state, wire, &ev.thread_id, &mut hidden_cache).await
+                        {
                             continue;
                         }
                         events.push(ev);
@@ -2919,8 +2937,9 @@ async fn handle_ws_request(
                     );
                 };
                 let mut thread_ids = Vec::with_capacity(raw_ids.len());
+                let mut hidden_cache: HashMap<String, bool> = HashMap::new();
                 for tid in raw_ids {
-                    if !hides_thread(state, wire, &tid).await {
+                    if !hides_thread_cached(state, wire, &tid, &mut hidden_cache).await {
                         thread_ids.push(tid);
                     }
                 }
@@ -5273,13 +5292,26 @@ mod tests {
         let loopback_unrecorded = features_for_client(&all, false, true);
         let tailnet_phone = features_for_client(&all, false, false);
 
-        for feat in ["owlets", "client-updates", "client-update-outcomes", "client-update-not-listed"] {
-            assert!(desktop.iter().any(|f| f == feat), "desktop missing {feat}");
-            assert!(loopback_unrecorded.iter().any(|f| f == feat), "loopback unrecorded missing {feat}");
-        }
+        assert!(desktop.iter().any(|f| f == "owlets"), "desktop missing owlets");
+        assert!(loopback_unrecorded.iter().any(|f| f == "owlets"), "loopback unrecorded missing owlets");
         assert!(tailnet_phone.iter().any(|f| f == "owlets"), "tailnet phone should be offered owlets");
+
+        // Client update features stay unadvertised until real registry check and CLI installation land.
         for feat in ["client-updates", "client-update-outcomes", "client-update-not-listed"] {
-            assert!(!tailnet_phone.iter().any(|f| f == feat), "tailnet phone must not be offered {feat}");
+            assert!(!all.iter().any(|f| f == feat), "{feat} must not be advertised before registry check + install");
+        }
+
+        // When client-updates features are present on a host, tailnet phones still never see them.
+        let with_updates: Vec<String> = vec![
+            "owlets".into(),
+            "client-updates".into(),
+            "client-update-outcomes".into(),
+            "client-update-not-listed".into(),
+        ];
+        let phone_filtered = features_for_client(&with_updates, false, false);
+        assert!(phone_filtered.iter().any(|f| f == "owlets"));
+        for feat in ["client-updates", "client-update-outcomes", "client-update-not-listed"] {
+            assert!(!phone_filtered.iter().any(|f| f == feat), "tailnet phone must not be offered {feat}");
         }
     }
 

@@ -29,6 +29,8 @@ pub struct SendMessageRequest {
     pub command_id: String,
     pub draft_id: String,
     pub attachments: Vec<StagedAttachmentEntry>,
+    /// System/developer instructions for an owlet thread (`owletInstructions`, ADR-0213), `None` for regular threads.
+    pub owlet_instructions: Option<String>,
 }
 
 /// The thread facts a provider record this host creates carries so Node can read it after a rollback (ADR-0214).
@@ -173,6 +175,12 @@ pub trait ProviderAdapter: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
+    /// Drops any live session whose system instructions (such as an owlet's name or role) changed,
+    /// matching `threadInstructionsChanged` in `src/main/agents/workspace.ts:6031`.
+    fn thread_instructions_changed(&self, _thread_id: String) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
     /// Lets go of a deleted thread's alias record (ADR-0140 decision 4), as Node's adapters' `forgetThread` do. Asked
     /// while `threads.json` still binds the thread, so a record Node made is found under Node's key for it. An adapter
     /// that keeps no record of its own has nothing to forget.
@@ -279,11 +287,17 @@ pub struct MockProviderAdapter {
     forgotten: Arc<Mutex<Vec<String>>>,
     /// The folder each send went to, in order.
     sent_folders: Arc<Mutex<Vec<String>>>,
+    /// The owlet instructions each send carried, in order, by thread.
+    sent_owlet_instructions: SentOwletInstructions,
+    /// The threads whose provider instructions changed, in order.
+    instruction_resets: Arc<Mutex<Vec<String>>>,
     /// What the next side calls answer, in order; once they run out, it writes nothing.
     side_answers: Arc<Mutex<std::collections::VecDeque<SideAnswer>>>,
     /// Each side call asked of it, in order, by thread.
     side_calls: Arc<Mutex<Vec<(String, ShortTextPrompt)>>>,
 }
+
+type SentOwletInstructions = Arc<Mutex<Vec<(String, Option<String>)>>>;
 
 /// What one of the mock's side calls answers: what it wrote, nothing, or why it failed.
 pub type SideAnswer = Result<Option<String>, String>;
@@ -312,6 +326,8 @@ impl MockProviderAdapter {
             held_read: Arc::new(Mutex::new(None)),
             forgotten: Arc::new(Mutex::new(Vec::new())),
             sent_folders: Arc::new(Mutex::new(Vec::new())),
+            sent_owlet_instructions: Arc::new(Mutex::new(Vec::new())),
+            instruction_resets: Arc::new(Mutex::new(Vec::new())),
             side_answers: Arc::default(),
             side_calls: Arc::default(),
         }
@@ -335,6 +351,16 @@ impl MockProviderAdapter {
     /// The folder each send went to, in order.
     pub fn sent_folders(&self) -> Vec<String> {
         self.sent_folders.lock().unwrap().clone()
+    }
+
+    /// The owlet instructions each send carried, in order, by thread.
+    pub fn sent_owlet_instructions(&self) -> Vec<(String, Option<String>)> {
+        self.sent_owlet_instructions.lock().unwrap().clone()
+    }
+
+    /// The threads whose provider instructions changed, in order.
+    pub fn instruction_resets(&self) -> Vec<String> {
+        self.instruction_resets.lock().unwrap().clone()
     }
 
     /// Holds the next `read_thread_requests` until the test sends what it returns.
@@ -412,6 +438,11 @@ impl ProviderAdapter for MockProviderAdapter {
 
     fn forget_thread(&self, thread_id: &str) {
         self.forgotten.lock().unwrap().push(thread_id.to_string());
+    }
+
+    fn thread_instructions_changed(&self, thread_id: String) -> BoxFuture<'_, ()> {
+        self.instruction_resets.lock().unwrap().push(thread_id);
+        Box::pin(async {})
     }
 
     fn name(&self) -> &str {
@@ -499,6 +530,10 @@ impl ProviderAdapter for MockProviderAdapter {
 
     fn send_message(&self, req: SendMessageRequest) -> BoxFuture<'_, Result<SendMessageAck, String>> {
         self.sent_folders.lock().unwrap().push(req.cwd.clone());
+        self.sent_owlet_instructions
+            .lock()
+            .unwrap()
+            .push((req.thread_id.clone(), req.owlet_instructions.clone()));
         let message_id = req.message_id;
         let turn_id = Uuid::new_v4().to_string();
         self.active_turns

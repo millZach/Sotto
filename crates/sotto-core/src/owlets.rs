@@ -158,8 +158,88 @@ fn is_combining_mark(ch: char) -> bool {
             | 0x1AB0..=0x1AFF
             | 0x1DC0..=0x1DFF
             | 0x20D0..=0x20FF
+            | 0x3099..=0x309A
             | 0xFE20..=0xFE2F
     )
+}
+
+/// Excludes Unicode `Other_Alphabetic` symbols/numbers that Rust's `char::is_alphabetic` accepts
+/// but ECMAScript `\p{L}` rejects (e.g., circled letters `Ⓐ`..`ⓩ` and Roman numerals).
+fn is_unicode_letter(ch: char) -> bool {
+    if !ch.is_alphabetic() || is_combining_mark(ch) {
+        return false;
+    }
+    !matches!(
+        ch as u32,
+        0x2160..=0x2188 // Number Forms (Roman numerals, category Nl not L)
+            | 0x24B6..=0x24E9 // Circled Latin letters (category So, e.g. Ⓐ)
+            | 0x1F130..=0x1F189 // Squared/negative circled Latin letters (category So)
+    )
+}
+
+/// Composes common Latin base + combining diacritic sequences into canonical NFC form so NFD
+/// spellings (e.g. `Cafe\u{0301}`) match Node's `String.prototype.normalize('NFC')` (`Café`).
+fn compose_latin_nfc(base: char, mark: char) -> Option<char> {
+    match (base, mark) {
+        ('A', '\u{0300}') => Some('\u{00C0}'), ('A', '\u{0301}') => Some('\u{00C1}'),
+        ('A', '\u{0302}') => Some('\u{00C2}'), ('A', '\u{0303}') => Some('\u{00C3}'),
+        ('A', '\u{0308}') => Some('\u{00C4}'), ('A', '\u{030A}') => Some('\u{00C5}'),
+        ('C', '\u{0327}') => Some('\u{00C7}'),
+        ('E', '\u{0300}') => Some('\u{00C8}'), ('E', '\u{0301}') => Some('\u{00C9}'),
+        ('E', '\u{0302}') => Some('\u{00CA}'), ('E', '\u{0308}') => Some('\u{00CB}'),
+        ('I', '\u{0300}') => Some('\u{00CC}'), ('I', '\u{0301}') => Some('\u{00CD}'),
+        ('I', '\u{0302}') => Some('\u{00CE}'), ('I', '\u{0308}') => Some('\u{00CF}'),
+        ('N', '\u{0303}') => Some('\u{00D1}'),
+        ('O', '\u{0300}') => Some('\u{00D2}'), ('O', '\u{0301}') => Some('\u{00D3}'),
+        ('O', '\u{0302}') => Some('\u{00D4}'), ('O', '\u{0303}') => Some('\u{00D5}'),
+        ('O', '\u{0308}') => Some('\u{00D6}'),
+        ('U', '\u{0300}') => Some('\u{00D9}'), ('U', '\u{0301}') => Some('\u{00DA}'),
+        ('U', '\u{0302}') => Some('\u{00DB}'), ('U', '\u{0308}') => Some('\u{00DC}'),
+        ('Y', '\u{0301}') => Some('\u{00DD}'),
+        ('a', '\u{0300}') => Some('\u{00E0}'), ('a', '\u{0301}') => Some('\u{00E1}'),
+        ('a', '\u{0302}') => Some('\u{00E2}'), ('a', '\u{0303}') => Some('\u{00E3}'),
+        ('a', '\u{0308}') => Some('\u{00E4}'), ('a', '\u{030A}') => Some('\u{00E5}'),
+        ('c', '\u{0327}') => Some('\u{00E7}'),
+        ('e', '\u{0300}') => Some('\u{00E8}'), ('e', '\u{0301}') => Some('\u{00E9}'),
+        ('e', '\u{0302}') => Some('\u{00EA}'), ('e', '\u{0308}') => Some('\u{00EB}'),
+        ('i', '\u{0300}') => Some('\u{00EC}'), ('i', '\u{0301}') => Some('\u{00ED}'),
+        ('i', '\u{0302}') => Some('\u{00EE}'), ('i', '\u{0308}') => Some('\u{00EF}'),
+        ('n', '\u{0303}') => Some('\u{00F1}'),
+        ('o', '\u{0300}') => Some('\u{00F2}'), ('o', '\u{0301}') => Some('\u{00F3}'),
+        ('o', '\u{0302}') => Some('\u{00F4}'), ('o', '\u{0303}') => Some('\u{00F5}'),
+        ('o', '\u{0308}') => Some('\u{00F6}'),
+        ('u', '\u{0300}') => Some('\u{00F9}'), ('u', '\u{0301}') => Some('\u{00FA}'),
+        ('u', '\u{0302}') => Some('\u{00FB}'), ('u', '\u{0308}') => Some('\u{00FC}'),
+        ('y', '\u{0301}') => Some('\u{00FD}'), ('y', '\u{0308}') => Some('\u{00FF}'),
+        ('C', '\u{030C}') => Some('\u{010C}'), ('c', '\u{030C}') => Some('\u{010D}'),
+        ('S', '\u{030C}') => Some('\u{0160}'), ('s', '\u{030C}') => Some('\u{0161}'),
+        ('Z', '\u{030C}') => Some('\u{017D}'), ('z', '\u{030C}') => Some('\u{017E}'),
+        ('A', '\u{0304}') => Some('\u{0100}'), ('a', '\u{0304}') => Some('\u{0101}'),
+        ('E', '\u{0304}') => Some('\u{0112}'), ('e', '\u{0304}') => Some('\u{0113}'),
+        ('I', '\u{0304}') => Some('\u{012A}'), ('i', '\u{0304}') => Some('\u{012B}'),
+        ('O', '\u{0304}') => Some('\u{014C}'), ('o', '\u{0304}') => Some('\u{014D}'),
+        ('U', '\u{0304}') => Some('\u{016A}'), ('u', '\u{0304}') => Some('\u{016B}'),
+        _ => None,
+    }
+}
+
+pub fn normalize_nfc(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev: Option<char> = None;
+    for ch in input.chars() {
+        if let Some(p) = prev {
+            if let Some(composed) = compose_latin_nfc(p, ch) {
+                prev = Some(composed);
+                continue;
+            }
+            out.push(p);
+        }
+        prev = Some(ch);
+    }
+    if let Some(p) = prev {
+        out.push(p);
+    }
+    out
 }
 
 fn is_windows_reserved(name: &str) -> bool {
@@ -178,7 +258,7 @@ fn is_windows_reserved(name: &str) -> bool {
 
 /// Why a name cannot be an owlet's, or `None` when it can (`owletNameProblem` in `src/shared/owlets.ts`).
 pub fn owlet_name_problem(name: &str) -> Option<OwletNameProblem> {
-    let trimmed = name.trim();
+    let trimmed = normalize_nfc(name.trim());
     if trimmed.is_empty() {
         return Some(OwletNameProblem::Empty);
     }
@@ -187,15 +267,15 @@ pub fn owlet_name_problem(name: &str) -> Option<OwletNameProblem> {
     }
     let mut chars = trimmed.chars();
     let first = chars.next()?;
-    if !(first.is_alphabetic() || first.is_numeric()) {
+    if !(is_unicode_letter(first) || first.is_numeric()) {
         return Some(OwletNameProblem::Characters);
     }
     for ch in chars {
-        if !(ch.is_alphabetic() || ch.is_numeric() || is_combining_mark(ch) || matches!(ch, ' ' | '\'' | '-')) {
+        if !(is_unicode_letter(ch) || ch.is_numeric() || is_combining_mark(ch) || matches!(ch, ' ' | '\'' | '-')) {
             return Some(OwletNameProblem::Characters);
         }
     }
-    if is_windows_reserved(trimmed) {
+    if is_windows_reserved(&trimmed) {
         return Some(OwletNameProblem::Characters);
     }
     None
@@ -217,14 +297,14 @@ pub fn validate_owlet(name: &str, role: &str) -> Result<AgentOwlet, &'static str
         return Err(OWLET_REFUSAL_ROLE);
     }
     Ok(AgentOwlet {
-        name: name.trim().to_string(),
+        name: normalize_nfc(name.trim()),
         role: trimmed_role.to_string(),
     })
 }
 
-/// Case-insensitive name comparison (`sameOwletName` in `src/shared/owlets.ts`).
+/// Case-insensitive NFC name comparison (`sameOwletName` in `src/shared/owlets.ts`).
 pub fn same_owlet_name(a: &str, b: &str) -> bool {
-    a.trim().to_lowercase() == b.trim().to_lowercase()
+    normalize_nfc(a.trim()).to_lowercase() == normalize_nfc(b.trim()).to_lowercase()
 }
 
 pub fn owlets_root(data_directory: &Path) -> PathBuf {
@@ -233,6 +313,17 @@ pub fn owlets_root(data_directory: &Path) -> PathBuf {
 
 pub fn owlet_folder(data_directory: &Path, name: &str) -> PathBuf {
     owlets_root(data_directory).join(name)
+}
+
+/// Whether `folder` is inside `<data_directory>/owlets/` so Claude/Codex disable provider memory there
+/// (`inOwletFolder` in `src/main/agents/owlets.ts:23-28`, ADR-0213 decision 4).
+pub fn in_owlet_folder(data_directory: &Path, folder: &str) -> bool {
+    if folder.trim().is_empty() {
+        return false;
+    }
+    let root_folded = fold_path(&owlets_root(data_directory));
+    let folder_folded = fold_path(Path::new(folder));
+    folder_folded.starts_with(&format!("{root_folded}/"))
 }
 
 fn fold_path(path: &Path) -> String {
@@ -293,16 +384,29 @@ mod tests {
         assert_eq!(owlet_name_problem("com²"), Some(OwletNameProblem::Characters));
         assert_eq!(owlet_name_problem("Probe owlet"), None);
         assert_eq!(owlet_name_problem("O'Reilly-Helper 2"), None);
+        assert_eq!(owlet_name_problem("か\u{3099}いど"), None);
+        assert_eq!(owlet_name_problem("Ⓐlpha"), Some(OwletNameProblem::Characters));
+        assert_eq!(owlet_name_problem("🅰lpha"), Some(OwletNameProblem::Characters));
+        assert_eq!(owlet_name_problem("Ⅰ"), None);
 
         let ok = validate_owlet("  Probe owlet  ", "  Answers probes  ").unwrap();
         assert_eq!(ok.name, "Probe owlet");
         assert_eq!(ok.role, "Answers probes");
+        let nfc = validate_owlet("Cafe\u{0301}", "Role").unwrap();
+        assert_eq!(nfc.name, "Café");
+        assert!(same_owlet_name("Cafe\u{0301}", "café"));
         assert_eq!(validate_owlet("Probe", &"x".repeat(201)), Err(OWLET_REFUSAL_ROLE));
         assert!(same_owlet_name("Probe Owlet", "  probe owlet "));
     }
 
     #[test]
-    fn detects_stray_owlet_folders_without_hiding_active_owlets() {
+    fn detects_owlet_folders_and_stray_owlet_folders() {
+        let data = Path::new("/data");
+        assert!(in_owlet_folder(data, "/data/owlets/Probe"));
+        assert!(!in_owlet_folder(data, "/data/owlets"));
+        assert!(!in_owlet_folder(data, "/data/projects/App"));
+        assert!(!in_owlet_folder(data, ""));
+
         let root = Path::new("/data/owlets");
         let mut active = HashSet::new();
         active.insert("p-active".to_string());

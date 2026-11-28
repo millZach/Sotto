@@ -3695,6 +3695,8 @@ impl CoordinatorActor {
                 existing_cwd
             };
 
+            let owlet_instructions = crate::owlets::AgentOwlet::from_thread_extra(&thread.extra)
+                .map(|o| crate::owlets::owlet_instructions(&o));
             let result = adapter
                 .send_message(SendMessageRequest {
                     thread_id: tid.clone(),
@@ -3712,6 +3714,7 @@ impl CoordinatorActor {
                     command_id: command_id.clone(),
                     draft_id: draft_id.clone(),
                     attachments: attachments.clone(),
+                    owlet_instructions,
                 })
                 .await;
 
@@ -7320,7 +7323,7 @@ impl CoordinatorActor {
         tokio::spawn(async move {
             // Headless Rust host does not run package-manager installers yet; settle cleanly instead of stranding.
             let detail = format!(
-                "{label} did not update. In-place client installation is unavailable on this host. Your installed version is unchanged, and your threads kept working."
+                "{label} did not update. Your installed version is unchanged, and your threads kept working."
             );
             let _ = self_tx.send(ActorMessage::ClientUpdateFinished {
                 provider,
@@ -7420,6 +7423,11 @@ impl CoordinatorActor {
             None
         };
         // Apply new-thread defaults when options are omitted (`newThreadOptionDefaults`, `control.ts:4917-4918`).
+        // Permission guard checks the mode named in this command (`guardThreadPermission`, `control.ts:3511, 5301-5306`),
+        // not an inherited host default.
+        let explicit_mode_needs_grant = explicit_runtime_mode
+            .as_deref()
+            .is_some_and(|m| m != "approval-required");
         let reasoning_effort = explicit_effort.or_else(|| {
             let configured = self.configuration.new_thread_reasoning_effort.trim();
             if !configured.is_empty()
@@ -7447,9 +7455,7 @@ impl CoordinatorActor {
         });
         let provider_mode_needs_grant = chosen_provider_mode_entry
             .is_some_and(|entry| entry.get("allows").and_then(Value::as_str) != Some("nothing"));
-        if !client.may_answer
-            && (runtime_mode.as_deref().is_some_and(|m| m != "approval-required") || provider_mode_needs_grant)
-        {
+        if !client.may_answer && (explicit_mode_needs_grant || provider_mode_needs_grant) {
             return finish_private(self, lane, Some(REMOTE_PERMISSION_DENIED.into()), reply);
         }
 
@@ -7600,7 +7606,10 @@ impl CoordinatorActor {
             return finish_private(self, lane, Some(crate::owlets::OWLET_REFUSAL_TAKEN.into()), reply);
         }
         let thread = &mut self.threads[idx];
-        if current != owlet || thread.title != owlet.name {
+        let instructions_changed = current != owlet;
+        if instructions_changed || thread.title != owlet.name {
+            let provider_id = thread.provider_id.clone();
+            let tid_owned = thread.id.clone();
             thread.extra.insert("owlet".into(), owlet.to_value());
             thread.title = owlet.name;
             thread.title_source = Some("user".into());
@@ -7608,6 +7617,13 @@ impl CoordinatorActor {
             thread.updated_at = now_iso();
             self.save_workspace();
             self.shell_dirty = true;
+            if instructions_changed {
+                if let Some(adapter) = self.providers.get(&provider_id).cloned() {
+                    tokio::spawn(async move {
+                        adapter.thread_instructions_changed(tid_owned).await;
+                    });
+                }
+            }
         }
         finish_private(self, lane, None, reply);
     }
@@ -13853,7 +13869,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             q_codex["error"].as_str(),
-            Some("Codex is already at the published version.")
+            Some("Sotto has not checked Codex yet. Check again, then update it.")
         );
         let c_grok = coord
             .run_command(client.clone(), obj(json!({ "type": "cancel-client-updates", "providers": ["grok"] })))
@@ -13966,6 +13982,108 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(folder_clash["error"].as_str(), Some(crate::owlets::OWLET_REFUSAL_TAKEN));
+
+        coord.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn owlet_sends_pass_instructions_and_inherited_default_mode_is_allowed_without_may_answer() {
+        let dir = tempdir().unwrap();
+        let mock = Arc::new(MockProviderAdapter::new("codex"));
+        let mut providers = mock_providers();
+        providers.insert("codex".into(), mock.clone());
+        let coord = CoordinatorHandle::spawn(
+            dir.path().to_path_buf(),
+            "00000000-0000-4000-8000-000000000001".into(),
+            false,
+            providers,
+        )
+        .unwrap();
+        let obj = |v: Value| v.as_object().unwrap().clone();
+        let owner = ClientContext { client_id: "owner".into(), user: "owner".into(), may_answer: true };
+        let readonly_peer = ClientContext { client_id: "peer".into(), user: "peer".into(), may_answer: false };
+
+        // Set host new-thread default runtime mode to `full-access`.
+        let cfg = coord
+            .run_command(
+                owner.clone(),
+                obj(json!({ "type": "configure", "patch": { "newThreadRuntimeMode": "full-access" } })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cfg["error"], Value::Null, "{cfg}");
+
+        // A peer without `may_answer` omitting `runtimeMode` inherits the host default without refusal (N2).
+        let owlet_tid = "00000000-0000-4000-8000-000000000951";
+        let created = coord
+            .run_command(
+                readonly_peer.clone(),
+                obj(json!({
+                    "type": "create-owlet",
+                    "threadId": owlet_tid,
+                    "name": "Helper",
+                    "role": "Checks builds",
+                    "modelId": "native:codex:model:fixture-model"
+                })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created["error"], Value::Null, "{created}");
+
+        // Naming a non-approval-required `runtimeMode` explicitly when `may_answer == false` IS refused.
+        let refused = coord
+            .run_command(
+                readonly_peer.clone(),
+                obj(json!({
+                    "type": "create-owlet",
+                    "threadId": "00000000-0000-4000-8000-000000000952",
+                    "name": "Explicit",
+                    "role": "Checks builds",
+                    "modelId": "native:codex:model:fixture-model",
+                    "runtimeMode": "full-access"
+                })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(refused["error"].as_str(), Some(REMOTE_PERMISSION_DENIED));
+
+        // Sending on the owlet thread passes `owlet_instructions` to the provider adapter (L2).
+        let sent = coord
+            .run_command(
+                owner.clone(),
+                obj(json!({
+                    "type": "manual-send",
+                    "threadId": owlet_tid,
+                    "text": "Hello owlet"
+                })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sent["error"], Value::Null, "{sent}");
+        let instructions = mock.sent_owlet_instructions();
+        assert_eq!(instructions.len(), 1);
+        assert_eq!(instructions[0].0, owlet_tid);
+        let expected_instr = crate::owlets::owlet_instructions(&crate::owlets::AgentOwlet {
+            name: "Helper".into(),
+            role: "Checks builds".into(),
+        });
+        assert_eq!(instructions[0].1.as_deref(), Some(expected_instr.as_str()));
+
+        // Updating the owlet via `set-owlet` notifies the provider that thread instructions changed.
+        let _ = coord
+            .run_command(
+                owner.clone(),
+                obj(json!({
+                    "type": "set-owlet",
+                    "threadId": owlet_tid,
+                    "name": "Helper Two",
+                    "role": "Reviews diffs"
+                })),
+            )
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+        assert!(mock.instruction_resets().iter().any(|id| id == owlet_tid));
 
         coord.shutdown().await;
     }

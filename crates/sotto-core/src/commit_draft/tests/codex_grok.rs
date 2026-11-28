@@ -173,6 +173,7 @@ fn codex_drafts_on_the_model_this_host_moved_the_thread_to() {
         command_id: format!("c-{message_id}"),
         draft_id: format!("d-{message_id}"),
         attachments: Vec::new(),
+        owlet_instructions: None,
     };
     runtime.block_on(adapter.send_message(send("m-1", "fixture-model", "low"))).unwrap();
     runtime.block_on(adapter.send_message(send("m-2", "newer-model", "high"))).unwrap();
@@ -345,6 +346,7 @@ fn grok_drafts_on_the_model_this_host_moved_the_thread_to() {
         command_id: "c-1".into(),
         draft_id: "d-1".into(),
         attachments: Vec::new(),
+        owlet_instructions: None,
     };
     let _ = runtime.block_on(async { tokio::time::timeout(Duration::from_secs(20), adapter.send_message(send)).await });
     commit(&fixture, &drafting(&fixture, &runtime, adapter, false), None);

@@ -74,6 +74,11 @@ impl ClientUpdatesManager {
         if record.channel == "devin-app" {
             return Some("Devin updates with the Devin app.".into());
         }
+        if record.published.is_none() {
+            return Some(format!(
+                "Sotto has not checked {label} yet. Check again, then update it."
+            ));
+        }
         if !record.behind {
             return Some(format!("{label} is already at the published version."));
         }
@@ -127,7 +132,9 @@ impl ClientUpdatesManager {
             if provider.connection != "connected" || provider.version.trim().is_empty() {
                 continue;
             }
-            let installed = extract_client_version(&provider.version).unwrap_or_else(|| provider.version.clone());
+            let Some(installed) = extract_client_version(&provider.version) else {
+                continue;
+            };
             let before = previous.iter().find(|r| r.id == provider.id);
             let mut reading = ClientUpdateRow {
                 id: provider.id.clone(),
@@ -372,14 +379,48 @@ fn newer_than_dismissed(release: &str, dismissed: Option<&str>) -> bool {
     release != dismissed
 }
 
-/// Extracts the semver/version suffix from a provider version string like `codex/0.154.0`.
+/// Extracts the client's own version from whatever the adapter reports (`clientVersionOf` in
+/// `src/main/agents/clientVersions.ts:29-34`): prefers `<client>/<version>` at the start, else
+/// the first dotted version token, returning `None` when none is present.
 fn extract_client_version(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let after_slash = trimmed.rsplit('/').next().unwrap_or(trimmed).trim();
-    (!after_slash.is_empty()).then(|| after_slash.to_string())
+    if let Some(slash) = trimmed.find('/') {
+        let prefix = &trimmed[..slash];
+        if !prefix.is_empty() && !prefix.chars().any(char::is_whitespace) {
+            if let Some(ver) = match_dotted_version_prefix(&trimmed[slash + 1..]) {
+                return Some(ver.to_string());
+            }
+        }
+    }
+    let bytes = trimmed.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            if let Some(ver) = match_dotted_version_prefix(&trimmed[i..]) {
+                return Some(ver.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Matches JS `\d+(?:\.\d+)+[\w.+-]*` anchored at the start of `s`.
+fn match_dotted_version_prefix(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 || bytes.get(i) != Some(&b'.') || !bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    i += 2;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.' | b'+' | b'-')) {
+        i += 1;
+    }
+    Some(&s[..i])
 }
 
 #[cfg(test)]
@@ -395,7 +436,7 @@ mod tests {
             channel: "npm".into(),
             state: "idle".into(),
             checked_at: Some("2026-11-28T00:00:00.000Z".into()),
-            published: behind.then(|| "1.1.0".into()),
+            published: Some(if behind { "1.1.0" } else { "1.0.0" }.into()),
             command: None,
             steps: None,
             error: None,
@@ -407,16 +448,53 @@ mod tests {
     }
 
     #[test]
+    fn parses_client_versions_like_node() {
+        assert_eq!(extract_client_version("1.0.5 / ACP 1").as_deref(), Some("1.0.5"));
+        assert_eq!(extract_client_version("3000.10.31 / ACP 1").as_deref(), Some("3000.10.31"));
+        assert_eq!(extract_client_version("2.1.278").as_deref(), Some("2.1.278"));
+        assert_eq!(
+            extract_client_version("sotto/0.155.1 (Windows 10.0.26200; x86_64) unknown (sotto; 1.0)").as_deref(),
+            Some("0.155.1")
+        );
+        assert_eq!(
+            extract_client_version("codex_cli_rs/0.154.0 (Mac OS 15.1; arm64) iTerm.app/3.5.10").as_deref(),
+            Some("0.154.0")
+        );
+        assert_eq!(extract_client_version("fixture"), None);
+        assert_eq!(extract_client_version("   "), None);
+
+        // Unparseable version strings are skipped rather than recorded as installed.
+        let mut mgr = ClientUpdatesManager::default();
+        let mut rows = Vec::new();
+        let fixture_provider = AgentProviderStatus {
+            id: "codex".into(),
+            name: "Codex".into(),
+            connection: "connected".into(),
+            version: "fixture".into(),
+            capabilities: Default::default(),
+            error: None,
+        };
+        mgr.check(&mut rows, &[&fixture_provider], true, true, "2026-11-28T00:00:00.000Z".into());
+        assert!(rows.is_empty());
+    }
+
+    #[test]
     fn queue_and_cancel_follow_node_refusals_and_restore_prior_state() {
         let mut mgr = ClientUpdatesManager::default();
-        let mut rows = vec![row("codex", false, false), row("claude", true, true)];
+        let mut unchecked_row = row("devin", false, false);
+        unchecked_row.published = None;
+        let mut rows = vec![row("codex", false, false), row("claude", true, true), unchecked_row];
 
-        // Unchecked provider refusal matches Node wording.
+        // Unchecked provider refusal matches Node wording (both absent and published == None).
         assert_eq!(
             mgr.queue(&["grok".into()], &mut rows),
             Err("Sotto has not checked Grok Build yet. Check again, then update it.".into())
         );
-        // Up-to-date provider refusal matches Node wording.
+        assert_eq!(
+            mgr.queue(&["devin".into()], &mut rows),
+            Err("Sotto has not checked Devin yet. Check again, then update it.".into())
+        );
+        // Up-to-date provider refusal matches Node wording when published is known.
         assert_eq!(
             mgr.queue(&["codex".into()], &mut rows),
             Err("Codex is already at the published version.".into())
