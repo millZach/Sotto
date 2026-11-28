@@ -85,6 +85,9 @@ pub fn advertised_features() -> Vec<String> {
         "atomic-send".into(),
         "draft-revisions".into(),
         "owlets".into(),
+        "client-updates".into(),
+        "client-update-outcomes".into(),
+        "client-update-not-listed".into(),
         "bring-changes-back".into(),
         "thread-starts".into(),
         // `refresh-thread-worktree` takes `background`, the window's own refresh, as Node offers it to every client.
@@ -5102,12 +5105,20 @@ mod tests {
             .unwrap();
 
         // While `project-setup` is actively blocked in `git fetch`, the SAME WebSocket must answer
-        // both a Ping heartbeat AND another request (`project-origins`) promptly.
+        // both a Ping heartbeat AND another request (`project-origins`) promptly. Skip any
+        // asynchronous server event frames (such as background client-update checks) arriving meanwhile.
         send_masked_ws_frame(&mut ws, 0x09, b"alive").await;
-        let (pong_op, pong_payload) = tokio::time::timeout(Duration::from_secs(2), read_server_ws_frame(&mut ws))
-            .await
-            .expect("WebSocket Pong starved while project-setup was in flight");
-        assert_eq!(pong_op, 0x0A, "expected Pong frame");
+        let pong_payload = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let (frame_op, frame_bytes) = read_server_ws_frame(&mut ws).await;
+                if frame_op == 0x0A {
+                    return frame_bytes;
+                }
+                assert_eq!(frame_op, 0x01, "expected Pong or async Text event frame");
+            }
+        })
+        .await
+        .expect("WebSocket Pong starved while project-setup was in flight");
         assert_eq!(pong_payload, b"alive");
 
         let origins = json!({ "v": 1, "id": "orig-1", "op": "project-origins" }).to_string();
@@ -5366,22 +5377,18 @@ mod tests {
         assert!(loopback_unrecorded.iter().any(|f| f == "owlets"), "loopback unrecorded missing owlets");
         assert!(tailnet_phone.iter().any(|f| f == "owlets"), "tailnet phone should be offered owlets");
 
-        // Client update features stay unadvertised until real registry check and CLI installation land.
+        // Client update features are offered to recorded desktops and loopback clients, never tailnet phones.
         for feat in ["client-updates", "client-update-outcomes", "client-update-not-listed"] {
-            assert!(!all.iter().any(|f| f == feat), "{feat} must not be advertised before registry check + install");
-        }
-
-        // When client-updates features are present on a host, tailnet phones still never see them.
-        let with_updates: Vec<String> = vec![
-            "owlets".into(),
-            "client-updates".into(),
-            "client-update-outcomes".into(),
-            "client-update-not-listed".into(),
-        ];
-        let phone_filtered = features_for_client(&with_updates, false, false);
-        assert!(phone_filtered.iter().any(|f| f == "owlets"));
-        for feat in ["client-updates", "client-update-outcomes", "client-update-not-listed"] {
-            assert!(!phone_filtered.iter().any(|f| f == feat), "tailnet phone must not be offered {feat}");
+            assert!(all.iter().any(|f| f == feat), "{feat} must be advertised on the host");
+            assert!(desktop.iter().any(|f| f == feat), "desktop missing {feat}");
+            assert!(
+                loopback_unrecorded.iter().any(|f| f == feat),
+                "loopback unrecorded missing {feat}"
+            );
+            assert!(
+                !tailnet_phone.iter().any(|f| f == feat),
+                "tailnet phone must not be offered {feat}"
+            );
         }
     }
 
@@ -5412,6 +5419,21 @@ mod tests {
             .await;
         assert_eq!(made["ok"], true, "{made}");
         assert_eq!(made["result"]["error"], Value::Null, "{made}");
+
+        // Desktop client gets in-shell refusal (not protocol Forbidden) for an unchecked provider
+        // (`grok` is held/unconnected on AskingHost, so it is never checked by startup background checks).
+        let desktop_refused = host
+            .ask(
+                &mut desktop,
+                json!({ "v": 1, "id": "desk-q", "op": "command", "command": { "type": "queue-client-updates", "providers": ["grok"] } }),
+            )
+            .await;
+        assert_eq!(desktop_refused["ok"], true, "{desktop_refused}");
+        assert_eq!(
+            desktop_refused["result"]["error"].as_str(),
+            Some("Sotto has not checked Grok Build yet. Check again, then update it."),
+            "{desktop_refused}"
+        );
 
         // Malformed client-updates / owlet commands fail pre-receipt with invalid_request and keep no receipt.
         let bad_queue = host

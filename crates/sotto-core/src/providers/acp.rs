@@ -1214,6 +1214,59 @@ impl ProviderAdapter for AcpAdapter {
         })
     }
 
+    fn client_updated(&self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            let flavor = self.config.flavor;
+            if self.shared.status.lock().unwrap().connection != "connected" {
+                return Ok(());
+            }
+            let label = flavor.name();
+            let probe = AcpProcess::spawn(
+                &self.config,
+                Arc::clone(&self.shared),
+                &self.config.data_directory,
+            )
+            .map_err(|_| {
+                format!("{label} was updated, but Sotto cannot find it now. Threads that are working carry on and nothing was lost. Check the {label} install, then connect {label} again.")
+            })?;
+            let init = probe
+                .initialize(flavor, self.config.request_timeout_ms)
+                .await;
+            probe.shutdown().await;
+            let init = init.map_err(|_| {
+                format!("{label} was updated, but the new version did not answer. Threads that are working carry on and nothing was lost. Connect {label} again to try the new version.")
+            })?;
+            let version = init
+                .get("_meta")
+                .and_then(|m| m.get("agentVersion"))
+                .or_else(|| init.get("agentInfo").and_then(|a| a.get("version")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let mut status_guard = self.shared.status.lock().unwrap();
+            if status_guard.connection != "connected" {
+                return Ok(());
+            }
+            if let Some(ref v) = version {
+                status_guard.version = v.clone();
+                if let Some(upd) = self.shared.client_update.lock().unwrap().as_mut() {
+                    upd.installed = v.clone();
+                }
+            }
+            let status = status_guard.clone();
+            drop(status_guard);
+            let models = self.shared.models.lock().unwrap().clone();
+            self.shared.emit(ProviderEvent::StatusChanged {
+                provider_id: flavor.id().into(),
+                status,
+                models,
+                client_update: None,
+            });
+            Ok(())
+        })
+    }
+
     fn disconnect(&self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
             let procs: Vec<_> = self.thread_procs.lock().await.drain().collect();

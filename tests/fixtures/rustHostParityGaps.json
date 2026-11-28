@@ -6,9 +6,6 @@
         "branch-moves",
         "browser",
         "check-queue-views",
-        "client-update-not-listed",
-        "client-update-outcomes",
-        "client-updates",
         "delegation-branch-starts",
         "delegation-relay",
         "delegation-relay-send",
@@ -51,9 +48,6 @@
       "missing": [
         "agents-view",
         "browser",
-        "client-update-not-listed",
-        "client-update-outcomes",
-        "client-updates",
         "next-prompts",
         "plugin-meshy-phone",
         "provider-deepseek",
@@ -80,16 +74,7 @@
       "opencode-sign-in"
     ]
   },
-  "commands": {
-    "cancel-client-updates": {
-      "node": "refused",
-      "rust": "forbidden"
-    },
-    "queue-client-updates": {
-      "node": "refused",
-      "rust": "forbidden"
-    }
-  },
+  "commands": {},
   "operations": {
     "branch-move": {
       "node": "ok",

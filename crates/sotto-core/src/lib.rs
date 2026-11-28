@@ -37,6 +37,7 @@ pub mod pairing;
 pub mod protocol;
 pub mod protocol_fields;
 pub mod provider;
+pub mod provider_clients;
 pub mod providers;
 pub mod pull_request_draft;
 pub mod pull_requests;

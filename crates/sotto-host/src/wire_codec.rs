@@ -226,6 +226,14 @@ impl ClientWireState {
                             .is_none_or(|id| !hidden.contains(id))
                     });
                 }
+                if let Some(run) = obj.get_mut("clientUpdateRun").and_then(Value::as_object_mut) {
+                    if let Some(line) = run.get_mut("line").and_then(Value::as_array_mut) {
+                        line.retain(|item| item.as_str().is_none_or(|id| !hidden.contains(id)));
+                        if line.is_empty() {
+                            run.remove("line");
+                        }
+                    }
+                }
                 if let Some(catalogs) = obj.get_mut("skillCatalogs").and_then(Value::as_array_mut) {
                     catalogs.retain(|c| {
                         c.get("providerId")
@@ -884,6 +892,11 @@ mod tests {
                 "state": "queued",
                 "failure": "not-listed"
             }],
+            "clientUpdateRun": {
+                "total": 2,
+                "done": 0,
+                "line": ["codex", "opencode"]
+            },
             "followups": [
                 { "id": "f1", "threadId": "t-owlet", "text": "secret owlet prompt" },
                 { "id": "f2", "threadId": "t-normal", "text": "visible prompt" }
@@ -918,6 +931,7 @@ mod tests {
         assert_eq!(filtered["clientUpdates"][0]["channel"], "unknown");
         assert_eq!(filtered["clientUpdates"][0]["state"], "idle");
         assert_eq!(filtered["clientUpdates"][0]["failure"], "installer");
+        assert_eq!(filtered["clientUpdateRun"]["line"], json!(["codex"]));
         assert_eq!(filtered["activeThreadId"], Value::Null);
         assert_eq!(filtered["activeProjectId"], Value::Null);
         assert_eq!(filtered["composing"], false);
