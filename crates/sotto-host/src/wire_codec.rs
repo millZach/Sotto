@@ -109,11 +109,16 @@ impl ClientWireState {
     }
 
     fn hidden_providers(&self) -> HashSet<&'static str> {
-        GATED_PROVIDERS
+        let mut hidden: HashSet<&'static str> = GATED_PROVIDERS
             .iter()
             .filter(|(_, feat)| !self.has(feat))
             .map(|(prov, _)| *prov)
-            .collect()
+            .collect();
+        // A headless host lists `provider-deepseek` in hello features while holding DeepSeek
+        // (`heldOnHost`, ADR-0138, `src/shared/hostProtocol.ts:331-333`), so nothing of DeepSeek
+        // is ever sent on the wire even when a client accepts `provider-deepseek`.
+        hidden.insert("deepseek");
+        hidden
     }
 
     /// Filters gated providers, `usable-models`, `provider-mode-lists`, `settled-threads-on-request`,
@@ -1590,5 +1595,25 @@ mod tests {
         assert_eq!(page2["threads"].as_array().unwrap().len(), 1);
         assert_eq!(page2["threads"][0]["id"], "t-settled-1");
         assert!(page2["next"].is_null());
+
+        // Even when a client accepts `provider-deepseek`, a headless host holds DeepSeek out of
+        // `host.providers`, `host.models`, and `host.threads` (ADR-0138, `hostProtocol.ts:331-333`).
+        let mut ds_peer = client(&["provider-deepseek", "provider-hermes"]);
+        let ds_shell = ds_peer.encode_reply_shell(json!({
+            "host": {
+                "providers": [{ "id": "codex" }, { "id": "deepseek" }, { "id": "hermes" }],
+                "models": [{ "id": "m1", "providerId": "deepseek", "ready": true }],
+                "threads": [{ "id": "t1", "providerId": "deepseek" }]
+            }
+        }));
+        let prov_ids: Vec<&str> = ds_shell["host"]["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(prov_ids, vec!["codex", "hermes"]);
+        assert!(ds_shell["host"]["models"].as_array().unwrap().is_empty());
+        assert!(ds_shell["host"]["threads"].as_array().unwrap().is_empty());
     }
 }
