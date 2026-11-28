@@ -1513,6 +1513,14 @@ enum ActorMessage {
     GetProjectsForOrigins {
         reply: oneshot::Sender<Vec<(String, String, Option<String>)>>,
     },
+    GetProjectFolder {
+        project_id: String,
+        reply: oneshot::Sender<Option<PathBuf>>,
+    },
+    GetThreadFolder {
+        thread_id: String,
+        reply: oneshot::Sender<Option<PathBuf>>,
+    },
     GetProjectSetupContext {
         reply: oneshot::Sender<(String, Vec<String>, PathBuf)>,
     },
@@ -2162,6 +2170,28 @@ impl CoordinatorHandle {
         reply_rx
             .await
             .map_err(|_| CoordinatorError::unavailable("Host coordinator stopped."))
+    }
+
+    pub async fn project_folder(&self, project_id: String) -> Option<PathBuf> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(ActorMessage::GetProjectFolder {
+                project_id,
+                reply: reply_tx,
+            })
+            .ok()?;
+        reply_rx.await.ok().flatten()
+    }
+
+    pub async fn thread_folder(&self, thread_id: String) -> Option<PathBuf> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(ActorMessage::GetThreadFolder {
+                thread_id,
+                reply: reply_tx,
+            })
+            .ok()?;
+        reply_rx.await.ok().flatten()
     }
 
     pub async fn project_setup_context(
@@ -3268,6 +3298,31 @@ impl CoordinatorActor {
                     .map(|p| (p.id.clone(), p.path.clone(), p.provider_id.clone()))
                     .collect();
                 let _ = reply.send(out);
+            }
+            ActorMessage::GetProjectFolder { project_id, reply } => {
+                let folder = self
+                    .projects
+                    .iter()
+                    .find(|p| p.id == project_id)
+                    .filter(|p| !p.path.is_empty())
+                    .map(|p| PathBuf::from(&p.path));
+                let _ = reply.send(folder);
+            }
+            ActorMessage::GetThreadFolder { thread_id, reply } => {
+                let folder = self.threads.iter().find(|t| t.id == thread_id).and_then(|t| {
+                    t.working_directory
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from)
+                        .or_else(|| {
+                            self.projects
+                                .iter()
+                                .find(|p| p.id == t.project_id)
+                                .filter(|p| !p.path.is_empty())
+                                .map(|p| PathBuf::from(&p.path))
+                        })
+                });
+                let _ = reply.send(folder);
             }
             ActorMessage::GetProjectSetupContext { reply } => {
                 let paths = self.projects.iter().map(|p| p.path.clone()).collect();

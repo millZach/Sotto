@@ -3,7 +3,6 @@
     "desktop": {
       "missing": [
         "agents-view",
-        "branch-moves",
         "browser",
         "check-queue-views",
         "delegation-branch-starts",
@@ -62,10 +61,6 @@
   },
   "commands": {},
   "operations": {
-    "branch-move": {
-      "node": "ok",
-      "rust": "invalid_request"
-    },
     "coordination-reply": {
       "node": "ok",
       "rust": "invalid_request"

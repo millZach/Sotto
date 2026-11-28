@@ -122,6 +122,7 @@ pub fn advertised_features() -> Vec<String> {
         "project-origins".into(),
         "project-setup".into(),
         "project-git-init".into(),
+        "branch-moves".into(),
         "thread-words".into(),
         "thread-prompts".into(),
         "activity-bodies".into(),
@@ -476,8 +477,9 @@ fn observed_thread_ids(command: &serde_json::Map<String, Value>) -> Option<Vec<S
 
 /// Filters host-advertised features per authenticated client: `HOST_DESKTOP_FEATURES` (including
 /// `project-origins` and `project-setup`) require `desktop_on_listener` (every client on the loopback
-/// listener, and recorded desktops on a tailnet listener), while `watcher-*` (non-phone) are offered
-/// ONLY to authenticated paired desktops recorded in `desktop-clients.json` (ADR-0053, ADR-0073, ADR-0082).
+/// listener, and recorded desktops on a tailnet listener), while `watcher-*` (non-phone) and
+/// `branch-moves` are offered ONLY to authenticated paired desktops recorded in `desktop-clients.json`
+/// (ADR-0053, ADR-0073, ADR-0082, ADR-0105).
 fn features_for_client(features: &[String], is_desktop: bool, desktop_on_listener: bool) -> Vec<String> {
     let features: Vec<String> = features
         .iter()
@@ -492,7 +494,8 @@ fn features_for_client(features: &[String], is_desktop: bool, desktop_on_listene
         .filter(|feat| {
             let s = feat.as_str();
             let is_desktop_watcher = s.starts_with("watcher-") && !s.starts_with("watcher-phone");
-            !is_desktop_watcher
+            let is_recorded_desktop_only = matches!(s, "branch-moves");
+            !is_desktop_watcher && !is_recorded_desktop_only
         })
         .cloned()
         .collect()
@@ -530,6 +533,8 @@ pub struct HostState {
     pub project_copies: sotto_core::project_setup::ProjectCopies,
     /// Provider CLI sign-in sessions (`provider-sign-in`, ADR-0037), shared by both listeners.
     pub sign_ins: Arc<sotto_core::provider_sign_in::ProviderSignIns>,
+    /// Branch bundle transfers (`branch-moves`, ADR-0105 decision 8), shared by both listeners.
+    pub branch_moves: Arc<sotto_core::branch_moves::HostBranchMoves>,
 }
 
 impl HostState {
@@ -1052,6 +1057,14 @@ impl RunningServer {
             )))
         });
 
+        let branch_moves = Arc::new(sotto_core::branch_moves::HostBranchMoves::new(Arc::new(
+            sotto_core::branch_moves::BranchBundles::new(
+                config.data_directory.join("branch-moves"),
+                config.data_directory.join("branch-moves.json"),
+            ),
+        )));
+        let _ = branch_moves.start().await;
+
         let state = Arc::new(HostState {
             data_directory: config.data_directory.clone(),
             host_id: config.host_id,
@@ -1080,6 +1093,7 @@ impl RunningServer {
             pull_request_confirmations: Arc::new(Mutex::new(PullRequestConfirmations::new())),
             project_copies: sotto_core::project_setup::ProjectCopies::new(),
             sign_ins,
+            branch_moves,
         });
 
         let initial_descriptor = state.descriptor();
@@ -1222,6 +1236,8 @@ impl RunningServer {
         self.state.project_copies.close().await;
         // Stop any active provider CLI sign-ins on shutdown (ADR-0037).
         self.state.sign_ins.close();
+        // Drop any staged branch move transfers on shutdown (ADR-0105 decision 8).
+        self.state.branch_moves.close().await;
         let _ = self.descriptor_stop_tx.send(true);
         let _ = self.descriptor_task.await;
         let _ = self.shutdown_tx.send(true);
@@ -2079,7 +2095,9 @@ async fn handle_websocket_upgrade(
                             let op = serde_json::from_str::<Value>(&text)
                                 .ok()
                                 .and_then(|req| req.get("op").and_then(Value::as_str).map(ToString::to_string));
-                            let encoded = encode_ws_reply(&reply, op.as_deref().unwrap_or(""))?;
+                            let Ok(encoded) = encode_ws_reply(&reply, op.as_deref().unwrap_or("")) else {
+                                break;
+                            };
                             if out_tx.send(OutboundFrame::Text(encoded)).is_err() {
                                 break;
                             }
@@ -2100,11 +2118,15 @@ async fn handle_websocket_upgrade(
         }
     }
 
+    // Mark the connection gone immediately so in-flight transfers abort before writer drain.
+    wire.conn_gone.store(true, Ordering::SeqCst);
     reader_task.abort();
     drop(out_tx);
     let _ = writer_task.await;
     // A client that went shows nothing now (ADR-0092).
     state.coordinator.forget_observer(wire.observer.clone());
+    // Discard any branch move transfers staged by this connection (ADR-0105 decision 8).
+    state.branch_moves.drop_connection(wire.conn_id).await;
     Ok(())
 }
 
@@ -2419,9 +2441,32 @@ fn parse_and_auth_ws_request(
     Ok(req)
 }
 
+struct CoordinatorBranchMoveFolders {
+    coordinator: CoordinatorHandle,
+}
+
+impl sotto_core::branch_moves::BranchMoveFolders for CoordinatorBranchMoveFolders {
+    fn project_folder<'a>(
+        &'a self,
+        project_id: &'a str,
+    ) -> sotto_core::BoxFuture<'a, Option<PathBuf>> {
+        let id = project_id.to_string();
+        Box::pin(async move { self.coordinator.project_folder(id).await })
+    }
+
+    fn thread_folder<'a>(
+        &'a self,
+        thread_id: &'a str,
+    ) -> sotto_core::BoxFuture<'a, Option<PathBuf>> {
+        let id = thread_id.to_string();
+        Box::pin(async move { self.coordinator.thread_folder(id).await })
+    }
+}
+
 /// Dispatches one WebSocket request, returning `Some(reply)` when answered inline or `None` when
-/// handed off to a background task (such as long-running `project-setup` clones/fetches) that will
-/// write its own response frame to `out_tx` without blocking the socket loop.
+/// handed off to a background task (such as long-running `project-setup` clones/fetches,
+/// `branch-move` bundle operations, or provider CLI sign-ins) that will write its own response
+/// frame to `out_tx` without blocking the socket loop.
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_ws_request(
     state: &Arc<HostState>,
@@ -2438,6 +2483,66 @@ async fn dispatch_ws_request(
         Ok(r) => r,
         Err(reply) => return Some(reply),
     };
+    if req.op == "branch-move" {
+        let parsed = req
+            .fields
+            .keys()
+            .all(|k| k == "request")
+            .then(|| sotto_core::branch_moves::HostBranchMoveRequest::parse(req.fields.get("request")))
+            .flatten();
+        let Some(parsed) = parsed else {
+            return Some(HostResponseEnvelope::err(
+                req.id,
+                HostErrorCode::InvalidRequest,
+                HostErrorCode::InvalidRequest.default_message(),
+            ));
+        };
+        // Node checks hidden-thread authorization before feature checks (`socketServer.ts:1996`).
+        if let Some(thread_id) = parsed.thread_id() {
+            if hides_thread(state, wire, thread_id).await {
+                return Some(HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::Forbidden,
+                    HostErrorCode::Forbidden.default_message(),
+                ));
+            }
+        }
+        // Match Node `socketServer.ts:2582`: refresh recorded desktops on every `branch-move`.
+        {
+            let mut desktops = state.desktops.lock().unwrap();
+            desktops.refresh();
+        }
+        if !wire.hello_done
+            || !offered_features(state, mode, client_id)
+                .iter()
+                .any(|f| f == "branch-moves")
+        {
+            return Some(HostResponseEnvelope::err(
+                req.id,
+                HostErrorCode::InvalidRequest,
+                HostErrorCode::InvalidRequest.default_message(),
+            ));
+        }
+        let task_state = Arc::clone(state);
+        let task_out_tx = out_tx.clone();
+        let req_id = req.id;
+        let conn_id = wire.conn_id;
+        let conn_gone = Arc::clone(&wire.conn_gone);
+        tokio::spawn(async move {
+            let folders = CoordinatorBranchMoveFolders {
+                coordinator: task_state.coordinator.clone(),
+            };
+            let result = task_state
+                .branch_moves
+                .handle(parsed, conn_id, &conn_gone, &folders)
+                .await;
+            let reply = HostResponseEnvelope::ok(req_id, result);
+            if let Ok(encoded) = encode_ws_reply(&reply, "branch-move") {
+                let _ = task_out_tx.send(OutboundFrame::Text(encoded));
+            }
+        });
+        return None;
+    }
     if req.op == "project-setup" {
         let parsed = req
             .fields
@@ -5424,6 +5529,7 @@ mod tests {
             "project-origins",
             "project-setup",
             "project-git-init",
+            "branch-moves",
         ] {
             assert!(
                 feats.iter().any(|f| f == required),
@@ -5431,7 +5537,7 @@ mod tests {
             );
         }
         // Never advertise unimplemented host-side MCP or swarm features.
-        for unimplemented in ["watcher-tell", "watcher-ready", "worker-swarms", "branch-moves"] {
+        for unimplemented in ["watcher-tell", "watcher-ready", "worker-swarms"] {
             assert!(
                 !feats.iter().any(|f| f == unimplemented),
                 "must not advertise unimplemented feature {unimplemented}"
@@ -6750,5 +6856,55 @@ mod tests {
         assert_eq!(sign_in_reply["error"]["code"], "unavailable");
 
         server.close().await;
+    }
+
+    #[tokio::test]
+    async fn branch_moves_gated_to_recorded_desktops_and_answers_over_ws() {
+        let all = advertised_features();
+        let recorded_desktop = features_for_client(&all, true, true);
+        let unrecorded_loopback = features_for_client(&all, false, true);
+        let tailnet_phone = features_for_client(&all, false, false);
+        assert!(recorded_desktop.iter().any(|f| f == "branch-moves"));
+        assert!(!unrecorded_loopback.iter().any(|f| f == "branch-moves"));
+        assert!(!tailnet_phone.iter().any(|f| f == "branch-moves"));
+
+        let host = AskingHost::start().await;
+        // Before `desktop-clients.json` records this client, `branch-move` is refused as `invalid_request`.
+        let mut peer = host.connect(&["branch-moves"]).await;
+        let refused_unrecorded = host
+            .ask(
+                &mut peer,
+                json!({ "v": 1, "id": "bm-0", "op": "branch-move", "request": { "action": "tips", "projectId": "missing" } }),
+            )
+            .await;
+        assert_eq!(refused_unrecorded["error"]["code"], "invalid_request");
+
+        // Record this client in `desktop-clients.json`; `offered_features` refreshes automatically.
+        std::fs::write(
+            host.server.state.data_directory.join("desktop-clients.json"),
+            serde_json::to_string(&vec![host.client_id.clone()]).unwrap(),
+        )
+        .unwrap();
+
+        let unknown_proj = host
+            .ask(
+                &mut peer,
+                json!({ "v": 1, "id": "bm-1", "op": "branch-move", "request": { "action": "tips", "projectId": "missing" } }),
+            )
+            .await;
+        assert_eq!(unknown_proj["ok"], true, "{unknown_proj}");
+        assert_eq!(unknown_proj["result"]["type"], "refused");
+        assert_eq!(unknown_proj["result"]["reason"], "unknown-project");
+
+        // Unknown extra field on request is strictly refused.
+        let extra_field = host
+            .ask(
+                &mut peer,
+                json!({ "v": 1, "id": "bm-2", "op": "branch-move", "request": { "action": "tips", "projectId": "missing", "extra": 1 } }),
+            )
+            .await;
+        assert_eq!(extra_field["error"]["code"], "invalid_request");
+
+        host.server.close().await;
     }
 }

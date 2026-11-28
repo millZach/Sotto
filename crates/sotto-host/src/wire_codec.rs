@@ -1,4 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
 
@@ -33,13 +35,18 @@ struct ReadAheadEntry {
     digest: String,
 }
 
+static NEXT_WIRE_CONN_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Per-WebSocket-connection protocol v1 wire encoder implementing `tests/referee/fold.ts` and
 /// `docs/host-protocol.md` (capability filtering, `model-catalog-revision`, `usable-models`,
 /// `provider-mode-lists`, `settled-threads-on-request`, `changed-thread-records`,
 /// `reply-thread-records`, `command-changed-thread-records`, `kept-parts`, `detail-delta`,
 /// `detail-read-held`, `step-window`, and `activity-summaries`).
-#[derive(Default)]
 pub struct ClientWireState {
+    /// Unique per-connection ID for transfer ownership (`HostBranchMoves`).
+    pub conn_id: u64,
+    /// Set to `true` when this WebSocket connection closes so in-flight transfers abort cleanly.
+    pub conn_gone: Arc<AtomicBool>,
     /// Who this connection observes threads as, its own from the start, so the host can tell which threads each client
     /// shows.
     pub observer: Observer,
@@ -73,6 +80,37 @@ pub struct ClientWireState {
     pub selected_thread_id: Option<String>,
     pub selected_project_id: Option<String>,
     pub editing_thread_id: Option<String>,
+}
+
+impl Default for ClientWireState {
+    fn default() -> Self {
+        Self {
+            conn_id: NEXT_WIRE_CONN_ID.fetch_add(1, Ordering::Relaxed),
+            conn_gone: Arc::new(AtomicBool::new(false)),
+            observer: Observer::default(),
+            host_id: String::new(),
+            is_phone_peer: false,
+            hidden: false,
+            hello_done: false,
+            accepts: HashSet::new(),
+            observed: HashSet::new(),
+            last_models_revision: None,
+            last_models_variant: None,
+            thread_records_revision: 0,
+            last_threads: None,
+            last_top: None,
+            last_host: None,
+            held_details: HashMap::new(),
+            read_ahead: HashMap::new(),
+            read_ahead_order: VecDeque::new(),
+            listed_threads: HashSet::new(),
+            step_windows: HashMap::new(),
+            answer_watches: sotto_core::command_receipts::AnswerWatches::default(),
+            selected_thread_id: None,
+            selected_project_id: None,
+            editing_thread_id: None,
+        }
+    }
 }
 
 impl ClientWireState {
