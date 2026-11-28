@@ -102,6 +102,23 @@ impl ChangeRefused {
             HeldBy::Sotto => serde_json::json!({}),
         })
     }
+
+    /// Replaces `"Nothing was changed."` with `outcome` (e.g. `"Nothing was brought back."`),
+    /// matching `CheckoutHeldRefusal.withOutcome` in `src/main/agents/checkoutMutations.ts`.
+    pub(crate) fn with_outcome(&self, outcome: &str) -> Self {
+        Self {
+            words: self.words.replacen("Nothing was changed.", outcome, 1),
+            held_by: self.held_by.clone(),
+        }
+    }
+
+    /// The Sotto thread ID holding the checkout, when a thread holds it (`heldBy`, #1866).
+    pub(crate) fn held_thread_id(&self) -> Option<&str> {
+        match self.held_by.as_ref() {
+            Some(HeldBy::Thread(id)) => Some(id.as_str()),
+            _ => None,
+        }
+    }
 }
 
 /// A change refused for anything but a hold on its checkout: Git's words, or a folder that cannot be read.

@@ -33,17 +33,48 @@ fn busy() -> &'static Mutex<HashSet<String>> {
     BUSY.get_or_init(Mutex::default)
 }
 
+/// Normalizes a folder path into its canonical OS path key (without walking up to ancestor `.git` dirs)
+/// so forward-slash Git output, backslashes, drive case, and symlinks collide in `busy()` while
+/// independent non-repo folders (such as parallel `git init` targets) never collide.
+fn exclusive_key(cwd: &str) -> String {
+    let resolved = std::fs::canonicalize(cwd)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| cwd.to_string());
+    let stripped = resolved
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!("//{rest}"))
+        .or_else(|| resolved.strip_prefix(r"\\?\").map(ToString::to_string))
+        .unwrap_or(resolved);
+    let norm = stripped.replace('\\', "/");
+    let trimmed = norm.trim_end_matches('/');
+    if cfg!(windows) {
+        trimmed.to_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// A folder held for one Git action or local Git command, let go when it is dropped.
 pub(crate) struct Exclusive(String);
 
 impl Exclusive {
+    /// Whether `cwd` is currently held by another Git action or local Git command.
+    pub(crate) fn is_busy(cwd: &str) -> bool {
+        let key = exclusive_key(cwd);
+        busy()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&key)
+    }
+
     /// The folder held, or Node's refusal when something already holds it.
     pub(crate) fn hold(cwd: &str) -> Result<Self, String> {
+        let key = exclusive_key(cwd);
         let mut held = busy().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !held.insert(cwd.to_string()) {
+        if !held.insert(key.clone()) {
             return Err("Git action in progress.".into());
         }
-        Ok(Self(cwd.to_string()))
+        Ok(Self(key))
     }
 }
 

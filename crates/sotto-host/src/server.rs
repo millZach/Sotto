@@ -85,6 +85,7 @@ pub fn advertised_features() -> Vec<String> {
         "atomic-send".into(),
         "draft-revisions".into(),
         "owlets".into(),
+        "bring-changes-back".into(),
         // `refresh-thread-worktree` takes `background`, the window's own refresh, as Node offers it to every client.
         "background-refresh".into(),
         "detail-read-held".into(),
@@ -2843,6 +2844,7 @@ async fn handle_ws_request(
                 }
                 "create-owlet" => sotto_core::remote_commands::valid_create_owlet_shape(cmd),
                 "set-owlet" => sotto_core::remote_commands::valid_set_owlet_shape(cmd),
+                "bring-changes-back" => sotto_core::bring_back::BringBackCommand::from_command(cmd).is_some(),
                 _ => true,
             };
             if !lifecycle_shape_ok {
@@ -2997,6 +2999,23 @@ async fn handle_ws_request(
                     HostErrorCode::Forbidden,
                     HostErrorCode::Forbidden.default_message(),
                 );
+            }
+            // Bringing changes back requires `bring-changes-back`; `away` is for a recorded desktop only (`remoteCommands.ts:190`).
+            if kind == "bring-changes-back" {
+                let is_recorded_desktop = {
+                    let mut desktops = state.desktops.lock().unwrap();
+                    desktops.refresh();
+                    desktops.has(client_id)
+                };
+                if !offered.iter().any(|f| f == "bring-changes-back")
+                    || (cmd.contains_key("away") && !is_recorded_desktop)
+                {
+                    return HostResponseEnvelope::err(
+                        req.id,
+                        HostErrorCode::Forbidden,
+                        HostErrorCode::Forbidden.default_message(),
+                    );
+                }
             }
             // Then Node's `remoteCommandRefusal`: deleting is only for a listener that offers `thread-delete` (ADR-0140),
             // and a delete takes the remote-answer policy. Both are turned down before the preview answers and before a
@@ -5514,6 +5533,105 @@ mod tests {
         .await;
         assert_eq!(obs["ok"], true, "{obs}");
         assert!(!phone_wire.observed.contains(owlet_tid));
+
+        host.server.close().await;
+    }
+
+    #[tokio::test]
+    async fn bring_changes_back_advertised_validates_shape_and_gates_away_to_desktops() {
+        let all = advertised_features();
+        assert!(features_for_client(&all, true, true).iter().any(|f| f == "bring-changes-back"));
+        assert!(features_for_client(&all, false, true).iter().any(|f| f == "bring-changes-back"));
+        assert!(features_for_client(&all, false, false).iter().any(|f| f == "bring-changes-back"));
+
+        let host = AskingHost::start().await;
+        let state = &host.server.state;
+        let mut peer = host.connect(&["bring-changes-back"]).await;
+
+        // Invalid shape (non-UUID actionId) fails pre-receipt with invalid_request and keeps no receipt.
+        let bad = host
+            .ask(
+                &mut peer,
+                json!({
+                    "v": 1,
+                    "id": "bad-bb",
+                    "op": "command",
+                    "command": { "type": "bring-changes-back", "threadId": "missing", "actionId": "not-a-uuid" }
+                }),
+            )
+            .await;
+        assert_eq!(bad["error"]["code"], "invalid_request", "{bad}");
+        let bad_rcpt = host
+            .ask(&mut peer, json!({ "v": 1, "id": "rcpt-bad-bb", "op": "receipt", "commandId": "bad-bb" }))
+            .await;
+        assert_eq!(bad_rcpt["result"], json!({ "status": "unknown" }));
+
+        // `away` is Forbidden for an unrecorded client (even on loopback admin).
+        let action_id = "7a4c2e1f-0b3d-4e5f-8a9b-1c2d3e4f5a6b";
+        let move_id = "4b5c6d7e-8f90-4a1b-8c2d-3e4f5a6b7c8d";
+        let unrecorded_away = host
+            .ask(
+                &mut peer,
+                json!({
+                    "v": 1,
+                    "id": "away-unrec",
+                    "op": "command",
+                    "command": {
+                        "type": "bring-changes-back",
+                        "threadId": "missing",
+                        "actionId": action_id,
+                        "away": { "moveId": move_id, "from": "Forge / Task", "target": "main" }
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(unrecorded_away["error"]["code"], "forbidden", "{unrecorded_away}");
+
+        // Without `may_answer`, a normal `bring-changes-back` is NOT Forbidden (answers no permission; reaches coordinator refusal).
+        state
+            .memory
+            .lock()
+            .unwrap()
+            .set_remote_answers(&host.client_id, false, "test")
+            .unwrap();
+        let no_answer = host
+            .ask(
+                &mut peer,
+                json!({
+                    "v": 1,
+                    "id": "bb-no-ans",
+                    "op": "command",
+                    "command": { "type": "bring-changes-back", "threadId": "missing", "actionId": action_id }
+                }),
+            )
+            .await;
+        assert_eq!(no_answer["ok"], true, "{no_answer}");
+        assert!(no_answer["result"]["error"].is_string(), "{no_answer}");
+
+        // Once recorded in desktop-clients.json, `away` passes the Forbidden gate and reaches coordinator refusal.
+        std::fs::write(
+            state.data_directory.join(sotto_core::DESKTOP_CLIENTS_FILE),
+            json!([&host.client_id]).to_string(),
+        )
+        .unwrap();
+        let recorded_away = host
+            .ask(
+                &mut peer,
+                json!({
+                    "v": 1,
+                    "id": "away-rec",
+                    "op": "command",
+                    "command": {
+                        "type": "bring-changes-back",
+                        "threadId": "missing",
+                        "actionId": action_id,
+                        "away": { "moveId": move_id, "from": "Forge / Task", "target": "main" }
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(recorded_away["ok"], true, "{recorded_away}");
+        assert!(recorded_away["result"]["error"].is_string(), "{recorded_away}");
 
         host.server.close().await;
     }
