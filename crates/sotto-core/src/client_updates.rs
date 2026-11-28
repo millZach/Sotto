@@ -1,10 +1,14 @@
 //! Provider client update tracking and one-at-a-time update line (ADR-0042, ADR-0077),
 //! matching `src/main/agents/clientUpdates.ts`.
 
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
+use crate::provider_clients::{
+    compare_client_versions, extract_client_version, is_comparable_version,
+};
 use crate::workspace::{provider_label, AgentProviderStatus, ClientUpdateRow};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,12 +20,29 @@ pub struct ClientUpdateRun {
     pub line: Option<Vec<String>>,
 }
 
+/// Final outcome applied to a provider's row when an update step completes (`updateOneClient`,
+/// `src/main/agents/clientUpdates.ts:378-431`).
+#[derive(Debug, Clone)]
+pub struct ClientUpdateFinishOutcome {
+    /// `"updated"`, `"unchanged"`, `"failed"`, or `"idle"` (when the provider disconnected).
+    pub state: String,
+    pub error: Option<String>,
+    pub step: Option<u32>,
+    pub failure: Option<String>,
+    pub printed: Option<String>,
+    /// Fresh post-install check reading when the provider stayed connected.
+    pub refreshed_reading: Option<ClientUpdateRow>,
+}
+
 /// Manages the host's client update queue, run counters, and Not-now dismissal state.
 #[derive(Debug, Default)]
 pub struct ClientUpdatesManager {
     updating_client: Option<String>,
     client_line: VecDeque<String>,
     client_line_before: HashMap<String, ClientUpdateRow>,
+    /// Monotonic count of update-line changes per provider, so an in-flight registry check
+    /// never overwrites a newer queue/step/install outcome (`clientLineMoves`, `clientUpdates.ts:71`).
+    client_line_moves: HashMap<String, u64>,
     pub client_update_run: Option<ClientUpdateRun>,
     pub client_updates_dismissed_at: Option<String>,
     dismissed_releases: HashMap<String, String>,
@@ -57,7 +78,21 @@ impl ClientUpdatesManager {
             || self.client_line.iter().any(|p| p == provider)
     }
 
-    /// Why a client cannot join the update line, or `None` when it can (`clientUpdateRefusal`, `clientUpdates.ts:273-284`).
+    pub fn is_updating(&self) -> bool {
+        self.updating_client.is_some() || !self.client_line.is_empty()
+    }
+
+    pub fn snapshot_line_moves(&self) -> HashMap<String, u64> {
+        self.client_line_moves.clone()
+    }
+
+    fn bump_line_move(&mut self, provider: &str) {
+        let entry = self.client_line_moves.entry(provider.to_string()).or_insert(0);
+        *entry += 1;
+    }
+
+    /// Why a client cannot join the update line, or `None` when it can (`clientUpdateRefusal`,
+    /// `clientUpdates.ts:273-284`).
     pub fn refusal(&self, provider: &str, rows: &[ClientUpdateRow]) -> Option<String> {
         let label = provider_label(provider);
         if self.in_client_line(provider) {
@@ -73,11 +108,6 @@ impl ClientUpdatesManager {
         }
         if record.channel == "devin-app" {
             return Some("Devin updates with the Devin app.".into());
-        }
-        if record.published.is_none() {
-            return Some(format!(
-                "Sotto has not checked {label} yet. Check again, then update it."
-            ));
         }
         if !record.behind {
             return Some(format!("{label} is already at the published version."));
@@ -112,8 +142,63 @@ impl ClientUpdatesManager {
         }
     }
 
-    /// Refreshes client update readings for connected providers (`check`, `clientUpdates.ts:162-230`),
-    /// preserving in-line states and prior update outcomes when `outcome_holds`.
+    /// Applies fresh async readings from `ProviderClients::check` (`readClientUpdates`,
+    /// `clientUpdates.ts:167-230`), preserving update-line moves and prior outcomes when `outcome_holds`.
+    pub fn apply_checked_readings(
+        &mut self,
+        rows: &mut Vec<ClientUpdateRow>,
+        checked_readings: Vec<ClientUpdateRow>,
+        moves_before: &HashMap<String, u64>,
+        previous_snapshot: &[ClientUpdateRow],
+        fresh: bool,
+    ) {
+        let latest = rows.clone();
+        let mut next_rows: Vec<ClientUpdateRow> = Vec::with_capacity(checked_readings.len());
+        for mut reading in checked_readings {
+            let before = previous_snapshot.iter().find(|r| r.id == reading.id);
+            if let Some(prev) = before {
+                if reading.published.is_none()
+                    && prev.published.is_some()
+                    && prev.installed == reading.installed
+                {
+                    reading.published = prev.published.clone();
+                    reading.behind = prev.behind;
+                    reading.can_install = prev.can_install;
+                }
+                let lined = self.in_client_line(&reading.id);
+                if lined || (prev.state != "idle" && outcome_holds(prev, &reading)) {
+                    apply_outcome(&mut reading, prev);
+                }
+            }
+            if let Some(now_row) = latest.iter().find(|r| r.id == reading.id) {
+                let moved = self.client_line_moves.get(&reading.id).copied().unwrap_or(0)
+                    != moves_before.get(&reading.id).copied().unwrap_or(0);
+                if moved && now_row.installed != reading.installed {
+                    next_rows.push(now_row.clone());
+                    continue;
+                }
+                if before != Some(now_row)
+                    && (now_row.state == "queued"
+                        || now_row.state == "updating"
+                        || reading.published.is_none()
+                        || reading.published == now_row.published)
+                {
+                    apply_outcome(&mut reading, now_row);
+                }
+            }
+            next_rows.push(reading);
+        }
+        // Keep non-idle outcomes for disconnected providers so their status sentence is not dropped.
+        for prev in &latest {
+            if prev.state != "idle" && !next_rows.iter().any(|r| r.id == prev.id) {
+                next_rows.push(prev.clone());
+            }
+        }
+        *rows = next_rows;
+        self.maybe_clear_dismissal(rows, fresh);
+    }
+
+    /// Synchronous check helper used by unit tests without registry lookups.
     pub fn check(
         &mut self,
         rows: &mut Vec<ClientUpdateRow>,
@@ -127,7 +212,8 @@ impl ClientUpdatesManager {
             return;
         }
         let previous = rows.clone();
-        let mut next_rows: Vec<ClientUpdateRow> = Vec::new();
+        let moves = self.snapshot_line_moves();
+        let mut readings = Vec::new();
         for provider in connected_providers {
             if provider.connection != "connected" || provider.version.trim().is_empty() {
                 continue;
@@ -136,7 +222,7 @@ impl ClientUpdatesManager {
                 continue;
             };
             let before = previous.iter().find(|r| r.id == provider.id);
-            let mut reading = ClientUpdateRow {
+            readings.push(ClientUpdateRow {
                 id: provider.id.clone(),
                 installed,
                 behind: false,
@@ -146,40 +232,28 @@ impl ClientUpdatesManager {
                 checked_at: Some(now.clone()),
                 published: None,
                 command: before.and_then(|b| b.command.clone()),
+                by_hand: before.and_then(|b| b.by_hand.clone()),
                 steps: before.and_then(|b| b.steps),
                 error: None,
                 ran_at: None,
                 step: None,
                 failure: None,
                 printed: None,
-            };
-            if let Some(prev) = before {
-                if reading.published.is_none() && prev.published.is_some() && prev.installed == reading.installed {
-                    reading.published = prev.published.clone();
-                    reading.behind = prev.behind;
-                    reading.can_install = prev.can_install;
-                }
-                let lined = self.in_client_line(&provider.id);
-                if lined || (prev.state != "idle" && outcome_holds(prev, &reading)) {
-                    apply_outcome(&mut reading, prev);
-                }
-            }
-            next_rows.push(reading);
+            });
         }
-        // Keep non-idle outcomes for disconnected providers so their status sentence is not dropped.
-        for prev in &previous {
-            if prev.state != "idle" && !next_rows.iter().any(|r| r.id == prev.id) {
-                next_rows.push(prev.clone());
-            }
-        }
-        *rows = next_rows;
+        self.apply_checked_readings(rows, readings, &moves, &previous, fresh);
+    }
+
+    fn maybe_clear_dismissal(&mut self, rows: &[ClientUpdateRow], fresh: bool) {
         let newer_behind = self.client_updates_dismissed_at.is_some()
             && rows.iter().any(|item| {
                 item.behind
-                    && item
-                        .published
-                        .as_deref()
-                        .is_some_and(|pub_v| newer_than_dismissed(pub_v, self.dismissed_releases.get(&item.id).map(String::as_str)))
+                    && item.published.as_deref().is_some_and(|pub_v| {
+                        newer_than_dismissed(
+                            pub_v,
+                            self.dismissed_releases.get(&item.id).map(String::as_str),
+                        )
+                    })
             });
         if fresh || newer_behind {
             self.client_updates_dismissed_at = None;
@@ -190,7 +264,10 @@ impl ClientUpdatesManager {
     /// Merges a single provider's incoming client update reading without wiping in-line or prior outcome states.
     pub fn merge_provider_row(&self, rows: &mut Vec<ClientUpdateRow>, mut incoming: ClientUpdateRow) {
         if let Some(prev) = rows.iter().find(|r| r.id == incoming.id).cloned() {
-            if incoming.published.is_none() && prev.published.is_some() && prev.installed == incoming.installed {
+            if incoming.published.is_none()
+                && prev.published.is_some()
+                && prev.installed == incoming.installed
+            {
                 incoming.published = prev.published.clone();
                 incoming.behind = prev.behind;
                 incoming.can_install = prev.can_install;
@@ -212,6 +289,7 @@ impl ClientUpdatesManager {
         let provider = self.client_line.pop_front()?;
         self.client_line_before.remove(&provider);
         self.updating_client = Some(provider.clone());
+        self.bump_line_move(&provider);
         if let Some(row) = rows.iter_mut().find(|r| r.id == provider) {
             row.state = "updating".into();
             clear_outcome_fields(row);
@@ -225,25 +303,52 @@ impl ClientUpdatesManager {
         Some(provider)
     }
 
+    /// Advances the current step on a multi-step update (e.g. Grok under mise step 2).
+    pub fn set_step(&mut self, provider: &str, rows: &mut [ClientUpdateRow], step: u32) {
+        if self.updating_client.as_deref() != Some(provider) || step <= 1 {
+            return;
+        }
+        self.bump_line_move(provider);
+        if let Some(row) = rows.iter_mut().find(|r| r.id == provider) {
+            row.step = Some(step);
+        }
+    }
+
     /// Settles the currently running provider update and clears `client_update_run` when the line empties.
     pub fn finish_one(
         &mut self,
         provider: &str,
-        rows: &mut [ClientUpdateRow],
-        ok: bool,
-        detail: Option<String>,
+        rows: &mut Vec<ClientUpdateRow>,
+        outcome: ClientUpdateFinishOutcome,
         now: String,
     ) {
         if self.updating_client.as_deref() == Some(provider) {
             self.updating_client = None;
         }
-        if let Some(row) = rows.iter_mut().find(|r| r.id == provider) {
-            row.state = if ok { "updated".into() } else { "failed".into() };
-            row.ran_at = Some(now);
-            row.error = detail;
-            if !ok {
-                row.failure = Some("installer".into());
+        self.bump_line_move(provider);
+        if let Some(mut refreshed) = outcome.refreshed_reading {
+            if let Some(existing) = rows.iter_mut().find(|r| r.id == provider) {
+                if refreshed.published.is_none()
+                    && existing.published.is_some()
+                    && existing.installed == refreshed.installed
+                {
+                    refreshed.published = existing.published.clone();
+                    refreshed.behind = existing.behind;
+                    refreshed.can_install = existing.can_install;
+                }
+                *existing = refreshed;
+            } else {
+                rows.push(refreshed);
             }
+        }
+        if let Some(row) = rows.iter_mut().find(|r| r.id == provider) {
+            clear_outcome_fields(row);
+            row.state = outcome.state;
+            row.ran_at = Some(now);
+            row.error = outcome.error;
+            row.step = outcome.step;
+            row.failure = outcome.failure;
+            row.printed = outcome.printed;
         }
         if let Some(run) = self.client_update_run.as_ref() {
             let next_done = run.done + 1;
@@ -273,6 +378,7 @@ impl ClientUpdatesManager {
                 continue;
             }
             self.client_line.push_back(provider.clone());
+            self.bump_line_move(provider);
             if let Some(row) = rows.iter_mut().find(|r| r.id == *provider) {
                 self.client_line_before.insert(provider.clone(), row.clone());
                 row.state = "queued".into();
@@ -308,6 +414,7 @@ impl ClientUpdatesManager {
                 continue;
             };
             self.client_line.remove(pos);
+            self.bump_line_move(provider);
             let before = self.client_line_before.remove(provider);
             if let Some(row) = rows.iter_mut().find(|r| r.id == *provider) {
                 clear_outcome_fields(row);
@@ -354,73 +461,15 @@ impl ClientUpdatesManager {
     }
 }
 
-/// Compares dotted numeric release versions (`compareClientVersions`, `clientVersions.ts`).
-fn parse_numeric_version(raw: &str) -> Option<Vec<u64>> {
-    let base = raw.trim().split('-').next()?;
-    let parts: Option<Vec<u64>> = base.split('.').map(|p| p.parse::<u64>().ok()).collect();
-    parts.filter(|v| !v.is_empty())
-}
-
 fn newer_than_dismissed(release: &str, dismissed: Option<&str>) -> bool {
     let Some(dismissed) = dismissed else {
         return true;
     };
-    if let (Some(a), Some(b)) = (parse_numeric_version(release), parse_numeric_version(dismissed)) {
-        let max_len = a.len().max(b.len());
-        for i in 0..max_len {
-            let av = *a.get(i).unwrap_or(&0);
-            let bv = *b.get(i).unwrap_or(&0);
-            if av != bv {
-                return av > bv;
-            }
-        }
-        return false;
+    if is_comparable_version(release) && is_comparable_version(dismissed) {
+        compare_client_versions(release, dismissed) == Ordering::Greater
+    } else {
+        release != dismissed
     }
-    release != dismissed
-}
-
-/// Extracts the client's own version from whatever the adapter reports (`clientVersionOf` in
-/// `src/main/agents/clientVersions.ts:29-34`): prefers `<client>/<version>` at the start, else
-/// the first dotted version token, returning `None` when none is present.
-fn extract_client_version(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Some(slash) = trimmed.find('/') {
-        let prefix = &trimmed[..slash];
-        if !prefix.is_empty() && !prefix.chars().any(char::is_whitespace) {
-            if let Some(ver) = match_dotted_version_prefix(&trimmed[slash + 1..]) {
-                return Some(ver.to_string());
-            }
-        }
-    }
-    let bytes = trimmed.as_bytes();
-    for i in 0..bytes.len() {
-        if bytes[i].is_ascii_digit() {
-            if let Some(ver) = match_dotted_version_prefix(&trimmed[i..]) {
-                return Some(ver.to_string());
-            }
-        }
-    }
-    None
-}
-
-/// Matches JS `\d+(?:\.\d+)+[\w.+-]*` anchored at the start of `s`.
-fn match_dotted_version_prefix(s: &str) -> Option<&str> {
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        i += 1;
-    }
-    if i == 0 || bytes.get(i) != Some(&b'.') || !bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
-        return None;
-    }
-    i += 2;
-    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.' | b'+' | b'-')) {
-        i += 1;
-    }
-    Some(&s[..i])
 }
 
 #[cfg(test)]
@@ -438,6 +487,7 @@ mod tests {
             checked_at: Some("2026-11-28T00:00:00.000Z".into()),
             published: Some(if behind { "1.1.0" } else { "1.0.0" }.into()),
             command: None,
+            by_hand: None,
             steps: None,
             error: None,
             ran_at: None,
@@ -453,11 +503,13 @@ mod tests {
         assert_eq!(extract_client_version("3000.10.31 / ACP 1").as_deref(), Some("3000.10.31"));
         assert_eq!(extract_client_version("2.1.278").as_deref(), Some("2.1.278"));
         assert_eq!(
-            extract_client_version("sotto/0.155.1 (Windows 10.0.26200; x86_64) unknown (sotto; 1.0)").as_deref(),
+            extract_client_version("sotto/0.155.1 (Windows 10.0.26200; x86_64) unknown (sotto; 1.0)")
+                .as_deref(),
             Some("0.155.1")
         );
         assert_eq!(
-            extract_client_version("codex_cli_rs/0.154.0 (Mac OS 15.1; arm64) iTerm.app/3.5.10").as_deref(),
+            extract_client_version("codex_cli_rs/0.154.0 (Mac OS 15.1; arm64) iTerm.app/3.5.10")
+                .as_deref(),
             Some("0.154.0")
         );
         assert_eq!(extract_client_version("fixture"), None);
@@ -474,27 +526,34 @@ mod tests {
             capabilities: Default::default(),
             error: None,
         };
-        mgr.check(&mut rows, &[&fixture_provider], true, true, "2026-11-28T00:00:00.000Z".into());
+        mgr.check(
+            &mut rows,
+            &[&fixture_provider],
+            true,
+            true,
+            "2026-11-28T00:00:00.000Z".into(),
+        );
         assert!(rows.is_empty());
     }
 
     #[test]
     fn queue_and_cancel_follow_node_refusals_and_restore_prior_state() {
         let mut mgr = ClientUpdatesManager::default();
-        let mut unchecked_row = row("devin", false, false);
-        unchecked_row.published = None;
-        let mut rows = vec![row("codex", false, false), row("claude", true, true), unchecked_row];
+        let mut devin_app_row = row("devin", true, false);
+        devin_app_row.channel = "devin-app".into();
+        let mut rows = vec![row("codex", false, false), row("claude", true, true), devin_app_row];
 
-        // Unchecked provider refusal matches Node wording (both absent and published == None).
+        // Unchecked provider refusal matches Node wording.
         assert_eq!(
             mgr.queue(&["grok".into()], &mut rows),
             Err("Sotto has not checked Grok Build yet. Check again, then update it.".into())
         );
+        // Devin app refusal matches Node wording.
         assert_eq!(
             mgr.queue(&["devin".into()], &mut rows),
-            Err("Sotto has not checked Devin yet. Check again, then update it.".into())
+            Err("Devin updates with the Devin app.".into())
         );
-        // Up-to-date provider refusal matches Node wording when published is known.
+        // Up-to-date provider refusal matches Node wording.
         assert_eq!(
             mgr.queue(&["codex".into()], &mut rows),
             Err("Codex is already at the published version.".into())
@@ -520,8 +579,60 @@ mod tests {
         let mut mgr = ClientUpdatesManager::default();
         let mut rows = vec![row("claude", true, true)];
         mgr.dismiss(&rows, "2026-11-28T01:00:00.000Z".into());
-        assert_eq!(mgr.client_updates_dismissed_at.as_deref(), Some("2026-11-28T01:00:00.000Z"));
+        assert_eq!(
+            mgr.client_updates_dismissed_at.as_deref(),
+            Some("2026-11-28T01:00:00.000Z")
+        );
         mgr.check(&mut rows, &[], true, true, "2026-11-28T02:00:00.000Z".into());
         assert_eq!(mgr.client_updates_dismissed_at, None);
+    }
+
+    #[test]
+    fn slow_check_does_not_clobber_newer_install_or_step_moves() {
+        let mut mgr = ClientUpdatesManager::default();
+        let mut grok = row("grok", true, true);
+        grok.steps = Some(2);
+        let mut rows = vec![grok.clone()];
+
+        // Snapshot before a slow registry check starts.
+        let moves_before = mgr.snapshot_line_moves();
+        let prev_snapshot = rows.clone();
+
+        // Meanwhile the user queues and starts updating Grok, advancing to step 2 and then finishing at 1.1.0.
+        assert_eq!(mgr.queue(&["grok".into()], &mut rows), Ok(vec!["grok".into()]));
+        assert_eq!(mgr.take_next_queued(&mut rows).as_deref(), Some("grok"));
+        assert_eq!(rows[0].step, Some(1));
+        mgr.set_step("grok", &mut rows, 2);
+        assert_eq!(rows[0].step, Some(2));
+
+        let mut installed_row = row("grok", false, false);
+        installed_row.installed = "1.1.0".into();
+        installed_row.published = Some("1.1.0".into());
+        mgr.finish_one(
+            "grok",
+            &mut rows,
+            ClientUpdateFinishOutcome {
+                state: "updated".into(),
+                error: None,
+                step: None,
+                failure: None,
+                printed: None,
+                refreshed_reading: Some(installed_row),
+            },
+            "2026-11-28T03:00:00.000Z".into(),
+        );
+        assert_eq!(rows[0].installed, "1.1.0");
+        assert_eq!(rows[0].state, "updated");
+
+        // Now the stale check from before the install completes with installed=1.0.0; it must NOT overwrite 1.1.0.
+        mgr.apply_checked_readings(
+            &mut rows,
+            vec![grok],
+            &moves_before,
+            &prev_snapshot,
+            false,
+        );
+        assert_eq!(rows[0].installed, "1.1.0");
+        assert_eq!(rows[0].state, "updated");
     }
 }

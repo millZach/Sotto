@@ -1148,6 +1148,107 @@ impl ProviderAdapter for ClaudeAdapter {
         })
     }
 
+    fn client_updated(&self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            if self.shared.status.lock().unwrap().connection != "connected" {
+                return Ok(());
+            }
+            let cwd = self.config.data_directory.to_string_lossy().into_owned();
+            let probe = ClaudeSessionProcess::spawn(
+                &self.config,
+                Arc::clone(&self.shared),
+                None,
+                "metadata".into(),
+                &cwd,
+                "",
+                None,
+                None,
+                false,
+                true,
+                None,
+            )
+            .map_err(|_| {
+                "Claude Code was updated, but Sotto cannot find it now. Threads that are working carry on and nothing was lost. Check the Claude Code install, then connect Claude Code again.".to_string()
+            })?;
+            let init = probe.initialize(self.config.request_timeout_ms).await;
+            probe.shutdown().await;
+            let init = init.map_err(|_| {
+                "Claude Code was updated, but the new version did not answer. Threads that are working carry on and nothing was lost. Connect Claude Code again to try the new version.".to_string()
+            })?;
+            let version = init
+                .get("claude_code_version")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if version.is_empty() {
+                return Err(
+                    "Claude Code was updated, but the new version did not answer. Threads that are working carry on and nothing was lost. Connect Claude Code again to try the new version.".into(),
+                );
+            }
+            let mut models = Vec::new();
+            if let Some(arr) = init.get("models").and_then(Value::as_array) {
+                for entry in arr {
+                    let raw_id = entry
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .unwrap_or("fixture-model");
+                    let display = entry
+                        .get("displayName")
+                        .and_then(Value::as_str)
+                        .unwrap_or(raw_id);
+                    let efforts: Vec<String> = entry
+                        .get("supportedEffortLevels")
+                        .and_then(Value::as_array)
+                        .map(|list| {
+                            list.iter()
+                                .filter_map(|v| v.as_str().map(ToString::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let default_effort = efforts.first().cloned();
+                    models.push(AgentModel {
+                        id: public_provider_entity_id("claude", "model", raw_id),
+                        name: display.to_string(),
+                        provider: "Claude Code".into(),
+                        provider_id: "claude".into(),
+                        ready: true,
+                        default_reasoning_effort: default_effort,
+                        reasoning_efforts: (!efforts.is_empty()).then_some(efforts),
+                        runtime_modes: Some(vec![
+                            "approval-required".into(),
+                            "auto-accept-edits".into(),
+                            "auto".into(),
+                            "full-access".into(),
+                        ]),
+                        provider_modes: None,
+                        supports_images: Some(true),
+                    });
+                }
+            }
+            let mut status_guard = self.shared.status.lock().unwrap();
+            if status_guard.connection != "connected" {
+                return Ok(());
+            }
+            status_guard.version = version;
+            let status = status_guard.clone();
+            drop(status_guard);
+            let models = if !models.is_empty() {
+                *self.shared.models.lock().unwrap() = models.clone();
+                models
+            } else {
+                self.shared.models.lock().unwrap().clone()
+            };
+            self.shared.emit(ProviderEvent::StatusChanged {
+                provider_id: "claude".into(),
+                status,
+                models,
+                client_update: None,
+            });
+            Ok(())
+        })
+    }
+
     fn disconnect(&self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
             let procs: Vec<_> = self.sessions.lock().await.drain().collect();

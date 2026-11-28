@@ -224,6 +224,12 @@ pub trait ProviderAdapter: Send + Sync {
         let label = self.name().to_string();
         Box::pin(async move { Err(format!("{label} has no fork of its own, so nothing was made.")) })
     }
+
+    /// Notifies the adapter that its CLI client binary was updated on disk (ADR-0042),
+    /// letting it refresh its detected version for future threads without stopping running turns.
+    fn client_updated(&self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Stand-in adapter for providers held by an Owl feature gate or inactive during a referee run.

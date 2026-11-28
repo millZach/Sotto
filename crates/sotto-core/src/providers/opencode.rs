@@ -806,6 +806,68 @@ impl ProviderAdapter for OpenCodeAdapter {
         })
     }
 
+    fn client_updated(&self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            if self.shared.status.lock().unwrap().connection != "connected" {
+                return Ok(());
+            }
+            let srv = OpenCodeServerHandle::start(&self.config, Arc::clone(&self.shared))
+                .await
+                .map_err(|_| {
+                    "OpenCode was updated, but Sotto cannot find it now. Threads that are working carry on and nothing was lost. Check the OpenCode install, then connect OpenCode again.".to_string()
+                })?;
+            let info = match srv
+                .http_json("GET", "/api/info", None, self.config.request_timeout_ms)
+                .await
+            {
+                Ok((_, v)) => v,
+                Err(_) => {
+                    srv.shutdown().await;
+                    return Err(
+                        "OpenCode was updated, but the new version did not answer. Threads that are working carry on and nothing was lost. Connect OpenCode again to try the new version.".into(),
+                    );
+                }
+            };
+            let version = info
+                .get("version")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let mut guard = self.server.lock().await;
+            if self.shared.status.lock().unwrap().connection != "connected" {
+                drop(guard);
+                srv.shutdown().await;
+                return Ok(());
+            }
+            let previous = guard.replace(srv);
+            drop(guard);
+            if let Some(old) = previous {
+                old.shutdown().await;
+            }
+            let mut status_guard = self.shared.status.lock().unwrap();
+            if status_guard.connection != "connected" {
+                return Ok(());
+            }
+            if let Some(ref v) = version {
+                status_guard.version = v.clone();
+                if let Some(upd) = self.shared.client_update.lock().unwrap().as_mut() {
+                    upd.installed = v.clone();
+                }
+            }
+            let status = status_guard.clone();
+            drop(status_guard);
+            let models = self.shared.models.lock().unwrap().clone();
+            self.shared.emit(ProviderEvent::StatusChanged {
+                provider_id: "opencode".into(),
+                status,
+                models,
+                client_update: None,
+            });
+            Ok(())
+        })
+    }
+
     fn disconnect(&self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
             if let Some(srv) = self.server.lock().await.take() {

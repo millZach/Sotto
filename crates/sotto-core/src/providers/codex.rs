@@ -1208,6 +1208,140 @@ impl ProviderAdapter for CodexAdapter {
         })
     }
 
+    fn client_updated(&self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            if self.shared.status.lock().unwrap().connection != "connected" {
+                return Ok(());
+            }
+            let proc = RpcProcess::spawn(&self.config, Arc::clone(&self.shared), None).map_err(|_| {
+                "Codex was updated, but Sotto cannot find it now. Threads that are working carry on and nothing was lost. Check the Codex install, then connect Codex again.".to_string()
+            })?;
+            let init = match proc.initialize(self.config.request_timeout_ms).await {
+                Ok(v) => v,
+                Err(_) => {
+                    proc.shutdown().await;
+                    return Err(
+                        "Codex was updated, but the new version did not start. Threads that are working carry on and nothing was lost. Connect Codex again to try the new version.".into(),
+                    );
+                }
+            };
+            let version = init
+                .get("userAgent")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let mut refreshed_models = Vec::new();
+            let mut cursor: Option<String> = None;
+            let mut catalog_ok = true;
+            loop {
+                let params = match &cursor {
+                    Some(c) => json!({ "cursor": c }),
+                    None => json!({}),
+                };
+                let Ok(page) = proc
+                    .call("model/list", params, self.config.request_timeout_ms)
+                    .await
+                else {
+                    catalog_ok = false;
+                    break;
+                };
+                if let Some(arr) = page.get("data").and_then(Value::as_array) {
+                    for entry in arr {
+                        let raw_model = entry
+                            .get("model")
+                            .or_else(|| entry.get("id"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("codex-default");
+                        let display_name = entry
+                            .get("displayName")
+                            .and_then(Value::as_str)
+                            .unwrap_or(raw_model);
+                        let default_effort = entry
+                            .get("defaultReasoningEffort")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string);
+                        let efforts: Vec<String> = entry
+                            .get("supportedReasoningEfforts")
+                            .and_then(Value::as_array)
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(|e| {
+                                        e.get("reasoningEffort")
+                                            .and_then(Value::as_str)
+                                            .map(ToString::to_string)
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        refreshed_models.push(AgentModel {
+                            id: public_provider_entity_id("codex", "model", raw_model),
+                            name: display_name.to_string(),
+                            provider: "Codex".into(),
+                            provider_id: "codex".into(),
+                            ready: true,
+                            default_reasoning_effort: default_effort,
+                            reasoning_efforts: (!efforts.is_empty())
+                                .then(|| super::order_reasoning_efforts(&efforts)),
+                            runtime_modes: Some(vec![
+                                "approval-required".into(),
+                                "auto-accept-edits".into(),
+                                "auto".into(),
+                                "full-access".into(),
+                            ]),
+                            provider_modes: None,
+                            supports_images: Some(true),
+                        });
+                    }
+                }
+                cursor = page
+                    .get("nextCursor")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            let mut guard = self.control_proc.lock().await;
+            if self.shared.status.lock().unwrap().connection != "connected" {
+                drop(guard);
+                proc.shutdown().await;
+                return Ok(());
+            }
+            let previous = guard.replace(proc);
+            drop(guard);
+            if let Some(old) = previous {
+                old.shutdown().await;
+            }
+            let mut status_guard = self.shared.status.lock().unwrap();
+            if status_guard.connection != "connected" {
+                return Ok(());
+            }
+            if let Some(ref v) = version {
+                status_guard.version = v.clone();
+                if let Some(upd) = self.shared.client_update.lock().unwrap().as_mut() {
+                    upd.installed = v.strip_prefix("codex/").unwrap_or(v).to_string();
+                }
+            }
+            let status = status_guard.clone();
+            drop(status_guard);
+            let models = if catalog_ok && !refreshed_models.is_empty() {
+                *self.shared.models.lock().unwrap() = refreshed_models.clone();
+                refreshed_models
+            } else {
+                self.shared.models.lock().unwrap().clone()
+            };
+            self.shared.emit(ProviderEvent::StatusChanged {
+                provider_id: "codex".into(),
+                status,
+                models,
+                client_update: None,
+            });
+            Ok(())
+        })
+    }
+
     fn disconnect(&self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
             if let Some(proc) = self.control_proc.lock().await.take() {

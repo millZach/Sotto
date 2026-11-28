@@ -1258,10 +1258,22 @@ enum ActorMessage {
         full_text: String,
         reply: oneshot::Sender<()>,
     },
+    ClientUpdatesCheckDone {
+        fresh: bool,
+        moves_before: HashMap<String, u64>,
+        previous_snapshot: Vec<ClientUpdateRow>,
+        readings: Vec<ClientUpdateRow>,
+        reply: Option<(ClientContext, oneshot::Sender<Result<Value, CoordinatorError>>)>,
+    },
+    ClientUpdateStep {
+        provider: String,
+        step: u32,
+    },
     ClientUpdateFinished {
         provider: String,
-        ok: bool,
-        detail: Option<String>,
+        outcome: Box<crate::client_updates::ClientUpdateFinishOutcome>,
+        notice: Option<String>,
+        provider_status: Option<(AgentProviderStatus, Vec<AgentModel>)>,
     },
     GetRunningThreadsCount {
         reply: oneshot::Sender<usize>,
@@ -1532,6 +1544,25 @@ impl CoordinatorHandle {
         credentials_secure: bool,
         providers: BTreeMap<String, Arc<dyn ProviderAdapter>>,
     ) -> Result<Self, String> {
+        let provider_clients = Arc::new(
+            crate::provider_clients::ProviderClients::system_for_data_dir(data_directory.clone()),
+        );
+        Self::spawn_with_provider_clients(
+            data_directory,
+            host_id,
+            credentials_secure,
+            providers,
+            provider_clients,
+        )
+    }
+
+    pub fn spawn_with_provider_clients(
+        data_directory: PathBuf,
+        host_id: String,
+        credentials_secure: bool,
+        providers: BTreeMap<String, Arc<dyn ProviderAdapter>>,
+        provider_clients: Arc<crate::provider_clients::ProviderClients>,
+    ) -> Result<Self, String> {
         let threads_store = ThreadStore::open(&data_directory.join("threads.sqlite"))
             .map_err(|e| format!("Could not open threads.sqlite: {e}"))?;
         let persisted = load_persisted_workspace(&data_directory)?;
@@ -1557,6 +1588,7 @@ impl CoordinatorHandle {
             persisted,
             thread_bindings,
             full_providers,
+            provider_clients,
             provider_tx,
             tx.clone(),
             broadcast_tx.clone(),
@@ -2275,6 +2307,8 @@ struct CoordinatorActor {
     models_revision: u64,
     client_updates: Vec<ClientUpdateRow>,
     client_updates_mgr: crate::client_updates::ClientUpdatesManager,
+    client_checks_in_flight: usize,
+    provider_clients: Arc<crate::provider_clients::ProviderClients>,
     notice: String,
     error: Option<String>,
     global_lane_busy: bool,
@@ -2332,19 +2366,16 @@ impl CoordinatorActor {
         persisted: LoadedWorkspace,
         thread_bindings: HashMap<String, ThreadBindingRecord>,
         providers: BTreeMap<String, Arc<dyn ProviderAdapter>>,
+        provider_clients: Arc<crate::provider_clients::ProviderClients>,
         provider_events_tx: mpsc::UnboundedSender<ProviderEvent>,
         self_tx: mpsc::UnboundedSender<ActorMessage>,
         broadcast_tx: broadcast::Sender<CoordinatorBroadcast>,
     ) -> Self {
         let mut provider_statuses = BTreeMap::new();
         let mut models = Vec::new();
-        let mut client_updates = Vec::new();
         for (id, adapter) in &providers {
             provider_statuses.insert(id.clone(), adapter.status());
             models.extend(adapter.models());
-            if let Some(upd) = adapter.client_update() {
-                client_updates.push(upd);
-            }
         }
 
         // Read as Node reads it: a queue this build cannot read is set aside, and an item a stop interrupted mid-send is
@@ -2480,8 +2511,10 @@ impl CoordinatorActor {
             provider_statuses,
             models,
             models_revision: 1,
-            client_updates,
+            client_updates: Vec::new(),
             client_updates_mgr: crate::client_updates::ClientUpdatesManager::default(),
+            client_checks_in_flight: 0,
+            provider_clients,
             notice: String::new(),
             error: None,
             global_lane_busy: false,
@@ -2633,9 +2666,15 @@ impl CoordinatorActor {
         for msg in deferred_messages {
             self.handle_actor_message(msg);
         }
+        if self.configuration.check_client_updates {
+            self.spawn_client_updates_check(false, None);
+        }
 
         let mut flush_tick = tokio::time::interval(Duration::from_millis(PUBLISH_COALESCE_MS));
         flush_tick.tick().await;
+        // Hourly background client update check (`CLIENT_CHECK_INTERVAL_MS`, ADR-0042).
+        let mut client_check_tick = tokio::time::interval(Duration::from_secs(60 * 60));
+        client_check_tick.tick().await;
 
         loop {
             tokio::select! {
@@ -2663,6 +2702,14 @@ impl CoordinatorActor {
                         self.save_workspace();
                     }
                     self.flush_dirty();
+                }
+                _ = client_check_tick.tick() => {
+                    if self.configuration.check_client_updates
+                        && self.client_checks_in_flight == 0
+                        && !self.client_updates_mgr.is_updating()
+                    {
+                        self.spawn_client_updates_check(false, None);
+                    }
                 }
             }
         }
@@ -2751,9 +2798,76 @@ impl CoordinatorActor {
                 }
                 let _ = reply.send(());
             }
-            ActorMessage::ClientUpdateFinished { provider, ok, detail } => {
+            ActorMessage::ClientUpdatesCheckDone {
+                fresh,
+                moves_before,
+                previous_snapshot,
+                readings,
+                reply,
+            } => {
+                self.client_checks_in_flight = self.client_checks_in_flight.saturating_sub(1);
+                if self.configuration.check_client_updates {
+                    self.client_updates_mgr.apply_checked_readings(
+                        &mut self.client_updates,
+                        readings,
+                        &moves_before,
+                        &previous_snapshot,
+                        fresh,
+                    );
+                } else {
+                    self.client_updates.clear();
+                }
+                self.shell_dirty = true;
+                if let Some((client, tx)) = reply {
+                    self.error = None;
+                    self.flush_dirty();
+                    let _ = tx.send(Ok(self.build_shell(client.may_answer)));
+                } else {
+                    self.flush_dirty();
+                }
+            }
+            ActorMessage::ClientUpdateStep { provider, step } => {
                 self.client_updates_mgr
-                    .finish_one(&provider, &mut self.client_updates, ok, detail, now_iso());
+                    .set_step(&provider, &mut self.client_updates, step);
+                self.shell_dirty = true;
+                self.flush_dirty();
+            }
+            ActorMessage::ClientUpdateFinished {
+                provider,
+                outcome,
+                notice,
+                provider_status,
+            } => {
+                if let Some((status, models)) = provider_status {
+                    // Never overwrite a provider that disconnected while the post-install check ran.
+                    let currently_connected = self
+                        .provider_statuses
+                        .get(&provider)
+                        .is_some_and(|s| s.connection == "connected");
+                    if currently_connected || status.connection != "connected" {
+                        self.provider_statuses.insert(provider.clone(), status);
+                        let mut next_models: Vec<AgentModel> = self
+                            .models
+                            .iter()
+                            .filter(|m| m.provider_id != provider)
+                            .cloned()
+                            .collect();
+                        next_models.extend(models);
+                        if next_models != self.models {
+                            self.models = next_models;
+                            self.models_revision += 1;
+                        }
+                    }
+                }
+                self.client_updates_mgr.finish_one(
+                    &provider,
+                    &mut self.client_updates,
+                    *outcome,
+                    now_iso(),
+                );
+                if let Some(msg) = notice {
+                    self.notice = msg;
+                }
                 self.shell_dirty = true;
                 self.pump_client_updates();
                 self.flush_dirty();
@@ -3337,7 +3451,8 @@ impl CoordinatorActor {
             Some("snooze-thread" | "dismiss-failures" | "observe-threads" | "queue-followup" | "edit-followup" | "remove-followup"
                 | "reorder-followups" | "resume-followups" | "save-thread-draft"
                 | "babysit-pull-request" | "stop-babysitting" | "cancel-restart"
-                | "stop-detached-run" | "refresh-thread-skills" | "regenerate-thread-title")
+                | "stop-detached-run" | "refresh-thread-skills" | "regenerate-thread-title"
+                | "check-client-updates" | "dismiss-client-updates" | "queue-client-updates" | "cancel-client-updates")
         ) {
             let PendingCommand { client, command, reply, .. } = pending;
             let outcome = match validate_remote_command(&command, client.may_answer) {
@@ -3368,6 +3483,22 @@ impl CoordinatorActor {
                 }
                 Ok("regenerate-thread-title") => {
                     self.cmd_regenerate_thread_title(client, &command, reply);
+                    return;
+                }
+                Ok("check-client-updates") => {
+                    self.cmd_check_client_updates(client, &command, reply);
+                    return;
+                }
+                Ok("dismiss-client-updates") => {
+                    self.cmd_dismiss_client_updates(client, &command, reply);
+                    return;
+                }
+                Ok("queue-client-updates") => {
+                    self.cmd_queue_client_updates(client, &command, reply);
+                    return;
+                }
+                Ok("cancel-client-updates") => {
+                    self.cmd_cancel_client_updates(client, &command, reply);
                     return;
                 }
                 Ok(kind) => self.cmd_change_followups(kind, &command).map(|()| None),
@@ -3570,10 +3701,6 @@ impl CoordinatorActor {
             "cancel-draft" => self.cmd_cancel_draft(lane, client, &command, selected_thread_id, reply),
             "send" => self.cmd_send(lane, client, &command, decision_id, selected_thread_id, reply),
             "start-thread-session" => self.cmd_start_thread_session(lane, client, &command, reply),
-            "check-client-updates" => self.cmd_check_client_updates(lane, client, &command, reply),
-            "dismiss-client-updates" => self.cmd_dismiss_client_updates(lane, client, &command, reply),
-            "queue-client-updates" => self.cmd_queue_client_updates(lane, client, &command, reply),
-            "cancel-client-updates" => self.cmd_cancel_client_updates(lane, client, &command, reply),
             "create-owlet" => self.cmd_create_owlet(lane, client, &command, reply),
             "set-owlet" => self.cmd_set_owlet(lane, client, &command, reply),
             "continue-agent" => self.cmd_continue_agent(lane, client, &command, reply),
@@ -4464,6 +4591,12 @@ impl CoordinatorActor {
                     }
                 }
                 self.rebuild_catalog();
+                if connected_name.is_some()
+                    && self.configuration.check_client_updates
+                    && !self.client_updates_mgr.is_updating()
+                {
+                    self.spawn_client_updates_check(false, None);
+                }
                 if explicit {
                     if let Some(err) = first_error {
                         self.error = Some(err.clone());
@@ -8471,76 +8604,109 @@ impl CoordinatorActor {
         });
     }
 
+    /// Spawns a non-blocking, unlaned check of all connected provider clients in parallel.
+    fn spawn_client_updates_check(
+        &mut self,
+        fresh: bool,
+        reply: Option<(ClientContext, oneshot::Sender<Result<Value, CoordinatorError>>)>,
+    ) {
+        let targets: Vec<(String, String)> = self
+            .provider_statuses
+            .values()
+            .filter(|p| p.connection == "connected")
+            .filter_map(|p| {
+                crate::provider_clients::extract_client_version(&p.version)
+                    .map(|installed| (p.id.clone(), installed))
+            })
+            .collect();
+        let moves_before = self.client_updates_mgr.snapshot_line_moves();
+        let previous_snapshot = self.client_updates.clone();
+        let provider_clients = Arc::clone(&self.provider_clients);
+        let self_tx = self.self_tx.clone();
+        self.client_checks_in_flight += 1;
+        tokio::spawn(async move {
+            let mut set = tokio::task::JoinSet::new();
+            for (idx, (provider_id, installed)) in targets.into_iter().enumerate() {
+                let pc = Arc::clone(&provider_clients);
+                set.spawn(async move {
+                    let row = pc.check(&provider_id, &installed, fresh).await;
+                    (idx, row)
+                });
+            }
+            let mut ordered: Vec<(usize, ClientUpdateRow)> = Vec::new();
+            while let Some(joined) = set.join_next().await {
+                if let Ok(item) = joined {
+                    ordered.push(item);
+                }
+            }
+            ordered.sort_by_key(|(idx, _)| *idx);
+            let readings = ordered.into_iter().map(|(_, row)| row).collect();
+            let _ = self_tx.send(ActorMessage::ClientUpdatesCheckDone {
+                fresh,
+                moves_before,
+                previous_snapshot,
+                readings,
+                reply,
+            });
+        });
+    }
+
     /// `check-client-updates` (`control.ts:4763`, `clientUpdates.ts:162-230`).
     fn cmd_check_client_updates(
         &mut self,
-        lane: Option<String>,
         client: ClientContext,
         command: &Map<String, Value>,
         reply: oneshot::Sender<Result<Value, CoordinatorError>>,
     ) {
         if !crate::remote_commands::valid_no_arg_command_shape(command, "check-client-updates") {
-            return self.finish_sync_command(
-                lane,
-                &client,
-                Err(CoordinatorError::invalid(HostErrorCode::InvalidRequest.default_message())),
-                reply,
-            );
+            let _ = reply.send(Err(CoordinatorError::invalid(
+                HostErrorCode::InvalidRequest.default_message(),
+            )));
+            return;
         }
-        let connected: Vec<&AgentProviderStatus> = self
-            .provider_statuses
-            .values()
-            .filter(|p| p.connection == "connected")
-            .collect();
-        self.client_updates_mgr.check(
-            &mut self.client_updates,
-            &connected,
-            true,
-            self.configuration.check_client_updates,
-            now_iso(),
-        );
-        self.error = None;
-        self.shell_dirty = true;
-        self.finish_sync_command(lane, &client, Ok(()), reply);
+        if !self.configuration.check_client_updates {
+            self.client_updates.clear();
+            self.error = None;
+            self.shell_dirty = true;
+            self.flush_dirty();
+            let _ = reply.send(Ok(self.build_shell(client.may_answer)));
+            return;
+        }
+        self.spawn_client_updates_check(true, Some((client, reply)));
     }
 
     /// `dismiss-client-updates` (`control.ts:4768`, `clientUpdates.ts:147-150`).
     fn cmd_dismiss_client_updates(
         &mut self,
-        lane: Option<String>,
         client: ClientContext,
         command: &Map<String, Value>,
         reply: oneshot::Sender<Result<Value, CoordinatorError>>,
     ) {
         if !crate::remote_commands::valid_no_arg_command_shape(command, "dismiss-client-updates") {
-            return self.finish_sync_command(
-                lane,
-                &client,
-                Err(CoordinatorError::invalid(HostErrorCode::InvalidRequest.default_message())),
-                reply,
-            );
+            let _ = reply.send(Err(CoordinatorError::invalid(
+                HostErrorCode::InvalidRequest.default_message(),
+            )));
+            return;
         }
         self.client_updates_mgr.dismiss(&self.client_updates, now_iso());
         self.error = None;
         self.shell_dirty = true;
-        self.finish_sync_command(lane, &client, Ok(()), reply);
+        self.flush_dirty();
+        let _ = reply.send(Ok(self.build_shell(client.may_answer)));
     }
 
     /// `queue-client-updates` (`control.ts:4766`, `clientUpdates.ts:290-307`).
     fn cmd_queue_client_updates(
         &mut self,
-        lane: Option<String>,
         client: ClientContext,
         command: &Map<String, Value>,
         reply: oneshot::Sender<Result<Value, CoordinatorError>>,
     ) {
         if !crate::remote_commands::valid_client_updates_providers_shape(command, "queue-client-updates") {
-            return self.finish_sync_command(
-                lane,
-                &client,
-                Err(CoordinatorError::invalid(HostErrorCode::InvalidRequest.default_message())),
-                reply,
-            );
+            let _ = reply.send(Err(CoordinatorError::invalid(
+                HostErrorCode::InvalidRequest.default_message(),
+            )));
+            return;
         }
         let providers: Vec<String> = command
             .get("providers")
@@ -8552,31 +8718,28 @@ impl CoordinatorActor {
             Ok(_) => {
                 self.shell_dirty = true;
                 self.pump_client_updates();
-                self.finish_sync_command(lane, &client, Ok(()), reply);
             }
             Err(words) => {
                 self.error = Some(words);
                 self.shell_dirty = true;
-                self.finish_sync_command(lane, &client, Ok(()), reply);
             }
         }
+        self.flush_dirty();
+        let _ = reply.send(Ok(self.build_shell(client.may_answer)));
     }
 
     /// `cancel-client-updates` (`control.ts:4767`, `clientUpdates.ts:309-331`).
     fn cmd_cancel_client_updates(
         &mut self,
-        lane: Option<String>,
         client: ClientContext,
         command: &Map<String, Value>,
         reply: oneshot::Sender<Result<Value, CoordinatorError>>,
     ) {
         if !crate::remote_commands::valid_client_updates_providers_shape(command, "cancel-client-updates") {
-            return self.finish_sync_command(
-                lane,
-                &client,
-                Err(CoordinatorError::invalid(HostErrorCode::InvalidRequest.default_message())),
-                reply,
-            );
+            let _ = reply.send(Err(CoordinatorError::invalid(
+                HostErrorCode::InvalidRequest.default_message(),
+            )));
+            return;
         }
         let providers: Vec<String> = command
             .get("providers")
@@ -8587,33 +8750,137 @@ impl CoordinatorActor {
         match self.client_updates_mgr.cancel(&providers, &mut self.client_updates) {
             Ok(()) => {
                 self.shell_dirty = true;
-                self.finish_sync_command(lane, &client, Ok(()), reply);
             }
             Err(words) => {
                 self.error = Some(words);
                 self.shell_dirty = true;
-                self.finish_sync_command(lane, &client, Ok(()), reply);
             }
         }
+        self.flush_dirty();
+        let _ = reply.send(Ok(self.build_shell(client.may_answer)));
     }
 
-    /// Drains queued client updates one at a time so no row stays stuck in `"queued"`.
+    /// Drains queued client updates one at a time via `ProviderClients::install` (`runClientLine` /
+    /// `updateOneClient`, `clientUpdates.ts:337-431`).
     fn pump_client_updates(&mut self) {
         let Some(provider) = self.client_updates_mgr.take_next_queued(&mut self.client_updates) else {
             return;
         };
         self.shell_dirty = true;
+        let record = self
+            .client_updates
+            .iter()
+            .find(|r| r.id == provider)
+            .cloned();
+        let before_installed = record
+            .as_ref()
+            .map(|r| r.installed.clone())
+            .unwrap_or_default();
+        let target_version = record
+            .as_ref()
+            .filter(|r| r.behind)
+            .and_then(|r| r.published.clone());
+        let total_steps = record.as_ref().and_then(|r| r.steps).unwrap_or(1);
+        let provider_clients = Arc::clone(&self.provider_clients);
+        let adapter = self.providers.get(&provider).cloned();
         let self_tx = self.self_tx.clone();
         let label = provider_label(&provider).to_string();
         tokio::spawn(async move {
-            // Headless Rust host does not run package-manager installers yet; settle cleanly instead of stranding.
-            let detail = format!(
-                "{label} did not update. Your installed version is unchanged, and your threads kept working."
-            );
+            let step_tx = self_tx.clone();
+            let step_provider = provider.clone();
+            let result = provider_clients
+                .install(&provider, target_version.as_deref(), |step| {
+                    if step > 1 {
+                        let _ = step_tx.send(ActorMessage::ClientUpdateStep {
+                            provider: step_provider.clone(),
+                            step,
+                        });
+                    }
+                })
+                .await;
+            if !result.ok {
+                let _ = self_tx.send(ActorMessage::ClientUpdateFinished {
+                    provider,
+                    outcome: Box::new(crate::client_updates::ClientUpdateFinishOutcome {
+                        state: "failed".into(),
+                        error: result.detail,
+                        step: result.step.filter(|_| total_steps > 1),
+                        failure: result.failure,
+                        printed: result.printed,
+                        refreshed_reading: None,
+                    }),
+                    notice: None,
+                    provider_status: None,
+                });
+                return;
+            }
+            let handoff = if let Some(ref ad) = adapter {
+                match ad.client_updated().await {
+                    Ok(()) => None,
+                    Err(msg) => Some(if msg.trim().is_empty() {
+                        format!(
+                            "{label} was updated, but Sotto could not move to the new version. Threads that are working carry on and nothing was lost. Connect {label} again to try the new version."
+                        )
+                    } else {
+                        msg
+                    }),
+                }
+            } else {
+                None
+            };
+            let provider_status = adapter.as_ref().map(|ad| (ad.status(), ad.models()));
+            let connected = provider_status
+                .as_ref()
+                .is_some_and(|(s, _)| s.connection == "connected");
+            if !connected {
+                let _ = self_tx.send(ActorMessage::ClientUpdateFinished {
+                    provider,
+                    outcome: Box::new(crate::client_updates::ClientUpdateFinishOutcome {
+                        state: "idle".into(),
+                        error: None,
+                        step: None,
+                        failure: None,
+                        printed: None,
+                        refreshed_reading: None,
+                    }),
+                    notice: Some(format!(
+                        "The installer finished. Connect {label} to see the version it runs now."
+                    )),
+                    provider_status,
+                });
+                return;
+            }
+            let running = provider_status
+                .as_ref()
+                .and_then(|(s, _)| crate::provider_clients::extract_client_version(&s.version));
+            let refreshed_reading = if let Some(ref ver) = running {
+                Some(provider_clients.check(&provider, ver, false).await)
+            } else {
+                None
+            };
+            // Re-read status right before reporting so a disconnect during `check()` is never overwritten.
+            let latest_provider_status = adapter.as_ref().map(|ad| (ad.status(), ad.models()));
+            let moved = running
+                .as_deref()
+                .is_some_and(|ver| !before_installed.is_empty() && ver != before_installed);
+            let state = if moved { "updated" } else { "unchanged" };
+            let notice = if moved && handoff.is_none() {
+                Some(format!("{label} updated."))
+            } else {
+                None
+            };
             let _ = self_tx.send(ActorMessage::ClientUpdateFinished {
                 provider,
-                ok: false,
-                detail: Some(detail),
+                outcome: Box::new(crate::client_updates::ClientUpdateFinishOutcome {
+                    state: state.into(),
+                    error: handoff,
+                    step: None,
+                    failure: None,
+                    printed: None,
+                    refreshed_reading,
+                }),
+                notice,
+                provider_status: latest_provider_status,
             });
         });
     }
@@ -10758,16 +11025,12 @@ impl CoordinatorActor {
                 provider_id,
                 status,
                 models,
-                client_update,
+                client_update: _,
             } => {
                 self.provider_statuses.insert(provider_id.clone(), status);
                 self.models.retain(|m| m.provider_id != provider_id);
                 self.models.extend(models);
                 self.models_revision += 1;
-                if let Some(upd) = client_update {
-                    self.client_updates_mgr
-                        .merge_provider_row(&mut self.client_updates, upd);
-                }
                 self.shell_dirty = true;
                 // A queue waiting on its thread's provider goes once the provider connects.
                 self.pump_followups();
@@ -11113,19 +11376,19 @@ impl CoordinatorActor {
 
     fn rebuild_catalog(&mut self) {
         self.models.clear();
-        let mut active_ids = HashSet::new();
         for adapter in self.providers.values() {
             if !adapter.is_held() {
                 self.models.extend(adapter.models());
-                if let Some(upd) = adapter.client_update() {
-                    active_ids.insert(upd.id.clone());
-                    self.client_updates_mgr
-                        .merge_provider_row(&mut self.client_updates, upd);
-                }
             }
         }
-        self.client_updates
-            .retain(|u| active_ids.contains(&u.id) || u.state != "idle");
+        // Keep checked rows for connected providers and any non-idle outcome for disconnected providers.
+        self.client_updates.retain(|u| {
+            u.state != "idle"
+                || self
+                    .provider_statuses
+                    .get(&u.id)
+                    .is_some_and(|s| s.connection == "connected")
+        });
         self.models_revision += 1;
     }
 
@@ -12424,10 +12687,60 @@ mod tests {
     }
 
     /// A project and a thread made on a Rust host, for the commands that organize them.
+    struct OfflineClientUpdatesBackend;
+
+    impl crate::provider_clients::ClientUpdatesBackend for OfflineClientUpdatesBackend {
+        fn fetch_text(&self, _url: &str, _accept: &str, _max_bytes: usize) -> crate::provider::BoxFuture<'_, Option<String>> {
+            Box::pin(async { None })
+        }
+        fn run_process(
+            &self,
+            _req: crate::provider_clients::ProcessRunRequest,
+        ) -> crate::provider::BoxFuture<'_, crate::provider_clients::ProcessRunResult> {
+            Box::pin(async {
+                crate::provider_clients::ProcessRunResult {
+                    ok: false,
+                    detail: Some("offline test backend".into()),
+                    printed: None,
+                    stdout: None,
+                }
+            })
+        }
+        fn locate_client(&self, _provider: &str) -> crate::provider::BoxFuture<'_, Option<PathBuf>> {
+            Box::pin(async { None })
+        }
+        fn locate_node(&self) -> crate::provider::BoxFuture<'_, Option<PathBuf>> {
+            Box::pin(async { None })
+        }
+        fn locate_npm_cli(&self) -> crate::provider::BoxFuture<'_, Option<PathBuf>> {
+            Box::pin(async { None })
+        }
+        fn locate_mise_binary(&self) -> crate::provider::BoxFuture<'_, Option<PathBuf>> {
+            Box::pin(async { None })
+        }
+        fn mise_supports_release_age(&self, _mise: &Path) -> crate::provider::BoxFuture<'_, bool> {
+            Box::pin(async { false })
+        }
+    }
+
     async fn organized_workspace(dir: &Path) -> (CoordinatorHandle, ClientContext, String, String) {
         let project_dir = dir.join("project");
         std::fs::create_dir_all(&project_dir).unwrap();
-        let coord = CoordinatorHandle::spawn(dir.to_path_buf(), "00000000-0000-4000-8000-000000000001".into(), false, mock_providers()).unwrap();
+        let clients = Arc::new(crate::provider_clients::ProviderClients::with_backend(
+            Arc::new(OfflineClientUpdatesBackend),
+            HashMap::new(),
+            None,
+            false,
+            dir.join("managed"),
+        ));
+        let coord = CoordinatorHandle::spawn_with_provider_clients(
+            dir.to_path_buf(),
+            "00000000-0000-4000-8000-000000000001".into(),
+            false,
+            mock_providers(),
+            clients,
+        )
+        .unwrap();
         let client = ClientContext { client_id: "c1".into(), user: "Test Desktop".into(), may_answer: true };
         let shell = coord.run_command(client.clone(), json!({ "type": "create-project", "provider": "codex", "title": "Organized",
             "path": project_dir.to_string_lossy(), "useExisting": true }).as_object().unwrap().clone()).await.unwrap();
@@ -15870,7 +16183,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             q_codex["error"].as_str(),
-            Some("Sotto has not checked Codex yet. Check again, then update it.")
+            Some("Codex is already at the published version.")
         );
         let c_grok = coord
             .run_command(client.clone(), obj(json!({ "type": "cancel-client-updates", "providers": ["grok"] })))
@@ -16999,6 +17312,411 @@ mod tests {
             Some("Codex did not confirm the copy, so Sotto made no thread for it. It may have kept one, which Sotto leaves alone. Nothing in “Origin” changed. Try again.")
         );
         assert_eq!(coord.shell(true).await.unwrap()["error"], Value::Null, "L7: unconfirmed fork refusal must stay private");
+
+        coord.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn client_updates_end_to_end_check_queue_cancel_and_outcomes() {
+        use crate::provider_clients::{
+            ClientUpdatesBackend, ProcessRunRequest, ProcessRunResult, ProviderClients,
+        };
+        use tokio::sync::Notify;
+
+        struct VersionedAdapter {
+            inner: MockProviderAdapter,
+            version: std::sync::Mutex<String>,
+            next_version: std::sync::Mutex<Option<String>>,
+        }
+
+        impl VersionedAdapter {
+            fn new(id: &str, version: &str) -> Self {
+                Self {
+                    inner: MockProviderAdapter::new(id),
+                    version: std::sync::Mutex::new(version.into()),
+                    next_version: std::sync::Mutex::new(None),
+                }
+            }
+            fn set_next_version(&self, v: Option<&str>) {
+                *self.next_version.lock().unwrap() = v.map(ToString::to_string);
+            }
+        }
+
+        impl ProviderAdapter for VersionedAdapter {
+            fn id(&self) -> &str { self.inner.id() }
+            fn name(&self) -> &str { self.inner.name() }
+            fn status(&self) -> AgentProviderStatus {
+                let mut s = self.inner.status();
+                s.version = self.version.lock().unwrap().clone();
+                s
+            }
+            fn models(&self) -> Vec<AgentModel> { self.inner.models() }
+            fn connect(&self, events: mpsc::UnboundedSender<ProviderEvent>) -> crate::provider::BoxFuture<'_, Result<(), String>> {
+                let id = self.inner.id().to_string();
+                let models = self.inner.models();
+                let (inner_tx, _inner_rx) = mpsc::unbounded_channel();
+                Box::pin(async move {
+                    self.inner.connect(inner_tx).await?;
+                    let status = self.status();
+                    let _ = events.send(ProviderEvent::StatusChanged {
+                        provider_id: id,
+                        status,
+                        models,
+                        client_update: None,
+                    });
+                    Ok(())
+                })
+            }
+            fn disconnect(&self) -> crate::provider::BoxFuture<'_, Result<(), String>> {
+                self.inner.disconnect()
+            }
+            fn client_updated(&self) -> crate::provider::BoxFuture<'_, Result<(), String>> {
+                Box::pin(async move {
+                    if let Some(next) = self.next_version.lock().unwrap().take() {
+                        *self.version.lock().unwrap() = next;
+                    }
+                    Ok(())
+                })
+            }
+            fn create_thread(
+                &self,
+                thread_id: String,
+                cwd: String,
+                model_id: Option<String>,
+                runtime_mode: Option<String>,
+                reasoning_effort: Option<String>,
+            ) -> crate::provider::BoxFuture<'_, Result<(), String>> {
+                self.inner.create_thread(thread_id, cwd, model_id, runtime_mode, reasoning_effort)
+            }
+            fn send_message(&self, req: crate::provider::SendMessageRequest) -> crate::provider::BoxFuture<'_, Result<crate::provider::SendMessageAck, String>> {
+                self.inner.send_message(req)
+            }
+            fn interrupt(&self, thread_id: String) -> crate::provider::BoxFuture<'_, Result<(), String>> {
+                self.inner.interrupt(thread_id)
+            }
+            fn answer_request(&self, input: crate::provider::AnswerRequestInput) -> crate::provider::BoxFuture<'_, Result<(), String>> {
+                self.inner.answer_request(input)
+            }
+            fn compact(&self, thread_id: String) -> crate::provider::BoxFuture<'_, Result<(), String>> {
+                self.inner.compact(thread_id)
+            }
+        }
+
+        struct ScriptedBackend {
+            grok_bin: PathBuf,
+            claude_bin: PathBuf,
+            codex_bin: PathBuf,
+            mise_bin: PathBuf,
+            node_bin: PathBuf,
+            npm_cli: PathBuf,
+            grok_pkg_root: PathBuf,
+            step1_entered: Arc<Notify>,
+            release_step1: Arc<Notify>,
+            codex_other_build: std::sync::atomic::AtomicBool,
+        }
+
+        impl ClientUpdatesBackend for ScriptedBackend {
+            fn fetch_text(&self, url: &str, _accept: &str, _max_bytes: usize) -> crate::provider::BoxFuture<'_, Option<String>> {
+                let url = url.to_string();
+                Box::pin(async move {
+                    if url.contains("xai-official") {
+                        Some(r#"{"version":"1.2.0"}"#.into())
+                    } else if url.contains("claude-code") {
+                        Some(r#"{"version":"2.5.0"}"#.into())
+                    } else if url.contains("openai") {
+                        Some(r#"{"version":"0.160.0"}"#.into())
+                    } else {
+                        None
+                    }
+                })
+            }
+            fn run_process(&self, req: ProcessRunRequest) -> crate::provider::BoxFuture<'_, ProcessRunResult> {
+                let grok_root = self.grok_pkg_root.clone();
+                let step1_entered = Arc::clone(&self.step1_entered);
+                let release_step1 = Arc::clone(&self.release_step1);
+                let codex_other_build = self.codex_other_build.load(std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move {
+                    if req.args.first().map(String::as_str) == Some("ls-remote") {
+                        if req.args.get(1).map(String::as_str) == Some("codex") && codex_other_build {
+                            return ProcessRunResult {
+                                ok: true,
+                                detail: None,
+                                printed: None,
+                                stdout: Some("0.160.0-alpha.1\n".into()),
+                            };
+                        }
+                        let ver = req.args.get(2).cloned().unwrap_or_default();
+                        return ProcessRunResult {
+                            ok: true,
+                            detail: None,
+                            printed: None,
+                            stdout: Some(format!("{ver}\n")),
+                        };
+                    }
+                    if req.args.first().map(String::as_str) == Some("install")
+                        && req.args.get(1).is_some_and(|a| a.contains("grok"))
+                    {
+                        step1_entered.notify_one();
+                        release_step1.notified().await;
+                        return ProcessRunResult { ok: true, detail: None, printed: None, stdout: Some(String::new()) };
+                    }
+                    if req.args.first().map(String::as_str) == Some("where") {
+                        return ProcessRunResult {
+                            ok: true,
+                            detail: None,
+                            printed: None,
+                            stdout: Some(format!("{}\n", grok_root.display())),
+                        };
+                    }
+                    ProcessRunResult { ok: true, detail: None, printed: None, stdout: Some(String::new()) }
+                })
+            }
+            fn locate_client(&self, provider: &str) -> crate::provider::BoxFuture<'_, Option<PathBuf>> {
+                let p = match provider {
+                    "grok" => Some(self.grok_bin.clone()),
+                    "claude" => Some(self.claude_bin.clone()),
+                    "codex" => Some(self.codex_bin.clone()),
+                    _ => None,
+                };
+                Box::pin(async move { p })
+            }
+            fn locate_node(&self) -> crate::provider::BoxFuture<'_, Option<PathBuf>> {
+                let p = self.node_bin.clone();
+                Box::pin(async move { Some(p) })
+            }
+            fn locate_npm_cli(&self) -> crate::provider::BoxFuture<'_, Option<PathBuf>> {
+                let p = self.npm_cli.clone();
+                Box::pin(async move { Some(p) })
+            }
+            fn locate_mise_binary(&self) -> crate::provider::BoxFuture<'_, Option<PathBuf>> {
+                let p = self.mise_bin.clone();
+                Box::pin(async move { Some(p) })
+            }
+            fn mise_supports_release_age(&self, _mise: &Path) -> crate::provider::BoxFuture<'_, bool> {
+                Box::pin(async { true })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("home");
+        let mise_inst = home.join(".local/share/mise/installs");
+        let grok_bin = mise_inst.join("npm-xai-official-grok/1.0.0/bin/grok");
+        let grok_pkg_root = mise_inst.join("npm-xai-official-grok/1.2.0");
+        let grok_post = grok_pkg_root.join("node_modules/@xai-official/grok/bin/postinstall.js");
+        let codex_bin = mise_inst.join("codex/0.155.0/bin/codex");
+        let npm_prefix = home.join(".npm-global");
+        let claude_pkg = npm_prefix.join("lib/node_modules/@anthropic-ai/claude-code");
+        let claude_bin = claude_pkg.join("cli.js");
+        for p in [&grok_bin, &grok_post, &codex_bin, &claude_bin, &claude_pkg.join("package.json")] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "stub").unwrap();
+        }
+        let step1_entered = Arc::new(Notify::new());
+        let release_step1 = Arc::new(Notify::new());
+        let backend = Arc::new(ScriptedBackend {
+            grok_bin,
+            claude_bin,
+            codex_bin,
+            mise_bin: PathBuf::from("/usr/bin/mise"),
+            node_bin: PathBuf::from("/usr/bin/node"),
+            npm_cli: PathBuf::from("/usr/lib/node_modules/npm/bin/npm-cli.js"),
+            grok_pkg_root,
+            step1_entered: Arc::clone(&step1_entered),
+            release_step1: Arc::clone(&release_step1),
+            codex_other_build: std::sync::atomic::AtomicBool::new(true),
+        });
+        let provider_clients = Arc::new(ProviderClients::with_backend(
+            backend,
+            HashMap::new(),
+            Some(home.clone()),
+            false,
+            dir.path().join("managed"),
+        ));
+
+        let grok_ad = Arc::new(VersionedAdapter::new("grok", "1.0.0"));
+        let claude_ad = Arc::new(VersionedAdapter::new("claude", "2.0.0"));
+        let codex_ad = Arc::new(VersionedAdapter::new("codex", "codex/0.155.0"));
+        let mut providers: BTreeMap<String, Arc<dyn ProviderAdapter>> = BTreeMap::new();
+        providers.insert("grok".into(), grok_ad.clone());
+        providers.insert("claude".into(), claude_ad.clone());
+        providers.insert("codex".into(), codex_ad.clone());
+
+        let coord = CoordinatorHandle::spawn_with_provider_clients(
+            dir.path().to_path_buf(),
+            "00000000-0000-4000-8000-000000000001".into(),
+            false,
+            providers,
+            provider_clients,
+        )
+        .unwrap();
+        let client = ClientContext { client_id: "c1".into(), user: "Test Desktop".into(), may_answer: true };
+        let obj = |v: Value| v.as_object().unwrap().clone();
+
+        // Connect all 3 providers.
+        let _ = coord
+            .run_command(client.clone(), obj(json!({ "type": "connect" })))
+            .await
+            .unwrap();
+
+        // 1. check-client-updates runs real detection + published checks.
+        let checked = coord
+            .run_command(client.clone(), obj(json!({ "type": "check-client-updates" })))
+            .await
+            .unwrap();
+        assert_eq!(checked["error"], Value::Null);
+        let rows = checked["clientUpdates"].as_array().unwrap();
+        let grok_row = rows.iter().find(|r| r["id"] == "grok").unwrap();
+        assert_eq!(grok_row["channel"], "mise");
+        assert_eq!(grok_row["behind"], true);
+        assert_eq!(grok_row["canInstall"], true);
+        assert_eq!(grok_row["steps"], 2);
+        assert!(grok_row["byHand"].as_array().is_some_and(|a| a.len() == 4));
+
+        let claude_row = rows.iter().find(|r| r["id"] == "claude").unwrap();
+        assert_eq!(claude_row["channel"], "npm");
+        assert_eq!(claude_row["behind"], true);
+        assert_eq!(claude_row["canInstall"], true);
+
+        // 2. Queue grok + claude; cancel waiting claude while grok is running step 1; grok completes as "updated".
+        grok_ad.set_next_version(Some("1.2.0"));
+        let queued = coord
+            .run_command(
+                client.clone(),
+                obj(json!({ "type": "queue-client-updates", "providers": ["grok", "claude"] })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(queued["error"], Value::Null);
+        assert_eq!(queued["clientUpdateRun"]["total"], 2);
+        assert_eq!(queued["clientUpdateRun"]["line"], json!(["claude"]));
+
+        step1_entered.notified().await;
+        // Cancelling running grok is refused; cancelling waiting claude succeeds.
+        let cancel_running = coord
+            .run_command(
+                client.clone(),
+                obj(json!({ "type": "cancel-client-updates", "providers": ["grok"] })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            cancel_running["error"].as_str(),
+            Some("Grok Build is already updating, so it cannot be cancelled. Your threads keep working.")
+        );
+        let cancel_waiting = coord
+            .run_command(
+                client.clone(),
+                obj(json!({ "type": "cancel-client-updates", "providers": ["claude"] })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancel_waiting["error"], Value::Null);
+
+        let mut rx = coord.subscribe();
+        release_step1.notify_one();
+        // Wait for grok update to finish and clear clientUpdateRun.
+        let final_shell = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let s = coord.shell(true).await.unwrap();
+                if s.get("clientUpdateRun").is_none()
+                    && s["clientUpdates"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|r| r["id"] == "grok" && r["state"] == "updated")
+                {
+                    return s;
+                }
+                let _ = rx.recv().await;
+            }
+        })
+        .await
+        .expect("grok update settles to updated");
+        let grok_done = final_shell["clientUpdates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == "grok")
+            .unwrap();
+        assert_eq!(grok_done["installed"], "1.2.0");
+        assert_eq!(grok_done["behind"], false);
+        assert_eq!(final_shell["notice"], "Grok Build updated.");
+
+        // 3. Queue claude without bumping its version -> settles to "unchanged".
+        let q_claude = coord
+            .run_command(
+                client.clone(),
+                obj(json!({ "type": "queue-client-updates", "providers": ["claude"] })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(q_claude["error"], Value::Null);
+        let unchanged_shell = match tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let s = coord.shell(true).await.unwrap();
+                if s.get("clientUpdateRun").is_none()
+                    && s["clientUpdates"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|r| r["id"] == "claude" && r["state"] == "unchanged")
+                {
+                    return s;
+                }
+                let _ = rx.recv().await;
+            }
+        })
+        .await
+        {
+            Ok(s) => s,
+            Err(_) => {
+                let latest = coord.shell(true).await.unwrap();
+                panic!("claude update did not settle to unchanged; shell={latest}");
+            }
+        };
+        assert_eq!(
+            unchanged_shell["clientUpdates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["id"] == "claude")
+                .unwrap()["installed"],
+            "2.0.0"
+        );
+
+        // 4. Queue codex when mise ls-remote only lists another build -> settles to "failed" with failure="not-listed".
+        let q_codex = coord
+            .run_command(
+                client.clone(),
+                obj(json!({ "type": "queue-client-updates", "providers": ["codex"] })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(q_codex["error"], Value::Null);
+        let not_listed_shell = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let s = coord.shell(true).await.unwrap();
+                if s.get("clientUpdateRun").is_none()
+                    && s["clientUpdates"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|r| r["id"] == "codex" && r["state"] == "failed")
+                {
+                    return s;
+                }
+                let _ = rx.recv().await;
+            }
+        })
+        .await
+        .expect("codex update settles to not-listed failure");
+        let codex_done = not_listed_shell["clientUpdates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == "codex")
+            .unwrap();
+        assert_eq!(codex_done["failure"], "not-listed");
 
         coord.shutdown().await;
     }
