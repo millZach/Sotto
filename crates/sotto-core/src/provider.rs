@@ -459,6 +459,7 @@ impl ProviderAdapter for MockProviderAdapter {
             channel: "unknown".into(),
             state: "idle".into(),
             checked_at: Some(now_iso()),
+            ..Default::default()
         })
     }
 

@@ -1049,6 +1049,7 @@ impl ProviderAdapter for CodexAdapter {
                     channel: "unknown".into(),
                     checked_at: Some(now_iso()),
                     state: "idle".into(),
+                    ..Default::default()
                 };
                 *self.shared.status.lock().unwrap() = status.clone();
                 *self.shared.models.lock().unwrap() = models.clone();
