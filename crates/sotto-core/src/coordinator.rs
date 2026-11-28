@@ -10589,12 +10589,12 @@ fn run_git_sync(folder: &str, args: &[&str]) -> Result<String, String> {
 }
 
 fn probe_git_worktree(folder: &str) -> Value {
-    let branch = run_git_sync(folder, &["rev-parse", "--abbrev-ref", "HEAD"])
+    let branch = run_git_sync(folder, &["--no-optional-locks", "rev-parse", "--abbrev-ref", "HEAD"])
         .ok()
         .map(|s| s.trim().to_string());
     match branch {
         Some(b) if !b.is_empty() => {
-            let dirty = run_git_sync(folder, &["status", "--porcelain"])
+            let dirty = run_git_sync(folder, &["--no-optional-locks", "status", "--porcelain"])
                 .map(|s| !s.is_empty())
                 .unwrap_or(false);
             json!({
@@ -14725,8 +14725,11 @@ mod tests {
     #[tokio::test]
     async fn bring_changes_back_fast_forwards_merges_handles_away_and_strips_on_save() {
         let dir = tempdir().unwrap();
-        let repo = dir.path().join("repo");
-        let child_wt = dir.path().join("child-wt");
+        let base = PathBuf::from(
+            crate::worktree_reclaim::existing_folder(dir.path().to_str().unwrap()).unwrap(),
+        );
+        let repo = base.join("repo");
+        let child_wt = base.join("child-wt");
         std::fs::create_dir_all(&repo).unwrap();
         let git_cmd = |cwd: &Path, args: &[&str]| {
             let out = Command::new("git")
@@ -14806,10 +14809,10 @@ mod tests {
             "creations": [],
             "clearedThreadIds": []
         });
-        std::fs::write(dir.path().join("workspace.json"), workspace.to_string()).unwrap();
+        std::fs::write(base.join("workspace.json"), workspace.to_string()).unwrap();
 
         let coord = CoordinatorHandle::spawn(
-            dir.path().to_path_buf(),
+            base.clone(),
             "00000000-0000-4000-8000-000000000001".into(),
             false,
             mock_providers(),
@@ -14904,7 +14907,7 @@ mod tests {
 
         // 3. `away` mode brings an incoming ref into parent and deletes the incoming ref afterwards.
         let move_id = "4b5c6d7e-8f90-4a1b-8c2d-3e4f5a6b7c8d";
-        let away_wt = dir.path().join("away-wt");
+        let away_wt = base.join("away-wt");
         git_cmd(&repo, &["worktree", "add", "-b", "away/feat", away_wt.to_str().unwrap(), "main"]);
         std::fs::write(away_wt.join("remote.txt"), "remote\n").unwrap();
         git_cmd(&away_wt, &["add", "remote.txt"]);
@@ -14945,7 +14948,7 @@ mod tests {
             .run_command(client, obj(json!({ "type": "rename-thread", "threadId": child_tid, "title": "Child Renamed" })))
             .await
             .unwrap();
-        let saved: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("workspace.json")).unwrap()).unwrap();
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(base.join("workspace.json")).unwrap()).unwrap();
         for t in saved["snapshot"]["threads"].as_array().unwrap() {
             assert!(t.get("bringBack").is_none(), "bringBack must never be saved: {t}");
             assert!(t.get("broughtBack").is_none(), "broughtBack must never be saved: {t}");
