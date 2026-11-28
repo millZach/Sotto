@@ -2806,6 +2806,8 @@ impl CoordinatorActor {
                 reply,
             } => {
                 self.client_checks_in_flight = self.client_checks_in_flight.saturating_sub(1);
+                let before_updates = self.client_updates.clone();
+                let before_dismissed = self.client_updates_mgr.client_updates_dismissed_at.clone();
                 if self.configuration.check_client_updates {
                     self.client_updates_mgr.apply_checked_readings(
                         &mut self.client_updates,
@@ -2817,12 +2819,17 @@ impl CoordinatorActor {
                 } else {
                     self.client_updates.clear();
                 }
-                self.shell_dirty = true;
                 if let Some((client, tx)) = reply {
                     self.error = None;
+                    self.shell_dirty = true;
                     self.flush_dirty();
                     let _ = tx.send(Ok(self.build_shell(client.may_answer)));
-                } else {
+                } else if before_dismissed != self.client_updates_mgr.client_updates_dismissed_at
+                    || !crate::client_updates::same_client_readings(&before_updates, &self.client_updates)
+                {
+                    // Mirror Node `readClientsAfresh` (`clientUpdates.ts:255`): only publish background
+                    // checks when a reading or dismissal actually moved, not on `checkedAt` alone.
+                    self.shell_dirty = true;
                     self.flush_dirty();
                 }
             }

@@ -5105,12 +5105,20 @@ mod tests {
             .unwrap();
 
         // While `project-setup` is actively blocked in `git fetch`, the SAME WebSocket must answer
-        // both a Ping heartbeat AND another request (`project-origins`) promptly.
+        // both a Ping heartbeat AND another request (`project-origins`) promptly. Skip any
+        // asynchronous server event frames (such as background client-update checks) arriving meanwhile.
         send_masked_ws_frame(&mut ws, 0x09, b"alive").await;
-        let (pong_op, pong_payload) = tokio::time::timeout(Duration::from_secs(2), read_server_ws_frame(&mut ws))
-            .await
-            .expect("WebSocket Pong starved while project-setup was in flight");
-        assert_eq!(pong_op, 0x0A, "expected Pong frame");
+        let pong_payload = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let (frame_op, frame_bytes) = read_server_ws_frame(&mut ws).await;
+                if frame_op == 0x0A {
+                    return frame_bytes;
+                }
+                assert_eq!(frame_op, 0x01, "expected Pong or async Text event frame");
+            }
+        })
+        .await
+        .expect("WebSocket Pong starved while project-setup was in flight");
         assert_eq!(pong_payload, b"alive");
 
         let origins = json!({ "v": 1, "id": "orig-1", "op": "project-origins" }).to_string();

@@ -472,6 +472,31 @@ fn newer_than_dismissed(release: &str, dismissed: Option<&str>) -> bool {
     }
 }
 
+/// Whether two lists of client readings say the same thing regardless of `checkedAt`
+/// (`sameClientReadings`, `src/main/agents/clientUpdates.ts:30-36`).
+pub fn same_client_readings(left: &[ClientUpdateRow], right: &[ClientUpdateRow]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter().zip(right.iter()).all(|(a, b)| {
+        a.id == b.id
+            && a.installed == b.installed
+            && a.behind == b.behind
+            && a.can_install == b.can_install
+            && a.channel == b.channel
+            && a.state == b.state
+            && a.published == b.published
+            && a.command == b.command
+            && a.by_hand == b.by_hand
+            && a.steps == b.steps
+            && a.error == b.error
+            && a.ran_at == b.ran_at
+            && a.step == b.step
+            && a.failure == b.failure
+            && a.printed == b.printed
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
