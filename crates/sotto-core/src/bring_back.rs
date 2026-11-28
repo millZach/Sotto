@@ -1204,44 +1204,17 @@ fn put_back(checkout: &str, target: &str, from: &str, next: &str) -> bool {
     if head.trim() != from {
         return false;
     }
-    let Ok(status) = git(
-        checkout,
-        &["status", "--porcelain=v2", "-z", "--untracked-files=normal"],
-        COMMAND_DEADLINE,
-    ) else {
-        return false;
-    };
-    if count_changed_records(&status) == 0 {
+    // `git read-tree -m -u` validates before writing: when the index still matches `from`, it refused
+    // without committing index/worktree changes (for example because the user edited files after the
+    // clean check). Leave working-tree files untouched rather than running `reset --hard`.
+    if git(checkout, &["diff-index", "--cached", "--quiet", from], COMMAND_DEADLINE).is_ok() {
         return true;
     }
-    if git(checkout, &["reset", "--quiet", "--hard", from], COMMAND_DEADLINE).is_err() {
+    if git(checkout, &["read-tree", "-m", "-u", next, from], READ_TREE_DEADLINE).is_err() {
         return false;
     }
-    let Ok(added_raw) = git(
-        checkout,
-        &["diff", "--name-only", "--no-renames", "--diff-filter=A", "-z", from, next],
-        COMMAND_DEADLINE,
-    ) else {
+    if !remove_identical_next_strays(checkout, from, next) {
         return false;
-    };
-    let added: Vec<&str> = added_raw.split('\0').filter(|s| !s.is_empty()).collect();
-    if !added.is_empty() {
-        let mut args = vec!["ls-files", "--others", "--exclude-standard", "-z", "--"];
-        args.extend_from_slice(&added);
-        let Ok(strays_raw) = git(checkout, &args, COMMAND_DEADLINE) else {
-            return false;
-        };
-        for stray in strays_raw.split('\0').filter(|s| !s.is_empty()) {
-            let mut path = PathBuf::from(checkout);
-            for part in stray.split('/') {
-                path.push(part);
-            }
-            if let Err(err) = fs::remove_file(&path) {
-                if err.kind() != std::io::ErrorKind::NotFound {
-                    return false;
-                }
-            }
-        }
     }
     git(
         checkout,
@@ -1250,6 +1223,89 @@ fn put_back(checkout: &str, target: &str, from: &str, next: &str) -> bool {
     )
     .map(|s| count_changed_records(&s) == 0)
     .unwrap_or(false)
+}
+
+/// Removes untracked files at paths added between `from` and `next` ONLY when each file is byte-identical
+/// to the blob `next` would have written (never touching user-created files with different contents).
+fn remove_identical_next_strays(checkout: &str, from: &str, next: &str) -> bool {
+    let Ok(added_raw) = git(
+        checkout,
+        &["diff", "--name-only", "--no-renames", "--diff-filter=A", "-z", from, next],
+        COMMAND_DEADLINE,
+    ) else {
+        return false;
+    };
+    let added: Vec<&str> = added_raw.split('\0').filter(|s| !s.is_empty()).collect();
+    if added.is_empty() {
+        return true;
+    }
+    let mut args = vec![
+        "--literal-pathspecs",
+        "ls-files",
+        "--others",
+        "--exclude-standard",
+        "-z",
+        "--",
+    ];
+    args.extend_from_slice(&added);
+    let Ok(strays_raw) = git(checkout, &args, COMMAND_DEADLINE) else {
+        return false;
+    };
+    let strays: Vec<&str> = strays_raw.split('\0').filter(|s| !s.is_empty()).collect();
+    if strays.is_empty() {
+        return true;
+    }
+    let Ok(next_blobs) = blobs_in_tree(checkout, next, &strays) else {
+        return false;
+    };
+    for stray in strays {
+        let Some(expected_oid) = next_blobs.get(stray) else {
+            continue;
+        };
+        let Ok(actual_oid) = git(checkout, &["hash-object", "--", stray], COMMAND_DEADLINE) else {
+            return false;
+        };
+        if actual_oid.trim() != expected_oid {
+            continue;
+        }
+        let mut path = PathBuf::from(checkout);
+        for part in stray.split('/') {
+            path.push(part);
+        }
+        if let Err(err) = fs::remove_file(&path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Reads the blob object IDs in `tree` for the requested slash-separated paths (`ls-tree -r -z`).
+fn blobs_in_tree(checkout: &str, tree: &str, wanted: &[&str]) -> Result<HashMap<String, String>, String> {
+    let wanted_set: std::collections::HashSet<&str> = wanted.iter().copied().collect();
+    let out = git(
+        checkout,
+        &["ls-tree", "-r", "-z", "--full-tree", "--end-of-options", tree],
+        COMMAND_DEADLINE,
+    )?;
+    let mut blobs = HashMap::new();
+    for entry in out.split('\0') {
+        let Some((meta, path)) = entry.split_once('\t') else {
+            continue;
+        };
+        if !wanted_set.contains(path) {
+            continue;
+        }
+        let mut parts = meta.split_whitespace();
+        let _mode = parts.next();
+        if parts.next() == Some("blob") {
+            if let Some(oid) = parts.next() {
+                blobs.insert(path.to_string(), oid.to_string());
+            }
+        }
+    }
+    Ok(blobs)
 }
 
 /// Pure non-blocking folder equality matching Node's `sameFolder` (used on the actor loop in
@@ -1700,5 +1756,69 @@ mod tests {
         let redacted = cut_git_words("fatal: unable to access 'https://user:secret@example.com/repo.git/': 403");
         assert!(!redacted.contains("secret"));
         assert!(redacted.contains("https://example.com/repo.git/"));
+    }
+
+    #[test]
+    fn refused_read_tree_restores_ref_without_wiping_user_edits_or_new_files() {
+        let (_tmp, main_repo, child_wt) = setup_repo_with_worktree();
+        let main_str = main_repo.to_string_lossy().into_owned();
+
+        // Commit both a modification to base.txt and an added file new.txt on the child branch.
+        fs::write(child_wt.join("base.txt"), "branch-base\n").unwrap();
+        fs::write(child_wt.join("new.txt"), "branch-new\n").unwrap();
+        run_git(&child_wt, &["add", "base.txt", "new.txt"]);
+        run_git(&child_wt, &["commit", "-m", "Edit base and add new"]);
+
+        let from = run_git(&main_repo, &["rev-parse", "refs/heads/main"]).trim().to_string();
+        let next = run_git(&child_wt, &["rev-parse", "refs/heads/sotto/child"]).trim().to_string();
+
+        // Simulate a user saving base.txt and creating new.txt after the clean check, before `advance` runs `read-tree`.
+        fs::write(main_repo.join("base.txt"), "user-edit\n").unwrap();
+        fs::write(main_repo.join("new.txt"), "user-new\n").unwrap();
+
+        let err = advance("main", &from, &next, &main_str).unwrap_err();
+        assert_eq!(err.reason, "git");
+        // Ref must be restored to `from`, and neither user edit nor user-created file may be discarded.
+        assert_eq!(run_git(&main_repo, &["rev-parse", "refs/heads/main"]).trim(), from);
+        assert_eq!(fs::read_to_string(main_repo.join("base.txt")).unwrap(), "user-edit\n");
+        assert_eq!(fs::read_to_string(main_repo.join("new.txt")).unwrap(), "user-new\n");
+    }
+
+    #[test]
+    fn put_back_reverts_committed_index_via_read_tree_and_keeps_non_identical_strays() {
+        let (_tmp, main_repo, child_wt) = setup_repo_with_worktree();
+        let main_str = main_repo.to_string_lossy().into_owned();
+
+        fs::write(child_wt.join("base.txt"), "branch-base\n").unwrap();
+        fs::write(child_wt.join("stray-match.txt"), "branch-stray\n").unwrap();
+        fs::write(child_wt.join("stray-user.txt"), "branch-other\n").unwrap();
+        run_git(&child_wt, &["add", "base.txt", "stray-match.txt", "stray-user.txt"]);
+        run_git(&child_wt, &["commit", "-m", "Branch changes"]);
+
+        let from = run_git(&main_repo, &["rev-parse", "refs/heads/main"]).trim().to_string();
+        let next = run_git(&child_wt, &["rev-parse", "refs/heads/sotto/child"]).trim().to_string();
+
+        // 1. Advance ref + index to `next`, with an unrelated untracked user file present:
+        //    `put_back` reverts tracked changes via reverse `read-tree -m -u` and keeps the user's file.
+        run_git(&main_repo, &["update-ref", "refs/heads/main", &next, &from]);
+        run_git(&main_repo, &["read-tree", "-m", "-u", &from, &next]);
+        fs::write(main_repo.join("user-notes.txt"), "keep-me\n").unwrap();
+
+        let _ = put_back(&main_str, "main", &from, &next);
+        assert_eq!(run_git(&main_repo, &["rev-parse", "refs/heads/main"]).trim(), from);
+        assert_eq!(fs::read_to_string(main_repo.join("base.txt")).unwrap(), "base\n");
+        assert!(!main_repo.join("stray-match.txt").exists());
+        assert_eq!(fs::read_to_string(main_repo.join("user-notes.txt")).unwrap(), "keep-me\n");
+
+        // 2. `remove_identical_next_strays` removes only untracked strays byte-identical to `next`'s blobs.
+        fs::write(main_repo.join("stray-match.txt"), "branch-stray\n").unwrap();
+        fs::write(main_repo.join("stray-user.txt"), "my-own-file\n").unwrap();
+        assert!(remove_identical_next_strays(&main_str, &from, &next));
+        assert!(!main_repo.join("stray-match.txt").exists(), "byte-identical stray from next should be removed");
+        assert_eq!(
+            fs::read_to_string(main_repo.join("stray-user.txt")).unwrap(),
+            "my-own-file\n",
+            "user-modified untracked file must never be removed"
+        );
     }
 }

@@ -4421,9 +4421,6 @@ impl CoordinatorActor {
                         self.error = None;
                         self.shell_dirty = true;
                         if run.record.status == "done" && run.record.how.as_deref() != Some("nothing") {
-                            if let Some(ref checkout) = run.target_checkout {
-                                crate::ops::invalidate_refs_cache(checkout);
-                            }
                             let projects_by_id: HashMap<&str, &str> = self
                                 .projects
                                 .iter()
@@ -6104,6 +6101,11 @@ impl CoordinatorActor {
                                     );
                                     // Refresh this thread's own Git status before answering (`followGitChange`).
                                     crate::ops::invalidate_refs_cache(&cwd);
+                                    if let Some(ref tc) = run.target_checkout {
+                                        if !crate::bring_back::same_folder(tc, &cwd) {
+                                            crate::ops::invalidate_refs_cache(tc);
+                                        }
+                                    }
                                     prepared_wt =
                                         crate::git_local::inspect_after_change(prepared_wt, false);
                                     let read = prepared_wt

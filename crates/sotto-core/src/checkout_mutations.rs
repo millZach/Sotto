@@ -63,7 +63,14 @@ impl CheckoutHolder {
     /// Node's `CheckoutHeldRefusal` carries it.
     pub(crate) fn refused(&self, thread: Option<&str>) -> ChangeRefused {
         let held_by = thread.map_or(HeldBy::Sotto, |thread| HeldBy::Thread(thread.to_string()));
-        ChangeRefused { words: self.change_refused(), held_by: Some(held_by) }
+        let holding = self.holding();
+        let recovery = self.recovery();
+        let words = format!("{holding} Nothing was changed. {recovery}");
+        ChangeRefused {
+            words,
+            held_by: Some(held_by),
+            parts: Some((holding, recovery)),
+        }
     }
 
     /// A prompt refused while a change holds its checkout, as Node's `CheckoutSendRefusal.draftMessage`.
@@ -91,6 +98,7 @@ pub(crate) enum HeldBy {
 pub(crate) struct ChangeRefused {
     pub(crate) words: String,
     pub(crate) held_by: Option<HeldBy>,
+    parts: Option<(String, &'static str)>,
 }
 
 impl ChangeRefused {
@@ -103,12 +111,17 @@ impl ChangeRefused {
         })
     }
 
-    /// Replaces `"Nothing was changed."` with `outcome` (e.g. `"Nothing was brought back."`),
-    /// matching `CheckoutHeldRefusal.withOutcome` in `src/main/agents/checkoutMutations.ts`.
+    /// Rebuilds the hold message with `outcome` (e.g. `"Nothing was brought back."`) between `holding` and
+    /// `recovery`, matching `CheckoutHeldRefusal.withOutcome` in `src/main/agents/checkoutMutations.ts:39`.
     pub(crate) fn with_outcome(&self, outcome: &str) -> Self {
+        let words = match &self.parts {
+            Some((holding, recovery)) => format!("{holding} {outcome} {recovery}"),
+            None => self.words.clone(),
+        };
         Self {
-            words: self.words.replacen("Nothing was changed.", outcome, 1),
+            words,
             held_by: self.held_by.clone(),
+            parts: self.parts.clone(),
         }
     }
 
@@ -124,7 +137,7 @@ impl ChangeRefused {
 /// A change refused for anything but a hold on its checkout: Git's words, or a folder that cannot be read.
 impl From<String> for ChangeRefused {
     fn from(words: String) -> Self {
-        Self { words, held_by: None }
+        Self { words, held_by: None, parts: None }
     }
 }
 
@@ -149,6 +162,13 @@ mod tests {
         assert_eq!(
             CheckoutHolder::GitAction.queued_refused(),
             "A Git action is running in this folder. Your follow-up was not sent. It is kept in the queue. Resume the queue when the action finishes."
+        );
+        let with_title_phrase = CheckoutHolder::Turn("Fix Nothing was changed. bug".into())
+            .refused(Some("t-1"))
+            .with_outcome("Nothing was brought back.");
+        assert_eq!(
+            with_title_phrase.words,
+            "Thread \"Fix Nothing was changed. bug\" is working in this folder. Nothing was brought back. Wait for it to finish before changing this folder."
         );
     }
 }
