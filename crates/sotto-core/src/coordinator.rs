@@ -1260,6 +1260,7 @@ enum ActorMessage {
     },
     ClientUpdatesCheckDone {
         fresh: bool,
+        only_providers: Option<HashSet<String>>,
         moves_before: HashMap<String, u64>,
         previous_snapshot: Vec<ClientUpdateRow>,
         readings: Vec<ClientUpdateRow>,
@@ -2308,6 +2309,7 @@ struct CoordinatorActor {
     client_updates: Vec<ClientUpdateRow>,
     client_updates_mgr: crate::client_updates::ClientUpdatesManager,
     client_checks_in_flight: usize,
+    client_retry_deadline: Option<tokio::time::Instant>,
     provider_clients: Arc<crate::provider_clients::ProviderClients>,
     notice: String,
     error: Option<String>,
@@ -2514,6 +2516,7 @@ impl CoordinatorActor {
             client_updates: Vec::new(),
             client_updates_mgr: crate::client_updates::ClientUpdatesManager::default(),
             client_checks_in_flight: 0,
+            client_retry_deadline: None,
             provider_clients,
             notice: String::new(),
             error: None,
@@ -2667,7 +2670,7 @@ impl CoordinatorActor {
             self.handle_actor_message(msg);
         }
         if self.configuration.check_client_updates {
-            self.spawn_client_updates_check(false, None);
+            self.spawn_client_updates_check(false, None, None);
         }
 
         let mut flush_tick = tokio::time::interval(Duration::from_millis(PUBLISH_COALESCE_MS));
@@ -2677,6 +2680,12 @@ impl CoordinatorActor {
         client_check_tick.tick().await;
 
         loop {
+            let retry_fut = async {
+                match self.client_retry_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
             tokio::select! {
                 Some(msg) = rx.recv() => {
                     match msg {
@@ -2708,7 +2717,23 @@ impl CoordinatorActor {
                         && self.client_checks_in_flight == 0
                         && !self.client_updates_mgr.is_updating()
                     {
-                        self.spawn_client_updates_check(false, None);
+                        self.spawn_client_updates_check(false, None, None);
+                    }
+                }
+                _ = retry_fut => {
+                    self.client_retry_deadline = None;
+                    if !self.configuration.check_client_updates || self.client_checks_in_flight > 0 {
+                        continue;
+                    }
+                    if self.client_updates_mgr.is_updating() {
+                        if let Some(delay) = self.client_updates_mgr.next_unanswered_retry_delay() {
+                            self.client_retry_deadline = Some(tokio::time::Instant::now() + delay);
+                        }
+                        continue;
+                    }
+                    let due: HashSet<String> = self.client_updates_mgr.take_due_unanswered().into_iter().collect();
+                    if !due.is_empty() {
+                        self.spawn_client_updates_check(false, Some(due), None);
                     }
                 }
             }
@@ -2800,6 +2825,7 @@ impl CoordinatorActor {
             }
             ActorMessage::ClientUpdatesCheckDone {
                 fresh,
+                only_providers,
                 moves_before,
                 previous_snapshot,
                 readings,
@@ -2809,15 +2835,43 @@ impl CoordinatorActor {
                 let before_updates = self.client_updates.clone();
                 let before_dismissed = self.client_updates_mgr.client_updates_dismissed_at.clone();
                 if self.configuration.check_client_updates {
+                    let present_ids: HashSet<String> = self
+                        .provider_statuses
+                        .values()
+                        .filter(|p| p.connection == "connected")
+                        .filter(|p| crate::provider_clients::extract_client_version(&p.version).is_some())
+                        .map(|p| p.id.clone())
+                        .collect();
+                    let next_delay = self
+                        .client_updates_mgr
+                        .record_check_answers(&readings, &present_ids);
+                    if self.client_retry_deadline.is_none() {
+                        if let Some(delay) = next_delay {
+                            self.client_retry_deadline = Some(tokio::time::Instant::now() + delay);
+                        }
+                    }
+                    let merged_readings = if let Some(ref only) = only_providers {
+                        let mut combined: Vec<ClientUpdateRow> = self
+                            .client_updates
+                            .iter()
+                            .filter(|r| !only.contains(&r.id))
+                            .cloned()
+                            .collect();
+                        combined.extend(readings);
+                        combined
+                    } else {
+                        readings
+                    };
                     self.client_updates_mgr.apply_checked_readings(
                         &mut self.client_updates,
-                        readings,
+                        merged_readings,
                         &moves_before,
                         &previous_snapshot,
                         fresh,
                     );
                 } else {
                     self.client_updates.clear();
+                    self.client_retry_deadline = None;
                 }
                 if let Some((client, tx)) = reply {
                     self.error = None;
@@ -4602,7 +4656,7 @@ impl CoordinatorActor {
                     && self.configuration.check_client_updates
                     && !self.client_updates_mgr.is_updating()
                 {
-                    self.spawn_client_updates_check(false, None);
+                    self.spawn_client_updates_check(false, None, None);
                 }
                 if explicit {
                     if let Some(err) = first_error {
@@ -8611,16 +8665,18 @@ impl CoordinatorActor {
         });
     }
 
-    /// Spawns a non-blocking, unlaned check of all connected provider clients in parallel.
+    /// Spawns a non-blocking, unlaned check of connected provider clients in parallel.
     fn spawn_client_updates_check(
         &mut self,
         fresh: bool,
+        only_providers: Option<HashSet<String>>,
         reply: Option<(ClientContext, oneshot::Sender<Result<Value, CoordinatorError>>)>,
     ) {
         let targets: Vec<(String, String)> = self
             .provider_statuses
             .values()
             .filter(|p| p.connection == "connected")
+            .filter(|p| only_providers.as_ref().is_none_or(|only| only.contains(&p.id)))
             .filter_map(|p| {
                 crate::provider_clients::extract_client_version(&p.version)
                     .map(|installed| (p.id.clone(), installed))
@@ -8630,13 +8686,14 @@ impl CoordinatorActor {
         let previous_snapshot = self.client_updates.clone();
         let provider_clients = Arc::clone(&self.provider_clients);
         let self_tx = self.self_tx.clone();
+        let afresh = fresh || only_providers.is_some();
         self.client_checks_in_flight += 1;
         tokio::spawn(async move {
             let mut set = tokio::task::JoinSet::new();
             for (idx, (provider_id, installed)) in targets.into_iter().enumerate() {
                 let pc = Arc::clone(&provider_clients);
                 set.spawn(async move {
-                    let row = pc.check(&provider_id, &installed, fresh).await;
+                    let row = pc.check(&provider_id, &installed, afresh).await;
                     (idx, row)
                 });
             }
@@ -8650,6 +8707,7 @@ impl CoordinatorActor {
             let readings = ordered.into_iter().map(|(_, row)| row).collect();
             let _ = self_tx.send(ActorMessage::ClientUpdatesCheckDone {
                 fresh,
+                only_providers,
                 moves_before,
                 previous_snapshot,
                 readings,
@@ -8673,13 +8731,14 @@ impl CoordinatorActor {
         }
         if !self.configuration.check_client_updates {
             self.client_updates.clear();
+            self.client_retry_deadline = None;
             self.error = None;
             self.shell_dirty = true;
             self.flush_dirty();
             let _ = reply.send(Ok(self.build_shell(client.may_answer)));
             return;
         }
-        self.spawn_client_updates_check(true, Some((client, reply)));
+        self.spawn_client_updates_check(true, None, Some((client, reply)));
     }
 
     /// `dismiss-client-updates` (`control.ts:4768`, `clientUpdates.ts:147-150`).
@@ -8793,6 +8852,42 @@ impl CoordinatorActor {
         let self_tx = self.self_tx.clone();
         let label = provider_label(&provider).to_string();
         tokio::spawn(async move {
+            // Drop guard ensures `ClientUpdateFinished` is always delivered even if the install task
+            // panics or is cancelled, so `updating_client` and the update line can never wedge (N2).
+            struct FinishGuard {
+                tx: Option<mpsc::UnboundedSender<ActorMessage>>,
+                provider: String,
+            }
+            impl FinishGuard {
+                fn disarm(&mut self) {
+                    self.tx = None;
+                }
+            }
+            impl Drop for FinishGuard {
+                fn drop(&mut self) {
+                    if let Some(tx) = self.tx.take() {
+                        let _ = tx.send(ActorMessage::ClientUpdateFinished {
+                            provider: std::mem::take(&mut self.provider),
+                            outcome: Box::new(crate::client_updates::ClientUpdateFinishOutcome {
+                                state: "failed".into(),
+                                error: Some(
+                                    "The update stopped unexpectedly. Your installed version is unchanged, and your threads kept working.".into(),
+                                ),
+                                step: None,
+                                failure: Some("installer".into()),
+                                printed: None,
+                                refreshed_reading: None,
+                            }),
+                            notice: None,
+                            provider_status: None,
+                        });
+                    }
+                }
+            }
+            let mut guard = FinishGuard {
+                tx: Some(self_tx.clone()),
+                provider: provider.clone(),
+            };
             let step_tx = self_tx.clone();
             let step_provider = provider.clone();
             let result = provider_clients
@@ -8806,6 +8901,7 @@ impl CoordinatorActor {
                 })
                 .await;
             if !result.ok {
+                guard.disarm();
                 let _ = self_tx.send(ActorMessage::ClientUpdateFinished {
                     provider,
                     outcome: Box::new(crate::client_updates::ClientUpdateFinishOutcome {
@@ -8840,6 +8936,7 @@ impl CoordinatorActor {
                 .as_ref()
                 .is_some_and(|(s, _)| s.connection == "connected");
             if !connected {
+                guard.disarm();
                 let _ = self_tx.send(ActorMessage::ClientUpdateFinished {
                     provider,
                     outcome: Box::new(crate::client_updates::ClientUpdateFinishOutcome {
@@ -8876,6 +8973,7 @@ impl CoordinatorActor {
             } else {
                 None
             };
+            guard.disarm();
             let _ = self_tx.send(ActorMessage::ClientUpdateFinished {
                 provider,
                 outcome: Box::new(crate::client_updates::ClientUpdateFinishOutcome {
@@ -12710,6 +12808,7 @@ mod tests {
                     detail: Some("offline test backend".into()),
                     printed: None,
                     stdout: None,
+                    timed_out: false,
                 }
             })
         }
@@ -17450,6 +17549,7 @@ mod tests {
                                 detail: None,
                                 printed: None,
                                 stdout: Some("0.160.0-alpha.1\n".into()),
+                                timed_out: false,
                             };
                         }
                         let ver = req.args.get(2).cloned().unwrap_or_default();
@@ -17458,6 +17558,7 @@ mod tests {
                             detail: None,
                             printed: None,
                             stdout: Some(format!("{ver}\n")),
+                            timed_out: false,
                         };
                     }
                     if req.args.first().map(String::as_str) == Some("install")
@@ -17465,7 +17566,7 @@ mod tests {
                     {
                         step1_entered.notify_one();
                         release_step1.notified().await;
-                        return ProcessRunResult { ok: true, detail: None, printed: None, stdout: Some(String::new()) };
+                        return ProcessRunResult { ok: true, detail: None, printed: None, stdout: Some(String::new()), timed_out: false };
                     }
                     if req.args.first().map(String::as_str) == Some("where") {
                         return ProcessRunResult {
@@ -17473,9 +17574,10 @@ mod tests {
                             detail: None,
                             printed: None,
                             stdout: Some(format!("{}\n", grok_root.display())),
+                            timed_out: false,
                         };
                     }
-                    ProcessRunResult { ok: true, detail: None, printed: None, stdout: Some(String::new()) }
+                    ProcessRunResult { ok: true, detail: None, printed: None, stdout: Some(String::new()), timed_out: false }
                 })
             }
             fn locate_client(&self, provider: &str) -> crate::provider::BoxFuture<'_, Option<PathBuf>> {

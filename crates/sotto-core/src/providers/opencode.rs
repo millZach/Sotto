@@ -616,6 +616,9 @@ pub struct OpenCodeAdapter {
     config: OpenCodeAdapterConfig,
     shared: Arc<OpenCodeSharedState>,
     server: tokio::sync::Mutex<Option<Arc<OpenCodeServerHandle>>>,
+    /// Set by `client_updated()` when an updated OpenCode binary is on disk; cleared once the
+    /// shared server has been swapped while idle (`active_turns` and `pending_requests` empty).
+    needs_server_renew: std::sync::atomic::AtomicBool,
 }
 
 impl OpenCodeAdapter {
@@ -625,7 +628,13 @@ impl OpenCodeAdapter {
             config,
             shared,
             server: tokio::sync::Mutex::new(None),
+            needs_server_renew: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    fn is_idle(&self) -> bool {
+        self.shared.active_turns.lock().unwrap().is_empty()
+            && self.shared.pending_requests.lock().unwrap().is_empty()
     }
 
     async fn get_server(&self) -> Result<Arc<OpenCodeServerHandle>, String> {
@@ -634,6 +643,34 @@ impl OpenCodeAdapter {
             .await
             .clone()
             .ok_or_else(|| "OpenCode server is not connected.".to_string())
+    }
+
+    /// Renews the shared server with the updated binary only when no turns are running and no
+    /// permission/form approvals are pending (ADR-0042, `opencode.ts:1194`).
+    async fn maybe_renew_server_when_idle(&self) {
+        if !self.needs_server_renew.load(std::sync::atomic::Ordering::SeqCst) || !self.is_idle() {
+            return;
+        }
+        if self.shared.status.lock().unwrap().connection != "connected" {
+            return;
+        }
+        let Ok(fresh) = OpenCodeServerHandle::start(&self.config, Arc::clone(&self.shared)).await else {
+            return;
+        };
+        let mut guard = self.server.lock().await;
+        // Re-check idle and connection under the server lock so an in-flight turn/approval is never killed.
+        if !self.is_idle() || self.shared.status.lock().unwrap().connection != "connected" {
+            drop(guard);
+            fresh.shutdown().await;
+            return;
+        }
+        let previous = guard.replace(fresh);
+        self.needs_server_renew
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        drop(guard);
+        if let Some(old) = previous {
+            old.shutdown().await;
+        }
     }
 }
 
@@ -723,54 +760,7 @@ impl ProviderAdapter for OpenCodeAdapter {
                     }
                 };
 
-                let mut models = Vec::new();
-                if let Some(arr) = model_res.get("data").and_then(Value::as_array) {
-                    for entry in arr {
-                        let pid = entry
-                            .get("providerID")
-                            .and_then(Value::as_str)
-                            .unwrap_or("opencode");
-                        let mid = entry
-                            .get("modelID")
-                            .or_else(|| entry.get("id"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("fixture-model");
-                        let full_raw = format!("{pid}/{mid}");
-                        let name = entry.get("name").and_then(Value::as_str).unwrap_or(&full_raw);
-                        let supports_images = entry
-                            .get("capabilities")
-                            .and_then(|c| c.get("input"))
-                            .and_then(Value::as_array)
-                            .is_some_and(|inputs| inputs.iter().any(|v| v.as_str() == Some("image")));
-                        let efforts: Vec<String> = entry
-                            .get("variants")
-                            .and_then(Value::as_array)
-                            .map(|v| {
-                                let raw: Vec<String> = v
-                                    .iter()
-                                    .filter_map(|x| x.get("id").and_then(Value::as_str).map(ToString::to_string))
-                                    .collect();
-                                super::order_reasoning_efforts(&raw)
-                            })
-                            .unwrap_or_default();
-                        models.push(AgentModel {
-                            id: public_provider_entity_id("opencode", "model", &full_raw),
-                            name: name.to_string(),
-                            provider: "OpenCode".into(),
-                            provider_id: "opencode".into(),
-                            ready: true,
-                            default_reasoning_effort: efforts.first().cloned(),
-                            reasoning_efforts: (!efforts.is_empty()).then_some(efforts),
-                            runtime_modes: Some(vec![
-                                "approval-required".into(),
-                                "auto".into(),
-                                "full-access".into(),
-                            ]),
-                            provider_modes: None,
-                            supports_images: Some(supports_images),
-                        });
-                    }
-                }
+                let models = parse_opencode_models(&model_res);
 
                 let status = AgentProviderStatus {
                     id: "opencode".into(),
@@ -811,18 +801,21 @@ impl ProviderAdapter for OpenCodeAdapter {
             if self.shared.status.lock().unwrap().connection != "connected" {
                 return Ok(());
             }
-            let srv = OpenCodeServerHandle::start(&self.config, Arc::clone(&self.shared))
+            // Start an isolated probe server with its own state so its SSE stream never interferes
+            // with live turns/requests on `self.shared`, matching `opencode.ts:1176-1197`.
+            let probe_shared = Arc::new(OpenCodeSharedState::new(self.config.data_directory.clone()));
+            let probe = OpenCodeServerHandle::start(&self.config, probe_shared)
                 .await
                 .map_err(|_| {
                     "OpenCode was updated, but Sotto cannot find it now. Threads that are working carry on and nothing was lost. Check the OpenCode install, then connect OpenCode again.".to_string()
                 })?;
-            let info = match srv
+            let info = match probe
                 .http_json("GET", "/api/info", None, self.config.request_timeout_ms)
                 .await
             {
                 Ok((_, v)) => v,
                 Err(_) => {
-                    srv.shutdown().await;
+                    probe.shutdown().await;
                     return Err(
                         "OpenCode was updated, but the new version did not answer. Threads that are working carry on and nothing was lost. Connect OpenCode again to try the new version.".into(),
                     );
@@ -834,30 +827,38 @@ impl ProviderAdapter for OpenCodeAdapter {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
-            let mut guard = self.server.lock().await;
-            if self.shared.status.lock().unwrap().connection != "connected" {
-                drop(guard);
-                srv.shutdown().await;
-                return Ok(());
-            }
-            let previous = guard.replace(srv);
-            drop(guard);
-            if let Some(old) = previous {
-                old.shutdown().await;
-            }
-            let mut status_guard = self.shared.status.lock().unwrap();
-            if status_guard.connection != "connected" {
-                return Ok(());
-            }
-            if let Some(ref v) = version {
-                status_guard.version = v.clone();
-                if let Some(upd) = self.shared.client_update.lock().unwrap().as_mut() {
-                    upd.installed = v.clone();
+            let refreshed_models = probe
+                .http_json("GET", "/api/model", None, self.config.request_timeout_ms)
+                .await
+                .ok()
+                .map(|(_, v)| parse_opencode_models(&v))
+                .filter(|m| !m.is_empty());
+            probe.shutdown().await;
+
+            let status = {
+                let mut status_guard = self.shared.status.lock().unwrap();
+                if status_guard.connection != "connected" {
+                    return Ok(());
                 }
-            }
-            let status = status_guard.clone();
-            drop(status_guard);
-            let models = self.shared.models.lock().unwrap().clone();
+                if let Some(ref v) = version {
+                    status_guard.version = v.clone();
+                    if let Some(upd) = self.shared.client_update.lock().unwrap().as_mut() {
+                        upd.installed = v.clone();
+                    }
+                }
+                status_guard.clone()
+            };
+            let models = if let Some(new_models) = refreshed_models {
+                *self.shared.models.lock().unwrap() = new_models.clone();
+                new_models
+            } else {
+                self.shared.models.lock().unwrap().clone()
+            };
+            self.needs_server_renew
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            // Renew the shared server now only if completely idle; otherwise defer until active
+            // turns and pending approvals drain so nothing in flight is killed.
+            self.maybe_renew_server_when_idle().await;
             self.shared.emit(ProviderEvent::StatusChanged {
                 provider_id: "opencode".into(),
                 status,
@@ -902,6 +903,8 @@ impl ProviderAdapter for OpenCodeAdapter {
     fn send_message(&self, req: SendMessageRequest) -> BoxFuture<'_, Result<SendMessageAck, String>> {
         Box::pin(async move {
             let started = Instant::now();
+            // Renew the shared server before starting a new turn if an update landed while busy.
+            self.maybe_renew_server_when_idle().await;
             let srv = self.get_server().await?;
 
             let raw_model = req
@@ -1502,6 +1505,58 @@ fn load_opencode_records(data_directory: &Path) -> HashMap<String, OpenCodeThrea
     crate::providers::load_thread_records(&data_directory.join(OPENCODE_THREADS_FILE), crate::providers::parse_serde_record)
 }
 
+fn parse_opencode_models(model_res: &Value) -> Vec<AgentModel> {
+    let mut models = Vec::new();
+    if let Some(arr) = model_res.get("data").and_then(Value::as_array) {
+        for entry in arr {
+            let pid = entry
+                .get("providerID")
+                .and_then(Value::as_str)
+                .unwrap_or("opencode");
+            let mid = entry
+                .get("modelID")
+                .or_else(|| entry.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("fixture-model");
+            let full_raw = format!("{pid}/{mid}");
+            let name = entry.get("name").and_then(Value::as_str).unwrap_or(&full_raw);
+            let supports_images = entry
+                .get("capabilities")
+                .and_then(|c| c.get("input"))
+                .and_then(Value::as_array)
+                .is_some_and(|inputs| inputs.iter().any(|v| v.as_str() == Some("image")));
+            let efforts: Vec<String> = entry
+                .get("variants")
+                .and_then(Value::as_array)
+                .map(|v| {
+                    let raw: Vec<String> = v
+                        .iter()
+                        .filter_map(|x| x.get("id").and_then(Value::as_str).map(ToString::to_string))
+                        .collect();
+                    super::order_reasoning_efforts(&raw)
+                })
+                .unwrap_or_default();
+            models.push(AgentModel {
+                id: public_provider_entity_id("opencode", "model", &full_raw),
+                name: name.to_string(),
+                provider: "OpenCode".into(),
+                provider_id: "opencode".into(),
+                ready: true,
+                default_reasoning_effort: efforts.first().cloned(),
+                reasoning_efforts: (!efforts.is_empty()).then_some(efforts),
+                runtime_modes: Some(vec![
+                    "approval-required".into(),
+                    "auto".into(),
+                    "full-access".into(),
+                ]),
+                provider_modes: None,
+                supports_images: Some(supports_images),
+            });
+        }
+    }
+    models
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1521,5 +1576,48 @@ mod tests {
         assert!(!is_chunked_encoding("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"));
         assert_eq!(decode_chunked(b"5;ext=1\r\nhello\r\n0\r\n\r\n"), b"hello");
         assert_eq!(encode_query_component("a/b+c=1~_-."), "a%2Fb%2Bc%3D1~_-.");
+    }
+
+    #[tokio::test]
+    async fn client_update_defers_server_renew_while_turns_or_approvals_are_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = OpenCodeAdapter::new(OpenCodeAdapterConfig::native(dir.path().to_path_buf()));
+        adapter.shared.status.lock().unwrap().connection = "connected".into();
+        adapter
+            .needs_server_renew
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        // With an active turn, `is_idle` is false and `maybe_renew_server_when_idle` does not clear the flag.
+        adapter
+            .shared
+            .active_turns
+            .lock()
+            .unwrap()
+            .insert("t1".into(), ("turn-1".into(), json!({})));
+        assert!(!adapter.is_idle());
+        adapter.maybe_renew_server_when_idle().await;
+        assert!(adapter
+            .needs_server_renew
+            .load(std::sync::atomic::Ordering::SeqCst));
+
+        // After the turn ends, a pending approval still keeps the live server from being swapped.
+        adapter.shared.active_turns.lock().unwrap().clear();
+        adapter.shared.pending_requests.lock().unwrap().insert(
+            "req-1".into(),
+            PendingOpenCodeRequest::Permission {
+                sotto_thread_id: "t1".into(),
+                native_session_id: "s1".into(),
+                permission_id: "p1".into(),
+            },
+        );
+        assert!(!adapter.is_idle());
+        adapter.maybe_renew_server_when_idle().await;
+        assert!(adapter
+            .needs_server_renew
+            .load(std::sync::atomic::Ordering::SeqCst));
+
+        // Once both clear, the adapter is idle and eligible to renew.
+        adapter.shared.pending_requests.lock().unwrap().clear();
+        assert!(adapter.is_idle());
     }
 }

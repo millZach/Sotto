@@ -25,6 +25,30 @@ use crate::workspace::{now_iso, provider_label, ClientUpdateRow};
 const REGISTRY: &str = "https://registry.npmjs.org";
 const CLAUDE_RELEASES: &str = "https://downloads.claude.ai/claude-code-releases";
 const CURSOR_INSTALL_URL: &str = "https://cursor.com/install";
+const ANTIGRAVITY_MANIFEST_BASE: &str =
+    "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests";
+const ANTIGRAVITY_DOWNLOAD_BASE: &str =
+    "https://storage.googleapis.com/antigravity-public/antigravity-cli/";
+const ANTIGRAVITY_MANIFEST_MAX_BYTES: usize = 16 * 1024;
+const MUSE_CHANNELS_BASE: &str = "https://api.meta.ai/muse-code/channels";
+const MUSE_FEED_MAX_BYTES: usize = 16 * 1024;
+const MUSE_INSTALLER_MAX_BYTES: usize = 256 * 1024;
+
+/// Node's OpenCode `safeEnvironment` (`src/main/agents/opencodeServer.ts:53`), lowercase.
+const OPENCODE_ENVIRONMENT_KEYS: &[&str] = &[
+    "path", "pathext", "systemroot", "windir", "temp", "tmp", "tmpdir", "home", "user", "logname",
+    "username", "userprofile", "homedrive", "homepath", "appdata", "localappdata", "programdata",
+    "allusersprofile", "comspec", "lang", "lc_all", "lc_ctype", "tz", "https_proxy", "http_proxy",
+    "no_proxy", "ssl_cert_file", "ssl_cert_dir",
+];
+
+/// Node's Muse `INSTALL_ENVIRONMENT` (`src/main/agents/museClientInstall.ts:191`), lowercase.
+const MUSE_INSTALL_ENVIRONMENT_KEYS: &[&str] = &[
+    "path", "pathext", "systemroot", "windir", "temp", "tmp", "tmpdir", "home", "user", "logname",
+    "username", "userprofile", "homedrive", "homepath", "appdata", "localappdata", "lang", "lc_all",
+    "lc_ctype", "https_proxy", "http_proxy", "no_proxy", "ssl_cert_file", "ssl_cert_dir",
+    "xdg_config_home", "xdg_data_home", "xdg_cache_home",
+];
 
 const PUBLISHED_CACHE_TTL: Duration = Duration::from_secs(4 * 60);
 const REGISTRY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -492,6 +516,18 @@ pub fn npm_prefix_of(folder: &Path, package_name: &str, windows: bool) -> Option
     }
 }
 
+fn is_grok_versioned_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    let Some(rest) = stem.strip_prefix("grok-") else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest
+            .split('.')
+            .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn npm_package_folder(
     package_name: &str,
     executable: &Path,
@@ -545,31 +581,46 @@ fn npm_package_folder(
         && grok_bin
             .as_ref()
             .is_some_and(|gb| same_folder_path(bin, gb, windows));
+    // Grok Build's `~/.grok/bin/grok` links to `grok-<version>` beside it and is still npm's even
+    // when `~/.grok` is npm's prefix too (`grokVersionLink`, `providerClients.ts:189-190`).
+    let grok_version_link = grok_copy
+        && !linked
+        && real
+            .as_ref()
+            .and_then(|r| r.file_name().and_then(|n| n.to_str()))
+            .is_some_and(is_grok_versioned_name);
 
-    let mut roots: Vec<(PathBuf, bool)> = Vec::new();
+    let mut roots: Vec<PathBuf> = Vec::new();
     if let Some(at) = inside {
         let mut root = PathBuf::new();
         for p in &parts[..=at] {
             root.push(p);
         }
-        roots.push((root, false));
+        roots.push(root);
     }
     for p in &own_prefix {
-        roots.push((p.clone(), true));
+        roots.push(p.clone());
     }
     if let Some(e) = env {
         for p in npm_global_roots(e, home) {
-            roots.push((p, false));
+            roots.push(p);
         }
     }
 
-    for (root, is_own_prefix) in roots {
+    for root in roots {
         let mut folder = root.clone();
         for n in &names {
             folder.push(n);
         }
+        // Decide `must_resolve` from the root itself (not push order), so a global root that
+        // equals an `own_prefix` root never skips the resolve check (`providerClients.ts:200`, L5).
+        let is_own_prefix = own_prefix
+            .iter()
+            .any(|p| same_folder_path(p, &root, windows));
         if let Some(ref r) = real {
-            if inside.is_none() && (is_own_prefix || linked) {
+            let must_resolve =
+                inside.is_none() && ((is_own_prefix && !grok_version_link) || linked);
+            if must_resolve {
                 let real_folder = fs::canonicalize(&folder).unwrap_or_else(|_| folder.clone());
                 if !within_dir(r, &real_folder, windows) {
                     continue;
@@ -1487,17 +1538,22 @@ pub struct ProcessRunRequest {
     pub executable: String,
     pub args: Vec<String>,
     pub cwd: Option<PathBuf>,
+    /// When `Some`, clears the inherited environment and keeps only variables whose lowercase name
+    /// appears in this allow-list before applying `PATH` and `env_overrides` (`L3`).
+    pub allow_env_keys: Option<&'static [&'static str]>,
     pub env_overrides: Vec<(String, String)>,
     pub strip_env_ci: Vec<String>,
     pub timeout: Duration,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ProcessRunResult {
     pub ok: bool,
     pub detail: Option<String>,
     pub printed: Option<String>,
     pub stdout: Option<String>,
+    /// True when the process hit its timeout rather than failing a network download (`L1`).
+    pub timed_out: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1573,6 +1629,57 @@ fn augmented_path_for_executable(executable: &str) -> Option<String> {
     (!joined.is_empty()).then_some(joined)
 }
 
+async fn read_pipe_bounded_into<R: tokio::io::AsyncRead + Unpin>(
+    mut pipe: R,
+    limit: usize,
+    dest: Arc<Mutex<Vec<u8>>>,
+) -> Result<bool, std::io::Error> {
+    use tokio::io::AsyncReadExt;
+    let mut chunk = [0u8; 8192];
+    let mut total = 0usize;
+    loop {
+        let n = pipe.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(false);
+        }
+        let mut guard = dest.lock().unwrap();
+        let remaining = limit.saturating_sub(total);
+        let take = n.min(remaining);
+        if take > 0 {
+            guard.extend_from_slice(&chunk[..take]);
+        }
+        total = total.saturating_add(n);
+        if total > limit {
+            return Ok(true);
+        }
+    }
+}
+
+/// Resolves `curl` via augmented CLI PATH plus standard OS locations so minimal headless/systemd
+/// PATH environments never silently miss the bundled OS `curl` (`N4`).
+fn resolve_curl_binary() -> Option<PathBuf> {
+    let opts = CliLookupOptions::from_process_env();
+    if let Some(found) = resolve_tool_cli("curl", &opts) {
+        return Some(found.executable);
+    }
+    let mut fallbacks: Vec<PathBuf> = Vec::new();
+    if opts.windows {
+        let sysroot = env_get_ci(&opts.env, "SystemRoot")
+            .filter(|p| Path::new(p).is_absolute())
+            .unwrap_or(r"C:\Windows");
+        fallbacks.push(Path::new(sysroot).join("System32").join("curl.exe"));
+    } else {
+        fallbacks.push(PathBuf::from("/usr/bin/curl"));
+        fallbacks.push(PathBuf::from("/bin/curl"));
+        fallbacks.push(PathBuf::from("/opt/homebrew/bin/curl"));
+        fallbacks.push(PathBuf::from("/usr/local/bin/curl"));
+    }
+    fallbacks.into_iter().find(|p| p.is_file())
+}
+
+static CURL_MISSING_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 pub struct SystemClientUpdatesBackend {
     data_directory: PathBuf,
 }
@@ -1589,7 +1696,17 @@ impl ClientUpdatesBackend for SystemClientUpdatesBackend {
         let accept = accept.to_string();
         Box::pin(async move {
             use std::process::Stdio;
-            let mut cmd = tokio::process::Command::new("curl");
+            let curl = tokio::task::spawn_blocking(resolve_curl_binary)
+                .await
+                .ok()
+                .flatten();
+            let Some(curl_bin) = curl else {
+                if !CURL_MISSING_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!("[Sotto] client-update-curl-missing");
+                }
+                return None;
+            };
+            let mut cmd = tokio::process::Command::new(&curl_bin);
             cmd.args([
                 "--silent",
                 "--show-error",
@@ -1653,6 +1770,11 @@ impl ClientUpdatesBackend for SystemClientUpdatesBackend {
             if let Some(ref cwd) = req.cwd {
                 cmd.current_dir(cwd);
             }
+            // When an allow-list is given (Cursor / OpenCode / Muse), scrub all unrelated host
+            // environment variables (including other providers' API keys) first (`L3`).
+            if let Some(keys) = req.allow_env_keys {
+                crate::providers::side_process::keep_only_environment(&mut cmd, keys);
+            }
             let overrides_path = req
                 .env_overrides
                 .iter()
@@ -1689,6 +1811,7 @@ impl ClientUpdatesBackend for SystemClientUpdatesBackend {
                         detail: installer_detail(&err.to_string()),
                         printed: None,
                         stdout: None,
+                        timed_out: false,
                     };
                 }
             };
@@ -1698,6 +1821,7 @@ impl ClientUpdatesBackend for SystemClientUpdatesBackend {
                     detail: Some("Could not read installer output.".into()),
                     printed: None,
                     stdout: None,
+                    timed_out: false,
                 };
             };
             let Some(stderr_pipe) = child.stderr.take() else {
@@ -1706,27 +1830,31 @@ impl ClientUpdatesBackend for SystemClientUpdatesBackend {
                     detail: Some("Could not read installer error output.".into()),
                     printed: None,
                     stdout: None,
+                    timed_out: false,
                 };
             };
+            // Stream into shared buffers so a timed-out installer still preserves what it printed (`L1`).
+            let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let err_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
             let fut = async {
                 let (out_res, err_res) = tokio::join!(
-                    read_pipe_bounded(stdout_pipe, RUN_OUTPUT_BYTES),
-                    read_pipe_bounded(stderr_pipe, RUN_OUTPUT_BYTES),
+                    read_pipe_bounded_into(stdout_pipe, RUN_OUTPUT_BYTES, Arc::clone(&out_buf)),
+                    read_pipe_bounded_into(stderr_pipe, RUN_OUTPUT_BYTES, Arc::clone(&err_buf)),
                 );
-                let (out_bytes, out_exceeded) = out_res?;
-                let (err_bytes, err_exceeded) = err_res?;
+                let out_exceeded = out_res?;
+                let err_exceeded = err_res?;
                 if out_exceeded || err_exceeded {
                     let _ = child.kill().await;
                     let _ = child.wait().await;
-                    return Ok((None, out_bytes, err_bytes, true));
+                    return Ok((None, true));
                 }
                 let status = child.wait().await?;
-                Ok::<_, std::io::Error>((Some(status), out_bytes, err_bytes, false))
+                Ok::<_, std::io::Error>((Some(status), false))
             };
             match tokio::time::timeout(req.timeout, fut).await {
-                Ok(Ok((status_opt, out_bytes, err_bytes, exceeded))) => {
-                    let stdout = String::from_utf8_lossy(&out_bytes).into_owned();
-                    let stderr = String::from_utf8_lossy(&err_bytes).into_owned();
+                Ok(Ok((status_opt, exceeded))) => {
+                    let stdout = String::from_utf8_lossy(&out_buf.lock().unwrap()).into_owned();
+                    let stderr = String::from_utf8_lossy(&err_buf.lock().unwrap()).into_owned();
                     if exceeded {
                         let said = if !stderr.trim().is_empty() { &stderr } else { &stdout };
                         return ProcessRunResult {
@@ -1734,6 +1862,7 @@ impl ClientUpdatesBackend for SystemClientUpdatesBackend {
                             detail: Some("Installer output exceeded the limit.".into()),
                             printed: installer_output(said),
                             stdout: Some(stdout),
+                            timed_out: false,
                         };
                     }
                     if status_opt.is_some_and(|s| s.success()) {
@@ -1742,6 +1871,7 @@ impl ClientUpdatesBackend for SystemClientUpdatesBackend {
                             detail: None,
                             printed: None,
                             stdout: Some(stdout),
+                            timed_out: false,
                         }
                     } else {
                         let said = if !stderr.trim().is_empty() { &stderr } else { &stdout };
@@ -1750,6 +1880,7 @@ impl ClientUpdatesBackend for SystemClientUpdatesBackend {
                             detail: installer_detail(said),
                             printed: installer_output(said),
                             stdout: Some(stdout),
+                            timed_out: false,
                         }
                     }
                 }
@@ -1758,15 +1889,22 @@ impl ClientUpdatesBackend for SystemClientUpdatesBackend {
                     detail: installer_detail(&err.to_string()),
                     printed: None,
                     stdout: None,
+                    timed_out: false,
                 },
                 Err(_) => {
                     let _ = child.kill().await;
                     let _ = child.wait().await;
+                    let stdout = String::from_utf8_lossy(&out_buf.lock().unwrap()).into_owned();
+                    let stderr = String::from_utf8_lossy(&err_buf.lock().unwrap()).into_owned();
+                    let said = if !stderr.trim().is_empty() { &stderr } else { &stdout };
+                    let detail = installer_detail(said)
+                        .unwrap_or_else(|| "The installer timed out.".into());
                     ProcessRunResult {
                         ok: false,
-                        detail: Some("operation timed out".into()),
-                        printed: None,
-                        stdout: None,
+                        detail: Some(detail),
+                        printed: installer_output(said),
+                        stdout: (!stdout.is_empty()).then_some(stdout),
+                        timed_out: true,
                     }
                 }
             }
@@ -1875,6 +2013,7 @@ impl ClientUpdatesBackend for SystemClientUpdatesBackend {
                     executable: mise.to_string_lossy().into_owned(),
                     args: vec!["upgrade".into(), "--help".into()],
                     cwd: None,
+                    allow_env_keys: None,
                     env_overrides: Vec::new(),
                     strip_env_ci: Vec::new(),
                     timeout: Duration::from_secs(5),
@@ -1901,6 +2040,7 @@ struct UpdateAction {
     executable: String,
     args: Vec<String>,
     cwd: Option<PathBuf>,
+    allow_env_keys: Option<&'static [&'static str]>,
     env_overrides: Vec<(String, String)>,
     strip_env_ci: Vec<String>,
     mise_list: Option<MiseListSpec>,
@@ -2007,6 +2147,9 @@ impl ProviderClients {
     }
 
     pub async fn published_version(&self, provider: &str, afresh: bool) -> Option<String> {
+        if provider == "muse" {
+            return self.published_muse_version("muse-stable", afresh).await;
+        }
         if provider == "cursor" {
             let key = "cursor:install";
             if let Some(v) = self.cached_version(key, afresh) {
@@ -2019,6 +2162,9 @@ impl ProviderClients {
             let version = parse_cursor_published_version(&body)?;
             self.store_cached_version(key, &version);
             return Some(version);
+        }
+        if provider == "antigravity" {
+            return self.published_antigravity_version(afresh).await;
         }
         let pkg = client_package(provider)?;
         if let Some(v) = self.cached_version(pkg, afresh) {
@@ -2041,6 +2187,43 @@ impl ProviderClients {
             .filter(|s| !s.is_empty() && s.len() <= 64)?
             .to_string();
         self.store_cached_version(pkg, &version);
+        Some(version)
+    }
+
+    /// Reads Google's Antigravity platform manifest (`publishedAntigravityVersion`, `antigravityRelease.ts`).
+    async fn published_antigravity_version(&self, afresh: bool) -> Option<String> {
+        let key = "antigravity:manifest";
+        if let Some(v) = self.cached_version(key, afresh) {
+            return Some(v);
+        }
+        let target = current_antigravity_platform(self.windows);
+        let target_name = antigravity_target(target)?;
+        let url = format!("{ANTIGRAVITY_MANIFEST_BASE}/{target_name}.json");
+        let body = self
+            .backend
+            .fetch_text(&url, "application/json", ANTIGRAVITY_MANIFEST_MAX_BYTES)
+            .await?;
+        let version = parse_antigravity_release(&body, target)?;
+        self.store_cached_version(key, &version);
+        Some(version)
+    }
+
+    /// Reads Muse's public release channel feed (`publishedMuseVersion`, `providerClients.ts:839-853`).
+    async fn published_muse_version(&self, channel: &str, afresh: bool) -> Option<String> {
+        if channel != "muse-stable" && channel != "muse-canary" {
+            return None;
+        }
+        let key = format!("muse:{channel}");
+        if let Some(v) = self.cached_version(&key, afresh) {
+            return Some(v);
+        }
+        let url = format!("{MUSE_CHANNELS_BASE}/{channel}");
+        let body = self
+            .backend
+            .fetch_text(&url, "application/json", MUSE_FEED_MAX_BYTES)
+            .await?;
+        let version = parse_muse_published_version(&body, channel)?;
+        self.store_cached_version(&key, &version);
         Some(version)
     }
 
@@ -2099,6 +2282,7 @@ impl ProviderClients {
                     executable: node.to_string_lossy().into_owned(),
                     args,
                     cwd: None,
+                    allow_env_keys: None,
                     env_overrides: Vec::new(),
                     strip_env_ci: Vec::new(),
                     mise_list: None,
@@ -2130,9 +2314,19 @@ impl ProviderClients {
                 } else {
                     Vec::new()
                 };
+                // Scrub unrelated host env vars (e.g. other providers' API keys) for OpenCode and
+                // Cursor self-updaters (`opencodeEnvironment` / `cursorEnvironment`, `L3`).
+                let mut allow_env_keys: Option<&'static [&'static str]> = None;
                 let mut env_overrides: Vec<(String, String)> = Vec::new();
-                if !self.data_directory.as_os_str().is_empty() {
-                    if provider == "opencode" {
+                if provider == "opencode" {
+                    allow_env_keys = Some(OPENCODE_ENVIRONMENT_KEYS);
+                    env_overrides.push(("OPENCODE_DISABLE_AUTOUPDATE".into(), "1".into()));
+                    env_overrides.push((
+                        "OPENCODE_CONFIG_CONTENT".into(),
+                        r#"{"share":"disabled","update":"disable"}"#.into(),
+                    ));
+                    env_overrides.push(("OPENCODE_PASSWORD".into(), uuid::Uuid::new_v4().to_string()));
+                    if !self.data_directory.as_os_str().is_empty() {
                         let base = self.data_directory.join("opencode");
                         env_overrides.push((
                             "XDG_CONFIG_HOME".into(),
@@ -2150,7 +2344,12 @@ impl ProviderClients {
                             "XDG_CACHE_HOME".into(),
                             base.join("cache").to_string_lossy().into_owned(),
                         ));
-                    } else if provider == "cursor" {
+                    }
+                } else if provider == "cursor" {
+                    allow_env_keys = Some(crate::providers::acp_side::CURSOR_ENVIRONMENT_KEYS);
+                    env_overrides.push(("CURSOR_INVOKED_AS".into(), "agent".into()));
+                    env_overrides.push(("NO_OPEN_BROWSER".into(), "1".into()));
+                    if !self.data_directory.as_os_str().is_empty() {
                         env_overrides.push((
                             "CURSOR_CONFIG_DIR".into(),
                             self.data_directory
@@ -2167,6 +2366,7 @@ impl ProviderClients {
                     executable: exe.to_string_lossy().into_owned(),
                     args,
                     cwd: None,
+                    allow_env_keys,
                     env_overrides,
                     strip_env_ci: strip,
                     mise_list: None,
@@ -2205,6 +2405,7 @@ impl ProviderClients {
                     executable: mise.to_string_lossy().into_owned(),
                     args,
                     cwd: self.home.clone(),
+                    allow_env_keys: None,
                     env_overrides: vec![("MISE_MINIMUM_RELEASE_AGE".into(), "0s".into())],
                     strip_env_ci: Vec::new(),
                     mise_list,
@@ -2231,6 +2432,35 @@ impl ProviderClients {
             };
         }
         let executable = self.backend.locate_client(provider).await;
+        if provider == "muse" {
+            let maker = executable
+                .as_deref()
+                .and_then(|exe| muse_maker_install_for_exe(exe, &self.env, self.windows));
+            let channel_opt = muse_release_channel(executable.as_deref(), &self.env);
+            let latest = match channel_opt {
+                Some(ch) => self.published_muse_version(ch, afresh).await,
+                None => None,
+            };
+            let behind = latest
+                .as_deref()
+                .is_some_and(|pub_v| compare_muse_versions(installed, pub_v) == Some(Ordering::Less));
+            let by_hand = maker.as_ref().and_then(|m| muse_by_hand(m, self.windows));
+            let can_install = maker.is_some() && behind;
+            return ClientUpdateRow {
+                id: provider.to_string(),
+                installed: installed.to_string(),
+                behind,
+                can_install,
+                channel: if maker.is_some() { "self-update".into() } else { "unknown".into() },
+                state: "idle".into(),
+                checked_at: Some(checked_at),
+                published: latest,
+                command: by_hand.as_ref().and_then(|lines| lines.first().cloned()),
+                by_hand,
+                steps: maker.map(|_| 1),
+                ..Default::default()
+            };
+        }
         let install = detect_client_install(
             provider,
             executable.as_deref(),
@@ -2247,7 +2477,7 @@ impl ProviderClients {
         } else {
             None
         };
-        let asks = install.channel != "devin-app" && provider != "muse";
+        let asks = install.channel != "devin-app";
         let latest = if !asks {
             None
         } else if let Some(ch) = claude_channel {
@@ -2314,6 +2544,7 @@ impl ProviderClients {
                 executable: mise.to_string(),
                 args: vec!["cache".into(), "clear".into(), spec.tool.clone()],
                 cwd: self.home.clone(),
+                allow_env_keys: None,
                 env_overrides: env_overrides.to_vec(),
                 strip_env_ci: Vec::new(),
                 timeout: Duration::from_secs(30),
@@ -2334,6 +2565,7 @@ impl ProviderClients {
                 executable: mise.to_string(),
                 args,
                 cwd: self.home.clone(),
+                allow_env_keys: None,
                 env_overrides: env_overrides.to_vec(),
                 strip_env_ci: Vec::new(),
                 timeout: Duration::from_secs(30),
@@ -2364,6 +2596,149 @@ impl ProviderClients {
         }
     }
 
+    async fn install_muse(&self, maker: &MuseMakerInstall) -> InstallOutcome {
+        let endpoint = if self.windows {
+            "https://dev.meta.ai/install.ps1"
+        } else {
+            "https://dev.meta.ai/install.sh"
+        };
+        let Some(script) = self
+            .backend
+            .fetch_text(endpoint, "text/plain", MUSE_INSTALLER_MAX_BYTES)
+            .await
+            .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
+        else {
+            return InstallOutcome {
+                ok: false,
+                detail: Some(
+                    "Muse\u{2019}s installer could not be downloaded. Nothing was replaced. Try again.".into(),
+                ),
+                printed: None,
+                step: Some(1),
+                failure: Some("download".into()),
+            };
+        };
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let tmp_path = std::env::temp_dir().join(format!("sotto-muse-update-{}", uuid::Uuid::new_v4()));
+        if fs::create_dir(&tmp_path).is_err() {
+            return InstallOutcome {
+                ok: false,
+                detail: Some(
+                    "Muse\u{2019}s installer could not be downloaded. Nothing was replaced. Try again.".into(),
+                ),
+                printed: None,
+                step: Some(1),
+                failure: Some("download".into()),
+            };
+        }
+        let tmp_dir = TempDirGuard(tmp_path);
+        let script_file = tmp_dir.0.join(if self.windows { "install.ps1" } else { "install.sh" });
+        let write_ok = {
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            opts.open(&script_file)
+                .and_then(|mut f| std::io::Write::write_all(&mut f, script.as_bytes()))
+                .is_ok()
+        };
+        if !write_ok {
+            return InstallOutcome {
+                ok: false,
+                detail: Some(
+                    "Muse\u{2019}s installer could not be downloaded. Nothing was replaced. Try again.".into(),
+                ),
+                printed: None,
+                step: Some(1),
+                failure: Some("download".into()),
+            };
+        }
+        let runner = if self.windows {
+            let sys_root = env_get_ci(&self.env, "SystemRoot")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+            sys_root
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            "/bin/bash".into()
+        };
+        let script_arg = script_file.to_string_lossy().into_owned();
+        let args = if self.windows {
+            vec![
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-ExecutionPolicy".into(),
+                "Bypass".into(),
+                "-File".into(),
+                script_arg,
+            ]
+        } else {
+            vec![script_arg]
+        };
+        let env_overrides = vec![
+            ("MUSE_INSTALL_DIR".into(), maker.directory.to_string_lossy().into_owned()),
+            ("MUSE_CHANNEL".into(), maker.channel.into()),
+            ("MUSE_UPGRADE_MODE".into(), "1".into()),
+            ("MUSE_NO_MODIFY_PATH".into(), "1".into()),
+            ("MUSE_LOGIN".into(), "0".into()),
+        ];
+        let res = self
+            .backend
+            .run_process(ProcessRunRequest {
+                executable: runner,
+                args,
+                cwd: None,
+                allow_env_keys: Some(MUSE_INSTALL_ENVIRONMENT_KEYS),
+                env_overrides,
+                strip_env_ci: Vec::new(),
+                timeout: UPDATE_TIMEOUT,
+            })
+            .await;
+        drop(tmp_dir);
+        if res.ok {
+            return InstallOutcome {
+                ok: true,
+                detail: None,
+                printed: None,
+                step: None,
+                failure: None,
+            };
+        }
+        let combined = res
+            .printed
+            .as_deref()
+            .or(res.detail.as_deref())
+            .unwrap_or("");
+        let failure = if !res.timed_out && is_download_failed(combined) {
+            "download"
+        } else {
+            "installer"
+        };
+        InstallOutcome {
+            ok: false,
+            detail: res.detail.or_else(|| {
+                Some("Muse\u{2019}s installer did not finish. Existing threads keep their client. Try again.".into())
+            }),
+            printed: res.printed,
+            step: Some(1),
+            failure: Some(failure.into()),
+        }
+    }
+
     /// Runs the update for one provider client (`ProviderClients.install`, `providerClients.ts:897-957`),
     /// calling `on_step(1)` / `on_step(2)` as each step begins.
     pub async fn install<F>(
@@ -2377,6 +2752,24 @@ impl ProviderClients {
     {
         let label = provider_label(provider);
         let executable = self.backend.locate_client(provider).await;
+        if provider == "muse" {
+            if let Some(maker) = executable
+                .as_deref()
+                .and_then(|exe| muse_maker_install_for_exe(exe, &self.env, self.windows))
+            {
+                on_step(1);
+                return self.install_muse(&maker).await;
+            }
+            return InstallOutcome {
+                ok: false,
+                detail: Some(format!(
+                    "Sotto does not know how {label} was installed, so it will not replace it."
+                )),
+                printed: None,
+                step: None,
+                failure: None,
+            };
+        }
         let install = detect_client_install(
             provider,
             executable.as_deref(),
@@ -2442,6 +2835,7 @@ impl ProviderClients {
                 executable: action.executable.clone(),
                 args: action.args.clone(),
                 cwd: action.cwd.clone(),
+                allow_env_keys: action.allow_env_keys,
                 env_overrides: action.env_overrides.clone(),
                 strip_env_ci: action.strip_env_ci.clone(),
                 timeout: UPDATE_TIMEOUT,
@@ -2454,7 +2848,7 @@ impl ProviderClients {
                 .as_deref()
                 .or(upgrade.detail.as_deref())
                 .unwrap_or("");
-            if is_download_failed(combined) {
+            if !upgrade.timed_out && is_download_failed(combined) {
                 return InstallOutcome {
                     ok: false,
                     detail: upgrade.detail,
@@ -2498,6 +2892,7 @@ impl ProviderClients {
                 executable: step2.mise.to_string_lossy().into_owned(),
                 args: vec!["where".into(), step2.tool.clone()],
                 cwd: self.home.clone(),
+                allow_env_keys: None,
                 env_overrides: Vec::new(),
                 strip_env_ci: Vec::new(),
                 timeout: Duration::from_secs(30),
@@ -2555,6 +2950,7 @@ impl ProviderClients {
                 executable: node.to_string_lossy().into_owned(),
                 args: vec![script.to_string_lossy().into_owned()],
                 cwd: Some(pkg_folder),
+                allow_env_keys: None,
                 env_overrides: Vec::new(),
                 strip_env_ci: Vec::new(),
                 timeout: UPDATE_TIMEOUT,
@@ -2717,6 +3113,390 @@ fn parse_cursor_published_version(script: &str) -> Option<String> {
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AntigravityPlatform {
+    platform: &'static str,
+    arch: &'static str,
+    musl: bool,
+}
+
+fn current_antigravity_platform(windows: bool) -> AntigravityPlatform {
+    let platform = if windows {
+        "win32"
+    } else if cfg!(target_os = "macos") {
+        "darwin"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else {
+        std::env::consts::OS
+    };
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        other => other,
+    };
+    let musl = platform == "linux"
+        && Path::new(if arch == "arm64" {
+            "/lib/libc.musl-aarch64.so.1"
+        } else {
+            "/lib/libc.musl-x86_64.so.1"
+        })
+        .exists();
+    AntigravityPlatform {
+        platform,
+        arch,
+        musl,
+    }
+}
+
+/// Platform manifest name (`windows_amd64`, `darwin_arm64`, `linux_amd64_musl`, `antigravityRelease.ts:39-43`).
+fn antigravity_target(target: AntigravityPlatform) -> Option<String> {
+    if !matches!(target.platform, "darwin" | "linux" | "win32")
+        || !matches!(target.arch, "x64" | "arm64")
+    {
+        return None;
+    }
+    let os = if target.platform == "win32" {
+        "windows"
+    } else {
+        target.platform
+    };
+    let arch = if target.arch == "x64" {
+        "amd64"
+    } else {
+        target.arch
+    };
+    let musl = if target.platform == "linux" && target.musl {
+        "_musl"
+    } else {
+        ""
+    };
+    Some(format!("{os}_{arch}{musl}"))
+}
+
+fn is_plain_semver(s: &str) -> bool {
+    let mut parts = s.split('.');
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(a), Some(b), Some(c), None)
+            if !a.is_empty()
+                && a.bytes().all(|x| x.is_ascii_digit())
+                && !b.is_empty()
+                && b.bytes().all(|x| x.is_ascii_digit())
+                && !c.is_empty()
+                && c.bytes().all(|x| x.is_ascii_digit())
+    )
+}
+
+/// Validates Google's Antigravity manifest and returns its version (`parseAntigravityRelease`, `antigravityRelease.ts:52-70`).
+fn parse_antigravity_release(body: &str, target: AntigravityPlatform) -> Option<String> {
+    antigravity_target(target)?;
+    let parsed: Value = serde_json::from_str(body).ok()?;
+    let version = parsed.get("version").and_then(Value::as_str)?;
+    let url = parsed.get("url").and_then(Value::as_str)?;
+    let sha512 = parsed.get("sha512").and_then(Value::as_str)?;
+    if !is_plain_semver(version)
+        || url.len() > 512
+        || sha512.len() != 128
+        || !sha512.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let musl = target.platform == "linux" && target.musl;
+    let os = match target.platform {
+        "darwin" => "mac",
+        "win32" => "windows",
+        _ => "linux",
+    };
+    let cpu = if target.arch == "x64" { "x64" } else { "arm64" };
+    let suffix = if musl { "_musl" } else { "" };
+    let ext = if target.platform == "win32" { "exe" } else { "tar.gz" };
+    let folder_os = if target.platform == "win32" {
+        "windows"
+    } else {
+        target.platform
+    };
+    let folder_arch = if target.arch == "arm64" { "arm" } else { "x64" };
+    let folder_musl = if musl { "-musl" } else { "" };
+    let folder = format!("{folder_os}-{folder_arch}{folder_musl}");
+    let prefix = format!("{ANTIGRAVITY_DOWNLOAD_BASE}{version}-");
+    let rest = url.strip_prefix(&prefix)?;
+    let (build_num, tail) = rest.split_once('/')?;
+    if build_num.is_empty() || !build_num.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let expected_tail = format!("{folder}/cli_{os}_{cpu}{suffix}.{ext}");
+    if tail != expected_tail {
+        return None;
+    }
+    Some(version.to_string())
+}
+
+#[derive(Debug, Clone)]
+struct MuseMakerInstall {
+    directory: PathBuf,
+    channel: &'static str,
+}
+
+type MuseVersionParts = (u128, u128, u128, Option<(u128, u128)>);
+
+fn parse_muse_version_parts(value: &str) -> Option<MuseVersionParts> {
+    if let Some((semver, rev)) = value.split_once("-R") {
+        let (a, b, c) = parse_three_u128(semver)?;
+        let (r1, r2) = match rev.split_once('.') {
+            Some((left, right)) if !left.is_empty() && !right.is_empty() => {
+                if !left.bytes().all(|x| x.is_ascii_digit())
+                    || !right.bytes().all(|x| x.is_ascii_digit())
+                {
+                    return None;
+                }
+                (left.parse::<u128>().ok()?, right.parse::<u128>().ok()?)
+            }
+            None if !rev.is_empty() && rev.bytes().all(|x| x.is_ascii_digit()) => {
+                (rev.parse::<u128>().ok()?, 0)
+            }
+            _ => return None,
+        };
+        Some((a, b, c, Some((r1, r2))))
+    } else {
+        let (a, b, c) = parse_three_u128(value)?;
+        Some((a, b, c, None))
+    }
+}
+
+fn parse_three_u128(s: &str) -> Option<(u128, u128, u128)> {
+    let mut parts = s.split('.');
+    let (Some(a), Some(b), Some(c), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return None;
+    };
+    if a.is_empty()
+        || b.is_empty()
+        || c.is_empty()
+        || !a.bytes().all(|x| x.is_ascii_digit())
+        || !b.bytes().all(|x| x.is_ascii_digit())
+        || !c.bytes().all(|x| x.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((a.parse().ok()?, b.parse().ok()?, c.parse().ok()?))
+}
+
+fn is_valid_muse_native_version(value: &str) -> bool {
+    value.len() <= 64
+        && value.trim() == value
+        && matches!(parse_muse_version_parts(value), Some((_, _, _, Some(_))))
+}
+
+/// Compares Muse versions (`compareMuseVersions`, `museClientInstall.ts:130-140`).
+/// Native `-R<n>(.<m>)?` build numbers are compared only when both versions carry them.
+pub fn compare_muse_versions(installed: &str, published: &str) -> Option<Ordering> {
+    let (la, lb, lc, lrev) = parse_muse_version_parts(installed)?;
+    let (ra, rb, rc, rrev) = parse_muse_version_parts(published)?;
+    let base = (la, lb, lc).cmp(&(ra, rb, rc));
+    if base != Ordering::Equal {
+        return Some(base);
+    }
+    match (lrev, rrev) {
+        (Some(l), Some(r)) => Some(l.cmp(&r)),
+        _ => Some(Ordering::Equal),
+    }
+}
+
+fn parse_muse_published_version(body: &str, channel: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    if value.get("channel").and_then(Value::as_str) != Some(channel) {
+        return None;
+    }
+    let version = value.get("version").and_then(Value::as_str)?;
+    if !is_valid_muse_native_version(version) {
+        return None;
+    }
+    Some(version.to_string())
+}
+
+fn read_small_record(path: &Path) -> Option<String> {
+    use std::io::Read;
+    const LIMIT: usize = 128;
+    let file = fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(LIMIT + 1);
+    file.take((LIMIT + 1) as u64).read_to_end(&mut buf).ok()?;
+    if buf.len() > LIMIT {
+        return None;
+    }
+    Some(String::from_utf8(buf).ok()?.trim().to_string())
+}
+
+fn muse_release_channel(
+    executable: Option<&Path>,
+    env: &HashMap<String, String>,
+) -> Option<&'static str> {
+    if let Some(configured) = env_get_ci(env, "MUSE_CHANNEL").filter(|s| !s.is_empty()) {
+        return match configured {
+            "muse-stable" => Some("muse-stable"),
+            "muse-canary" => Some("muse-canary"),
+            _ => None,
+        };
+    }
+    let Some(exe) = executable.filter(|p| p.is_absolute()) else {
+        return Some("muse-stable");
+    };
+    let Some(dir) = exe.parent() else {
+        return Some("muse-stable");
+    };
+    let path = dir.join(".muse-channel");
+    if !path.exists() {
+        return Some("muse-stable");
+    }
+    match read_small_record(&path).as_deref() {
+        Some("muse-stable") => Some("muse-stable"),
+        Some("muse-canary") => Some("muse-canary"),
+        _ => None,
+    }
+}
+
+fn muse_is_native_binary(candidate: &Path, windows: bool) -> bool {
+    use std::io::Read;
+    let Ok(real) = fs::canonicalize(candidate) else {
+        return false;
+    };
+    let Ok(file) = fs::File::open(&real) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    if !windows {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    let mut head = Vec::with_capacity(4096);
+    if file.take(4096).read_to_end(&mut head).is_err() {
+        return false;
+    }
+    if windows {
+        if head.len() < 64 || &head[0..2] != b"MZ" {
+            return false;
+        }
+        let at = u32::from_le_bytes([head[60], head[61], head[62], head[63]]) as usize;
+        at >= 64 && at + 4 <= head.len() && &head[at..at + 4] == b"PE\0\0"
+    } else {
+        if head.len() < 4 {
+            return false;
+        }
+        let magic = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
+        matches!(
+            magic,
+            0x7f454c46
+                | 0xfeedface
+                | 0xcefaedfe
+                | 0xfeedfacf
+                | 0xcffaedfe
+                | 0xcafebabe
+                | 0xbebafeca
+                | 0xcafebabf
+                | 0xbfbafeca
+        )
+    }
+}
+
+fn muse_maker_install_for_exe(
+    executable: &Path,
+    env: &HashMap<String, String>,
+    windows: bool,
+) -> Option<MuseMakerInstall> {
+    if !executable.is_absolute() {
+        return None;
+    }
+    let dir = executable.parent()?;
+    let version = read_small_record(&dir.join(".muse-version"))?;
+    if !is_valid_muse_native_version(&version) {
+        return None;
+    }
+    let channel_path = dir.join(".muse-channel");
+    let channel_present = channel_path.exists();
+    let channel_rec = read_small_record(&channel_path);
+    if channel_present
+        && !matches!(channel_rec.as_deref(), Some("muse-stable") | Some("muse-canary"))
+    {
+        return None;
+    }
+    let file_channel = if channel_rec.as_deref() == Some("muse-canary") {
+        "muse-canary"
+    } else {
+        "muse-stable"
+    };
+    let configured = env_get_ci(env, "MUSE_CHANNEL").filter(|s| !s.is_empty());
+    let channel = match configured {
+        Some("muse-stable") => "muse-stable",
+        Some("muse-canary") => "muse-canary",
+        Some(_) => return None,
+        None => file_channel,
+    };
+    let launchers: &[&str] = if windows {
+        &["muse.cmd", ".muse-launcher.ps1"]
+    } else {
+        &["muse"]
+    };
+    for name in launchers {
+        if !dir.join(name).is_file() {
+            return None;
+        }
+    }
+    let binary_name = format!("muse-bin-{version}{}", if windows { ".exe" } else { "" });
+    let binary = dir.join(binary_name);
+    if !muse_is_native_binary(&binary, windows) {
+        return None;
+    }
+    let real_bin = fs::canonicalize(&binary).ok()?;
+    let real_dir = fs::canonicalize(dir).ok()?;
+    if real_bin.parent() != Some(real_dir.as_path()) {
+        return None;
+    }
+    let real_exe = fs::canonicalize(executable).ok()?;
+    if real_exe != real_bin {
+        return None;
+    }
+    Some(MuseMakerInstall {
+        directory: real_dir,
+        channel,
+    })
+}
+
+fn muse_by_hand(install: &MuseMakerInstall, windows: bool) -> Option<Vec<String>> {
+    let dir_str = install.directory.to_string_lossy();
+    let lines = if windows {
+        let quoted = format!("'{}'", dir_str.replace('\'', "''"));
+        vec![
+            format!("$env:MUSE_INSTALL_DIR = {quoted}"),
+            format!("$env:MUSE_CHANNEL = '{}'", install.channel),
+            "$env:MUSE_UPGRADE_MODE = '1'; $env:MUSE_NO_MODIFY_PATH = '1'; $env:MUSE_LOGIN = '0'".into(),
+            "irm https://dev.meta.ai/install.ps1 | iex".into(),
+        ]
+    } else {
+        let quoted = format!("'{}'", dir_str.replace('\'', "'\"'\"'"));
+        vec![
+            format!("export MUSE_INSTALL_DIR={quoted}"),
+            format!("export MUSE_CHANNEL='{}'", install.channel),
+            "export MUSE_UPGRADE_MODE=1 MUSE_NO_MODIFY_PATH=1 MUSE_LOGIN=0".into(),
+            "curl -fsSL https://dev.meta.ai/install.sh | bash".into(),
+        ]
+    };
+    if lines.iter().all(|l| l.len() <= 300) {
+        Some(lines)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2742,6 +3522,7 @@ mod tests {
             self.runs.lock().unwrap().push(req);
             let res = self.run_results.lock().unwrap().pop_front().unwrap_or(ProcessRunResult {
                 ok: true,
+                timed_out: false,
                 detail: None,
                 printed: None,
                 stdout: Some(String::new()),
@@ -2767,6 +3548,16 @@ mod tests {
         fn mise_supports_release_age(&self, _mise: &Path) -> BoxFuture<'_, bool> {
             let flag = self.release_age;
             Box::pin(async move { flag })
+        }
+    }
+
+    fn ok_run(stdout: &str) -> ProcessRunResult {
+        ProcessRunResult {
+            ok: true,
+            timed_out: false,
+            detail: None,
+            printed: None,
+            stdout: Some(stdout.into()),
         }
     }
 
@@ -2854,19 +3645,14 @@ mod tests {
             runs: StdMutex::new(Vec::new()),
             run_results: StdMutex::new(std::collections::VecDeque::from([
                 // Codex check -> install: cache clear (ok), ls-remote returns other-build -> not-listed!
-                ProcessRunResult { ok: true, detail: None, printed: None, stdout: Some(String::new()) },
-                ProcessRunResult { ok: true, detail: None, printed: None, stdout: Some("0.158.0-alpha.1\n".into()) },
+                ok_run(""),
+                ok_run("0.158.0-alpha.1\n"),
                 // Grok install: cache clear, ls-remote (listed), mise install (ok), mise where, node postinstall (ok)
-                ProcessRunResult { ok: true, detail: None, printed: None, stdout: Some(String::new()) },
-                ProcessRunResult { ok: true, detail: None, printed: None, stdout: Some("1.0.43\n".into()) },
-                ProcessRunResult { ok: true, detail: None, printed: None, stdout: Some(String::new()) },
-                ProcessRunResult {
-                    ok: true,
-                    detail: None,
-                    printed: None,
-                    stdout: Some(format!("{}\n", grok_pkg_root.to_string_lossy())),
-                },
-                ProcessRunResult { ok: true, detail: None, printed: None, stdout: Some("ok\n".into()) },
+                ok_run(""),
+                ok_run("1.0.43\n"),
+                ok_run(""),
+                ok_run(&format!("{}\n", grok_pkg_root.to_string_lossy())),
+                ok_run("ok\n"),
             ])),
         });
 
@@ -2904,5 +3690,224 @@ mod tests {
         let grok_res = pc.install("grok", Some("1.0.43"), |s| grok_steps.push(s)).await;
         assert!(grok_res.ok, "{grok_res:?}");
         assert_eq!(grok_steps, vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn timeout_failure_stays_installer_and_preserves_printed_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let exe = home.join(".local/bin/claude");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, "bin").unwrap();
+
+        let backend = Arc::new(MockBackend {
+            fetches: HashMap::new(),
+            clients: HashMap::from([("claude".into(), exe)]),
+            node: None,
+            npm_cli: None,
+            mise: None,
+            release_age: false,
+            runs: StdMutex::new(Vec::new()),
+            run_results: StdMutex::new(std::collections::VecDeque::from([ProcessRunResult {
+                ok: false,
+                timed_out: true,
+                detail: Some("The installer timed out.".into()),
+                printed: Some("fetching package\noperation timed out waiting on lock".into()),
+                stdout: None,
+            }])),
+        });
+        let pc = ProviderClients::with_backend(
+            Arc::clone(&backend) as Arc<dyn ClientUpdatesBackend>,
+            HashMap::new(),
+            Some(home),
+            false,
+            tmp.path().join("managed"),
+        );
+
+        let outcome = pc.install("claude", Some("2.0.0"), |_| {}).await;
+        assert!(!outcome.ok);
+        assert_eq!(outcome.failure.as_deref(), Some("installer"));
+        assert_eq!(outcome.detail.as_deref(), Some("The installer timed out."));
+        assert!(
+            outcome
+                .printed
+                .as_deref()
+                .is_some_and(|p| p.contains("fetching package"))
+        );
+    }
+
+    #[tokio::test]
+    async fn antigravity_manifest_and_muse_channel_checks_work() {
+        let sha = "a".repeat(128);
+        let linux_target = AntigravityPlatform {
+            platform: "linux",
+            arch: "x64",
+            musl: false,
+        };
+        let valid_manifest = format!(
+            r#"{{"version":"1.9.0","url":"https://storage.googleapis.com/antigravity-public/antigravity-cli/1.9.0-42/linux-x64/cli_linux_x64.tar.gz","sha512":"{sha}"}}"#
+        );
+        assert_eq!(
+            parse_antigravity_release(&valid_manifest, linux_target).as_deref(),
+            Some("1.9.0")
+        );
+        let wrong_host = format!(
+            r#"{{"version":"1.9.0","url":"https://evil.example/antigravity-cli/1.9.0-42/linux-x64/cli_linux_x64.tar.gz","sha512":"{sha}"}}"#
+        );
+        assert_eq!(parse_antigravity_release(&wrong_host, linux_target), None);
+
+        // Muse version comparison and channel feed validation (`N5`).
+        assert_eq!(
+            compare_muse_versions("0.5.0-R12.1", "0.5.0-R12.2"),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare_muse_versions("0.5.0", "0.5.0-R99"),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            parse_muse_published_version(
+                r#"{"channel":"muse-stable","version":"0.6.0-R5"}"#,
+                "muse-stable"
+            )
+            .as_deref(),
+            Some("0.6.0-R5")
+        );
+        assert_eq!(
+            parse_muse_published_version(
+                r#"{"channel":"muse-canary","version":"0.6.0-R5"}"#,
+                "muse-stable"
+            ),
+            None
+        );
+
+        // End-to-end `ProviderClients::published_version` for Antigravity on current platform (`L2`).
+        let cur_target = current_antigravity_platform(false);
+        if let Some(target_name) = antigravity_target(cur_target) {
+            let os = if cur_target.platform == "darwin" { "mac" } else { "linux" };
+            let cpu = cur_target.arch;
+            let suffix = if cur_target.musl { "_musl" } else { "" };
+            let folder_arch = if cur_target.arch == "arm64" { "arm" } else { "x64" };
+            let folder_musl = if cur_target.musl { "-musl" } else { "" };
+            let url = format!("{ANTIGRAVITY_MANIFEST_BASE}/{target_name}.json");
+            let body = format!(
+                r#"{{"version":"1.10.0","url":"https://storage.googleapis.com/antigravity-public/antigravity-cli/1.10.0-7/{}-{folder_arch}{folder_musl}/cli_{os}_{cpu}{suffix}.tar.gz","sha512":"{sha}"}}"#,
+                cur_target.platform
+            );
+            let backend = Arc::new(MockBackend {
+                fetches: HashMap::from([(url, body)]),
+                clients: HashMap::new(),
+                node: None,
+                npm_cli: None,
+                mise: None,
+                release_age: false,
+                runs: StdMutex::new(Vec::new()),
+                run_results: StdMutex::new(std::collections::VecDeque::new()),
+            });
+            let pc = ProviderClients::with_backend(
+                backend,
+                HashMap::new(),
+                None,
+                false,
+                PathBuf::new(),
+            );
+            assert_eq!(
+                pc.published_version("antigravity", true).await.as_deref(),
+                Some("1.10.0")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cursor_and_opencode_self_updaters_scrub_unrelated_env_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let cursor_exe = home.join(".local/bin/agent");
+        let opencode_exe = home.join(".opencode/bin/opencode");
+        fs::create_dir_all(cursor_exe.parent().unwrap()).unwrap();
+        fs::create_dir_all(opencode_exe.parent().unwrap()).unwrap();
+        fs::write(&cursor_exe, "bin").unwrap();
+        fs::write(&opencode_exe, "bin").unwrap();
+
+        let backend = Arc::new(MockBackend {
+            fetches: HashMap::new(),
+            clients: HashMap::from([
+                ("cursor".into(), cursor_exe),
+                ("opencode".into(), opencode_exe),
+            ]),
+            node: None,
+            npm_cli: None,
+            mise: None,
+            release_age: false,
+            runs: StdMutex::new(Vec::new()),
+            run_results: StdMutex::new(std::collections::VecDeque::from([ok_run(""), ok_run("")])),
+        });
+        let pc = ProviderClients::with_backend(
+            Arc::clone(&backend) as Arc<dyn ClientUpdatesBackend>,
+            HashMap::new(),
+            Some(home),
+            false,
+            tmp.path().join("managed"),
+        );
+
+        assert!(pc.install("cursor", None, |_| {}).await.ok);
+        assert!(pc.install("opencode", None, |_| {}).await.ok);
+
+        let runs = backend.runs.lock().unwrap();
+        assert_eq!(runs.len(), 2);
+        let cursor_allow = runs[0].allow_env_keys.expect("cursor allow list");
+        assert!(!cursor_allow.iter().any(|k| k.eq_ignore_ascii_case("ANTHROPIC_API_KEY")));
+        assert!(!cursor_allow.iter().any(|k| k.eq_ignore_ascii_case("OPENAI_API_KEY")));
+        assert!(runs[0].env_overrides.iter().any(|(k, v)| k == "CURSOR_INVOKED_AS" && v == "agent"));
+        assert!(runs[0].env_overrides.iter().any(|(k, v)| k == "NO_OPEN_BROWSER" && v == "1"));
+
+        let opencode_allow = runs[1].allow_env_keys.expect("opencode allow list");
+        assert!(!opencode_allow.iter().any(|k| k.eq_ignore_ascii_case("ANTHROPIC_API_KEY")));
+        assert!(!opencode_allow.iter().any(|k| k.eq_ignore_ascii_case("XAI_API_KEY")));
+        assert!(runs[1]
+            .env_overrides
+            .iter()
+            .any(|(k, v)| k == "OPENCODE_DISABLE_AUTOUPDATE" && v == "1"));
+    }
+
+    #[test]
+    fn npm_detection_rejects_unrelated_global_root_when_equal_to_prefix_and_keeps_grok_version_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = tmp.path().join("prefix");
+        let bin_dir = prefix.join("bin");
+        let pkg_dir = prefix.join("lib/node_modules/@openai/codex");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(pkg_dir.join("package.json"), r#"{"name":"@openai/codex"}"#).unwrap();
+        // Standalone script at `<prefix>/bin/codex` does NOT point into `lib/node_modules/@openai/codex`.
+        let standalone_codex = bin_dir.join("codex");
+        fs::write(&standalone_codex, "#!/bin/sh\necho hi\n").unwrap();
+
+        let mut env = HashMap::new();
+        env.insert("npm_config_prefix".into(), prefix.to_string_lossy().into_owned());
+        let detected = detect_client_install("codex", Some(&standalone_codex), &env, Some(tmp.path()), false);
+        assert_eq!(detected.channel, "unknown", "stale npm package must not claim unrelated bin/codex");
+
+        // Grok `~/.grok/bin/grok` pointing to `grok-1.0.5` with npm package under `npm_config_prefix`
+        // should be recognized as npm (not misclassified as self-update).
+        let home = tmp.path().join("home");
+        let grok_bin_dir = home.join(".grok/bin");
+        let grok_pkg_dir = home.join(".grok/lib/node_modules/@xai-official/grok");
+        fs::create_dir_all(&grok_bin_dir).unwrap();
+        fs::create_dir_all(&grok_pkg_dir).unwrap();
+        fs::write(grok_pkg_dir.join("package.json"), r#"{"name":"@xai-official/grok"}"#).unwrap();
+        let versioned = grok_bin_dir.join("grok-1.0.5");
+        fs::write(&versioned, "bin").unwrap();
+        let grok_link = grok_bin_dir.join("grok");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&versioned, &grok_link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&versioned, &grok_link).is_ok();
+        if linked {
+            let mut grok_env = HashMap::new();
+            grok_env.insert("npm_config_prefix".into(), home.join(".grok").to_string_lossy().into_owned());
+            let grok_detected = detect_client_install("grok", Some(&grok_link), &grok_env, Some(&home), false);
+            assert_eq!(grok_detected.channel, "npm");
+        }
     }
 }

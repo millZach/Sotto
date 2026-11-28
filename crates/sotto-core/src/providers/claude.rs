@@ -180,6 +180,7 @@ struct ClaudeSessionProcess {
     runtime_mode: Option<String>,
     owlet_instructions: Option<String>,
     alive: Arc<std::sync::atomic::AtomicBool>,
+    client_revision: std::sync::atomic::AtomicU64,
     stdin_tx: mpsc::UnboundedSender<String>,
     pending_control: PendingControlMap,
     pending_echo: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
@@ -373,6 +374,7 @@ impl ClaudeSessionProcess {
             runtime_mode: runtime_mode.map(ToString::to_string),
             owlet_instructions: owlet_instructions.map(ToString::to_string),
             alive,
+            client_revision: std::sync::atomic::AtomicU64::new(0),
             stdin_tx,
             pending_control,
             pending_echo,
@@ -872,6 +874,7 @@ pub struct ClaudeAdapter {
     config: ClaudeAdapterConfig,
     shared: Arc<ClaudeSharedState>,
     sessions: tokio::sync::Mutex<HashMap<String, Arc<ClaudeSessionProcess>>>,
+    client_revision: std::sync::atomic::AtomicU64,
 }
 
 impl ClaudeAdapter {
@@ -881,6 +884,44 @@ impl ClaudeAdapter {
             config,
             shared,
             sessions: tokio::sync::Mutex::new(HashMap::new()),
+            client_revision: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn thread_is_busy(&self, thread_id: &str) -> bool {
+        self.shared.active_turns.lock().unwrap().contains_key(thread_id)
+            || self
+                .shared
+                .pending_requests
+                .lock()
+                .unwrap()
+                .values()
+                .any(|r| r.sotto_thread_id == thread_id)
+    }
+
+    /// Stops every idle Claude session started before the current `client_revision`
+    /// (`stopOutdated`, `claude.ts:823-836`). Busy sessions finish on the old client and retire on next send.
+    async fn stop_outdated_sessions(&self) {
+        let current = self.client_revision.load(std::sync::atomic::Ordering::SeqCst);
+        let mut to_stop = Vec::new();
+        {
+            let mut map = self.sessions.lock().await;
+            let outdated_ids: Vec<String> = map
+                .iter()
+                .filter(|(tid, proc)| {
+                    proc.client_revision.load(std::sync::atomic::Ordering::SeqCst) < current
+                        && !self.thread_is_busy(tid)
+                })
+                .map(|(tid, _)| tid.clone())
+                .collect();
+            for tid in outdated_ids {
+                if let Some(proc) = map.remove(&tid) {
+                    to_stop.push(proc);
+                }
+            }
+        }
+        for proc in to_stop {
+            proc.shutdown().await;
         }
     }
 
@@ -888,6 +929,7 @@ impl ClaudeAdapter {
         &self,
         req: &SendMessageRequest,
     ) -> Result<(Arc<ClaudeSessionProcess>, String), String> {
+        let current_rev = self.client_revision.load(std::sync::atomic::Ordering::SeqCst);
         let raw_model = req
             .model_id
             .as_deref()
@@ -903,7 +945,9 @@ impl ClaudeAdapter {
             .unwrap_or_else(|| "default".to_string());
         let mut map = self.sessions.lock().await;
         if let Some(existing) = map.get(&req.thread_id) {
+            let outdated = existing.client_revision.load(std::sync::atomic::Ordering::SeqCst) < current_rev;
             if existing.is_alive()
+                && (!outdated || self.thread_is_busy(&req.thread_id))
                 && existing.matches_settings(
                     &raw_model,
                     req.reasoning_effort.as_deref(),
@@ -959,6 +1003,8 @@ impl ClaudeAdapter {
             false,
             req.owlet_instructions.as_deref(),
         )?;
+        proc.client_revision
+            .store(current_rev, std::sync::atomic::Ordering::SeqCst);
         proc.initialize(self.config.request_timeout_ms).await?;
 
         let record = crate::providers::with_node_fields(
@@ -1226,19 +1272,23 @@ impl ProviderAdapter for ClaudeAdapter {
                     });
                 }
             }
-            let mut status_guard = self.shared.status.lock().unwrap();
-            if status_guard.connection != "connected" {
-                return Ok(());
-            }
-            status_guard.version = version;
-            let status = status_guard.clone();
-            drop(status_guard);
+            let status = {
+                let mut status_guard = self.shared.status.lock().unwrap();
+                if status_guard.connection != "connected" {
+                    return Ok(());
+                }
+                status_guard.version = version;
+                status_guard.clone()
+            };
             let models = if !models.is_empty() {
                 *self.shared.models.lock().unwrap() = models.clone();
                 models
             } else {
                 self.shared.models.lock().unwrap().clone()
             };
+            self.client_revision
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.stop_outdated_sessions().await;
             self.shared.emit(ProviderEvent::StatusChanged {
                 provider_id: "claude".into(),
                 status,

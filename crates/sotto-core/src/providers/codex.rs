@@ -160,6 +160,7 @@ struct RpcProcess {
     pending_outbound: PendingRpcMap,
     next_id: AtomicI64,
     alive: Arc<std::sync::atomic::AtomicBool>,
+    client_revision: std::sync::atomic::AtomicU64,
     child: Mutex<Option<Child>>,
 }
 
@@ -294,6 +295,7 @@ impl RpcProcess {
             pending_outbound,
             next_id: AtomicI64::new(1),
             alive,
+            client_revision: std::sync::atomic::AtomicU64::new(0),
             child: Mutex::new(Some(child)),
         }))
     }
@@ -359,6 +361,19 @@ impl RpcProcess {
         if let Some(mut c) = child {
             let _ = c.kill().await;
         }
+    }
+
+    /// Shuts down an old control process once any in-flight RPC calls finish (`endServer(previous, 'whenIdle')`,
+    /// `codex.ts:993`), bounded by `grace` so a wedged process never leaks forever.
+    async fn shutdown_when_idle(self: Arc<Self>, grace: Duration) {
+        let deadline = tokio::time::Instant::now() + grace;
+        while self.is_alive()
+            && !self.pending_outbound.lock().unwrap().is_empty()
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        self.shutdown().await;
     }
 }
 
@@ -986,6 +1001,7 @@ pub struct CodexAdapter {
     shared: Arc<CodexSharedState>,
     control_proc: tokio::sync::Mutex<Option<Arc<RpcProcess>>>,
     thread_procs: tokio::sync::Mutex<HashMap<String, Arc<RpcProcess>>>,
+    client_revision: std::sync::atomic::AtomicU64,
 }
 
 impl CodexAdapter {
@@ -996,6 +1012,47 @@ impl CodexAdapter {
             shared,
             control_proc: tokio::sync::Mutex::new(None),
             thread_procs: tokio::sync::Mutex::new(HashMap::new()),
+            client_revision: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn thread_is_busy(&self, sotto_thread_id: &str) -> bool {
+        self.shared
+            .active_turns
+            .lock()
+            .unwrap()
+            .contains_key(sotto_thread_id)
+            || self
+                .shared
+                .pending_requests
+                .lock()
+                .unwrap()
+                .values()
+                .any(|r| r.sotto_thread_id == sotto_thread_id)
+    }
+
+    /// Stops every idle per-thread Codex process started before the current `client_revision`
+    /// (`stopOutdated`, `codex.ts:996-1014`). Busy threads finish on the old client and retire on next send.
+    async fn stop_outdated_thread_procs(&self) {
+        let current = self.client_revision.load(Ordering::SeqCst);
+        let mut to_stop = Vec::new();
+        {
+            let mut procs = self.thread_procs.lock().await;
+            let outdated_ids: Vec<String> = procs
+                .iter()
+                .filter(|(tid, proc)| {
+                    proc.client_revision.load(Ordering::SeqCst) < current && !self.thread_is_busy(tid)
+                })
+                .map(|(tid, _)| tid.clone())
+                .collect();
+            for tid in outdated_ids {
+                if let Some(proc) = procs.remove(&tid) {
+                    to_stop.push(proc);
+                }
+            }
+        }
+        for proc in to_stop {
+            proc.shutdown().await;
         }
     }
 
@@ -1003,18 +1060,23 @@ impl CodexAdapter {
         &self,
         sotto_thread_id: &str,
     ) -> Result<Arc<RpcProcess>, String> {
+        let current_rev = self.client_revision.load(Ordering::SeqCst);
         let mut procs = self.thread_procs.lock().await;
         if let Some(existing) = procs.get(sotto_thread_id) {
-            if existing.is_alive() {
+            let outdated = existing.client_revision.load(Ordering::SeqCst) < current_rev;
+            if existing.is_alive() && (!outdated || self.thread_is_busy(sotto_thread_id)) {
                 return Ok(Arc::clone(existing));
             }
-            procs.remove(sotto_thread_id);
+            if let Some(old) = procs.remove(sotto_thread_id) {
+                old.shutdown().await;
+            }
         }
         let proc = RpcProcess::spawn(
             &self.config,
             Arc::clone(&self.shared),
             Some(sotto_thread_id.to_string()),
         )?;
+        proc.client_revision.store(current_rev, Ordering::SeqCst);
         proc.initialize(self.config.request_timeout_ms).await?;
         procs.insert(sotto_thread_id.to_string(), Arc::clone(&proc));
         Ok(proc)
@@ -1309,11 +1371,15 @@ impl ProviderAdapter for CodexAdapter {
                 proc.shutdown().await;
                 return Ok(());
             }
+            let next_rev = self.client_revision.fetch_add(1, Ordering::SeqCst) + 1;
+            proc.client_revision.store(next_rev, Ordering::SeqCst);
             let previous = guard.replace(proc);
             drop(guard);
             if let Some(old) = previous {
-                old.shutdown().await;
+                let grace = Duration::from_millis(self.config.request_timeout_ms);
+                tokio::spawn(old.shutdown_when_idle(grace));
             }
+            self.stop_outdated_thread_procs().await;
             let mut status_guard = self.shared.status.lock().unwrap();
             if status_guard.connection != "connected" {
                 return Ok(());

@@ -3,13 +3,22 @@
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::provider_clients::{
-    compare_client_versions, extract_client_version, is_comparable_version,
+    compare_client_versions, compare_muse_versions, extract_client_version, is_comparable_version,
 };
 use crate::workspace::{provider_label, AgentProviderStatus, ClientUpdateRow};
+
+/// Early retry delays (5, 10, 20 minutes) after a registry or channel feed gives no version
+/// (`CLIENT_RETRY_DELAYS_MS`, `src/main/agents/providerClients.ts:43`, `clientUpdates.ts:105-136`).
+pub const CLIENT_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(5 * 60),
+    Duration::from_secs(10 * 60),
+    Duration::from_secs(20 * 60),
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -46,6 +55,9 @@ pub struct ClientUpdatesManager {
     pub client_update_run: Option<ClientUpdateRun>,
     pub client_updates_dismissed_at: Option<String>,
     dismissed_releases: HashMap<String, String>,
+    /// Connected providers whose registry/feed gave no version when asked, with how many early
+    /// retries (out of `CLIENT_RETRY_DELAYS.len()`) have been spent (`unanswered`, `clientUpdates.ts:82`).
+    unanswered: HashMap<String, usize>,
 }
 
 fn outcome_holds(before: &ClientUpdateRow, reading: &ClientUpdateRow) -> bool {
@@ -244,12 +256,55 @@ impl ClientUpdatesManager {
         self.apply_checked_readings(rows, readings, &moves, &previous, fresh);
     }
 
+    /// Records which providers answered vs went unanswered on a check (`clientUpdates.ts:188-202`),
+    /// returning the next early retry delay if any unanswered provider still has retries left.
+    pub fn record_check_answers(
+        &mut self,
+        readings: &[ClientUpdateRow],
+        present_ids: &HashSet<String>,
+    ) -> Option<Duration> {
+        for reading in readings {
+            let asks = reading.channel != "devin-app" && reading.id != "hermes";
+            if !asks || reading.published.is_some() {
+                self.unanswered.remove(&reading.id);
+            } else {
+                self.unanswered.entry(reading.id.clone()).or_insert(0);
+            }
+        }
+        self.unanswered.retain(|id, _| present_ids.contains(id));
+        self.next_unanswered_retry_delay()
+    }
+
+    /// Shortest remaining early retry wait across unanswered providers (`askUnansweredSoon`, `clientUpdates.ts:110-120`).
+    pub fn next_unanswered_retry_delay(&self) -> Option<Duration> {
+        let min_asked = self
+            .unanswered
+            .values()
+            .copied()
+            .filter(|&count| count < CLIENT_RETRY_DELAYS.len())
+            .min()?;
+        CLIENT_RETRY_DELAYS.get(min_asked).copied()
+    }
+
+    /// Claims all unanswered providers that still have an early retry left (`askUnanswered`, `clientUpdates.ts:126-136`).
+    pub fn take_due_unanswered(&mut self) -> Vec<String> {
+        let mut due = Vec::new();
+        for (provider, count) in self.unanswered.iter_mut() {
+            if *count < CLIENT_RETRY_DELAYS.len() {
+                due.push(provider.clone());
+                *count += 1;
+            }
+        }
+        due
+    }
+
     fn maybe_clear_dismissal(&mut self, rows: &[ClientUpdateRow], fresh: bool) {
         let newer_behind = self.client_updates_dismissed_at.is_some()
             && rows.iter().any(|item| {
                 item.behind
                     && item.published.as_deref().is_some_and(|pub_v| {
                         newer_than_dismissed(
+                            &item.id,
                             pub_v,
                             self.dismissed_releases.get(&item.id).map(String::as_str),
                         )
@@ -461,10 +516,14 @@ impl ClientUpdatesManager {
     }
 }
 
-fn newer_than_dismissed(release: &str, dismissed: Option<&str>) -> bool {
+fn newer_than_dismissed(provider: &str, release: &str, dismissed: Option<&str>) -> bool {
     let Some(dismissed) = dismissed else {
         return true;
     };
+    if provider == "muse" {
+        return compare_muse_versions(dismissed, release)
+            .map_or(release != dismissed, |ord| ord == Ordering::Less);
+    }
     if is_comparable_version(release) && is_comparable_version(dismissed) {
         compare_client_versions(release, dismissed) == Ordering::Greater
     } else {
@@ -659,5 +718,39 @@ mod tests {
         );
         assert_eq!(rows[0].installed, "1.1.0");
         assert_eq!(rows[0].state, "updated");
+    }
+
+    #[test]
+    fn unanswered_registry_retries_follow_5_10_20_minute_schedule() {
+        let mut mgr = ClientUpdatesManager::default();
+        let mut codex = row("codex", false, false);
+        codex.published = None;
+        let present: HashSet<String> = ["codex".into()].into_iter().collect();
+
+        // First unanswered check schedules 5m retry.
+        assert_eq!(
+            mgr.record_check_answers(&[codex.clone()], &present),
+            Some(Duration::from_secs(5 * 60))
+        );
+        assert_eq!(mgr.take_due_unanswered(), vec!["codex".to_string()]);
+        // Second retry schedules 10m.
+        assert_eq!(
+            mgr.record_check_answers(&[codex.clone()], &present),
+            Some(Duration::from_secs(10 * 60))
+        );
+        assert_eq!(mgr.take_due_unanswered(), vec!["codex".to_string()]);
+        // Third retry schedules 20m.
+        assert_eq!(
+            mgr.record_check_answers(&[codex.clone()], &present),
+            Some(Duration::from_secs(20 * 60))
+        );
+        assert_eq!(mgr.take_due_unanswered(), vec!["codex".to_string()]);
+        // Exhausted: no more early retries until hourly check or provider answers.
+        assert_eq!(mgr.record_check_answers(&[codex], &present), None);
+        assert!(mgr.take_due_unanswered().is_empty());
+
+        // Answering removes it from unanswered.
+        let answered = row("codex", true, true);
+        assert_eq!(mgr.record_check_answers(&[answered], &present), None);
     }
 }
