@@ -15,14 +15,24 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD};
+use base64::engine::DecodePaddingMode;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::watch;
+
+/// Lenient standard base64 decoder matching Node's `Buffer.from(..., 'base64')` tolerance
+/// for unpadded or non-canonical trailing-bit chunks (N1).
+const LENIENT_BASE64: GeneralPurpose = GeneralPurpose::new(
+    &base64::alphabet::STANDARD,
+    GeneralPurposeConfig::new()
+        .with_decode_padding_mode(DecodePaddingMode::Indifferent)
+        .with_decode_allow_trailing_bits(true),
+);
 
 use crate::workspace::{now_iso, write_atomic_json};
 
@@ -99,6 +109,28 @@ pub fn is_valid_uuid(s: &str) -> bool {
     let version = bytes[14];
     let variant = bytes[19];
     (b'1'..=b'8').contains(&version) && matches!(variant, b'8' | b'9' | b'a' | b'b' | b'A' | b'B')
+}
+
+/// Validates a lowercase hyphenated 36-character UUID matching Node's `/^[0-9a-f-]{36}$/u`.
+pub fn is_valid_lowercase_uuid(s: &str) -> bool {
+    is_valid_uuid(s)
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b'-')
+}
+
+fn absolutize_path(path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        return path;
+    }
+    std::env::current_dir()
+        .map(|cwd| cwd.join(&path))
+        .unwrap_or(path)
+}
+
+fn lock_path_of(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
 }
 
 fn is_valid_id(s: &str) -> bool {
@@ -453,19 +485,27 @@ impl HostBranchMoveRequest {
     }
 }
 
-/// Whether `name` matches Node's `STAGED` regex:
-/// `<uuid>.<uuid>.(in|out).bundle` or `<uuid>.snapshot.index(.lock)?`.
+/// Whether `name` matches Node's `STAGED` regex (lowercase UUIDs) plus `.bundle.lock`
+/// leftovers from killed `git bundle create` runs:
+/// `<uuid>.<uuid>.(in|out).bundle(.lock)?` or `<uuid>.snapshot.index(.lock)?`.
 fn is_staged_filename(name: &str) -> bool {
-    if !name.is_ascii() || name.len() < 37 || !is_valid_uuid(&name[..36]) || name.as_bytes()[36] != b'.' {
+    if !name.is_ascii()
+        || name.len() < 37
+        || !is_valid_lowercase_uuid(&name[..36])
+        || name.as_bytes()[36] != b'.'
+    {
         return false;
     }
     let rest = &name[37..];
     if rest == "snapshot.index" || rest == "snapshot.index.lock" {
         return true;
     }
-    if rest.len() > 37 && is_valid_uuid(&rest[..36]) && rest.as_bytes()[36] == b'.' {
+    if rest.len() > 37 && is_valid_lowercase_uuid(&rest[..36]) && rest.as_bytes()[36] == b'.' {
         let suffix = &rest[37..];
-        return suffix == "in.bundle" || suffix == "out.bundle";
+        return matches!(
+            suffix,
+            "in.bundle" | "out.bundle" | "in.bundle.lock" | "out.bundle.lock"
+        );
     }
     false
 }
@@ -738,8 +778,8 @@ impl BranchBundles {
 
     pub fn with_max_bytes(staging_directory: PathBuf, records_path: PathBuf, max_bytes: u64) -> Self {
         Self {
-            staging_directory,
-            records_path,
+            staging_directory: absolutize_path(staging_directory),
+            records_path: absolutize_path(records_path),
             max_bytes: max_bytes.min(BRANCH_BUNDLE_MAX_BYTES),
             started: tokio::sync::OnceCell::new(),
             records_lock: tokio::sync::Mutex::new(()),
@@ -832,14 +872,54 @@ const REDIRECTING_GIT_VARIABLES: &[&str] = &[
                 });
             }
         }
-        let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
-            Ok(Ok(out)) => out,
-            _ => return Err(()),
+        let mut stdout_reader = child.stdout.take();
+        let stdout_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(ref mut out) = stdout_reader {
+                let _ = out.read_to_end(&mut buf).await;
+            }
+            buf
+        });
+        let status = match tokio::time::timeout(timeout, child.wait()).await {
+            Ok(Ok(status)) => status,
+            Ok(Err(_)) => {
+                stdout_task.abort();
+                return Err(());
+            }
+            Err(_) => {
+                // On Unix send SIGTERM first so Git's own atexit lockfile cleanup can remove
+                // `.bundle.lock` before falling back to SIGKILL (L2).
+                #[cfg(unix)]
+                if let Some(pid) = child.id() {
+                    extern "C" {
+                        fn kill(pid: i32, sig: i32) -> i32;
+                    }
+                    // SAFETY: `child` has not been reaped yet so `pid` belongs to our child.
+                    unsafe {
+                        let _ = kill(pid as i32, 15);
+                    }
+                    if tokio::time::timeout(Duration::from_millis(500), child.wait())
+                        .await
+                        .is_err()
+                    {
+                        let _ = child.start_kill();
+                        let _ = child.wait().await;
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                }
+                stdout_task.abort();
+                return Err(());
+            }
         };
-        if !output.status.success() {
+        let stdout = stdout_task.await.unwrap_or_default();
+        if !status.success() {
             return Err(());
         }
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        Ok(String::from_utf8_lossy(&stdout).into_owned())
     }
 
     async fn is_repository(&self, folder: &Path) -> bool {
@@ -1399,15 +1479,18 @@ const REDIRECTING_GIT_VARIABLES: &[&str] = &[
 
         if create_res.is_err() {
             let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(lock_path_of(&path));
             return PrepareResult::Refused(refusal_json("failed", words::FAILED));
         }
         let Ok(meta) = fs::metadata(&path) else {
             let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(lock_path_of(&path));
             return PrepareResult::Refused(refusal_json("failed", words::FAILED));
         };
         let size = meta.len();
         if size > self.max_bytes {
             let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(lock_path_of(&path));
             return PrepareResult::Refused(refusal_json(
                 "too-large",
                 words::too_large(size, self.max_bytes),
@@ -1418,6 +1501,7 @@ const REDIRECTING_GIT_VARIABLES: &[&str] = &[
             Ok(Ok(hash)) => hash,
             _ => {
                 let _ = fs::remove_file(&path);
+                let _ = fs::remove_file(lock_path_of(&path));
                 return PrepareResult::Refused(refusal_json("failed", words::FAILED));
             }
         };
@@ -1447,6 +1531,7 @@ const REDIRECTING_GIT_VARIABLES: &[&str] = &[
 
     pub fn discard(&self, prepared: &PreparedBundle) {
         let _ = fs::remove_file(&prepared.path);
+        let _ = fs::remove_file(lock_path_of(&prepared.path));
     }
 
     async fn record(&self, move_id: &str, commit: &str, ref_name: &str) -> std::io::Result<()> {
@@ -1456,11 +1541,7 @@ const REDIRECTING_GIT_VARIABLES: &[&str] = &[
         let commit = commit.to_string();
         let ref_name = ref_name.to_string();
         tokio::task::spawn_blocking(move || {
-            let mut records = fs::read_to_string(&path)
-                .ok()
-                .and_then(|raw| serde_json::from_str::<MoveRecordsFile>(&raw).ok())
-                .filter(|rec| rec.v == 1)
-                .unwrap_or_default();
+            let mut records = read_records_file(&path, true)?;
             records.moves.insert(
                 move_id,
                 MoveRecordEntry {
@@ -1498,16 +1579,10 @@ const REDIRECTING_GIT_VARIABLES: &[&str] = &[
             let _guard = self.records_lock.lock().await;
             let path = self.records_path.clone();
             let id = move_id.to_string();
-            tokio::task::spawn_blocking(move || {
-                fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|raw| serde_json::from_str::<MoveRecordsFile>(&raw).ok())
-                    .filter(|rec| rec.v == 1)
-                    .and_then(|rec| rec.moves.get(&id).cloned())
-            })
-            .await
-            .ok()
-            .flatten()
+            match tokio::task::spawn_blocking(move || read_records_file(&path, true)).await {
+                Ok(Ok(records)) => records.moves.get(&id).cloned(),
+                _ => return Some(refusal_json("failed", words::FAILED)),
+            }
         };
         if let Some(ref rec) = record {
             if rec.commit != commit || rec.ref_name != ref_name {
@@ -1879,8 +1954,9 @@ const REDIRECTING_GIT_VARIABLES: &[&str] = &[
     }
 
     /// Removes incoming refs landed for `move_id` (`forget`). Best effort.
+    /// Restricts `move_id` to lowercase UUIDs matching Node's `/^[0-9a-f-]{36}$/u` (N4).
     pub async fn forget(&self, repository: &Path, move_id: &str) {
-        if !is_valid_uuid(move_id) {
+        if !is_valid_lowercase_uuid(move_id) {
             return;
         }
         let prefix = format!("refs/sotto/incoming/{move_id}/");
@@ -1912,6 +1988,39 @@ const REDIRECTING_GIT_VARIABLES: &[&str] = &[
         self.staging_directory
             .join(format!("{move_id}.{}.{way}.bundle", uuid::Uuid::new_v4()))
     }
+}
+
+/// Reads `branch-moves.json`, matching Node's `AtomicJsonStore`:
+/// - `NotFound` returns an empty default record.
+/// - Non-`NotFound` I/O errors propagate so unreadable files are never silently overwritten.
+/// - Corrupt JSON or unexpected version is backed up to `<path>.corrupt-<ms>-<uuid>` before
+///   resetting when `recover` is true (N3).
+fn read_records_file(path: &Path, recover: bool) -> std::io::Result<MoveRecordsFile> {
+    let raw = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(MoveRecordsFile::default());
+        }
+        Err(err) => return Err(err),
+    };
+    if let Ok(records) = serde_json::from_str::<MoveRecordsFile>(&raw) {
+        if records.v == 1 {
+            return Ok(records);
+        }
+    }
+    if recover {
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let mut backup = path.as_os_str().to_os_string();
+        backup.push(format!(".corrupt-{ms}-{}", uuid::Uuid::new_v4()));
+        let backup_path = PathBuf::from(backup);
+        if fs::copy(path, &backup_path).is_err() {
+            let _ = fs::rename(path, &backup_path);
+        }
+    }
+    Ok(MoveRecordsFile::default())
 }
 
 fn file_sha256(path: &Path) -> std::io::Result<String> {
@@ -1988,6 +2097,10 @@ impl Drop for SlotGuard<'_> {
     }
 }
 
+/// Host I/O error surfaced as protocol `unavailable` without dropping the staged transfer (N2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BranchMoveUnavailable;
+
 /// Per-host branch move transfer manager (`HostBranchMoves`, `src/host/branchMoves.ts:13-161`).
 pub struct HostBranchMoves {
     bundles: Arc<BranchBundles>,
@@ -2020,25 +2133,28 @@ impl HostBranchMoves {
     }
 
     /// Handles one `branch-move` step for connection `owner_conn` whose disconnect signal is `gone`.
+    /// Returns `Ok(value)` for normal answers and plain-English refusals, or `Err(())` for host
+    /// disk I/O errors that Node's socket server surfaces as `unavailable` without dropping the
+    /// staged transfer (N2).
     pub async fn handle(
         &self,
         request: HostBranchMoveRequest,
         owner_conn: u64,
         gone: &AtomicBool,
         folders: &dyn BranchMoveFolders,
-    ) -> Value {
+    ) -> Result<Value, BranchMoveUnavailable> {
         if self.closed.load(Ordering::SeqCst) || gone.load(Ordering::SeqCst) {
-            return refusal_json("cut-off", words::CUT_OFF);
+            return Ok(refusal_json("cut-off", words::CUT_OFF));
         }
         match request {
             HostBranchMoveRequest::Tips { project_id } => {
                 let Some(folder) = folders.project_folder(&project_id).await else {
-                    return refusal_json("unknown-project", words::UNKNOWN_PROJECT);
+                    return Ok(refusal_json("unknown-project", words::UNKNOWN_PROJECT));
                 };
-                match self.bundles.tips(&folder).await {
+                Ok(match self.bundles.tips(&folder).await {
                     Ok(tips) => json!({ "type": "tips", "tips": tips }),
                     Err(refusal) => refusal,
-                }
+                })
             }
             HostBranchMoveRequest::ReceiveBegin {
                 move_id,
@@ -2049,14 +2165,14 @@ impl HostBranchMoves {
                 sha256,
             } => {
                 let Some(folder) = folders.project_folder(&project_id).await else {
-                    return refusal_json("unknown-project", words::UNKNOWN_PROJECT);
+                    return Ok(refusal_json("unknown-project", words::UNKNOWN_PROJECT));
                 };
                 let attempt_id = match self.reserve_slot(&move_id, owner_conn, gone, None) {
                     Ok(id) => id,
-                    Err(err) => return err.into_refusal(),
+                    Err(err) => return Ok(err.into_refusal()),
                 };
                 let mut slot = SlotGuard::new(self, move_id.clone(), attempt_id);
-                match self
+                Ok(match self
                     .bundles
                     .receive(&folder, &move_id, &branch, &commit, size, &sha256)
                     .await
@@ -2089,12 +2205,12 @@ impl HostBranchMoves {
                         };
                         if replaced {
                             self.bundles.abandon(&begun).await;
-                            return refusal_json("cut-off", words::CUT_OFF);
+                            return Ok(refusal_json("cut-off", words::CUT_OFF));
                         }
                         slot.disarm();
                         json!({ "type": "receiving" })
                     }
-                }
+                })
             }
             HostBranchMoveRequest::ReceiveChunk {
                 move_id,
@@ -2102,32 +2218,34 @@ impl HostBranchMoves {
                 data,
             } => {
                 let Some(transfer) = self.own(&move_id, owner_conn) else {
-                    return refusal_json("cut-off", words::CUT_OFF);
+                    return Ok(refusal_json("cut-off", words::CUT_OFF));
                 };
                 let Some(incoming) = transfer.incoming.clone() else {
-                    return refusal_json("cut-off", words::CUT_OFF);
+                    return Ok(refusal_json("cut-off", words::CUT_OFF));
                 };
-                let Ok(bytes) = STANDARD.decode(&data) else {
+                let Ok(bytes) = LENIENT_BASE64.decode(&data) else {
                     self.drop_transfer(&move_id, &transfer).await;
-                    return refusal_json("not-whole", words::NOT_WHOLE);
+                    return Ok(refusal_json("not-whole", words::NOT_WHOLE));
                 };
                 match incoming.write(offset, bytes).await {
-                    Ok(received) => json!({ "type": "received", "bytes": received }),
-                    Err(_) => {
+                    Ok(received) => Ok(json!({ "type": "received", "bytes": received })),
+                    Err(WriteChunkError::Invalid) => {
                         self.drop_transfer(&move_id, &transfer).await;
-                        refusal_json("not-whole", words::NOT_WHOLE)
+                        Ok(refusal_json("not-whole", words::NOT_WHOLE))
                     }
+                    // Disk write failure: keep transfer and answer `unavailable` matching Node (N2).
+                    Err(WriteChunkError::Io) => Err(BranchMoveUnavailable),
                 }
             }
             HostBranchMoveRequest::ReceiveFinish { move_id } => {
                 let Some(transfer) = self.own(&move_id, owner_conn) else {
-                    return refusal_json("cut-off", words::CUT_OFF);
+                    return Ok(refusal_json("cut-off", words::CUT_OFF));
                 };
                 let Some(incoming) = transfer.incoming.clone() else {
-                    return refusal_json("cut-off", words::CUT_OFF);
+                    return Ok(refusal_json("cut-off", words::CUT_OFF));
                 };
                 let _slot = SlotGuard::new(self, move_id.clone(), transfer.attempt_id);
-                self.bundles.finish(&incoming, None).await
+                Ok(self.bundles.finish(&incoming, None).await)
             }
             HostBranchMoveRequest::ReceiveRef {
                 move_id,
@@ -2136,18 +2254,19 @@ impl HostBranchMoves {
                 commit,
             } => {
                 let Some(folder) = folders.project_folder(&project_id).await else {
-                    return refusal_json("unknown-project", words::UNKNOWN_PROJECT);
+                    return Ok(refusal_json("unknown-project", words::UNKNOWN_PROJECT));
                 };
                 let fence = Arc::new(MoveFence::new());
                 let attempt_id =
                     match self.reserve_slot(&move_id, owner_conn, gone, Some(Arc::clone(&fence))) {
                         Ok(id) => id,
-                        Err(err) => return err.into_refusal(),
+                        Err(err) => return Ok(err.into_refusal()),
                     };
                 let _slot = SlotGuard::new(self, move_id.clone(), attempt_id);
-                self.bundles
+                Ok(self
+                    .bundles
                     .receive_ref(&folder, &move_id, &branch, &commit, fence)
-                    .await
+                    .await)
             }
             HostBranchMoveRequest::SendBegin {
                 move_id,
@@ -2157,11 +2276,11 @@ impl HostBranchMoves {
                 pinned,
             } => {
                 let Some(folder) = folders.thread_folder(&thread_id).await else {
-                    return refusal_json("unknown-thread", words::UNKNOWN_THREAD);
+                    return Ok(refusal_json("unknown-thread", words::UNKNOWN_THREAD));
                 };
                 let attempt_id = match self.reserve_slot(&move_id, owner_conn, gone, None) {
                     Ok(id) => id,
-                    Err(err) => return err.into_refusal(),
+                    Err(err) => return Ok(err.into_refusal()),
                 };
                 let mut slot = SlotGuard::new(self, move_id.clone(), attempt_id);
                 let source = match self
@@ -2170,9 +2289,9 @@ impl HostBranchMoves {
                     .await
                 {
                     Ok(s) => s,
-                    Err(refusal) => return refusal,
+                    Err(refusal) => return Ok(refusal),
                 };
-                match self
+                Ok(match self
                     .bundles
                     .prepare(&folder, &move_id, &source.commit, &bases)
                     .await
@@ -2216,7 +2335,7 @@ impl HostBranchMoves {
                         };
                         if cut {
                             self.bundles.discard(&prepared);
-                            return refusal_json("cut-off", words::CUT_OFF);
+                            return Ok(refusal_json("cut-off", words::CUT_OFF));
                         }
                         slot.disarm();
                         let mut out = json!({
@@ -2231,7 +2350,7 @@ impl HostBranchMoves {
                         }
                         out
                     }
-                }
+                })
             }
             HostBranchMoveRequest::Copy {
                 move_id,
@@ -2240,19 +2359,19 @@ impl HostBranchMoves {
                 snapshot,
             } => {
                 let Some(from) = folders.thread_folder(&thread_id).await else {
-                    return refusal_json("unknown-thread", words::UNKNOWN_THREAD);
+                    return Ok(refusal_json("unknown-thread", words::UNKNOWN_THREAD));
                 };
                 let Some(repository) = folders.project_folder(&project_id).await else {
-                    return refusal_json("unknown-project", words::UNKNOWN_PROJECT);
+                    return Ok(refusal_json("unknown-project", words::UNKNOWN_PROJECT));
                 };
                 let fence = Arc::new(MoveFence::new());
                 let attempt_id =
                     match self.reserve_slot(&move_id, owner_conn, gone, Some(Arc::clone(&fence))) {
                         Ok(id) => id,
-                        Err(err) => return err.into_refusal(),
+                        Err(err) => return Ok(err.into_refusal()),
                     };
                 let _slot = SlotGuard::new(self, move_id.clone(), attempt_id);
-                match self.bundles.source_of(&from, snapshot, None).await {
+                Ok(match self.bundles.source_of(&from, snapshot, None).await {
                     Err(refusal) => refusal,
                     Ok(source) => {
                         if self.closed.load(Ordering::SeqCst)
@@ -2266,7 +2385,7 @@ impl HostBranchMoves {
                                 .await
                         }
                     }
-                }
+                })
             }
             HostBranchMoveRequest::Forget {
                 move_id,
@@ -2278,28 +2397,29 @@ impl HostBranchMoves {
                         self.bundles.forget(&folder, &move_id).await;
                     }
                 }
-                Value::Null
+                Ok(Value::Null)
             }
             HostBranchMoveRequest::SendChunk { move_id, offset } => {
                 let Some(outgoing) = self.own(&move_id, owner_conn).and_then(|t| t.outgoing) else {
-                    return refusal_json("cut-off", words::CUT_OFF);
+                    return Ok(refusal_json("cut-off", words::CUT_OFF));
                 };
                 if offset >= outgoing.size {
-                    return refusal_json("cut-off", words::CUT_OFF);
+                    return Ok(refusal_json("cut-off", words::CUT_OFF));
                 }
                 match self.bundles.read_chunk(&outgoing.path, offset).await {
-                    Ok(chunk) => json!({
+                    Ok(chunk) => Ok(json!({
                         "type": "chunk",
                         "data": STANDARD.encode(chunk),
-                    }),
-                    Err(_) => refusal_json("failed", words::FAILED),
+                    })),
+                    // Disk read failure: keep transfer and answer `unavailable` matching Node (N2).
+                    Err(_) => Err(BranchMoveUnavailable),
                 }
             }
             HostBranchMoveRequest::End { move_id } => {
                 if let Some(transfer) = self.own(&move_id, owner_conn) {
                     self.drop_transfer(&move_id, &transfer).await;
                 }
-                Value::Null
+                Ok(Value::Null)
             }
         }
     }
@@ -2472,13 +2592,22 @@ mod tests {
         let id2 = uuid::Uuid::new_v4().to_string();
         assert!(is_staged_filename(&format!("{id1}.{id2}.in.bundle")));
         assert!(is_staged_filename(&format!("{id1}.{id2}.out.bundle")));
+        assert!(is_staged_filename(&format!("{id1}.{id2}.in.bundle.lock")));
+        assert!(is_staged_filename(&format!("{id1}.{id2}.out.bundle.lock")));
         assert!(is_staged_filename(&format!("{id1}.snapshot.index")));
         assert!(is_staged_filename(&format!("{id1}.snapshot.index.lock")));
+        assert!(!is_staged_filename(&format!(
+            "{}.{}.in.bundle",
+            id1.to_ascii_uppercase(),
+            id2
+        )));
         assert!(!is_staged_filename("branch-moves.json"));
         // Non-ASCII names crossing byte offset 36 must never panic.
         assert!(!is_staged_filename("ééééééééééééééééééé.in.bundle"));
         assert!(!is_valid_uuid("00000000-0000-9000-0000-000000000001"));
         assert!(is_valid_uuid("00000000-0000-0000-0000-000000000000"));
+        assert!(is_valid_lowercase_uuid(&id1));
+        assert!(!is_valid_lowercase_uuid(&id1.to_ascii_uppercase()));
 
         // Strict unknown-key rejection.
         assert!(HostBranchMoveRequest::parse(Some(&json!({
@@ -2524,15 +2653,18 @@ mod tests {
 
         let staging = tmp.path().join("branch-moves");
         let records = tmp.path().join("branch-moves.json");
-        // Seed a stale staged file that `start()` must clean up.
+        // Seed stale staged files (including `.bundle.lock`, L2) that `start()` must clean up.
         fs::create_dir_all(&staging).unwrap();
         let stale = staging.join(format!("{}.{}.in.bundle", uuid::Uuid::new_v4(), uuid::Uuid::new_v4()));
+        let stale_lock = staging.join(format!("{}.{}.out.bundle.lock", uuid::Uuid::new_v4(), uuid::Uuid::new_v4()));
         fs::write(&stale, b"stale").unwrap();
+        fs::write(&stale_lock, b"stale-lock").unwrap();
 
         let bundles = Arc::new(BranchBundles::new(staging, records));
         let moves = HostBranchMoves::new(bundles);
         moves.start().await.unwrap();
         assert!(!stale.exists(), "start() must clear stale staged bundles");
+        assert!(!stale_lock.exists(), "start() must clear stale .bundle.lock files");
 
         let folders = StaticFolders {
             projects: HashMap::from([("p-recv".into(), receiver_repo.clone())]),
@@ -2550,7 +2682,8 @@ mod tests {
                 &gone,
                 &folders,
             )
-            .await;
+            .await
+            .unwrap();
         assert_eq!(tips_res["type"], "tips", "{tips_res}");
         let bases: Vec<String> = tips_res["tips"]
             .as_array()
@@ -2574,7 +2707,8 @@ mod tests {
                 &gone,
                 &folders,
             )
-            .await;
+            .await
+            .unwrap();
         assert_eq!(send_begin["type"], "sending", "{send_begin}");
         assert_eq!(send_begin["branch"], "feat/move-test");
         assert_eq!(send_begin["commit"], feature_commit);
@@ -2591,7 +2725,8 @@ mod tests {
                 &gone,
                 &folders,
             )
-            .await;
+            .await
+            .unwrap();
         assert_eq!(chunk["type"], "chunk", "{chunk}");
         let chunk_b64 = chunk["data"].as_str().unwrap().to_string();
 
@@ -2606,7 +2741,8 @@ mod tests {
                 &gone,
                 &folders,
             )
-            .await;
+            .await
+            .unwrap();
         assert_eq!(stolen["reason"], "cut-off");
 
         moves
@@ -2618,7 +2754,8 @@ mod tests {
                 &gone,
                 &folders,
             )
-            .await;
+            .await
+            .unwrap();
         assert_eq!(moves.staged(), 0);
 
         let recv_begin = moves
@@ -2635,21 +2772,25 @@ mod tests {
                 &gone,
                 &folders,
             )
-            .await;
+            .await
+            .unwrap();
         assert_eq!(recv_begin["type"], "receiving", "{recv_begin}");
 
+        // N1: strip trailing `=` padding to prove unpadded base64 is accepted like Node's Buffer.from.
+        let unpadded_b64 = chunk_b64.trim_end_matches('=').to_string();
         let recv_chunk = moves
             .handle(
                 HostBranchMoveRequest::ReceiveChunk {
                     move_id: move_id.clone(),
                     offset: 0,
-                    data: chunk_b64,
+                    data: unpadded_b64,
                 },
                 2,
                 &gone,
                 &folders,
             )
-            .await;
+            .await
+            .unwrap();
         assert_eq!(recv_chunk["type"], "received", "{recv_chunk}");
         assert_eq!(recv_chunk["bytes"], size);
 
@@ -2662,7 +2803,8 @@ mod tests {
                 &gone,
                 &folders,
             )
-            .await;
+            .await
+            .unwrap();
         assert_eq!(finished["type"], "moved", "{finished}");
         let expected_ref = incoming_ref(&move_id, "feat/move-test");
         assert_eq!(finished["ref"], expected_ref);
@@ -2684,7 +2826,8 @@ mod tests {
                 &gone,
                 &folders,
             )
-            .await;
+            .await
+            .unwrap();
         assert_eq!(retry_same["type"], "moved", "{retry_same}");
 
         let retry_diff = moves
@@ -2699,7 +2842,8 @@ mod tests {
                 &gone,
                 &folders,
             )
-            .await;
+            .await
+            .unwrap();
         assert_eq!(retry_diff["reason"], "move-differs", "{retry_diff}");
 
         // 3. Same-host `copy` with uncommitted + untracked snapshot carries untracked files without modifying sender.
@@ -2717,7 +2861,8 @@ mod tests {
                 &gone,
                 &folders,
             )
-            .await;
+            .await
+            .unwrap();
         assert_eq!(copy_refused_dirty["reason"], "uncommitted", "{copy_refused_dirty}");
 
         let copy_snap = moves
@@ -2732,12 +2877,32 @@ mod tests {
                 &gone,
                 &folders,
             )
-            .await;
+            .await
+            .unwrap();
         assert_eq!(copy_snap["type"], "moved", "{copy_snap}");
         assert_eq!(copy_snap["snapshot"]["untrackedCount"], 1);
         assert_eq!(copy_snap["snapshot"]["untracked"], json!(["untracked-note.txt"]));
 
-        // 4. `forget` removes the landed incoming ref.
+        // 4. N4: `forget` ignores uppercase UUIDs and removes lowercase ones.
+        moves
+            .handle(
+                HostBranchMoveRequest::Forget {
+                    move_id: move_id.to_ascii_uppercase(),
+                    project_id: "p-recv".into(),
+                },
+                2,
+                &gone,
+                &folders,
+            )
+            .await
+            .unwrap();
+        let still_there = std::process::Command::new("git")
+            .args(["rev-parse", "--verify", "--quiet", &expected_ref])
+            .current_dir(&receiver_repo)
+            .status()
+            .unwrap();
+        assert!(still_there.success(), "uppercase moveId must not forget lowercase ref");
+
         moves
             .handle(
                 HostBranchMoveRequest::Forget {
@@ -2748,7 +2913,8 @@ mod tests {
                 &gone,
                 &folders,
             )
-            .await;
+            .await
+            .unwrap();
         let check = std::process::Command::new("git")
             .args(["rev-parse", "--verify", "--quiet", &expected_ref])
             .current_dir(&receiver_repo)
@@ -2771,7 +2937,118 @@ mod tests {
                 &gone,
                 &folders,
             )
-            .await;
+            .await
+            .unwrap();
         assert_eq!(after_close["reason"], "cut-off", "{after_close}");
+    }
+
+    #[tokio::test]
+    async fn relative_paths_corrupt_records_backup_and_io_error_parity() {
+        // L1: Relative staging and records paths are absolutized so `git bundle create` succeeds
+        // even when `cwd` is an unrelated repository outside the process working directory.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git_sync(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join("a.txt"), "hello\n").unwrap();
+        git_sync(&repo, &["add", "."]);
+        git_sync(&repo, &["commit", "-m", "Init"]);
+        let commit = git_sync(&repo, &["rev-parse", "HEAD"]);
+
+        let short = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let rel_dir = PathBuf::from(format!(".tmp-bm-{short}"));
+        struct CleanupDir(PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let abs_cleanup = absolutize_path(rel_dir.clone());
+        let _cleanup = CleanupDir(abs_cleanup.clone());
+
+        let bundles = Arc::new(BranchBundles::new(
+            rel_dir.join("branch-moves"),
+            rel_dir.join("branch-moves.json"),
+        ));
+        assert!(bundles.staging_directory.is_absolute());
+        assert!(bundles.records_path.is_absolute());
+        bundles.start().await.unwrap();
+
+        let move_id = uuid::Uuid::new_v4().to_string();
+        let prepared = bundles.prepare(&repo, &move_id, &commit, &[]).await;
+        let prepared = match prepared {
+            PrepareResult::Sending(p) => p,
+            other => panic!("expected Sending with relative staging dir, got {other:?}"),
+        };
+        assert!(prepared.path.is_file());
+        // L2: `discard()` also removes any sibling `.bundle.lock`.
+        let lock_file = lock_path_of(&prepared.path);
+        fs::write(&lock_file, b"lock").unwrap();
+        bundles.discard(&prepared);
+        assert!(!prepared.path.exists());
+        assert!(!lock_file.exists());
+
+        // N2: Disk I/O error on `send-chunk` returns `Err(())` (`unavailable`) and keeps transfer.
+        let moves = HostBranchMoves::new(Arc::clone(&bundles));
+        let folders = StaticFolders {
+            projects: HashMap::new(),
+            threads: HashMap::from([("t1".into(), repo.clone())]),
+        };
+        let gone = AtomicBool::new(false);
+        let io_move_id = uuid::Uuid::new_v4().to_string();
+        let sb = moves
+            .handle(
+                HostBranchMoveRequest::SendBegin {
+                    move_id: io_move_id.clone(),
+                    thread_id: "t1".into(),
+                    bases: Vec::new(),
+                    snapshot: false,
+                    pinned: None,
+                },
+                1,
+                &gone,
+                &folders,
+            )
+            .await
+            .unwrap();
+        assert_eq!(sb["type"], "sending", "{sb}");
+        // Remove staged file out from under the transfer to simulate a disk read error.
+        let staged_path = moves
+            .transfers
+            .lock()
+            .unwrap()
+            .get(&io_move_id)
+            .and_then(|t| t.outgoing.as_ref().map(|o| o.path.clone()))
+            .unwrap();
+        fs::remove_file(&staged_path).unwrap();
+        let chunk_err = moves
+            .handle(
+                HostBranchMoveRequest::SendChunk {
+                    move_id: io_move_id.clone(),
+                    offset: 0,
+                },
+                1,
+                &gone,
+                &folders,
+            )
+            .await;
+        assert!(chunk_err.is_err(), "disk read failure must return Err(()) for unavailable");
+        assert_eq!(moves.staged(), 1, "disk read failure must keep transfer");
+        moves.close().await;
+
+        // N3: Corrupt `branch-moves.json` is backed up to `.corrupt-*` before resetting.
+        let corrupt_records = tmp.path().join("corrupt-branch-moves.json");
+        fs::write(&corrupt_records, b"{ not valid json").unwrap();
+        let parsed = read_records_file(&corrupt_records, true).unwrap();
+        assert!(parsed.moves.is_empty());
+        let has_backup = fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("corrupt-branch-moves.json.corrupt-")
+            });
+        assert!(has_backup, "corrupt branch-moves.json must be backed up to .corrupt-*");
     }
 }

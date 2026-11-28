@@ -1057,10 +1057,17 @@ impl RunningServer {
             )))
         });
 
+        let abs_data_directory = if config.data_directory.is_absolute() {
+            config.data_directory.clone()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&config.data_directory))
+                .unwrap_or_else(|_| config.data_directory.clone())
+        };
         let branch_moves = Arc::new(sotto_core::branch_moves::HostBranchMoves::new(Arc::new(
             sotto_core::branch_moves::BranchBundles::new(
-                config.data_directory.join("branch-moves"),
-                config.data_directory.join("branch-moves.json"),
+                abs_data_directory.join("branch-moves"),
+                abs_data_directory.join("branch-moves.json"),
             ),
         )));
         let _ = branch_moves.start().await;
@@ -2532,11 +2539,18 @@ async fn dispatch_ws_request(
             let folders = CoordinatorBranchMoveFolders {
                 coordinator: task_state.coordinator.clone(),
             };
-            let result = task_state
+            let reply = match task_state
                 .branch_moves
                 .handle(parsed, conn_id, &conn_gone, &folders)
-                .await;
-            let reply = HostResponseEnvelope::ok(req_id, result);
+                .await
+            {
+                Ok(result) => HostResponseEnvelope::ok(req_id, result),
+                Err(_) => HostResponseEnvelope::err(
+                    req_id,
+                    HostErrorCode::Unavailable,
+                    HostErrorCode::Unavailable.default_message(),
+                ),
+            };
             if let Ok(encoded) = encode_ws_reply(&reply, "branch-move") {
                 let _ = task_out_tx.send(OutboundFrame::Text(encoded));
             }
