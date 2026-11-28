@@ -25,19 +25,12 @@
         "plugin-meshy-models",
         "plugin-meshy-phone",
         "plugin-meshy-spending",
-        "provider-deepseek",
-        "provider-mode-lists",
-        "provider-sign-in",
         "settle-worktree-cleanup",
-        "settled-threads-on-request",
-        "step-window",
         "thread-coordination-relay",
         "thread-coordination-views",
         "thread-move",
         "thread-move-keep",
         "thread-move-source",
-        "usable-models",
-        "usage-background-refresh",
         "watcher-ready",
         "watcher-tell",
         "worker-swarms"
@@ -50,14 +43,7 @@
         "browser",
         "next-prompts",
         "plugin-meshy-phone",
-        "provider-deepseek",
-        "provider-mode-lists",
-        "provider-sign-in",
         "settle-worktree-cleanup",
-        "settled-threads-on-request",
-        "step-window",
-        "usable-models",
-        "usage-background-refresh",
         "worker-swarms"
       ],
       "extra": []
@@ -100,10 +86,6 @@
       "node": "ok",
       "rust": "invalid_request"
     },
-    "hermes-sign-out": {
-      "node": "unavailable",
-      "rust": "invalid_request"
-    },
     "plugin-account-copies": {
       "node": "ok",
       "rust": "invalid_request"
@@ -142,22 +124,6 @@
     },
     "plugin-meshy-spending": {
       "node": "ok",
-      "rust": "invalid_request"
-    },
-    "sign-in-cancel": {
-      "node": "ok",
-      "rust": "invalid_request"
-    },
-    "sign-in-code": {
-      "node": "unavailable",
-      "rust": "invalid_request"
-    },
-    "sign-in-read": {
-      "node": "ok",
-      "rust": "invalid_request"
-    },
-    "sign-in-start": {
-      "node": "unavailable",
       "rust": "invalid_request"
     },
     "thread-delegations": {

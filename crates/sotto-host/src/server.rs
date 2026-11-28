@@ -78,6 +78,10 @@ pub fn advertised_features() -> Vec<String> {
         "attachment-files".into(),
         "activity-summaries".into(),
         "model-catalog-revision".into(),
+        "usable-models".into(),
+        "provider-mode-lists".into(),
+        "settled-threads-on-request".into(),
+        "step-window".into(),
         "changed-thread-records".into(),
         "reply-thread-records".into(),
         "command-changed-thread-records".into(),
@@ -85,6 +89,7 @@ pub fn advertised_features() -> Vec<String> {
         "atomic-send".into(),
         "draft-revisions".into(),
         "owlets".into(),
+        "provider-sign-in".into(),
         "client-updates".into(),
         "client-update-outcomes".into(),
         "client-update-not-listed".into(),
@@ -95,6 +100,7 @@ pub fn advertised_features() -> Vec<String> {
         "detail-read-held".into(),
         "provider-opencode".into(),
         "provider-cursor".into(),
+        "provider-deepseek".into(),
         "provider-hermes".into(),
         "provider-antigravity".into(),
         "git-refs".into(),
@@ -125,6 +131,7 @@ pub fn advertised_features() -> Vec<String> {
         "usage-muse-opencode".into(),
         "usage-antigravity".into(),
         "usage-antigravity-no-limits".into(),
+        "usage-background-refresh".into(),
         "watcher-control".into(),
         "watcher-reads".into(),
         "watcher-progress".into(),
@@ -521,6 +528,8 @@ pub struct HostState {
     pub pull_request_confirmations: Arc<Mutex<PullRequestConfirmations>>,
     /// Single-flight project copy setups (`project-setup`, #1690), shared by both listeners.
     pub project_copies: sotto_core::project_setup::ProjectCopies,
+    /// Provider CLI sign-in sessions (`provider-sign-in`, ADR-0037), shared by both listeners.
+    pub sign_ins: Arc<sotto_core::provider_sign_in::ProviderSignIns>,
 }
 
 impl HostState {
@@ -869,6 +878,51 @@ impl RunningServer {
             config.phone_retry_interval,
         );
 
+        let sign_in_coord_connect = coordinator.clone();
+        let sign_in_coord_hermes = coordinator.clone();
+        let sign_ins = Arc::new(sotto_core::provider_sign_in::ProviderSignIns::new(Arc::new(
+            sotto_core::provider_sign_in::SystemSignInBackend::new(
+                config.data_directory.clone(),
+                Arc::new(move |provider, client_id| {
+                    let coord = sign_in_coord_connect.clone();
+                    Box::pin(async move {
+                        let ctx = ClientContext {
+                            client_id,
+                            user: String::new(),
+                            may_answer: false,
+                        };
+                        let cmd_map = json!({ "type": "connect", "provider": provider })
+                            .as_object()
+                            .cloned()
+                            .unwrap_or_default();
+                        match coord.run_command(ctx, cmd_map).await {
+                            Ok(shell) => shell
+                                .get("error")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string),
+                            Err(err) => Some(err.message),
+                        }
+                    })
+                }),
+                Arc::new(move || {
+                    let coord = sign_in_coord_hermes.clone();
+                    Box::pin(async move {
+                        let ctx = ClientContext {
+                            client_id: "host".into(),
+                            user: String::new(),
+                            may_answer: false,
+                        };
+                        let cmd_map = json!({ "type": "disconnect", "provider": "hermes" })
+                            .as_object()
+                            .cloned()
+                            .unwrap_or_default();
+                        let _ = coord.run_command(ctx, cmd_map).await;
+                    })
+                }),
+            ),
+        )));
+
         let state = Arc::new(HostState {
             data_directory: config.data_directory.clone(),
             host_id: config.host_id,
@@ -896,6 +950,7 @@ impl RunningServer {
             receipts: Arc::new(Mutex::new(CommandReceipts::default())),
             pull_request_confirmations: Arc::new(Mutex::new(PullRequestConfirmations::new())),
             project_copies: sotto_core::project_setup::ProjectCopies::new(),
+            sign_ins,
         });
 
         let initial_descriptor = state.descriptor();
@@ -1036,6 +1091,8 @@ impl RunningServer {
         self.state.phones.close().await;
         // Stop any in-flight `project-setup` clones/fetches and refuse new ones before releasing the host lock.
         self.state.project_copies.close().await;
+        // Stop any active provider CLI sign-ins on shutdown (ADR-0037).
+        self.state.sign_ins.close();
         let _ = self.descriptor_stop_tx.send(true);
         let _ = self.descriptor_task.await;
         let _ = self.shutdown_tx.send(true);
@@ -1764,6 +1821,7 @@ async fn handle_websocket_upgrade(
     });
 
     let mut wire = ClientWireState::default();
+    wire.host_id = state.host_id.clone();
     let initial_desktop = {
         let mut desktops = state.desktops.lock().unwrap();
         desktops.refresh();
@@ -3926,6 +3984,15 @@ async fn handle_ws_request(
             HostResponseEnvelope::ok(req.id, filtered)
         }
         "usage-refresh" => {
+            if let Some(bg) = req.fields.get("background") {
+                if !bg.is_boolean() {
+                    return HostResponseEnvelope::err(
+                        req.id,
+                        HostErrorCode::InvalidRequest,
+                        HostErrorCode::InvalidRequest.default_message(),
+                    );
+                }
+            }
             let accepts_history = wire.has("usage-history");
             let accepts_muse_opencode = wire.has("usage-muse-opencode");
             let accepts_antigravity = wire.has("usage-antigravity");
@@ -4115,6 +4182,393 @@ async fn handle_ws_request(
                     HostErrorCode::Unavailable.default_message(),
                 ),
             }
+        }
+        "settled-threads" => {
+            if req
+                .fields
+                .keys()
+                .any(|k| !matches!(k.as_str(), "after" | "query" | "limit"))
+            {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                );
+            }
+            let after = match req.fields.get("after") {
+                None => None,
+                Some(Value::String(s)) => Some(s.as_str()),
+                Some(_) => {
+                    return HostResponseEnvelope::err(
+                        req.id,
+                        HostErrorCode::InvalidRequest,
+                        HostErrorCode::InvalidRequest.default_message(),
+                    );
+                }
+            };
+            let query = match req.fields.get("query") {
+                None => None,
+                Some(Value::String(s)) => Some(s.as_str()),
+                Some(_) => {
+                    return HostResponseEnvelope::err(
+                        req.id,
+                        HostErrorCode::InvalidRequest,
+                        HostErrorCode::InvalidRequest.default_message(),
+                    );
+                }
+            };
+            let limit = match req.fields.get("limit") {
+                None => None,
+                Some(v) => match v.as_u64() {
+                    Some(n) if n >= 1 => Some(n as usize),
+                    _ => {
+                        return HostResponseEnvelope::err(
+                            req.id,
+                            HostErrorCode::InvalidRequest,
+                            HostErrorCode::InvalidRequest.default_message(),
+                        );
+                    }
+                },
+            };
+            if !wire.has("settled-threads-on-request") {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                );
+            }
+            let found: Option<HashSet<String>> = if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+                if wire.has("thread-words") {
+                    let dir = state.data_directory.clone();
+                    let q_owned = q.to_string();
+                    tokio::task::spawn_blocking(move || {
+                        sotto_core::ops::search_thread_words(&dir, &q_owned)
+                    })
+                    .await
+                    .ok()
+                    .map(|val| {
+                        val.get("found")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|m| m.get("threadId").and_then(Value::as_str).map(ToString::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            match state.coordinator.shell(may_answer).await {
+                Ok(raw_shell) => {
+                    let page = wire.settled_threads_page(
+                        raw_shell,
+                        after,
+                        query,
+                        limit,
+                        found.as_ref(),
+                    );
+                    HostResponseEnvelope::ok(req.id, page)
+                }
+                Err(err) => HostResponseEnvelope::err(req.id, err.code, err.message),
+            }
+        }
+        "earlier-steps" => {
+            if req.fields.keys().any(|k| k != "threadId") {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                );
+            }
+            let Some(thread_id) = protocol_id(req.fields.get("threadId")) else {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                );
+            };
+            if !wire.has("step-window") {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                );
+            }
+            if hides_thread(state, wire, &thread_id).await {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::Forbidden,
+                    HostErrorCode::Forbidden.default_message(),
+                );
+            }
+            let mut detail = match state.coordinator.detail(thread_id.clone()).await {
+                Ok(Some(d)) => d,
+                Ok(None) => return HostResponseEnvelope::ok(req.id, Value::Null),
+                Err(err) => return HostResponseEnvelope::err(req.id, err.code, err.message),
+            };
+            let wanted = wire.step_window_current_steps(&detail)
+                + sotto_core::step_window::STEP_WINDOW_STEPS;
+            let formatted = wire.format_detail(&detail);
+            let mut start = sotto_core::step_window::step_window_start(&formatted, wanted);
+            for _ in 0..sotto_core::step_window::EARLIER_STEP_WIDENINGS {
+                if start.is_some() || detail.earlier_available != Some(true) {
+                    break;
+                }
+                let formatted_now = wire.format_detail(&detail);
+                let total_steps =
+                    sotto_core::step_window::detail_in_step_window(&formatted_now, None)
+                        .1
+                        .steps;
+                if total_steps >= wanted {
+                    break;
+                }
+                let before = detail.messages.len();
+                let ctx = ClientContext {
+                    client_id: client_id.to_string(),
+                    user: client_name.to_string(),
+                    may_answer,
+                };
+                let cmd_map = json!({ "type": "load-earlier-messages", "threadId": thread_id })
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default();
+                if state.coordinator.run_command(ctx, cmd_map).await.is_err() {
+                    return HostResponseEnvelope::err(
+                        req.id,
+                        HostErrorCode::Unavailable,
+                        HostErrorCode::Unavailable.default_message(),
+                    );
+                }
+                if let Ok(Some(next_detail)) = state.coordinator.detail(thread_id.clone()).await {
+                    detail = next_detail;
+                }
+                if detail.messages.len() <= before {
+                    break;
+                }
+                let formatted_next = wire.format_detail(&detail);
+                start = sotto_core::step_window::step_window_start(&formatted_next, wanted);
+            }
+            let windowed = wire.record_earlier_steps_read(&detail, start.as_ref());
+            HostResponseEnvelope::ok(
+                req.id,
+                serde_json::to_value(windowed).unwrap_or(Value::Null),
+            )
+        }
+        "hermes-sign-out" => {
+            if !req.fields.is_empty() {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                );
+            }
+            if wire.hides_provider("hermes") {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::Forbidden,
+                    HostErrorCode::Forbidden.default_message(),
+                );
+            }
+            if !offered_features(state, mode, client_id)
+                .iter()
+                .any(|f| f == "provider-sign-in")
+            {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                );
+            }
+            match state.sign_ins.sign_out_hermes().await {
+                Ok(()) => HostResponseEnvelope::ok(req.id, Value::Null),
+                Err(refusal) => {
+                    HostResponseEnvelope::err(req.id, HostErrorCode::Unavailable, refusal.0)
+                }
+            }
+        }
+        "sign-in-start" => {
+            if req.fields.keys().any(|k| k != "provider") {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                );
+            }
+            let Some(provider) = req.fields.get("provider").and_then(Value::as_str).filter(|p| {
+                matches!(
+                    *p,
+                    "claude"
+                        | "codex"
+                        | "grok"
+                        | "devin"
+                        | "muse"
+                        | "opencode"
+                        | "cursor"
+                        | "hermes"
+                        | "antigravity"
+                )
+            }) else {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                );
+            };
+            if wire.hides_provider(provider) {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::Forbidden,
+                    HostErrorCode::Forbidden.default_message(),
+                );
+            }
+            if !offered_features(state, mode, client_id)
+                .iter()
+                .any(|f| f == "provider-sign-in")
+            {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                );
+            }
+            match state.sign_ins.start(provider, client_id).await {
+                Ok(view) => HostResponseEnvelope::ok(
+                    req.id,
+                    serde_json::to_value(view).unwrap_or(Value::Null),
+                ),
+                Err(refusal) => {
+                    HostResponseEnvelope::err(req.id, HostErrorCode::Unavailable, refusal.0)
+                }
+            }
+        }
+        "sign-in-read" => {
+            if req.fields.keys().any(|k| k != "signInId") {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                );
+            }
+            let Some(sign_in_id) = req
+                .fields
+                .get("signInId")
+                .and_then(Value::as_str)
+                .filter(|s| uuid::Uuid::parse_str(s).is_ok())
+            else {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                );
+            };
+            if !offered_features(state, mode, client_id)
+                .iter()
+                .any(|f| f == "provider-sign-in")
+            {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                );
+            }
+            let view = state.sign_ins.read(sign_in_id, client_id);
+            HostResponseEnvelope::ok(
+                req.id,
+                serde_json::to_value(view).unwrap_or(Value::Null),
+            )
+        }
+        "sign-in-code" => {
+            if req
+                .fields
+                .keys()
+                .any(|k| k != "signInId" && k != "code")
+            {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                );
+            }
+            let Some(sign_in_id) = req
+                .fields
+                .get("signInId")
+                .and_then(Value::as_str)
+                .filter(|s| uuid::Uuid::parse_str(s).is_ok())
+            else {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                );
+            };
+            let Some(code) = req
+                .fields
+                .get("code")
+                .and_then(Value::as_str)
+                .filter(|c| !c.is_empty() && c.len() <= sotto_core::provider_sign_in::PASTED_CODE_MAX)
+            else {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                );
+            };
+            if !offered_features(state, mode, client_id)
+                .iter()
+                .any(|f| f == "provider-sign-in")
+            {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                );
+            }
+            match state.sign_ins.code(sign_in_id, client_id, code) {
+                Ok(view) => HostResponseEnvelope::ok(
+                    req.id,
+                    serde_json::to_value(view).unwrap_or(Value::Null),
+                ),
+                Err(refusal) => {
+                    HostResponseEnvelope::err(req.id, HostErrorCode::Unavailable, refusal.0)
+                }
+            }
+        }
+        "sign-in-cancel" => {
+            if req.fields.keys().any(|k| k != "signInId") {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                );
+            }
+            let Some(sign_in_id) = req
+                .fields
+                .get("signInId")
+                .and_then(Value::as_str)
+                .filter(|s| uuid::Uuid::parse_str(s).is_ok())
+            else {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                );
+            };
+            if !offered_features(state, mode, client_id)
+                .iter()
+                .any(|f| f == "provider-sign-in")
+            {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                );
+            }
+            state.sign_ins.cancel(sign_in_id, client_id);
+            HostResponseEnvelope::ok(req.id, Value::Null)
         }
         _ => HostResponseEnvelope::err(
             req.id,
@@ -5324,6 +5778,7 @@ mod tests {
 
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
         let mut wire = ClientWireState::default();
+    wire.host_id = state.host_id.clone();
         let mut watcher_peer = WatcherPeerState::default();
 
         // Initial hello accepts `provider-cursor`; select and compose on the cursor thread.
@@ -5794,6 +6249,104 @@ mod tests {
             .await;
         assert_eq!(ft_refused["ok"], true, "{ft_refused}");
         assert!(ft_refused["result"]["error"].is_string(), "{ft_refused}");
+
+        host.server.close().await;
+    }
+
+    #[tokio::test]
+    async fn wire_features_and_sign_in_ops_match_node() {
+        let all = advertised_features();
+        let desktop = features_for_client(&all, true, true);
+        let tailnet_phone = features_for_client(&all, false, false);
+
+        // `provider-sign-in` is desktop-only on tailnet; the wire/model/settled/step/usage/deepseek features go to both.
+        assert!(desktop.iter().any(|f| f == "provider-sign-in"));
+        assert!(!tailnet_phone.iter().any(|f| f == "provider-sign-in"));
+        for shared in [
+            "usable-models",
+            "provider-mode-lists",
+            "settled-threads-on-request",
+            "step-window",
+            "usage-background-refresh",
+            "provider-deepseek",
+        ] {
+            assert!(desktop.iter().any(|f| f == shared), "desktop missing {shared}");
+            assert!(tailnet_phone.iter().any(|f| f == shared), "phone missing {shared}");
+        }
+
+        let host = AskingHost::start().await;
+
+        // Peer without `settled-threads-on-request` / `step-window` / `provider-hermes`:
+        let mut desktop_peer = host.connect(&["provider-sign-in"]).await;
+        let settled_refused = host
+            .ask(&mut desktop_peer, json!({ "v": 1, "id": "st-0", "op": "settled-threads" }))
+            .await;
+        assert_eq!(settled_refused["error"]["code"], "invalid_request");
+
+        let steps_refused = host
+            .ask(&mut desktop_peer, json!({ "v": 1, "id": "es-0", "op": "earlier-steps", "threadId": "missing" }))
+            .await;
+        assert_eq!(steps_refused["error"]["code"], "invalid_request");
+
+        // `hermes-sign-out` without `provider-hermes` is forbidden; with it, returns unavailable when hermes is absent.
+        let hermes_forbidden = host
+            .ask(&mut desktop_peer, json!({ "v": 1, "id": "hs-0", "op": "hermes-sign-out" }))
+            .await;
+        assert_eq!(hermes_forbidden["error"]["code"], "forbidden");
+
+        let mut full_peer = host
+            .connect(&[
+                "provider-sign-in",
+                "provider-hermes",
+                "settled-threads-on-request",
+                "step-window",
+                "usage-background-refresh",
+            ])
+            .await;
+
+        let devin_start = host
+            .ask(&mut full_peer, json!({ "v": 1, "id": "si-1", "op": "sign-in-start", "provider": "devin" }))
+            .await;
+        assert_eq!(devin_start["error"]["code"], "unavailable");
+
+        let read_none = host
+            .ask(&mut full_peer, json!({ "v": 1, "id": "si-2", "op": "sign-in-read", "signInId": "11111111-1111-4111-8111-111111111111" }))
+            .await;
+        assert_eq!(read_none["ok"], true);
+        assert!(read_none["result"].is_null());
+
+        let code_ended = host
+            .ask(&mut full_peer, json!({ "v": 1, "id": "si-3", "op": "sign-in-code", "signInId": "11111111-1111-4111-8111-111111111111", "code": "abc" }))
+            .await;
+        assert_eq!(code_ended["error"]["code"], "unavailable");
+
+        let cancel_ok = host
+            .ask(&mut full_peer, json!({ "v": 1, "id": "si-4", "op": "sign-in-cancel", "signInId": "11111111-1111-4111-8111-111111111111" }))
+            .await;
+        assert_eq!(cancel_ok["ok"], true);
+        assert!(cancel_ok["result"].is_null());
+
+        let settled_ok = host
+            .ask(&mut full_peer, json!({ "v": 1, "id": "st-1", "op": "settled-threads" }))
+            .await;
+        assert_eq!(settled_ok["ok"], true);
+        assert_eq!(settled_ok["result"], json!({ "threads": [], "next": null }));
+
+        let steps_missing = host
+            .ask(&mut full_peer, json!({ "v": 1, "id": "es-1", "op": "earlier-steps", "threadId": "missing" }))
+            .await;
+        assert_eq!(steps_missing["ok"], true);
+        assert!(steps_missing["result"].is_null());
+
+        // `usage-refresh` accepts boolean `background` and rejects non-boolean.
+        let usage_bad = host
+            .ask(&mut full_peer, json!({ "v": 1, "id": "ur-0", "op": "usage-refresh", "background": "yes" }))
+            .await;
+        assert_eq!(usage_bad["error"]["code"], "invalid_request");
+        let usage_ok = host
+            .ask(&mut full_peer, json!({ "v": 1, "id": "ur-1", "op": "usage-refresh", "providerIds": [], "background": true }))
+            .await;
+        assert_eq!(usage_ok["ok"], true);
 
         host.server.close().await;
     }

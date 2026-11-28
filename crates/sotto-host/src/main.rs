@@ -530,7 +530,12 @@ mod tests {
             .filter_map(serde_json::Value::as_str)
             .collect();
         assert!(features.contains(&"answer-receipts") && features.contains(&"answer-check"));
-        assert!(!features.contains(&"provider-deepseek"));
+        // A headless host lists `provider-deepseek` in its hello while holding DeepSeek (`hostProtocol.ts:331-333`).
+        assert!(features.contains(&"provider-deepseek"));
+        assert!(features.contains(&"provider-sign-in"));
+        assert!(features.contains(&"usable-models") && features.contains(&"provider-mode-lists"));
+        assert!(features.contains(&"settled-threads-on-request") && features.contains(&"step-window"));
+        assert!(features.contains(&"usage-background-refresh"));
         assert!(features.contains(&"usage-dashboard"));
         assert!(features.contains(&"usage-antigravity-no-limits"));
         assert!(features.contains(&"subagents"));

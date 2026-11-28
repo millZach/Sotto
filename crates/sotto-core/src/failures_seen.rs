@@ -352,7 +352,7 @@ mod tests {
             Self { threads, projects: vec![project(None)], details: HashMap::new(), connected: true }
         }
         fn activities(&mut self, thread_id: &str, activities: Vec<Value>) {
-            self.details.insert(thread_id.into(), AgentThreadDetail { thread_id: thread_id.into(), revision: 1, messages: Vec::new(), activities, earlier_available: None });
+            self.details.insert(thread_id.into(), AgentThreadDetail { thread_id: thread_id.into(), revision: 1, messages: Vec::new(), activities, earlier_available: None, earlier_steps: None });
         }
         fn with<T>(&self, run: impl FnOnce(&ThreadsView<'_>) -> T) -> T {
             let connected = self.connected;
