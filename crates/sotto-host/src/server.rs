@@ -84,6 +84,7 @@ pub fn advertised_features() -> Vec<String> {
         "kept-parts".into(),
         "atomic-send".into(),
         "draft-revisions".into(),
+        "owlets".into(),
         // `refresh-thread-worktree` takes `background`, the window's own refresh, as Node offers it to every client.
         "background-refresh".into(),
         "detail-read-held".into(),
@@ -413,9 +414,15 @@ async fn offered_thread_read<Request: ThreadRead>(
     .await
 }
 
-/// Whether a thread is of a provider this client does not know, so it is not this client's to read or act on.
+/// Whether a thread is of a provider this client does not know, or an owlet hidden from a phone
+/// that did not accept `owlets` (ADR-0213), so it is not this client's to read or act on.
 async fn hides_thread(state: &HostState, wire: &ClientWireState, thread_id: &str) -> bool {
-    matches!(state.coordinator.thread_provider(thread_id.to_string()).await, Ok(Some(provider)) if wire.hides_provider(&provider))
+    if matches!(state.coordinator.thread_provider(thread_id.to_string()).await, Ok(Some(provider)) if wire.hides_provider(&provider)) {
+        return true;
+    }
+    wire.is_phone_peer
+        && !wire.has("owlets")
+        && matches!(state.coordinator.thread_is_owlet(thread_id.to_string()).await, Ok(true))
 }
 
 /// The features a tailnet listener offers only to a client the launch script recorded as a desktop, as Node's
@@ -1752,6 +1759,12 @@ async fn handle_websocket_upgrade(
     });
 
     let mut wire = ClientWireState::default();
+    let initial_desktop = {
+        let mut desktops = state.desktops.lock().unwrap();
+        desktops.refresh();
+        desktops.has(&client_id)
+    };
+    wire.is_phone_peer = !desktop_on_listener(&mode, initial_desktop);
     let mut watcher_peer = WatcherPeerState::default();
     let mut revoked_rx = state.revoked_tx.subscribe();
     let mut drop_rx = match mode {
@@ -2311,6 +2324,20 @@ async fn dispatch_ws_request(
     )
 }
 
+async fn hides_thread_cached(
+    state: &HostState,
+    wire: &ClientWireState,
+    thread_id: &str,
+    cache: &mut HashMap<String, bool>,
+) -> bool {
+    if let Some(&hidden) = cache.get(thread_id) {
+        return hidden;
+    }
+    let hidden = hides_thread(state, wire, thread_id).await;
+    cache.insert(thread_id.to_string(), hidden);
+    hidden
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_ws_request(
     state: &HostState,
@@ -2338,7 +2365,8 @@ async fn handle_ws_request(
                 desktops.refresh();
                 desktops.has(client_id)
             };
-            let client_features = features_for_client(&state.features, is_desktop, desktop_on_listener(mode, is_desktop));
+            let on_desktop = desktop_on_listener(mode, is_desktop);
+            let client_features = features_for_client(&state.features, is_desktop, on_desktop);
             let advertised: std::collections::HashSet<&str> =
                 client_features.iter().map(String::as_str).collect();
             let accepts: Vec<String> = req
@@ -2353,13 +2381,29 @@ async fn handle_ws_request(
                         .collect()
                 })
                 .unwrap_or_default();
+            wire.is_phone_peer = !on_desktop;
             wire.apply_hello(accepts);
             watcher_peer.reset();
-            // Clear a previously selected thread if a narrower re-hello now hides its provider (`socketServer.ts:2129`).
+            // Clear a previously selected thread and prune observed threads if a narrower re-hello now hides them
+            // (`socketServer.ts:2129-2130`). Memoize `hides_thread` per page so each thread takes at most one lookup.
+            let mut hidden_cache: HashMap<String, bool> = HashMap::new();
             if let Some(selected_tid) = wire.selected_thread_id.clone() {
-                if hides_thread(state, wire, &selected_tid).await {
+                if hides_thread_cached(state, wire, &selected_tid, &mut hidden_cache).await {
                     wire.selected_thread_id = None;
                     wire.editing_thread_id = None;
+                }
+            }
+            if !wire.observed.is_empty() {
+                let before_len = wire.observed.len();
+                let mut kept = Vec::with_capacity(before_len);
+                for tid in wire.observed.iter().cloned().collect::<Vec<_>>() {
+                    if !hides_thread_cached(state, wire, &tid, &mut hidden_cache).await {
+                        kept.push(tid);
+                    }
+                }
+                if kept.len() != before_len {
+                    wire.set_observed(&kept);
+                    let _ = state.coordinator.observe(wire.observer.clone(), kept, !wire.hidden).await;
                 }
             }
 
@@ -2379,13 +2423,18 @@ async fn handle_ws_request(
                 .await
                 .unwrap_or_default();
             let allow_aliases = wire.has("message-aliases");
-            let events: Vec<_> = raw_events
-                .into_iter()
-                .filter(|ev| {
-                    allow_aliases
-                        || ev.event.get("kind").and_then(Value::as_str) != Some("message-aliased")
-                })
-                .collect();
+            let mut events = Vec::with_capacity(raw_events.len());
+            for ev in raw_events {
+                if !allow_aliases && ev.event.get("kind").and_then(Value::as_str) == Some("message-aliased") {
+                    continue;
+                }
+                if !ev.thread_id.is_empty()
+                    && hides_thread_cached(state, wire, &ev.thread_id, &mut hidden_cache).await
+                {
+                    continue;
+                }
+                events.push(ev);
+            }
             let memory_version = state.memory.lock().unwrap().schema_version().unwrap_or(0);
             let subagents_ok = state
                 .subagents
@@ -2462,11 +2511,18 @@ async fn handle_ws_request(
                     );
                 }
             };
-            let thread_ids: Vec<String> = arr
+            let raw_ids: Vec<String> = arr
                 .iter()
                 .filter_map(Value::as_str)
                 .map(ToString::to_string)
                 .collect();
+            let mut thread_ids = Vec::with_capacity(raw_ids.len());
+            let mut hidden_cache: HashMap<String, bool> = HashMap::new();
+            for tid in raw_ids {
+                if !hides_thread_cached(state, wire, &tid, &mut hidden_cache).await {
+                    thread_ids.push(tid);
+                }
+            }
             wire.hidden = !shown;
             let previously_observed = wire.observed.clone();
             wire.set_observed(&thread_ids);
@@ -2496,6 +2552,13 @@ async fn handle_ws_request(
                     HostErrorCode::InvalidRequest.default_message(),
                 );
             };
+            if hides_thread(state, wire, thread_id).await {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::Forbidden,
+                    HostErrorCode::Forbidden.default_message(),
+                );
+            }
             match state.coordinator.detail(thread_id.to_string()).await {
                 Ok(Some(detail)) => {
                     let formatted = wire.record_detail_read(&detail);
@@ -2514,6 +2577,15 @@ async fn handle_ws_request(
                 .get("threadId")
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
+            if let Some(ref tid) = thread_id {
+                if hides_thread(state, wire, tid).await {
+                    return HostResponseEnvelope::err(
+                        req.id,
+                        HostErrorCode::Forbidden,
+                        HostErrorCode::Forbidden.default_message(),
+                    );
+                }
+            }
             let after_seq = req
                 .fields
                 .get("afterSeq")
@@ -2528,14 +2600,21 @@ async fn handle_ws_request(
             match state.coordinator.events(thread_id, after_seq, limit).await {
                 Ok((raw_events, has_more, latest_seq)) => {
                     let allow_aliases = wire.has("message-aliases");
-                    let events: Vec<_> = raw_events
-                        .into_iter()
-                        .filter(|ev| {
-                            allow_aliases
-                                || ev.event.get("kind").and_then(Value::as_str)
-                                    != Some("message-aliased")
-                        })
-                        .collect();
+                    let mut events = Vec::with_capacity(raw_events.len());
+                    let mut hidden_cache: HashMap<String, bool> = HashMap::new();
+                    for ev in raw_events {
+                        if !allow_aliases
+                            && ev.event.get("kind").and_then(Value::as_str) == Some("message-aliased")
+                        {
+                            continue;
+                        }
+                        if !ev.thread_id.is_empty()
+                            && hides_thread_cached(state, wire, &ev.thread_id, &mut hidden_cache).await
+                        {
+                            continue;
+                        }
+                        events.push(ev);
+                    }
                     HostResponseEnvelope::ok(
                         req.id,
                         json!({
@@ -2756,6 +2835,14 @@ async fn handle_ws_request(
                 "start-thread-session" | "regenerate-thread-title" | "cancel-restart" => {
                     sotto_core::remote_commands::valid_thread_id_only_shape(cmd, kind)
                 }
+                "check-client-updates" | "dismiss-client-updates" => {
+                    sotto_core::remote_commands::valid_no_arg_command_shape(cmd, kind)
+                }
+                "queue-client-updates" | "cancel-client-updates" => {
+                    sotto_core::remote_commands::valid_client_updates_providers_shape(cmd, kind)
+                }
+                "create-owlet" => sotto_core::remote_commands::valid_create_owlet_shape(cmd),
+                "set-owlet" => sotto_core::remote_commands::valid_set_owlet_shape(cmd),
                 _ => true,
             };
             if !lifecycle_shape_ok {
@@ -2842,13 +2929,20 @@ async fn handle_ws_request(
             // A socket client's own `observe-threads` is what its connection observes, as an `observe` is, and goes with
             // the connection (`src/host/socketServer.ts`).
             if kind == "observe-threads" {
-                let Some(thread_ids) = observed_thread_ids(cmd) else {
+                let Some(raw_ids) = observed_thread_ids(cmd) else {
                     return HostResponseEnvelope::err(
                         req.id,
                         HostErrorCode::InvalidRequest,
                         HostErrorCode::InvalidRequest.default_message(),
                     );
                 };
+                let mut thread_ids = Vec::with_capacity(raw_ids.len());
+                let mut hidden_cache: HashMap<String, bool> = HashMap::new();
+                for tid in raw_ids {
+                    if !hides_thread_cached(state, wire, &tid, &mut hidden_cache).await {
+                        thread_ids.push(tid);
+                    }
+                }
                 wire.set_observed(&thread_ids);
                 if let Err(err) = state.coordinator.observe(wire.observer.clone(), thread_ids, !wire.hidden).await {
                     return HostResponseEnvelope::err(req.id, err.code, err.message);
@@ -2893,6 +2987,16 @@ async fn handle_ws_request(
                         answering_draft = kind == "send";
                     }
                 }
+            }
+            // Client update queue/cancel commands require the `client-updates` feature (`remoteCommands.ts:188`).
+            if matches!(kind, "queue-client-updates" | "cancel-client-updates")
+                && !offered.iter().any(|f| f == "client-updates")
+            {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::Forbidden,
+                    HostErrorCode::Forbidden.default_message(),
+                );
             }
             // Then Node's `remoteCommandRefusal`: deleting is only for a listener that offers `thread-delete` (ADR-0140),
             // and a delete takes the remote-answer policy. Both are turned down before the preview answers and before a
@@ -5179,5 +5283,238 @@ mod tests {
         while out_rx.try_recv().is_ok() {}
 
         server.close().await;
+    }
+
+    #[test]
+    fn owlets_and_client_updates_features_follow_listener_visibility_rules() {
+        let all = advertised_features();
+        let desktop = features_for_client(&all, true, true);
+        let loopback_unrecorded = features_for_client(&all, false, true);
+        let tailnet_phone = features_for_client(&all, false, false);
+
+        assert!(desktop.iter().any(|f| f == "owlets"), "desktop missing owlets");
+        assert!(loopback_unrecorded.iter().any(|f| f == "owlets"), "loopback unrecorded missing owlets");
+        assert!(tailnet_phone.iter().any(|f| f == "owlets"), "tailnet phone should be offered owlets");
+
+        // Client update features stay unadvertised until real registry check and CLI installation land.
+        for feat in ["client-updates", "client-update-outcomes", "client-update-not-listed"] {
+            assert!(!all.iter().any(|f| f == feat), "{feat} must not be advertised before registry check + install");
+        }
+
+        // When client-updates features are present on a host, tailnet phones still never see them.
+        let with_updates: Vec<String> = vec![
+            "owlets".into(),
+            "client-updates".into(),
+            "client-update-outcomes".into(),
+            "client-update-not-listed".into(),
+        ];
+        let phone_filtered = features_for_client(&with_updates, false, false);
+        assert!(phone_filtered.iter().any(|f| f == "owlets"));
+        for feat in ["client-updates", "client-update-outcomes", "client-update-not-listed"] {
+            assert!(!phone_filtered.iter().any(|f| f == feat), "tailnet phone must not be offered {feat}");
+        }
+    }
+
+    #[tokio::test]
+    async fn phone_peer_gates_client_updates_and_hidden_owlets_over_ws() {
+        let host = AskingHost::start().await;
+        let state = &host.server.state;
+        let owlet_tid = "00000000-0000-4000-8000-000000000991";
+
+        // Create an owlet via desktop admin connection.
+        let mut desktop = host.connect(&["owlets", "client-updates"]).await;
+        let made = host
+            .ask(
+                &mut desktop,
+                json!({
+                    "v": 1,
+                    "id": "make-owlet",
+                    "op": "command",
+                    "command": {
+                        "type": "create-owlet",
+                        "threadId": owlet_tid,
+                        "name": "Hidden Owl",
+                        "role": "Private helper",
+                        "modelId": "native:codex:model:fixture-model"
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(made["ok"], true, "{made}");
+        assert_eq!(made["result"]["error"], Value::Null, "{made}");
+
+        // Malformed client-updates / owlet commands fail pre-receipt with invalid_request and keep no receipt.
+        let bad_queue = host
+            .ask(
+                &mut desktop,
+                json!({ "v": 1, "id": "bad-q", "op": "command", "command": { "type": "queue-client-updates", "providers": [] } }),
+            )
+            .await;
+        assert_eq!(bad_queue["error"]["code"], "invalid_request", "{bad_queue}");
+        let bad_q_rcpt = host
+            .ask(&mut desktop, json!({ "v": 1, "id": "rcpt-bad-q", "op": "receipt", "commandId": "bad-q" }))
+            .await;
+        assert_eq!(bad_q_rcpt["result"], json!({ "status": "unknown" }));
+
+        // create-owlet with non-approval-required runtimeMode when may_answer == false returns private error (not protocol Forbidden).
+        state
+            .memory
+            .lock()
+            .unwrap()
+            .set_remote_answers(&host.client_id, false, "test")
+            .unwrap();
+        let denied_owlet = host
+            .ask(
+                &mut desktop,
+                json!({
+                    "v": 1,
+                    "id": "deny-owlet",
+                    "op": "command",
+                    "command": {
+                        "type": "create-owlet",
+                        "threadId": "00000000-0000-4000-8000-000000000992",
+                        "name": "Full Access Owl",
+                        "role": "Helper",
+                        "modelId": "native:codex:model:fixture-model",
+                        "runtimeMode": "full-access"
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(denied_owlet["ok"], true, "{denied_owlet}");
+        assert!(
+            denied_owlet["result"]["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("not allowed from this device")),
+            "{denied_owlet}"
+        );
+
+        // Simulate a tailnet phone peer whose hello does NOT accept `owlets` or `client-updates`.
+        let (drop_tx, _drop_rx) = broadcast::channel::<()>(1);
+        let tailnet_mode = ListenerMode::Tailnet(Arc::new(TailnetListenerControl {
+            serving: AtomicBool::new(true),
+            allow_phones: AtomicBool::new(true),
+            computer_name: Mutex::new("Test".into()),
+            connected: Arc::new(Mutex::new(HashMap::new())),
+            drop_tx,
+            on_paired: Arc::new(|_| {}),
+            on_peers_changed: Arc::new(|| {}),
+        }));
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let mut phone_wire = ClientWireState::default();
+        phone_wire.is_phone_peer = true;
+        let mut phone_watcher = WatcherPeerState::default();
+
+        #[allow(clippy::too_many_arguments)]
+        async fn ask_phone(
+            state: &Arc<HostState>,
+            mode: &ListenerMode,
+            client_id: &str,
+            session: &str,
+            out_tx: &mpsc::UnboundedSender<OutboundFrame>,
+            wire: &mut ClientWireState,
+            watcher_peer: &mut WatcherPeerState,
+            out_rx: &mut mpsc::UnboundedReceiver<OutboundFrame>,
+            req: Value,
+        ) -> Value {
+            match dispatch_ws_request(
+                state,
+                mode,
+                client_id,
+                "Test Phone",
+                session,
+                wire,
+                watcher_peer,
+                out_tx,
+                &req.to_string(),
+            )
+            .await
+            {
+                Some(reply) => serde_json::to_value(reply).unwrap(),
+                None => {
+                    let Some(OutboundFrame::Text(raw)) = out_rx.recv().await else {
+                        panic!("deferred request sent no reply frame");
+                    };
+                    serde_json::from_str(&raw).unwrap()
+                }
+            }
+        }
+
+        // Even before hello, detail on hidden owlet is Forbidden on a tailnet phone.
+        let pre_detail = ask_phone(
+            state,
+            &tailnet_mode,
+            &host.client_id,
+            &host.session,
+            &out_tx,
+            &mut phone_wire,
+            &mut phone_watcher,
+            &mut out_rx,
+            json!({ "v": 1, "id": "pre-det", "op": "detail", "threadId": owlet_tid }),
+        )
+        .await;
+        assert_eq!(pre_detail["error"]["code"], "forbidden", "{pre_detail}");
+
+        // Hello without `owlets` hides the owlet thread from the shell.
+        let ph = ask_phone(
+            state,
+            &tailnet_mode,
+            &host.client_id,
+            &host.session,
+            &out_tx,
+            &mut phone_wire,
+            &mut phone_watcher,
+            &mut out_rx,
+            json!({ "v": 1, "id": "ph", "op": "hello", "accepts": [] }),
+        )
+        .await;
+        assert_eq!(ph["ok"], true, "{ph}");
+        assert!(
+            !ph["result"]["shell"]["host"]["threads"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["id"] == owlet_tid),
+            "owlet thread must be hidden from phone without owlets"
+        );
+
+        // `queue-client-updates`, `set-owlet` on hidden owlet, and `events` for hidden owlet are Forbidden.
+        for (id, body) in [
+            ("p-q", json!({ "v": 1, "id": "p-q", "op": "command", "command": { "type": "queue-client-updates", "providers": ["codex"] } })),
+            ("p-set", json!({ "v": 1, "id": "p-set", "op": "command", "command": { "type": "set-owlet", "threadId": owlet_tid, "name": "Nope" } })),
+            ("p-ev", json!({ "v": 1, "id": "p-ev", "op": "events", "threadId": owlet_tid, "afterSeq": 0 })),
+        ] {
+            let r = ask_phone(
+                state,
+                &tailnet_mode,
+                &host.client_id,
+                &host.session,
+                &out_tx,
+                &mut phone_wire,
+                &mut phone_watcher,
+                &mut out_rx,
+                body,
+            )
+            .await;
+            assert_eq!(r["error"]["code"], "forbidden", "{id}: {r}");
+        }
+
+        // `observe` silently drops hidden owlet IDs.
+        let obs = ask_phone(
+            state,
+            &tailnet_mode,
+            &host.client_id,
+            &host.session,
+            &out_tx,
+            &mut phone_wire,
+            &mut phone_watcher,
+            &mut out_rx,
+            json!({ "v": 1, "id": "p-obs", "op": "observe", "threadIds": [owlet_tid] }),
+        )
+        .await;
+        assert_eq!(obs["ok"], true, "{obs}");
+        assert!(!phone_wire.observed.contains(owlet_tid));
+
+        host.server.close().await;
     }
 }

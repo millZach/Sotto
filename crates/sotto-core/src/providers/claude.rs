@@ -178,6 +178,7 @@ struct ClaudeSessionProcess {
     model_id: String,
     reasoning_effort: Option<String>,
     runtime_mode: Option<String>,
+    owlet_instructions: Option<String>,
     alive: Arc<std::sync::atomic::AtomicBool>,
     stdin_tx: mpsc::UnboundedSender<String>,
     pending_control: PendingControlMap,
@@ -195,11 +196,13 @@ impl ClaudeSessionProcess {
         model_id: &str,
         reasoning_effort: Option<&str>,
         runtime_mode: Option<&str>,
+        owlet_instructions: Option<&str>,
     ) -> bool {
         self.model_id == model_id
             && self.reasoning_effort.as_deref() == reasoning_effort
             && map_claude_permission_mode(self.runtime_mode.as_deref())
                 == map_claude_permission_mode(runtime_mode)
+            && self.owlet_instructions.as_deref() == owlet_instructions
     }
     #[allow(clippy::too_many_arguments)]
     fn spawn(
@@ -213,55 +216,19 @@ impl ClaudeSessionProcess {
         runtime_mode: Option<&str>,
         resume: bool,
         metadata_only: bool,
+        owlet_instructions: Option<&str>,
     ) -> Result<Arc<Self>, String> {
-        let mut args = config.prefix_args.clone();
-        args.push("--print".into());
-        if metadata_only {
-            args.push("--safe-mode".into());
-            args.push("--tools".into());
-            args.push(String::new());
-            args.push("--permission-prompts".into());
-            args.push("none".into());
-            args.push("--no-session-persistence".into());
-            args.push("--input-format".into());
-            args.push("stream-json".into());
-            args.push("--output-format".into());
-            args.push("stream-json".into());
-            args.push("--verbose".into());
-        } else {
-            args.push("--input-format".into());
-            args.push("stream-json".into());
-            args.push("--output-format".into());
-            args.push("stream-json".into());
-            args.push("--verbose".into());
-            let perm_mode = map_claude_permission_mode(runtime_mode);
-            args.push("--permission-prompts".into());
-            args.push("host".into());
-            args.push("--permission-prompt-tool".into());
-            args.push("stdio".into());
-            args.push("--permission-mode".into());
-            args.push(perm_mode.into());
-            if perm_mode == "bypassPermissions" {
-                args.push("--allow-dangerously-skip-permissions".into());
-            }
-            if resume {
-                args.push("--resume".into());
-                args.push(session_id.clone());
-            } else {
-                args.push("--session-id".into());
-                args.push(session_id.clone());
-            }
-            if !model.is_empty() {
-                args.push("--model".into());
-                args.push(model.into());
-            }
-            if let Some(eff) = effort {
-                if !eff.is_empty() && eff != "ultracode" {
-                    args.push("--effort".into());
-                    args.push(eff.into());
-                }
-            }
-        }
+        let (args, disable_auto_memory) = build_claude_session_args(
+            config,
+            &session_id,
+            cwd,
+            model,
+            effort,
+            runtime_mode,
+            resume,
+            metadata_only,
+            owlet_instructions,
+        );
 
         let launch = config.launch().ok_or_else(|| {
             "Install Claude Code and sign in before connecting this provider.".to_string()
@@ -273,6 +240,9 @@ impl ClaudeSessionProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        if disable_auto_memory {
+            cmd.env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
+        }
         if let Some(ref home) = config.claude_home {
             let _ = fs::create_dir_all(home);
             cmd.env("SOTTO_FAKE_CLAUDE_HOME", home);
@@ -401,6 +371,7 @@ impl ClaudeSessionProcess {
             model_id: model.to_string(),
             reasoning_effort: effort.map(ToString::to_string),
             runtime_mode: runtime_mode.map(ToString::to_string),
+            owlet_instructions: owlet_instructions.map(ToString::to_string),
             alive,
             stdin_tx,
             pending_control,
@@ -922,6 +893,7 @@ impl ClaudeAdapter {
                     &raw_model,
                     req.reasoning_effort.as_deref(),
                     req.runtime_mode.as_deref(),
+                    req.owlet_instructions.as_deref(),
                 )
             {
                 return Ok((Arc::clone(existing), existing.session_id.clone()));
@@ -970,6 +942,7 @@ impl ClaudeAdapter {
             req.runtime_mode.as_deref(),
             resume,
             false,
+            req.owlet_instructions.as_deref(),
         )?;
         proc.initialize(self.config.request_timeout_ms).await?;
 
@@ -994,6 +967,15 @@ impl ClaudeAdapter {
 }
 
 impl ProviderAdapter for ClaudeAdapter {
+    fn thread_instructions_changed(&self, thread_id: String) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let old = self.sessions.lock().await.remove(&thread_id);
+            if let Some(proc) = old {
+                proc.shutdown().await;
+            }
+        })
+    }
+
     /// Lets go of a deleted thread's alias record (ADR-0140 decision 4), as Node's adapter `forgetThread` removes it:
     /// its entry in this provider's `*-threads.json` goes, under the records lock so no save from an earlier copy
     /// writes it back, and so does the adapter's own map to it.
@@ -1035,6 +1017,7 @@ impl ProviderAdapter for ClaudeAdapter {
                 None,
                 false,
                 true,
+                None,
             ) {
                 Ok(p) => p,
                 Err(err) => {
@@ -1367,7 +1350,12 @@ impl ProviderAdapter for ClaudeAdapter {
                     .as_deref()
                     .or(existing.runtime_mode.as_deref());
                 if !existing.is_alive()
-                    || !existing.matches_settings(effective_model, effective_effort, effective_mode)
+                    || !existing.matches_settings(
+                        effective_model,
+                        effective_effort,
+                        effective_mode,
+                        existing.owlet_instructions.as_deref(),
+                    )
                 {
                     if let Some(old) = map.remove(&thread_id) {
                         old.shutdown().await;
@@ -1423,6 +1411,7 @@ impl ProviderAdapter for ClaudeAdapter {
                 None,
                 false,
                 true,
+                None,
             ) {
                 Ok(p) => p,
                 Err(_) => return Ok(claude_skills_error(&thread_id, &effective_cwd)),
@@ -1435,6 +1424,78 @@ impl ProviderAdapter for ClaudeAdapter {
             }
         })
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_claude_session_args(
+    config: &ClaudeAdapterConfig,
+    session_id: &str,
+    cwd: &str,
+    model: &str,
+    effort: Option<&str>,
+    runtime_mode: Option<&str>,
+    resume: bool,
+    metadata_only: bool,
+    owlet_instructions: Option<&str>,
+) -> (Vec<String>, bool) {
+    let mut args = config.prefix_args.clone();
+    args.push("--print".into());
+    if metadata_only {
+        args.push("--safe-mode".into());
+        args.push("--tools".into());
+        args.push(String::new());
+        args.push("--permission-prompts".into());
+        args.push("none".into());
+        args.push("--no-session-persistence".into());
+        args.push("--input-format".into());
+        args.push("stream-json".into());
+        args.push("--output-format".into());
+        args.push("stream-json".into());
+        args.push("--verbose".into());
+        return (args, false);
+    }
+    args.push("--input-format".into());
+    args.push("stream-json".into());
+    args.push("--output-format".into());
+    args.push("stream-json".into());
+    args.push("--verbose".into());
+    let perm_mode = map_claude_permission_mode(runtime_mode);
+    args.push("--permission-prompts".into());
+    args.push("host".into());
+    args.push("--permission-prompt-tool".into());
+    args.push("stdio".into());
+    args.push("--permission-mode".into());
+    args.push(perm_mode.into());
+    if perm_mode == "bypassPermissions" {
+        args.push("--allow-dangerously-skip-permissions".into());
+    }
+    if resume {
+        args.push("--resume".into());
+        args.push(session_id.to_string());
+    } else {
+        args.push("--session-id".into());
+        args.push(session_id.to_string());
+    }
+    if !model.is_empty() {
+        args.push("--model".into());
+        args.push(model.into());
+    }
+    if let Some(eff) = effort {
+        if !eff.is_empty() && eff != "ultracode" {
+            args.push("--effort".into());
+            args.push(eff.into());
+        }
+    }
+    let disable_auto_memory = crate::owlets::in_owlet_folder(&config.data_directory, cwd);
+    if disable_auto_memory {
+        args.push("--settings".into());
+        args.push(r#"{"autoMemoryEnabled":false}"#.into());
+    }
+    if let Some(instr) = owlet_instructions.filter(|s| !s.trim().is_empty()) {
+        args.push("--append-system-prompt".into());
+        args.push(instr.into());
+    }
+    (args, disable_auto_memory)
 }
 
 fn claude_skills_error(thread_id: &str, cwd: &str) -> Value {
@@ -1909,5 +1970,46 @@ mod tests {
         assert_eq!(catalog["skills"][1]["name"], "review");
         assert_eq!(catalog["skills"][1]["invocation"], "/review");
         assert_eq!(catalog["skills"][1]["path"], "claude-command:%2Frepo:review");
+    }
+
+    #[test]
+    fn claude_owlet_args_disable_memory_and_append_system_prompt() {
+        let data = std::env::temp_dir().join("sotto-claude-owlet-test");
+        let cfg = ClaudeAdapterConfig::native(data.clone());
+        let owlet_cwd = data.join("owlets").join("Probe").to_string_lossy().into_owned();
+        let normal_cwd = data.join("projects").join("App").to_string_lossy().into_owned();
+        let instr = "You are Probe, an owlet.";
+
+        let (owlet_args, owlet_mem_off) = build_claude_session_args(
+            &cfg,
+            "s-1",
+            &owlet_cwd,
+            "claude-sonnet",
+            None,
+            Some("approval-required"),
+            false,
+            false,
+            Some(instr),
+        );
+        assert!(owlet_mem_off);
+        let settings_idx = owlet_args.iter().position(|a| a == "--settings").expect("--settings flag");
+        assert_eq!(owlet_args[settings_idx + 1], r#"{"autoMemoryEnabled":false}"#);
+        let prompt_idx = owlet_args.iter().position(|a| a == "--append-system-prompt").expect("--append-system-prompt flag");
+        assert_eq!(owlet_args[prompt_idx + 1], instr);
+
+        let (normal_args, normal_mem_off) = build_claude_session_args(
+            &cfg,
+            "s-2",
+            &normal_cwd,
+            "claude-sonnet",
+            None,
+            Some("approval-required"),
+            false,
+            false,
+            None,
+        );
+        assert!(!normal_mem_off);
+        assert!(!normal_args.iter().any(|a| a == "--settings"));
+        assert!(!normal_args.iter().any(|a| a == "--append-system-prompt"));
     }
 }

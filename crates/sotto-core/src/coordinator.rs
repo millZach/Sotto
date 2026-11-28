@@ -861,6 +861,15 @@ enum ActorMessage {
         thread_id: String,
         reply: oneshot::Sender<Option<String>>,
     },
+    GetThreadIsOwlet {
+        thread_id: String,
+        reply: oneshot::Sender<bool>,
+    },
+    ClientUpdateFinished {
+        provider: String,
+        ok: bool,
+        detail: Option<String>,
+    },
     GetRunningThreadsCount {
         reply: oneshot::Sender<usize>,
     },
@@ -1214,6 +1223,17 @@ impl CoordinatorHandle {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(ActorMessage::GetThreadProvider { thread_id, reply: reply_tx })
+            .map_err(|_| CoordinatorError::unavailable("Host coordinator stopped."))?;
+        reply_rx
+            .await
+            .map_err(|_| CoordinatorError::unavailable("Host coordinator stopped."))
+    }
+
+    /// Whether a thread this host holds is an owlet (ADR-0213).
+    pub async fn thread_is_owlet(&self, thread_id: String) -> Result<bool, CoordinatorError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(ActorMessage::GetThreadIsOwlet { thread_id, reply: reply_tx })
             .map_err(|_| CoordinatorError::unavailable("Host coordinator stopped."))?;
         reply_rx
             .await
@@ -1835,6 +1855,7 @@ struct CoordinatorActor {
     models: Vec<AgentModel>,
     models_revision: u64,
     client_updates: Vec<ClientUpdateRow>,
+    client_updates_mgr: crate::client_updates::ClientUpdatesManager,
     notice: String,
     error: Option<String>,
     global_lane_busy: bool,
@@ -2038,6 +2059,7 @@ impl CoordinatorActor {
             models,
             models_revision: 1,
             client_updates,
+            client_updates_mgr: crate::client_updates::ClientUpdatesManager::default(),
             notice: String::new(),
             error: None,
             global_lane_busy: false,
@@ -2275,6 +2297,21 @@ impl CoordinatorActor {
             ActorMessage::GetThreadProvider { thread_id, reply } => {
                 let provider = self.threads.iter().find(|t| t.id == thread_id).map(|t| t.provider_id.clone());
                 let _ = reply.send(provider);
+            }
+            ActorMessage::GetThreadIsOwlet { thread_id, reply } => {
+                let is_owlet = self
+                    .threads
+                    .iter()
+                    .find(|t| t.id == thread_id)
+                    .is_some_and(|t| crate::owlets::is_owlet_thread(&t.extra));
+                let _ = reply.send(is_owlet);
+            }
+            ActorMessage::ClientUpdateFinished { provider, ok, detail } => {
+                self.client_updates_mgr
+                    .finish_one(&provider, &mut self.client_updates, ok, detail, now_iso());
+                self.shell_dirty = true;
+                self.pump_client_updates();
+                self.flush_dirty();
             }
             ActorMessage::GetRunningThreadsCount { reply } => {
                 let count = self.threads.iter().filter(|t| t.status == "running").count();
@@ -2915,7 +2952,7 @@ impl CoordinatorActor {
         // `compose`, `send`, and `cancel-draft` always serialize on the global lane (matching Node's
         // `THREAD_SCOPED_COMMAND_TYPES` in `src/shared/threadLanes.ts`), so a targeted `compose` and an
         // atomic `send` or `cancel-draft` on the same thread never reorder past each other.
-        let lane = if matches!(unlaned, Some("compose" | "send" | "cancel-draft")) {
+        let lane = if matches!(unlaned, Some("compose" | "send" | "cancel-draft" | "create-owlet")) {
             None
         } else {
             pending
@@ -3073,6 +3110,12 @@ impl CoordinatorActor {
             "cancel-draft" => self.cmd_cancel_draft(lane, client, &command, selected_thread_id, reply),
             "send" => self.cmd_send(lane, client, &command, decision_id, selected_thread_id, reply),
             "start-thread-session" => self.cmd_start_thread_session(lane, client, &command, reply),
+            "check-client-updates" => self.cmd_check_client_updates(lane, client, &command, reply),
+            "dismiss-client-updates" => self.cmd_dismiss_client_updates(lane, client, &command, reply),
+            "queue-client-updates" => self.cmd_queue_client_updates(lane, client, &command, reply),
+            "cancel-client-updates" => self.cmd_cancel_client_updates(lane, client, &command, reply),
+            "create-owlet" => self.cmd_create_owlet(lane, client, &command, reply),
+            "set-owlet" => self.cmd_set_owlet(lane, client, &command, reply),
             // A recovered draft is what a provider upgrade left unbound (`providerUpgrade`); this host makes none, so
             // there is never one to use, as Node answers with none.
             "recover-draft" => {
@@ -3652,6 +3695,8 @@ impl CoordinatorActor {
                 existing_cwd
             };
 
+            let owlet_instructions = crate::owlets::AgentOwlet::from_thread_extra(&thread.extra)
+                .map(|o| crate::owlets::owlet_instructions(&o));
             let result = adapter
                 .send_message(SendMessageRequest {
                     thread_id: tid.clone(),
@@ -3669,6 +3714,7 @@ impl CoordinatorActor {
                     command_id: command_id.clone(),
                     draft_id: draft_id.clone(),
                     attachments: attachments.clone(),
+                    owlet_instructions,
                 })
                 .await;
 
@@ -4865,6 +4911,11 @@ impl CoordinatorActor {
         let Some(model) = model.filter(|m| m.ready) else {
             return Err("That model or account is unavailable. Choose a ready model; Sotto will not switch your account.".into());
         };
+        if crate::owlets::is_owlet_thread(&thread.extra)
+            && !crate::owlets::owlet_provider_allowed(Some(&model.provider_id))
+        {
+            return Err(crate::owlets::OWLET_REFUSAL_PROVIDER.into());
+        }
         let offers = |list: &Option<Vec<String>>, wanted: &str| list.as_ref().is_some_and(|list| list.iter().any(|item| item == wanted));
         if let Some(effort) = given("reasoningEffort").and_then(Value::as_str) {
             if !offers(&model.reasoning_efforts, effort) {
@@ -7135,6 +7186,448 @@ impl CoordinatorActor {
         });
     }
 
+    /// `check-client-updates` (`control.ts:4763`, `clientUpdates.ts:162-230`).
+    fn cmd_check_client_updates(
+        &mut self,
+        lane: Option<String>,
+        client: ClientContext,
+        command: &Map<String, Value>,
+        reply: oneshot::Sender<Result<Value, CoordinatorError>>,
+    ) {
+        if !crate::remote_commands::valid_no_arg_command_shape(command, "check-client-updates") {
+            return self.finish_sync_command(
+                lane,
+                &client,
+                Err(CoordinatorError::invalid(HostErrorCode::InvalidRequest.default_message())),
+                reply,
+            );
+        }
+        let connected: Vec<&AgentProviderStatus> = self
+            .provider_statuses
+            .values()
+            .filter(|p| p.connection == "connected")
+            .collect();
+        self.client_updates_mgr.check(
+            &mut self.client_updates,
+            &connected,
+            true,
+            self.configuration.check_client_updates,
+            now_iso(),
+        );
+        self.error = None;
+        self.shell_dirty = true;
+        self.finish_sync_command(lane, &client, Ok(()), reply);
+    }
+
+    /// `dismiss-client-updates` (`control.ts:4768`, `clientUpdates.ts:147-150`).
+    fn cmd_dismiss_client_updates(
+        &mut self,
+        lane: Option<String>,
+        client: ClientContext,
+        command: &Map<String, Value>,
+        reply: oneshot::Sender<Result<Value, CoordinatorError>>,
+    ) {
+        if !crate::remote_commands::valid_no_arg_command_shape(command, "dismiss-client-updates") {
+            return self.finish_sync_command(
+                lane,
+                &client,
+                Err(CoordinatorError::invalid(HostErrorCode::InvalidRequest.default_message())),
+                reply,
+            );
+        }
+        self.client_updates_mgr.dismiss(&self.client_updates, now_iso());
+        self.error = None;
+        self.shell_dirty = true;
+        self.finish_sync_command(lane, &client, Ok(()), reply);
+    }
+
+    /// `queue-client-updates` (`control.ts:4766`, `clientUpdates.ts:290-307`).
+    fn cmd_queue_client_updates(
+        &mut self,
+        lane: Option<String>,
+        client: ClientContext,
+        command: &Map<String, Value>,
+        reply: oneshot::Sender<Result<Value, CoordinatorError>>,
+    ) {
+        if !crate::remote_commands::valid_client_updates_providers_shape(command, "queue-client-updates") {
+            return self.finish_sync_command(
+                lane,
+                &client,
+                Err(CoordinatorError::invalid(HostErrorCode::InvalidRequest.default_message())),
+                reply,
+            );
+        }
+        let providers: Vec<String> = command
+            .get("providers")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(|v| v.as_str().map(ToString::to_string)).collect())
+            .unwrap_or_default();
+        self.error = None;
+        match self.client_updates_mgr.queue(&providers, &mut self.client_updates) {
+            Ok(_) => {
+                self.shell_dirty = true;
+                self.pump_client_updates();
+                self.finish_sync_command(lane, &client, Ok(()), reply);
+            }
+            Err(words) => {
+                self.error = Some(words);
+                self.shell_dirty = true;
+                self.finish_sync_command(lane, &client, Ok(()), reply);
+            }
+        }
+    }
+
+    /// `cancel-client-updates` (`control.ts:4767`, `clientUpdates.ts:309-331`).
+    fn cmd_cancel_client_updates(
+        &mut self,
+        lane: Option<String>,
+        client: ClientContext,
+        command: &Map<String, Value>,
+        reply: oneshot::Sender<Result<Value, CoordinatorError>>,
+    ) {
+        if !crate::remote_commands::valid_client_updates_providers_shape(command, "cancel-client-updates") {
+            return self.finish_sync_command(
+                lane,
+                &client,
+                Err(CoordinatorError::invalid(HostErrorCode::InvalidRequest.default_message())),
+                reply,
+            );
+        }
+        let providers: Vec<String> = command
+            .get("providers")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(|v| v.as_str().map(ToString::to_string)).collect())
+            .unwrap_or_default();
+        self.error = None;
+        match self.client_updates_mgr.cancel(&providers, &mut self.client_updates) {
+            Ok(()) => {
+                self.shell_dirty = true;
+                self.finish_sync_command(lane, &client, Ok(()), reply);
+            }
+            Err(words) => {
+                self.error = Some(words);
+                self.shell_dirty = true;
+                self.finish_sync_command(lane, &client, Ok(()), reply);
+            }
+        }
+    }
+
+    /// Drains queued client updates one at a time so no row stays stuck in `"queued"`.
+    fn pump_client_updates(&mut self) {
+        let Some(provider) = self.client_updates_mgr.take_next_queued(&mut self.client_updates) else {
+            return;
+        };
+        self.shell_dirty = true;
+        let self_tx = self.self_tx.clone();
+        let label = provider_label(&provider).to_string();
+        tokio::spawn(async move {
+            // Headless Rust host does not run package-manager installers yet; settle cleanly instead of stranding.
+            let detail = format!(
+                "{label} did not update. Your installed version is unchanged, and your threads kept working."
+            );
+            let _ = self_tx.send(ActorMessage::ClientUpdateFinished {
+                provider,
+                ok: false,
+                detail: Some(detail),
+            });
+        });
+    }
+
+    /// `create-owlet` (`control.ts:3509-3517`, `owlets.ts:56-123`, ADR-0213): creates an owlet's folder,
+    /// project, and thread quietly, returning any refusal privately on this reply alone.
+    fn cmd_create_owlet(
+        &mut self,
+        lane: Option<String>,
+        client: ClientContext,
+        command: &Map<String, Value>,
+        reply: oneshot::Sender<Result<Value, CoordinatorError>>,
+    ) {
+        if !crate::remote_commands::valid_create_owlet_shape(command) {
+            return self.finish_sync_command(
+                lane,
+                &client,
+                Err(CoordinatorError::invalid(HostErrorCode::InvalidRequest.default_message())),
+                reply,
+            );
+        }
+        let finish_private = |this: &mut Self, lane: Option<String>, err: Option<String>, reply| {
+            this.release_lane(&lane);
+            this.answer_privately(&client, Ok(err), reply);
+            this.drain_lane(lane);
+        };
+        let thread_id = command.get("threadId").and_then(Value::as_str).unwrap_or_default().to_string();
+        let raw_name = command.get("name").and_then(Value::as_str).unwrap_or_default();
+        let raw_role = command.get("role").and_then(Value::as_str).unwrap_or_default();
+        let model_id = command.get("modelId").and_then(Value::as_str).unwrap_or_default().to_string();
+        let explicit_effort = command.get("reasoningEffort").and_then(Value::as_str).map(ToString::to_string);
+        let explicit_runtime_mode = command.get("runtimeMode").and_then(Value::as_str).map(ToString::to_string);
+        let provider_mode = command.get("providerMode").and_then(Value::as_str).map(ToString::to_string);
+
+        let owlet = match crate::owlets::validate_owlet(raw_name, raw_role) {
+            Ok(v) => v,
+            Err(words) => return finish_private(self, lane, Some(words.into()), reply),
+        };
+        if self.threads.iter().any(|t| t.id == thread_id) {
+            return finish_private(self, lane, Some(crate::owlets::OWLET_REFUSAL_EXISTS.into()), reply);
+        }
+        let name_taken = self.threads.iter().any(|t| {
+            let Some(existing) = crate::owlets::AgentOwlet::from_thread_extra(&t.extra) else {
+                return false;
+            };
+            if crate::owlets::same_owlet_name(&existing.name, &owlet.name) {
+                return true;
+            }
+            self.projects
+                .iter()
+                .find(|p| p.id == t.project_id)
+                .is_some_and(|p| crate::owlets::same_owlet_name(&p.title, &owlet.name))
+        });
+        if name_taken {
+            return finish_private(self, lane, Some(crate::owlets::OWLET_REFUSAL_TAKEN.into()), reply);
+        }
+        let Some(model) = resolve_model(&self.models, &model_id).cloned() else {
+            return finish_private(self, lane, Some(crate::owlets::OWLET_REFUSAL_PROVIDER.into()), reply);
+        };
+        if !crate::owlets::owlet_provider_allowed(Some(&model.provider_id)) {
+            return finish_private(self, lane, Some(crate::owlets::OWLET_REFUSAL_PROVIDER.into()), reply);
+        }
+        let effort_ok = explicit_effort.as_deref().is_none_or(|e| {
+            model
+                .reasoning_efforts
+                .as_ref()
+                .is_some_and(|list| list.iter().any(|x| x == e))
+        });
+        let mode_ok = explicit_runtime_mode.as_deref().is_none_or(|m| {
+            model
+                .runtime_modes
+                .as_ref()
+                .is_none_or(|list| list.iter().any(|x| x == m))
+        });
+        if !model.ready || !effort_ok || !mode_ok {
+            return finish_private(self, lane, Some(crate::owlets::OWLET_REFUSAL_MODEL.into()), reply);
+        }
+        let chosen_provider_mode_entry = if let Some(ref pm) = provider_mode {
+            let Some(entry) = model.provider_modes.as_ref().and_then(|list| {
+                list.iter()
+                    .find(|item| item.get("id").and_then(Value::as_str) == Some(pm.as_str()))
+            }) else {
+                return finish_private(
+                    self,
+                    lane,
+                    Some("That permission mode is not supported by this provider.".into()),
+                    reply,
+                );
+            };
+            Some(entry)
+        } else {
+            None
+        };
+        // Apply new-thread defaults when options are omitted (`newThreadOptionDefaults`, `control.ts:4917-4918`).
+        // Permission guard checks the mode named in this command (`guardThreadPermission`, `control.ts:3511, 5301-5306`),
+        // not an inherited host default.
+        let explicit_mode_needs_grant = explicit_runtime_mode
+            .as_deref()
+            .is_some_and(|m| m != "approval-required");
+        let reasoning_effort = explicit_effort.or_else(|| {
+            let configured = self.configuration.new_thread_reasoning_effort.trim();
+            if !configured.is_empty()
+                && model
+                    .reasoning_efforts
+                    .as_ref()
+                    .is_some_and(|list| list.iter().any(|x| x == configured))
+            {
+                Some(configured.to_string())
+            } else {
+                model.default_reasoning_effort.clone()
+            }
+        });
+        let runtime_mode = explicit_runtime_mode.or_else(|| {
+            self.configuration
+                .new_thread_runtime_mode
+                .as_deref()
+                .filter(|m| {
+                    model
+                        .runtime_modes
+                        .as_ref()
+                        .is_none_or(|list| list.iter().any(|x| x == m))
+                })
+                .map(ToString::to_string)
+        });
+        let provider_mode_needs_grant = chosen_provider_mode_entry
+            .is_some_and(|entry| entry.get("allows").and_then(Value::as_str) != Some("nothing"));
+        if !client.may_answer && (explicit_mode_needs_grant || provider_mode_needs_grant) {
+            return finish_private(self, lane, Some(REMOTE_PERMISSION_DENIED.into()), reply);
+        }
+
+        let folder = crate::owlets::owlet_folder(&self.data_directory, &owlet.name);
+        if std::fs::create_dir_all(&folder).is_err() {
+            return finish_private(
+                self,
+                lane,
+                Some("Could not create the owlet's folder. Check permissions and try again. Nothing was made.".into()),
+                reply,
+            );
+        }
+        let folder_str = folder.to_string_lossy().into_owned();
+        let target_key = folder_key(&folder_str);
+        let project_id = if let Some(existing) = self.projects.iter_mut().find(|p| {
+            folder_key(&p.path) == target_key
+                && p.provider_id
+                    .as_deref()
+                    .is_none_or(|pid| pid.is_empty() || pid == model.provider_id)
+        }) {
+            existing.workspace_settled_at = None;
+            existing.id.clone()
+        } else {
+            let pid = Uuid::new_v4().to_string();
+            self.projects.push(AgentProject {
+                id: pid.clone(),
+                host_id: Some(self.host_id.clone()),
+                provider_id: Some(model.provider_id.clone()),
+                title: owlet.name.clone(),
+                path: folder_str.clone(),
+                workspace_settled_at: None,
+                extra: Map::new(),
+            });
+            pid
+        };
+
+        let now = now_iso();
+        let mut extra = Map::new();
+        extra.insert("owlet".into(), owlet.to_value());
+        self.thread_bindings
+            .entry(thread_id.clone())
+            .or_insert_with(|| ThreadBindingRecord {
+                thread_id: thread_id.clone(),
+                provider: model.provider_id.clone(),
+                session_id: thread_id.clone(),
+                project_id: project_id.clone(),
+                created_at: now.clone(),
+            });
+        self.threads.push(AgentThread {
+            id: thread_id.clone(),
+            project_id,
+            provider_id: model.provider_id.clone(),
+            title: owlet.name.clone(),
+            title_source: Some("user".into()),
+            kind: Some("project".into()),
+            status: "idle".into(),
+            model_id: model.id.clone(),
+            reasoning_effort,
+            speed: None,
+            runtime_mode,
+            provider_mode,
+            native_session_started: false,
+            created_at: now.clone(),
+            updated_at: now,
+            settled_at: None,
+            workspace_settled_at: None,
+            delegated_by: None,
+            working_directory: Some(folder_str.clone()),
+            last_user_message_id: None,
+            last_turn: None,
+            messages: Vec::new(),
+            requests: Vec::new(),
+            activities: Vec::new(),
+            summary: summarize_thread(&[], &[], "idle"),
+            worktree: Some(AgentThreadWorktree {
+                extra: Map::new(),
+                mode: "shared".into(),
+                status: "ready".into(),
+                path: Some(folder_str),
+                repository_root: None,
+                branch: None,
+                base_branch: None,
+                start_from_origin: None,
+                existing_worktree_path: None,
+                reused: None,
+                temporary_branch: None,
+                error: None,
+                git: None,
+            }),
+            extra,
+        });
+        self.details.insert(
+            thread_id.clone(),
+            AgentThreadDetail {
+                thread_id,
+                revision: 1,
+                messages: Vec::new(),
+                activities: Vec::new(),
+                earlier_available: None,
+            },
+        );
+        self.save_workspace();
+        self.shell_dirty = true;
+        finish_private(self, lane, None, reply);
+    }
+
+    /// `set-owlet` (`control.ts:3519-3521`, `owlets.ts:69-74, 126-137`, ADR-0213): updates an owlet's
+    /// name and role on its thread's lane, returning any refusal privately on this reply alone.
+    fn cmd_set_owlet(
+        &mut self,
+        lane: Option<String>,
+        client: ClientContext,
+        command: &Map<String, Value>,
+        reply: oneshot::Sender<Result<Value, CoordinatorError>>,
+    ) {
+        if !crate::remote_commands::valid_set_owlet_shape(command) {
+            return self.finish_sync_command(
+                lane,
+                &client,
+                Err(CoordinatorError::invalid(HostErrorCode::InvalidRequest.default_message())),
+                reply,
+            );
+        }
+        let finish_private = |this: &mut Self, lane: Option<String>, err: Option<String>, reply| {
+            this.release_lane(&lane);
+            this.answer_privately(&client, Ok(err), reply);
+            this.drain_lane(lane);
+        };
+        let thread_id = command.get("threadId").and_then(Value::as_str).unwrap_or_default();
+        let Some(idx) = self.threads.iter().position(|t| t.id == thread_id) else {
+            return finish_private(self, lane, Some(crate::owlets::OWLET_REFUSAL_NOT_OWLET.into()), reply);
+        };
+        let Some(current) = crate::owlets::AgentOwlet::from_thread_extra(&self.threads[idx].extra) else {
+            return finish_private(self, lane, Some(crate::owlets::OWLET_REFUSAL_NOT_OWLET.into()), reply);
+        };
+        let raw_name = command.get("name").and_then(Value::as_str).unwrap_or(&current.name);
+        let raw_role = command.get("role").and_then(Value::as_str).unwrap_or(&current.role);
+        let owlet = match crate::owlets::validate_owlet(raw_name, raw_role) {
+            Ok(v) => v,
+            Err(words) => return finish_private(self, lane, Some(words.into()), reply),
+        };
+        let name_taken = self.threads.iter().any(|t| {
+            t.id != thread_id
+                && crate::owlets::AgentOwlet::from_thread_extra(&t.extra)
+                    .is_some_and(|other| crate::owlets::same_owlet_name(&other.name, &owlet.name))
+        });
+        if name_taken {
+            return finish_private(self, lane, Some(crate::owlets::OWLET_REFUSAL_TAKEN.into()), reply);
+        }
+        let thread = &mut self.threads[idx];
+        let instructions_changed = current != owlet;
+        if instructions_changed || thread.title != owlet.name {
+            let provider_id = thread.provider_id.clone();
+            let tid_owned = thread.id.clone();
+            thread.extra.insert("owlet".into(), owlet.to_value());
+            thread.title = owlet.name;
+            thread.title_source = Some("user".into());
+            thread.extra.remove("titledFromFirstMessage");
+            thread.updated_at = now_iso();
+            self.save_workspace();
+            self.shell_dirty = true;
+            if instructions_changed {
+                if let Some(adapter) = self.providers.get(&provider_id).cloned() {
+                    tokio::spawn(async move {
+                        adapter.thread_instructions_changed(tid_owned).await;
+                    });
+                }
+            }
+        }
+        finish_private(self, lane, None, reply);
+    }
+
     /// `compose` (`control.ts:4617-4644, 4750-4761`): saves a thread's draft for the socket's selected thread
     /// (or explicit `threadId`), preserving any existing saved draft's question binding rather than silently rebinding
     /// a prompt draft to a newly arrived question (ADR-0004).
@@ -8310,8 +8803,8 @@ impl CoordinatorActor {
                 self.models.extend(models);
                 self.models_revision += 1;
                 if let Some(upd) = client_update {
-                    self.client_updates.retain(|u| u.id != provider_id);
-                    self.client_updates.push(upd);
+                    self.client_updates_mgr
+                        .merge_provider_row(&mut self.client_updates, upd);
                 }
                 self.shell_dirty = true;
                 // A queue waiting on its thread's provider goes once the provider connects.
@@ -8623,15 +9116,19 @@ impl CoordinatorActor {
 
     fn rebuild_catalog(&mut self) {
         self.models.clear();
-        self.client_updates.clear();
+        let mut active_ids = HashSet::new();
         for adapter in self.providers.values() {
             if !adapter.is_held() {
                 self.models.extend(adapter.models());
                 if let Some(upd) = adapter.client_update() {
-                    self.client_updates.push(upd);
+                    active_ids.insert(upd.id.clone());
+                    self.client_updates_mgr
+                        .merge_provider_row(&mut self.client_updates, upd);
                 }
             }
         }
+        self.client_updates
+            .retain(|u| active_ids.contains(&u.id) || u.state != "idle");
         self.models_revision += 1;
     }
 
@@ -8711,6 +9208,18 @@ impl CoordinatorActor {
             .unwrap_or(HOST_VERSION);
 
         let busy_ids: Vec<&String> = self.busy_thread_ids.iter().collect();
+        let owlets_root = crate::owlets::owlets_root(&self.data_directory);
+        let owlet_projects: HashSet<String> = self
+            .threads
+            .iter()
+            .filter(|t| crate::owlets::is_owlet_thread(&t.extra))
+            .map(|t| t.project_id.clone())
+            .collect();
+        let visible_projects: Vec<&AgentProject> = self
+            .projects
+            .iter()
+            .filter(|p| !crate::owlets::stray_owlet_folder(&owlets_root, &p.path, &p.id, &owlet_projects))
+            .collect();
         // Each thread is published with its snooze, null when it has none, which tells a client this host keeps them.
         let threads: Vec<Value> = self
             .threads
@@ -8725,7 +9234,7 @@ impl CoordinatorActor {
             })
             .collect();
 
-        json!({
+        let mut shell = json!({
             "activeProjectId": self.active_project_id,
             "activeThreadId": self.active_thread_id,
             "assignments": [],
@@ -8763,7 +9272,7 @@ impl CoordinatorActor {
                 "models": self.models,
                 "modelsRevision": self.models_revision,
                 "name": host_name,
-                "projects": self.projects,
+                "projects": visible_projects,
                 "providers": providers,
                 "threads": threads,
                 "version": host_version,
@@ -8776,7 +9285,21 @@ impl CoordinatorActor {
             "skillCatalogs": self.skill_catalogs,
             "speech": { "id": 0, "text": "" },
             "voice": { "action": "none", "error": null, "revision": 0, "status": "off" },
-        })
+        });
+        if let Some(obj) = shell.as_object_mut() {
+            if let Some(ref run) = self.client_updates_mgr.client_update_run {
+                if let Ok(val) = serde_json::to_value(run) {
+                    obj.insert("clientUpdateRun".into(), val);
+                }
+            }
+            if let Some(ref dismissed_at) = self.client_updates_mgr.client_updates_dismissed_at {
+                obj.insert(
+                    "clientUpdatesDismissedAt".into(),
+                    Value::String(dismissed_at.clone()),
+                );
+            }
+        }
+        shell
     }
 
     fn save_workspace(&self) {
@@ -13306,6 +13829,261 @@ mod tests {
             .unwrap();
         assert_eq!(codex.side_calls().len(), 1);
         assert_eq!(s_ok["host"]["threads"][0]["title"], "Renamed Title");
+
+        coord.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn owlets_and_client_updates_commands_match_node_behaviour() {
+        let dir = tempdir().unwrap();
+        let (coord, client, _project_id, thread_id) = organized_workspace(dir.path()).await;
+        let obj = |v: Value| v.as_object().unwrap().clone();
+
+        // 1. check-client-updates & dismiss-client-updates.
+        let dismissed = coord
+            .run_command(client.clone(), obj(json!({ "type": "dismiss-client-updates" })))
+            .await
+            .unwrap();
+        assert_eq!(dismissed["error"], Value::Null);
+        assert!(dismissed["clientUpdatesDismissedAt"].is_string());
+
+        let checked = coord
+            .run_command(client.clone(), obj(json!({ "type": "check-client-updates" })))
+            .await
+            .unwrap();
+        assert_eq!(checked["error"], Value::Null);
+        assert!(checked.get("clientUpdatesDismissedAt").is_none());
+
+        // 2. queue-client-updates & cancel-client-updates refusals match Node wording.
+        let q_grok = coord
+            .run_command(client.clone(), obj(json!({ "type": "queue-client-updates", "providers": ["grok"] })))
+            .await
+            .unwrap();
+        assert_eq!(
+            q_grok["error"].as_str(),
+            Some("Sotto has not checked Grok Build yet. Check again, then update it.")
+        );
+        let q_codex = coord
+            .run_command(client.clone(), obj(json!({ "type": "queue-client-updates", "providers": ["codex"] })))
+            .await
+            .unwrap();
+        assert_eq!(
+            q_codex["error"].as_str(),
+            Some("Sotto has not checked Codex yet. Check again, then update it.")
+        );
+        let c_grok = coord
+            .run_command(client.clone(), obj(json!({ "type": "cancel-client-updates", "providers": ["grok"] })))
+            .await
+            .unwrap();
+        assert_eq!(
+            c_grok["error"].as_str(),
+            Some("That update is not waiting any more. Nothing was changed.")
+        );
+
+        // 3. set-owlet on a non-owlet thread refuses privately without touching global error.
+        let not_owlet = coord
+            .run_command(client.clone(), obj(json!({ "type": "set-owlet", "threadId": thread_id, "name": "Renamed" })))
+            .await
+            .unwrap();
+        assert_eq!(not_owlet["error"].as_str(), Some(crate::owlets::OWLET_REFUSAL_NOT_OWLET));
+
+        // 4. create-owlet creates folder, project, and owlet thread quietly.
+        let owlet_tid = "00000000-0000-4000-8000-000000000901";
+        let created = coord
+            .run_command(
+                client.clone(),
+                obj(json!({
+                    "type": "create-owlet",
+                    "threadId": owlet_tid,
+                    "name": "Probe owlet",
+                    "role": "Answers probes",
+                    "modelId": "native:codex:model:fixture-model"
+                })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created["error"], Value::Null, "{created}");
+        assert!(dir.path().join("owlets").join("Probe owlet").is_dir());
+        let owlet_thread = created["host"]["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == owlet_tid)
+            .expect("owlet thread should exist");
+        assert_eq!(owlet_thread["title"], "Probe owlet");
+        assert_eq!(owlet_thread["owlet"], json!({ "name": "Probe owlet", "role": "Answers probes" }));
+
+        // Duplicate name and duplicate threadId are refused privately.
+        let dup_name = coord
+            .run_command(
+                client.clone(),
+                obj(json!({
+                    "type": "create-owlet",
+                    "threadId": "00000000-0000-4000-8000-000000000902",
+                    "name": "probe owlet",
+                    "role": "Other",
+                    "modelId": "native:codex:model:fixture-model"
+                })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dup_name["error"].as_str(), Some(crate::owlets::OWLET_REFUSAL_TAKEN));
+
+        let dup_id = coord
+            .run_command(
+                client.clone(),
+                obj(json!({
+                    "type": "create-owlet",
+                    "threadId": owlet_tid,
+                    "name": "Second owlet",
+                    "role": "Other",
+                    "modelId": "native:codex:model:fixture-model"
+                })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dup_id["error"].as_str(), Some(crate::owlets::OWLET_REFUSAL_EXISTS));
+
+        // 5. set-owlet updates name, role, and title on the owlet thread.
+        let updated = coord
+            .run_command(
+                client.clone(),
+                obj(json!({
+                    "type": "set-owlet",
+                    "threadId": owlet_tid,
+                    "name": "Renamed owlet",
+                    "role": "Updated role"
+                })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated["error"], Value::Null, "{updated}");
+        let owlet_thread = updated["host"]["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == owlet_tid)
+            .unwrap();
+        assert_eq!(owlet_thread["title"], "Renamed owlet");
+        assert_eq!(owlet_thread["owlet"], json!({ "name": "Renamed owlet", "role": "Updated role" }));
+
+        // Original folder name ("Probe owlet") is still reserved against a new owlet!
+        let folder_clash = coord
+            .run_command(
+                client.clone(),
+                obj(json!({
+                    "type": "create-owlet",
+                    "threadId": "00000000-0000-4000-8000-000000000903",
+                    "name": "Probe owlet",
+                    "role": "Folder clash",
+                    "modelId": "native:codex:model:fixture-model"
+                })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(folder_clash["error"].as_str(), Some(crate::owlets::OWLET_REFUSAL_TAKEN));
+
+        coord.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn owlet_sends_pass_instructions_and_inherited_default_mode_is_allowed_without_may_answer() {
+        let dir = tempdir().unwrap();
+        let mock = Arc::new(MockProviderAdapter::new("codex"));
+        let mut providers = mock_providers();
+        providers.insert("codex".into(), mock.clone());
+        let coord = CoordinatorHandle::spawn(
+            dir.path().to_path_buf(),
+            "00000000-0000-4000-8000-000000000001".into(),
+            false,
+            providers,
+        )
+        .unwrap();
+        let obj = |v: Value| v.as_object().unwrap().clone();
+        let owner = ClientContext { client_id: "owner".into(), user: "owner".into(), may_answer: true };
+        let readonly_peer = ClientContext { client_id: "peer".into(), user: "peer".into(), may_answer: false };
+
+        // Set host new-thread default runtime mode to `full-access`.
+        let cfg = coord
+            .run_command(
+                owner.clone(),
+                obj(json!({ "type": "configure", "patch": { "newThreadRuntimeMode": "full-access" } })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cfg["error"], Value::Null, "{cfg}");
+
+        // A peer without `may_answer` omitting `runtimeMode` inherits the host default without refusal (N2).
+        let owlet_tid = "00000000-0000-4000-8000-000000000951";
+        let created = coord
+            .run_command(
+                readonly_peer.clone(),
+                obj(json!({
+                    "type": "create-owlet",
+                    "threadId": owlet_tid,
+                    "name": "Helper",
+                    "role": "Checks builds",
+                    "modelId": "native:codex:model:fixture-model"
+                })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created["error"], Value::Null, "{created}");
+
+        // Naming a non-approval-required `runtimeMode` explicitly when `may_answer == false` IS refused.
+        let refused = coord
+            .run_command(
+                readonly_peer.clone(),
+                obj(json!({
+                    "type": "create-owlet",
+                    "threadId": "00000000-0000-4000-8000-000000000952",
+                    "name": "Explicit",
+                    "role": "Checks builds",
+                    "modelId": "native:codex:model:fixture-model",
+                    "runtimeMode": "full-access"
+                })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(refused["error"].as_str(), Some(REMOTE_PERMISSION_DENIED));
+
+        // Sending on the owlet thread passes `owlet_instructions` to the provider adapter (L2).
+        let sent = coord
+            .run_command(
+                owner.clone(),
+                obj(json!({
+                    "type": "manual-send",
+                    "threadId": owlet_tid,
+                    "text": "Hello owlet"
+                })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sent["error"], Value::Null, "{sent}");
+        let instructions = mock.sent_owlet_instructions();
+        assert_eq!(instructions.len(), 1);
+        assert_eq!(instructions[0].0, owlet_tid);
+        let expected_instr = crate::owlets::owlet_instructions(&crate::owlets::AgentOwlet {
+            name: "Helper".into(),
+            role: "Checks builds".into(),
+        });
+        assert_eq!(instructions[0].1.as_deref(), Some(expected_instr.as_str()));
+
+        // Updating the owlet via `set-owlet` notifies the provider that thread instructions changed.
+        let _ = coord
+            .run_command(
+                owner.clone(),
+                obj(json!({
+                    "type": "set-owlet",
+                    "threadId": owlet_tid,
+                    "name": "Helper Two",
+                    "role": "Reviews diffs"
+                })),
+            )
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+        assert!(mock.instruction_resets().iter().any(|id| id == owlet_tid));
 
         coord.shutdown().await;
     }

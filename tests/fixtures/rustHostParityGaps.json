@@ -19,7 +19,6 @@
         "every-agent-picture",
         "host-delegation",
         "next-prompts",
-        "owlets",
         "plugin-account-copies",
         "plugin-elevenlabs-copies",
         "plugin-elevenlabs-sounds",
@@ -59,7 +58,6 @@
         "client-update-outcomes",
         "client-updates",
         "next-prompts",
-        "owlets",
         "plugin-meshy-phone",
         "provider-deepseek",
         "provider-mode-lists",
@@ -93,22 +91,10 @@
     },
     "cancel-client-updates": {
       "node": "refused",
-      "rust": "invalid_request"
-    },
-    "check-client-updates": {
-      "node": "ok",
-      "rust": "invalid_request"
+      "rust": "forbidden"
     },
     "continue-agent": {
       "node": "refused",
-      "rust": "invalid_request"
-    },
-    "create-owlet": {
-      "node": "ok",
-      "rust": "invalid_request"
-    },
-    "dismiss-client-updates": {
-      "node": "ok",
       "rust": "invalid_request"
     },
     "fork-thread": {
@@ -117,11 +103,7 @@
     },
     "queue-client-updates": {
       "node": "refused",
-      "rust": "invalid_request"
-    },
-    "set-owlet": {
-      "node": "refused",
-      "rust": "invalid_request"
+      "rust": "forbidden"
     }
   },
   "operations": {

@@ -517,11 +517,120 @@ pub fn valid_thread_id_only_shape(command: &Map<String, Value>, expected_type: &
         && is_valid_id(command.get("threadId"))
 }
 
+const KNOWN_PROVIDER_IDS: &[&str] = &[
+    "codex", "claude", "grok", "devin", "muse", "opencode", "cursor", "deepseek", "hermes",
+    "antigravity", "pi",
+];
+
+fn is_valid_provider_list(val: Option<&Value>) -> bool {
+    let Some(arr) = val.and_then(Value::as_array) else {
+        return false;
+    };
+    (1..=KNOWN_PROVIDER_IDS.len()).contains(&arr.len())
+        && arr
+            .iter()
+            .all(|v| v.as_str().is_some_and(|p| KNOWN_PROVIDER_IDS.contains(&p)))
+}
+
+/// Strict shape validation for `check-client-updates` and `dismiss-client-updates` (`src/shared/agents.ts:1612, 1622`).
+pub fn valid_no_arg_command_shape(command: &Map<String, Value>, expected_type: &str) -> bool {
+    command.len() == 1 && command.get("type").and_then(Value::as_str) == Some(expected_type)
+}
+
+/// Strict shape validation for `queue-client-updates` and `cancel-client-updates` (`src/shared/agents.ts:1619, 1621`).
+pub fn valid_client_updates_providers_shape(command: &Map<String, Value>, expected_type: &str) -> bool {
+    command.len() == 2
+        && command.get("type").and_then(Value::as_str) == Some(expected_type)
+        && is_valid_provider_list(command.get("providers"))
+}
+
+/// Strict shape validation for `create-owlet` (`src/shared/agents.ts:1679-1682`, ADR-0213).
+pub fn valid_create_owlet_shape(command: &Map<String, Value>) -> bool {
+    if command.get("type").and_then(Value::as_str) != Some("create-owlet") {
+        return false;
+    }
+    if !command.keys().all(|k| {
+        matches!(
+            k.as_str(),
+            "type" | "threadId" | "name" | "role" | "modelId" | "reasoningEffort" | "runtimeMode" | "providerMode"
+        )
+    }) {
+        return false;
+    }
+    let name_ok = command
+        .get("name")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.encode_utf16().count() <= crate::owlets::OWLET_NAME_MAX * 2);
+    let role_ok = command
+        .get("role")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.encode_utf16().count() <= crate::owlets::OWLET_ROLE_MAX * 2);
+    let model_ok = command
+        .get("modelId")
+        .and_then(Value::as_str)
+        .is_some_and(|s| {
+            let len = s.encode_utf16().count();
+            (1..=6144).contains(&len)
+        });
+    if !is_valid_uuid(command.get("threadId")) || !name_ok || !role_ok || !model_ok {
+        return false;
+    }
+    if let Some(v) = command.get("reasoningEffort") {
+        if !v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 64) {
+            return false;
+        }
+    }
+    if let Some(v) = command.get("runtimeMode") {
+        if !v
+            .as_str()
+            .is_some_and(|s| matches!(s, "approval-required" | "auto-accept-edits" | "auto" | "full-access"))
+        {
+            return false;
+        }
+    }
+    if let Some(v) = command.get("providerMode") {
+        if !v.as_str().is_some_and(|s| {
+            let len = s.encode_utf16().count();
+            (1..=64).contains(&len)
+        }) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Strict shape validation for `set-owlet` (`src/shared/agents.ts:1682`, ADR-0213).
+pub fn valid_set_owlet_shape(command: &Map<String, Value>) -> bool {
+    if command.get("type").and_then(Value::as_str) != Some("set-owlet") {
+        return false;
+    }
+    if !command
+        .keys()
+        .all(|k| matches!(k.as_str(), "type" | "threadId" | "name" | "role"))
+    {
+        return false;
+    }
+    if !is_valid_id(command.get("threadId")) {
+        return false;
+    }
+    let name_ok = command.get("name").is_none_or(|v| {
+        v.as_str()
+            .is_some_and(|s| s.encode_utf16().count() <= crate::owlets::OWLET_NAME_MAX * 2)
+    });
+    let role_ok = command.get("role").is_none_or(|v| {
+        v.as_str()
+            .is_some_and(|s| s.encode_utf16().count() <= crate::owlets::OWLET_ROLE_MAX * 2)
+    });
+    name_ok && role_ok
+}
+
 fn remote_command_needs_answer_policy(cmd_type: &str, command: &Map<String, Value>) -> bool {
     match cmd_type {
         "answer" | "delete-thread" => true,
         "save-thread-draft" => command.get("requestId").is_some_and(|v| !v.is_null()),
-        "create-thread" | "configure-thread" | "create-owlet" => {
+        // `create-owlet` checks permission inside `cmd_create_owlet` so `providerMode` entries with
+        // `allows == "nothing"` remain permitted and refusals return as private errors (`remoteCommands.ts:149-167`).
+        "create-thread" | "configure-thread" => {
             command
                 .get("runtimeMode")
                 .and_then(Value::as_str)
@@ -707,5 +816,30 @@ mod tests {
             "text": "hi",
             "attachments": [{ "id": "att_1", "name": "big.png", "mimeType": "image/png", "sizeBytes": 11 * 1024 * 1024, "digest": hex64 }]
         }))));
+
+        // Slice 24 shapes: client updates and owlets.
+        assert!(valid_no_arg_command_shape(&obj(json!({ "type": "check-client-updates" })), "check-client-updates"));
+        assert!(!valid_no_arg_command_shape(&obj(json!({ "type": "check-client-updates", "extra": 1 })), "check-client-updates"));
+        assert!(valid_no_arg_command_shape(&obj(json!({ "type": "dismiss-client-updates" })), "dismiss-client-updates"));
+        assert!(valid_client_updates_providers_shape(&obj(json!({ "type": "queue-client-updates", "providers": ["codex", "claude"] })), "queue-client-updates"));
+        assert!(!valid_client_updates_providers_shape(&obj(json!({ "type": "queue-client-updates", "providers": [] })), "queue-client-updates"));
+        assert!(!valid_client_updates_providers_shape(&obj(json!({ "type": "cancel-client-updates", "providers": ["unknown"] })), "cancel-client-updates"));
+
+        assert!(valid_create_owlet_shape(&obj(json!({
+            "type": "create-owlet",
+            "threadId": uid,
+            "name": "Probe owlet",
+            "role": "Answers probes",
+            "modelId": "native:codex:model:fixture-model"
+        }))));
+        assert!(!valid_create_owlet_shape(&obj(json!({
+            "type": "create-owlet",
+            "threadId": "not-a-uuid",
+            "name": "Probe owlet",
+            "role": "Answers probes",
+            "modelId": "native:codex:model:fixture-model"
+        }))));
+        assert!(valid_set_owlet_shape(&obj(json!({ "type": "set-owlet", "threadId": "t1", "name": "Renamed" }))));
+        assert!(!valid_set_owlet_shape(&obj(json!({ "type": "set-owlet", "threadId": "t1", "extra": true }))));
     }
 }

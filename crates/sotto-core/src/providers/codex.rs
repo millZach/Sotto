@@ -1049,6 +1049,7 @@ impl ProviderAdapter for CodexAdapter {
                     channel: "unknown".into(),
                     checked_at: Some(now_iso()),
                     state: "idle".into(),
+                    ..Default::default()
                 };
                 *self.shared.status.lock().unwrap() = status.clone();
                 *self.shared.models.lock().unwrap() = models.clone();
@@ -1132,21 +1133,17 @@ impl ProviderAdapter for CodexAdapter {
                 .cloned();
             let codex_thread_id = match existing_record {
                 None => {
+                    let params = build_codex_thread_start_params(
+                        &self.shared.data_directory,
+                        &req.cwd,
+                        &raw_model,
+                        approval_policy,
+                        sandbox,
+                        &effort,
+                        req.owlet_instructions.as_deref(),
+                    );
                     let result = proc
-                        .call(
-                            "thread/start",
-                            json!({
-                                "cwd": req.cwd,
-                                "model": raw_model,
-                                "approvalPolicy": approval_policy,
-                                "sandbox": sandbox,
-                                "config": {
-                                    "model_reasoning_effort": effort,
-                                    "features.default_mode_request_user_input": true,
-                                }
-                            }),
-                            self.config.request_timeout_ms,
-                        )
+                        .call("thread/start", params, self.config.request_timeout_ms)
                         .await?;
                     let native_id = result
                         .get("thread")
@@ -1183,22 +1180,19 @@ impl ProviderAdapter for CodexAdapter {
                 }
                 Some(rec) => {
                     // Ensure loaded in this thread process (idempotent in Codex when already loaded).
+                    let effective_cwd = if req.cwd.is_empty() { rec.cwd.as_str() } else { req.cwd.as_str() };
+                    let params = build_codex_thread_resume_params(
+                        &self.shared.data_directory,
+                        effective_cwd,
+                        &rec.codex_thread_id,
+                        &raw_model,
+                        approval_policy,
+                        sandbox,
+                        &effort,
+                        req.owlet_instructions.as_deref(),
+                    );
                     if proc
-                        .call(
-                            "thread/resume",
-                            json!({
-                                "threadId": rec.codex_thread_id,
-                                "excludeTurns": true,
-                                "model": raw_model,
-                                "approvalPolicy": approval_policy,
-                                "sandbox": sandbox,
-                                "config": {
-                                    "model_reasoning_effort": effort,
-                                    "features.default_mode_request_user_input": true,
-                                }
-                            }),
-                            self.config.request_timeout_ms,
-                        )
+                        .call("thread/resume", params, self.config.request_timeout_ms)
                         .await
                         .is_ok()
                     {
@@ -1878,6 +1872,62 @@ fn build_codex_response_payload(method: &str, params: &Value, req: &AnswerReques
     }
 }
 
+fn build_codex_thread_config(data_directory: &Path, cwd: &str, effort: &str) -> Value {
+    let mut cfg = Map::new();
+    cfg.insert("model_reasoning_effort".into(), json!(effort));
+    cfg.insert("features.default_mode_request_user_input".into(), json!(true));
+    if crate::owlets::in_owlet_folder(data_directory, cwd) {
+        cfg.insert("features.memories".into(), json!(false));
+    }
+    Value::Object(cfg)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_codex_thread_start_params(
+    data_directory: &Path,
+    cwd: &str,
+    model: &str,
+    approval_policy: &str,
+    sandbox: &str,
+    effort: &str,
+    owlet_instructions: Option<&str>,
+) -> Value {
+    let mut params = Map::new();
+    params.insert("cwd".into(), json!(cwd));
+    params.insert("model".into(), json!(model));
+    params.insert("approvalPolicy".into(), json!(approval_policy));
+    params.insert("sandbox".into(), json!(sandbox));
+    params.insert("config".into(), build_codex_thread_config(data_directory, cwd, effort));
+    if let Some(instr) = owlet_instructions.filter(|s| !s.trim().is_empty()) {
+        params.insert("developerInstructions".into(), json!(instr));
+    }
+    Value::Object(params)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_codex_thread_resume_params(
+    data_directory: &Path,
+    cwd: &str,
+    codex_thread_id: &str,
+    model: &str,
+    approval_policy: &str,
+    sandbox: &str,
+    effort: &str,
+    owlet_instructions: Option<&str>,
+) -> Value {
+    let mut params = Map::new();
+    params.insert("threadId".into(), json!(codex_thread_id));
+    params.insert("excludeTurns".into(), json!(true));
+    params.insert("model".into(), json!(model));
+    params.insert("approvalPolicy".into(), json!(approval_policy));
+    params.insert("sandbox".into(), json!(sandbox));
+    params.insert("config".into(), build_codex_thread_config(data_directory, cwd, effort));
+    if let Some(instr) = owlet_instructions.filter(|s| !s.trim().is_empty()) {
+        params.insert("developerInstructions".into(), json!(instr));
+    }
+    Value::Object(params)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1982,5 +2032,50 @@ mod tests {
         assert_eq!(catalog["skills"][0]["path"], skill_path);
         assert_eq!(catalog["skills"][0]["scope"], "repo");
         assert_eq!(catalog["errors"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn codex_owlet_payload_disables_memories_and_sets_developer_instructions() {
+        let data = std::env::temp_dir().join("sotto-codex-owlet-test");
+        let owlet_cwd = data.join("owlets").join("Probe").to_string_lossy().into_owned();
+        let normal_cwd = data.join("projects").join("App").to_string_lossy().into_owned();
+        let instr = "You are Probe, an owlet.";
+
+        let start_owlet = build_codex_thread_start_params(
+            &data,
+            &owlet_cwd,
+            "gpt-5",
+            "untrusted",
+            "workspace-write",
+            "low",
+            Some(instr),
+        );
+        assert_eq!(start_owlet["config"]["features.memories"], false);
+        assert_eq!(start_owlet["developerInstructions"], instr);
+
+        let resume_owlet = build_codex_thread_resume_params(
+            &data,
+            &owlet_cwd,
+            "codex-1",
+            "gpt-5",
+            "untrusted",
+            "workspace-write",
+            "low",
+            Some(instr),
+        );
+        assert_eq!(resume_owlet["config"]["features.memories"], false);
+        assert_eq!(resume_owlet["developerInstructions"], instr);
+
+        let start_normal = build_codex_thread_start_params(
+            &data,
+            &normal_cwd,
+            "gpt-5",
+            "untrusted",
+            "workspace-write",
+            "low",
+            None,
+        );
+        assert!(start_normal["config"].get("features.memories").is_none());
+        assert!(start_normal.get("developerInstructions").is_none());
     }
 }

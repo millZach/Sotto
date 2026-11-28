@@ -35,6 +35,9 @@ pub struct ClientWireState {
     /// Who this connection observes threads as, its own from the start, so the host can tell which threads each client
     /// shows.
     pub observer: Observer,
+    /// Whether this peer is a phone on a tailnet listener (not recorded as a desktop).
+    /// Used to hide owlet threads/projects when the phone did not accept `owlets` (ADR-0213).
+    pub is_phone_peer: bool,
     /// Set by an `observe` with `shown: false`: a desktop behind another app, whose threads stay observed but none is
     /// shown (ADR-0092). Kept until its next `observe`, so its own `observe-threads` shows nothing either, as on Node.
     pub hidden: bool,
@@ -99,26 +102,69 @@ impl ClientWireState {
     fn filter_shell(&mut self, mut shell: Value, may_omit_catalog: bool) -> Value {
         let hidden = self.hidden_providers();
         if let Some(obj) = shell.as_object_mut() {
+            // Identify hidden owlet threads and owlet-only projects before projecting peer selection/composer
+            // (`withoutOwlets` in `src/shared/owletVisibility.ts:11-23` + `socketServer.ts:868-873`).
+            let (hidden_owlet_threads, hidden_owlet_only_projects) = if self.is_phone_peer && !self.has("owlets") {
+                let mut owlet_tids: HashSet<String> = HashSet::new();
+                let mut owlet_pids: HashSet<String> = HashSet::new();
+                let mut visible_pids: HashSet<String> = HashSet::new();
+                if let Some(threads) = obj
+                    .get("host")
+                    .and_then(|h| h.get("threads"))
+                    .and_then(Value::as_array)
+                {
+                    for t in threads {
+                        let is_owlet = t.get("owlet").is_some_and(Value::is_object);
+                        if is_owlet {
+                            if let Some(tid) = t.get("id").and_then(Value::as_str) {
+                                owlet_tids.insert(tid.to_string());
+                            }
+                        }
+                        if let Some(pid) = t.get("projectId").and_then(Value::as_str) {
+                            if is_owlet {
+                                owlet_pids.insert(pid.to_string());
+                            } else {
+                                visible_pids.insert(pid.to_string());
+                            }
+                        }
+                    }
+                }
+                owlet_pids.retain(|pid| !visible_pids.contains(pid));
+                (owlet_tids, owlet_pids)
+            } else {
+                (HashSet::new(), HashSet::new())
+            };
+
             // Project this socket peer's own selection and composer draft before stripping `PHONE_UNREAD_SHELL_PARTS`
             // (matching `src/host/socketServer.ts:853-882`). Always overwrite selection and clear unrelated legacy
             // composer fields so another peer's or host-global state never leaks to this socket.
             if obj.contains_key("activeProjectId") {
+                let proj = self
+                    .selected_project_id
+                    .as_deref()
+                    .filter(|p| !hidden_owlet_only_projects.contains(*p));
                 obj.insert(
                     "activeProjectId".into(),
-                    self.selected_project_id
-                        .as_deref()
-                        .map_or(Value::Null, |p| Value::String(p.to_string())),
+                    proj.map_or(Value::Null, |p| Value::String(p.to_string())),
                 );
             }
             if obj.contains_key("activeThreadId") {
+                let thr = self
+                    .selected_thread_id
+                    .as_deref()
+                    .filter(|t| !hidden_owlet_threads.contains(*t));
                 obj.insert(
                     "activeThreadId".into(),
-                    self.selected_thread_id
-                        .as_deref()
-                        .map_or(Value::Null, |t| Value::String(t.to_string())),
+                    thr.map_or(Value::Null, |t| Value::String(t.to_string())),
                 );
             }
-            let editing_draft = if self.editing_thread_id.is_some() && self.editing_thread_id == self.selected_thread_id {
+            let editing_draft = if self.editing_thread_id.is_some()
+                && self.editing_thread_id == self.selected_thread_id
+                && self
+                    .editing_thread_id
+                    .as_deref()
+                    .is_none_or(|t| !hidden_owlet_threads.contains(t))
+            {
                 self.editing_thread_id.as_deref().and_then(|tid| {
                     obj.get("threadDrafts")
                         .and_then(Value::as_array)
@@ -144,6 +190,27 @@ impl ClientWireState {
                 obj.insert("draftThreadId".into(), Value::Null);
                 obj.insert("draftRequestId".into(), Value::Null);
             }
+            if !hidden_owlet_threads.is_empty() {
+                for key in [
+                    "threadDrafts",
+                    "deliveries",
+                    "deliveredDrafts",
+                    "obsoleteDrafts",
+                    "followups",
+                    "followupReceipts",
+                    "threadDraftPersistence",
+                    "unconfirmedSettings",
+                    "nextTurnSettings",
+                ] {
+                    if let Some(arr) = obj.get_mut(key).and_then(Value::as_array_mut) {
+                        arr.retain(|item| {
+                            item.get("threadId")
+                                .and_then(Value::as_str)
+                                .is_none_or(|tid| !hidden_owlet_threads.contains(tid))
+                        });
+                    }
+                }
+            }
             // A phone, which says so by accepting activity summaries, is sent none of the parts no phone reads
             // (`PHONE_UNREAD_SHELL_PARTS` in `src/shared/hostProtocol.ts`).
             if self.has("activity-summaries") {
@@ -165,6 +232,31 @@ impl ClientWireState {
                             .and_then(Value::as_str)
                             .is_none_or(|id| !hidden.contains(id))
                     });
+                }
+            }
+            // Downgrade newer client-update channel/state/failure enum values for older clients
+            // (`clientUpdateForOlderClient` / `clientUpdateWithoutNotListed`, `hostProtocol.ts:559-565`).
+            if let Some(updates) = obj.get_mut("clientUpdates").and_then(Value::as_array_mut) {
+                let knows_client_updates = self.has("client-updates");
+                let knows_not_listed = self.has("client-update-not-listed");
+                if !knows_client_updates || !knows_not_listed {
+                    for u in updates.iter_mut() {
+                        if let Some(map) = u.as_object_mut() {
+                            if !knows_client_updates {
+                                if map.get("channel").and_then(Value::as_str) == Some("mise") {
+                                    map.insert("channel".into(), Value::String("unknown".into()));
+                                }
+                                if map.get("state").and_then(Value::as_str) == Some("queued") {
+                                    map.insert("state".into(), Value::String("idle".into()));
+                                }
+                            }
+                            if (!knows_client_updates || !knows_not_listed)
+                                && map.get("failure").and_then(Value::as_str) == Some("not-listed")
+                            {
+                                map.insert("failure".into(), Value::String("installer".into()));
+                            }
+                        }
+                    }
                 }
             }
             if let Some(host) = obj.get_mut("host").and_then(Value::as_object_mut) {
@@ -196,6 +288,25 @@ impl ClientWireState {
                                 .and_then(Value::as_str)
                                 .is_none_or(|id| !hidden.contains(id))
                         });
+                    }
+                }
+                // A phone whose hello did not accept `owlets` sees no owlet threads or owlet-only projects (ADR-0213).
+                if !hidden_owlet_threads.is_empty() {
+                    if let Some(threads) = host.get_mut("threads").and_then(Value::as_array_mut) {
+                        threads.retain(|t| {
+                            t.get("id")
+                                .and_then(Value::as_str)
+                                .is_none_or(|id| !hidden_owlet_threads.contains(id))
+                        });
+                    }
+                    if !hidden_owlet_only_projects.is_empty() {
+                        if let Some(projects) = host.get_mut("projects").and_then(Value::as_array_mut) {
+                            projects.retain(|p| {
+                                p.get("id")
+                                    .and_then(Value::as_str)
+                                    .is_none_or(|id| !hidden_owlet_only_projects.contains(id))
+                            });
+                        }
                     }
                 }
 
@@ -677,5 +788,87 @@ mod tests {
         let record = &delta["delta"]["activityDeltas"][0]["record"];
         assert_eq!(record["cut"]["output"], output.len());
         assert!(record["output"].as_str().unwrap().len() <= ACTIVITY_BODY_LIMIT);
+    }
+
+    #[test]
+    fn downgrades_client_update_enums_and_hides_owlets_from_older_phones() {
+        let raw = json!({
+            "activeThreadId": "t-owlet",
+            "activeProjectId": "p-owlet",
+            "composing": false,
+            "draft": "",
+            "draftAttachments": [],
+            "draftThreadId": null,
+            "draftRequestId": null,
+            "clientUpdates": [{
+                "id": "codex",
+                "installed": "0.154.0",
+                "behind": true,
+                "canInstall": false,
+                "channel": "mise",
+                "state": "queued",
+                "failure": "not-listed"
+            }],
+            "followups": [
+                { "id": "f1", "threadId": "t-owlet", "text": "secret owlet prompt" },
+                { "id": "f2", "threadId": "t-normal", "text": "visible prompt" }
+            ],
+            "deliveries": [
+                { "commandId": "c1", "threadId": "t-owlet", "draftId": "d1" },
+                { "commandId": "c2", "threadId": "t-normal", "draftId": "d2" }
+            ],
+            "threadDrafts": [
+                { "threadId": "t-owlet", "draftId": "d1", "text": "owlet draft", "attachments": [], "requestId": null },
+                { "threadId": "t-normal", "draftId": "d2", "text": "normal draft", "attachments": [], "requestId": null }
+            ],
+            "host": {
+                "projects": [
+                    { "id": "p-owlet", "providerId": "codex" },
+                    { "id": "p-normal", "providerId": "codex" }
+                ],
+                "threads": [
+                    { "id": "t-owlet", "projectId": "p-owlet", "providerId": "codex", "owlet": { "name": "Owl", "role": "Helper" } },
+                    { "id": "t-normal", "projectId": "p-normal", "providerId": "codex", "owlet": null }
+                ]
+            }
+        });
+
+        // Older phone without `client-updates`, `client-update-not-listed`, or `owlets`:
+        let mut old_phone = client(&[]);
+        old_phone.is_phone_peer = true;
+        old_phone.selected_thread_id = Some("t-owlet".into());
+        old_phone.selected_project_id = Some("p-owlet".into());
+        old_phone.editing_thread_id = Some("t-owlet".into());
+        let filtered = old_phone.encode_reply_shell(raw.clone());
+        assert_eq!(filtered["clientUpdates"][0]["channel"], "unknown");
+        assert_eq!(filtered["clientUpdates"][0]["state"], "idle");
+        assert_eq!(filtered["clientUpdates"][0]["failure"], "installer");
+        assert_eq!(filtered["activeThreadId"], Value::Null);
+        assert_eq!(filtered["activeProjectId"], Value::Null);
+        assert_eq!(filtered["composing"], false);
+        assert_eq!(filtered["followups"].as_array().unwrap().len(), 1);
+        assert_eq!(filtered["followups"][0]["threadId"], "t-normal");
+        assert_eq!(filtered["deliveries"].as_array().unwrap().len(), 1);
+        assert_eq!(filtered["threadDrafts"].as_array().unwrap().len(), 1);
+        assert_eq!(filtered["host"]["threads"].as_array().unwrap().len(), 1);
+        assert_eq!(filtered["host"]["threads"][0]["id"], "t-normal");
+        assert_eq!(filtered["host"]["projects"].as_array().unwrap().len(), 1);
+        assert_eq!(filtered["host"]["projects"][0]["id"], "p-normal");
+
+        // Phone with `owlets` and `client-updates` (but not `client-update-not-listed`):
+        let mut newer_phone = client(&["owlets", "client-updates"]);
+        newer_phone.is_phone_peer = true;
+        let filtered2 = newer_phone.encode_reply_shell(raw.clone());
+        assert_eq!(filtered2["clientUpdates"][0]["channel"], "mise");
+        assert_eq!(filtered2["clientUpdates"][0]["state"], "queued");
+        assert_eq!(filtered2["clientUpdates"][0]["failure"], "installer");
+        assert_eq!(filtered2["host"]["threads"].as_array().unwrap().len(), 2);
+        assert_eq!(filtered2["followups"].as_array().unwrap().len(), 2);
+
+        // Desktop with all features keeps `not-listed` and owlets untouched:
+        let mut desktop = client(&["owlets", "client-updates", "client-update-not-listed"]);
+        let filtered3 = desktop.encode_reply_shell(raw);
+        assert_eq!(filtered3["clientUpdates"][0]["failure"], "not-listed");
+        assert_eq!(filtered3["host"]["threads"].as_array().unwrap().len(), 2);
     }
 }

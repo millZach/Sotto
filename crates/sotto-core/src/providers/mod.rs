@@ -360,6 +360,7 @@ mod tests {
             command_id: "c-1".into(),
             draft_id: "d-1".into(),
             attachments: Vec::new(),
+            owlet_instructions: None,
         }
     }
 

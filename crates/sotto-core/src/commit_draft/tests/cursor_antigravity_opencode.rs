@@ -209,6 +209,7 @@ fn cursor_send_message_applies_per_model_effort_option_and_rejects_unknown_effor
         command_id: "c-1".into(),
         draft_id: "d-1".into(),
         attachments: Vec::new(),
+        owlet_instructions: None,
     };
     runtime.block_on(adapter.send_message(send)).unwrap();
     // Settle the in-flight prompt so fakeCursorAgent finishes saving sessions/{sid}.json before we inspect it.
@@ -732,6 +733,7 @@ fn opencode_drafts_on_a_configured_model_omits_default_variant_and_ignores_marke
         command_id: "c-1".into(),
         draft_id: "d-1".into(),
         attachments: Vec::new(),
+        owlet_instructions: None,
     };
     runtime.block_on(adapter.send_message(send)).unwrap();
     runtime
