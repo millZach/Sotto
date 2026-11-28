@@ -86,6 +86,7 @@ pub fn advertised_features() -> Vec<String> {
         "draft-revisions".into(),
         "owlets".into(),
         "bring-changes-back".into(),
+        "thread-starts".into(),
         // `refresh-thread-worktree` takes `background`, the window's own refresh, as Node offers it to every client.
         "background-refresh".into(),
         "detail-read-held".into(),
@@ -2845,6 +2846,8 @@ async fn handle_ws_request(
                 "create-owlet" => sotto_core::remote_commands::valid_create_owlet_shape(cmd),
                 "set-owlet" => sotto_core::remote_commands::valid_set_owlet_shape(cmd),
                 "bring-changes-back" => sotto_core::bring_back::BringBackCommand::from_command(cmd).is_some(),
+                "continue-agent" => sotto_core::thread_starts::ContinueAgentCommand::parse(cmd).is_some(),
+                "fork-thread" => sotto_core::thread_starts::ForkThreadCommand::parse(cmd).is_some(),
                 _ => true,
             };
             if !lifecycle_shape_ok {
@@ -3016,6 +3019,17 @@ async fn handle_ws_request(
                         HostErrorCode::Forbidden.default_message(),
                     );
                 }
+            }
+            // Continuing an agent or forking at a reply requires `thread-starts` (`remoteCommands.ts:189`, #1028);
+            // strict shape validation already ran above before `hides_thread` and before keeping a receipt.
+            if matches!(kind, "continue-agent" | "fork-thread")
+                && !offered.iter().any(|f| f == "thread-starts")
+            {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::Forbidden,
+                    HostErrorCode::Forbidden.default_message(),
+                );
             }
             // Then Node's `remoteCommandRefusal`: deleting is only for a listener that offers `thread-delete` (ADR-0140),
             // and a delete takes the remote-answer policy. Both are turned down before the preview answers and before a
@@ -3647,6 +3661,43 @@ async fn handle_ws_request(
                 .ok()
                 .flatten();
             HostResponseEnvelope::ok(req.id, prompts.unwrap_or(Value::Null))
+        }
+        "start-handover" => {
+            // Strict schema (`hostRequestSchema` in `hostProtocol.ts:859`): only `threadId`, valid protocol ID.
+            let thread_id = if req.fields.keys().any(|k| k != "threadId") {
+                None
+            } else {
+                protocol_id(req.fields.get("threadId"))
+            };
+            let Some(thread_id) = thread_id else {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                );
+            };
+            let offered = offered_features(state, mode, client_id);
+            if !offered.iter().any(|f| f == "thread-starts") {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                );
+            }
+            if hides_thread(state, wire, &thread_id).await {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::Forbidden,
+                    HostErrorCode::Forbidden.default_message(),
+                );
+            }
+            match state.coordinator.start_handover(thread_id).await {
+                Ok(text) => HostResponseEnvelope::ok(
+                    req.id,
+                    json!({ "handover": text.map(|t| json!({ "text": t })) }),
+                ),
+                Err(err) => HostResponseEnvelope::err(req.id, err.code, err.message),
+            }
         }
         "thread-words" => {
             let Some(query) = req
@@ -5632,6 +5683,95 @@ mod tests {
             .await;
         assert_eq!(recorded_away["ok"], true, "{recorded_away}");
         assert!(recorded_away["result"]["error"].is_string(), "{recorded_away}");
+
+        host.server.close().await;
+    }
+
+    #[tokio::test]
+    async fn thread_starts_feature_shape_and_start_handover_op_match_node() {
+        let all = advertised_features();
+        assert!(features_for_client(&all, true, true).iter().any(|f| f == "thread-starts"));
+        assert!(features_for_client(&all, false, true).iter().any(|f| f == "thread-starts"));
+        assert!(features_for_client(&all, false, false).iter().any(|f| f == "thread-starts"));
+
+        let host = AskingHost::start().await;
+        let mut peer = host.connect(&["thread-starts"]).await;
+
+        // Malformed `continue-agent` (`handover: false`) is refused pre-receipt with `invalid_request`.
+        let bad_ca = host
+            .ask(
+                &mut peer,
+                json!({
+                    "v": 1,
+                    "id": "bad-ca",
+                    "op": "command",
+                    "command": {
+                        "type": "continue-agent",
+                        "threadId": "t-1",
+                        "agentId": "a-1",
+                        "newThreadId": "11111111-1111-4111-8111-111111111111",
+                        "handover": false
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(bad_ca["error"]["code"], "invalid_request", "{bad_ca}");
+        let rcpt = host
+            .ask(&mut peer, json!({ "v": 1, "id": "r-bad-ca", "op": "receipt", "commandId": "bad-ca" }))
+            .await;
+        assert_eq!(rcpt["result"], json!({ "status": "unknown" }));
+
+        // Malformed `start-handover` (extra key) is refused with `invalid_request`.
+        let bad_sh = host
+            .ask(&mut peer, json!({ "v": 1, "id": "bad-sh", "op": "start-handover", "threadId": "t-1", "extra": 1 }))
+            .await;
+        assert_eq!(bad_sh["error"]["code"], "invalid_request", "{bad_sh}");
+
+        // Valid `start-handover` for a thread without a handover returns `{ handover: null }`.
+        let none_sh = host
+            .ask(&mut peer, json!({ "v": 1, "id": "ok-sh", "op": "start-handover", "threadId": "missing-thread" }))
+            .await;
+        assert_eq!(none_sh["ok"], true, "{none_sh}");
+        assert_eq!(none_sh["result"], json!({ "handover": null }));
+
+        // Valid `continue-agent` / `fork-thread` on unknown thread return `ok` with refusal error (matching Node).
+        let ca_refused = host
+            .ask(
+                &mut peer,
+                json!({
+                    "v": 1,
+                    "id": "ca-ref",
+                    "op": "command",
+                    "command": {
+                        "type": "continue-agent",
+                        "threadId": "missing-thread",
+                        "agentId": "a-1",
+                        "newThreadId": "11111111-1111-4111-8111-111111111112"
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(ca_refused["ok"], true, "{ca_refused}");
+        assert!(ca_refused["result"]["error"].is_string(), "{ca_refused}");
+
+        let ft_refused = host
+            .ask(
+                &mut peer,
+                json!({
+                    "v": 1,
+                    "id": "ft-ref",
+                    "op": "command",
+                    "command": {
+                        "type": "fork-thread",
+                        "threadId": "missing-thread",
+                        "messageId": "m-1",
+                        "newThreadId": "11111111-1111-4111-8111-111111111113"
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(ft_refused["ok"], true, "{ft_refused}");
+        assert!(ft_refused["result"]["error"].is_string(), "{ft_refused}");
 
         host.server.close().await;
     }

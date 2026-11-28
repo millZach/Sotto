@@ -1120,6 +1120,7 @@ mod tests {
                 watcher_own_change: None,
                 watcher_observed_changes: None,
                 provider_error: None,
+                handover: None,
             }],
             activities: vec![json!({ "id": "a1", "kind": "turn", "status": "running", "title": "Working" })],
             earlier_available: None,

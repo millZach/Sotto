@@ -173,6 +173,7 @@ mod tests {
                 watcher_own_change: None,
                 watcher_observed_changes: None,
                 provider_error: None,
+                handover: None,
             }
         };
         let messages = vec![
