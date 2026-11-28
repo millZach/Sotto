@@ -816,6 +816,8 @@ pub struct AgentThreadDetail {
     pub activities: Vec<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub earlier_available: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub earlier_steps: Option<usize>,
 }
 
 /// Computes `AgentThreadSummary` from messages, activities, and thread status (matching
@@ -1126,6 +1128,7 @@ mod tests {
             }],
             activities: vec![json!({ "id": "a1", "kind": "turn", "status": "running", "title": "Working" })],
             earlier_available: None,
+            earlier_steps: None,
         };
         let next = AgentThreadDetail {
             thread_id: "t1".into(),
@@ -1136,6 +1139,7 @@ mod tests {
             }],
             activities: vec![json!({ "id": "a1", "kind": "turn", "status": "completed", "title": "Turn completed" })],
             earlier_available: None,
+            earlier_steps: None,
         };
         let delta = diff_thread_detail(&base, &next).unwrap();
         assert_eq!(delta["baseRevision"], 1);

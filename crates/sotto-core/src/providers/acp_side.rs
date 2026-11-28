@@ -61,11 +61,10 @@ pub(crate) fn cursor_environment(command: &mut Command, config_directory: &Path)
         .env("NO_OPEN_BROWSER", "1");
 }
 
-/// Node's headless `antigravityEnvironment` (`src/main/agents/antigravityRpc.ts` + `src/host/providerSignIn.ts`,
-/// ADR-0212): allow-listed host environment with ambient Google credentials (`GEMINI_API_KEY`, `GOOGLE_API_KEY`,
-/// `GOOGLE_APPLICATION_CREDENTIALS`) stripped, Sotto's own Gemini and temp folders, file storage, no self-update,
-/// unbuffered Python, and `SSH_CONNECTION` so `agy` keeps Google account sign-in in Sotto's folder.
-pub(crate) fn antigravity_environment(command: &mut Command, data_directory: &Path) {
+/// Environment overrides Node's `antigravityEnvironment` applies on top of `ANTIGRAVITY_ENVIRONMENT_KEYS`
+/// (`src/main/agents/antigravityRpc.ts:65-75`, ADR-0212): Sotto's own Gemini and temp folders, file storage,
+/// no self-update, unbuffered Python, and `SSH_CONNECTION` so `agy` keeps Google account sign-in in Sotto's folder.
+pub(crate) fn antigravity_environment_overrides(data_directory: &Path) -> Vec<(String, String)> {
     let agy_root = data_directory.join("antigravity");
     let gemini_dir = agy_root.join("gemini");
     let tmp_dir = agy_root.join("tmp");
@@ -74,31 +73,69 @@ pub(crate) fn antigravity_environment(command: &mut Command, data_directory: &Pa
 
     let ssh_connection = std::env::vars_os()
         .find(|(key, _)| key.to_str().is_some_and(|k| k.eq_ignore_ascii_case("SSH_CONNECTION")))
-        .map(|(_, value)| value)
-        .filter(|value| !value.is_empty());
+        .and_then(|(_, value)| value.into_string().ok())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "127.0.0.1 0 127.0.0.1 0".into());
 
-    keep_only_environment(command, ANTIGRAVITY_ENVIRONMENT_KEYS);
-    match ssh_connection {
-        Some(ssh) => {
-            command.env("SSH_CONNECTION", ssh);
-        }
-        None => {
-            command.env("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0");
-        }
-    }
-    command
-        .env("GEMINI_HOME", &gemini_dir)
-        .env("AGY_ACP_FORCE_FILE_STORAGE", "1")
-        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1")
-        .env("PYTHONUNBUFFERED", "1");
+    let mut overrides = vec![
+        ("SSH_CONNECTION".into(), ssh_connection),
+        ("GEMINI_HOME".into(), gemini_dir.to_string_lossy().into_owned()),
+        ("AGY_ACP_FORCE_FILE_STORAGE".into(), "1".into()),
+        ("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "1".into()),
+        ("PYTHONUNBUFFERED".into(), "1".into()),
+    ];
+    let tmp_str = tmp_dir.to_string_lossy().into_owned();
     #[cfg(windows)]
     {
-        command.env("TEMP", &tmp_dir).env("TMP", &tmp_dir);
+        overrides.push(("TEMP".into(), tmp_str.clone()));
+        overrides.push(("TMP".into(), tmp_str));
     }
     #[cfg(not(windows))]
     {
-        command.env("TMPDIR", &tmp_dir);
+        overrides.push(("TMPDIR".into(), tmp_str));
     }
+    overrides
+}
+
+/// Node's headless `antigravityEnvironment` (`src/main/agents/antigravityRpc.ts` + `src/host/providerSignIn.ts`,
+/// ADR-0212): allow-listed host environment with ambient Google credentials (`GEMINI_API_KEY`, `GOOGLE_API_KEY`,
+/// `GOOGLE_APPLICATION_CREDENTIALS`) stripped, Sotto's own Gemini and temp folders, file storage, no self-update,
+/// unbuffered Python, and `SSH_CONNECTION` so `agy` keeps Google account sign-in in Sotto's folder.
+pub(crate) fn antigravity_environment(command: &mut Command, data_directory: &Path) {
+    let overrides = antigravity_environment_overrides(data_directory);
+    keep_only_environment(command, ANTIGRAVITY_ENVIRONMENT_KEYS);
+    for (key, value) in overrides {
+        command.env(key, value);
+    }
+}
+
+/// Node's `writeAntigravitySettings(folders, GOOGLE_ACCOUNT)` (`src/main/agents/antigravityRpc.ts:92-136`):
+/// writes `<data>/antigravity/gemini/antigravity-acp/settings.json` with `{ auth: { type: "oauth-personal" } }`,
+/// preserving existing keys (except clearing `gcp`), and ensures `<data>/antigravity/tmp` exists.
+pub(crate) fn write_antigravity_settings_google_account(data_directory: &Path) -> std::io::Result<()> {
+    let agy_root = data_directory.join("antigravity");
+    let app_data = agy_root.join("gemini").join(ANTIGRAVITY_APP_DATA);
+    std::fs::create_dir_all(&app_data)?;
+    std::fs::create_dir_all(agy_root.join("tmp"))?;
+    let path = app_data.join("settings.json");
+    let raw = std::fs::read_to_string(&path).ok();
+    let current = raw
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    let mut next = current.clone();
+    next.remove("gcp");
+    next.insert("auth".into(), json!({ "type": "oauth-personal" }));
+    let next_text = serde_json::to_string_pretty(&Value::Object(next)).unwrap_or_default() + "\n";
+    let current_text = serde_json::to_string_pretty(&Value::Object(current)).unwrap_or_default() + "\n";
+    if raw.as_deref().is_some_and(|r| r == next_text || current_text == next_text) {
+        return Ok(());
+    }
+    if crate::workspace::write_atomic(&path, next_text.as_bytes()).is_err() {
+        std::fs::write(&path, next_text.as_bytes())?;
+    }
+    Ok(())
 }
 
 /// Node's `antigravityArguments`: `acp --gemini-dir <gemini> --app-data-dir antigravity-acp`.

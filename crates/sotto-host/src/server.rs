@@ -78,6 +78,10 @@ pub fn advertised_features() -> Vec<String> {
         "attachment-files".into(),
         "activity-summaries".into(),
         "model-catalog-revision".into(),
+        "usable-models".into(),
+        "provider-mode-lists".into(),
+        "settled-threads-on-request".into(),
+        "step-window".into(),
         "changed-thread-records".into(),
         "reply-thread-records".into(),
         "command-changed-thread-records".into(),
@@ -85,6 +89,7 @@ pub fn advertised_features() -> Vec<String> {
         "atomic-send".into(),
         "draft-revisions".into(),
         "owlets".into(),
+        "provider-sign-in".into(),
         "client-updates".into(),
         "client-update-outcomes".into(),
         "client-update-not-listed".into(),
@@ -95,6 +100,7 @@ pub fn advertised_features() -> Vec<String> {
         "detail-read-held".into(),
         "provider-opencode".into(),
         "provider-cursor".into(),
+        "provider-deepseek".into(),
         "provider-hermes".into(),
         "provider-antigravity".into(),
         "git-refs".into(),
@@ -125,6 +131,7 @@ pub fn advertised_features() -> Vec<String> {
         "usage-muse-opencode".into(),
         "usage-antigravity".into(),
         "usage-antigravity-no-limits".into(),
+        "usage-background-refresh".into(),
         "watcher-control".into(),
         "watcher-reads".into(),
         "watcher-progress".into(),
@@ -521,6 +528,8 @@ pub struct HostState {
     pub pull_request_confirmations: Arc<Mutex<PullRequestConfirmations>>,
     /// Single-flight project copy setups (`project-setup`, #1690), shared by both listeners.
     pub project_copies: sotto_core::project_setup::ProjectCopies,
+    /// Provider CLI sign-in sessions (`provider-sign-in`, ADR-0037), shared by both listeners.
+    pub sign_ins: Arc<sotto_core::provider_sign_in::ProviderSignIns>,
 }
 
 impl HostState {
@@ -807,6 +816,143 @@ pub struct ServerConfig {
     pub phone_retry_interval: Option<Duration>,
 }
 
+/// Returns whether `provider`'s row in a coordinator shell reports `connection == "connected"`.
+fn provider_is_connected(shell: &Value, provider: &str) -> bool {
+    shell
+        .get("host")
+        .and_then(|h| h.get("providers"))
+        .and_then(Value::as_array)
+        .is_some_and(|providers| {
+            providers.iter().any(|row| {
+                row.get("id").and_then(Value::as_str) == Some(provider)
+                    && row.get("connection").and_then(Value::as_str) == Some("connected")
+            })
+        })
+}
+
+/// After a sign-in's connect: `None` when `provider`'s row is `connected`, else the row's error,
+/// the command's top-level error, or Node's fallback sentence (`whyNotConnected`, `runtime.ts:349-352`).
+fn why_not_connected(shell: &Value, provider: &str) -> Option<String> {
+    let row = shell
+        .get("host")
+        .and_then(|h| h.get("providers"))
+        .and_then(Value::as_array)
+        .and_then(|providers| {
+            providers
+                .iter()
+                .find(|item| item.get("id").and_then(Value::as_str) == Some(provider))
+        });
+    if row.and_then(|r| r.get("connection")).and_then(Value::as_str) == Some("connected") {
+        return None;
+    }
+    if let Some(err) = row
+        .and_then(|r| r.get("error"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(err.to_string());
+    }
+    if let Some(err) = shell
+        .get("error")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(err.to_string());
+    }
+    Some("It did not confirm the connection.".into())
+}
+
+/// Whether Hermes's catalog in `shell` carries at least one ChatGPT model (`openai-codex/...`),
+/// matching Node's `isHermesChatGptModel` (`src/main/agents/hermesModels.ts:12`) and
+/// `connectedHermes()?.hasChatGptModels()` (`src/host/index.ts:362`).
+fn has_hermes_chatgpt_models(shell: &Value) -> bool {
+    shell
+        .get("host")
+        .and_then(|h| h.get("models"))
+        .and_then(Value::as_array)
+        .is_some_and(|models| {
+            models.iter().any(|m| {
+                m.get("providerId").and_then(Value::as_str) == Some("hermes")
+                    && m.get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| id.starts_with("openai-codex/"))
+            })
+        })
+}
+
+/// Post-sign-in provider connection matching Node (`src/host/index.ts:355-363`):
+/// refreshes Hermes models in place when already connected, verifies the provider row reached
+/// `connected`, and verifies Hermes returned ChatGPT models.
+async fn connect_provider_after_sign_in(
+    coord: &CoordinatorHandle,
+    provider: &str,
+    client_id: String,
+) -> Option<String> {
+    let ctx = ClientContext {
+        client_id,
+        user: String::new(),
+        may_answer: false,
+    };
+    if provider == "hermes" {
+        if let Ok(current) = coord.shell(false).await {
+            if provider_is_connected(&current, "hermes") {
+                let refresh_map = json!({ "type": "refresh", "provider": "hermes" })
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default();
+                return match coord.run_command(ctx, refresh_map).await {
+                    Ok(shell) => {
+                        if has_hermes_chatgpt_models(&shell) {
+                            None
+                        } else {
+                            Some("Hermes did not return any ChatGPT models.".into())
+                        }
+                    }
+                    Err(err) => Some(err.message),
+                };
+            }
+        }
+    }
+    let cmd_map = json!({ "type": "connect", "provider": provider })
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    match coord.run_command(ctx, cmd_map).await {
+        Ok(shell) => {
+            if let Some(err) = why_not_connected(&shell, provider) {
+                return Some(err);
+            }
+            if provider == "hermes" && !has_hermes_chatgpt_models(&shell) {
+                return Some("Hermes did not return any ChatGPT models.".into());
+            }
+            None
+        }
+        Err(err) => Some(err.message),
+    }
+}
+
+/// Post-Hermes-sign-out refresh matching Node (`runtime.ts:1056` `hermesAccountChanged`):
+/// refreshes Hermes models when connected without disconnecting Hermes, persisting it off,
+/// or stopping running Hermes threads.
+async fn refresh_hermes_after_sign_out(coord: &CoordinatorHandle) {
+    let Ok(current) = coord.shell(false).await else {
+        return;
+    };
+    if !provider_is_connected(&current, "hermes") {
+        return;
+    }
+    let ctx = ClientContext {
+        client_id: "host".into(),
+        user: String::new(),
+        may_answer: false,
+    };
+    let cmd_map = json!({ "type": "refresh", "provider": "hermes" })
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    let _ = coord.run_command(ctx, cmd_map).await;
+}
+
 pub struct RunningServer {
     pub state: Arc<HostState>,
     descriptor_stop_tx: watch::Sender<bool>,
@@ -817,6 +963,21 @@ pub struct RunningServer {
 
 impl RunningServer {
     pub async fn start(config: ServerConfig) -> std::io::Result<Self> {
+        Self::start_inner(config, None).await
+    }
+
+    #[cfg(test)]
+    async fn start_with_sign_ins(
+        config: ServerConfig,
+        sign_ins: Arc<sotto_core::provider_sign_in::ProviderSignIns>,
+    ) -> std::io::Result<Self> {
+        Self::start_inner(config, Some(sign_ins)).await
+    }
+
+    async fn start_inner(
+        config: ServerConfig,
+        sign_ins_override: Option<Arc<sotto_core::provider_sign_in::ProviderSignIns>>,
+    ) -> std::io::Result<Self> {
         let pairing = Arc::new(Mutex::new(
             PairedClients::load(&config.data_directory)
                 .map_err(|err| std::io::Error::other(err.to_string()))?,
@@ -869,6 +1030,28 @@ impl RunningServer {
             config.phone_retry_interval,
         );
 
+        let sign_in_coord_connect = coordinator.clone();
+        let sign_in_coord_hermes = coordinator.clone();
+        let sign_ins = sign_ins_override.unwrap_or_else(|| {
+            Arc::new(sotto_core::provider_sign_in::ProviderSignIns::new(Arc::new(
+                sotto_core::provider_sign_in::SystemSignInBackend::new(
+                    config.data_directory.clone(),
+                    Arc::new(move |provider, client_id| {
+                        let coord = sign_in_coord_connect.clone();
+                        Box::pin(async move {
+                            connect_provider_after_sign_in(&coord, &provider, client_id).await
+                        })
+                    }),
+                    Arc::new(move || {
+                        let coord = sign_in_coord_hermes.clone();
+                        Box::pin(async move {
+                            refresh_hermes_after_sign_out(&coord).await;
+                        })
+                    }),
+                ),
+            )))
+        });
+
         let state = Arc::new(HostState {
             data_directory: config.data_directory.clone(),
             host_id: config.host_id,
@@ -896,6 +1079,7 @@ impl RunningServer {
             receipts: Arc::new(Mutex::new(CommandReceipts::default())),
             pull_request_confirmations: Arc::new(Mutex::new(PullRequestConfirmations::new())),
             project_copies: sotto_core::project_setup::ProjectCopies::new(),
+            sign_ins,
         });
 
         let initial_descriptor = state.descriptor();
@@ -1036,6 +1220,8 @@ impl RunningServer {
         self.state.phones.close().await;
         // Stop any in-flight `project-setup` clones/fetches and refuse new ones before releasing the host lock.
         self.state.project_copies.close().await;
+        // Stop any active provider CLI sign-ins on shutdown (ADR-0037).
+        self.state.sign_ins.close();
         let _ = self.descriptor_stop_tx.send(true);
         let _ = self.descriptor_task.await;
         let _ = self.shutdown_tx.send(true);
@@ -1764,6 +1950,7 @@ async fn handle_websocket_upgrade(
     });
 
     let mut wire = ClientWireState::default();
+    wire.host_id = state.host_id.clone();
     let initial_desktop = {
         let mut desktops = state.desktops.lock().unwrap();
         desktops.refresh();
@@ -2308,6 +2495,109 @@ async fn dispatch_ws_request(
                 Err(err) => HostResponseEnvelope::err(req_id, err.code, err.message),
             };
             if let Ok(encoded) = encode_ws_reply(&reply, "project-setup") {
+                let _ = task_out_tx.send(OutboundFrame::Text(encoded));
+            }
+        });
+        return None;
+    }
+    if req.op == "hermes-sign-out" {
+        if !req.fields.is_empty() {
+            return Some(HostResponseEnvelope::err(
+                req.id,
+                HostErrorCode::InvalidRequest,
+                HostErrorCode::InvalidRequest.default_message(),
+            ));
+        }
+        if wire.is_unknown_provider("hermes") {
+            return Some(HostResponseEnvelope::err(
+                req.id,
+                HostErrorCode::Forbidden,
+                HostErrorCode::Forbidden.default_message(),
+            ));
+        }
+        if !offered_features(state, mode, client_id)
+            .iter()
+            .any(|f| f == "provider-sign-in")
+        {
+            return Some(HostResponseEnvelope::err(
+                req.id,
+                HostErrorCode::InvalidRequest,
+                HostErrorCode::InvalidRequest.default_message(),
+            ));
+        }
+        let task_state = Arc::clone(state);
+        let task_out_tx = out_tx.clone();
+        let req_id = req.id;
+        tokio::spawn(async move {
+            let reply = match task_state.sign_ins.sign_out_hermes().await {
+                Ok(()) => HostResponseEnvelope::ok(req_id, Value::Null),
+                Err(refusal) => {
+                    HostResponseEnvelope::err(req_id, HostErrorCode::Unavailable, refusal.0)
+                }
+            };
+            if let Ok(encoded) = encode_ws_reply(&reply, "hermes-sign-out") {
+                let _ = task_out_tx.send(OutboundFrame::Text(encoded));
+            }
+        });
+        return None;
+    }
+    if req.op == "sign-in-start" {
+        if req.fields.keys().any(|k| k != "provider") {
+            return Some(HostResponseEnvelope::err(
+                req.id,
+                HostErrorCode::InvalidRequest,
+                HostErrorCode::InvalidRequest.default_message(),
+            ));
+        }
+        let Some(provider) = req
+            .fields
+            .get("provider")
+            .and_then(Value::as_str)
+            .filter(|p| sotto_core::workspace::ALL_PROVIDER_IDS.contains(p))
+        else {
+            return Some(HostResponseEnvelope::err(
+                req.id,
+                HostErrorCode::InvalidRequest,
+                HostErrorCode::InvalidRequest.default_message(),
+            ));
+        };
+        if wire.is_unknown_provider(provider) {
+            return Some(HostResponseEnvelope::err(
+                req.id,
+                HostErrorCode::Forbidden,
+                HostErrorCode::Forbidden.default_message(),
+            ));
+        }
+        if !offered_features(state, mode, client_id)
+            .iter()
+            .any(|f| f == "provider-sign-in")
+        {
+            return Some(HostResponseEnvelope::err(
+                req.id,
+                HostErrorCode::InvalidRequest,
+                HostErrorCode::InvalidRequest.default_message(),
+            ));
+        }
+        let task_state = Arc::clone(state);
+        let task_out_tx = out_tx.clone();
+        let req_id = req.id;
+        let provider_owned = provider.to_string();
+        let client_owned = client_id.to_string();
+        tokio::spawn(async move {
+            let reply = match task_state
+                .sign_ins
+                .start(&provider_owned, &client_owned)
+                .await
+            {
+                Ok(view) => HostResponseEnvelope::ok(
+                    req_id,
+                    serde_json::to_value(view).unwrap_or(Value::Null),
+                ),
+                Err(refusal) => {
+                    HostResponseEnvelope::err(req_id, HostErrorCode::Unavailable, refusal.0)
+                }
+            };
+            if let Ok(encoded) = encode_ws_reply(&reply, "sign-in-start") {
                 let _ = task_out_tx.send(OutboundFrame::Text(encoded));
             }
         });
@@ -3926,6 +4216,16 @@ async fn handle_ws_request(
             HostResponseEnvelope::ok(req.id, filtered)
         }
         "usage-refresh" => {
+            if let Some(bg) = req.fields.get("background") {
+                // Node `hostProtocol.ts:869`: `background: z.literal(true).optional()`.
+                if bg != &Value::Bool(true) {
+                    return HostResponseEnvelope::err(
+                        req.id,
+                        HostErrorCode::InvalidRequest,
+                        HostErrorCode::InvalidRequest.default_message(),
+                    );
+                }
+            }
             let accepts_history = wire.has("usage-history");
             let accepts_muse_opencode = wire.has("usage-muse-opencode");
             let accepts_antigravity = wire.has("usage-antigravity");
@@ -4115,6 +4415,310 @@ async fn handle_ws_request(
                     HostErrorCode::Unavailable.default_message(),
                 ),
             }
+        }
+        "settled-threads" => {
+            if req
+                .fields
+                .keys()
+                .any(|k| !matches!(k.as_str(), "after" | "query" | "limit"))
+            {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                );
+            }
+            let after = match req.fields.get("after") {
+                None => None,
+                Some(Value::String(s)) if s.encode_utf16().count() <= 200 => Some(s.as_str()),
+                Some(_) => {
+                    return HostResponseEnvelope::err(
+                        req.id,
+                        HostErrorCode::InvalidRequest,
+                        HostErrorCode::InvalidRequest.default_message(),
+                    );
+                }
+            };
+            let query = match req.fields.get("query") {
+                None => None,
+                Some(Value::String(s)) if s.encode_utf16().count() <= 200 => Some(s.as_str()),
+                Some(_) => {
+                    return HostResponseEnvelope::err(
+                        req.id,
+                        HostErrorCode::InvalidRequest,
+                        HostErrorCode::InvalidRequest.default_message(),
+                    );
+                }
+            };
+            let limit = match req.fields.get("limit") {
+                None => None,
+                Some(v) => match v.as_u64() {
+                    Some(n) if (1..=crate::wire_codec::SETTLED_PAGE_MAX as u64).contains(&n) => {
+                        Some(n as usize)
+                    }
+                    _ => {
+                        return HostResponseEnvelope::err(
+                            req.id,
+                            HostErrorCode::InvalidRequest,
+                            HostErrorCode::InvalidRequest.default_message(),
+                        );
+                    }
+                },
+            };
+            if !wire.has("settled-threads-on-request") {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                );
+            }
+            let found: Option<HashSet<String>> = if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+                if wire.has("thread-words") {
+                    let dir = state.data_directory.clone();
+                    let q_owned = q.to_string();
+                    tokio::task::spawn_blocking(move || {
+                        sotto_core::ops::search_thread_words(&dir, &q_owned)
+                    })
+                    .await
+                    .ok()
+                    .map(|val| {
+                        val.get("found")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|m| m.get("threadId").and_then(Value::as_str).map(ToString::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            match state.coordinator.shell(may_answer).await {
+                Ok(raw_shell) => {
+                    let page = wire.settled_threads_page(
+                        raw_shell,
+                        after,
+                        query,
+                        limit,
+                        found.as_ref(),
+                    );
+                    HostResponseEnvelope::ok(req.id, page)
+                }
+                Err(err) => HostResponseEnvelope::err(req.id, err.code, err.message),
+            }
+        }
+        "earlier-steps" => {
+            if req.fields.keys().any(|k| k != "threadId") {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                );
+            }
+            let Some(thread_id) = protocol_id(req.fields.get("threadId")) else {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                );
+            };
+            if !wire.has("step-window") {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                );
+            }
+            if hides_thread(state, wire, &thread_id).await {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::Forbidden,
+                    HostErrorCode::Forbidden.default_message(),
+                );
+            }
+            let mut detail = match state.coordinator.detail(thread_id.clone()).await {
+                Ok(Some(d)) => d,
+                Ok(None) => return HostResponseEnvelope::ok(req.id, Value::Null),
+                Err(err) => return HostResponseEnvelope::err(req.id, err.code, err.message),
+            };
+            let wanted = wire.step_window_current_steps(&detail)
+                + sotto_core::step_window::STEP_WINDOW_STEPS;
+            let formatted = wire.format_detail(&detail);
+            let mut start = sotto_core::step_window::step_window_start(&formatted, wanted);
+            for _ in 0..sotto_core::step_window::EARLIER_STEP_WIDENINGS {
+                if start.is_some() || detail.earlier_available != Some(true) {
+                    break;
+                }
+                let formatted_now = wire.format_detail(&detail);
+                let total_steps =
+                    sotto_core::step_window::detail_in_step_window(&formatted_now, None)
+                        .1
+                        .steps;
+                if total_steps >= wanted {
+                    break;
+                }
+                let before = detail.messages.len();
+                let ctx = ClientContext {
+                    client_id: client_id.to_string(),
+                    user: client_name.to_string(),
+                    may_answer,
+                };
+                let cmd_map = json!({ "type": "load-earlier-messages", "threadId": thread_id })
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default();
+                if state.coordinator.run_command(ctx, cmd_map).await.is_err() {
+                    return HostResponseEnvelope::err(
+                        req.id,
+                        HostErrorCode::Unavailable,
+                        HostErrorCode::Unavailable.default_message(),
+                    );
+                }
+                if let Ok(Some(next_detail)) = state.coordinator.detail(thread_id.clone()).await {
+                    detail = next_detail;
+                }
+                if detail.messages.len() <= before {
+                    break;
+                }
+                let formatted_next = wire.format_detail(&detail);
+                start = sotto_core::step_window::step_window_start(&formatted_next, wanted);
+            }
+            let windowed = wire.record_earlier_steps_read(&detail, start.as_ref());
+            HostResponseEnvelope::ok(
+                req.id,
+                serde_json::to_value(windowed).unwrap_or(Value::Null),
+            )
+        }
+        // `hermes-sign-out` and `sign-in-start` are dispatched asynchronously in `dispatch_ws_request`
+        // so slow CLI starts/logouts never block the socket loop.
+        "sign-in-read" => {
+            if req.fields.keys().any(|k| k != "signInId") {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                );
+            }
+            let Some(sign_in_id) = req
+                .fields
+                .get("signInId")
+                .and_then(Value::as_str)
+                .filter(|s| uuid::Uuid::parse_str(s).is_ok())
+            else {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                );
+            };
+            if !offered_features(state, mode, client_id)
+                .iter()
+                .any(|f| f == "provider-sign-in")
+            {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                );
+            }
+            let view = state.sign_ins.read(sign_in_id, client_id);
+            HostResponseEnvelope::ok(
+                req.id,
+                serde_json::to_value(view).unwrap_or(Value::Null),
+            )
+        }
+        "sign-in-code" => {
+            if req
+                .fields
+                .keys()
+                .any(|k| k != "signInId" && k != "code")
+            {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                );
+            }
+            let Some(sign_in_id) = req
+                .fields
+                .get("signInId")
+                .and_then(Value::as_str)
+                .filter(|s| uuid::Uuid::parse_str(s).is_ok())
+            else {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                );
+            };
+            let Some(code) = req
+                .fields
+                .get("code")
+                .and_then(Value::as_str)
+                .filter(|c| !c.is_empty() && c.len() <= sotto_core::provider_sign_in::PASTED_CODE_MAX)
+            else {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                );
+            };
+            if !offered_features(state, mode, client_id)
+                .iter()
+                .any(|f| f == "provider-sign-in")
+            {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                );
+            }
+            match state.sign_ins.code(sign_in_id, client_id, code) {
+                Ok(view) => HostResponseEnvelope::ok(
+                    req.id,
+                    serde_json::to_value(view).unwrap_or(Value::Null),
+                ),
+                Err(refusal) => {
+                    HostResponseEnvelope::err(req.id, HostErrorCode::Unavailable, refusal.0)
+                }
+            }
+        }
+        "sign-in-cancel" => {
+            if req.fields.keys().any(|k| k != "signInId") {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                );
+            }
+            let Some(sign_in_id) = req
+                .fields
+                .get("signInId")
+                .and_then(Value::as_str)
+                .filter(|s| uuid::Uuid::parse_str(s).is_ok())
+            else {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                );
+            };
+            if !offered_features(state, mode, client_id)
+                .iter()
+                .any(|f| f == "provider-sign-in")
+            {
+                return HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                );
+            }
+            state.sign_ins.cancel(sign_in_id, client_id);
+            HostResponseEnvelope::ok(req.id, Value::Null)
         }
         _ => HostResponseEnvelope::err(
             req.id,
@@ -5324,6 +5928,7 @@ mod tests {
 
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
         let mut wire = ClientWireState::default();
+    wire.host_id = state.host_id.clone();
         let mut watcher_peer = WatcherPeerState::default();
 
         // Initial hello accepts `provider-cursor`; select and compose on the cursor thread.
@@ -5796,5 +6401,354 @@ mod tests {
         assert!(ft_refused["result"]["error"].is_string(), "{ft_refused}");
 
         host.server.close().await;
+    }
+
+    #[tokio::test]
+    async fn wire_features_and_sign_in_ops_match_node() {
+        let all = advertised_features();
+        let desktop = features_for_client(&all, true, true);
+        let tailnet_phone = features_for_client(&all, false, false);
+
+        // `provider-sign-in` is desktop-only on tailnet; the wire/model/settled/step/usage/deepseek features go to both.
+        assert!(desktop.iter().any(|f| f == "provider-sign-in"));
+        assert!(!tailnet_phone.iter().any(|f| f == "provider-sign-in"));
+        for shared in [
+            "usable-models",
+            "provider-mode-lists",
+            "settled-threads-on-request",
+            "step-window",
+            "usage-background-refresh",
+            "provider-deepseek",
+        ] {
+            assert!(desktop.iter().any(|f| f == shared), "desktop missing {shared}");
+            assert!(tailnet_phone.iter().any(|f| f == shared), "phone missing {shared}");
+        }
+
+        let host = AskingHost::start().await;
+
+        // Peer without `settled-threads-on-request` / `step-window` / `provider-hermes`:
+        let mut desktop_peer = host.connect(&["provider-sign-in"]).await;
+        let settled_refused = host
+            .ask(&mut desktop_peer, json!({ "v": 1, "id": "st-0", "op": "settled-threads" }))
+            .await;
+        assert_eq!(settled_refused["error"]["code"], "invalid_request");
+
+        let steps_refused = host
+            .ask(&mut desktop_peer, json!({ "v": 1, "id": "es-0", "op": "earlier-steps", "threadId": "missing" }))
+            .await;
+        assert_eq!(steps_refused["error"]["code"], "invalid_request");
+
+        // `hermes-sign-out` without `provider-hermes` is forbidden; with it, returns unavailable when hermes is absent.
+        let hermes_forbidden = host
+            .ask(&mut desktop_peer, json!({ "v": 1, "id": "hs-0", "op": "hermes-sign-out" }))
+            .await;
+        assert_eq!(hermes_forbidden["error"]["code"], "forbidden");
+
+        let mut full_peer = host
+            .connect(&[
+                "provider-sign-in",
+                "provider-hermes",
+                "settled-threads-on-request",
+                "step-window",
+                "usage-background-refresh",
+            ])
+            .await;
+
+        let devin_start = host
+            .ask(&mut full_peer, json!({ "v": 1, "id": "si-1", "op": "sign-in-start", "provider": "devin" }))
+            .await;
+        assert_eq!(devin_start["error"]["code"], "unavailable");
+
+        let read_none = host
+            .ask(&mut full_peer, json!({ "v": 1, "id": "si-2", "op": "sign-in-read", "signInId": "11111111-1111-4111-8111-111111111111" }))
+            .await;
+        assert_eq!(read_none["ok"], true);
+        assert!(read_none["result"].is_null());
+
+        let code_ended = host
+            .ask(&mut full_peer, json!({ "v": 1, "id": "si-3", "op": "sign-in-code", "signInId": "11111111-1111-4111-8111-111111111111", "code": "abc" }))
+            .await;
+        assert_eq!(code_ended["error"]["code"], "unavailable");
+
+        let cancel_ok = host
+            .ask(&mut full_peer, json!({ "v": 1, "id": "si-4", "op": "sign-in-cancel", "signInId": "11111111-1111-4111-8111-111111111111" }))
+            .await;
+        assert_eq!(cancel_ok["ok"], true);
+        assert!(cancel_ok["result"].is_null());
+
+        let settled_ok = host
+            .ask(&mut full_peer, json!({ "v": 1, "id": "st-1", "op": "settled-threads" }))
+            .await;
+        assert_eq!(settled_ok["ok"], true);
+        assert_eq!(settled_ok["result"], json!({ "threads": [], "next": null }));
+
+        let steps_missing = host
+            .ask(&mut full_peer, json!({ "v": 1, "id": "es-1", "op": "earlier-steps", "threadId": "missing" }))
+            .await;
+        assert_eq!(steps_missing["ok"], true);
+        assert!(steps_missing["result"].is_null());
+
+        // `usage-refresh` accepts only `background: true` and rejects `false` / non-boolean (N4).
+        let usage_bad = host
+            .ask(&mut full_peer, json!({ "v": 1, "id": "ur-0", "op": "usage-refresh", "background": "yes" }))
+            .await;
+        assert_eq!(usage_bad["error"]["code"], "invalid_request");
+        let usage_false = host
+            .ask(&mut full_peer, json!({ "v": 1, "id": "ur-false", "op": "usage-refresh", "background": false }))
+            .await;
+        assert_eq!(usage_false["error"]["code"], "invalid_request");
+        let usage_ok = host
+            .ask(&mut full_peer, json!({ "v": 1, "id": "ur-1", "op": "usage-refresh", "providerIds": [], "background": true }))
+            .await;
+        assert_eq!(usage_ok["ok"], true);
+
+        // `settled-threads` refuses `limit > 50`, `limit == 0`, and `after`/`query` > 200 chars (N4).
+        let over_200 = "a".repeat(201);
+        for (req_id, bad) in [
+            ("st-lim-0", json!({ "v": 1, "id": "st-lim-0", "op": "settled-threads", "limit": 0 })),
+            ("st-lim-51", json!({ "v": 1, "id": "st-lim-51", "op": "settled-threads", "limit": 51 })),
+            ("st-after", json!({ "v": 1, "id": "st-after", "op": "settled-threads", "after": over_200 })),
+            ("st-query", json!({ "v": 1, "id": "st-query", "op": "settled-threads", "query": over_200 })),
+        ] {
+            let res = host.ask(&mut full_peer, bad).await;
+            assert_eq!(res["error"]["code"], "invalid_request", "{req_id}: {res}");
+        }
+
+        // `sign-in-start` accepts all provider IDs including `deepseek` and `pi` (N2):
+        // `pi` returns `unavailable` with terminal hint; `deepseek` returns `forbidden` unless
+        // `provider-deepseek` was accepted, in which case it returns `unavailable` with terminal hint.
+        let pi_start = host
+            .ask(&mut full_peer, json!({ "v": 1, "id": "si-pi", "op": "sign-in-start", "provider": "pi" }))
+            .await;
+        assert_eq!(pi_start["error"]["code"], "unavailable");
+        assert!(pi_start["error"]["message"].as_str().unwrap().contains("terminal"));
+
+        let ds_forbidden = host
+            .ask(&mut full_peer, json!({ "v": 1, "id": "si-ds-0", "op": "sign-in-start", "provider": "deepseek" }))
+            .await;
+        assert_eq!(ds_forbidden["error"]["code"], "forbidden");
+
+        let mut ds_peer = host
+            .connect(&["provider-sign-in", "provider-deepseek"])
+            .await;
+        let ds_start = host
+            .ask(&mut ds_peer, json!({ "v": 1, "id": "si-ds-1", "op": "sign-in-start", "provider": "deepseek" }))
+            .await;
+        assert_eq!(ds_start["error"]["code"], "unavailable");
+        assert!(ds_start["error"]["message"].as_str().unwrap().contains("DeepSeek signs in from a terminal"));
+
+        host.server.close().await;
+    }
+
+    #[tokio::test]
+    async fn sign_in_start_does_not_block_socket_loop_and_hermes_sign_out_keeps_connection() {
+        // N5: `why_not_connected` inspects provider row connection + error, fallback, and ChatGPT models.
+        let connected_shell = json!({
+            "host": {
+                "providers": [{ "id": "codex", "connection": "connected" }],
+                "models": [{ "id": "openai-codex/gpt-5", "providerId": "hermes" }]
+            }
+        });
+        assert_eq!(why_not_connected(&connected_shell, "codex"), None);
+        assert!(has_hermes_chatgpt_models(&connected_shell));
+
+        let row_err_shell = json!({
+            "host": {
+                "providers": [{ "id": "codex", "connection": "error", "error": "Not signed in." }],
+                "models": [{ "id": "own-local/llama", "providerId": "hermes" }]
+            }
+        });
+        assert_eq!(
+            why_not_connected(&row_err_shell, "codex").as_deref(),
+            Some("Not signed in.")
+        );
+        assert!(!has_hermes_chatgpt_models(&row_err_shell));
+
+        let fallback_shell = json!({
+            "host": { "providers": [{ "id": "codex", "connection": "disconnected" }] }
+        });
+        assert_eq!(
+            why_not_connected(&fallback_shell, "codex").as_deref(),
+            Some("It did not confirm the connection.")
+        );
+
+        // L4: `refresh_hermes_after_sign_out` keeps Hermes connected and never persists it turned off.
+        let dir = tempfile::tempdir().unwrap();
+        let hermes = Arc::new(sotto_core::MockProviderAdapter::new("hermes"));
+        let mut providers: BTreeMap<String, Arc<dyn ProviderAdapter>> = BTreeMap::new();
+        providers.insert("hermes".into(), hermes);
+
+        // L5: A slow `sign-in-start` must not block `ping` on the same WebSocket connection.
+        struct SlowSignInBackend {
+            started: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        impl sotto_core::provider_sign_in::SignInBackend for SlowSignInBackend {
+            fn resolve_command(
+                &self,
+                _provider: &str,
+            ) -> sotto_core::provider_sign_in::BoxFuture<'_, Option<sotto_core::provider_sign_in::SignInCommand>> {
+                let started = Arc::clone(&self.started);
+                let release = Arc::clone(&self.release);
+                Box::pin(async move {
+                    started.notify_one();
+                    release.notified().await;
+                    None
+                })
+            }
+            fn resolve_hermes_logout(
+                &self,
+            ) -> sotto_core::provider_sign_in::BoxFuture<'_, Option<sotto_core::provider_sign_in::SignInCommand>> {
+                Box::pin(async { None })
+            }
+            fn connect_provider(
+                &self,
+                _provider: &str,
+                _client_id: &str,
+            ) -> sotto_core::provider_sign_in::BoxFuture<'_, Option<String>> {
+                Box::pin(async { None })
+            }
+            fn on_hermes_signed_out(
+                &self,
+            ) -> sotto_core::provider_sign_in::BoxFuture<'_, ()> {
+                Box::pin(async {})
+            }
+        }
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let slow_sign_ins = Arc::new(sotto_core::provider_sign_in::ProviderSignIns::new(Arc::new(
+            SlowSignInBackend {
+                started: Arc::clone(&started),
+                release: Arc::clone(&release),
+            },
+        )));
+        let server = RunningServer::start_with_sign_ins(
+            ServerConfig {
+                data_directory: dir.path().to_path_buf(),
+                host_id: "00000000-0000-4000-8000-000000000099".into(),
+                port: 0,
+                sotto_version: "0.1.0".into(),
+                started_by: None,
+                credentials: HostCredentials::open(dir.path(), None).unwrap(),
+                providers,
+                tailscale: None,
+                phone_retry_interval: None,
+            },
+            slow_sign_ins,
+        )
+        .await
+        .unwrap();
+
+        // Connect Hermes and verify `refresh_hermes_after_sign_out` leaves it connected & not turned off.
+        let ctx = ClientContext {
+            client_id: "test-client".into(),
+            user: "Test".into(),
+            may_answer: true,
+        };
+        let connect_map = json!({ "type": "connect", "provider": "hermes" })
+            .as_object()
+            .cloned()
+            .unwrap();
+        let before = server
+            .state
+            .coordinator
+            .run_command(ctx, connect_map)
+            .await
+            .unwrap();
+        assert!(provider_is_connected(&before, "hermes"));
+        refresh_hermes_after_sign_out(&server.state.coordinator).await;
+        let after = server.state.coordinator.shell(false).await.unwrap();
+        assert!(
+            provider_is_connected(&after, "hermes"),
+            "Hermes must stay connected after ChatGPT sign-out: {after}"
+        );
+        let turned_off = after["configuration"]["disconnectedProviders"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("hermes")));
+        assert!(!turned_off, "Hermes sign-out must not persist Hermes turned off");
+
+        // Open a WebSocket, send slow `sign-in-start`, verify `ping` replies immediately while in flight.
+        let port = server.state.port;
+        let code = server.state.pairing.lock().unwrap().issue_pairing_code().code;
+        let client_id = server
+            .state
+            .pairing
+            .lock()
+            .unwrap()
+            .redeem_pairing_code(&code, "Test Desktop")
+            .unwrap()
+            .client_id;
+        let session = server
+            .state
+            .pairing
+            .lock()
+            .unwrap()
+            .issue_session(&client_id)
+            .unwrap()
+            .session;
+        let mut ws = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let upgrade = format!(
+            "GET /v1/socket HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nAuthorization: Bearer {session}\r\n\r\n"
+        );
+        ws.write_all(upgrade.as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut b = [0u8; 1];
+            ws.read_exact(&mut b).await.unwrap();
+            head.push(b[0]);
+        }
+        assert!(String::from_utf8_lossy(&head).starts_with("HTTP/1.1 101 "));
+
+        let hello = json!({ "v": 1, "id": "h-1", "op": "hello", "accepts": ["provider-sign-in"] }).to_string();
+        send_masked_ws_frame(&mut ws, 0x01, hello.as_bytes()).await;
+        let (op, payload) = tokio::time::timeout(Duration::from_secs(5), read_server_ws_frame(&mut ws))
+            .await
+            .expect("hello timed out");
+        assert_eq!(op, 0x01);
+        let hello_reply: Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(hello_reply["id"], "h-1");
+
+        let start_msg = json!({ "v": 1, "id": "si-slow", "op": "sign-in-start", "provider": "codex" }).to_string();
+        send_masked_ws_frame(&mut ws, 0x01, start_msg.as_bytes()).await;
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("sign-in-start should begin executing");
+
+        let ping_msg = json!({ "v": 1, "id": "ping-1", "op": "ping" }).to_string();
+        send_masked_ws_frame(&mut ws, 0x01, ping_msg.as_bytes()).await;
+        let ping_reply: Value = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let (frame_op, frame_bytes) = read_server_ws_frame(&mut ws).await;
+                if frame_op == 0x01 {
+                    let parsed: Value = serde_json::from_slice(&frame_bytes).unwrap();
+                    if parsed["id"] == "ping-1" {
+                        return parsed;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("ping must answer while sign-in-start is blocked");
+        assert_eq!(ping_reply["ok"], true);
+        assert_eq!(ping_reply["result"]["pong"], true);
+
+        release.notify_one();
+        let sign_in_reply: Value = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let (frame_op, frame_bytes) = read_server_ws_frame(&mut ws).await;
+                if frame_op == 0x01 {
+                    let parsed: Value = serde_json::from_slice(&frame_bytes).unwrap();
+                    if parsed["id"] == "si-slow" {
+                        return parsed;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("sign-in-start should answer once released");
+        assert_eq!(sign_in_reply["error"]["code"], "unavailable");
+
+        server.close().await;
     }
 }

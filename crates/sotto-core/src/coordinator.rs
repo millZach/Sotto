@@ -2410,7 +2410,7 @@ impl CoordinatorActor {
                     revision: 1,
                     messages,
                     activities,
-                    earlier_available: None,
+                    earlier_available: None, earlier_steps: None,
                 },
             );
         }
@@ -2763,7 +2763,7 @@ impl CoordinatorActor {
                             revision: 1,
                             messages,
                             activities,
-                            earlier_available: None,
+                            earlier_available: None, earlier_steps: None,
                         })
                     }
                 }).map(|detail| self.outbound(detail));
@@ -5451,7 +5451,7 @@ impl CoordinatorActor {
                                 revision: 1,
                                 messages,
                                 activities: Vec::new(),
-                                earlier_available: None,
+                                earlier_available: None, earlier_steps: None,
                             },
                         );
                         self.threads.push(thread);
@@ -5520,7 +5520,7 @@ impl CoordinatorActor {
                                     revision: 1,
                                     messages: Vec::new(),
                                     activities: Vec::new(),
-                                    earlier_available: None,
+                                    earlier_available: None, earlier_steps: None,
                                 },
                             );
                             self.threads.push(thread);
@@ -6109,7 +6109,7 @@ impl CoordinatorActor {
             revision: 1,
             messages: Vec::new(),
             activities: Vec::new(),
-            earlier_available: None,
+            earlier_available: None, earlier_steps: None,
         };
         self.details.insert(thread_id.clone(), detail);
         if !preserve_selection {
@@ -9887,7 +9887,7 @@ impl CoordinatorActor {
                 revision: 1,
                 messages: Vec::new(),
                 activities: Vec::new(),
-                earlier_available: None,
+                earlier_available: None, earlier_steps: None,
             },
         );
         self.save_workspace();
@@ -11398,7 +11398,7 @@ impl CoordinatorActor {
                 revision: 0,
                 messages: Vec::new(),
                 activities: Vec::new(),
-                earlier_available: None,
+                earlier_available: None, earlier_steps: None,
             });
         detail.messages.push(message);
         detail.revision += 1;
@@ -11414,7 +11414,7 @@ impl CoordinatorActor {
                 revision: 0,
                 messages: Vec::new(),
                 activities: Vec::new(),
-                earlier_available: None,
+                earlier_available: None, earlier_steps: None,
             });
         let position = if let Some(id) = activity.get("id").and_then(Value::as_str) {
             if let Some((idx, existing)) = detail

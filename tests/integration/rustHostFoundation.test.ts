@@ -200,7 +200,8 @@ describe.skipIf(!RUN_RUST_HOST)('Rust sotto-host foundation parity with TypeScri
     expect(health.features).toContain('answer-check')
     expect(health.features).toContain('thread-delete')
     expect(health.features).toContain('background-refresh')
-    expect(health.features).not.toContain('provider-deepseek')
+    // Headless hosts advertise `provider-deepseek` while holding DeepSeek out of `host.providers` (ADR-0138, hostProtocol.ts:331-333).
+    expect(health.features).toContain('provider-deepseek')
     expect(health.adminToken).toBeUndefined()
 
     const sessionRes = await fetch(`http://127.0.0.1:${descriptor.port}/v1/session`, {
