@@ -594,6 +594,26 @@ fn hold_checkout(self_tx: &mpsc::UnboundedSender<ActorMessage>, thread_id: &str,
     answer.blocking_recv().map_err(|_| stopped())?
 }
 
+fn hold_target_checkout(
+    self_tx: &mpsc::UnboundedSender<ActorMessage>,
+    hold_key: String,
+    folder: &str,
+    key: String,
+    threads: Vec<String>,
+) -> Result<(), ChangeRefused> {
+    let stopped = || ChangeRefused::from("Sotto is closing. Nothing was brought back.".to_string());
+    let (reply, answer) = oneshot::channel();
+    let message = ActorMessage::HoldTargetCheckout {
+        hold_key,
+        folder: folder.to_string(),
+        key,
+        threads,
+        reply,
+    };
+    self_tx.send(message).map_err(|_| stopped())?;
+    answer.blocking_recv().map_err(|_| stopped())?
+}
+
 /// A choice of a thread's working copy waiting to read the checkout keyed `key`, as `ActorMessage::HoldCheckoutRead`
 /// answers it: why not, in Node's words.
 fn hold_checkout_read(self_tx: &mpsc::UnboundedSender<ActorMessage>, thread_id: &str, key: String) -> Result<(), String> {
@@ -776,6 +796,17 @@ enum AsyncCommandOutcome {
         thread_id: String,
         record: Option<AgentThreadWorktree>,
         result: Result<String, ChangeRefused>,
+    },
+    /// `bring-changes-back` (#1030) finished running Git or was refused at admission.
+    BringBack {
+        folder: Option<String>,
+        checkout_held: bool,
+        thread_id: String,
+        parent_id: String,
+        question_key: String,
+        is_away: bool,
+        worktree_record: Option<AgentThreadWorktree>,
+        result: Result<Box<crate::bring_back::BringBackRunResult>, ChangeRefused>,
     },
     /// Stacked `git-action` finished (commit, push, create PR, or any prefix), or refused before starting.
     GitAction {
@@ -1014,6 +1045,19 @@ enum ActorMessage {
         key: String,
         sharing: Vec<String>,
         reply: oneshot::Sender<Result<(), ChangeRefused>>,
+    },
+    /// Holds a target checkout folder during `bring-changes-back` under a distinct hold key so both the
+    /// child's worktree and the target's checkout remain protected until the operation finishes.
+    HoldTargetCheckout {
+        hold_key: String,
+        folder: String,
+        key: String,
+        threads: Vec<String>,
+        reply: oneshot::Sender<Result<(), ChangeRefused>>,
+    },
+    /// Releases a checkout hold acquired via `HoldTargetCheckout`.
+    ReleaseCheckoutHold {
+        hold_key: String,
     },
     /// A choice of a thread's working copy reads the checkout keyed `key`, as Node's `reserveWorkingCopySelection` takes
     /// a read of it: refused, in Node's words, while a change holds it; otherwise held until the choice is made, and a
@@ -1871,6 +1915,8 @@ struct CoordinatorActor {
     folder_idle_waiters: HashMap<String, Vec<FolderWaiter>>,
     /// The checkouts a change holds, by the thread that made the change, as Node's `CheckoutMutations` holds them.
     checkout_holds: HashMap<String, CheckoutHold>,
+    /// Merge-commit questions held in memory for `bring-changes-back` (#1030), never saved to disk.
+    bring_back_questions: HashMap<String, crate::bring_back::BringBackQuestion>,
     /// The checkouts a choice of working copy reads, by the thread whose working copy it is.
     checkout_reads: HashMap<String, CheckoutRead>,
     /// The checkouts a removal of a thread's own worktree folder holds, by the thread, each by its checkout's identity.
@@ -2071,6 +2117,7 @@ impl CoordinatorActor {
             git_probes_running: HashMap::new(),
             folder_idle_waiters: HashMap::new(),
             checkout_holds: HashMap::new(),
+            bring_back_questions: HashMap::new(),
             checkout_reads: HashMap::new(),
             checkout_removals: HashMap::new(),
             followups,
@@ -2836,6 +2883,13 @@ impl CoordinatorActor {
                 let held = self.hold_checkout_now(&thread_id, folder, key, sharing);
                 let _ = reply.send(held);
             }
+            ActorMessage::HoldTargetCheckout { hold_key, folder, key, threads, reply } => {
+                let held = self.hold_target_checkout_now(&hold_key, folder, key, threads);
+                let _ = reply.send(held);
+            }
+            ActorMessage::ReleaseCheckoutHold { hold_key } => {
+                self.checkout_holds.remove(&hold_key);
+            }
             ActorMessage::HoldCheckoutRead { thread_id, key, reply } => {
                 let held = self.hold_checkout_read_now(&thread_id, key);
                 let _ = reply.send(held);
@@ -3079,6 +3133,8 @@ impl CoordinatorActor {
             "restore-thread-branch" => self.cmd_restore_thread_branch(lane, client, &command, reply),
             // Pull, Switch branch and Initialize Git wait on Git in the thread's lane, with its checkout held.
             "git-pull" | "git-switch-branch" | "git-init" | "git-publish" => self.cmd_local_git(lane, client, &command, reply),
+            // Bringing a thread's commits back to its parent's branch (#1030).
+            "bring-changes-back" => self.cmd_bring_changes_back(lane, client, &command, reply),
             // Stacked commit / push / pull request runs in the thread's lane with its checkout held.
             "git-action" => self.cmd_git_action(lane, client, &command, reply),
             // GitHub pull request link, unlink, action, and checkout (ADR-0027, #1691).
@@ -4330,6 +4386,94 @@ impl CoordinatorActor {
                     }
                 }
             }
+            AsyncCommandOutcome::BringBack {
+                folder,
+                checkout_held,
+                thread_id,
+                parent_id,
+                question_key,
+                is_away,
+                worktree_record,
+                result,
+            } => {
+                if let Some(folder) = folder {
+                    self.held_worktree_folders.release(&folder);
+                }
+                if checkout_held {
+                    self.checkout_holds.remove(&thread_id);
+                }
+                if let Some(record) = worktree_record {
+                    self.keep_worktree_record(&thread_id, record);
+                }
+                match result {
+                    Ok(run) => {
+                        if let Some(question) = run.question {
+                            self.bring_back_questions.insert(question_key, question);
+                        } else {
+                            self.bring_back_questions.remove(&question_key);
+                        }
+                        if let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                            let field = if is_away { "broughtBack" } else { "bringBack" };
+                            if let Ok(val) = serde_json::to_value(&run.record) {
+                                thread.extra.insert(field.into(), val);
+                            }
+                        }
+                        self.error = None;
+                        self.shell_dirty = true;
+                        if run.record.status == "done" && run.record.how.as_deref() != Some("nothing") {
+                            let projects_by_id: HashMap<&str, &str> = self
+                                .projects
+                                .iter()
+                                .map(|p| (p.id.as_str(), p.path.as_str()))
+                                .collect();
+                            let mut to_refresh: Vec<String> = Vec::new();
+                            for t in &self.threads {
+                                if t.id == parent_id {
+                                    to_refresh.push(t.id.clone());
+                                    continue;
+                                }
+                                if let Some(ref checkout) = run.target_checkout {
+                                    let tf = match t.worktree.as_ref() {
+                                        Some(wt) if wt.status == "ready" && !wt.reclaimed() => wt
+                                            .project_folder()
+                                            .or_else(|| t.working_directory.clone())
+                                            .unwrap_or_else(|| {
+                                                projects_by_id
+                                                    .get(t.project_id.as_str())
+                                                    .copied()
+                                                    .unwrap_or_default()
+                                                    .to_string()
+                                            }),
+                                        Some(wt) if wt.path.is_none() && wt.existing_worktree_path.is_some() => {
+                                            wt.existing_worktree_path.clone().unwrap_or_default()
+                                        }
+                                        _ => t.working_directory.clone().unwrap_or_else(|| {
+                                            projects_by_id
+                                                .get(t.project_id.as_str())
+                                                .copied()
+                                                .unwrap_or_default()
+                                                .to_string()
+                                        }),
+                                    };
+                                    if !tf.is_empty() && crate::bring_back::same_folder(&tf, checkout) {
+                                        to_refresh.push(t.id.clone());
+                                    }
+                                }
+                            }
+                            for tid in to_refresh {
+                                self.read_git_status(&tid);
+                            }
+                        }
+                    }
+                    Err(refused) => {
+                        let hold = refused.checkout_hold();
+                        self.error = Some(refused.words);
+                        if let Some(hold) = hold {
+                            return Ok(self.shell_with_checkout_hold(client, hold));
+                        }
+                    }
+                }
+            }
             // Stacked `git-action` outcome, matching `runGitAction` (`workspace.ts`) and `gitCommand` (`control.ts`):
             // admission refusals before start keep the previous `gitAction` record and name any checkout holder; once
             // started, the final progress (done or failed) is saved on the thread, created/opened PRs are linked, and
@@ -5566,6 +5710,446 @@ impl CoordinatorActor {
         });
     }
 
+    /// Runs `bring-changes-back` (#1030, ADR-0027) in the thread's lane with both the thread's checkout and
+    /// (for local bring-back) the target branch's checkout held, storing the transient outcome or merge-commit
+    /// question on the thread's `bringBack` (or `broughtBack` for `away`) without saving it to `workspace.json`.
+    fn cmd_bring_changes_back(
+        &mut self,
+        lane: Option<String>,
+        client: ClientContext,
+        command: &Map<String, Value>,
+        reply: oneshot::Sender<Result<Value, CoordinatorError>>,
+    ) {
+        let Some(cmd) = crate::bring_back::BringBackCommand::from_command(command) else {
+            return self.finish_sync_command(
+                lane,
+                &client,
+                Err(CoordinatorError::invalid(HostErrorCode::InvalidRequest.default_message())),
+                reply,
+            );
+        };
+        self.error = None;
+        let thread_id = cmd.thread_id.clone();
+        let Some(thread) = self.threads.iter().find(|t| t.id == thread_id) else {
+            return self.refuse_git_command(lane, &client, SELECT_AVAILABLE_THREAD.to_string().into(), reply);
+        };
+        let checkout = match thread.worktree.as_ref() {
+            Some(wt) if wt.mode == "independent" && wt.path.is_some() => wt.path.clone().unwrap_or_default(),
+            _ => self.checkout_folder(thread),
+        };
+        let project_path = self
+            .projects
+            .iter()
+            .find(|p| p.id == thread.project_id)
+            .map(|p| p.path.clone())
+            .unwrap_or_default();
+        let is_away = cmd.away.is_some();
+        let question_key = match cmd.away.as_ref() {
+            Some(away) => format!("{thread_id}\0{}", away.from),
+            None => thread_id.clone(),
+        };
+        let existing_question = self.bring_back_questions.get(&question_key).cloned();
+        let question_ok = match cmd.merge_commit.as_ref() {
+            None => true,
+            Some(mc) => existing_question.as_ref().is_some_and(|q| q.action_id == *mc),
+        };
+        let expected_tips = if cmd.merge_commit.is_some() && question_ok {
+            existing_question.map(|q| (q.target_head, q.branch_head))
+        } else {
+            None
+        };
+
+        let (target_branch, fallback_branch, parent_id, parent_folder, target_candidates, away_spec, local_admission_err) =
+            if let Some(away) = cmd.away.clone() {
+                (
+                    away.target.clone(),
+                    String::new(),
+                    thread_id.clone(),
+                    checkout.clone(),
+                    Vec::new(),
+                    Some(away),
+                    None,
+                )
+            } else {
+                let admission_err = if crate::bring_back::has_remote_parent(thread) {
+                    Some(ChangeRefused::from(
+                        crate::bring_back::BRING_BACK_FROM_DESKTOP.to_string(),
+                    ))
+                } else {
+                    None
+                };
+                if let Some(err) = admission_err {
+                    (
+                        String::new(),
+                        String::new(),
+                        thread_id.clone(),
+                        String::new(),
+                        Vec::new(),
+                        None,
+                        Some(err),
+                    )
+                } else if let Some(found) = crate::bring_back::bring_back_target(thread, &self.threads) {
+                    if !question_ok {
+                        (
+                            found.target,
+                            found.branch,
+                            found.parent_id,
+                            String::new(),
+                            Vec::new(),
+                            None,
+                            Some(ChangeRefused::from(
+                                crate::bring_back::BRING_BACK_QUESTION_GONE.to_string(),
+                            )),
+                        )
+                    } else if let Some(parent) = self.threads.iter().find(|t| t.id == found.parent_id) {
+                        // Resolve parent working directory matching `resolveThreadWorkingDirectory`:
+                        // refuse if parent worktree is not ready, and never fall back to project_path for a reclaimed independent worktree.
+                        let parent_project_path = self
+                            .projects
+                            .iter()
+                            .find(|p| p.id == parent.project_id)
+                            .map(|p| p.path.clone())
+                            .unwrap_or_default();
+                        let (parent_folder, parent_err) = match parent.worktree.as_ref() {
+                            Some(wt) if wt.status != "ready" => (
+                                String::new(),
+                                Some(ChangeRefused::from(
+                                    wt.error.clone().unwrap_or_else(|| {
+                                        "This thread’s working folder is not ready. Retry working-copy setup.".into()
+                                    }),
+                                )),
+                            ),
+                            Some(wt) if wt.mode == "independent" && wt.reclaimed() => (String::new(), None),
+                            Some(wt) => (
+                                wt.project_folder()
+                                    .or_else(|| parent.working_directory.clone())
+                                    .unwrap_or(parent_project_path),
+                                None,
+                            ),
+                            None => (
+                                parent.working_directory.clone().unwrap_or(parent_project_path),
+                                None,
+                            ),
+                        };
+                        let mut target_candidates: Vec<(String, String)> = Vec::new();
+                        let parent_active_in_checkout = !has_time(parent.extra.get("archivedAt").and_then(Value::as_str))
+                            && !parent.worktree.as_ref().is_some_and(|wt| {
+                                wt.mode == "independent"
+                                    && (wt.path.is_none() && wt.existing_worktree_path.is_none() || wt.reclaimed())
+                            });
+                        if parent_active_in_checkout && !parent_folder.is_empty() {
+                            target_candidates.push((parent.id.clone(), parent_folder.clone()));
+                        }
+                        for (id, folder) in self.checkout_candidates(&thread_id) {
+                            if id != found.parent_id {
+                                target_candidates.push((id, folder));
+                            }
+                        }
+                        (
+                            found.target,
+                            found.branch,
+                            found.parent_id,
+                            parent_folder,
+                            target_candidates,
+                            None,
+                            parent_err,
+                        )
+                    } else {
+                        (
+                            found.target,
+                            found.branch,
+                            found.parent_id,
+                            String::new(),
+                            Vec::new(),
+                            None,
+                            Some(ChangeRefused::from(
+                                crate::bring_back::BRING_BACK_NO_TARGET.to_string(),
+                            )),
+                        )
+                    }
+                } else {
+                    (
+                        String::new(),
+                        String::new(),
+                        thread_id.clone(),
+                        String::new(),
+                        Vec::new(),
+                        None,
+                        Some(ChangeRefused::from(
+                            crate::bring_back::BRING_BACK_NO_TARGET.to_string(),
+                        )),
+                    )
+                }
+            };
+
+        let own_hold_refusal = if checkout.is_empty() {
+            Some(ChangeRefused::from(NO_GIT_FOLDER.to_string()))
+        } else {
+            own_checkout_holder(thread).map(|holder| {
+                holder
+                    .refused(Some(&thread_id))
+                    .with_outcome(crate::bring_back::NOTHING_BROUGHT_BACK)
+            })
+        };
+        if !is_away {
+            if let Some(refused) = own_hold_refusal {
+                return self.refuse_git_command(lane, &client, refused, reply);
+            }
+        }
+
+        let candidates = self.checkout_candidates(&thread_id);
+        let working = crate::git_local::ThreadFolder {
+            worktree: thread.worktree.clone(),
+            working_directory: thread.working_directory.clone(),
+            project_path: project_path.clone(),
+            started: session_started(thread),
+        };
+        let (self_tx, data_directory) = (self.self_tx.clone(), self.data_directory.clone());
+        let action_id = cmd.action_id;
+
+        tokio::task::spawn_blocking(move || {
+            struct IncomingRefGuard {
+                repository: String,
+                reference: Option<String>,
+            }
+            impl Drop for IncomingRefGuard {
+                fn drop(&mut self) {
+                    if let Some(ref reference) = self.reference {
+                        crate::bring_back::delete_incoming_ref(&self.repository, reference);
+                    }
+                }
+            }
+            struct BringBackGuard {
+                self_tx: mpsc::UnboundedSender<ActorMessage>,
+                lane: Option<String>,
+                client: Option<ClientContext>,
+                reply: Option<oneshot::Sender<Result<Value, CoordinatorError>>>,
+                thread_id: String,
+                parent_id: String,
+                question_key: String,
+                is_away: bool,
+                folder: Option<String>,
+                checkout_held: bool,
+            }
+            impl Drop for BringBackGuard {
+                fn drop(&mut self) {
+                    if let (Some(client), Some(reply)) = (self.client.take(), self.reply.take()) {
+                        let outcome = AsyncCommandOutcome::BringBack {
+                            folder: self.folder.take(),
+                            checkout_held: self.checkout_held,
+                            thread_id: self.thread_id.clone(),
+                            parent_id: self.parent_id.clone(),
+                            question_key: self.question_key.clone(),
+                            is_away: self.is_away,
+                            worktree_record: None,
+                            result: Err(ChangeRefused::from(
+                                "Bringing changes back stopped unexpectedly.".to_string(),
+                            )),
+                        };
+                        let _ = self.self_tx.send(ActorMessage::AsyncCommandDone {
+                            lane: self.lane.take(),
+                            client,
+                            outcome: Box::new(outcome),
+                            reply,
+                        });
+                    }
+                }
+            }
+
+            // Declare `guard` BEFORE `_incoming_guard` so panic unwind deletes the incoming ref
+            // before sending `AsyncCommandDone`, and explicitly drop `_incoming_guard` before replying.
+            let mut guard = BringBackGuard {
+                self_tx: self_tx.clone(),
+                lane,
+                client: Some(client),
+                reply: Some(reply),
+                thread_id: thread_id.clone(),
+                parent_id: parent_id.clone(),
+                question_key: question_key.clone(),
+                is_away,
+                folder: None,
+                checkout_held: false,
+            };
+
+            let arrived_ref = away_spec
+                .as_ref()
+                .filter(|_| !project_path.is_empty())
+                .and_then(|away| crate::bring_back::moved_branch_ref(&project_path, &away.move_id));
+            let incoming_guard = IncomingRefGuard {
+                repository: project_path.clone(),
+                reference: arrived_ref.clone(),
+            };
+
+            let (worktree_record, result) = if let Some(refused) = own_hold_refusal {
+                (None, Err(refused))
+            } else {
+                // Hold this thread's own checkout first (matching `onBringBackLane` in `workspace.ts:1865, 1936`).
+                let held = crate::worktree_reclaim::threads_in_checkout(&checkout, &candidates)
+                    .map_err(ChangeRefused::from)
+                    .and_then(|(key, sharing)| {
+                        hold_checkout(&self_tx, &thread_id, &checkout, key, sharing).map_err(|r| {
+                            if r.held_thread_id().is_some() {
+                                r.with_outcome(crate::bring_back::NOTHING_BROUGHT_BACK)
+                            } else {
+                                r
+                            }
+                        })
+                    });
+                guard.checkout_held = held.is_ok();
+                match held {
+                    Err(refused) => (None, Err(refused)),
+                    Ok(()) => {
+                        let admission_refusal = if away_spec.is_some() {
+                            if project_path.is_empty() {
+                                Some(ChangeRefused::from(
+                                    crate::bring_back::BRING_BACK_NO_TARGET.to_string(),
+                                ))
+                            } else if arrived_ref.is_none()
+                                || crate::bring_back::incoming_ref_branch(arrived_ref.as_deref()).is_none()
+                            {
+                                Some(ChangeRefused::from(
+                                    crate::bring_back::BRING_BACK_NOT_ARRIVED.to_string(),
+                                ))
+                            } else if !question_ok {
+                                Some(ChangeRefused::from(
+                                    crate::bring_back::BRING_BACK_QUESTION_GONE.to_string(),
+                                ))
+                            } else {
+                                None
+                            }
+                        } else {
+                            local_admission_err
+                        };
+                        if let Some(refused) = admission_refusal {
+                            (None, Err(refused))
+                        } else {
+                            guard.folder = working
+                                .worktree
+                                .as_ref()
+                                .and_then(|wt| wt.path.clone())
+                                .filter(|folder| hold_folder(&self_tx, &thread_id, folder, false).is_some());
+                            let (mut prepared_wt, cwd_res) =
+                                crate::git_local::prepare_folder(&data_directory, &working);
+                            match cwd_res {
+                                Err(words) => (
+                                    prepared_wt.filter(|r| Some(r) != working.worktree.as_ref()),
+                                    Err(ChangeRefused::from(words)),
+                                ),
+                                Ok(cwd) => {
+                                    let arrived_pair = away_spec.as_ref().and_then(|away| {
+                                        let reference = arrived_ref.as_deref()?;
+                                        let branch = crate::bring_back::incoming_ref_branch(Some(reference))?;
+                                        Some((reference, branch, away.from.as_str()))
+                                    });
+
+                                    let hold_target: Option<crate::bring_back::HoldTargetCheckout> = if is_away {
+                                        None
+                                    } else {
+                                        let tx_hold = self_tx.clone();
+                                        let tid_hold = thread_id.clone();
+                                        let t_cands = target_candidates.clone();
+                                        Some(Box::new(move |target_checkout: &str| {
+                                            let (tkey, sharing) =
+                                                crate::worktree_reclaim::threads_in_checkout(
+                                                    target_checkout,
+                                                    &t_cands,
+                                                )
+                                                .map_err(ChangeRefused::from)?;
+                                            let hold_key = format!("bring-back-target:{tid_hold}");
+                                            hold_target_checkout(
+                                                &tx_hold,
+                                                hold_key.clone(),
+                                                target_checkout,
+                                                tkey,
+                                                sharing,
+                                            )?;
+                                            let tx_rel = tx_hold.clone();
+                                            Ok(Box::new(move || {
+                                                let _ = tx_rel.send(ActorMessage::ReleaseCheckoutHold {
+                                                    hold_key,
+                                                });
+                                            })
+                                                as crate::bring_back::ReleaseCheckout)
+                                        }))
+                                    };
+
+                                    let effective_parent_folder = if is_away {
+                                        cwd.as_str()
+                                    } else {
+                                        parent_folder.as_str()
+                                    };
+                                    let effective_fallback = arrived_pair
+                                        .map(|(_, b, _)| b)
+                                        .unwrap_or(fallback_branch.as_str());
+                                    let run = crate::bring_back::run_bring_back(
+                                        crate::bring_back::BringBackRunInput {
+                                            action_id: &action_id,
+                                            cwd: &cwd,
+                                            target: &target_branch,
+                                            fallback_branch: effective_fallback,
+                                            arrived: arrived_pair.map(|(r, b, _)| (r, b)),
+                                            from: arrived_pair.map(|(_, _, f)| f),
+                                            merge_commit: expected_tips
+                                                .as_ref()
+                                                .map(|(t, b)| (t.as_str(), b.as_str())),
+                                            parent_folder: effective_parent_folder,
+                                            project_path: (!project_path.is_empty())
+                                                .then_some(project_path.as_str()),
+                                            at: now_iso(),
+                                            hold_target_checkout: hold_target,
+                                        },
+                                    );
+                                    // Refresh this thread's own Git status before answering (`followGitChange`).
+                                    crate::ops::invalidate_refs_cache(&cwd);
+                                    if let Some(ref tc) = run.target_checkout {
+                                        if !crate::bring_back::same_folder(tc, &cwd) {
+                                            crate::ops::invalidate_refs_cache(tc);
+                                        }
+                                    }
+                                    prepared_wt =
+                                        crate::git_local::inspect_after_change(prepared_wt, false);
+                                    let read = prepared_wt
+                                        .clone()
+                                        .or_else(|| working.worktree.clone())
+                                        .filter(|wt| wt.status == "ready" && !wt.reclaimed());
+                                    if let Some(mut wt) = read {
+                                        if let Some(path) = wt.path.clone() {
+                                            wt.git = Some(probe_git_worktree(&path));
+                                            prepared_wt = Some(wt);
+                                        }
+                                    }
+                                    (prepared_wt, Ok(Box::new(run)))
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+
+            // Delete any arrived incoming ref BEFORE releasing locks and sending the reply (`workspace.ts:1971-1975`).
+            drop(incoming_guard);
+
+            if let (Some(client), Some(reply)) = (guard.client.take(), guard.reply.take()) {
+                let outcome = AsyncCommandOutcome::BringBack {
+                    folder: guard.folder.take(),
+                    checkout_held: guard.checkout_held,
+                    thread_id,
+                    parent_id,
+                    question_key,
+                    is_away,
+                    worktree_record,
+                    result,
+                };
+                let _ = guard.self_tx.send(ActorMessage::AsyncCommandDone {
+                    lane: guard.lane.take(),
+                    client,
+                    outcome: Box::new(outcome),
+                    reply,
+                });
+            }
+        });
+    }
+
     /// Runs T3's stacked `git-action` (commit, push, pull request, or any prefix) in the thread's lane with its
     /// checkout held, wiring commit-message and pull-request drafting to the thread's own provider (ADR-0026, ADR-0027).
     fn cmd_git_action(&mut self, lane: Option<String>, client: ClientContext, command: &Map<String, Value>, reply: oneshot::Sender<Result<Value, CoordinatorError>>) {
@@ -6496,6 +7080,54 @@ impl CoordinatorActor {
         Ok(())
     }
 
+    /// Holds a target checkout folder for `bring-changes-back` under `hold_key`, checking `threads` in order
+    /// (the parent thread first) without inserting `hold_key` itself as a thread ID.
+    fn hold_target_checkout_now(
+        &mut self,
+        hold_key: &str,
+        folder: String,
+        key: String,
+        threads: Vec<String>,
+    ) -> Result<(), ChangeRefused> {
+        let title = |id: &str| {
+            self.threads
+                .iter()
+                .find(|t| t.id == id)
+                .map(|t| t.title.clone())
+                .unwrap_or_default()
+        };
+        if self
+            .checkout_holds
+            .values()
+            .any(|hold| hold.folder == folder || hold.key == key || threads.iter().any(|id| hold.threads.contains(id)))
+        {
+            return Err(CheckoutHolder::GitAction.refused(None));
+        }
+        if self.checkout_removals.values().any(|held| held == &key) {
+            return Err(CheckoutHolder::RemoveFolder.refused(None));
+        }
+        if let Some((reading, read)) = self.checkout_reads.iter().find(|(_, read)| read.key == key) {
+            return Err(CheckoutHolder::Preparation(read.title.clone()).refused(Some(reading)));
+        }
+        if let Some(sending) = threads.iter().find(|id| self.in_flight_sends.contains_key(id.as_str())) {
+            return Err(CheckoutHolder::Send(title(sending)).refused(Some(sending)));
+        }
+        for id in &threads {
+            if let Some(holder) = self
+                .threads
+                .iter()
+                .find(|t| &t.id == id)
+                .and_then(|t| self.checkout_work_holder(t))
+            {
+                return Err(holder.refused(Some(id)));
+            }
+        }
+        let threads = threads.into_iter().collect();
+        self.checkout_holds
+            .insert(hold_key.to_string(), CheckoutHold { folder, key, threads });
+        Ok(())
+    }
+
     /// Holds a read of the checkout keyed `key` while a thread's working copy is chosen, or says in Node's words what
     /// change holds it, as Node's `acquireIdentity(key, 'read')`: only a change refuses a read, and a read never holds a send.
     fn hold_checkout_read_now(&mut self, thread_id: &str, key: String) -> Result<(), String> {
@@ -6704,6 +7336,8 @@ impl CoordinatorActor {
         });
         self.skill_read_revisions.retain(|id, _| !gone.contains(id));
         self.scheduled_restarts.retain(|id| !gone.contains(id));
+        self.bring_back_questions
+            .retain(|k, _| !gone.contains(k.split('\0').next().unwrap_or(k.as_str())));
         self.deliveries.retain(|d| !gone.contains(&d.thread_id));
         self.forget_saved_agents_records(&gone);
         let watchers = watcher_thread_ids(&self.threads);
@@ -9333,6 +9967,8 @@ impl CoordinatorActor {
                 if let Some(obj) = val.as_object_mut() {
                     obj.insert("messages".into(), Value::Array(Vec::new()));
                     obj.remove("summary");
+                    obj.remove("bringBack");
+                    obj.remove("broughtBack");
                     // A default this host fills in on reading is not written, so a thread Node wrote without the
                     // field reads in Node after a rollback as it did before (ADR-0214).
                     for key in ["activities", "createdAt", "updatedAt"] {
@@ -9955,12 +10591,12 @@ fn run_git_sync(folder: &str, args: &[&str]) -> Result<String, String> {
 }
 
 fn probe_git_worktree(folder: &str) -> Value {
-    let branch = run_git_sync(folder, &["rev-parse", "--abbrev-ref", "HEAD"])
+    let branch = run_git_sync(folder, &["--no-optional-locks", "rev-parse", "--abbrev-ref", "HEAD"])
         .ok()
         .map(|s| s.trim().to_string());
     match branch {
         Some(b) if !b.is_empty() => {
-            let dirty = run_git_sync(folder, &["status", "--porcelain"])
+            let dirty = run_git_sync(folder, &["--no-optional-locks", "status", "--porcelain"])
                 .map(|s| !s.is_empty())
                 .unwrap_or(false);
             json!({
@@ -14084,6 +14720,241 @@ mod tests {
             .unwrap();
         tokio::task::yield_now().await;
         assert!(mock.instruction_resets().iter().any(|id| id == owlet_tid));
+
+        coord.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn bring_changes_back_fast_forwards_merges_handles_away_and_strips_on_save() {
+        let dir = tempdir().unwrap();
+        let base = PathBuf::from(
+            crate::worktree_reclaim::existing_folder(dir.path().to_str().unwrap()).unwrap(),
+        );
+        let repo = base.join("repo");
+        let child_wt = base.join("child-wt");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git_cmd = |cwd: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        git_cmd(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join("a.txt"), "init\n").unwrap();
+        git_cmd(&repo, &["add", "a.txt"]);
+        git_cmd(&repo, &["commit", "-m", "Init"]);
+        git_cmd(&repo, &["worktree", "add", "-b", "sotto/child", child_wt.to_str().unwrap(), "main"]);
+        std::fs::write(child_wt.join("b.txt"), "from-child\n").unwrap();
+        git_cmd(&child_wt, &["add", "b.txt"]);
+        git_cmd(&child_wt, &["commit", "-m", "Child change"]);
+
+        let parent_tid = "00000000-0000-4000-8000-000000000a01";
+        let child_tid = "00000000-0000-4000-8000-000000000a02";
+        let workspace = json!({
+            "snapshot": {
+                "hostId": "00000000-0000-4000-8000-000000000001",
+                "connected": false,
+                "name": "Codex",
+                "version": "1",
+                "capabilities": {},
+                "models": [],
+                "projects": [{
+                    "id": "p-1",
+                    "title": "Repo",
+                    "path": repo.to_string_lossy()
+                }],
+                "threads": [
+                    {
+                        "id": parent_tid,
+                        "projectId": "p-1",
+                        "providerId": "codex",
+                        "title": "Parent",
+                        "status": "idle",
+                        "modelId": "native:codex:model:fixture-model",
+                        "workingDirectory": repo.to_string_lossy(),
+                        "worktree": {
+                            "mode": "shared",
+                            "status": "ready",
+                            "path": repo.to_string_lossy(),
+                            "repositoryRoot": repo.to_string_lossy(),
+                            "branch": "main"
+                        }
+                    },
+                    {
+                        "id": child_tid,
+                        "projectId": "p-1",
+                        "providerId": "codex",
+                        "title": "Child",
+                        "status": "idle",
+                        "modelId": "native:codex:model:fixture-model",
+                        "delegatedBy": parent_tid,
+                        "workingDirectory": child_wt.to_string_lossy(),
+                        "worktree": {
+                            "mode": "independent",
+                            "status": "ready",
+                            "path": child_wt.to_string_lossy(),
+                            "repositoryRoot": repo.to_string_lossy(),
+                            "branch": "sotto/child",
+                            "baseBranch": "main"
+                        }
+                    }
+                ]
+            },
+            "projectAliases": [],
+            "creations": [],
+            "clearedThreadIds": []
+        });
+        std::fs::write(base.join("workspace.json"), workspace.to_string()).unwrap();
+
+        let coord = CoordinatorHandle::spawn(
+            base.clone(),
+            "00000000-0000-4000-8000-000000000001".into(),
+            false,
+            mock_providers(),
+        )
+        .unwrap();
+        let client = ClientContext { client_id: "c1".into(), user: "Test".into(), may_answer: false };
+        let obj = |v: Value| v.as_object().unwrap().clone();
+
+        // 1. Fast-forward bring-changes-back puts b.txt onto main and records `bringBack` on child.
+        let action1 = "7a4c2e1f-0b3d-4e5f-8a9b-1c2d3e4f5a71";
+        let ff = coord
+            .run_command(
+                client.clone(),
+                obj(json!({ "type": "bring-changes-back", "threadId": child_tid, "actionId": action1 })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ff["error"], Value::Null, "{ff}");
+        let child_rec = ff["host"]["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == child_tid)
+            .unwrap();
+        assert_eq!(child_rec["bringBack"]["status"], "done");
+        assert_eq!(child_rec["bringBack"]["how"], "fast-forward");
+        assert!(repo.join("b.txt").is_file());
+
+        // 2. Diverge cleanly -> first press asks, stale mergeCommit refuses, valid mergeCommit merges.
+        std::fs::write(repo.join("m.txt"), "main\n").unwrap();
+        git_cmd(&repo, &["add", "m.txt"]);
+        git_cmd(&repo, &["commit", "-m", "Main work"]);
+        std::fs::write(child_wt.join("c.txt"), "child\n").unwrap();
+        git_cmd(&child_wt, &["add", "c.txt"]);
+        git_cmd(&child_wt, &["commit", "-m", "Child work"]);
+
+        let action2 = "7a4c2e1f-0b3d-4e5f-8a9b-1c2d3e4f5a72";
+        let asks = coord
+            .run_command(
+                client.clone(),
+                obj(json!({ "type": "bring-changes-back", "threadId": child_tid, "actionId": action2 })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(asks["error"], Value::Null, "{asks}");
+        let child_asks = asks["host"]["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == child_tid)
+            .unwrap();
+        assert_eq!(child_asks["bringBack"]["status"], "asks");
+
+        // Wrong mergeCommit ID refuses privately/admission-level with BRING_BACK_QUESTION_GONE.
+        let stale = coord
+            .run_command(
+                client.clone(),
+                obj(json!({
+                    "type": "bring-changes-back",
+                    "threadId": child_tid,
+                    "actionId": "7a4c2e1f-0b3d-4e5f-8a9b-1c2d3e4f5a79",
+                    "mergeCommit": "7a4c2e1f-0b3d-4e5f-8a9b-1c2d3e4f5a99"
+                })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale["error"].as_str(), Some(crate::bring_back::BRING_BACK_QUESTION_GONE));
+
+        // Matching mergeCommit completes the merge commit.
+        let merged = coord
+            .run_command(
+                client.clone(),
+                obj(json!({
+                    "type": "bring-changes-back",
+                    "threadId": child_tid,
+                    "actionId": "7a4c2e1f-0b3d-4e5f-8a9b-1c2d3e4f5a73",
+                    "mergeCommit": action2
+                })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(merged["error"], Value::Null, "{merged}");
+        let child_merged = merged["host"]["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == child_tid)
+            .unwrap();
+        assert_eq!(child_merged["bringBack"]["status"], "done");
+        assert_eq!(child_merged["bringBack"]["how"], "merge-commit");
+        assert!(repo.join("c.txt").is_file());
+
+        // 3. `away` mode brings an incoming ref into parent and deletes the incoming ref afterwards.
+        let move_id = "4b5c6d7e-8f90-4a1b-8c2d-3e4f5a6b7c8d";
+        let away_wt = base.join("away-wt");
+        git_cmd(&repo, &["worktree", "add", "-b", "away/feat", away_wt.to_str().unwrap(), "main"]);
+        std::fs::write(away_wt.join("remote.txt"), "remote\n").unwrap();
+        git_cmd(&away_wt, &["add", "remote.txt"]);
+        git_cmd(&away_wt, &["commit", "-m", "Remote commit"]);
+        let away_sha = git_cmd(&away_wt, &["rev-parse", "HEAD"]).trim().to_string();
+        let incoming_ref = format!("refs/sotto/incoming/{move_id}/away/feat");
+        git_cmd(&repo, &["update-ref", &incoming_ref, &away_sha]);
+
+        let arrived = coord
+            .run_command(
+                client.clone(),
+                obj(json!({
+                    "type": "bring-changes-back",
+                    "threadId": parent_tid,
+                    "actionId": "7a4c2e1f-0b3d-4e5f-8a9b-1c2d3e4f5a74",
+                    "away": { "moveId": move_id, "from": "Forge / Remote", "target": "main" }
+                })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(arrived["error"], Value::Null, "{arrived}");
+        let parent_rec = arrived["host"]["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == parent_tid)
+            .unwrap();
+        assert_eq!(parent_rec["broughtBack"]["status"], "done");
+        assert_eq!(parent_rec["broughtBack"]["how"], "fast-forward");
+        assert_eq!(parent_rec["broughtBack"]["from"], "Forge / Remote");
+        assert!(repo.join("remote.txt").is_file());
+        // Incoming ref was deleted after bringing back.
+        let remaining_refs = git_cmd(&repo, &["for-each-ref", &incoming_ref]);
+        assert!(remaining_refs.trim().is_empty(), "incoming ref must be deleted: {remaining_refs}");
+
+        // 4. Persisting workspace.json never writes `bringBack` or `broughtBack`.
+        let _ = coord
+            .run_command(client, obj(json!({ "type": "rename-thread", "threadId": child_tid, "title": "Child Renamed" })))
+            .await
+            .unwrap();
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(base.join("workspace.json")).unwrap()).unwrap();
+        for t in saved["snapshot"]["threads"].as_array().unwrap() {
+            assert!(t.get("bringBack").is_none(), "bringBack must never be saved: {t}");
+            assert!(t.get("broughtBack").is_none(), "broughtBack must never be saved: {t}");
+        }
 
         coord.shutdown().await;
     }

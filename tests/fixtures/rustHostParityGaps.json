@@ -4,7 +4,6 @@
       "missing": [
         "agents-view",
         "branch-moves",
-        "bring-changes-back",
         "browser",
         "check-queue-views",
         "client-update-not-listed",
@@ -52,7 +51,6 @@
     "unrecorded": {
       "missing": [
         "agents-view",
-        "bring-changes-back",
         "browser",
         "client-update-not-listed",
         "client-update-outcomes",
@@ -85,10 +83,6 @@
     ]
   },
   "commands": {
-    "bring-changes-back": {
-      "node": "refused",
-      "rust": "invalid_request"
-    },
     "cancel-client-updates": {
       "node": "refused",
       "rust": "forbidden"

@@ -3524,6 +3524,59 @@ pub(crate) fn run_action_git_with(folder: &str, args: &[&str], deadline: Duratio
     out.map_err(|e| action_tool_words("git", e))
 }
 
+/// Detailed failure from a `git` action invocation, preserving `exit_code` and `stdout` so callers such as
+/// `bring_back::merge_tree` can distinguish exit code 1 conflict output from other Git errors.
+#[derive(Debug, Clone)]
+pub(crate) struct GitDetailedError {
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub message: String,
+}
+
+/// Runs `git` like `run_action_git_with`, returning `GitDetailedError` on failure so callers can inspect exit code + stdout.
+pub(crate) fn run_action_git_detailed(
+    folder: &str,
+    args: &[&str],
+    deadline: Duration,
+    extras: ActionGitExtras<'_>,
+) -> Result<String, GitDetailedError> {
+    let readers = Readers { lines: extras.lines, keep_reading: true };
+    match run_tool_raw_cancellable(
+        "git",
+        folder,
+        args,
+        extras.env,
+        extras.stdin,
+        Some(8_000_000),
+        false,
+        Instant::now() + deadline,
+        TimeoutStop::Terminate,
+        readers,
+        &ACTION_GIT_PREFIX,
+        extras.cancel,
+    ) {
+        Ok(res) if res.success => Ok(res.stdout),
+        Ok(res) => {
+            let stderr_str = res.stderr.trim().to_string();
+            let raw_msg = if stderr_str.is_empty() {
+                format!("git exited with status {}", res.status_display)
+            } else {
+                stderr_str
+            };
+            Err(GitDetailedError {
+                exit_code: res.exit_code,
+                stdout: res.stdout,
+                message: action_tool_words("git", GitRunError::Failed(raw_msg)),
+            })
+        }
+        Err(e) => Err(GitDetailedError {
+            exit_code: None,
+            stdout: String::new(),
+            message: action_tool_words("git", e),
+        }),
+    }
+}
+
 /// Detailed failure from a `gh` invocation, preserving `stdout` on non-zero exit so GraphQL partial answers and
 /// rate-limit readings can be inspected identically to Node's `execFile` error (`src/main/agents/git/gitPullRequests.ts`).
 #[derive(Debug, Clone)]
