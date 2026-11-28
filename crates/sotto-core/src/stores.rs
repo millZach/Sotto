@@ -429,6 +429,17 @@ impl ThreadStore {
         Ok(Self { conn })
     }
 
+    /// Opens an existing `threads.sqlite` in strictly read-only mode without running migrations
+    /// or taking a `BEGIN IMMEDIATE` write lock (safe for concurrent read-only queries).
+    pub fn open_read_only(path: &Path) -> Result<Self, StoreError> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        Ok(Self { conn })
+    }
+
     pub fn quick_check(&self) -> Result<String, StoreError> {
         let status: String = self.conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
         Ok(status)
@@ -1228,6 +1239,17 @@ impl SubagentStore {
              CREATE TABLE IF NOT EXISTS subagent_assignments (thread_id TEXT NOT NULL, agent_id TEXT NOT NULL, assignment_id TEXT NOT NULL, sequence INTEGER NOT NULL, value TEXT NOT NULL, fingerprint TEXT NOT NULL, observed_at TEXT NOT NULL, PRIMARY KEY(thread_id, agent_id, assignment_id));
              CREATE INDEX IF NOT EXISTS subagent_assignments_sequence ON subagent_assignments(thread_id, agent_id, sequence);",
         )?;
+        Ok(Self { conn })
+    }
+
+    /// Opens an existing `subagents.sqlite` in strictly read-only mode without creating tables
+    /// or taking a `BEGIN IMMEDIATE` write lock (safe for concurrent read-only queries).
+    pub fn open_read_only(path: &Path) -> Result<Self, StoreError> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(Duration::from_secs(5))?;
         Ok(Self { conn })
     }
 

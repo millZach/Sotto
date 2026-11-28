@@ -549,7 +549,7 @@ fn compute_start_handover_blocking(ctx: StartHandoverContext) -> Option<crate::t
     match ctx.started_from.get("from").and_then(Value::as_str)? {
         "turn" => {
             let message_id = ctx.started_from.get("messageId").and_then(Value::as_str)?;
-            let store = ThreadStore::open(&ctx.data_directory.join("threads.sqlite")).ok();
+            let store = ThreadStore::open_read_only(&ctx.data_directory.join("threads.sqlite")).ok();
             let messages = store
                 .as_ref()
                 .and_then(|s| s.read_messages(&ctx.source_id).ok())
@@ -577,7 +577,7 @@ fn compute_start_handover_blocking(ctx: StartHandoverContext) -> Option<crate::t
         "agent" => {
             let agent_id = ctx.started_from.get("agentId").and_then(Value::as_str)?;
             let assignment_id = ctx.started_from.get("assignmentId").and_then(Value::as_str).unwrap_or("");
-            let store = SubagentStore::open(&ctx.data_directory.join("subagents.sqlite")).ok()?;
+            let store = SubagentStore::open_read_only(&ctx.data_directory.join("subagents.sqlite")).ok()?;
             let row = store.row(&ctx.source_id, agent_id).ok().flatten()?;
             let assignment = store.assignment(&ctx.source_id, agent_id, assignment_id).ok().flatten();
             let prompt = assignment.as_ref().and_then(|a| a.get("prompt")).and_then(Value::as_str);
@@ -625,6 +625,7 @@ async fn run_thread_start_task(
     self_tx: mpsc::UnboundedSender<ActorMessage>,
     lane: Option<String>,
     client: ClientContext,
+    selection_revision: u64,
     data_dir: PathBuf,
     project: AgentProject,
     source: AgentThread,
@@ -726,6 +727,7 @@ async fn run_thread_start_task(
                     runtime_mode,
                     provider_mode,
                     native_session_started: false,
+                    selection_revision,
                     started_from,
                     worktree: Box::new(shared_worktree(&project.path)),
                     working_directory: None,
@@ -752,6 +754,7 @@ async fn run_thread_start_task(
                 runtime_mode,
                 provider_mode,
                 native_session_started: false,
+                selection_revision,
                 started_from,
                 worktree: Box::new(worktree),
                 working_directory,
@@ -767,6 +770,8 @@ async fn run_thread_start_task(
         return;
     };
 
+    let source_provider_id = source.provider_id.clone();
+    let source_title = source.title.clone();
     let cwd = working_directory
         .clone()
         .or_else(|| worktree.path.clone())
@@ -821,8 +826,13 @@ async fn run_thread_start_task(
     let result = match fork_res {
         Ok(res) if res.accepted => Ok(res),
         Ok(res) => Err((
-            res.history_error
-                .unwrap_or_else(|| "Could not fork this thread.".to_string()),
+            res.history_error.unwrap_or_else(|| {
+                format!(
+                    "{} did not confirm the copy, so Sotto made no thread for it. It may have kept one, which Sotto leaves alone. Nothing in “{}” changed. Try again.",
+                    provider_label(&source_provider_id),
+                    source_title
+                )
+            }),
             leftover_worktree,
         )),
         Err(err) => Err((err.to_string(), leftover_worktree)),
@@ -841,6 +851,7 @@ async fn run_thread_start_task(
             runtime_mode,
             provider_mode,
             native_session_started: succeeded,
+            selection_revision,
             started_from,
             worktree: Box::new(worktree),
             working_directory,
@@ -1196,6 +1207,7 @@ enum AsyncCommandOutcome {
         runtime_mode: Option<String>,
         provider_mode: Option<String>,
         native_session_started: bool,
+        selection_revision: u64,
         started_from: Value,
         worktree: Box<AgentThreadWorktree>,
         working_directory: Option<String>,
@@ -2226,6 +2238,7 @@ struct CoordinatorActor {
     configuration: AgentConfiguration,
     active_project_id: Option<String>,
     active_thread_id: Option<String>,
+    selection_revision: u64,
     projects: Vec<AgentProject>,
     threads: Vec<AgentThread>,
     project_aliases: Vec<Value>,
@@ -2440,6 +2453,7 @@ impl CoordinatorActor {
             configuration,
             active_project_id: None,
             active_thread_id: None,
+            selection_revision: 0,
             projects: persisted.projects,
             threads,
             project_aliases: persisted.project_aliases,
@@ -3388,10 +3402,14 @@ impl CoordinatorActor {
                 }
             }
         }
-        // `compose`, `send`, and `cancel-draft` always serialize on the global lane (matching Node's
-        // `THREAD_SCOPED_COMMAND_TYPES` in `src/shared/threadLanes.ts`), so a targeted `compose` and an
-        // atomic `send` or `cancel-draft` on the same thread never reorder past each other.
-        let lane = if matches!(unlaned, Some("compose" | "send" | "cancel-draft" | "create-owlet")) {
+        // `compose`, `send`, `cancel-draft`, `create-owlet`, `continue-agent`, and `fork-thread`
+        // serialize on the global lane (matching Node's `THREAD_SCOPED_COMMAND_TYPES` in
+        // `src/shared/threadLanes.ts`) so Stop and approvals on a running source thread are never
+        // blocked behind a start or fork.
+        let lane = if matches!(
+            unlaned,
+            Some("compose" | "send" | "cancel-draft" | "create-owlet" | "continue-agent" | "fork-thread")
+        ) {
             None
         } else {
             pending
@@ -3489,6 +3507,7 @@ impl CoordinatorActor {
                     .get("threadId")
                     .and_then(Value::as_str)
                     .map(ToString::to_string);
+                self.selection_revision = self.selection_revision.wrapping_add(1);
                 self.finish_sync_command(lane, &client, Ok(()), reply);
             }
             "rename-thread" => {
@@ -5156,6 +5175,7 @@ impl CoordinatorActor {
                 runtime_mode,
                 provider_mode,
                 native_session_started,
+                selection_revision,
                 started_from,
                 worktree,
                 working_directory,
@@ -5166,92 +5186,32 @@ impl CoordinatorActor {
                     self.held_worktree_folders.release(&folder);
                 }
                 match result {
-                Ok(fork_res) => {
-                    let now = now_iso();
-                    let mut extra = Map::new();
-                    extra.insert("startedFrom".into(), started_from);
-                    if let Some(hist_err) = fork_res.history_error {
-                        extra.insert("historyStatus".into(), Value::String("error".into()));
-                        extra.insert("historyError".into(), Value::String(hist_err));
-                    }
-                    let messages = fork_res.history_messages;
-                    if !messages.is_empty() {
-                        let events: Vec<ThreadEvent> = messages
-                            .iter()
-                            .map(|m| ThreadEvent::MessageAdded {
-                                at: m.created_at.clone(),
-                                message: m.clone(),
-                                redacted: None,
-                            })
-                            .collect();
-                        let _ = self.thread_store.append_events(&new_thread_id, &events);
-                    }
-                    let summary = summarize_thread(&messages, &[], "idle");
-                    let last_user_message_id = messages
-                        .iter()
-                        .rev()
-                        .find(|m| m.role == "user")
-                        .map(|m| m.id.clone());
-                    let thread = AgentThread {
-                        id: new_thread_id.clone(),
-                        project_id: project_id.clone(),
-                        provider_id: provider_id.clone(),
-                        title: title.clone(),
-                        title_source: Some("user".into()),
-                        kind: Some("project".into()),
-                        status: "idle".into(),
-                        model_id,
-                        reasoning_effort,
-                        speed: None,
-                        runtime_mode,
-                        provider_mode,
-                        native_session_started,
-                        created_at: now.clone(),
-                        updated_at: now.clone(),
-                        settled_at: None,
-                        workspace_settled_at: None,
-                        delegated_by: None,
-                        working_directory,
-                        last_user_message_id,
-                        last_turn: None,
-                        messages: Vec::new(),
-                        requests: Vec::new(),
-                        activities: Vec::new(),
-                        summary,
-                        worktree: Some(*worktree),
-                        extra,
-                    };
-                    self.thread_bindings
-                        .entry(new_thread_id.clone())
-                        .or_insert_with(|| ThreadBindingRecord {
-                            thread_id: new_thread_id.clone(),
-                            provider: provider_id,
-                            session_id: new_thread_id.clone(),
-                            project_id: project_id.clone(),
-                            created_at: now,
-                        });
-                    self.details.insert(
-                        new_thread_id.clone(),
-                        AgentThreadDetail {
-                            thread_id: new_thread_id.clone(),
-                            revision: 1,
-                            messages,
-                            activities: Vec::new(),
-                            earlier_available: None,
-                        },
-                    );
-                    self.threads.push(thread);
-                    self.active_thread_id = Some(new_thread_id.clone());
-                    self.active_project_id = Some(project_id);
-                    self.save_workspace();
-                    self.dirty_details.insert(new_thread_id);
-                    self.error = None;
-                    self.notice = format!("Opened {title}.");
-                }
-                Err((err, leftover_worktree)) => {
-                    if let Some(wt) = leftover_worktree {
+                    Ok(fork_res) => {
                         let now = now_iso();
-                        let wd = wt.path.clone();
+                        let mut extra = Map::new();
+                        extra.insert("startedFrom".into(), started_from);
+                        if let Some(hist_err) = fork_res.history_error {
+                            extra.insert("historyStatus".into(), Value::String("error".into()));
+                            extra.insert("historyError".into(), Value::String(hist_err));
+                        }
+                        let messages = fork_res.history_messages;
+                        if !messages.is_empty() {
+                            let events: Vec<ThreadEvent> = messages
+                                .iter()
+                                .map(|m| ThreadEvent::MessageAdded {
+                                    at: m.created_at.clone(),
+                                    message: m.clone(),
+                                    redacted: None,
+                                })
+                                .collect();
+                            let _ = self.thread_store.append_events(&new_thread_id, &events);
+                        }
+                        let summary = summarize_thread(&messages, &[], "idle");
+                        let last_user_message_id = messages
+                            .iter()
+                            .rev()
+                            .find(|m| m.role == "user")
+                            .map(|m| m.id.clone());
                         let thread = AgentThread {
                             id: new_thread_id.clone(),
                             project_id: project_id.clone(),
@@ -5265,21 +5225,21 @@ impl CoordinatorActor {
                             speed: None,
                             runtime_mode,
                             provider_mode,
-                            native_session_started: false,
+                            native_session_started,
                             created_at: now.clone(),
                             updated_at: now.clone(),
                             settled_at: None,
                             workspace_settled_at: None,
                             delegated_by: None,
-                            working_directory: wd,
-                            last_user_message_id: None,
+                            working_directory,
+                            last_user_message_id,
                             last_turn: None,
                             messages: Vec::new(),
                             requests: Vec::new(),
                             activities: Vec::new(),
-                            summary: summarize_thread(&[], &[], "idle"),
-                            worktree: Some(*wt),
-                            extra: Map::new(),
+                            summary,
+                            worktree: Some(*worktree),
+                            extra,
                         };
                         self.thread_bindings
                             .entry(new_thread_id.clone())
@@ -5287,7 +5247,7 @@ impl CoordinatorActor {
                                 thread_id: new_thread_id.clone(),
                                 provider: provider_id,
                                 session_id: new_thread_id.clone(),
-                                project_id,
+                                project_id: project_id.clone(),
                                 created_at: now,
                             });
                         self.details.insert(
@@ -5295,21 +5255,97 @@ impl CoordinatorActor {
                             AgentThreadDetail {
                                 thread_id: new_thread_id.clone(),
                                 revision: 1,
-                                messages: Vec::new(),
+                                messages,
                                 activities: Vec::new(),
                                 earlier_available: None,
                             },
                         );
                         self.threads.push(thread);
+                        // Guard async selection update with `selection_revision` (`control.ts:4985`)
+                        // so a slow fork never jumps away from a thread the user selected meanwhile.
+                        if selection_revision == self.selection_revision {
+                            self.active_thread_id = Some(new_thread_id.clone());
+                            self.active_project_id = Some(project_id);
+                            self.selection_revision = self.selection_revision.wrapping_add(1);
+                        }
                         self.save_workspace();
-                        self.command_refused(format!(
-                            "{err} Its new worktree couldn’t be removed, so it stays with an empty thread, “{title}”. Remove the thread’s folder or use the thread."
-                        ));
-                    } else {
-                        self.command_refused(err);
+                        self.dirty_details.insert(new_thread_id);
+                        self.notice = format!("Opened {title}.");
+                        let mut shell = self.build_shell(client.may_answer);
+                        if let Some(obj) = shell.as_object_mut() {
+                            obj.insert("error".into(), Value::Null);
+                        }
+                        return Ok(shell);
+                    }
+                    Err((err, leftover_worktree)) => {
+                        let refusal_words = if let Some(wt) = leftover_worktree {
+                            let now = now_iso();
+                            let wd = wt.path.clone();
+                            let thread = AgentThread {
+                                id: new_thread_id.clone(),
+                                project_id: project_id.clone(),
+                                provider_id: provider_id.clone(),
+                                title: title.clone(),
+                                title_source: Some("user".into()),
+                                kind: Some("project".into()),
+                                status: "idle".into(),
+                                model_id,
+                                reasoning_effort,
+                                speed: None,
+                                runtime_mode,
+                                provider_mode,
+                                native_session_started: false,
+                                created_at: now.clone(),
+                                updated_at: now.clone(),
+                                settled_at: None,
+                                workspace_settled_at: None,
+                                delegated_by: None,
+                                working_directory: wd,
+                                last_user_message_id: None,
+                                last_turn: None,
+                                messages: Vec::new(),
+                                requests: Vec::new(),
+                                activities: Vec::new(),
+                                summary: summarize_thread(&[], &[], "idle"),
+                                worktree: Some(*wt),
+                                extra: Map::new(),
+                            };
+                            self.thread_bindings
+                                .entry(new_thread_id.clone())
+                                .or_insert_with(|| ThreadBindingRecord {
+                                    thread_id: new_thread_id.clone(),
+                                    provider: provider_id,
+                                    session_id: new_thread_id.clone(),
+                                    project_id,
+                                    created_at: now,
+                                });
+                            self.details.insert(
+                                new_thread_id.clone(),
+                                AgentThreadDetail {
+                                    thread_id: new_thread_id.clone(),
+                                    revision: 1,
+                                    messages: Vec::new(),
+                                    activities: Vec::new(),
+                                    earlier_available: None,
+                                },
+                            );
+                            self.threads.push(thread);
+                            self.save_workspace();
+                            format!(
+                                "{err} Its new worktree couldn’t be removed, so it stays with an empty thread, “{title}”. Remove the thread’s folder or use the thread."
+                            )
+                        } else {
+                            err
+                        };
+                        // Start refusals answer in place on this reply alone (`control.ts:3925` `answersInPlace`),
+                        // never mutating shared `self.error` / `self.notice` for other clients.
+                        let mut shell = self.build_shell(client.may_answer);
+                        if let Some(obj) = shell.as_object_mut() {
+                            obj.insert("error".into(), Value::String(refusal_words));
+                        }
+                        return Ok(shell);
                     }
                 }
-            }
             }
         }
         Ok(self.build_shell(client.may_answer))
@@ -8675,70 +8711,57 @@ impl CoordinatorActor {
     }
 
     /// Resolves new-thread defaults matching `resolveNewThreadPermission` / `nearestRuntimeMode` /
-    /// `nearestReasoningEffort` (`src/shared/newThreadDefaults.ts` & `control.ts:4976-4978`),
+    /// `nearestReasoningEffort` (`src/shared/newThreadDefaults.ts:18-87` & `control.ts:3099-3116`),
     /// returning `(reasoning_effort, runtime_mode, provider_mode, needs_remote_grant)`.
     fn new_thread_defaults_for(&self, model: &AgentModel) -> (Option<String>, Option<String>, Option<String>, bool) {
         let configured_effort = self.configuration.new_thread_reasoning_effort.trim();
-        let reasoning_effort = match model.reasoning_efforts.as_deref().filter(|l| !l.is_empty()) {
-            Some(list) => {
-                if !configured_effort.is_empty() {
-                    if list.iter().any(|x| x == configured_effort) {
-                        Some(configured_effort.to_string())
-                    } else {
-                        const EFFORT_ORDER: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
-                        let wanted_idx = EFFORT_ORDER.iter().position(|&e| e == configured_effort);
-                        wanted_idx
-                            .and_then(|wi| {
-                                list.iter()
-                                    .filter_map(|e| {
-                                        EFFORT_ORDER
-                                            .iter()
-                                            .position(|&o| o == e.as_str())
-                                            .map(|idx| (idx.abs_diff(wi), idx > wi, e))
-                                    })
-                                    .min_by_key(|(dist, higher, _)| (*dist, *higher))
-                                    .map(|(_, _, e)| e.clone())
-                            })
-                            .or_else(|| model.default_reasoning_effort.clone())
-                    }
+        let reasoning_effort = if configured_effort.is_empty() {
+            None
+        } else {
+            let offered_all = model.reasoning_efforts.as_deref().unwrap_or(&[]);
+            if offered_all.is_empty() {
+                None
+            } else if offered_all.iter().any(|e| e == configured_effort) {
+                Some(configured_effort.to_string())
+            } else {
+                let reference_all = self
+                    .configuration
+                    .new_thread_model_id
+                    .trim()
+                    .strip_prefix("")
+                    .filter(|s| !s.is_empty())
+                    .and_then(|id| resolve_model(&self.models, id))
+                    .and_then(|m| m.reasoning_efforts.as_deref())
+                    .unwrap_or(offered_all);
+                // Ultracode is only chosen by name (ADR-0148): exclude from both lists unless desired is "ultracode".
+                let is_ultra = configured_effort == "ultracode";
+                let reference: Vec<&str> = reference_all
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|&e| is_ultra || e != "ultracode")
+                    .collect();
+                let offered: Vec<&str> = offered_all
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|&e| is_ultra || e != "ultracode")
+                    .collect();
+                if offered.is_empty() || reference.len() < 2 {
+                    None
                 } else {
-                    model.default_reasoning_effort.clone()
+                    reference.iter().position(|&e| e == configured_effort).map(|at| {
+                        let ratio = at as f64 / (reference.len() - 1) as f64;
+                        let idx = (ratio * (offered.len() - 1) as f64).round() as usize;
+                        offered[idx.min(offered.len() - 1)].to_string()
+                    })
                 }
             }
-            None => None,
         };
 
         let mut runtime_mode: Option<String> = None;
         let mut provider_mode: Option<String> = None;
         let mut needs_grant = false;
 
-        if let Some(modes) = model.runtime_modes.as_deref().filter(|l| !l.is_empty()) {
-            let configured = self
-                .configuration
-                .new_thread_runtime_mode
-                .as_deref()
-                .unwrap_or("approval-required");
-            const MODE_ORDER: &[&str] = &["approval-required", "auto-accept-edits", "auto", "full-access"];
-            let resolved = if modes.iter().any(|m| m == configured) {
-                Some(configured.to_string())
-            } else if let Some(wanted_idx) = MODE_ORDER.iter().position(|&m| m == configured) {
-                // Nearest mode at or below the configured permission level (never wider).
-                MODE_ORDER[..=wanted_idx]
-                    .iter()
-                    .rev()
-                    .find(|&&cand| modes.iter().any(|m| m == cand))
-                    .map(|&m| m.to_string())
-                    .or_else(|| modes.first().cloned())
-            } else {
-                modes.first().cloned()
-            };
-            if let Some(ref m) = resolved {
-                if m != "approval-required" {
-                    needs_grant = true;
-                }
-            }
-            runtime_mode = resolved;
-        } else if let Some(pmodes) = model.provider_modes.as_deref().filter(|l| !l.is_empty()) {
+        if let Some(pmodes) = model.provider_modes.as_deref().filter(|l| !l.is_empty()) {
             if let Some(entry) = pmodes.first() {
                 if let Some(id) = entry.get("id").and_then(Value::as_str) {
                     provider_mode = Some(id.to_string());
@@ -8746,6 +8769,37 @@ impl CoordinatorActor {
                         needs_grant = true;
                     }
                 }
+            }
+        } else if let Some(desired) = self.configuration.new_thread_runtime_mode.as_deref().filter(|s| !s.is_empty()) {
+            if let Some(modes) = model.runtime_modes.as_deref().filter(|l| !l.is_empty()) {
+                const MODE_ORDER: &[&str] = &["approval-required", "auto-accept-edits", "auto", "full-access"];
+                let resolved = if modes.iter().any(|m| m == desired) {
+                    Some(desired.to_string())
+                } else if let Some(desired_idx) = MODE_ORDER.iter().position(|&m| m == desired) {
+                    // Nearest mode at or below desired (safer), or else the least risky offered mode.
+                    let safer = MODE_ORDER[..=desired_idx]
+                        .iter()
+                        .rev()
+                        .find(|&&cand| modes.iter().any(|m| m == cand))
+                        .map(|&m| m.to_string());
+                    safer.or_else(|| {
+                        modes
+                            .iter()
+                            .min_by_key(|m| MODE_ORDER.iter().position(|&o| o == m.as_str()).unwrap_or(usize::MAX))
+                            .cloned()
+                    })
+                } else {
+                    modes
+                        .iter()
+                        .min_by_key(|m| MODE_ORDER.iter().position(|&o| o == m.as_str()).unwrap_or(usize::MAX))
+                        .cloned()
+                };
+                if let Some(ref m) = resolved {
+                    if m != "approval-required" {
+                        needs_grant = true;
+                    }
+                }
+                runtime_mode = resolved;
             }
         }
         (reasoning_effort, runtime_mode, provider_mode, needs_grant)
@@ -8769,24 +8823,23 @@ impl CoordinatorActor {
                 reply,
             );
         };
-        self.error = None;
         let Some(source) = self.threads.iter().find(|t| t.id == parsed.thread_id).cloned() else {
-            return self.refuse_sync_command(
+            return self.finish_sync_with_refusal(
                 lane,
                 &client,
-                "Select an available thread first.".into(),
+                Ok(Some("Select an available thread first.".into())),
                 reply,
             );
         };
         if !self.host_connected() {
-            return self.refuse_sync_command(lane, &client, NO_PROVIDER_ON_HOST.into(), reply);
+            return self.finish_sync_with_refusal(lane, &client, Ok(Some(NO_PROVIDER_ON_HOST.into())), reply);
         }
         let chosen_model_id = parsed.model_id.as_deref().unwrap_or(&source.model_id);
         let Some(model) = resolve_model(&self.models, chosen_model_id).cloned() else {
-            return self.refuse_sync_command(
+            return self.finish_sync_with_refusal(
                 lane,
                 &client,
-                "That model or account is unavailable. Choose a ready model; Sotto will not switch your account. Nothing was made.".into(),
+                Ok(Some("That model or account is unavailable. Choose a ready model; Sotto will not switch your account. Nothing was made.".into())),
                 reply,
             );
         };
@@ -8795,38 +8848,38 @@ impl CoordinatorActor {
             .get(&model.provider_id)
             .is_some_and(|s| s.connection == "connected");
         if !provider_connected || !model.ready {
-            return self.refuse_sync_command(
+            return self.finish_sync_with_refusal(
                 lane,
                 &client,
-                "That model or account is unavailable. Choose a ready model; Sotto will not switch your account. Nothing was made.".into(),
+                Ok(Some("That model or account is unavailable. Choose a ready model; Sotto will not switch your account. Nothing was made.".into())),
                 reply,
             );
         }
         if self.threads.iter().any(|t| t.id == parsed.new_thread_id) {
-            return self.refuse_sync_command(
+            return self.finish_sync_with_refusal(
                 lane,
                 &client,
-                "This thread already exists. Select it instead of creating it again.".into(),
+                Ok(Some("This thread already exists. Select it instead of creating it again.".into())),
                 reply,
             );
         }
         let (reasoning_effort, runtime_mode, provider_mode, needs_grant) = self.new_thread_defaults_for(&model);
         if !client.may_answer && needs_grant {
-            return self.refuse_sync_command(lane, &client, REMOTE_PERMISSION_DENIED.into(), reply);
+            return self.finish_sync_with_refusal(lane, &client, Ok(Some(REMOTE_PERMISSION_DENIED.into())), reply);
         }
         if matches!(source.kind.as_deref(), Some("watcher" | "watcher-history" | "personal"))
             || source.extra.get("councilJudge") == Some(&Value::Bool(true))
             || source.provider_id.is_empty()
         {
-            return self.refuse_sync_command(
+            return self.finish_sync_with_refusal(
                 lane,
                 &client,
-                "This thread’s agents can’t be continued as threads. Nothing was made.".into(),
+                Ok(Some("This thread’s agents can’t be continued as threads. Nothing was made.".into())),
                 reply,
             );
         }
         let Some(project) = self.projects.iter().find(|p| p.id == source.project_id).cloned() else {
-            return self.refuse_sync_command(lane, &client, "Unknown project.".into(), reply);
+            return self.finish_sync_with_refusal(lane, &client, Ok(Some("Unknown project.".into())), reply);
         };
         let trimmed_base = parsed
             .base_branch
@@ -8834,7 +8887,7 @@ impl CoordinatorActor {
             .filter(|s| !s.is_empty());
         if let Some(ref base) = trimmed_base {
             if !crate::ops::is_valid_git_base_ref(base) {
-                return self.refuse_sync_command(lane, &client, "Invalid base branch name.".into(), reply);
+                return self.finish_sync_with_refusal(lane, &client, Ok(Some("Invalid base branch name.".into())), reply);
             }
         }
         // Matching `workspace.ts:710`: Codex source without `handover: true` routes to Codex native fork
@@ -8842,15 +8895,16 @@ impl CoordinatorActor {
         let native_fork = !parsed.handover && source.provider_id == "codex";
         let adapter = native_fork.then(|| self.providers.get(&source.provider_id).cloned()).flatten();
         if native_fork && adapter.is_none() {
-            return self.refuse_sync_command(
+            return self.finish_sync_with_refusal(
                 lane,
                 &client,
-                format!("{} has no fork of its own, so nothing was made.", provider_label(&source.provider_id)),
+                Ok(Some(format!("{} has no fork of its own, so nothing was made.", provider_label(&source.provider_id)))),
                 reply,
             );
         }
         let data_dir = self.data_directory.clone();
         let self_tx = self.self_tx.clone();
+        let selection_revision = self.selection_revision;
         let source_own_worktree = source
             .worktree
             .as_ref()
@@ -8869,7 +8923,11 @@ impl CoordinatorActor {
                 let source_provider = source.provider_id.clone();
                 let agent_id = agent_id.clone();
                 move || -> Result<(String, Value), String> {
-                    let store = SubagentStore::open(&data_dir.join("subagents.sqlite"))
+                    let db_path = data_dir.join("subagents.sqlite");
+                    if !db_path.exists() {
+                        return Err("Sotto no longer lists this agent, so nothing was made. Open Agents again and choose it.".into());
+                    }
+                    let store = SubagentStore::open_read_only(&db_path)
                         .map_err(|_| "Agent history is unavailable. Restore access to local storage and restart Sotto.".to_string())?;
                     let row = store
                         .row(&source_id, &agent_id)
@@ -8948,6 +9006,7 @@ impl CoordinatorActor {
                             runtime_mode,
                             provider_mode,
                             native_session_started: false,
+                            selection_revision,
                             started_from: Value::Null,
                             worktree: Box::new(shared_worktree(&project.path)),
                             working_directory: None,
@@ -8964,6 +9023,7 @@ impl CoordinatorActor {
                 self_tx,
                 lane,
                 client,
+                selection_revision,
                 data_dir,
                 project,
                 source,
@@ -9003,17 +9063,16 @@ impl CoordinatorActor {
                 reply,
             );
         };
-        self.error = None;
         let Some(source) = self.threads.iter().find(|t| t.id == parsed.thread_id).cloned() else {
-            return self.refuse_sync_command(
+            return self.finish_sync_with_refusal(
                 lane,
                 &client,
-                "Select an available thread first.".into(),
+                Ok(Some("Select an available thread first.".into())),
                 reply,
             );
         };
         if !self.host_connected() {
-            return self.refuse_sync_command(lane, &client, NO_PROVIDER_ON_HOST.into(), reply);
+            return self.finish_sync_with_refusal(lane, &client, Ok(Some(NO_PROVIDER_ON_HOST.into())), reply);
         }
         let native_fork = crate::thread_starts::is_native_fork_provider(&source.provider_id);
         let chosen_model_id = if native_fork {
@@ -9022,10 +9081,10 @@ impl CoordinatorActor {
             &source.model_id
         };
         let Some(model) = resolve_model(&self.models, chosen_model_id).cloned() else {
-            return self.refuse_sync_command(
+            return self.finish_sync_with_refusal(
                 lane,
                 &client,
-                "That model or account is unavailable. Choose a ready model; Sotto will not switch your account. Nothing was made.".into(),
+                Ok(Some("That model or account is unavailable. Choose a ready model; Sotto will not switch your account. Nothing was made.".into())),
                 reply,
             );
         };
@@ -9034,49 +9093,49 @@ impl CoordinatorActor {
             .get(&model.provider_id)
             .is_some_and(|s| s.connection == "connected");
         if !provider_connected || !model.ready || model.provider_id != source.provider_id {
-            return self.refuse_sync_command(
+            return self.finish_sync_with_refusal(
                 lane,
                 &client,
-                "That model or account is unavailable. Choose a ready model; Sotto will not switch your account. Nothing was made.".into(),
+                Ok(Some("That model or account is unavailable. Choose a ready model; Sotto will not switch your account. Nothing was made.".into())),
                 reply,
             );
         }
         if self.threads.iter().any(|t| t.id == parsed.new_thread_id) {
-            return self.refuse_sync_command(
+            return self.finish_sync_with_refusal(
                 lane,
                 &client,
-                "This thread already exists. Select it instead of creating it again.".into(),
+                Ok(Some("This thread already exists. Select it instead of creating it again.".into())),
                 reply,
             );
         }
         let (reasoning_effort, runtime_mode, provider_mode, needs_grant) = self.new_thread_defaults_for(&model);
         if !client.may_answer && needs_grant {
-            return self.refuse_sync_command(lane, &client, REMOTE_PERMISSION_DENIED.into(), reply);
+            return self.finish_sync_with_refusal(lane, &client, Ok(Some(REMOTE_PERMISSION_DENIED.into())), reply);
         }
         if matches!(source.kind.as_deref(), Some("watcher" | "watcher-history" | "personal"))
             || source.extra.get("councilJudge") == Some(&Value::Bool(true))
             || source.provider_id.is_empty()
         {
-            return self.refuse_sync_command(
+            return self.finish_sync_with_refusal(
                 lane,
                 &client,
-                "This thread can’t be forked. Nothing was made.".into(),
+                Ok(Some("This thread can’t be forked. Nothing was made.".into())),
                 reply,
             );
         }
         if source.status == "running" {
-            return self.refuse_sync_command(lane, &client, crate::thread_starts::FORK_TURN_RUNNING.into(), reply);
+            return self.finish_sync_with_refusal(lane, &client, Ok(Some(crate::thread_starts::FORK_TURN_RUNNING.into())), reply);
         }
         if native_fork && source.provider_id == "claude" && parsed.working_copy.as_deref() == Some("independent") {
-            return self.refuse_sync_command(
+            return self.finish_sync_with_refusal(
                 lane,
                 &client,
-                "A Claude Code fork starts in its thread’s own folder, so it can’t start in another, and nothing was made. Fork into the same folder.".into(),
+                Ok(Some("A Claude Code fork starts in its thread’s own folder, so it can’t start in another, and nothing was made. Fork into the same folder.".into())),
                 reply,
             );
         }
         let Some(project) = self.projects.iter().find(|p| p.id == source.project_id).cloned() else {
-            return self.refuse_sync_command(lane, &client, "Unknown project.".into(), reply);
+            return self.finish_sync_with_refusal(lane, &client, Ok(Some("Unknown project.".into())), reply);
         };
         let trimmed_base = parsed
             .base_branch
@@ -9084,20 +9143,21 @@ impl CoordinatorActor {
             .filter(|s| !s.is_empty());
         if let Some(ref base) = trimmed_base {
             if !crate::ops::is_valid_git_base_ref(base) {
-                return self.refuse_sync_command(lane, &client, "Invalid base branch name.".into(), reply);
+                return self.finish_sync_with_refusal(lane, &client, Ok(Some("Invalid base branch name.".into())), reply);
             }
         }
         let adapter = native_fork.then(|| self.providers.get(&source.provider_id).cloned()).flatten();
         if native_fork && adapter.is_none() {
-            return self.refuse_sync_command(
+            return self.finish_sync_with_refusal(
                 lane,
                 &client,
-                format!("{} has no fork of its own, so nothing was made.", provider_label(&source.provider_id)),
+                Ok(Some(format!("{} has no fork of its own, so nothing was made.", provider_label(&source.provider_id)))),
                 reply,
             );
         }
         let data_dir = self.data_directory.clone();
         let self_tx = self.self_tx.clone();
+        let selection_revision = self.selection_revision;
         let detail = self.details.get(&source.id);
         let fallback_messages = detail.map(|d| d.messages.clone()).unwrap_or_default();
         let fallback_activities_len = detail.map_or(0, |d| d.activities.len());
@@ -9120,7 +9180,7 @@ impl CoordinatorActor {
                 let source_provider = source.provider_id.clone();
                 let message_id = message_id.clone();
                 move || -> Result<Value, String> {
-                    let store = ThreadStore::open(&data_dir.join("threads.sqlite")).ok();
+                    let store = ThreadStore::open_read_only(&data_dir.join("threads.sqlite")).ok();
                     let target_msg = store
                         .as_ref()
                         .and_then(|s| s.read_message_by_id(&source_id, &message_id).ok().flatten())
@@ -9195,6 +9255,7 @@ impl CoordinatorActor {
                             runtime_mode,
                             provider_mode,
                             native_session_started: false,
+                            selection_revision,
                             started_from: Value::Null,
                             worktree: Box::new(shared_worktree(&project.path)),
                             working_directory: None,
@@ -9211,6 +9272,7 @@ impl CoordinatorActor {
                 self_tx,
                 lane,
                 client,
+                selection_revision,
                 data_dir,
                 project,
                 source,
@@ -10726,11 +10788,8 @@ impl CoordinatorActor {
                         status: "running".into(),
                         message_id: after_message_id.or(flushed_id),
                     });
-                    if let Some(detail) = self.details.get(&thread_id) {
-                        thread.summary =
-                            summarize_thread(&detail.messages, &detail.activities, &thread.status);
-                    }
                 }
+                self.refresh_thread_summary(&thread_id);
                 self.shell_dirty = true;
             }
             ProviderEvent::MessageAdded { thread_id, message } => {
@@ -10953,11 +11012,8 @@ impl CoordinatorActor {
                 turn.status = status.to_string();
             }
             thread.updated_at = now;
-            if let Some(detail) = self.details.get(thread_id) {
-                thread.summary =
-                    summarize_thread(&detail.messages, &detail.activities, &thread.status);
-            }
         }
+        self.refresh_thread_summary(thread_id);
         self.shell_dirty = true;
         // Saved as it ends, so a host stopped before its next save does not start again with the turn still running.
         self.save_workspace();
@@ -16275,6 +16331,7 @@ mod tests {
             name: &'static str,
             model_id: String,
             sent_texts: Arc<std::sync::Mutex<Vec<String>>>,
+            events_tx: Arc<std::sync::Mutex<Option<mpsc::UnboundedSender<ProviderEvent>>>>,
         }
         impl ProviderAdapter for RecordingAdapter {
             fn id(&self) -> &str { self.id }
@@ -16314,7 +16371,8 @@ mod tests {
                     supports_images: Some(true),
                 }]
             }
-            fn connect(&self, _events: mpsc::UnboundedSender<ProviderEvent>) -> BoxFuture<'_, Result<(), String>> {
+            fn connect(&self, events: mpsc::UnboundedSender<ProviderEvent>) -> BoxFuture<'_, Result<(), String>> {
+                *self.events_tx.lock().unwrap() = Some(events);
                 Box::pin(async { Ok(()) })
             }
             fn disconnect(&self) -> BoxFuture<'_, Result<(), String>> { Box::pin(async { Ok(()) }) }
@@ -16345,15 +16403,17 @@ mod tests {
         let grok_model = public_provider_entity_id("grok", "model", "grok-4");
         let claude_sent = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let grok_sent = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let claude_events = Arc::new(std::sync::Mutex::new(None));
+        let grok_events = Arc::new(std::sync::Mutex::new(None));
 
         let mut providers: BTreeMap<String, Arc<dyn ProviderAdapter>> = BTreeMap::new();
         providers.insert(
             "claude".into(),
-            Arc::new(RecordingAdapter { id: "claude", name: "Claude Code", model_id: claude_model.clone(), sent_texts: Arc::clone(&claude_sent) }),
+            Arc::new(RecordingAdapter { id: "claude", name: "Claude Code", model_id: claude_model.clone(), sent_texts: Arc::clone(&claude_sent), events_tx: Arc::clone(&claude_events) }),
         );
         providers.insert(
             "grok".into(),
-            Arc::new(RecordingAdapter { id: "grok", name: "Grok Build", model_id: grok_model.clone(), sent_texts: Arc::clone(&grok_sent) }),
+            Arc::new(RecordingAdapter { id: "grok", name: "Grok Build", model_id: grok_model.clone(), sent_texts: Arc::clone(&grok_sent), events_tx: Arc::clone(&grok_events) }),
         );
 
         let coord = CoordinatorHandle::spawn(dir.path().to_path_buf(), "host-ts".into(), true, providers).unwrap();
@@ -16390,18 +16450,21 @@ mod tests {
             conn.execute("INSERT INTO subagent_assignments (thread_id, agent_id, assignment_id, sequence, value, fingerprint, observed_at) VALUES (?1, 'ag-done', 'asg-1', 1, ?2, 'f1', '2026-11-28T00:00:00Z')", rusqlite::params![src_claude, asg_done]).unwrap();
         }
 
-        // Running & unknown agents refuse with exact Node sentences.
+        // Running & unknown agents refuse in place (L7: shared shell error stays null for other clients).
         let r_run = coord
             .run_command(client.clone(), obj(json!({ "type": "continue-agent", "threadId": src_claude, "agentId": "ag-run", "newThreadId": "22222222-2222-4222-8222-222222222201" })))
             .await
             .unwrap();
         assert_eq!(r_run["error"].as_str(), Some(crate::thread_starts::AGENT_STILL_WORKING));
+        let other_shell = coord.shell(true).await.unwrap();
+        assert_eq!(other_shell["error"], Value::Null, "refused continue-agent must not pollute global error banner");
 
         let r_unk = coord
             .run_command(client.clone(), obj(json!({ "type": "continue-agent", "threadId": src_claude, "agentId": "ag-unk", "newThreadId": "22222222-2222-4222-8222-222222222202" })))
             .await
             .unwrap();
         assert_eq!(r_unk["error"].as_str(), Some(crate::thread_starts::AGENT_NOT_SEEN_FINISHING));
+        assert_eq!(coord.shell(true).await.unwrap()["error"], Value::Null);
 
         // Completed Claude agent starts via thin handover.
         let cont_tid = "22222222-2222-4222-8222-222222222203";
@@ -16442,6 +16505,26 @@ mod tests {
         let split_ho = detail.messages[0].handover.as_ref().expect("split handover on outbound detail");
         assert_eq!(split_ho["provider"], "claude");
         assert!(split_ho["text"].as_str().unwrap().contains("Auth diff looks clean"));
+
+        // L1: TurnStarted and TurnCompleted must preserve the handover-split summary (`lastUser` stays user's words).
+        {
+            let tx = claude_events.lock().unwrap().clone().expect("claude events tx");
+            let _ = tx.send(ProviderEvent::TurnStarted {
+                thread_id: cont_tid.into(),
+                turn_id: "turn-1".into(),
+                after_message_id: None,
+                activity: json!({ "id": "turn-1", "kind": "turn", "status": "running", "title": "Turn" }),
+            });
+            let _ = tx.send(ProviderEvent::TurnCompleted {
+                thread_id: cont_tid.into(),
+                turn_id: "turn-1".into(),
+                status: "completed".into(),
+            });
+        }
+        // Round-trip a shell read so the actor drains both ProviderEvents before checking summary.
+        let after_turn_shell = coord.shell(true).await.unwrap();
+        let after_thread = after_turn_shell["host"]["threads"].as_array().unwrap().iter().find(|t| t["id"] == cont_tid).unwrap();
+        assert_eq!(after_thread["summary"]["lastUser"]["text"].as_str(), Some("Please double-check tokens"));
 
         // 2. Non-native provider (`grok`) `fork-thread` uses reply handover up to the chosen assistant reply.
         let src_grok = "11111111-1111-4111-8111-111111111102";
@@ -16677,6 +16760,245 @@ mod tests {
             .unwrap();
         assert_eq!(fail_shell["error"].as_str(), Some(crate::thread_starts::FORK_SOURCE_MISSING));
         assert!(fail_shell["host"]["threads"].as_array().unwrap().iter().all(|t| t["id"] != fail_tid));
+        // L7: refused async fork keeps global shell error clean for other clients.
+        assert_eq!(coord.shell(true).await.unwrap()["error"], Value::Null);
+
+        coord.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn thread_starts_global_lane_selection_guard_unconfirmed_wording_and_defaults() {
+        use tokio::sync::Notify;
+
+        struct GatedCodexAdapter {
+            default_model: String,
+            target_model: String,
+            fork_entered: Arc<Notify>,
+            release_fork: Arc<Notify>,
+            return_unconfirmed: Arc<std::sync::atomic::AtomicBool>,
+            interrupted: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl ProviderAdapter for GatedCodexAdapter {
+            fn id(&self) -> &str { "codex" }
+            fn name(&self) -> &str { "Codex" }
+            fn status(&self) -> AgentProviderStatus {
+                AgentProviderStatus {
+                    id: "codex".into(),
+                    name: "Codex".into(),
+                    connection: "connected".into(),
+                    version: "0.162.1".into(),
+                    capabilities: AgentCapabilities {
+                        projects: true,
+                        threads: true,
+                        submit: true,
+                        reconcile: true,
+                        observe: true,
+                        interrupt: true,
+                        message_origin: true,
+                        permissions: true,
+                        questions: true,
+                        ..Default::default()
+                    },
+                    error: None,
+                }
+            }
+            fn models(&self) -> Vec<AgentModel> {
+                vec![
+                    AgentModel {
+                        id: self.default_model.clone(),
+                        name: "Default".into(),
+                        provider: "Codex".into(),
+                        provider_id: "codex".into(),
+                        ready: true,
+                        default_reasoning_effort: Some("medium".into()),
+                        reasoning_efforts: Some(vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()]),
+                        runtime_modes: Some(vec!["approval-required".into(), "full-access".into()]),
+                        provider_modes: None,
+                        supports_images: Some(true),
+                    },
+                    AgentModel {
+                        id: self.target_model.clone(),
+                        name: "Target".into(),
+                        provider: "Codex".into(),
+                        provider_id: "codex".into(),
+                        ready: true,
+                        default_reasoning_effort: Some("light".into()),
+                        reasoning_efforts: Some(vec!["light".into(), "deep".into(), "ultracode".into()]),
+                        runtime_modes: Some(vec!["approval-required".into(), "auto-accept-edits".into()]),
+                        provider_modes: None,
+                        supports_images: Some(true),
+                    },
+                ]
+            }
+            fn connect(&self, _: mpsc::UnboundedSender<ProviderEvent>) -> BoxFuture<'_, Result<(), String>> { Box::pin(async { Ok(()) }) }
+            fn disconnect(&self) -> BoxFuture<'_, Result<(), String>> { Box::pin(async { Ok(()) }) }
+            fn create_thread(&self, _: String, _: String, _: Option<String>, _: Option<String>, _: Option<String>) -> BoxFuture<'_, Result<(), String>> { Box::pin(async { Ok(()) }) }
+            fn send_message(&self, req: SendMessageRequest) -> BoxFuture<'_, Result<SendMessageAck, String>> {
+                Box::pin(async move {
+                    Ok(SendMessageAck { message_id: req.message_id, turn_id: "t-1".into(), status: "accepted".into(), provider_latency_ms: 1 })
+                })
+            }
+            fn answer_request(&self, _: AnswerRequestInput) -> BoxFuture<'_, Result<(), String>> { Box::pin(async { Ok(()) }) }
+            fn interrupt(&self, _: String) -> BoxFuture<'_, Result<(), String>> {
+                self.interrupted.store(true, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+            fn compact(&self, _: String) -> BoxFuture<'_, Result<(), String>> { Box::pin(async { Ok(()) }) }
+            fn fork_thread(&self, _req: ThreadForkRequest) -> BoxFuture<'_, Result<ThreadForkResult, String>> {
+                let entered = Arc::clone(&self.fork_entered);
+                let release = Arc::clone(&self.release_fork);
+                let unconfirmed = self.return_unconfirmed.load(std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    Ok(ThreadForkResult {
+                        accepted: !unconfirmed,
+                        history_messages: Vec::new(),
+                        history_error: None,
+                    })
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let proj_dir = dir.path().join("proj");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let default_model = public_provider_entity_id("codex", "model", "gpt-default");
+        let target_model = public_provider_entity_id("codex", "model", "gpt-target");
+        let fork_entered = Arc::new(Notify::new());
+        let release_fork = Arc::new(Notify::new());
+        let return_unconfirmed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let interrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let mut providers: BTreeMap<String, Arc<dyn ProviderAdapter>> = BTreeMap::new();
+        providers.insert(
+            "codex".into(),
+            Arc::new(GatedCodexAdapter {
+                default_model: default_model.clone(),
+                target_model: target_model.clone(),
+                fork_entered: Arc::clone(&fork_entered),
+                release_fork: Arc::clone(&release_fork),
+                return_unconfirmed: Arc::clone(&return_unconfirmed),
+                interrupted: Arc::clone(&interrupted),
+            }),
+        );
+
+        let coord = CoordinatorHandle::spawn(dir.path().to_path_buf(), "host-gates".into(), true, providers).unwrap();
+        let client = ClientContext { client_id: "desktop-1".into(), user: "Zach".into(), may_answer: true };
+        let obj = |v: Value| v.as_object().unwrap().clone();
+
+        let _ = coord.run_command(client.clone(), obj(json!({ "type": "connect", "provider": "codex" }))).await.unwrap();
+        // N4: configure default model & positional effort ("high" = index 2/3 -> maps onto ["light", "deep"] => "deep", skipping "ultracode").
+        let _ = coord
+            .run_command(
+                client.clone(),
+                obj(json!({
+                    "type": "configure",
+                    "patch": {
+                        "newThreadModelId": default_model,
+                        "newThreadReasoningEffort": "high"
+                    }
+                })),
+            )
+            .await
+            .unwrap();
+
+        let p_shell = coord
+            .run_command(client.clone(), obj(json!({ "type": "create-project", "title": "Repo", "path": proj_dir.to_string_lossy(), "useExisting": true })))
+            .await
+            .unwrap();
+        let project_id = p_shell["host"]["projects"][0]["id"].as_str().unwrap().to_string();
+        let src_tid = "11111111-1111-4111-8111-111111111401";
+        let other_tid = "11111111-1111-4111-8111-111111111402";
+        let _ = coord
+            .run_command(client.clone(), obj(json!({ "type": "create-thread", "projectId": project_id, "title": "Origin", "modelId": default_model, "threadId": src_tid })))
+            .await
+            .unwrap();
+        let _ = coord
+            .run_command(client.clone(), obj(json!({ "type": "create-thread", "projectId": project_id, "title": "Other", "modelId": default_model, "threadId": other_tid })))
+            .await
+            .unwrap();
+        {
+            let store = ThreadStore::open(&dir.path().join("threads.sqlite")).unwrap();
+            let reply = StoredMessage {
+                id: "r-1".into(),
+                role: "assistant".into(),
+                text: "Done".into(),
+                created_at: "2026-11-28T10:00:00Z".into(),
+                command_id: None,
+                turn_message_id: None,
+                attachments: None,
+                watcher_own_change: None,
+                watcher_observed_changes: None,
+                provider_error: None,
+                handover: None,
+            };
+            store.append_event(src_tid, &ThreadEvent::MessageAdded { at: reply.created_at.clone(), message: reply, redacted: None }).unwrap();
+        }
+
+        // L2 + N1 + N4: Start an async fork in the background; while it's held in flight:
+        //  - L2: `interrupt` on `src_tid` runs immediately on `src_tid`'s lane (not blocked by global lane).
+        //  - N1: `select-thread` to `other_tid` bumps `selection_revision`, so when fork finishes `activeThreadId` stays `other_tid`.
+        //  - N4: forked thread on `target_model` resolves effort `"deep"` (positional mapping) and leaves `runtimeMode` unset.
+        let fork_tid = "22222222-2222-4222-8222-222222222401";
+        let fork_fut = {
+            let coord = coord.clone();
+            let client = client.clone();
+            let target_model = target_model.clone();
+            tokio::spawn(async move {
+                coord
+                    .run_command(
+                        client,
+                        json!({ "type": "fork-thread", "threadId": src_tid, "messageId": "r-1", "newThreadId": fork_tid, "modelId": target_model })
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                    )
+                    .await
+                    .unwrap()
+            })
+        };
+        fork_entered.notified().await;
+
+        let int_shell = tokio::time::timeout(
+            Duration::from_secs(2),
+            coord.run_command(client.clone(), obj(json!({ "type": "interrupt", "threadId": src_tid }))),
+        )
+        .await
+        .expect("L2: interrupt on source thread must not block behind fork-thread")
+        .unwrap();
+        assert_eq!(int_shell["error"], Value::Null);
+        assert!(interrupted.load(std::sync::atomic::Ordering::SeqCst));
+
+        // N1: select `other_tid` while fork is in flight.
+        let _ = coord
+            .run_command(client.clone(), obj(json!({ "type": "select-thread", "threadId": other_tid })))
+            .await
+            .unwrap();
+        release_fork.notify_one();
+
+        let fork_shell = fork_fut.await.unwrap();
+        assert_eq!(fork_shell["error"], Value::Null, "{fork_shell}");
+        assert_eq!(fork_shell["activeThreadId"].as_str(), Some(other_tid), "N1: must not hijack selection after user switched threads");
+        let forked = fork_shell["host"]["threads"].as_array().unwrap().iter().find(|t| t["id"] == fork_tid).unwrap();
+        assert_eq!(forked["reasoningEffort"].as_str(), Some("deep"), "N4: positional mapping should land on 'deep', not 'ultracode'");
+        assert!(forked.get("runtimeMode").is_none() || forked["runtimeMode"].is_null(), "N4: unconfigured runtimeMode stays unset");
+
+        // N3 + L7: unconfirmed fork returns exact Node wording privately without polluting shared shell error.
+        return_unconfirmed.store(true, std::sync::atomic::Ordering::SeqCst);
+        release_fork.notify_one();
+        let unconfirmed_shell = coord
+            .run_command(
+                client.clone(),
+                obj(json!({ "type": "fork-thread", "threadId": src_tid, "messageId": "r-1", "newThreadId": "22222222-2222-4222-8222-222222222402" })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            unconfirmed_shell["error"].as_str(),
+            Some("Codex did not confirm the copy, so Sotto made no thread for it. It may have kept one, which Sotto leaves alone. Nothing in “Origin” changed. Try again.")
+        );
+        assert_eq!(coord.shell(true).await.unwrap()["error"], Value::Null, "L7: unconfirmed fork refusal must stay private");
 
         coord.shutdown().await;
     }

@@ -607,13 +607,16 @@ impl ClaudeSharedState {
                             .get("message")
                             .and_then(|m| m.get("id"))
                             .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
                             .map(ToString::to_string)
                             .unwrap_or_else(|| Uuid::new_v4().to_string());
+                        // Use Claude's API `message.id` as the message ID (matching `claude.ts:1089-1091`)
+                        // so "Fork from here" matches `.jsonl` transcript frames.
                         self.streaming_assistant.lock().unwrap().insert(
                             sotto_tid.to_string(),
                             ActiveAssistantStream {
-                                api_id,
-                                sotto_msg_id: Uuid::new_v4().to_string(),
+                                api_id: api_id.clone(),
+                                sotto_msg_id: api_id,
                                 text: String::new(),
                                 added: false,
                             },
@@ -631,9 +634,10 @@ impl ClaudeSharedState {
                             }
                             let mut map = self.streaming_assistant.lock().unwrap();
                             let stream = map.entry(sotto_tid.to_string()).or_insert_with(|| {
+                                let fallback_id = Uuid::new_v4().to_string();
                                 ActiveAssistantStream {
-                                    api_id: Uuid::new_v4().to_string(),
-                                    sotto_msg_id: Uuid::new_v4().to_string(),
+                                    api_id: fallback_id.clone(),
+                                    sotto_msg_id: fallback_id,
                                     text: String::new(),
                                     added: false,
                                 }
@@ -715,7 +719,16 @@ impl ClaudeSharedState {
                 };
                 let (msg_id, was_added) = match existing {
                     Some(s) => (s.sotto_msg_id, s.added),
-                    None => (Uuid::new_v4().to_string(), false),
+                    None => {
+                        let id = if !api_id.is_empty() {
+                            api_id
+                        } else if let Some(uuid) = frame.get("uuid").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                            uuid.to_string()
+                        } else {
+                            Uuid::new_v4().to_string()
+                        };
+                        (id, false)
+                    }
                 };
                 let msg = StoredMessage {
                     id: msg_id,
@@ -1454,7 +1467,7 @@ impl ProviderAdapter for ClaudeAdapter {
             if source.extra.get("kind").and_then(Value::as_str) == Some("personal") {
                 return Err("That Claude thread is unavailable.".into());
             }
-            if source.extra.get("rollbackPending") == Some(&Value::Bool(true)) {
+            if source.extra.get("rollbackPending").is_some_and(|v| !v.is_null() && v != &Value::Bool(false)) {
                 return Err("Claude rollback is unconfirmed. Review its native sessions before forking; nothing was made.".into());
             }
             if !req.cwd.is_empty() && !source.cwd.is_empty() && !same_claude_folder(&req.cwd, &source.cwd) {
@@ -2156,5 +2169,149 @@ mod tests {
         assert!(!normal_mem_off);
         assert!(!normal_args.iter().any(|a| a == "--settings"));
         assert!(!normal_args.iter().any(|a| a == "--append-system-prompt"));
+    }
+
+    #[tokio::test]
+    async fn claude_live_reply_keeps_api_message_id_for_fork_and_refuses_object_rollback_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude_home = dir.path().join("claude-home");
+        let project_cwd = dir.path().join("project");
+        std::fs::create_dir_all(&project_cwd).unwrap();
+        let cwd_str = project_cwd.to_string_lossy().into_owned();
+
+        let mut cfg = ClaudeAdapterConfig::native(dir.path().to_path_buf());
+        cfg.claude_home = Some(claude_home.clone());
+        let adapter = ClaudeAdapter::new(cfg);
+
+        // Mark adapter connected and capture emitted ProviderEvents.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        *adapter.shared.events_tx.lock().unwrap() = Some(tx);
+        adapter.shared.status.lock().unwrap().connection = "connected".into();
+
+        // Seed a source Claude thread record.
+        let src_tid = "11111111-1111-4111-8111-111111111201";
+        let src_sid = "sess-live-fork-1";
+        adapter.shared.records.lock().unwrap().insert(
+            src_tid.into(),
+            ClaudeThreadRecord {
+                session_id: src_sid.into(),
+                cwd: cwd_str.clone(),
+                model_id: Some("claude-sonnet-4-6".into()),
+                reasoning_effort: None,
+                runtime_mode: Some("approval-required".into()),
+                started: true,
+                extra: Map::new(),
+            },
+        );
+
+        // L3: live stream_event (`message_start` with API `message.id`) + `assistant` frame preserve `msg_01LiveReply`.
+        adapter.shared.handle_stream_frame(
+            src_tid,
+            "stream_event",
+            &json!({
+                "type": "stream_event",
+                "event": { "type": "message_start", "message": { "id": "msg_01LiveReply" } }
+            }),
+        );
+        adapter.shared.handle_stream_frame(
+            src_tid,
+            "stream_event",
+            &json!({
+                "type": "stream_event",
+                "event": { "type": "content_block_delta", "delta": { "type": "text_delta", "text": "Hello " } }
+            }),
+        );
+        adapter.shared.handle_stream_frame(
+            src_tid,
+            "assistant",
+            &json!({
+                "type": "assistant",
+                "uuid": "line-uuid-1",
+                "timestamp": "2026-11-28T10:00:00Z",
+                "message": { "id": "msg_01LiveReply", "role": "assistant", "content": [{ "type": "text", "text": "Hello world" }] }
+            }),
+        );
+
+        let mut emitted_ids = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                ProviderEvent::MessageAdded { message, .. } | ProviderEvent::MessageReplaced { message, .. } => {
+                    emitted_ids.push(message.id);
+                }
+                _ => {}
+            }
+        }
+        assert!(emitted_ids.iter().all(|id| id == "msg_01LiveReply"), "emitted ids: {emitted_ids:?}");
+
+        // Write matching `.jsonl` transcript with that exact API `message.id` and fork at it.
+        let src_path = crate::providers::claude_history::claude_transcript_path(&claude_home, &cwd_str, src_sid);
+        std::fs::create_dir_all(src_path.parent().unwrap()).unwrap();
+        let transcript = [
+            json!({ "type": "user", "uuid": "u-1", "sessionId": src_sid, "isSidechain": false, "timestamp": "2026-11-28T09:59:59Z", "message": { "role": "user", "content": "Hi" } }),
+            json!({ "type": "assistant", "uuid": "line-uuid-1", "sessionId": src_sid, "isSidechain": false, "timestamp": "2026-11-28T10:00:00Z", "message": { "id": "msg_01LiveReply", "role": "assistant", "content": [{ "type": "text", "text": "Hello world" }] } }),
+        ]
+        .iter()
+        .map(|v| serde_json::to_string(v).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n";
+        std::fs::write(&src_path, transcript).unwrap();
+
+        let forked = adapter
+            .fork_thread(crate::provider::ThreadForkRequest {
+                thread_id: "22222222-2222-4222-8222-222222222201".into(),
+                source_thread_id: src_tid.into(),
+                record_seed: crate::provider::ThreadRecordSeed {
+                    project_id: "proj-1".into(),
+                    title: "Fork of Live".into(),
+                    created_at: "2026-11-28T10:01:00Z".into(),
+                },
+                cwd: cwd_str.clone(),
+                model_id: public_provider_entity_id("claude", "model", "claude-sonnet-4-6"),
+                reasoning_effort: None,
+                runtime_mode: Some("approval-required".into()),
+                agent_id: None,
+                message_id: Some("msg_01LiveReply".into()),
+            })
+            .await
+            .expect("fork at live Claude API message.id must succeed");
+        assert!(forked.accepted);
+        assert_eq!(forked.history_messages.len(), 2);
+
+        // L6: Node stores `rollbackPending` as an object `{ sourceSessionId, sourceDigest }`; fork must refuse it.
+        adapter
+            .shared
+            .records
+            .lock()
+            .unwrap()
+            .get_mut(src_tid)
+            .unwrap()
+            .extra
+            .insert(
+                "rollbackPending".into(),
+                json!({ "sourceSessionId": src_sid, "sourceDigest": "deadbeef" }),
+            );
+        let err = adapter
+            .fork_thread(crate::provider::ThreadForkRequest {
+                thread_id: "22222222-2222-4222-8222-222222222202".into(),
+                source_thread_id: src_tid.into(),
+                record_seed: crate::provider::ThreadRecordSeed {
+                    project_id: "proj-1".into(),
+                    title: "Blocked Fork".into(),
+                    created_at: "2026-11-28T10:02:00Z".into(),
+                },
+                cwd: cwd_str,
+                model_id: public_provider_entity_id("claude", "model", "claude-sonnet-4-6"),
+                reasoning_effort: None,
+                runtime_mode: Some("approval-required".into()),
+                agent_id: None,
+                message_id: Some("msg_01LiveReply".into()),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            "Claude rollback is unconfirmed. Review its native sessions before forking; nothing was made."
+        );
     }
 }

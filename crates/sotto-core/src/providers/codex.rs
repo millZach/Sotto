@@ -386,13 +386,131 @@ struct CodexSharedState {
     streaming_items: Mutex<HashMap<String, (String, String, bool)>>,
     /// Request ID (`rpc:<serverId>:<rawId>`) -> inbound request awaiting user answer.
     pending_requests: Mutex<HashMap<String, InboundCodexRequest>>,
-    /// (Sotto thread ID, message ID) -> native Codex turn ID observed in this session (for `fork_thread`).
-    message_turns: Mutex<HashMap<(String, String), String>>,
+    /// Sotto thread ID -> bounded FIFO of `(message_id, native_turn_id)` observed in this session (for `fork_thread`).
+    message_turns: Mutex<HashMap<String, std::collections::VecDeque<(String, String)>>>,
     /// (Sotto thread ID, native Codex turn ID) pairs that have reached a terminal status.
     terminal_turns: Mutex<std::collections::HashSet<(String, String)>>,
 }
 
+const MAX_CODEX_MESSAGE_TURNS_PER_THREAD: usize = 256;
+
 impl CodexSharedState {
+    fn record_message_turn(&self, thread_id: &str, msg_id: &str, turn_id: &str) {
+        if msg_id.is_empty() || turn_id.is_empty() {
+            return;
+        }
+        let mut map = self.message_turns.lock().unwrap();
+        let queue = map.entry(thread_id.to_string()).or_default();
+        if let Some(existing) = queue.iter_mut().find(|(m, _)| m == msg_id) {
+            existing.1 = turn_id.to_string();
+            return;
+        }
+        if queue.len() >= MAX_CODEX_MESSAGE_TURNS_PER_THREAD {
+            queue.pop_front();
+        }
+        queue.push_back((msg_id.to_string(), turn_id.to_string()));
+    }
+
+    fn lookup_message_turn(&self, thread_id: &str, msg_id: &str) -> Option<String> {
+        self.message_turns
+            .lock()
+            .unwrap()
+            .get(thread_id)
+            .and_then(|q| q.iter().rev().find(|(m, _)| m == msg_id).map(|(_, t)| t.clone()))
+    }
+
+    /// Persists `(msg_id, native_item_id) -> turn_id` into `codex-threads.json`'s `messageIdentities`
+    /// matching Node's `codexTurnIdentitySchema` (`src/main/agents/providers/codex/codexMessageIdentity.ts:5-11`)
+    /// so both Rust forks after host restart and Node cross-engine rollbacks (ADR-0214) read it cleanly.
+    fn record_message_identities(
+        &self,
+        thread_id: &str,
+        entries: &[(&str, &str, &str, &str, &str, &str)],
+    ) {
+        use sha2::{Digest, Sha256};
+        if entries.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        {
+            let mut records = self.records.lock().unwrap();
+            let Some(rec) = records.get_mut(thread_id) else {
+                return;
+            };
+            let arr = rec
+                .extra
+                .entry("messageIdentities".to_string())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if !arr.is_array() {
+                *arr = Value::Array(Vec::new());
+            }
+            let Some(list) = arr.as_array_mut() else {
+                return;
+            };
+            for &(turn_id, msg_id, native_id, role, text, created_at) in entries {
+                if turn_id.is_empty() || msg_id.is_empty() {
+                    continue;
+                }
+                let role_norm = if role == "user" { "user" } else { "assistant" };
+                let turn_entry = if let Some(found) = list
+                    .iter_mut()
+                    .find(|item| item.get("turnId").and_then(Value::as_str) == Some(turn_id))
+                {
+                    found
+                } else {
+                    list.push(json!({
+                        "turnId": turn_id,
+                        "ordered": true,
+                        "sealed": false,
+                        "messages": [],
+                    }));
+                    list.last_mut().unwrap()
+                };
+                let msgs = turn_entry
+                    .as_object_mut()
+                    .and_then(|o| o.get_mut("messages"))
+                    .and_then(Value::as_array_mut);
+                if let Some(msgs) = msgs {
+                    if let Some(existing) = msgs
+                        .iter_mut()
+                        .find(|m| m.get("id").and_then(Value::as_str) == Some(msg_id))
+                    {
+                        if !native_id.is_empty() {
+                            if let Some(nids) = existing
+                                .as_object_mut()
+                                .and_then(|o| o.get_mut("nativeIds"))
+                                .and_then(Value::as_array_mut)
+                            {
+                                if !nids.iter().any(|v| v.as_str() == Some(native_id)) {
+                                    nids.push(Value::String(native_id.to_string()));
+                                    changed = true;
+                                }
+                            }
+                        }
+                    } else {
+                        let native_ids: Vec<Value> = if native_id.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![Value::String(native_id.to_string())]
+                        };
+                        let text_digest = format!("{:x}", Sha256::digest(text.as_bytes()));
+                        msgs.push(json!({
+                            "id": msg_id,
+                            "nativeIds": native_ids,
+                            "role": role_norm,
+                            "digest": text_digest,
+                            "createdAt": created_at,
+                            "complete": true,
+                        }));
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.save_records();
+        }
+    }
     /// The turn a prompt's answer names becomes the thread's active turn, unless it has already ended.
     fn turn_acknowledged(&self, thread_id: &str, turn_id: &str) {
         if self.ended_turns.lock().unwrap().get(thread_id).map(String::as_str) == Some(turn_id) {
@@ -525,10 +643,7 @@ impl CodexSharedState {
                         let initial = item.get("text").and_then(Value::as_str).unwrap_or("");
                         let msg_id = Uuid::new_v4().to_string();
                         if let Some(turn_id) = params.get("turnId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                            self.message_turns
-                                .lock()
-                                .unwrap()
-                                .insert((sotto_tid.clone(), msg_id.clone()), turn_id.to_string());
+                            self.record_message_turn(&sotto_tid, &msg_id, turn_id);
                         }
                         let added = !initial.is_empty();
                         self.streaming_items.lock().unwrap().insert(
@@ -650,17 +765,19 @@ impl CodexSharedState {
                             Some((id, _, added)) => (id, added),
                             None => (Uuid::new_v4().to_string(), false),
                         };
+                        let created_at = now_iso();
                         if let Some(turn_id) = params.get("turnId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                            self.message_turns
-                                .lock()
-                                .unwrap()
-                                .insert((sotto_tid.clone(), msg_id.clone()), turn_id.to_string());
+                            self.record_message_turn(&sotto_tid, &msg_id, turn_id);
+                            self.record_message_identities(
+                                &sotto_tid,
+                                &[(turn_id, &msg_id, item_id, "assistant", final_text, &created_at)],
+                            );
                         }
                         let msg = StoredMessage {
                             id: msg_id,
                             role: "assistant".into(),
                             text: final_text.to_string(),
-                            created_at: now_iso(),
+                            created_at,
                             command_id: None,
                             turn_message_id: None,
                             attachments: None,
@@ -914,7 +1031,7 @@ impl ProviderAdapter for CodexAdapter {
         crate::providers::forget_thread_record(&self.shared.data_directory.join(CODEX_THREADS_FILE), thread_id);
         drop(records);
         self.shared.native_to_sotto.lock().unwrap().retain(|_, sotto| sotto != thread_id);
-        self.shared.message_turns.lock().unwrap().retain(|(tid, _), _| tid != thread_id);
+        self.shared.message_turns.lock().unwrap().remove(thread_id);
         self.shared.terminal_turns.lock().unwrap().retain(|(tid, _)| tid != thread_id);
     }
 
@@ -1575,18 +1692,9 @@ impl ProviderAdapter for CodexAdapter {
             };
 
             if let Some(ref agent_id) = req.agent_id {
-                let mut child = source
-                    .extra
-                    .get("agentThreads")
-                    .and_then(Value::as_object)
-                    .and_then(|m| m.get(agent_id))
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string);
-                if child.is_none() {
-                    if let Some(turns) = read_source_turns().await {
-                        child = find_codex_agent_thread(&turns, agent_id);
-                    }
-                }
+                let child = read_source_turns()
+                    .await
+                    .and_then(|turns| find_codex_agent_thread(&turns, agent_id));
                 let Some(child_id) = child else {
                     return Err(crate::thread_starts::AGENT_FORK_GONE.into());
                 };
@@ -1614,16 +1722,19 @@ impl ProviderAdapter for CodexAdapter {
                             has_msg.then(|| tid.to_string())
                         })
                     });
-                let from_live = self
-                    .shared
-                    .message_turns
-                    .lock()
-                    .unwrap()
-                    .get(&(req.source_thread_id.clone(), message_id.clone()))
-                    .cloned();
+                let from_live = self.shared.lookup_message_turn(&req.source_thread_id, message_id);
                 let mut resolved_turn = from_identities.or(from_live);
                 let mut turn_is_terminal_from_read = false;
-                if resolved_turn.is_none() {
+                let needs_turn_read = match &resolved_turn {
+                    None => true,
+                    Some(tid) => !self
+                        .shared
+                        .terminal_turns
+                        .lock()
+                        .unwrap()
+                        .contains(&(req.source_thread_id.clone(), tid.clone())),
+                };
+                if needs_turn_read {
                     if let Some(turns) = read_source_turns().await {
                         for turn in &turns {
                             let Some(tid) = turn.get("id").and_then(Value::as_str) else {
@@ -1638,15 +1749,14 @@ impl ProviderAdapter for CodexAdapter {
                                     .unwrap()
                                     .insert((req.source_thread_id.clone(), tid.to_string()));
                             }
+                            if resolved_turn.as_deref() == Some(tid) {
+                                turn_is_terminal_from_read = is_done;
+                            }
                             if let Some(items) = turn.get("items").and_then(Value::as_array) {
                                 for item in items {
                                     if let Some(item_id) = item.get("id").and_then(Value::as_str) {
-                                        self.shared
-                                            .message_turns
-                                            .lock()
-                                            .unwrap()
-                                            .insert((req.source_thread_id.clone(), item_id.to_string()), tid.to_string());
-                                        if item_id == message_id.as_str() {
+                                        self.shared.record_message_turn(&req.source_thread_id, item_id, tid);
+                                        if resolved_turn.is_none() && item_id == message_id.as_str() {
                                             resolved_turn = Some(tid.to_string());
                                             turn_is_terminal_from_read = is_done;
                                         }
@@ -1675,8 +1785,7 @@ impl ProviderAdapter for CodexAdapter {
                         .terminal_turns
                         .lock()
                         .unwrap()
-                        .contains(&(req.source_thread_id.clone(), turn_id.clone()))
-                    || source.extra.get("messageIdentities").is_some();
+                        .contains(&(req.source_thread_id.clone(), turn_id.clone()));
                 if is_active || !is_terminal {
                     return Err("That turn is still running, so nothing was made. Fork from it once it finishes.".into());
                 }
@@ -1780,18 +1889,34 @@ impl ProviderAdapter for CodexAdapter {
                 .insert(native_id.clone(), req.thread_id.clone());
             self.shared.save_records();
 
-            // Read back the forked copy's turns (`codex.ts:1934-1939`) and record message->turn mappings
-            // so a subsequent fork of this fork can locate any copied reply.
+            // Read back the forked copy's turns (`codex.ts:1934-1939`) and persist message->turn mappings
+            // in `messageIdentities` so a subsequent fork of this fork survives host restarts.
             let (history_messages, history_error) = match read_codex_fork_history(&proc, &native_id, self.config.request_timeout_ms).await {
                 Ok((msgs, turn_links)) => {
                     {
-                        let mut mt = self.shared.message_turns.lock().unwrap();
                         let mut tt = self.shared.terminal_turns.lock().unwrap();
-                        for (msg_id, turn_id) in turn_links {
-                            mt.insert((req.thread_id.clone(), msg_id), turn_id.clone());
-                            tt.insert((req.thread_id.clone(), turn_id));
+                        for (msg_id, turn_id) in &turn_links {
+                            self.shared.record_message_turn(&req.thread_id, msg_id, turn_id);
+                            tt.insert((req.thread_id.clone(), turn_id.clone()));
                         }
                     }
+                    let msg_by_id: HashMap<&str, &StoredMessage> =
+                        msgs.iter().map(|m| (m.id.as_str(), m)).collect();
+                    let idents: Vec<(&str, &str, &str, &str, &str, &str)> = turn_links
+                        .iter()
+                        .filter_map(|(msg_id, turn_id)| {
+                            let m = msg_by_id.get(msg_id.as_str())?;
+                            Some((
+                                turn_id.as_str(),
+                                msg_id.as_str(),
+                                msg_id.as_str(),
+                                m.role.as_str(),
+                                m.text.as_str(),
+                                m.created_at.as_str(),
+                            ))
+                        })
+                        .collect();
+                    self.shared.record_message_identities(&req.thread_id, &idents);
                     (msgs, None)
                 }
                 Err(_) => (
@@ -1808,7 +1933,17 @@ impl ProviderAdapter for CodexAdapter {
     }
 }
 
+/// Matches Node's `agentId` (`src/main/agents/providers/codex/codexActivity.ts:98-100`):
+/// `codex-agent-${sha256(JSON.stringify([nativeId]))}`.
+pub(crate) fn codex_agent_id(native_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let encoded = serde_json::to_string(&[native_id]).unwrap_or_default();
+    let digest = Sha256::digest(encoded.as_bytes());
+    format!("codex-agent-{digest:x}")
+}
+
 fn find_codex_agent_thread(turns: &[Value], agent_id: &str) -> Option<String> {
+    let matches_agent = |native: &str| native == agent_id || codex_agent_id(native) == agent_id;
     for turn in turns.iter().rev() {
         let Some(items) = turn.get("items").and_then(Value::as_array) else {
             continue;
@@ -1816,23 +1951,18 @@ fn find_codex_agent_thread(turns: &[Value], agent_id: &str) -> Option<String> {
         for item in items.iter().rev() {
             let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
             if item_type == "collabAgentToolCall" {
-                let item_id = item.get("id").and_then(Value::as_str);
-                let receivers: Vec<&str> = item
-                    .get("receiverThreadIds")
-                    .and_then(Value::as_array)
-                    .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-                    .unwrap_or_default();
-                if receivers.contains(&agent_id) {
-                    return Some(agent_id.to_string());
-                }
-                if item_id == Some(agent_id) {
-                    if let Some(first) = receivers.first() {
-                        return Some((*first).to_string());
+                if let Some(receivers) = item.get("receiverThreadIds").and_then(Value::as_array) {
+                    for native in receivers.iter().filter_map(Value::as_str) {
+                        if matches_agent(native) {
+                            return Some(native.to_string());
+                        }
                     }
                 }
                 if let Some(states) = item.get("agentsStates").and_then(Value::as_object) {
-                    if states.contains_key(agent_id) {
-                        return Some(agent_id.to_string());
+                    for native in states.keys() {
+                        if matches_agent(native) {
+                            return Some(native.clone());
+                        }
                     }
                 }
             }
@@ -2547,5 +2677,99 @@ mod tests {
         );
         assert!(start_normal["config"].get("features.memories").is_none());
         assert!(start_normal.get("developerInstructions").is_none());
+    }
+
+    #[test]
+    fn codex_persists_message_identities_bounds_cache_and_resolves_hashed_agent_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = CodexSharedState::new(dir.path().to_path_buf());
+        let sotto_tid = "11111111-1111-4111-8111-111111111301";
+        let native_tid = "codex-native-1";
+        shared.records.lock().unwrap().insert(
+            sotto_tid.into(),
+            CodexThreadRecord {
+                codex_thread_id: native_tid.into(),
+                cwd: "/tmp/proj".into(),
+                model_id: Some("gpt-5-codex".into()),
+                reasoning_effort: Some("medium".into()),
+                runtime_mode: Some("approval-required".into()),
+                extra: Map::new(),
+            },
+        );
+        shared.native_to_sotto.lock().unwrap().insert(native_tid.into(), sotto_tid.into());
+
+        // L4: `item/completed` persists `messageIdentities` so a reloaded state after host restart still has the turn mapping.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        *shared.events_tx.lock().unwrap() = Some(tx);
+        shared.handle_notification(
+            "item/started",
+            json!({
+                "threadId": native_tid,
+                "turnId": "turn-42",
+                "item": { "type": "agentMessage", "id": "item-42", "text": "Part 1" }
+            }),
+        );
+        shared.handle_notification(
+            "item/completed",
+            json!({
+                "threadId": native_tid,
+                "turnId": "turn-42",
+                "item": { "type": "agentMessage", "id": "item-42", "text": "Part 1 done" }
+            }),
+        );
+        let mut emitted_msg_id = None;
+        while let Ok(ev) = rx.try_recv() {
+            if let ProviderEvent::MessageAdded { message, .. } | ProviderEvent::MessageReplaced { message, .. } = ev {
+                emitted_msg_id = Some(message.id);
+            }
+        }
+        let msg_id = emitted_msg_id.expect("emitted assistant message id");
+
+        let reloaded = CodexSharedState::new(dir.path().to_path_buf());
+        let rec = reloaded.records.lock().unwrap().get(sotto_tid).cloned().expect("reloaded record");
+        let idents = rec.extra.get("messageIdentities").and_then(Value::as_array).expect("persisted messageIdentities");
+        assert_eq!(idents.len(), 1);
+        assert_eq!(idents[0]["turnId"], "turn-42");
+        assert_eq!(idents[0]["ordered"], true);
+        assert_eq!(idents[0]["sealed"], false);
+        assert_eq!(idents[0]["messages"][0]["id"], msg_id);
+        assert_eq!(idents[0]["messages"][0]["nativeIds"][0], "item-42");
+        assert_eq!(idents[0]["messages"][0]["role"], "assistant");
+        assert_eq!(idents[0]["messages"][0]["complete"], true);
+        assert_eq!(idents[0]["messages"][0]["digest"].as_str().map(str::len), Some(64));
+        assert!(idents[0]["messages"][0]["createdAt"].as_str().is_some_and(|s| !s.is_empty()));
+
+        // N5: `message_turns` stays bounded at `MAX_CODEX_MESSAGE_TURNS_PER_THREAD` per thread.
+        for i in 0..(MAX_CODEX_MESSAGE_TURNS_PER_THREAD + 25) {
+            shared.record_message_turn(sotto_tid, &format!("m-{i}"), &format!("t-{i}"));
+        }
+        {
+            let map = shared.message_turns.lock().unwrap();
+            assert_eq!(map.get(sotto_tid).unwrap().len(), MAX_CODEX_MESSAGE_TURNS_PER_THREAD);
+        }
+        assert!(shared.lookup_message_turn(sotto_tid, "m-0").is_none());
+        assert_eq!(
+            shared.lookup_message_turn(sotto_tid, &format!("m-{}", MAX_CODEX_MESSAGE_TURNS_PER_THREAD + 24)).as_deref(),
+            Some(format!("t-{}", MAX_CODEX_MESSAGE_TURNS_PER_THREAD + 24).as_str())
+        );
+
+        // L5: `find_codex_agent_thread` matches Node's hashed `codex-agent-<sha256(JSON.stringify([native]))>` ids.
+        let hashed_receiver = codex_agent_id("child-thread-alpha");
+        let hashed_state = codex_agent_id("child-thread-beta");
+        assert!(hashed_receiver.starts_with("codex-agent-"));
+        assert_eq!(hashed_receiver.len(), "codex-agent-".len() + 64);
+        let turns = vec![json!({
+            "id": "turn-1",
+            "status": "completed",
+            "items": [{
+                "type": "collabAgentToolCall",
+                "id": "call-1",
+                "receiverThreadIds": ["child-thread-alpha"],
+                "agentsStates": { "child-thread-beta": { "status": "completed" } }
+            }]
+        })];
+        assert_eq!(find_codex_agent_thread(&turns, &hashed_receiver).as_deref(), Some("child-thread-alpha"));
+        assert_eq!(find_codex_agent_thread(&turns, &hashed_state).as_deref(), Some("child-thread-beta"));
+        assert!(find_codex_agent_thread(&turns, "codex-agent-missing").is_none());
     }
 }
