@@ -409,6 +409,7 @@ impl OpenCodeSharedState {
                             watcher_own_change: None,
                             watcher_observed_changes: None,
                             provider_error: None,
+                            handover: None,
                         },
                     });
                 } else {
@@ -445,6 +446,7 @@ impl OpenCodeSharedState {
                     watcher_own_change: None,
                     watcher_observed_changes: None,
                     provider_error: None,
+                    handover: None,
                 };
                 if was_added {
                     self.emit(ProviderEvent::MessageReplaced {

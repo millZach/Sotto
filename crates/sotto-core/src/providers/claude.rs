@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::provider::{
     AnswerRequestInput, BoxFuture, ProviderAdapter, ProviderEvent, SendMessageAck,
-    SendMessageRequest,
+    SendMessageRequest, ThreadForkRequest, ThreadForkResult,
 };
 use crate::stores::StoredMessage;
 use crate::workspace::{
@@ -657,6 +657,7 @@ impl ClaudeSharedState {
                                         watcher_own_change: None,
                                         watcher_observed_changes: None,
                                         provider_error: None,
+                                        handover: None,
                                     },
                                 });
                             } else {
@@ -727,6 +728,7 @@ impl ClaudeSharedState {
                     watcher_own_change: None,
                     watcher_observed_changes: None,
                     provider_error: None,
+                    handover: None,
                 };
                 if was_added {
                     self.emit(ProviderEvent::MessageReplaced {
@@ -1424,6 +1426,149 @@ impl ProviderAdapter for ClaudeAdapter {
             }
         })
     }
+
+    /// Native Claude Code reply fork (`claude.ts:1073-1119`, #1028): copies the source `.jsonl`
+    /// session transcript up to `message_id` into a fresh session in the same folder, binds the
+    /// new Sotto thread to it, and reads its transcript back.
+    fn fork_thread(&self, req: ThreadForkRequest) -> BoxFuture<'_, Result<ThreadForkResult, String>> {
+        Box::pin(async move {
+            if self.shared.status.lock().unwrap().connection != "connected" {
+                return Err("Connect Claude Code before continuing.".into());
+            }
+            if self.shared.records.lock().unwrap().contains_key(&req.thread_id) {
+                return Ok(ThreadForkResult {
+                    accepted: true,
+                    history_messages: Vec::new(),
+                    history_error: None,
+                });
+            }
+            if req.agent_id.is_some() || req.message_id.is_none() {
+                return Err("Claude Code keeps an agent’s working history inside its own session, so it can’t be forked, and nothing was made.".into());
+            }
+            let Some(source) = self.shared.records.lock().unwrap().get(&req.source_thread_id).cloned() else {
+                return Err("That Claude thread is unavailable.".into());
+            };
+            if source.extra.get("councilJudge") == Some(&Value::Bool(true)) {
+                return Err("A Climb judge cannot be forked.".into());
+            }
+            if source.extra.get("kind").and_then(Value::as_str) == Some("personal") {
+                return Err("That Claude thread is unavailable.".into());
+            }
+            if source.extra.get("rollbackPending") == Some(&Value::Bool(true)) {
+                return Err("Claude rollback is unconfirmed. Review its native sessions before forking; nothing was made.".into());
+            }
+            if !req.cwd.is_empty() && !source.cwd.is_empty() && !same_claude_folder(&req.cwd, &source.cwd) {
+                return Err("A Claude Code fork starts in its thread’s own folder, so it can’t start in another, and nothing was made. Fork into the same folder.".into());
+            }
+            if self.shared.active_turns.lock().unwrap().contains_key(&req.source_thread_id)
+                || self
+                    .shared
+                    .pending_requests
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .any(|r| r.sotto_thread_id == req.source_thread_id)
+            {
+                return Err(crate::thread_starts::FORK_TURN_RUNNING.into());
+            }
+
+            let claude_home = self.config.claude_home.clone().unwrap_or_else(default_claude_home);
+            let source_cwd = if source.cwd.is_empty() { req.cwd.clone() } else { source.cwd.clone() };
+            let source_session_id = source.session_id.clone();
+            let new_session_id = Uuid::new_v4().to_string();
+            let reply_id = req.message_id.clone();
+
+            let forked_path = tokio::task::spawn_blocking({
+                let home = claude_home.clone();
+                let cwd = source_cwd.clone();
+                let target_sid = new_session_id.clone();
+                move || {
+                    crate::providers::claude_history::fork_claude_session(
+                        &home,
+                        &cwd,
+                        &source_session_id,
+                        &target_sid,
+                        reply_id.as_deref(),
+                    )
+                }
+            })
+            .await
+            .map_err(|_| "Claude Code fork did not finish, so nothing was made.".to_string())??;
+
+            let raw_model = raw_claude_model(&req.model_id);
+            let fields = crate::providers::node_record_fields(
+                &self.shared.data_directory.join(CLAUDE_THREADS_FILE),
+                &req.thread_id,
+                &req.record_seed,
+                &[],
+            );
+            let record = crate::providers::with_node_fields(
+                ClaudeThreadRecord {
+                    session_id: new_session_id,
+                    cwd: source_cwd,
+                    model_id: Some(raw_model),
+                    reasoning_effort: req.reasoning_effort,
+                    runtime_mode: req.runtime_mode,
+                    started: true,
+                    extra: Map::new(),
+                },
+                fields,
+            );
+            self.shared.records.lock().unwrap().insert(req.thread_id.clone(), record);
+            self.shared.save_records();
+
+            let read_res = tokio::task::spawn_blocking(move || {
+                crate::providers::claude_history::read_claude_session_transcript(&forked_path)
+            })
+            .await
+            .map_err(|_| "read failed".to_string())
+            .and_then(|r| r);
+            let (history_messages, history_error) = match read_res {
+                Ok(parsed) => (
+                    parsed
+                        .into_iter()
+                        .map(|m| StoredMessage {
+                            id: m.id,
+                            role: m.role,
+                            text: m.text,
+                            created_at: if m.created_at.is_empty() { now_iso() } else { m.created_at },
+                            command_id: None,
+                            turn_message_id: None,
+                            attachments: None,
+                            watcher_own_change: None,
+                            watcher_observed_changes: None,
+                            provider_error: None,
+                            handover: None,
+                        })
+                        .collect(),
+                    None,
+                ),
+                Err(_) => (
+                    Vec::new(),
+                    Some("Claude Code made the copy, but its history could not be read yet. Refresh this thread to read it.".into()),
+                ),
+            };
+            Ok(ThreadForkResult {
+                accepted: true,
+                history_messages,
+                history_error,
+            })
+        })
+    }
+}
+
+fn same_claude_folder(a: &str, b: &str) -> bool {
+    let norm = |p: &str| {
+        let canonical = fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
+        let text = canonical.to_string_lossy().into_owned();
+        let trimmed = text.strip_prefix(r"\\?\").unwrap_or(&text);
+        if cfg!(windows) {
+            trimmed.replace('/', "\\").trim_end_matches('\\').to_lowercase()
+        } else {
+            trimmed.trim_end_matches('/').to_string()
+        }
+    };
+    norm(a) == norm(b)
 }
 
 #[allow(clippy::too_many_arguments)]

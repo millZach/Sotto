@@ -161,8 +161,38 @@ pub fn read_claude_session_transcript(path: &Path) -> Result<Vec<ClaudeTranscrip
     Ok(messages)
 }
 
-/// Durably forks a Claude Code `.jsonl` session transcript up to an optional `up_to_uuid`,
-/// rewriting `sessionId` and re-linking `parentUuid` chains into a fresh session file.
+/// Resolves the `.jsonl` transcript file path for an existing Claude Code session,
+/// matching `claude_session_exists` for both short and >200-char project directory names.
+pub fn resolve_claude_transcript_path(claude_home: &Path, cwd: &str, session_id: &str) -> Option<PathBuf> {
+    let folder: String = cwd
+        .encode_utf16()
+        .map(|unit| match char::from_u32(u32::from(unit)) {
+            Some(c) if c.is_ascii_alphanumeric() => c,
+            _ => '-',
+        })
+        .collect();
+    let projects = claude_home.join("projects");
+    let file = format!("{session_id}.jsonl");
+    if folder.len() <= 200 {
+        let candidate = projects.join(&folder).join(&file);
+        return candidate.is_file().then_some(candidate);
+    }
+    let prefix = format!("{}-", &folder[..200]);
+    std::fs::read_dir(&projects).into_iter().flatten().flatten().find_map(|entry| {
+        if entry.file_name().to_str().is_some_and(|name| name.starts_with(&prefix)) {
+            let candidate = entry.path().join(&file);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
+    })
+}
+
+/// Durably forks a Claude Code `.jsonl` session transcript up to an optional `up_to_reply_id`,
+/// matching `ClaudeHistory.fork` (`src/main/agents/providers/claude/claude.ts:1091`):
+/// selects the LAST matching `assistant` frame (so multi-block thinking+text replies stay whole),
+/// rewrites `sessionId` into a fresh session file in the same project directory, and writes atomically.
 pub fn fork_claude_session(
     claude_home: &Path,
     cwd: &str,
@@ -170,24 +200,49 @@ pub fn fork_claude_session(
     target_session_id: &str,
     up_to_uuid: Option<&str>,
 ) -> Result<PathBuf, String> {
-    let source_path = claude_transcript_path(claude_home, cwd, source_session_id);
+    let source_path = resolve_claude_transcript_path(claude_home, cwd, source_session_id)
+        .unwrap_or_else(|| claude_transcript_path(claude_home, cwd, source_session_id));
     if !source_path.exists() {
-        return Err("Source Claude session transcript does not exist.".into());
+        return Err("Claude Code doesn’t have that reply in this thread any more, so nothing was made. Refresh the thread and try again.".into());
     }
-    let content =
-        fs::read_to_string(&source_path).map_err(|e| format!("Could not read transcript: {e}"))?;
+    let content = fs::read_to_string(&source_path)
+        .map_err(|_| "Claude Code’s conversation could not be read, so nothing was made.".to_string())?;
 
-    let mut out_lines: Vec<String> = Vec::new();
-    let mut found_cutoff = up_to_uuid.is_none();
-
+    let mut frames: Vec<Value> = Vec::new();
     for line in content.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(mut frame) = serde_json::from_str::<Value>(trimmed) else {
+        let Ok(frame) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
+        frames.push(frame);
+    }
+
+    let cutoff_index = if let Some(needle) = up_to_uuid {
+        // Match the LAST matching assistant frame (`claude.ts:1091`): match `message.id` when it is a
+        // string, falling back to `uuid` only when `message.id` is absent.
+        let last_assistant = frames.iter().rposition(|frame| {
+            frame.get("type").and_then(Value::as_str) == Some("assistant")
+                && match frame.get("message").and_then(|m| m.get("id")).and_then(Value::as_str) {
+                    Some(msg_id) => msg_id == needle,
+                    None => frame.get("uuid").and_then(Value::as_str) == Some(needle),
+                }
+        });
+        let Some(idx) = last_assistant else {
+            return Err("Claude Code doesn’t have that reply in this thread any more, so nothing was made. Refresh the thread and try again.".into());
+        };
+        idx
+    } else if frames.is_empty() {
+        return Err("Source Claude session transcript is empty.".into());
+    } else {
+        frames.len() - 1
+    };
+
+    let mut uuid_remap: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut out_lines: Vec<String> = Vec::with_capacity(cutoff_index + 1);
+    for mut frame in frames.into_iter().take(cutoff_index + 1) {
         if let Some(obj) = frame.as_object_mut() {
             obj.insert(
                 "sessionId".into(),
@@ -199,39 +254,45 @@ pub fn fork_claude_session(
                     Value::String(target_session_id.to_string()),
                 );
             }
+            if let Some(old_parent) = obj.get("parentUuid").and_then(Value::as_str).map(ToString::to_string) {
+                if let Some(mapped) = uuid_remap.get(&old_parent) {
+                    obj.insert("parentUuid".into(), Value::String(mapped.clone()));
+                }
+            }
+            if let Some(old_uuid) = obj.get("uuid").and_then(Value::as_str).map(ToString::to_string) {
+                let fresh = uuid_remap
+                    .entry(old_uuid)
+                    .or_insert_with(|| Uuid::new_v4().to_string())
+                    .clone();
+                obj.insert("uuid".into(), Value::String(fresh));
+            }
         }
-        let matches_cutoff = up_to_uuid.is_some_and(|needle| {
-            frame.get("uuid").and_then(Value::as_str) == Some(needle)
-                || frame
-                    .get("message")
-                    .and_then(|m| m.get("id"))
-                    .and_then(Value::as_str)
-                    == Some(needle)
-        });
-        out_lines.push(serde_json::to_string(&frame).map_err(|e| e.to_string())?);
-        if matches_cutoff {
-            found_cutoff = true;
-            break;
-        }
+        out_lines.push(
+            serde_json::to_string(&frame)
+                .map_err(|_| "Claude Code’s copy could not be saved, so nothing was made.".to_string())?,
+        );
     }
 
-    if !found_cutoff {
-        return Err("Requested fork turn boundary was not found in the Claude transcript.".into());
-    }
-
-    let target_path = claude_transcript_path(claude_home, cwd, target_session_id);
-    if let Some(parent) = target_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Could not create transcript dir: {e}"))?;
-    }
+    let target_dir = source_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| claude_project_dir(claude_home, cwd));
+    fs::create_dir_all(&target_dir)
+        .map_err(|_| "Claude Code’s copy could not be saved, so nothing was made.".to_string())?;
+    let target_path = target_dir.join(format!("{target_session_id}.jsonl"));
     let tmp = target_path.with_extension("jsonl.tmp");
     {
-        let mut f = File::create(&tmp).map_err(|e| format!("Could not write forked transcript: {e}"))?;
+        let mut f = File::create(&tmp)
+            .map_err(|_| "Claude Code’s copy could not be saved, so nothing was made.".to_string())?;
         for l in &out_lines {
-            writeln!(f, "{l}").map_err(|e| e.to_string())?;
+            writeln!(f, "{l}")
+                .map_err(|_| "Claude Code’s copy could not be saved, so nothing was made.".to_string())?;
         }
-        f.sync_all().map_err(|e| e.to_string())?;
+        f.sync_all()
+            .map_err(|_| "Claude Code’s copy could not be saved, so nothing was made.".to_string())?;
     }
-    fs::rename(&tmp, &target_path).map_err(|e| format!("Could not commit forked transcript: {e}"))?;
+    fs::rename(&tmp, &target_path)
+        .map_err(|_| "Claude Code’s copy could not be saved, so nothing was made.".to_string())?;
     Ok(target_path)
 }
 
@@ -367,10 +428,14 @@ mod tests {
         assert_eq!(parsed[1].thinking.as_deref(), Some("Let me check"));
         assert_eq!(parsed[2].text, "Second prompt");
 
-        let forked_path = fork_claude_session(&home, cwd, "sess-1", "sess-2", Some("a-1-text")).unwrap();
+        // Matches `claude.ts:1091`: when `message.id` is present on assistant frames, match by
+        // `message.id` (selecting the LAST matching frame so thinking + text both stay intact).
+        assert!(fork_claude_session(&home, cwd, "sess-1", "sess-2-miss", Some("a-1-text")).is_err());
+        let forked_path = fork_claude_session(&home, cwd, "sess-1", "sess-2", Some("msg-1")).unwrap();
         let forked = read_claude_session_transcript(&forked_path).unwrap();
         assert_eq!(forked.len(), 2);
         assert_eq!(forked[1].text, "Hi there!");
+        assert_eq!(forked[1].thinking.as_deref(), Some("Let me check"));
 
         let _ = fs::remove_dir_all(&dir);
     }

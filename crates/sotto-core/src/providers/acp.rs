@@ -658,6 +658,7 @@ impl AcpSharedState {
                     watcher_own_change: None,
                     watcher_observed_changes: None,
                     provider_error: None,
+                    handover: None,
                 },
             });
         }
@@ -741,6 +742,7 @@ impl AcpSharedState {
                             watcher_own_change: None,
                             watcher_observed_changes: None,
                             provider_error: None,
+                            handover: None,
                         },
                     });
                 }

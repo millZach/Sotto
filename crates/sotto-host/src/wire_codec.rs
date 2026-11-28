@@ -283,11 +283,43 @@ impl ClientWireState {
                         });
                     }
                     if let Some(threads) = host.get_mut("threads").and_then(Value::as_array_mut) {
+                        let hidden_thread_ids: HashSet<String> = threads
+                            .iter()
+                            .filter(|t| {
+                                t.get("providerId")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|id| hidden.contains(id))
+                            })
+                            .filter_map(|t| t.get("id").and_then(Value::as_str).map(ToString::to_string))
+                            .collect();
                         threads.retain(|t| {
                             t.get("providerId")
                                 .and_then(Value::as_str)
                                 .is_none_or(|id| !hidden.contains(id))
                         });
+                        if !hidden_thread_ids.is_empty() {
+                            for t in threads.iter_mut() {
+                                if let Some(map) = t.as_object_mut() {
+                                    for link_key in ["startedFrom", "continuedFrom"] {
+                                        if map
+                                            .get(link_key)
+                                            .and_then(|v| v.get("threadId"))
+                                            .and_then(Value::as_str)
+                                            .is_some_and(|tid| hidden_thread_ids.contains(tid))
+                                        {
+                                            map.remove(link_key);
+                                        }
+                                    }
+                                    if map
+                                        .get("delegatedBy")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|tid| hidden_thread_ids.contains(tid))
+                                    {
+                                        map.remove("delegatedBy");
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 // A phone whose hello did not accept `owlets` sees no owlet threads or owlet-only projects (ADR-0213).
@@ -298,6 +330,27 @@ impl ClientWireState {
                                 .and_then(Value::as_str)
                                 .is_none_or(|id| !hidden_owlet_threads.contains(id))
                         });
+                        for t in threads.iter_mut() {
+                            if let Some(map) = t.as_object_mut() {
+                                for link_key in ["startedFrom", "continuedFrom"] {
+                                    if map
+                                        .get(link_key)
+                                        .and_then(|v| v.get("threadId"))
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|tid| hidden_owlet_threads.contains(tid))
+                                    {
+                                        map.remove(link_key);
+                                    }
+                                }
+                                if map
+                                    .get("delegatedBy")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|tid| hidden_owlet_threads.contains(tid))
+                                {
+                                    map.remove("delegatedBy");
+                                }
+                            }
+                        }
                     }
                     if !hidden_owlet_only_projects.is_empty() {
                         if let Some(projects) = host.get_mut("projects").and_then(Value::as_array_mut) {
@@ -503,10 +556,32 @@ impl ClientWireState {
         } else {
             strip_agent_steps
         };
+        let hidden = self.hidden_providers();
+        let messages = if hidden.is_empty() {
+            detail.messages.clone()
+        } else {
+            detail
+                .messages
+                .iter()
+                .cloned()
+                .map(|mut msg| {
+                    if msg
+                        .handover
+                        .as_ref()
+                        .and_then(|h| h.get("provider"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|prov| hidden.contains(prov))
+                    {
+                        msg.handover = None;
+                    }
+                    msg
+                })
+                .collect()
+        };
         AgentThreadDetail {
             thread_id: detail.thread_id.clone(),
             revision: detail.revision,
-            messages: detail.messages.clone(),
+            messages,
             activities: detail.activities.iter().map(record_for_client).collect(),
             earlier_available: detail.earlier_available,
         }

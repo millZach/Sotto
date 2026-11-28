@@ -62,6 +62,30 @@ pub struct AnswerRequestInput {
     pub skipped: Option<bool>,
 }
 
+/// Request to natively fork a provider conversation (`continue-agent` on Codex or `fork-thread` on Codex/Claude, #1028).
+#[derive(Debug, Clone)]
+pub struct ThreadForkRequest {
+    pub thread_id: String,
+    pub source_thread_id: String,
+    pub record_seed: ThreadRecordSeed,
+    pub cwd: String,
+    pub model_id: String,
+    pub reasoning_effort: Option<String>,
+    pub runtime_mode: Option<String>,
+    pub agent_id: Option<String>,
+    pub message_id: Option<String>,
+}
+
+/// Result of a native provider fork (`fork_thread`): whether the provider confirmed the copy,
+/// any history messages read back from the copy, and an optional history-read error when the copy
+/// succeeded but its transcript could not be read yet.
+#[derive(Debug, Clone)]
+pub struct ThreadForkResult {
+    pub accepted: bool,
+    pub history_messages: Vec<StoredMessage>,
+    pub history_error: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub enum ProviderEvent {
     StatusChanged {
@@ -192,6 +216,13 @@ pub trait ProviderAdapter: Send + Sync {
     /// Muse, Devin and Hermes adapters write nothing.
     fn write_short_text(&self, _thread_id: String, _prompt: ShortTextPrompt) -> BoxFuture<'_, Result<Option<String>, String>> {
         Box::pin(async { Ok(None) })
+    }
+
+    /// Creates a native provider fork of an existing thread or sub-agent (`forkThread`, #1028).
+    /// Only Codex and Claude Code override this; every other provider starts from a handover instead.
+    fn fork_thread(&self, _req: ThreadForkRequest) -> BoxFuture<'_, Result<ThreadForkResult, String>> {
+        let label = self.name().to_string();
+        Box::pin(async move { Err(format!("{label} has no fork of its own, so nothing was made.")) })
     }
 }
 
@@ -394,6 +425,7 @@ impl MockProviderAdapter {
                     watcher_own_change: None,
                     watcher_observed_changes: None,
                     provider_error: None,
+                    handover: None,
                 },
             });
             let _ = tx.send(ProviderEvent::TurnCompleted {

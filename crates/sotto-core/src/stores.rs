@@ -280,6 +280,10 @@ pub struct StoredMessage {
     pub watcher_observed_changes: Option<Value>,
     #[serde(rename = "providerError", skip_serializing_if = "Option::is_none")]
     pub provider_error: Option<bool>,
+    /// Start or Watcher handover split off for display (`startHandoversShown`, #1028).
+    /// Populated only on outbound detail copies, never written to SQLite columns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -598,6 +602,7 @@ impl ThreadStore {
                 watcher_own_change,
                 watcher_observed_changes,
                 provider_error,
+                handover: None,
             });
         }
         Ok(out)
@@ -627,6 +632,39 @@ impl ThreadStore {
                 position,
                 payload: serde_json::from_str(&raw)?,
             });
+        }
+        Ok(out)
+    }
+
+    /// Number of stored activity records for a thread (`ThreadStore.activityCount`).
+    pub fn activity_count(&self, thread_id: &str) -> Result<usize, StoreError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM activities WHERE thread_id = ?1",
+            [thread_id],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
+    /// Message IDs recorded as Sotto wake-ups for this thread (`ThreadStore.wakeUps`, ADR-0061).
+    pub fn read_wake_ups(&self, thread_id: &str) -> Result<std::collections::HashSet<String>, StoreError> {
+        let has_table: bool = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'wake_ups' LIMIT 1",
+                [],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !has_table {
+            return Ok(std::collections::HashSet::new());
+        }
+        let mut stmt = self.conn.prepare("SELECT message_id FROM wake_ups WHERE thread_id = ?1")?;
+        let rows = stmt.query_map([thread_id], |r| r.get::<_, String>(0))?;
+        let mut out = std::collections::HashSet::new();
+        for id in rows {
+            out.insert(id?);
         }
         Ok(out)
     }
@@ -897,6 +935,7 @@ impl ThreadStore {
                     watcher_own_change: parse_optional_json(own_raw)?,
                     watcher_observed_changes: parse_optional_json(observed_raw)?,
                     provider_error: (provider_error_raw == Some(1)).then_some(true),
+                    handover: None,
                 },
                 position,
             ));
@@ -966,6 +1005,7 @@ impl ThreadStore {
             watcher_own_change: parse_optional_json(own_raw)?,
             watcher_observed_changes: parse_optional_json(observed_raw)?,
             provider_error: (provider_error_raw == Some(1)).then_some(true),
+            handover: None,
         }))
     }
 }
@@ -1155,6 +1195,7 @@ fn read_single_message(
         watcher_own_change: parse_optional_json(own_raw)?,
         watcher_observed_changes: parse_optional_json(observed_raw)?,
         provider_error: (provider_error_raw == Some(1)).then_some(true),
+        handover: None,
     }))
 }
 
@@ -1202,6 +1243,39 @@ impl SubagentStore {
             |r| r.get(0),
         )?;
         Ok(count)
+    }
+
+    /// Reads one subagent roster row by thread and agent ID (`SubagentStore.row` in `src/main/agents/subagentStore.ts`).
+    pub fn row(&self, thread_id: &str, agent_id: &str) -> Result<Option<Value>, StoreError> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM subagent_rows WHERE thread_id = ?1 AND agent_id = ?2",
+                rusqlite::params![thread_id, agent_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        raw.map(|text| serde_json::from_str(&text).map_err(StoreError::from))
+            .transpose()
+    }
+
+    /// Reads one subagent assignment by thread, agent, and assignment ID (`SubagentStore.assignment`).
+    pub fn assignment(
+        &self,
+        thread_id: &str,
+        agent_id: &str,
+        assignment_id: &str,
+    ) -> Result<Option<Value>, StoreError> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM subagent_assignments WHERE thread_id = ?1 AND agent_id = ?2 AND assignment_id = ?3",
+                rusqlite::params![thread_id, agent_id, assignment_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        raw.map(|text| serde_json::from_str(&text).map_err(StoreError::from))
+            .transpose()
     }
 
     /// Deleted threads' rosters go whole (ADR-0140), as Node's `SubagentStore.forgetMany`: their rows, tasks, results
@@ -1525,6 +1599,7 @@ mod tests {
                         watcher_own_change: None,
                         watcher_observed_changes: None,
                         provider_error: None,
+                        handover: None,
                     },
                     redacted: None,
                 },

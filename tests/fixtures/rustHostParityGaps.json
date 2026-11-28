@@ -39,7 +39,6 @@
         "thread-move",
         "thread-move-keep",
         "thread-move-source",
-        "thread-starts",
         "usable-models",
         "usage-background-refresh",
         "watcher-ready",
@@ -63,7 +62,6 @@
         "settle-worktree-cleanup",
         "settled-threads-on-request",
         "step-window",
-        "thread-starts",
         "usable-models",
         "usage-background-refresh",
         "worker-swarms"
@@ -86,14 +84,6 @@
     "cancel-client-updates": {
       "node": "refused",
       "rust": "forbidden"
-    },
-    "continue-agent": {
-      "node": "refused",
-      "rust": "invalid_request"
-    },
-    "fork-thread": {
-      "node": "refused",
-      "rust": "invalid_request"
     },
     "queue-client-updates": {
       "node": "refused",
@@ -183,10 +173,6 @@
     },
     "sign-in-start": {
       "node": "unavailable",
-      "rust": "invalid_request"
-    },
-    "start-handover": {
-      "node": "ok",
       "rust": "invalid_request"
     },
     "thread-delegations": {

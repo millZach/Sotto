@@ -17,7 +17,7 @@ use crate::ops::ThreadWorkspace;
 use crate::protocol::HostErrorCode;
 use crate::provider::{
     AnswerRequestInput, HeldProviderAdapter, ProviderAdapter, ProviderEvent, SendMessageAck,
-    SendMessageRequest, ThreadRecordSeed, ThreadRequestsRead,
+    SendMessageRequest, ThreadForkRequest, ThreadForkResult, ThreadRecordSeed, ThreadRequestsRead,
 };
 use crate::attachment_files::SentAttachment;
 use crate::attachment_store::AGENT_MAX_ATTACHMENTS;
@@ -533,6 +533,324 @@ fn hold_folder(self_tx: &mpsc::UnboundedSender<ActorMessage>, thread_id: &str, f
     answer.blocking_recv().ok()
 }
 
+/// Lightweight inputs captured on the actor loop so `compute_start_handover_blocking`
+/// can read SQLite (`threads.sqlite` / `subagents.sqlite`) inside `spawn_blocking`.
+struct StartHandoverContext {
+    data_directory: PathBuf,
+    started_from: Value,
+    source_id: String,
+    source_title: String,
+    source_provider: String,
+    fallback_messages: Vec<StoredMessage>,
+    fallback_activities_len: usize,
+}
+
+fn compute_start_handover_blocking(ctx: StartHandoverContext) -> Option<crate::thread_starts::BuiltHandover> {
+    match ctx.started_from.get("from").and_then(Value::as_str)? {
+        "turn" => {
+            let message_id = ctx.started_from.get("messageId").and_then(Value::as_str)?;
+            let store = ThreadStore::open(&ctx.data_directory.join("threads.sqlite")).ok();
+            let messages = store
+                .as_ref()
+                .and_then(|s| s.read_messages(&ctx.source_id).ok())
+                .filter(|m| !m.is_empty())
+                .unwrap_or(ctx.fallback_messages);
+            let wake_ups = store
+                .as_ref()
+                .and_then(|s| s.read_wake_ups(&ctx.source_id).ok())
+                .unwrap_or_default();
+            let tool_records = store
+                .as_ref()
+                .and_then(|s| s.activity_count(&ctx.source_id).ok())
+                .unwrap_or(ctx.fallback_activities_len);
+            crate::thread_starts::build_reply_handover(
+                &ctx.source_id,
+                Some(&ctx.source_title),
+                &ctx.source_provider,
+                &messages,
+                message_id,
+                &wake_ups,
+                tool_records,
+                true,
+            )
+        }
+        "agent" => {
+            let agent_id = ctx.started_from.get("agentId").and_then(Value::as_str)?;
+            let assignment_id = ctx.started_from.get("assignmentId").and_then(Value::as_str).unwrap_or("");
+            let store = SubagentStore::open(&ctx.data_directory.join("subagents.sqlite")).ok()?;
+            let row = store.row(&ctx.source_id, agent_id).ok().flatten()?;
+            let assignment = store.assignment(&ctx.source_id, agent_id, assignment_id).ok().flatten();
+            let prompt = assignment.as_ref().and_then(|a| a.get("prompt")).and_then(Value::as_str);
+            let result = assignment.as_ref().and_then(|a| a.get("result")).and_then(Value::as_str);
+            crate::thread_starts::build_agent_handover(
+                &ctx.source_id,
+                Some(&ctx.source_title),
+                &ctx.source_provider,
+                row.get("title").and_then(Value::as_str),
+                row.get("model").and_then(Value::as_str),
+                prompt,
+                result,
+                true,
+            )
+        }
+        _ => None,
+    }
+}
+
+fn shared_worktree(project_path: &str) -> AgentThreadWorktree {
+    AgentThreadWorktree {
+        extra: Map::new(),
+        mode: "shared".into(),
+        status: "ready".into(),
+        path: Some(project_path.to_string()),
+        repository_root: None,
+        branch: None,
+        base_branch: None,
+        start_from_origin: None,
+        existing_worktree_path: None,
+        reused: None,
+        temporary_branch: None,
+        error: None,
+        git: None,
+    }
+}
+
+type NativeForkTarget = (Arc<dyn ProviderAdapter>, Option<String>, Option<String>);
+
+/// Runs the off-actor working-copy preparation and optional native provider fork for
+/// `continue-agent` and `fork-thread`, keeping all Git and filesystem I/O in `spawn_blocking`
+/// and reclaiming any freshly allocated worktree if the native fork fails.
+#[allow(clippy::too_many_arguments)]
+async fn run_thread_start_task(
+    self_tx: mpsc::UnboundedSender<ActorMessage>,
+    lane: Option<String>,
+    client: ClientContext,
+    data_dir: PathBuf,
+    project: AgentProject,
+    source: AgentThread,
+    new_thread_id: String,
+    title: String,
+    model: AgentModel,
+    reasoning_effort: Option<String>,
+    runtime_mode: Option<String>,
+    provider_mode: Option<String>,
+    wants_fresh_independent: bool,
+    source_own_worktree: Option<String>,
+    trimmed_base: Option<String>,
+    start_from_origin: Option<bool>,
+    started_from: Value,
+    native_fork: Option<NativeForkTarget>,
+    reply: oneshot::Sender<Result<Value, CoordinatorError>>,
+) {
+    let is_native = native_fork.is_some();
+    let prep = tokio::task::spawn_blocking({
+        let data_dir = data_dir.clone();
+        let project_path = project.path.clone();
+        move || -> Result<(AgentThreadWorktree, Option<String>, bool), String> {
+            if wants_fresh_independent {
+                if is_native {
+                    let wt = allocate_independent_worktree_with_checkout(
+                        &data_dir,
+                        &project_path,
+                        trimmed_base.as_deref(),
+                        None,
+                    )?;
+                    let wd = wt.path.clone();
+                    Ok((wt, wd, true))
+                } else {
+                    Ok((
+                        AgentThreadWorktree {
+                            extra: Map::new(),
+                            mode: "independent".into(),
+                            status: "pending".into(),
+                            path: None,
+                            repository_root: None,
+                            branch: None,
+                            base_branch: trimmed_base,
+                            start_from_origin,
+                            existing_worktree_path: None,
+                            reused: None,
+                            temporary_branch: None,
+                            error: None,
+                            git: None,
+                        },
+                        None,
+                        false,
+                    ))
+                }
+            } else if let Some(existing) = source_own_worktree {
+                if is_native {
+                    let wt = crate::worktree_reclaim::existing_worktree(&project_path, &existing)?;
+                    let wd = crate::worktree_reclaim::project_working_directory(&wt)?;
+                    Ok((wt, Some(wd), false))
+                } else {
+                    let selection = crate::worktree_reclaim::WorkingCopySelection {
+                        shared: false,
+                        base_branch: None,
+                        start_from_origin: None,
+                        existing_worktree_path: Some(existing),
+                    };
+                    let wt = crate::worktree_reclaim::selected_working_copy(&data_dir, &project_path, &selection)?;
+                    Ok((wt, None, false))
+                }
+            } else {
+                let selection = crate::worktree_reclaim::WorkingCopySelection {
+                    shared: true,
+                    base_branch: None,
+                    start_from_origin: None,
+                    existing_worktree_path: None,
+                };
+                let wt = crate::worktree_reclaim::selected_working_copy(&data_dir, &project_path, &selection)?;
+                let wd = wt.path.clone().or(Some(project_path));
+                Ok((wt, wd, false))
+            }
+        }
+    })
+    .await
+    .map_err(|_| "Could not prepare working copy.".to_string())
+    .and_then(|r| r);
+
+    let (worktree, working_directory, fresh_allocated) = match prep {
+        Ok(tuple) => tuple,
+        Err(err) => {
+            let _ = self_tx.send(ActorMessage::AsyncCommandDone {
+                lane,
+                client,
+                outcome: Box::new(AsyncCommandOutcome::ThreadStarted {
+                    new_thread_id,
+                    project_id: project.id,
+                    provider_id: model.provider_id,
+                    title,
+                    model_id: model.id,
+                    reasoning_effort,
+                    runtime_mode,
+                    provider_mode,
+                    native_session_started: false,
+                    started_from,
+                    worktree: Box::new(shared_worktree(&project.path)),
+                    working_directory: None,
+                    held_folder: None,
+                    result: Err((err, None)),
+                }),
+                reply,
+            });
+            return;
+        }
+    };
+
+    let Some((adapter, agent_id, message_id)) = native_fork else {
+        let _ = self_tx.send(ActorMessage::AsyncCommandDone {
+            lane,
+            client,
+            outcome: Box::new(AsyncCommandOutcome::ThreadStarted {
+                new_thread_id,
+                project_id: project.id,
+                provider_id: model.provider_id,
+                title,
+                model_id: model.id,
+                reasoning_effort,
+                runtime_mode,
+                provider_mode,
+                native_session_started: false,
+                started_from,
+                worktree: Box::new(worktree),
+                working_directory,
+                held_folder: None,
+                result: Ok(ThreadForkResult {
+                    accepted: true,
+                    history_messages: Vec::new(),
+                    history_error: None,
+                }),
+            }),
+            reply,
+        });
+        return;
+    };
+
+    let cwd = working_directory
+        .clone()
+        .or_else(|| worktree.path.clone())
+        .unwrap_or_else(|| project.path.clone());
+    let fork_res = adapter
+        .fork_thread(ThreadForkRequest {
+            thread_id: new_thread_id.clone(),
+            source_thread_id: source.id,
+            record_seed: ThreadRecordSeed {
+                project_id: project.id.clone(),
+                title: title.clone(),
+                created_at: now_iso(),
+            },
+            cwd,
+            model_id: model.id.clone(),
+            reasoning_effort: reasoning_effort.clone(),
+            runtime_mode: runtime_mode.clone(),
+            agent_id,
+            message_id,
+        })
+        .await;
+
+    let succeeded = matches!(&fork_res, Ok(r) if r.accepted);
+    let mut held_folder: Option<String> = None;
+    let mut leftover_worktree: Option<Box<AgentThreadWorktree>> = None;
+
+    if !succeeded && fresh_allocated {
+        let wt_for_reclaim = worktree.clone();
+        let folder = wt_for_reclaim.path.clone();
+        let tx = self_tx.clone();
+        let tid = new_thread_id.clone();
+        let data = data_dir.clone();
+        let reclaimed = tokio::task::spawn_blocking(move || {
+            let held = folder.filter(|f| hold_folder(&tx, &tid, f, false).is_some());
+            let opts = crate::worktree_reclaim::ReclaimOptions {
+                with_uncommitted_changes: false,
+                confirmed_ignored: None,
+                confirmed_items: None,
+                confirmed_repositories: None,
+            };
+            let res = crate::worktree_reclaim::reclaim(&data, &wt_for_reclaim, &opts);
+            (held, res)
+        })
+        .await
+        .unwrap_or_else(|_| (None, Err("Could not reclaim worktree.".to_string())));
+        held_folder = reclaimed.0;
+        if reclaimed.1.is_err() {
+            leftover_worktree = Some(Box::new(worktree.clone()));
+        }
+    }
+
+    let result = match fork_res {
+        Ok(res) if res.accepted => Ok(res),
+        Ok(res) => Err((
+            res.history_error
+                .unwrap_or_else(|| "Could not fork this thread.".to_string()),
+            leftover_worktree,
+        )),
+        Err(err) => Err((err.to_string(), leftover_worktree)),
+    };
+
+    let _ = self_tx.send(ActorMessage::AsyncCommandDone {
+        lane,
+        client,
+        outcome: Box::new(AsyncCommandOutcome::ThreadStarted {
+            new_thread_id,
+            project_id: project.id,
+            provider_id: model.provider_id,
+            title,
+            model_id: model.id,
+            reasoning_effort,
+            runtime_mode,
+            provider_mode,
+            native_session_started: succeeded,
+            started_from,
+            worktree: Box::new(worktree),
+            working_directory,
+            held_folder,
+            result,
+        }),
+        reply,
+    });
+}
+
 /// The worktree folders held, each with how many holds it has, as Node's `gitStatus.hold` counts them: a folder two
 /// commands hold at once stays held until the last of them lets it go.
 #[derive(Default)]
@@ -729,15 +1047,20 @@ enum AsyncCommandOutcome {
         allocated_folder: Option<String>,
         /// The thread's folder, held while the send put it back or read it with Git.
         held_folder: Option<String>,
+        /// True when this send stamped `startedFrom.handover.sent` before dispatch (`control.ts:5448`).
+        start_handover_sent: bool,
         result: Result<SendMessageAck, String>,
     },
-    /// A send turned down before its prompt went out, because its folder could not be put back or read (ADR-0014).
+    /// A send turned down before its prompt went out, because its folder could not be put back or read (ADR-0014),
+    /// or because its start handover could no longer be read (#1028).
     SendRefused {
         thread_id: String,
         command_id: String,
         draft_id: String,
         words: String,
         held_folder: Option<String>,
+        start_handover_sent: bool,
+        drop_start_handover: bool,
     },
     Answer {
         thread_id: String,
@@ -862,6 +1185,23 @@ enum AsyncCommandOutcome {
     /// Early-start of a thread's provider session (`start-thread-session`): errors are swallowed silently,
     /// leaving `self.error` untouched (`control.ts:2969-2980`).
     StartThreadSession,
+    /// Thread started from another (`continue-agent` or `fork-thread`, handover or native fork, #1028).
+    ThreadStarted {
+        new_thread_id: String,
+        project_id: String,
+        provider_id: String,
+        title: String,
+        model_id: String,
+        reasoning_effort: Option<String>,
+        runtime_mode: Option<String>,
+        provider_mode: Option<String>,
+        native_session_started: bool,
+        started_from: Value,
+        worktree: Box<AgentThreadWorktree>,
+        working_directory: Option<String>,
+        held_folder: Option<String>,
+        result: Result<crate::provider::ThreadForkResult, (String, Option<Box<AgentThreadWorktree>>)>,
+    },
 }
 
 struct PullRequestReadPlan {
@@ -895,6 +1235,16 @@ enum ActorMessage {
     GetThreadIsOwlet {
         thread_id: String,
         reply: oneshot::Sender<bool>,
+    },
+    GetStartHandover {
+        thread_id: String,
+        reply: oneshot::Sender<Option<String>>,
+    },
+    RecordStartHandover {
+        thread_id: String,
+        sent: Value,
+        full_text: String,
+        reply: oneshot::Sender<()>,
     },
     ClientUpdateFinished {
         provider: String,
@@ -1278,6 +1628,18 @@ impl CoordinatorHandle {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(ActorMessage::GetThreadIsOwlet { thread_id, reply: reply_tx })
+            .map_err(|_| CoordinatorError::unavailable("Host coordinator stopped."))?;
+        reply_rx
+            .await
+            .map_err(|_| CoordinatorError::unavailable("Host coordinator stopped."))
+    }
+
+    /// The handover text a started thread will carry on its first message (`start-handover`, #1028),
+    /// or `None` once sent, put away, or unreadable.
+    pub async fn start_handover(&self, thread_id: String) -> Result<Option<String>, CoordinatorError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(ActorMessage::GetStartHandover { thread_id, reply: reply_tx })
             .map_err(|_| CoordinatorError::unavailable("Host coordinator stopped."))?;
         reply_rx
             .await
@@ -2353,6 +2715,28 @@ impl CoordinatorActor {
                     .is_some_and(|t| crate::owlets::is_owlet_thread(&t.extra));
                 let _ = reply.send(is_owlet);
             }
+            ActorMessage::GetStartHandover { thread_id, reply } => {
+                let Some(ctx) = self.start_handover_context(&thread_id) else {
+                    let _ = reply.send(None);
+                    return;
+                };
+                tokio::spawn(async move {
+                    let built = tokio::task::spawn_blocking(move || compute_start_handover_blocking(ctx))
+                        .await
+                        .ok()
+                        .flatten();
+                    let text = built
+                        .map(|b| crate::thread_starts::start_handover_prefix(&b.text).trim_end().to_string());
+                    let _ = reply.send(text);
+                });
+            }
+            ActorMessage::RecordStartHandover { thread_id, sent, full_text, reply } => {
+                self.mark_start_handover_sent(&thread_id, Some(sent));
+                if let Some(in_flight) = self.in_flight_sends.get_mut(&thread_id) {
+                    in_flight.text = full_text;
+                }
+                let _ = reply.send(());
+            }
             ActorMessage::ClientUpdateFinished { provider, ok, detail } => {
                 self.client_updates_mgr
                     .finish_one(&provider, &mut self.client_updates, ok, detail, now_iso());
@@ -2620,6 +3004,7 @@ impl CoordinatorActor {
                     client,
                     &cmd,
                     Some(message_id),
+                    false,
                     inner_tx,
                 );
                 tokio::spawn(async move {
@@ -3172,6 +3557,8 @@ impl CoordinatorActor {
             "cancel-client-updates" => self.cmd_cancel_client_updates(lane, client, &command, reply),
             "create-owlet" => self.cmd_create_owlet(lane, client, &command, reply),
             "set-owlet" => self.cmd_set_owlet(lane, client, &command, reply),
+            "continue-agent" => self.cmd_continue_agent(lane, client, &command, reply),
+            "fork-thread" => self.cmd_fork_thread(lane, client, &command, reply),
             // A recovered draft is what a provider upgrade left unbound (`providerUpgrade`); this host makes none, so
             // there is never one to use, as Node answers with none.
             "recover-draft" => {
@@ -3522,6 +3909,7 @@ impl CoordinatorActor {
         client: ClientContext,
         command: &Map<String, Value>,
         explicit_message_id: Option<String>,
+        is_wake_up: bool,
         reply: oneshot::Sender<Result<Value, CoordinatorError>>,
     ) {
         let Some(tid) = command.get("threadId").and_then(Value::as_str).map(ToString::to_string) else {
@@ -3661,6 +4049,9 @@ impl CoordinatorActor {
         let content_digest = crate::watcher::followup_digest(&text, &attachment_handles, skills_slice, files_slice);
 
         let message_id = explicit_message_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+        let pending_start_handover = self
+            .start_handover_due(&thread, &message_id, is_wake_up)
+            .then(|| self.start_handover_context(&tid));
         self.in_flight_sends.insert(
             tid.clone(),
             InFlightSend {
@@ -3676,6 +4067,51 @@ impl CoordinatorActor {
 
         tokio::spawn(async move {
             let started = Instant::now();
+            let mut text = text;
+            let mut start_handover_sent = false;
+            if let Some(maybe_ctx) = pending_start_handover {
+                let built = match maybe_ctx {
+                    Some(ctx) => tokio::task::spawn_blocking(move || compute_start_handover_blocking(ctx))
+                        .await
+                        .ok()
+                        .flatten(),
+                    None => None,
+                };
+                match built {
+                    Some(built) => {
+                        let (prefix, sent_proof) =
+                            crate::thread_starts::start_handover_send(&built.text, &message_id);
+                        text = format!("{prefix}{text}");
+                        let (ack_tx, ack_rx) = oneshot::channel();
+                        let _ = self_tx.send(ActorMessage::RecordStartHandover {
+                            thread_id: tid.clone(),
+                            sent: sent_proof,
+                            full_text: text.clone(),
+                            reply: ack_tx,
+                        });
+                        let _ = ack_rx.await;
+                        start_handover_sent = true;
+                    }
+                    None => {
+                        let outcome = AsyncCommandOutcome::SendRefused {
+                            thread_id: tid,
+                            command_id,
+                            draft_id,
+                            words: crate::thread_starts::START_HANDOVER_UNREADABLE.to_string(),
+                            held_folder: None,
+                            start_handover_sent: false,
+                            drop_start_handover: true,
+                        };
+                        let _ = self_tx.send(ActorMessage::AsyncCommandDone {
+                            lane,
+                            client,
+                            outcome: Box::new(outcome),
+                            reply,
+                        });
+                        return;
+                    }
+                }
+            }
             let mut allocated_worktree = None;
             let mut allocated_folder = None;
             let mut held_folder = None;
@@ -3714,6 +4150,7 @@ impl CoordinatorActor {
                                 allocated_worktree: None,
                                 allocated_folder: None,
                                 held_folder: None,
+                                start_handover_sent,
                                 result: Err(err),
                             }),
                             reply,
@@ -3742,7 +4179,7 @@ impl CoordinatorActor {
                     match checked.0 {
                         Ok(record) => allocated_worktree = record.map(Box::new),
                         Err(words) => {
-                            let outcome = AsyncCommandOutcome::SendRefused { thread_id: tid, command_id, draft_id, words, held_folder };
+                            let outcome = AsyncCommandOutcome::SendRefused { thread_id: tid, command_id, draft_id, words, held_folder, start_handover_sent, drop_start_handover: false };
                             let _ = self_tx.send(ActorMessage::AsyncCommandDone { lane, client, outcome: Box::new(outcome), reply });
                             return;
                         }
@@ -3788,6 +4225,7 @@ impl CoordinatorActor {
                     allocated_worktree,
                     allocated_folder,
                     held_folder,
+                    start_handover_sent,
                     result,
                 }),
                 reply,
@@ -4105,6 +4543,7 @@ impl CoordinatorActor {
                 allocated_worktree,
                 allocated_folder,
                 held_folder,
+                start_handover_sent,
                 result,
             } => {
                 let in_flight = self.in_flight_sends.remove(&thread_id);
@@ -4121,7 +4560,15 @@ impl CoordinatorActor {
                         self.save_workspace();
                     }
                 }
-                let ack = result.map_err(CoordinatorError::unavailable)?;
+                let ack = match result {
+                    Ok(ack) => ack,
+                    Err(err) => {
+                        if start_handover_sent {
+                            self.mark_start_handover_sent(&thread_id, None);
+                        }
+                        return Err(CoordinatorError::unavailable(err));
+                    }
+                };
                 let now = now_iso();
                 let message_id = if let Some(flushed_id) =
                     in_flight.as_ref().filter(|f| f.flushed).map(|f| f.message_id.clone())
@@ -4140,6 +4587,7 @@ impl CoordinatorActor {
                         watcher_own_change: None,
                         watcher_observed_changes: None,
                         provider_error: None,
+                        handover: None,
                     };
                     self.record_sent(&thread_id, &user_message, &attachments);
 
@@ -4182,11 +4630,8 @@ impl CoordinatorActor {
                     t.native_session_started = true;
                     t.last_user_message_id = Some(message_id.clone());
                     t.updated_at = now.clone();
-                    if let Some(detail) = self.details.get(&thread_id) {
-                        t.summary =
-                            summarize_thread(&detail.messages, &detail.activities, &t.status);
-                    }
                 }
+                self.refresh_thread_summary(&thread_id);
 
                 self.deliveries.push(AgentDelivery {
                     command_id,
@@ -4657,11 +5102,16 @@ impl CoordinatorActor {
             }
             // As Node's send fails before its prompt goes out: the delivery failed, with the words for why, and the host's
             // error says so.
-            AsyncCommandOutcome::SendRefused { thread_id, command_id, draft_id, words, held_folder } => {
+            AsyncCommandOutcome::SendRefused { thread_id, command_id, draft_id, words, held_folder, start_handover_sent, drop_start_handover } => {
                 if let Some(folder) = held_folder {
                     self.held_worktree_folders.release(&folder);
                 }
                 self.in_flight_sends.remove(&thread_id);
+                if drop_start_handover {
+                    self.drop_start_handover(&thread_id);
+                } else if start_handover_sent {
+                    self.mark_start_handover_sent(&thread_id, None);
+                }
                 let now = now_iso();
                 self.deliveries.push(AgentDelivery {
                     command_id,
@@ -4695,6 +5145,171 @@ impl CoordinatorActor {
             }
             AsyncCommandOutcome::StartThreadSession => {
                 // Early session start publishes nothing and reports no error (`control.ts:2969-2980`).
+            }
+            AsyncCommandOutcome::ThreadStarted {
+                new_thread_id,
+                project_id,
+                provider_id,
+                title,
+                model_id,
+                reasoning_effort,
+                runtime_mode,
+                provider_mode,
+                native_session_started,
+                started_from,
+                worktree,
+                working_directory,
+                held_folder,
+                result,
+            } => {
+                if let Some(folder) = held_folder {
+                    self.held_worktree_folders.release(&folder);
+                }
+                match result {
+                Ok(fork_res) => {
+                    let now = now_iso();
+                    let mut extra = Map::new();
+                    extra.insert("startedFrom".into(), started_from);
+                    if let Some(hist_err) = fork_res.history_error {
+                        extra.insert("historyStatus".into(), Value::String("error".into()));
+                        extra.insert("historyError".into(), Value::String(hist_err));
+                    }
+                    let messages = fork_res.history_messages;
+                    if !messages.is_empty() {
+                        let events: Vec<ThreadEvent> = messages
+                            .iter()
+                            .map(|m| ThreadEvent::MessageAdded {
+                                at: m.created_at.clone(),
+                                message: m.clone(),
+                                redacted: None,
+                            })
+                            .collect();
+                        let _ = self.thread_store.append_events(&new_thread_id, &events);
+                    }
+                    let summary = summarize_thread(&messages, &[], "idle");
+                    let last_user_message_id = messages
+                        .iter()
+                        .rev()
+                        .find(|m| m.role == "user")
+                        .map(|m| m.id.clone());
+                    let thread = AgentThread {
+                        id: new_thread_id.clone(),
+                        project_id: project_id.clone(),
+                        provider_id: provider_id.clone(),
+                        title: title.clone(),
+                        title_source: Some("user".into()),
+                        kind: Some("project".into()),
+                        status: "idle".into(),
+                        model_id,
+                        reasoning_effort,
+                        speed: None,
+                        runtime_mode,
+                        provider_mode,
+                        native_session_started,
+                        created_at: now.clone(),
+                        updated_at: now.clone(),
+                        settled_at: None,
+                        workspace_settled_at: None,
+                        delegated_by: None,
+                        working_directory,
+                        last_user_message_id,
+                        last_turn: None,
+                        messages: Vec::new(),
+                        requests: Vec::new(),
+                        activities: Vec::new(),
+                        summary,
+                        worktree: Some(*worktree),
+                        extra,
+                    };
+                    self.thread_bindings
+                        .entry(new_thread_id.clone())
+                        .or_insert_with(|| ThreadBindingRecord {
+                            thread_id: new_thread_id.clone(),
+                            provider: provider_id,
+                            session_id: new_thread_id.clone(),
+                            project_id: project_id.clone(),
+                            created_at: now,
+                        });
+                    self.details.insert(
+                        new_thread_id.clone(),
+                        AgentThreadDetail {
+                            thread_id: new_thread_id.clone(),
+                            revision: 1,
+                            messages,
+                            activities: Vec::new(),
+                            earlier_available: None,
+                        },
+                    );
+                    self.threads.push(thread);
+                    self.active_thread_id = Some(new_thread_id.clone());
+                    self.active_project_id = Some(project_id);
+                    self.save_workspace();
+                    self.dirty_details.insert(new_thread_id);
+                    self.error = None;
+                    self.notice = format!("Opened {title}.");
+                }
+                Err((err, leftover_worktree)) => {
+                    if let Some(wt) = leftover_worktree {
+                        let now = now_iso();
+                        let wd = wt.path.clone();
+                        let thread = AgentThread {
+                            id: new_thread_id.clone(),
+                            project_id: project_id.clone(),
+                            provider_id: provider_id.clone(),
+                            title: title.clone(),
+                            title_source: Some("user".into()),
+                            kind: Some("project".into()),
+                            status: "idle".into(),
+                            model_id,
+                            reasoning_effort,
+                            speed: None,
+                            runtime_mode,
+                            provider_mode,
+                            native_session_started: false,
+                            created_at: now.clone(),
+                            updated_at: now.clone(),
+                            settled_at: None,
+                            workspace_settled_at: None,
+                            delegated_by: None,
+                            working_directory: wd,
+                            last_user_message_id: None,
+                            last_turn: None,
+                            messages: Vec::new(),
+                            requests: Vec::new(),
+                            activities: Vec::new(),
+                            summary: summarize_thread(&[], &[], "idle"),
+                            worktree: Some(*wt),
+                            extra: Map::new(),
+                        };
+                        self.thread_bindings
+                            .entry(new_thread_id.clone())
+                            .or_insert_with(|| ThreadBindingRecord {
+                                thread_id: new_thread_id.clone(),
+                                provider: provider_id,
+                                session_id: new_thread_id.clone(),
+                                project_id,
+                                created_at: now,
+                            });
+                        self.details.insert(
+                            new_thread_id.clone(),
+                            AgentThreadDetail {
+                                thread_id: new_thread_id.clone(),
+                                revision: 1,
+                                messages: Vec::new(),
+                                activities: Vec::new(),
+                                earlier_available: None,
+                            },
+                        );
+                        self.threads.push(thread);
+                        self.save_workspace();
+                        self.command_refused(format!(
+                            "{err} Its new worktree couldn’t be removed, so it stays with an empty thread, “{title}”. Remove the thread’s folder or use the thread."
+                        ));
+                    } else {
+                        self.command_refused(err);
+                    }
+                }
+            }
             }
         }
         Ok(self.build_shell(client.may_answer))
@@ -7967,6 +8582,656 @@ impl CoordinatorActor {
         });
     }
 
+    fn start_handover_due(&self, thread: &AgentThread, message_id: &str, is_wake_up: bool) -> bool {
+        if is_wake_up {
+            return false;
+        }
+        let Some(start) = thread.extra.get("startedFrom") else {
+            return false;
+        };
+        if start.get("route").and_then(Value::as_str) != Some("handover") {
+            return false;
+        }
+        let Some(handover) = start.get("handover").and_then(Value::as_object) else {
+            return false;
+        };
+        if handover.contains_key("sent") {
+            return false;
+        }
+        if thread
+            .last_user_message_id
+            .as_deref()
+            .is_some_and(|id| id != message_id)
+        {
+            return false;
+        }
+        let has_prior_user = self
+            .details
+            .get(&thread.id)
+            .is_some_and(|d| d.messages.iter().any(|m| m.role == "user" && m.id != message_id));
+        !has_prior_user
+    }
+
+    fn mark_start_handover_sent(&mut self, thread_id: &str, sent: Option<Value>) {
+        if let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            if let Some(handover) = thread
+                .extra
+                .get_mut("startedFrom")
+                .and_then(Value::as_object_mut)
+                .and_then(|s| s.get_mut("handover"))
+                .and_then(Value::as_object_mut)
+            {
+                match sent {
+                    Some(proof) => {
+                        handover.insert("sent".into(), proof);
+                    }
+                    None => {
+                        handover.remove("sent");
+                    }
+                }
+                thread.updated_at = now_iso();
+                self.save_workspace();
+            }
+        }
+    }
+
+    fn drop_start_handover(&mut self, thread_id: &str) {
+        if let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            if let Some(start) = thread.extra.get_mut("startedFrom").and_then(Value::as_object_mut) {
+                start.remove("handover");
+                thread.updated_at = now_iso();
+                self.save_workspace();
+            }
+        }
+    }
+
+    /// Captures lightweight inputs on the actor loop so `compute_start_handover_blocking`
+    /// can perform SQLite reads inside `spawn_blocking` without stalling the coordinator.
+    fn start_handover_context(&self, thread_id: &str) -> Option<StartHandoverContext> {
+        let thread = self.threads.iter().find(|t| t.id == thread_id)?;
+        let start = thread.extra.get("startedFrom")?;
+        if start.get("route").and_then(Value::as_str) != Some("handover") {
+            return None;
+        }
+        let handover = start.get("handover")?;
+        if handover.get("sent").is_some() {
+            return None;
+        }
+        let source_id = start.get("threadId").and_then(Value::as_str)?;
+        let source = self.threads.iter().find(|t| t.id == source_id)?;
+        if source.provider_id.is_empty() {
+            return None;
+        }
+        let detail = self.details.get(&source.id);
+        Some(StartHandoverContext {
+            data_directory: self.data_directory.clone(),
+            started_from: start.clone(),
+            source_id: source.id.clone(),
+            source_title: source.title.clone(),
+            source_provider: source.provider_id.clone(),
+            fallback_messages: detail.map(|d| d.messages.clone()).unwrap_or_default(),
+            fallback_activities_len: detail.map_or(0, |d| d.activities.len()),
+        })
+    }
+
+    /// Resolves new-thread defaults matching `resolveNewThreadPermission` / `nearestRuntimeMode` /
+    /// `nearestReasoningEffort` (`src/shared/newThreadDefaults.ts` & `control.ts:4976-4978`),
+    /// returning `(reasoning_effort, runtime_mode, provider_mode, needs_remote_grant)`.
+    fn new_thread_defaults_for(&self, model: &AgentModel) -> (Option<String>, Option<String>, Option<String>, bool) {
+        let configured_effort = self.configuration.new_thread_reasoning_effort.trim();
+        let reasoning_effort = match model.reasoning_efforts.as_deref().filter(|l| !l.is_empty()) {
+            Some(list) => {
+                if !configured_effort.is_empty() {
+                    if list.iter().any(|x| x == configured_effort) {
+                        Some(configured_effort.to_string())
+                    } else {
+                        const EFFORT_ORDER: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
+                        let wanted_idx = EFFORT_ORDER.iter().position(|&e| e == configured_effort);
+                        wanted_idx
+                            .and_then(|wi| {
+                                list.iter()
+                                    .filter_map(|e| {
+                                        EFFORT_ORDER
+                                            .iter()
+                                            .position(|&o| o == e.as_str())
+                                            .map(|idx| (idx.abs_diff(wi), idx > wi, e))
+                                    })
+                                    .min_by_key(|(dist, higher, _)| (*dist, *higher))
+                                    .map(|(_, _, e)| e.clone())
+                            })
+                            .or_else(|| model.default_reasoning_effort.clone())
+                    }
+                } else {
+                    model.default_reasoning_effort.clone()
+                }
+            }
+            None => None,
+        };
+
+        let mut runtime_mode: Option<String> = None;
+        let mut provider_mode: Option<String> = None;
+        let mut needs_grant = false;
+
+        if let Some(modes) = model.runtime_modes.as_deref().filter(|l| !l.is_empty()) {
+            let configured = self
+                .configuration
+                .new_thread_runtime_mode
+                .as_deref()
+                .unwrap_or("approval-required");
+            const MODE_ORDER: &[&str] = &["approval-required", "auto-accept-edits", "auto", "full-access"];
+            let resolved = if modes.iter().any(|m| m == configured) {
+                Some(configured.to_string())
+            } else if let Some(wanted_idx) = MODE_ORDER.iter().position(|&m| m == configured) {
+                // Nearest mode at or below the configured permission level (never wider).
+                MODE_ORDER[..=wanted_idx]
+                    .iter()
+                    .rev()
+                    .find(|&&cand| modes.iter().any(|m| m == cand))
+                    .map(|&m| m.to_string())
+                    .or_else(|| modes.first().cloned())
+            } else {
+                modes.first().cloned()
+            };
+            if let Some(ref m) = resolved {
+                if m != "approval-required" {
+                    needs_grant = true;
+                }
+            }
+            runtime_mode = resolved;
+        } else if let Some(pmodes) = model.provider_modes.as_deref().filter(|l| !l.is_empty()) {
+            if let Some(entry) = pmodes.first() {
+                if let Some(id) = entry.get("id").and_then(Value::as_str) {
+                    provider_mode = Some(id.to_string());
+                    if entry.get("allows").and_then(Value::as_str) != Some("nothing") {
+                        needs_grant = true;
+                    }
+                }
+            }
+        }
+        (reasoning_effort, runtime_mode, provider_mode, needs_grant)
+    }
+
+    /// `continue-agent` (`control.ts:4959-4988`, `workspace.ts:700-717`, #1028): continues one of a thread's
+    /// agents as its own thread, either via a native Codex fork or a thin handover of its task and result.
+    /// All SQLite and Git I/O runs off the coordinator actor loop via `spawn_blocking`.
+    fn cmd_continue_agent(
+        &mut self,
+        lane: Option<String>,
+        client: ClientContext,
+        command: &Map<String, Value>,
+        reply: oneshot::Sender<Result<Value, CoordinatorError>>,
+    ) {
+        let Some(parsed) = crate::thread_starts::ContinueAgentCommand::parse(command) else {
+            return self.finish_sync_command(
+                lane,
+                &client,
+                Err(CoordinatorError::invalid(HostErrorCode::InvalidRequest.default_message())),
+                reply,
+            );
+        };
+        self.error = None;
+        let Some(source) = self.threads.iter().find(|t| t.id == parsed.thread_id).cloned() else {
+            return self.refuse_sync_command(
+                lane,
+                &client,
+                "Select an available thread first.".into(),
+                reply,
+            );
+        };
+        if !self.host_connected() {
+            return self.refuse_sync_command(lane, &client, NO_PROVIDER_ON_HOST.into(), reply);
+        }
+        let chosen_model_id = parsed.model_id.as_deref().unwrap_or(&source.model_id);
+        let Some(model) = resolve_model(&self.models, chosen_model_id).cloned() else {
+            return self.refuse_sync_command(
+                lane,
+                &client,
+                "That model or account is unavailable. Choose a ready model; Sotto will not switch your account. Nothing was made.".into(),
+                reply,
+            );
+        };
+        let provider_connected = self
+            .provider_statuses
+            .get(&model.provider_id)
+            .is_some_and(|s| s.connection == "connected");
+        if !provider_connected || !model.ready {
+            return self.refuse_sync_command(
+                lane,
+                &client,
+                "That model or account is unavailable. Choose a ready model; Sotto will not switch your account. Nothing was made.".into(),
+                reply,
+            );
+        }
+        if self.threads.iter().any(|t| t.id == parsed.new_thread_id) {
+            return self.refuse_sync_command(
+                lane,
+                &client,
+                "This thread already exists. Select it instead of creating it again.".into(),
+                reply,
+            );
+        }
+        let (reasoning_effort, runtime_mode, provider_mode, needs_grant) = self.new_thread_defaults_for(&model);
+        if !client.may_answer && needs_grant {
+            return self.refuse_sync_command(lane, &client, REMOTE_PERMISSION_DENIED.into(), reply);
+        }
+        if matches!(source.kind.as_deref(), Some("watcher" | "watcher-history" | "personal"))
+            || source.extra.get("councilJudge") == Some(&Value::Bool(true))
+            || source.provider_id.is_empty()
+        {
+            return self.refuse_sync_command(
+                lane,
+                &client,
+                "This thread’s agents can’t be continued as threads. Nothing was made.".into(),
+                reply,
+            );
+        }
+        let Some(project) = self.projects.iter().find(|p| p.id == source.project_id).cloned() else {
+            return self.refuse_sync_command(lane, &client, "Unknown project.".into(), reply);
+        };
+        let trimmed_base = parsed
+            .base_branch
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(ref base) = trimmed_base {
+            if !crate::ops::is_valid_git_base_ref(base) {
+                return self.refuse_sync_command(lane, &client, "Invalid base branch name.".into(), reply);
+            }
+        }
+        // Matching `workspace.ts:710`: Codex source without `handover: true` routes to Codex native fork
+        // regardless of `model.provider_id` (so Codex refuses a non-Codex model rather than silently falling back).
+        let native_fork = !parsed.handover && source.provider_id == "codex";
+        let adapter = native_fork.then(|| self.providers.get(&source.provider_id).cloned()).flatten();
+        if native_fork && adapter.is_none() {
+            return self.refuse_sync_command(
+                lane,
+                &client,
+                format!("{} has no fork of its own, so nothing was made.", provider_label(&source.provider_id)),
+                reply,
+            );
+        }
+        let data_dir = self.data_directory.clone();
+        let self_tx = self.self_tx.clone();
+        let source_own_worktree = source
+            .worktree
+            .as_ref()
+            .filter(|w| w.mode == "independent")
+            .and_then(|w| w.path.clone().or_else(|| w.existing_worktree_path.clone()));
+        let wants_fresh_independent = parsed.working_copy.as_deref() == Some("independent");
+        let start_from_origin = parsed.start_from_origin;
+        let new_thread_id = parsed.new_thread_id;
+        let agent_id = parsed.agent_id;
+
+        tokio::spawn(async move {
+            let prep = tokio::task::spawn_blocking({
+                let data_dir = data_dir.clone();
+                let source_id = source.id.clone();
+                let source_title = source.title.clone();
+                let source_provider = source.provider_id.clone();
+                let agent_id = agent_id.clone();
+                move || -> Result<(String, Value), String> {
+                    let store = SubagentStore::open(&data_dir.join("subagents.sqlite"))
+                        .map_err(|_| "Agent history is unavailable. Restore access to local storage and restart Sotto.".to_string())?;
+                    let row = store
+                        .row(&source_id, &agent_id)
+                        .ok()
+                        .flatten()
+                        .ok_or_else(|| "Sotto no longer lists this agent, so nothing was made. Open Agents again and choose it.".to_string())?;
+                    if row.get("kind").and_then(Value::as_str) == Some("workflow") {
+                        return Err("Sotto no longer lists this agent, so nothing was made. Open Agents again and choose it.".into());
+                    }
+                    match row.get("status").and_then(Value::as_str) {
+                        Some("running") => return Err(crate::thread_starts::AGENT_STILL_WORKING.into()),
+                        Some("unknown") => return Err(crate::thread_starts::AGENT_NOT_SEEN_FINISHING.into()),
+                        _ => {}
+                    }
+                    let assignment_id = row
+                        .get("assignmentId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let handover = if native_fork {
+                        None
+                    } else {
+                        let assignment = store.assignment(&source_id, &agent_id, &assignment_id).ok().flatten();
+                        let prompt = assignment.as_ref().and_then(|a| a.get("prompt")).and_then(Value::as_str);
+                        let result = assignment.as_ref().and_then(|a| a.get("result")).and_then(Value::as_str);
+                        let built = crate::thread_starts::build_agent_handover(
+                            &source_id,
+                            Some(&source_title),
+                            &source_provider,
+                            row.get("title").and_then(Value::as_str),
+                            row.get("model").and_then(Value::as_str),
+                            prompt,
+                            result,
+                            true,
+                        )
+                        .ok_or_else(|| crate::thread_starts::AGENT_HANDOVER_UNAVAILABLE.to_string())?;
+                        Some(built)
+                    };
+                    let raw_title = row.get("title").and_then(Value::as_str).unwrap_or("").trim();
+                    let title = if raw_title.is_empty() {
+                        "Agent task".to_string()
+                    } else {
+                        crate::thread_starts::take_utf16(raw_title, 240)
+                    };
+                    let mut started_from = Map::new();
+                    started_from.insert("threadId".into(), json!(source_id));
+                    started_from.insert("from".into(), json!("agent"));
+                    started_from.insert("route".into(), json!(if native_fork { "fork" } else { "handover" }));
+                    started_from.insert("at".into(), json!(now_iso()));
+                    started_from.insert("agentTitle".into(), json!(title));
+                    if let Some(ref built) = handover {
+                        started_from.insert("agentId".into(), json!(agent_id));
+                        started_from.insert("assignmentId".into(), json!(assignment_id));
+                        started_from.insert("handover".into(), json!({ "thin": true, "counts": built.counts }));
+                    }
+                    Ok((title, Value::Object(started_from)))
+                }
+            })
+            .await
+            .map_err(|_| "Agent history is unavailable. Restore access to local storage and restart Sotto.".to_string())
+            .and_then(|r| r);
+
+            let (title, started_from) = match prep {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let _ = self_tx.send(ActorMessage::AsyncCommandDone {
+                        lane,
+                        client,
+                        outcome: Box::new(AsyncCommandOutcome::ThreadStarted {
+                            new_thread_id,
+                            project_id: project.id,
+                            provider_id: model.provider_id,
+                            title: String::new(),
+                            model_id: model.id,
+                            reasoning_effort,
+                            runtime_mode,
+                            provider_mode,
+                            native_session_started: false,
+                            started_from: Value::Null,
+                            worktree: Box::new(shared_worktree(&project.path)),
+                            working_directory: None,
+                            held_folder: None,
+                            result: Err((err, None)),
+                        }),
+                        reply,
+                    });
+                    return;
+                }
+            };
+
+            run_thread_start_task(
+                self_tx,
+                lane,
+                client,
+                data_dir,
+                project,
+                source,
+                new_thread_id,
+                title,
+                model,
+                reasoning_effort,
+                runtime_mode,
+                provider_mode,
+                wants_fresh_independent,
+                source_own_worktree,
+                trimmed_base,
+                start_from_origin,
+                started_from,
+                adapter.map(|a| (a, Some(agent_id), None)),
+                reply,
+            )
+            .await;
+        });
+    }
+
+    /// `fork-thread` (`control.ts:4959-4988`, `workspace.ts:723-738`, #1028): forks a thread at one of its
+    /// assistant replies, natively on Codex/Claude Code or via a full reply handover on other providers.
+    /// All SQLite and Git I/O runs off the coordinator actor loop via `spawn_blocking`.
+    fn cmd_fork_thread(
+        &mut self,
+        lane: Option<String>,
+        client: ClientContext,
+        command: &Map<String, Value>,
+        reply: oneshot::Sender<Result<Value, CoordinatorError>>,
+    ) {
+        let Some(parsed) = crate::thread_starts::ForkThreadCommand::parse(command) else {
+            return self.finish_sync_command(
+                lane,
+                &client,
+                Err(CoordinatorError::invalid(HostErrorCode::InvalidRequest.default_message())),
+                reply,
+            );
+        };
+        self.error = None;
+        let Some(source) = self.threads.iter().find(|t| t.id == parsed.thread_id).cloned() else {
+            return self.refuse_sync_command(
+                lane,
+                &client,
+                "Select an available thread first.".into(),
+                reply,
+            );
+        };
+        if !self.host_connected() {
+            return self.refuse_sync_command(lane, &client, NO_PROVIDER_ON_HOST.into(), reply);
+        }
+        let native_fork = crate::thread_starts::is_native_fork_provider(&source.provider_id);
+        let chosen_model_id = if native_fork {
+            parsed.model_id.as_deref().unwrap_or(&source.model_id)
+        } else {
+            &source.model_id
+        };
+        let Some(model) = resolve_model(&self.models, chosen_model_id).cloned() else {
+            return self.refuse_sync_command(
+                lane,
+                &client,
+                "That model or account is unavailable. Choose a ready model; Sotto will not switch your account. Nothing was made.".into(),
+                reply,
+            );
+        };
+        let provider_connected = self
+            .provider_statuses
+            .get(&model.provider_id)
+            .is_some_and(|s| s.connection == "connected");
+        if !provider_connected || !model.ready || model.provider_id != source.provider_id {
+            return self.refuse_sync_command(
+                lane,
+                &client,
+                "That model or account is unavailable. Choose a ready model; Sotto will not switch your account. Nothing was made.".into(),
+                reply,
+            );
+        }
+        if self.threads.iter().any(|t| t.id == parsed.new_thread_id) {
+            return self.refuse_sync_command(
+                lane,
+                &client,
+                "This thread already exists. Select it instead of creating it again.".into(),
+                reply,
+            );
+        }
+        let (reasoning_effort, runtime_mode, provider_mode, needs_grant) = self.new_thread_defaults_for(&model);
+        if !client.may_answer && needs_grant {
+            return self.refuse_sync_command(lane, &client, REMOTE_PERMISSION_DENIED.into(), reply);
+        }
+        if matches!(source.kind.as_deref(), Some("watcher" | "watcher-history" | "personal"))
+            || source.extra.get("councilJudge") == Some(&Value::Bool(true))
+            || source.provider_id.is_empty()
+        {
+            return self.refuse_sync_command(
+                lane,
+                &client,
+                "This thread can’t be forked. Nothing was made.".into(),
+                reply,
+            );
+        }
+        if source.status == "running" {
+            return self.refuse_sync_command(lane, &client, crate::thread_starts::FORK_TURN_RUNNING.into(), reply);
+        }
+        if native_fork && source.provider_id == "claude" && parsed.working_copy.as_deref() == Some("independent") {
+            return self.refuse_sync_command(
+                lane,
+                &client,
+                "A Claude Code fork starts in its thread’s own folder, so it can’t start in another, and nothing was made. Fork into the same folder.".into(),
+                reply,
+            );
+        }
+        let Some(project) = self.projects.iter().find(|p| p.id == source.project_id).cloned() else {
+            return self.refuse_sync_command(lane, &client, "Unknown project.".into(), reply);
+        };
+        let trimmed_base = parsed
+            .base_branch
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(ref base) = trimmed_base {
+            if !crate::ops::is_valid_git_base_ref(base) {
+                return self.refuse_sync_command(lane, &client, "Invalid base branch name.".into(), reply);
+            }
+        }
+        let adapter = native_fork.then(|| self.providers.get(&source.provider_id).cloned()).flatten();
+        if native_fork && adapter.is_none() {
+            return self.refuse_sync_command(
+                lane,
+                &client,
+                format!("{} has no fork of its own, so nothing was made.", provider_label(&source.provider_id)),
+                reply,
+            );
+        }
+        let data_dir = self.data_directory.clone();
+        let self_tx = self.self_tx.clone();
+        let detail = self.details.get(&source.id);
+        let fallback_messages = detail.map(|d| d.messages.clone()).unwrap_or_default();
+        let fallback_activities_len = detail.map_or(0, |d| d.activities.len());
+        let source_own_worktree = source
+            .worktree
+            .as_ref()
+            .filter(|w| w.mode == "independent")
+            .and_then(|w| w.path.clone().or_else(|| w.existing_worktree_path.clone()));
+        let wants_fresh_independent = parsed.working_copy.as_deref() == Some("independent");
+        let start_from_origin = parsed.start_from_origin;
+        let new_thread_id = parsed.new_thread_id;
+        let message_id = parsed.message_id;
+        let title = crate::thread_starts::take_utf16(&format!("Fork of {}", source.title), 240);
+
+        tokio::spawn(async move {
+            let prep = tokio::task::spawn_blocking({
+                let data_dir = data_dir.clone();
+                let source_id = source.id.clone();
+                let source_title = source.title.clone();
+                let source_provider = source.provider_id.clone();
+                let message_id = message_id.clone();
+                move || -> Result<Value, String> {
+                    let store = ThreadStore::open(&data_dir.join("threads.sqlite")).ok();
+                    let target_msg = store
+                        .as_ref()
+                        .and_then(|s| s.read_message_by_id(&source_id, &message_id).ok().flatten())
+                        .or_else(|| fallback_messages.iter().find(|m| m.id == message_id).cloned());
+                    if target_msg.as_ref().map(|m| m.role.as_str()) != Some("assistant") {
+                        return Err(crate::thread_starts::FORK_REPLY_GONE.into());
+                    }
+                    let at = now_iso();
+                    if native_fork {
+                        return Ok(json!({
+                            "threadId": source_id,
+                            "from": "turn",
+                            "route": "fork",
+                            "at": at,
+                            "messageId": message_id,
+                        }));
+                    }
+                    let messages = store
+                        .as_ref()
+                        .and_then(|s| s.read_messages(&source_id).ok())
+                        .filter(|m| !m.is_empty())
+                        .unwrap_or(fallback_messages);
+                    let wake_ups = store
+                        .as_ref()
+                        .and_then(|s| s.read_wake_ups(&source_id).ok())
+                        .unwrap_or_default();
+                    let tool_records = store
+                        .as_ref()
+                        .and_then(|s| s.activity_count(&source_id).ok())
+                        .unwrap_or(fallback_activities_len);
+                    let built = crate::thread_starts::build_reply_handover(
+                        &source_id,
+                        Some(&source_title),
+                        &source_provider,
+                        &messages,
+                        &message_id,
+                        &wake_ups,
+                        tool_records,
+                        true,
+                    )
+                    .ok_or_else(|| crate::thread_starts::FORK_REPLY_GONE.to_string())?;
+                    Ok(json!({
+                        "threadId": source_id,
+                        "from": "turn",
+                        "route": "handover",
+                        "at": at,
+                        "messageId": message_id,
+                        "handover": {
+                            "thin": false,
+                            "counts": built.counts,
+                        },
+                    }))
+                }
+            })
+            .await
+            .map_err(|_| crate::thread_starts::FORK_REPLY_GONE.to_string())
+            .and_then(|r| r);
+
+            let started_from = match prep {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = self_tx.send(ActorMessage::AsyncCommandDone {
+                        lane,
+                        client,
+                        outcome: Box::new(AsyncCommandOutcome::ThreadStarted {
+                            new_thread_id,
+                            project_id: project.id,
+                            provider_id: model.provider_id,
+                            title,
+                            model_id: model.id,
+                            reasoning_effort,
+                            runtime_mode,
+                            provider_mode,
+                            native_session_started: false,
+                            started_from: Value::Null,
+                            worktree: Box::new(shared_worktree(&project.path)),
+                            working_directory: None,
+                            held_folder: None,
+                            result: Err((err, None)),
+                        }),
+                        reply,
+                    });
+                    return;
+                }
+            };
+
+            run_thread_start_task(
+                self_tx,
+                lane,
+                client,
+                data_dir,
+                project,
+                source,
+                new_thread_id,
+                title,
+                model,
+                reasoning_effort,
+                runtime_mode,
+                provider_mode,
+                wants_fresh_independent,
+                source_own_worktree,
+                trimmed_base,
+                start_from_origin,
+                started_from,
+                adapter.map(|a| (a, None, Some(message_id))),
+                reply,
+            )
+            .await;
+        });
+    }
+
     /// `create-owlet` (`control.ts:3509-3517`, `owlets.ts:56-123`, ADR-0213): creates an owlet's folder,
     /// project, and thread quietly, returning any refusal privately on this reply alone.
     fn cmd_create_owlet(
@@ -8722,7 +9987,7 @@ impl CoordinatorActor {
         if let Some(f) = files {
             send_cmd.insert("files".into(), Value::Array(f));
         }
-        self.spawn_cmd_manual_send(lane, client, &send_cmd, None, reply);
+        self.spawn_cmd_manual_send(lane, client, &send_cmd, None, false, reply);
     }
 
     /// Queues a prompt, as Node's `followupCommand` queues one: the queue sends it once the thread is ready, at once when
@@ -8969,7 +10234,7 @@ impl CoordinatorActor {
                 }
             }
         }
-        self.spawn_cmd_manual_send(lane, client, command, None, reply);
+        self.spawn_cmd_manual_send(lane, client, command, None, false, reply);
     }
 
     /// Why a steer may not go, in Node's words and order (`steer` in `control.ts`).
@@ -9248,8 +10513,9 @@ impl CoordinatorActor {
             let outcome = answered.await.unwrap_or_else(|_| Err(CoordinatorError::unavailable("Host coordinator stopped.")));
             let _ = self_tx.send(ActorMessage::FollowupSent { item_id, draft_id, outcome });
         });
+        let is_wake_up = item.wake_up == Some(true);
         self.busy_thread_ids.insert(item.thread_id.clone());
-        self.spawn_cmd_manual_send(Some(item.thread_id), client, &command, message_id, reply);
+        self.spawn_cmd_manual_send(Some(item.thread_id), client, &command, message_id, is_wake_up, reply);
     }
 
     /// Settles a queued follow-up once its send is answered, as Node settles one: sent, it leaves the queue; not sent,
@@ -9595,6 +10861,22 @@ impl CoordinatorActor {
     /// a live entry permits is marked.
     fn outbound(&self, mut detail: AgentThreadDetail) -> AgentThreadDetail {
         self.previews.decorate(&detail.thread_id, detail.messages.iter_mut(), crate::workspace::now_ms() as f64);
+        if let Some(thread) = self.threads.iter().find(|t| t.id == detail.thread_id) {
+            if let Some(started_from) = thread.extra.get("startedFrom") {
+                if started_from.get("handover").and_then(|h| h.get("sent")).is_some() {
+                    let from_provider = started_from
+                        .get("threadId")
+                        .and_then(Value::as_str)
+                        .and_then(|src_id| self.threads.iter().find(|t| t.id == src_id))
+                        .map(|t| t.provider_id.as_str())
+                        .filter(|p| !p.is_empty())
+                        .unwrap_or(thread.provider_id.as_str());
+                    for msg in &mut detail.messages {
+                        crate::thread_starts::apply_start_handover_split(msg, started_from, from_provider);
+                    }
+                }
+            }
+        }
         detail
     }
 
@@ -9616,6 +10898,7 @@ impl CoordinatorActor {
                 watcher_own_change: None,
                 watcher_observed_changes: None,
                 provider_error: None,
+                handover: None,
             };
             (message, in_flight.attachments.clone())
         };
@@ -9740,11 +11023,35 @@ impl CoordinatorActor {
     }
 
     fn refresh_thread_summary(&mut self, thread_id: &str) {
+        let from_provider = self
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .and_then(|t| {
+                let start = t.extra.get("startedFrom")?;
+                start.get("handover")?.get("sent")?;
+                let prov = start
+                    .get("threadId")
+                    .and_then(Value::as_str)
+                    .and_then(|src| self.threads.iter().find(|s| s.id == src))
+                    .map(|s| s.provider_id.clone())
+                    .filter(|p| !p.is_empty())
+                    .unwrap_or_else(|| t.provider_id.clone());
+                Some((start.clone(), prov))
+            });
         if let (Some(thread), Some(detail)) = (
             self.threads.iter_mut().find(|t| t.id == thread_id),
             self.details.get(thread_id),
         ) {
-            thread.summary = summarize_thread(&detail.messages, &detail.activities, &thread.status);
+            if let Some((ref started_from, ref prov)) = from_provider {
+                let mut shown = detail.messages.clone();
+                for msg in &mut shown {
+                    crate::thread_starts::apply_start_handover_split(msg, started_from, prov);
+                }
+                thread.summary = summarize_thread(&shown, &detail.activities, &thread.status);
+            } else {
+                thread.summary = summarize_thread(&detail.messages, &detail.activities, &thread.status);
+            }
         }
     }
 
@@ -12118,7 +13425,7 @@ mod tests {
         {
             let store = ThreadStore::open(&dir.path().join("threads.sqlite")).unwrap();
             let message = StoredMessage { id: "m1".into(), role: "user".into(), text: "Secret words".into(), created_at: "2026-11-26T10:00:00.000Z".into(),
-                command_id: None, turn_message_id: None, attachments: None, watcher_own_change: None, watcher_observed_changes: None, provider_error: None };
+                command_id: None, turn_message_id: None, attachments: None, watcher_own_change: None, watcher_observed_changes: None, provider_error: None, handover: None };
             store.append_event(&thread_id, &ThreadEvent::MessageAdded { at: message.created_at.clone(), message, redacted: None }).unwrap();
             store.upsert_activity(&thread_id, &json!({ "id": "a1", "kind": "tool", "summary": "Secret tool" })).unwrap();
             drop(SubagentStore::open(&dir.path().join("subagents.sqlite")).unwrap());
@@ -12966,6 +14273,7 @@ mod tests {
                         watcher_own_change: None,
                         watcher_observed_changes: None,
                         provider_error: None,
+                        handover: None,
                     },
                 });
                 let _ = tx.send(ProviderEvent::TurnCompleted {
@@ -14432,6 +15740,7 @@ mod tests {
                 watcher_own_change: None,
                 watcher_observed_changes: None,
                 provider_error: None,
+                handover: None,
             };
             store.append_event(thread_id, &ThreadEvent::MessageAdded { at: msg.created_at.clone(), message: msg, redacted: None }).unwrap();
         }
@@ -14955,6 +16264,419 @@ mod tests {
             assert!(t.get("bringBack").is_none(), "bringBack must never be saved: {t}");
             assert!(t.get("broughtBack").is_none(), "broughtBack must never be saved: {t}");
         }
+
+        coord.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn continue_agent_and_fork_thread_handover_lifecycle_and_splitting() {
+        struct RecordingAdapter {
+            id: &'static str,
+            name: &'static str,
+            model_id: String,
+            sent_texts: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+        impl ProviderAdapter for RecordingAdapter {
+            fn id(&self) -> &str { self.id }
+            fn name(&self) -> &str { self.name }
+            fn status(&self) -> AgentProviderStatus {
+                AgentProviderStatus {
+                    id: self.id.into(),
+                    name: self.name.into(),
+                    connection: "connected".into(),
+                    version: "1.0.0".into(),
+                    capabilities: AgentCapabilities {
+                        projects: true,
+                        threads: true,
+                        submit: true,
+                        reconcile: true,
+                        observe: true,
+                        interrupt: true,
+                        message_origin: true,
+                        permissions: true,
+                        questions: true,
+                        ..Default::default()
+                    },
+                    error: None,
+                }
+            }
+            fn models(&self) -> Vec<AgentModel> {
+                vec![AgentModel {
+                    id: self.model_id.clone(),
+                    name: "Fixture".into(),
+                    provider: self.name.into(),
+                    provider_id: self.id.into(),
+                    ready: true,
+                    default_reasoning_effort: Some("medium".into()),
+                    reasoning_efforts: Some(vec!["low".into(), "medium".into()]),
+                    runtime_modes: Some(vec!["approval-required".into(), "auto-accept-edits".into()]),
+                    provider_modes: None,
+                    supports_images: Some(true),
+                }]
+            }
+            fn connect(&self, _events: mpsc::UnboundedSender<ProviderEvent>) -> BoxFuture<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn disconnect(&self) -> BoxFuture<'_, Result<(), String>> { Box::pin(async { Ok(()) }) }
+            fn create_thread(&self, _: String, _: String, _: Option<String>, _: Option<String>, _: Option<String>) -> BoxFuture<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn send_message(&self, req: SendMessageRequest) -> BoxFuture<'_, Result<SendMessageAck, String>> {
+                self.sent_texts.lock().unwrap().push(req.text);
+                Box::pin(async move {
+                    Ok(SendMessageAck {
+                        message_id: req.message_id,
+                        turn_id: "turn-1".into(),
+                        status: "accepted".into(),
+                        provider_latency_ms: 1,
+                    })
+                })
+            }
+            fn answer_request(&self, _: AnswerRequestInput) -> BoxFuture<'_, Result<(), String>> { Box::pin(async { Ok(()) }) }
+            fn interrupt(&self, _: String) -> BoxFuture<'_, Result<(), String>> { Box::pin(async { Ok(()) }) }
+            fn compact(&self, _: String) -> BoxFuture<'_, Result<(), String>> { Box::pin(async { Ok(()) }) }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let proj_dir = dir.path().join("proj");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+
+        let claude_model = public_provider_entity_id("claude", "model", "sonnet");
+        let grok_model = public_provider_entity_id("grok", "model", "grok-4");
+        let claude_sent = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let grok_sent = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+        let mut providers: BTreeMap<String, Arc<dyn ProviderAdapter>> = BTreeMap::new();
+        providers.insert(
+            "claude".into(),
+            Arc::new(RecordingAdapter { id: "claude", name: "Claude Code", model_id: claude_model.clone(), sent_texts: Arc::clone(&claude_sent) }),
+        );
+        providers.insert(
+            "grok".into(),
+            Arc::new(RecordingAdapter { id: "grok", name: "Grok Build", model_id: grok_model.clone(), sent_texts: Arc::clone(&grok_sent) }),
+        );
+
+        let coord = CoordinatorHandle::spawn(dir.path().to_path_buf(), "host-ts".into(), true, providers).unwrap();
+        let client = ClientContext { client_id: "desktop-1".into(), user: "Zach".into(), may_answer: true };
+        let obj = |v: Value| v.as_object().unwrap().clone();
+
+        let _ = coord.run_command(client.clone(), obj(json!({ "type": "connect", "provider": "claude" }))).await.unwrap();
+        let _ = coord.run_command(client.clone(), obj(json!({ "type": "connect", "provider": "grok" }))).await.unwrap();
+
+        let p_shell = coord
+            .run_command(client.clone(), obj(json!({ "type": "create-project", "provider": "claude", "title": "App", "path": proj_dir.to_string_lossy(), "useExisting": true })))
+            .await
+            .unwrap();
+        let project_id = p_shell["host"]["projects"][0]["id"].as_str().unwrap().to_string();
+
+        // 1. Seed a Claude source thread + subagents.sqlite rows (done, running, unknown).
+        let src_claude = "11111111-1111-4111-8111-111111111101";
+        let _ = coord
+            .run_command(client.clone(), obj(json!({
+                "type": "create-thread", "projectId": project_id, "title": "Parent Claude", "modelId": claude_model, "threadId": src_claude
+            })))
+            .await
+            .unwrap();
+        {
+            drop(SubagentStore::open(&dir.path().join("subagents.sqlite")).unwrap());
+            let conn = rusqlite::Connection::open(dir.path().join("subagents.sqlite")).unwrap();
+            let row_done = json!({ "id": "ag-done", "kind": "agent", "title": "Code Reviewer", "model": "claude-opus-4-6", "status": "completed", "assignmentId": "asg-1" }).to_string();
+            let row_run = json!({ "id": "ag-run", "kind": "agent", "title": "Worker", "status": "running", "assignmentId": "asg-2" }).to_string();
+            let row_unk = json!({ "id": "ag-unk", "kind": "agent", "title": "Ghost", "status": "unknown", "assignmentId": "asg-3" }).to_string();
+            let asg_done = json!({ "id": "asg-1", "prompt": "Check the auth diff", "result": "Auth diff looks clean" }).to_string();
+            conn.execute("INSERT INTO subagent_rows (thread_id, agent_id, sequence, status, value) VALUES (?1, 'ag-done', 1, 'completed', ?2)", rusqlite::params![src_claude, row_done]).unwrap();
+            conn.execute("INSERT INTO subagent_rows (thread_id, agent_id, sequence, status, value) VALUES (?1, 'ag-run', 2, 'running', ?2)", rusqlite::params![src_claude, row_run]).unwrap();
+            conn.execute("INSERT INTO subagent_rows (thread_id, agent_id, sequence, status, value) VALUES (?1, 'ag-unk', 3, 'unknown', ?2)", rusqlite::params![src_claude, row_unk]).unwrap();
+            conn.execute("INSERT INTO subagent_assignments (thread_id, agent_id, assignment_id, sequence, value, fingerprint, observed_at) VALUES (?1, 'ag-done', 'asg-1', 1, ?2, 'f1', '2026-11-28T00:00:00Z')", rusqlite::params![src_claude, asg_done]).unwrap();
+        }
+
+        // Running & unknown agents refuse with exact Node sentences.
+        let r_run = coord
+            .run_command(client.clone(), obj(json!({ "type": "continue-agent", "threadId": src_claude, "agentId": "ag-run", "newThreadId": "22222222-2222-4222-8222-222222222201" })))
+            .await
+            .unwrap();
+        assert_eq!(r_run["error"].as_str(), Some(crate::thread_starts::AGENT_STILL_WORKING));
+
+        let r_unk = coord
+            .run_command(client.clone(), obj(json!({ "type": "continue-agent", "threadId": src_claude, "agentId": "ag-unk", "newThreadId": "22222222-2222-4222-8222-222222222202" })))
+            .await
+            .unwrap();
+        assert_eq!(r_unk["error"].as_str(), Some(crate::thread_starts::AGENT_NOT_SEEN_FINISHING));
+
+        // Completed Claude agent starts via thin handover.
+        let cont_tid = "22222222-2222-4222-8222-222222222203";
+        let cont_shell = coord
+            .run_command(client.clone(), obj(json!({ "type": "continue-agent", "threadId": src_claude, "agentId": "ag-done", "newThreadId": cont_tid })))
+            .await
+            .unwrap();
+        assert_eq!(cont_shell["error"], Value::Null, "{cont_shell}");
+        let cont_thread = cont_shell["host"]["threads"].as_array().unwrap().iter().find(|t| t["id"] == cont_tid).unwrap();
+        assert_eq!(cont_thread["title"], "Code Reviewer");
+        assert_eq!(cont_thread["startedFrom"]["from"], "agent");
+        assert_eq!(cont_thread["startedFrom"]["route"], "handover");
+        assert_eq!(cont_thread["startedFrom"]["handover"]["thin"], true);
+        assert!(cont_thread["startedFrom"]["handover"].get("sent").is_none());
+
+        // `start_handover` returns the handover text with closing marker before first send.
+        let preview = coord.start_handover(cont_tid.into()).await.unwrap().expect("handover preview");
+        assert!(preview.contains("Check the auth diff"), "{preview}");
+        assert!(preview.contains("Auth diff looks clean"), "{preview}");
+        assert!(preview.ends_with(crate::thread_starts::START_HANDOVER_CLOSE), "{preview}");
+
+        // First send prepends the handover prefix to the adapter, records `sent`, clears `start_handover`, and splits on outbound `detail`.
+        let send_shell = coord
+            .run_command(client.clone(), obj(json!({ "type": "manual-send", "threadId": cont_tid, "text": "Please double-check tokens", "draftId": "33333333-3333-4333-8333-333333333301" })))
+            .await
+            .unwrap();
+        assert_eq!(send_shell["error"], Value::Null, "{send_shell}");
+        {
+            let texts = claude_sent.lock().unwrap();
+            assert_eq!(texts.len(), 1);
+            assert!(texts[0].contains("Auth diff looks clean"));
+            assert!(texts[0].ends_with("Please double-check tokens"));
+        }
+        assert!(coord.start_handover(cont_tid.into()).await.unwrap().is_none(), "start_handover is null once sent");
+        let detail = coord.detail(cont_tid.into()).await.unwrap().expect("detail");
+        assert_eq!(detail.messages.len(), 1);
+        assert_eq!(detail.messages[0].text, "Please double-check tokens");
+        let split_ho = detail.messages[0].handover.as_ref().expect("split handover on outbound detail");
+        assert_eq!(split_ho["provider"], "claude");
+        assert!(split_ho["text"].as_str().unwrap().contains("Auth diff looks clean"));
+
+        // 2. Non-native provider (`grok`) `fork-thread` uses reply handover up to the chosen assistant reply.
+        let src_grok = "11111111-1111-4111-8111-111111111102";
+        let _ = coord
+            .run_command(client.clone(), obj(json!({
+                "type": "create-thread", "projectId": project_id, "title": "Grok Thread", "modelId": grok_model, "threadId": src_grok
+            })))
+            .await
+            .unwrap();
+        {
+            let store = ThreadStore::open(&dir.path().join("threads.sqlite")).unwrap();
+            for (id, role, text) in [
+                ("g-u1", "user", "Step one"),
+                ("g-a1", "assistant", "Done step one"),
+                ("g-u2", "user", "Step two"),
+                ("g-a2", "assistant", "Done step two"),
+            ] {
+                let m = StoredMessage {
+                    id: id.into(),
+                    role: role.into(),
+                    text: text.into(),
+                    created_at: "2026-11-28T10:00:00Z".into(),
+                    command_id: None,
+                    turn_message_id: None,
+                    attachments: None,
+                    watcher_own_change: None,
+                    watcher_observed_changes: None,
+                    provider_error: None,
+                    handover: None,
+                };
+                store.append_event(src_grok, &ThreadEvent::MessageAdded { at: m.created_at.clone(), message: m, redacted: None }).unwrap();
+            }
+        }
+        // Forking a user message refuses with FORK_REPLY_GONE.
+        let bad_fork = coord
+            .run_command(client.clone(), obj(json!({ "type": "fork-thread", "threadId": src_grok, "messageId": "g-u1", "newThreadId": "22222222-2222-4222-8222-222222222204" })))
+            .await
+            .unwrap();
+        assert_eq!(bad_fork["error"].as_str(), Some(crate::thread_starts::FORK_REPLY_GONE));
+
+        let fork_tid = "22222222-2222-4222-8222-222222222205";
+        let fork_shell = coord
+            .run_command(client.clone(), obj(json!({ "type": "fork-thread", "threadId": src_grok, "messageId": "g-a1", "newThreadId": fork_tid })))
+            .await
+            .unwrap();
+        assert_eq!(fork_shell["error"], Value::Null, "{fork_shell}");
+        let fork_ho = coord.start_handover(fork_tid.into()).await.unwrap().expect("reply handover");
+        assert!(fork_ho.contains("Step one") && fork_ho.contains("Done step one"), "{fork_ho}");
+        assert!(!fork_ho.contains("Step two"), "messages after target reply must be excluded: {fork_ho}");
+
+        // If source messages disappear before first send, send refuses with START_HANDOVER_UNREADABLE and drops handover so retry sends cleanly.
+        {
+            let store = ThreadStore::open(&dir.path().join("threads.sqlite")).unwrap();
+            store.forget_many(&[src_grok.to_string()]).unwrap();
+        }
+        let unreadable = coord
+            .run_command(client.clone(), obj(json!({ "type": "manual-send", "threadId": fork_tid, "text": "Retry prompt", "draftId": "33333333-3333-4333-8333-333333333302" })))
+            .await
+            .unwrap();
+        assert_eq!(unreadable["error"].as_str(), Some(crate::thread_starts::START_HANDOVER_UNREADABLE));
+        assert!(grok_sent.lock().unwrap().is_empty());
+
+        let retry = coord
+            .run_command(client.clone(), obj(json!({ "type": "manual-send", "threadId": fork_tid, "text": "Retry prompt", "draftId": "33333333-3333-4333-8333-333333333303" })))
+            .await
+            .unwrap();
+        assert_eq!(retry["error"], Value::Null, "{retry}");
+        assert_eq!(grok_sent.lock().unwrap().as_slice(), &["Retry prompt"]);
+
+        coord.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn fork_thread_native_provider_populates_history_and_rolls_back_on_refusal() {
+        struct ForkingCodexAdapter {
+            model_id: String,
+            should_fail: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl ProviderAdapter for ForkingCodexAdapter {
+            fn id(&self) -> &str { "codex" }
+            fn name(&self) -> &str { "Codex" }
+            fn status(&self) -> AgentProviderStatus {
+                AgentProviderStatus {
+                    id: "codex".into(),
+                    name: "Codex".into(),
+                    connection: "connected".into(),
+                    version: "0.162.1".into(),
+                    capabilities: AgentCapabilities {
+                        projects: true,
+                        threads: true,
+                        submit: true,
+                        reconcile: true,
+                        observe: true,
+                        interrupt: true,
+                        message_origin: true,
+                        permissions: true,
+                        questions: true,
+                        ..Default::default()
+                    },
+                    error: None,
+                }
+            }
+            fn models(&self) -> Vec<AgentModel> {
+                vec![AgentModel {
+                    id: self.model_id.clone(),
+                    name: "Codex".into(),
+                    provider: "Codex".into(),
+                    provider_id: "codex".into(),
+                    ready: true,
+                    default_reasoning_effort: Some("medium".into()),
+                    reasoning_efforts: Some(vec!["medium".into()]),
+                    runtime_modes: Some(vec!["approval-required".into()]),
+                    provider_modes: None,
+                    supports_images: Some(true),
+                }]
+            }
+            fn connect(&self, _: mpsc::UnboundedSender<ProviderEvent>) -> BoxFuture<'_, Result<(), String>> { Box::pin(async { Ok(()) }) }
+            fn disconnect(&self) -> BoxFuture<'_, Result<(), String>> { Box::pin(async { Ok(()) }) }
+            fn create_thread(&self, _: String, _: String, _: Option<String>, _: Option<String>, _: Option<String>) -> BoxFuture<'_, Result<(), String>> { Box::pin(async { Ok(()) }) }
+            fn send_message(&self, req: SendMessageRequest) -> BoxFuture<'_, Result<SendMessageAck, String>> {
+                Box::pin(async move { Ok(SendMessageAck { message_id: req.message_id, turn_id: "t".into(), status: "accepted".into(), provider_latency_ms: 1 }) })
+            }
+            fn answer_request(&self, _: AnswerRequestInput) -> BoxFuture<'_, Result<(), String>> { Box::pin(async { Ok(()) }) }
+            fn interrupt(&self, _: String) -> BoxFuture<'_, Result<(), String>> { Box::pin(async { Ok(()) }) }
+            fn compact(&self, _: String) -> BoxFuture<'_, Result<(), String>> { Box::pin(async { Ok(()) }) }
+            fn fork_thread(&self, _req: crate::provider::ThreadForkRequest) -> BoxFuture<'_, Result<crate::provider::ThreadForkResult, String>> {
+                let fail = self.should_fail.load(std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move {
+                    if fail {
+                        return Err(crate::thread_starts::FORK_SOURCE_MISSING.into());
+                    }
+                    Ok(crate::provider::ThreadForkResult {
+                        accepted: true,
+                        history_messages: vec![
+                            StoredMessage {
+                                id: "c-u1".into(),
+                                role: "user".into(),
+                                text: "Hello Codex".into(),
+                                created_at: "2026-11-28T10:00:00Z".into(),
+                                command_id: None,
+                                turn_message_id: None,
+                                attachments: None,
+                                watcher_own_change: None,
+                                watcher_observed_changes: None,
+                                provider_error: None,
+                                handover: None,
+                            },
+                            StoredMessage {
+                                id: "c-a1".into(),
+                                role: "assistant".into(),
+                                text: "Copied reply".into(),
+                                created_at: "2026-11-28T10:01:00Z".into(),
+                                command_id: None,
+                                turn_message_id: None,
+                                attachments: None,
+                                watcher_own_change: None,
+                                watcher_observed_changes: None,
+                                provider_error: None,
+                                handover: None,
+                            },
+                        ],
+                        history_error: None,
+                    })
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let proj_dir = dir.path().join("proj");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let model_id = public_provider_entity_id("codex", "model", "gpt-5-codex");
+        let should_fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut providers: BTreeMap<String, Arc<dyn ProviderAdapter>> = BTreeMap::new();
+        providers.insert(
+            "codex".into(),
+            Arc::new(ForkingCodexAdapter { model_id: model_id.clone(), should_fail: Arc::clone(&should_fail) }),
+        );
+
+        let coord = CoordinatorHandle::spawn(dir.path().to_path_buf(), "host-fork".into(), true, providers).unwrap();
+        let client = ClientContext { client_id: "desktop-1".into(), user: "Zach".into(), may_answer: true };
+        let obj = |v: Value| v.as_object().unwrap().clone();
+
+        let _ = coord.run_command(client.clone(), obj(json!({ "type": "connect", "provider": "codex" }))).await.unwrap();
+        let p_shell = coord
+            .run_command(client.clone(), obj(json!({ "type": "create-project", "title": "Repo", "path": proj_dir.to_string_lossy(), "useExisting": true })))
+            .await
+            .unwrap();
+        let project_id = p_shell["host"]["projects"][0]["id"].as_str().unwrap().to_string();
+        let src_tid = "11111111-1111-4111-8111-111111111110";
+        let _ = coord
+            .run_command(client.clone(), obj(json!({ "type": "create-thread", "projectId": project_id, "title": "Origin", "modelId": model_id, "threadId": src_tid })))
+            .await
+            .unwrap();
+        {
+            let store = ThreadStore::open(&dir.path().join("threads.sqlite")).unwrap();
+            let reply = StoredMessage {
+                id: "c-a1".into(),
+                role: "assistant".into(),
+                text: "Copied reply".into(),
+                created_at: "2026-11-28T10:01:00Z".into(),
+                command_id: None,
+                turn_message_id: None,
+                attachments: None,
+                watcher_own_change: None,
+                watcher_observed_changes: None,
+                provider_error: None,
+                handover: None,
+            };
+            store.append_event(src_tid, &ThreadEvent::MessageAdded { at: reply.created_at.clone(), message: reply, redacted: None }).unwrap();
+        }
+
+        // Accepted native fork creates thread with `route: "fork"`, `nativeSessionStarted: true`, and persisted history.
+        let ok_tid = "22222222-2222-4222-8222-222222222210";
+        let ok_shell = coord
+            .run_command(client.clone(), obj(json!({ "type": "fork-thread", "threadId": src_tid, "messageId": "c-a1", "newThreadId": ok_tid })))
+            .await
+            .unwrap();
+        assert_eq!(ok_shell["error"], Value::Null, "{ok_shell}");
+        let forked = ok_shell["host"]["threads"].as_array().unwrap().iter().find(|t| t["id"] == ok_tid).unwrap();
+        assert_eq!(forked["title"], "Fork of Origin");
+        assert_eq!(forked["nativeSessionStarted"], true);
+        assert_eq!(forked["startedFrom"]["route"], "fork");
+        let detail = coord.detail(ok_tid.into()).await.unwrap().expect("forked detail");
+        assert_eq!(detail.messages.len(), 2);
+        assert_eq!(detail.messages[1].text, "Copied reply");
+
+        // Refused native fork leaves zero trace of `newThreadId`.
+        should_fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        let fail_tid = "22222222-2222-4222-8222-222222222211";
+        let fail_shell = coord
+            .run_command(client.clone(), obj(json!({ "type": "fork-thread", "threadId": src_tid, "messageId": "c-a1", "newThreadId": fail_tid })))
+            .await
+            .unwrap();
+        assert_eq!(fail_shell["error"].as_str(), Some(crate::thread_starts::FORK_SOURCE_MISSING));
+        assert!(fail_shell["host"]["threads"].as_array().unwrap().iter().all(|t| t["id"] != fail_tid));
 
         coord.shutdown().await;
     }
