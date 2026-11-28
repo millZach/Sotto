@@ -1806,9 +1806,19 @@ mod tests {
 
         let _ = put_back(&main_str, "main", &from, &next);
         assert_eq!(run_git(&main_repo, &["rev-parse", "refs/heads/main"]).trim(), from);
-        assert_eq!(fs::read_to_string(main_repo.join("base.txt")).unwrap(), "base\n");
+        assert_eq!(
+            fs::read_to_string(main_repo.join("base.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "base\n"
+        );
         assert!(!main_repo.join("stray-match.txt").exists());
-        assert_eq!(fs::read_to_string(main_repo.join("user-notes.txt")).unwrap(), "keep-me\n");
+        assert_eq!(
+            fs::read_to_string(main_repo.join("user-notes.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "keep-me\n"
+        );
 
         // 2. `remove_identical_next_strays` removes only untracked strays byte-identical to `next`'s blobs.
         fs::write(main_repo.join("stray-match.txt"), "branch-stray\n").unwrap();
