@@ -103,6 +103,15 @@ impl ClientWireState {
         self.observed = next;
     }
 
+    /// Whether this client's hello did not accept `provider`'s feature (`peer.unknownProviders` in Node).
+    /// Unlike `hides_provider`, this does not include providers held on a headless host (`deepseek` when
+    /// `provider-deepseek` was accepted), matching `socketServer.ts:2676` for `sign-in-start`.
+    pub fn is_unknown_provider(&self, provider: &str) -> bool {
+        GATED_PROVIDERS
+            .iter()
+            .any(|(prov, feat)| *prov == provider && !self.has(feat))
+    }
+
     /// Whether this client is not sent threads of `provider`, since its hello does not accept that provider's feature.
     pub fn hides_provider(&self, provider: &str) -> bool {
         self.hidden_providers().contains(provider)

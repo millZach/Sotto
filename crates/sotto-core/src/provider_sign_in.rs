@@ -7,7 +7,7 @@
 //! logged or written to disk.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -18,9 +18,18 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::oneshot;
 
-use crate::cli_lookup::{resolve_provider_cli, CliLookupOptions};
-use crate::providers::acp_side::{ANTIGRAVITY_ENVIRONMENT_KEYS, CURSOR_ENVIRONMENT_KEYS};
-use crate::providers::grok_side::SIDE_ENVIRONMENT_KEYS as GROK_ENVIRONMENT_KEYS;
+use crate::cli_lookup::{resolve_provider_cli, CliLookupOptions, ResolvedCli};
+use crate::providers::acp_side::{
+    antigravity_arguments, antigravity_environment_overrides,
+    write_antigravity_settings_google_account, ANTIGRAVITY_ENVIRONMENT_KEYS,
+    CURSOR_ENVIRONMENT_KEYS,
+};
+use crate::providers::claude::ENVIRONMENT_KEYS as CLAUDE_ENVIRONMENT_KEYS;
+use crate::providers::codex::NATIVE_ENVIRONMENT_KEYS as CODEX_ENVIRONMENT_KEYS;
+use crate::providers::grok_side::{
+    session_environment_overrides as grok_session_environment_overrides,
+    SESSION_ENVIRONMENT_KEYS as GROK_ENVIRONMENT_KEYS,
+};
 use crate::providers::side_process::keep_only_environment;
 
 fn apply_windows_no_window(cmd: &mut Command) {
@@ -32,6 +41,40 @@ fn apply_windows_no_window(cmd: &mut Command) {
     {
         let _ = cmd;
     }
+}
+
+/// Kills a Hermes launcher's process tree on Windows (`taskkill /T /F /PID`) so its isolated
+/// Python child does not keep polling after a sign-in ends or times out (Node `stopProcessTree`).
+fn stop_hermes_windows_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+    }
+}
+
+async fn kill_sign_in_child(provider: &str, child: &mut tokio::process::Child) {
+    #[cfg(windows)]
+    if provider == "hermes" {
+        if let Some(pid) = child.id() {
+            let _ = tokio::task::spawn_blocking(move || stop_hermes_windows_tree(pid)).await;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = provider;
+    let _ = child.start_kill();
+    let _ = child.wait().await;
 }
 
 /// How long a sign-in lives on the host before its client is stopped and what it printed is dropped.
@@ -47,39 +90,36 @@ pub const PASTED_CODE_MAX: usize = 2048;
 /// Maximum stdout/stderr bytes buffered while waiting for the sign-in URL/code.
 const OUTPUT_LIMIT: usize = 64 * 1024;
 
-/// Allowed environment keys for Codex / Claude / Hermes sign-in processes.
-const BASIC_SIGN_IN_ENV_KEYS: &[&str] = &[
-    "PATH",
-    "PATHEXT",
-    "COMSPEC",
-    "SYSTEMROOT",
-    "WINDIR",
-    "TEMP",
-    "TMP",
-    "TMPDIR",
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "USERNAME",
-    "USERPROFILE",
-    "HOMEDRIVE",
-    "HOMEPATH",
-    "APPDATA",
-    "LOCALAPPDATA",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "TERM",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "NO_PROXY",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "NODE_EXTRA_CA_CERTS",
-    "XDG_CONFIG_HOME",
-    "XDG_DATA_HOME",
-    "XDG_CACHE_HOME",
-    "XDG_STATE_HOME",
+/// Node's Hermes `safeEnvironment` (`src/main/agents/hermesRpc.ts:44`), lowercase.
+pub(crate) const HERMES_ENVIRONMENT_KEYS: &[&str] = &[
+    "path",
+    "pathext",
+    "systemroot",
+    "windir",
+    "comspec",
+    "temp",
+    "tmp",
+    "tmpdir",
+    "home",
+    "user",
+    "logname",
+    "username",
+    "userprofile",
+    "homedrive",
+    "homepath",
+    "appdata",
+    "localappdata",
+    "programdata",
+    "allusersprofile",
+    "lang",
+    "lc_all",
+    "lc_ctype",
+    "tz",
+    "https_proxy",
+    "http_proxy",
+    "no_proxy",
+    "ssl_cert_file",
+    "ssl_cert_dir",
 ];
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
@@ -152,73 +192,197 @@ impl SystemSignInBackend {
     }
 }
 
+/// Finds Hermes's private Python interpreter sitting beside the resolved `hermes` binary
+/// (`hermesPython`, `src/main/agents/hermesRpc.ts:70-74`).
+pub(crate) fn hermes_python(executable: &Path) -> Option<PathBuf> {
+    let bin = executable.parent()?;
+    let names: &[&str] = if cfg!(windows) {
+        &["python.exe", "python"]
+    } else {
+        &["python"]
+    };
+    names
+        .iter()
+        .map(|name| bin.join(name))
+        .find(|path| path.is_file())
+}
+
+/// Keeps discovered user tools on `PATH` while stripping Hermes's private venv `bin` folder when
+/// a private Python interpreter sits beside `executable` (`withHermesPath`, `hermesRpc.ts:77-84`).
+pub(crate) fn with_hermes_path(augmented_path: &str, executable: &Path) -> String {
+    if hermes_python(executable).is_none() {
+        return augmented_path.to_string();
+    }
+    let Some(private_bin) = executable.parent() else {
+        return augmented_path.to_string();
+    };
+    let filtered: Vec<PathBuf> = std::env::split_paths(augmented_path)
+        .filter(|folder| folder.as_path() != private_bin)
+        .collect();
+    std::env::join_paths(filtered)
+        .map(|os| os.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| augmented_path.to_string())
+}
+
+/// Runs a Python snippet through Hermes's private interpreter (`-I -c`) or the official launcher's
+/// `--run-module timeit` wrapper (`hermesPythonCommand`, `src/main/agents/hermesRpc.ts:87-91`).
+pub(crate) fn hermes_python_command(executable: &Path, script: &str) -> (PathBuf, Vec<String>) {
+    if let Some(python) = hermes_python(executable) {
+        (python, vec!["-I".into(), "-c".into(), script.into()])
+    } else {
+        (
+            executable.to_path_buf(),
+            vec![
+                "--run-module".into(),
+                "timeit".into(),
+                "--number".into(),
+                "1".into(),
+                "--repeat".into(),
+                "1".into(),
+                script.into(),
+            ],
+        )
+    }
+}
+
+/// Builds a Hermes account command (sign-in or logout) using a line-buffered Python wrapper so
+/// device codes flush immediately through pipes even under the official launcher's isolated `-I`
+/// Python (`hermesAccountCommand`, `src/host/providerSignIn.ts:74-92`).
+pub(crate) fn hermes_account_command(
+    resolved: ResolvedCli,
+    hermes_home: &Path,
+    args: &[&str],
+) -> SignInCommand {
+    let _ = std::fs::create_dir_all(hermes_home);
+    // Follow symlinks so private Python beside the real script is found (`findHermesExecutable`).
+    let real_executable = std::fs::canonicalize(&resolved.executable).unwrap_or(resolved.executable);
+    let mut argv = Vec::with_capacity(args.len() + 1);
+    argv.push("hermes");
+    argv.extend_from_slice(args);
+    let argv_json = serde_json::to_string(&argv).unwrap_or_else(|_| "[\"hermes\"]".into());
+    let script = format!(
+        "import sys\nsys.stdout.reconfigure(line_buffering=True)\nfrom hermes_cli.main import main\nsys.argv = {argv_json}\ntry:\n main()\nexcept SystemExit as error:\n if error.code not in (None, 0): raise"
+    );
+    let (executable, cmd_args) = if resolved.prefix_args.is_empty() {
+        hermes_python_command(&real_executable, &script)
+    } else {
+        let mut full_args = resolved.prefix_args;
+        full_args.extend(args.iter().map(|s| (*s).to_string()));
+        (real_executable.clone(), full_args)
+    };
+    let path_value = with_hermes_path(&resolved.augmented_path, &real_executable);
+    let env_overrides = vec![
+        ("PATH".into(), path_value),
+        ("HERMES_HOME".into(), hermes_home.to_string_lossy().into_owned()),
+        (
+            "CODEX_HOME".into(),
+            hermes_home.join("codex").to_string_lossy().into_owned(),
+        ),
+    ];
+    SignInCommand {
+        executable,
+        args: cmd_args,
+        allow_env_keys: Some(HERMES_ENVIRONMENT_KEYS),
+        env_overrides,
+    }
+}
+
+/// Pure builder for a provider's sign-in `SignInCommand`, matching Node's `defaultSignInCommand`
+/// (`src/host/providerSignIn.ts:98-133`).
+pub(crate) fn build_sign_in_command(
+    provider: &str,
+    data_dir: &Path,
+    resolved: ResolvedCli,
+) -> Option<SignInCommand> {
+    let args: &[&str] = provider_sign_in_args(provider)?;
+    if provider == "hermes" {
+        if data_dir.as_os_str().is_empty() {
+            return None;
+        }
+        return Some(hermes_account_command(resolved, &data_dir.join("hermes"), args));
+    }
+    let mut cmd_args: Vec<String> = resolved.prefix_args;
+    let (allow_env_keys, mut env_overrides): (Option<&'static [&'static str]>, Vec<(String, String)>) =
+        match provider {
+            "codex" => (
+                Some(CODEX_ENVIRONMENT_KEYS),
+                vec![("NO_COLOR".into(), "1".into())],
+            ),
+            "grok" => {
+                let mut overrides = grok_session_environment_overrides();
+                overrides.push(("NO_COLOR".into(), "1".into()));
+                (Some(GROK_ENVIRONMENT_KEYS), overrides)
+            }
+            "claude" => (Some(CLAUDE_ENVIRONMENT_KEYS), Vec::new()),
+            "cursor" => {
+                if data_dir.as_os_str().is_empty() {
+                    return None;
+                }
+                (
+                    Some(CURSOR_ENVIRONMENT_KEYS),
+                    vec![
+                        (
+                            "CURSOR_CONFIG_DIR".into(),
+                            data_dir
+                                .join("cursor")
+                                .join("config")
+                                .to_string_lossy()
+                                .into_owned(),
+                        ),
+                        ("CURSOR_INVOKED_AS".into(), "agent".into()),
+                        ("NO_OPEN_BROWSER".into(), "1".into()),
+                    ],
+                )
+            }
+            "antigravity" => {
+                if data_dir.as_os_str().is_empty() {
+                    return None;
+                }
+                write_antigravity_settings_google_account(data_dir).ok()?;
+                cmd_args.extend(antigravity_arguments(data_dir));
+                (
+                    Some(ANTIGRAVITY_ENVIRONMENT_KEYS),
+                    antigravity_environment_overrides(data_dir),
+                )
+            }
+            _ => return None,
+        };
+    env_overrides.push(("PATH".into(), resolved.augmented_path));
+    cmd_args.extend(args.iter().map(|s| (*s).to_string()));
+    Some(SignInCommand {
+        executable: resolved.executable,
+        args: cmd_args,
+        allow_env_keys,
+        env_overrides,
+    })
+}
+
+/// Pure builder for Hermes's logout `SignInCommand`, matching Node's `hermesAccountCommand`
+/// (`src/host/providerSignIn.ts:310-322`).
+pub(crate) fn build_hermes_logout_command(
+    data_dir: &Path,
+    resolved: ResolvedCli,
+) -> Option<SignInCommand> {
+    if data_dir.as_os_str().is_empty() {
+        return None;
+    }
+    Some(hermes_account_command(
+        resolved,
+        &data_dir.join("hermes"),
+        &["logout", "--provider", "openai-codex"],
+    ))
+}
+
 impl SignInBackend for SystemSignInBackend {
     fn resolve_command(&self, provider: &str) -> BoxFuture<'_, Option<SignInCommand>> {
         let provider = provider.to_string();
         let data_dir = self.data_directory.clone();
         Box::pin(async move {
-            let args: &[&str] = provider_sign_in_args(&provider)?;
+            let _ = provider_sign_in_args(&provider)?;
             tokio::task::spawn_blocking(move || {
                 let opts = CliLookupOptions::from_process_env();
                 let resolved = resolve_provider_cli(&provider, &data_dir, &opts)?;
-                let mut env_overrides = vec![("PATH".into(), resolved.augmented_path)];
-                let mut cmd_args: Vec<String> = resolved.prefix_args;
-                let allow_env_keys: Option<&'static [&'static str]> = match provider.as_str() {
-                    "codex" => {
-                        env_overrides.push(("NO_COLOR".into(), "1".into()));
-                        Some(BASIC_SIGN_IN_ENV_KEYS)
-                    }
-                    "grok" => {
-                        env_overrides.push(("NO_COLOR".into(), "1".into()));
-                        Some(GROK_ENVIRONMENT_KEYS)
-                    }
-                    "claude" => Some(BASIC_SIGN_IN_ENV_KEYS),
-                    "cursor" => {
-                        if !data_dir.as_os_str().is_empty() {
-                            env_overrides.push((
-                                "CURSOR_CONFIG_DIR".into(),
-                                data_dir.join("cursor").join("config").to_string_lossy().into_owned(),
-                            ));
-                        }
-                        env_overrides.push(("CURSOR_INVOKED_AS".into(), "agent".into()));
-                        env_overrides.push(("NO_OPEN_BROWSER".into(), "1".into()));
-                        Some(CURSOR_ENVIRONMENT_KEYS)
-                    }
-                    "antigravity" => {
-                        if !data_dir.as_os_str().is_empty() {
-                            let agy_root = data_dir.join("antigravity");
-                            env_overrides.push((
-                                "AGY_CONFIG_DIR".into(),
-                                agy_root.join("config").to_string_lossy().into_owned(),
-                            ));
-                        }
-                        Some(ANTIGRAVITY_ENVIRONMENT_KEYS)
-                    }
-                    "hermes" => {
-                        if !data_dir.as_os_str().is_empty() {
-                            let hermes_home = data_dir.join("hermes");
-                            let _ = std::fs::create_dir_all(&hermes_home);
-                            env_overrides.push((
-                                "HERMES_HOME".into(),
-                                hermes_home.to_string_lossy().into_owned(),
-                            ));
-                            env_overrides.push((
-                                "CODEX_HOME".into(),
-                                hermes_home.join("codex").to_string_lossy().into_owned(),
-                            ));
-                        }
-                        env_overrides.push(("PYTHONUNBUFFERED".into(), "1".into()));
-                        Some(BASIC_SIGN_IN_ENV_KEYS)
-                    }
-                    _ => return None,
-                };
-                cmd_args.extend(args.iter().map(|s| (*s).to_string()));
-                Some(SignInCommand {
-                    executable: resolved.executable,
-                    args: cmd_args,
-                    allow_env_keys,
-                    env_overrides,
-                })
+                build_sign_in_command(&provider, &data_dir, resolved)
             })
             .await
             .ok()
@@ -232,30 +396,7 @@ impl SignInBackend for SystemSignInBackend {
             tokio::task::spawn_blocking(move || {
                 let opts = CliLookupOptions::from_process_env();
                 let resolved = resolve_provider_cli("hermes", &data_dir, &opts)?;
-                let mut env_overrides = vec![
-                    ("PATH".into(), resolved.augmented_path),
-                    ("PYTHONUNBUFFERED".into(), "1".into()),
-                ];
-                if !data_dir.as_os_str().is_empty() {
-                    let hermes_home = data_dir.join("hermes");
-                    let _ = std::fs::create_dir_all(&hermes_home);
-                    env_overrides.push((
-                        "HERMES_HOME".into(),
-                        hermes_home.to_string_lossy().into_owned(),
-                    ));
-                    env_overrides.push((
-                        "CODEX_HOME".into(),
-                        hermes_home.join("codex").to_string_lossy().into_owned(),
-                    ));
-                }
-                let mut args = resolved.prefix_args;
-                args.extend(["logout".into(), "--provider".into(), "openai-codex".into()]);
-                Some(SignInCommand {
-                    executable: resolved.executable,
-                    args,
-                    allow_env_keys: Some(BASIC_SIGN_IN_ENV_KEYS),
-                    env_overrides,
-                })
+                build_hermes_logout_command(&data_dir, resolved)
             })
             .await
             .ok()
@@ -703,7 +844,7 @@ impl ProviderSignIns {
             None
         };
 
-        {
+        let early_ended = {
             let mut st = self.state.lock().unwrap();
             if st.closed
                 || st
@@ -711,40 +852,44 @@ impl ProviderSignIns {
                     .get(&id)
                     .is_none_or(|e| e.gen != gen || is_ended_stage(e.view.stage))
             {
-                let _ = child.start_kill();
-                return Ok(st
-                    .entries
-                    .get(&id)
-                    .map(|e| e.view.clone())
-                    .unwrap_or_else(|| ended_placeholder(&id, provider, shape)));
+                Some(
+                    st.entries
+                        .get(&id)
+                        .map(|e| e.view.clone())
+                        .unwrap_or_else(|| ended_placeholder(&id, provider, shape)),
+                )
+            } else {
+                if let Some(entry) = st.entries.get_mut(&id) {
+                    entry.stdin_tx = stdin_tx;
+                    entry.kill_tx = Some(kill_tx);
+                    entry.ready_tx = Some(ready_tx);
+                }
+                None
             }
-            if let Some(entry) = st.entries.get_mut(&id) {
-                entry.stdin_tx = stdin_tx;
-                entry.kill_tx = Some(kill_tx);
-                entry.ready_tx = Some(ready_tx);
-            }
+        };
+        if let Some(view) = early_ended {
+            kill_sign_in_child(provider, &mut child).await;
+            return Ok(view);
         }
 
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        if let Some(out) = stdout {
+        let stdout_task = child.stdout.take().map(|out| {
             spawn_output_reader(
                 out,
                 Arc::clone(&self.state),
                 id.clone(),
                 gen,
                 self.keep_ended,
-            );
-        }
-        if let Some(err) = stderr {
+            )
+        });
+        let stderr_task = child.stderr.take().map(|err| {
             spawn_output_reader(
                 err,
                 Arc::clone(&self.state),
                 id.clone(),
                 gen,
                 self.keep_ended,
-            );
-        }
+            )
+        });
 
         // Start timeout: if still `starting` after `start_timeout`, fail.
         {
@@ -798,7 +943,8 @@ impl ProviderSignIns {
             });
         }
 
-        // Child watcher: wait for exit or kill signal, and connect provider on exit 0.
+        // Child watcher: wait for exit or kill signal, drain stdout/stderr before inspecting exit
+        // state (Node uses `close`), and connect provider on exit 0.
         {
             let st_arc = Arc::clone(&self.state);
             let backend = Arc::clone(&self.backend);
@@ -809,11 +955,16 @@ impl ProviderSignIns {
                 let exit_code = tokio::select! {
                     status = child.wait() => status.ok().and_then(|s| s.code()),
                     _ = &mut kill_rx => {
-                        let _ = child.start_kill();
-                        let _ = child.wait().await;
+                        kill_sign_in_child(&provider_w, &mut child).await;
                         return;
                     }
                 };
+                if let Some(task) = stdout_task {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+                }
+                if let Some(task) = stderr_task {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+                }
                 let (client_id, was_starting, code_sent, still_active) = {
                     let mut st = st_arc.lock().unwrap();
                     let Some(entry) = st.entries.get_mut(&id_w) else {
@@ -989,21 +1140,22 @@ impl ProviderSignIns {
         let mut child = cmd.spawn().map_err(|_| {
             ProviderSignInRefusal("Hermes could not start to sign out. Try again.".into())
         })?;
-        let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
-            .await
-            .map_err(|_| {
-                let _ = child.start_kill();
-                ProviderSignInRefusal(
+        let status = match tokio::time::timeout(Duration::from_secs(30), child.wait()).await {
+            Ok(Ok(status)) => status,
+            Ok(Err(_)) => {
+                return Err(ProviderSignInRefusal(
                     "Hermes could not finish signing out. Check the connection and try again."
                         .into(),
-                )
-            })?
-            .map_err(|_| {
-                ProviderSignInRefusal(
+                ));
+            }
+            Err(_) => {
+                kill_sign_in_child("hermes", &mut child).await;
+                return Err(ProviderSignInRefusal(
                     "Hermes could not finish signing out. Check the connection and try again."
                         .into(),
-                )
-            })?;
+                ));
+            }
+        };
         if !status.success() {
             return Err(ProviderSignInRefusal(
                 "Hermes could not finish signing out. Check the connection and try again.".into(),
@@ -1056,7 +1208,7 @@ fn spawn_output_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
     id: String,
     gen: u64,
     keep_ended: Duration,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut buf = [0u8; 4096];
         loop {
@@ -1083,7 +1235,7 @@ fn spawn_output_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
                 }
             }
         }
-    });
+    })
 }
 
 fn parse_entry_locked(
@@ -1266,5 +1418,248 @@ mod tests {
 
         let logout_err = sign_ins.sign_out_hermes().await.unwrap_err();
         assert_eq!(logout_err.0, "Hermes could not start to sign out. Try again.");
+    }
+
+    #[test]
+    fn sign_in_command_builders_use_lowercase_env_lists_and_provider_parity() {
+        // B1: every allow-list passed to `keep_only_environment` must be strictly lowercase.
+        for (name, keys) in [
+            ("codex", CODEX_ENVIRONMENT_KEYS),
+            ("claude", CLAUDE_ENVIRONMENT_KEYS),
+            ("grok", GROK_ENVIRONMENT_KEYS),
+            ("cursor", CURSOR_ENVIRONMENT_KEYS),
+            ("antigravity", ANTIGRAVITY_ENVIRONMENT_KEYS),
+            ("hermes", HERMES_ENVIRONMENT_KEYS),
+        ] {
+            for key in keys {
+                assert_eq!(
+                    *key,
+                    key.to_ascii_lowercase(),
+                    "{name} allow-list contains non-lowercase key {key:?}"
+                );
+            }
+            assert!(keys.contains(&"home"), "{name} allow-list must keep home");
+            assert!(keys.contains(&"userprofile"), "{name} allow-list must keep userprofile");
+            assert!(keys.contains(&"systemroot"), "{name} allow-list must keep systemroot");
+            assert!(keys.contains(&"https_proxy"), "{name} allow-list must keep https_proxy");
+        }
+        assert!(CODEX_ENVIRONMENT_KEYS.contains(&"codex_home"));
+
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path();
+
+        // L1: Antigravity runs `acp --gemini-dir ... --app-data-dir antigravity-acp --login`,
+        // sets `GEMINI_HOME`/`AGY_ACP_FORCE_FILE_STORAGE`/`SSH_CONNECTION`, and writes `oauth-personal` settings.
+        let agy_cmd = build_sign_in_command(
+            "antigravity",
+            data_dir,
+            ResolvedCli {
+                executable: PathBuf::from("/usr/bin/agy"),
+                prefix_args: Vec::new(),
+                augmented_path: "/usr/bin".into(),
+            },
+        )
+        .expect("antigravity sign-in command");
+        assert_eq!(agy_cmd.args.first().map(String::as_str), Some("acp"));
+        assert!(agy_cmd.args.contains(&"--gemini-dir".to_string()));
+        assert!(agy_cmd.args.contains(&"--app-data-dir".to_string()));
+        assert!(agy_cmd.args.contains(&"antigravity-acp".to_string()));
+        assert_eq!(agy_cmd.args.last().map(String::as_str), Some("--login"));
+        assert!(agy_cmd.env_overrides.iter().any(|(k, _)| k == "GEMINI_HOME"));
+        assert!(agy_cmd
+            .env_overrides
+            .iter()
+            .any(|(k, v)| k == "AGY_ACP_FORCE_FILE_STORAGE" && v == "1"));
+        assert!(agy_cmd
+            .env_overrides
+            .iter()
+            .any(|(k, _)| k == "SSH_CONNECTION"));
+        assert!(!agy_cmd
+            .env_overrides
+            .iter()
+            .any(|(k, _)| k == "AGY_CONFIG_DIR"));
+        let settings_path = data_dir
+            .join("antigravity")
+            .join("gemini")
+            .join("antigravity-acp")
+            .join("settings.json");
+        let settings: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(settings["auth"]["type"], "oauth-personal");
+
+        // N1: Grok uses session allow-list + disables API-key auth and autoupdater.
+        let grok_cmd = build_sign_in_command(
+            "grok",
+            data_dir,
+            ResolvedCli {
+                executable: PathBuf::from("/usr/bin/grok"),
+                prefix_args: Vec::new(),
+                augmented_path: "/usr/bin".into(),
+            },
+        )
+        .expect("grok sign-in command");
+        assert_eq!(grok_cmd.allow_env_keys, Some(GROK_ENVIRONMENT_KEYS));
+        assert!(grok_cmd
+            .env_overrides
+            .iter()
+            .any(|(k, v)| k == "GROK_DISABLE_API_KEY_AUTH" && v == "1"));
+        assert!(grok_cmd
+            .env_overrides
+            .iter()
+            .any(|(k, v)| k == "GROK_DISABLE_AUTOUPDATER" && v == "1"));
+        assert!(grok_cmd
+            .env_overrides
+            .iter()
+            .any(|(k, v)| k == "NO_COLOR" && v == "1"));
+
+        // L2: Hermes uses line-buffered Python wrapper for both sign-in and logout; private venv python
+        // is preferred with `-I -c` and its bin folder is stripped from PATH.
+        let hermes_bin = data_dir.join("hermes-venv-bin");
+        std::fs::create_dir_all(&hermes_bin).unwrap();
+        let fake_hermes = hermes_bin.join(if cfg!(windows) { "hermes.exe" } else { "hermes" });
+        let fake_python = hermes_bin.join(if cfg!(windows) { "python.exe" } else { "python" });
+        std::fs::write(&fake_hermes, b"").unwrap();
+        std::fs::write(&fake_python, b"").unwrap();
+        let real_bin = std::fs::canonicalize(&hermes_bin).unwrap();
+        let other_bin = data_dir.join("other-tools");
+        std::fs::create_dir_all(&other_bin).unwrap();
+        let joined_path = std::env::join_paths([real_bin.as_path(), other_bin.as_path()])
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let hermes_cmd = build_sign_in_command(
+            "hermes",
+            data_dir,
+            ResolvedCli {
+                executable: fake_hermes.clone(),
+                prefix_args: Vec::new(),
+                augmented_path: joined_path.clone(),
+            },
+        )
+        .expect("hermes sign-in command");
+        assert_eq!(
+            hermes_cmd.executable,
+            std::fs::canonicalize(&fake_python).unwrap()
+        );
+        assert_eq!(hermes_cmd.args[0], "-I");
+        assert_eq!(hermes_cmd.args[1], "-c");
+        assert!(hermes_cmd.args[2].contains("line_buffering=True"));
+        assert!(hermes_cmd.args[2].contains("openai-codex"));
+        let hermes_path = hermes_cmd
+            .env_overrides
+            .iter()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        assert!(
+            std::env::split_paths(hermes_path).all(|p| p != real_bin),
+            "private venv bin must be stripped from Hermes PATH: {hermes_path}"
+        );
+        assert_eq!(hermes_cmd.allow_env_keys, Some(HERMES_ENVIRONMENT_KEYS));
+
+        // Official launcher fallback (no sibling python) uses `--run-module timeit`.
+        let launcher_bin = data_dir.join("hermes-launcher");
+        std::fs::create_dir_all(&launcher_bin).unwrap();
+        let fake_launcher = launcher_bin.join("hermes");
+        std::fs::write(&fake_launcher, b"").unwrap();
+        let logout_cmd = build_hermes_logout_command(
+            data_dir,
+            ResolvedCli {
+                executable: fake_launcher.clone(),
+                prefix_args: Vec::new(),
+                augmented_path: "/usr/bin".into(),
+            },
+        )
+        .expect("hermes logout command");
+        assert_eq!(
+            logout_cmd.executable,
+            std::fs::canonicalize(&fake_launcher).unwrap()
+        );
+        assert_eq!(logout_cmd.args[0], "--run-module");
+        assert_eq!(logout_cmd.args[1], "timeit");
+        assert!(logout_cmd.args[6].contains("line_buffering=True"));
+        assert!(logout_cmd.args[6].contains("\"logout\""));
+    }
+
+    #[tokio::test]
+    async fn sign_in_preserves_allowlisted_home_env_and_drains_output_before_exit() {
+        // B1 live spawn: verify `keep_only_environment` with `CODEX_ENVIRONMENT_KEYS` actually
+        // delivers the host's HOME/USERPROFILE into the child process.
+        #[cfg(windows)]
+        let env_cmd = SignInCommand {
+            executable: PathBuf::from("cmd"),
+            args: vec![
+                "/C".into(),
+                "if defined USERPROFILE (echo https://auth.openai.com/codex/device?ok=1 & echo ABCD-12345 & ping -n 2 127.0.0.1 >NUL) else (echo NO_HOME & exit /b 1)".into(),
+            ],
+            allow_env_keys: Some(CODEX_ENVIRONMENT_KEYS),
+            env_overrides: Vec::new(),
+        };
+        #[cfg(not(windows))]
+        let env_cmd = SignInCommand {
+            executable: PathBuf::from("/bin/sh"),
+            args: vec![
+                "-c".into(),
+                "if [ -n \"$HOME\" ]; then printf 'https://auth.openai.com/codex/device?ok=1\\nABCD-12345\\n'; sleep 1; else echo NO_HOME; exit 1; fi".into(),
+            ],
+            allow_env_keys: Some(CODEX_ENVIRONMENT_KEYS),
+            env_overrides: Vec::new(),
+        };
+        let sign_ins = ProviderSignIns::with_timeouts(
+            Arc::new(MockSignInBackend {
+                command: Some(env_cmd),
+                hermes_logout: None,
+                connect_error: None,
+            }),
+            Duration::from_secs(10),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+        );
+        let view = sign_ins.start("codex", "client-a").await.unwrap();
+        assert_eq!(view.stage, "waiting", "child must see HOME/USERPROFILE: {view:?}");
+        assert_eq!(view.code.as_deref(), Some("ABCD-12345"));
+        sign_ins.cancel(&view.id, "client-a");
+
+        // N3 live spawn: child prints a disallowed URL and exits non-zero immediately; output
+        // readers must drain before exit handling so the disallowed-page message wins.
+        #[cfg(windows)]
+        let drain_cmd = SignInCommand {
+            executable: PathBuf::from("cmd"),
+            args: vec![
+                "/C".into(),
+                "echo https://evil.example/login & exit /b 1".into(),
+            ],
+            allow_env_keys: Some(CODEX_ENVIRONMENT_KEYS),
+            env_overrides: Vec::new(),
+        };
+        #[cfg(not(windows))]
+        let drain_cmd = SignInCommand {
+            executable: PathBuf::from("/bin/sh"),
+            args: vec![
+                "-c".into(),
+                "printf 'https://evil.example/login\\n'; exit 1".into(),
+            ],
+            allow_env_keys: Some(CODEX_ENVIRONMENT_KEYS),
+            env_overrides: Vec::new(),
+        };
+        let drain_sign_ins = ProviderSignIns::with_timeouts(
+            Arc::new(MockSignInBackend {
+                command: Some(drain_cmd),
+                hermes_logout: None,
+                connect_error: None,
+            }),
+            Duration::from_secs(10),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+        );
+        let drained = drain_sign_ins.start("codex", "client-a").await.unwrap();
+        assert_eq!(drained.stage, "failed", "{drained:?}");
+        assert!(
+            drained
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("page Sotto does not open")),
+            "expected disallowed-page message after draining output, got: {drained:?}"
+        );
     }
 }

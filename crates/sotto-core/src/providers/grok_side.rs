@@ -58,21 +58,34 @@ fn absolute_setting(key: &str) -> Option<PathBuf> {
     std::env::var_os(key).map(PathBuf::from).filter(|path| path.is_absolute())
 }
 
+/// Environment overrides Node's `grokEnvironment` applies on top of `SESSION_ENVIRONMENT_KEYS`:
+/// the user's own Grok home and sign-in file when absolute, no API-key sign-in, no self-update,
+/// and every tool request refused and never remembered.
+pub(crate) fn session_environment_overrides() -> Vec<(String, String)> {
+    let mut overrides = Vec::new();
+    for key in ["GROK_HOME", "GROK_AUTH_PATH"] {
+        if let Some(path) = absolute_setting(key) {
+            overrides.push((key.into(), path.to_string_lossy().into_owned()));
+        }
+    }
+    overrides.extend([
+        ("GROK_DISABLE_API_KEY_AUTH".into(), "1".into()),
+        ("GROK_DISABLE_AUTOUPDATER".into(), "1".into()),
+        ("GROK_DEFAULT_SELECTED_PERMISSION".into(), "reject".into()),
+        ("GROK_REMEMBER_TOOL_APPROVALS".into(), "0".into()),
+    ]);
+    overrides
+}
+
 /// Node's `grokEnvironment`: what a Grok thread's own process starts on. The allow-list, the user's own Grok home and
 /// sign-in file when the host names them absolutely, no API-key sign-in, no self-update, and every tool request refused
 /// and never remembered. The PATH the lookup found the client on is the caller's to add after this.
 pub(crate) fn session_environment(command: &mut Command) {
+    let overrides = session_environment_overrides();
     keep_only_environment(command, SESSION_ENVIRONMENT_KEYS);
-    for key in ["GROK_HOME", "GROK_AUTH_PATH"] {
-        if let Some(path) = absolute_setting(key) {
-            command.env(key, path);
-        }
+    for (key, value) in overrides {
+        command.env(key, value);
     }
-    command
-        .env("GROK_DISABLE_API_KEY_AUTH", "1")
-        .env("GROK_DISABLE_AUTOUPDATER", "1")
-        .env("GROK_DEFAULT_SELECTED_PERMISSION", "reject")
-        .env("GROK_REMEMBER_TOOL_APPROVALS", "0");
 }
 
 /// What Node's `withSession` gives a side call: its own allow-list, the throwaway `home` and the user's own sign-in file,
