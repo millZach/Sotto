@@ -45,23 +45,17 @@ fn apply_windows_no_window(cmd: &mut Command) {
 
 /// Kills a Hermes launcher's process tree on Windows (`taskkill /T /F /PID`) so its isolated
 /// Python child does not keep polling after a sign-in ends or times out (Node `stopProcessTree`).
+#[cfg(windows)]
 fn stop_hermes_windows_tree(pid: u32) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = std::process::Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = pid;
-    }
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = std::process::Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
 }
 
 async fn kill_sign_in_child(provider: &str, child: &mut tokio::process::Child) {
