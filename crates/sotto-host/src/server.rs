@@ -5420,17 +5420,18 @@ mod tests {
         assert_eq!(made["ok"], true, "{made}");
         assert_eq!(made["result"]["error"], Value::Null, "{made}");
 
-        // Desktop client gets in-shell refusal (not protocol Forbidden) for an unchecked provider.
+        // Desktop client gets in-shell refusal (not protocol Forbidden) for an unchecked provider
+        // (`grok` is held/unconnected on AskingHost, so it is never checked by startup background checks).
         let desktop_refused = host
             .ask(
                 &mut desktop,
-                json!({ "v": 1, "id": "desk-q", "op": "command", "command": { "type": "queue-client-updates", "providers": ["codex"] } }),
+                json!({ "v": 1, "id": "desk-q", "op": "command", "command": { "type": "queue-client-updates", "providers": ["grok"] } }),
             )
             .await;
         assert_eq!(desktop_refused["ok"], true, "{desktop_refused}");
         assert_eq!(
             desktop_refused["result"]["error"].as_str(),
-            Some("Sotto has not checked Codex yet. Check again, then update it."),
+            Some("Sotto has not checked Grok Build yet. Check again, then update it."),
             "{desktop_refused}"
         );
 
