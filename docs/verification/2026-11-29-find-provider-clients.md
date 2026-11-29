@@ -43,6 +43,8 @@ The new tests that a client is found fail on the code before the fix. The new te
 - an editor's `antigravity.cmd` is never read;
 - the registry is never read for an environment a caller gives.
 
+The second review's fixes each have a test that fails before them: pnpm's, Yarn's and Bun's folder named with a trailing separator, forward slashes or a link; a `node_modules\.bin` on PATH with a trailing separator; Yarn's global folder reached through a link; a registry variable that holds several folders or a quoted one; and an `antigravity` built for another of macOS and Linux.
+
 The containment and network-share tests fail on this branch before its review fixes. On a Mac or Linux computer with Cursor's or Google's CLI in `/opt/homebrew/bin`, `/usr/local/bin` or Linuxbrew's `bin`, the Cursor and Antigravity tests that expect nothing are skipped, since the lookup always searches those folders last.
 
 Two of the layouts in the first list were not seen on a real install:
