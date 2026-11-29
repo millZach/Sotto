@@ -111,3 +111,29 @@ it.skipIf(systemAntigravity)('never takes an agy that leads into the Antigravity
   const wrapper = await write(join(root, 'brew', 'bin', 'agy'), '#!/bin/bash\nexec "/opt/homebrew/Caskroom/antigravity-cli/1.0.0/antigravity" "$@"\n')
   expect(await findAntigravityExecutable(environment(appBin, join(share, 'bin'), join(root, 'brew', 'bin')), lookup('darwin'))).toBe(wrapper)
 })
+
+it.skipIf(systemAntigravity)('takes neither an agy inside an app bundle nor an antigravity built for another system', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'sotto-antigravity-native-')); roots.push(root)
+  const home = join(root, 'home')
+  const write = async (path: string, contents: Buffer): Promise<string> => {
+    await mkdir(dirname(path), { recursive: true }); await writeFile(path, contents); await chmod(path, 0o755); return path
+  }
+  const ELF = Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0]), MACHO = Buffer.from([0xcf, 0xfa, 0xed, 0xfe]), MZ = Buffer.from([0x4d, 0x5a, 0x90, 0])
+  const lookup = (platform: NodeJS.Platform) => ({ home, platform, loginShellPath: async () => undefined, registryPath: async () => [] })
+  const environment = (...folders: string[]) => ({ PATH: folders.join(delimiter), MISE_DATA_DIR: join(root, 'no-mise'), HOMEBREW_PREFIX: join(root, 'no-brew') })
+  // macOS: a program in an app bundle's own folder is that app's, whatever it is named, as for antigravity.
+  const macOS = join(root, 'Applications', 'Antigravity.app', 'Contents', 'MacOS')
+  await write(join(macOS, 'agy'), MACHO)
+  expect(await findAntigravityExecutable(environment(macOS), lookup('darwin'))).toBeUndefined()
+  // A program by the name antigravity is Google's CLI only when it is built for the system it is found on.
+  const windowsBuild = join(root, 'windows-build'), linuxBuild = join(root, 'linux-build')
+  await write(join(windowsBuild, 'antigravity'), MZ)
+  expect(await findAntigravityExecutable(environment(windowsBuild), lookup('linux'))).toBeUndefined()
+  await write(join(linuxBuild, 'antigravity.exe'), ELF)
+  expect(await findAntigravityExecutable(environment(linuxBuild), lookup('win32'))).toBeUndefined()
+  // Each is still found on its own system.
+  const windowsCli = await write(join(windowsBuild, 'antigravity.exe'), MZ)
+  expect(await findAntigravityExecutable(environment(windowsBuild), lookup('win32'))).toBe(windowsCli)
+  const linuxCli = await write(join(linuxBuild, 'antigravity'), ELF)
+  expect(await findAntigravityExecutable(environment(linuxBuild), lookup('linux'))).toBe(linuxCli)
+})

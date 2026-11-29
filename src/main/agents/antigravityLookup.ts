@@ -19,6 +19,8 @@ export interface AntigravityLookup extends Omit<CliLookupOptions, 'environment'>
 
 // No `.cmd` or `.bat`: `agy` is started without a shell, and Windows starts a batch file only through one.
 const NAMES = /^(?:agy|antigravity)(?:\.exe)?$/iu
+/** A file inside a macOS app bundle, which is that app's own and never Google's CLI. */
+const APP_BUNDLE = /\.app[\\/]Contents[\\/]/iu
 
 /** Whether a path names Antigravity's program, by its own name or the name its link points at. */
 export async function isAntigravityProgram(candidate: string): Promise<boolean> {
@@ -70,13 +72,14 @@ export async function findAntigravityExecutable(environment: NodeJS.ProcessEnv =
 /**
  * Whether an `agy` is Google's Antigravity CLI rather than a link into the Antigravity editor. The editor's first
  * Homebrew cask linked `$HOMEBREW_PREFIX/bin/agy` to the editor's launcher, the name and folder Google's CLI takes now,
- * so an `agy` whose real file is the editor's is passed over. Homebrew's cask for the CLI writes `agy` as a script that
- * starts the CLI, so a script is not refused for this name.
+ * so an `agy` whose real file is the editor's, or any file inside an app bundle, is passed over. Homebrew's cask for
+ * the CLI writes `agy` as a script that starts the CLI, so a script is not refused for this name.
  */
 async function agyCli(candidate: string, platform: NodeJS.Platform): Promise<string | undefined> {
   const executable = await executableFile(candidate, platform)
   if (!executable) return undefined
-  return await editorFile(await realpath(executable).catch(() => executable)) ? undefined : executable
+  const real = await realpath(executable).catch(() => executable)
+  return APP_BUNDLE.test(real) || await editorFile(real) ? undefined : executable
 }
 /**
  * Whether a program found by the name `antigravity` is Google's Antigravity CLI rather than the Antigravity editor. The
@@ -84,14 +87,15 @@ async function agyCli(candidate: string, platform: NodeJS.Platform): Promise<str
  * (`/usr/local/bin/antigravity` into `Antigravity.app`, `/usr/bin/antigravity` into `/usr/share/antigravity/bin`) and
  * `antigravity.cmd` on Windows, and its own program is `Antigravity.exe` or `/usr/share/antigravity/antigravity` beside
  * its `resources/app`. Google's CLI is one native program, so a script, a program inside an app bundle and an Electron
- * app's own program are passed over, and the editor is never started as `agy`.
+ * app's own program are passed over, and the editor is never started as `agy`. The program must be built for this
+ * system: a Windows program on Windows, ELF or Mach-O elsewhere.
  */
 async function antigravityCli(candidate: string, platform: NodeJS.Platform): Promise<string | undefined> {
   const executable = await executableFile(candidate, platform)
   if (!executable) return undefined
   const real = await realpath(executable).catch(() => executable)
-  if (/\.app[\\/]Contents[\\/]/iu.test(real) || await editorFile(real)) return undefined
-  return await nativeProgram(real) ? executable : undefined
+  if (APP_BUNDLE.test(real) || await editorFile(real)) return undefined
+  return await nativeProgram(real, platform) ? executable : undefined
 }
 const appFolder = (folder: string): Promise<boolean> => stat(join(folder, 'resources', 'app')).then(info => info.isDirectory(), () => false)
 /**
@@ -103,14 +107,14 @@ async function editorFile(real: string): Promise<boolean> {
   const folder = dirname(real)
   return await appFolder(folder) || basename(folder).toLowerCase() === 'bin' && await appFolder(dirname(folder))
 }
-/** ELF, Mach-O (either width and byte order, and universal) or a Windows program. */
-async function nativeProgram(file: string): Promise<boolean> {
+/** A Windows program on Windows; ELF or Mach-O (either width and byte order, and universal) elsewhere. */
+async function nativeProgram(file: string, platform: NodeJS.Platform): Promise<boolean> {
   try {
     const handle = await open(file, 'r')
     try {
       const head = Buffer.alloc(4)
       const { bytesRead } = await handle.read(head, 0, 4, 0)
-      if (bytesRead >= 2 && head.toString('latin1', 0, 2) === 'MZ') return true
+      if (platform === 'win32') return bytesRead >= 2 && head.toString('latin1', 0, 2) === 'MZ'
       return bytesRead === 4 && ['7f454c46', 'feedface', 'cefaedfe', 'feedfacf', 'cffaedfe', 'cafebabe', 'bebafeca'].includes(head.toString('hex'))
     } finally { await handle.close() }
   } catch { return false }
