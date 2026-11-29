@@ -129,7 +129,9 @@ const variableOf = (environment: NodeJS.ProcessEnv, name: string): string | unde
 async function ownedByAnotherManager(executable: string, environment: NodeJS.ProcessEnv, markers: readonly string[]): Promise<boolean> {
   const paths = [...new Set([executable, await realpath(executable).catch(() => executable)])]
   if (paths.some(path => [...markers, ...YARN_GLOBAL].some(marker => path.toLowerCase().includes(marker)))) return true
-  const homes = MANAGER_HOMES.map(name => variableOf(environment, name)).filter((value): value is string => Boolean(value) && isAbsolute(value!))
+  const named = MANAGER_HOMES.map(name => variableOf(environment, name)).filter((value): value is string => Boolean(value) && isAbsolute(value!))
+  // The folder as the variable names it and as it really is: a copy found by its real path lies under the real folder.
+  const homes = [...new Set([...named, ...await Promise.all(named.map(home => realpath(home).catch(() => home)))])]
   return paths.some(path => homes.some(directory => within(path, directory)))
 }
 
@@ -149,8 +151,11 @@ function ownHome(provider: ProviderId, environment: NodeJS.ProcessEnv, platform:
 function grokBin(environment: NodeJS.ProcessEnv): string {
   return join(environment.GROK_HOME && isAbsolute(environment.GROK_HOME) ? environment.GROK_HOME : join(homedir(), '.grok'), 'bin')
 }
+/** A folder spelled one way: `/` as `\` on Windows, without a trailing separator, in any case. */
+const folderSpelling = (value: string): string => (sep === '\\' ? value.replace(/\//gu, '\\') : value).replace(/[\\/]+$/u, '').toLowerCase()
+/** Whether a path lies below a folder, however either is spelled: `D:/tools/`, `D:\tools\` and `D:\tools` are one folder. */
 const within = (path: string, directory: string): boolean =>
-  path.toLowerCase().startsWith(`${directory.toLowerCase()}${sep}`)
+  folderSpelling(path).startsWith(`${folderSpelling(directory)}${sep}`)
 const sameFolder = (left: string, right: string, platform: NodeJS.Platform): boolean => {
   const clean = (value: string): string => value.replace(/[\\/]+$/u, '')
   return platform === 'win32' ? clean(left).toLowerCase() === clean(right).toLowerCase() : clean(left) === clean(right)

@@ -486,6 +486,22 @@ describe('the CLI lookup on Windows', () => {
     const program = await npmClaude(npm)
     expect(await detectClientInstall('claude', program, NO_MISE, 'win32')).toEqual({ channel: 'npm', npmPrefix: npm })
   })
+
+  it('knows a Claude Code under bun\'s, pnpm\'s or Yarn\'s own folder however that tool\'s variable spells the folder', async () => {
+    const NO_MISE = { MISE_DATA_DIR: join(root, 'no-mise') }
+    const own = join(root, 'my-manager')
+    const program = await claudePackage(own)
+    const linked = join(root, 'manager-link')
+    await symlink(own, linked, 'junction')
+    for (const variable of ['YARN_GLOBAL_FOLDER', 'PNPM_HOME', 'BUN_INSTALL']) {
+      // A trailing separator, forward slashes, both, or a link to the folder, as Git Bash and junctions leave them.
+      for (const spelling of [`${own}\\`, own.replaceAll('\\', '/'), `${own.replaceAll('\\', '/')}/`, linked]) {
+        const install = await detectClientInstall('claude', program, { ...NO_MISE, [variable]: spelling }, 'win32')
+        expect(install, `${variable}=${spelling}`).toEqual({ channel: 'unknown' })
+        expect(byHandFor('claude', install, 'win32'), `${variable}=${spelling}`).toBeUndefined()
+      }
+    }
+  })
 })
 
 describe('the PATH a found client runs with', () => {
