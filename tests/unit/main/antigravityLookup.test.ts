@@ -80,9 +80,10 @@ it.skipIf(systemAntigravity)('never takes the Antigravity editor’s own antigra
   await write(join(share, 'bin', 'antigravity'), launcher)
   await write(join(share, 'antigravity'), ELF); await mkdir(join(share, 'resources', 'app'), { recursive: true })
   expect(await findAntigravityExecutable(environment(join(share, 'bin'), share), lookup('linux'))).toBeUndefined()
-  // Windows: Antigravity.exe beside its resources\app, should its folder be on PATH.
+  // Windows: Antigravity.exe beside its resources\app, should its folder be on PATH. Windows matches names in any case;
+  // the file is written by the name the lookup asks for, so a case-sensitive file system reaches it too.
   const editor = join(root, 'Antigravity')
-  await write(join(editor, 'Antigravity.exe'), MZ); await mkdir(join(editor, 'resources', 'app'), { recursive: true })
+  await write(join(editor, 'antigravity.exe'), MZ); await mkdir(join(editor, 'resources', 'app'), { recursive: true })
   expect(await findAntigravityExecutable(environment(editor), lookup('win32'))).toBeUndefined()
   // Google's CLI under that name is one native program, and it is still found.
   const cli = await write(join(home, '.local', 'bin', 'antigravity'), ELF)
