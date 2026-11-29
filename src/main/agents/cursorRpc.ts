@@ -1,6 +1,6 @@
 import { stderrRateExceeded } from './stderrRate'
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { access, constants, mkdir, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { z } from 'zod'
@@ -96,8 +96,7 @@ export async function findCursorProgram(environment: NodeJS.ProcessEnv = process
     const version = await newestCursorVersion(join(root, 'versions'))
     if (!version) return undefined
     const folder = join(root, 'versions', version), node = join(folder, 'node.exe'), index = join(folder, 'index.js')
-    try { await access(node, constants.F_OK); await access(index, constants.F_OK) } catch { return undefined }
-    return { executable: node, args: [index] }
+    return await isFile(node) && await isFile(index) ? { executable: node, args: [index] } : undefined
   }
   const first = [join(lookup.home ?? homedir(), '.local', 'bin')], accept = (candidate: string) => cursorAgent(candidate, platform)
   const found = await findCli({ name: 'agent', first, accept }, { ...lookup, environment })
@@ -115,9 +114,9 @@ async function cursorAgent(candidate: string, platform: NodeJS.Platform): Promis
   const executable = await executableFile(candidate, platform)
   if (!executable) return undefined
   const real = await realpath(executable).catch(() => executable)
-  try { await access(join(dirname(real), 'index.js'), constants.F_OK); await access(join(dirname(real), 'node'), constants.F_OK) } catch { return undefined }
-  return real
+  return await isFile(join(dirname(real), 'index.js')) && await isFile(join(dirname(real), 'node')) ? real : undefined
 }
+const isFile = (path: string): Promise<boolean> => stat(path).then(info => info.isFile(), () => false)
 /** Cursor's program as one path, for the checks that need only that: its `node.exe` on Windows, its `agent` elsewhere. */
 export async function findCursorExecutable(environment: NodeJS.ProcessEnv = process.env, lookup: Omit<CliLookupOptions, 'environment'> = {}): Promise<string | undefined> {
   return (await findCursorProgram(environment, lookup))?.executable

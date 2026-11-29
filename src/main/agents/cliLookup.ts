@@ -375,7 +375,7 @@ function insidePackage(path: string, packages: readonly string[]): boolean {
  * launcher of the same name (an editor's `antigravity.cmd`) names no package of the client's. The launcher and the
  * program are opened only once their real paths are known to be on this computer.
  */
-export async function launchedPrograms(folder: string, file: string, packages: readonly string[], steps = 1): Promise<string[]> {
+async function launchedPrograms(folder: string, file: string, packages: readonly string[], steps = 1): Promise<string[]> {
   if (!packages.length || NETWORK.test(folder)) return []
   const name = `${file.replace(/\.exe$/iu, '')}.cmd`
   const launcher = await realPathBelow(folder, join(folder, name))

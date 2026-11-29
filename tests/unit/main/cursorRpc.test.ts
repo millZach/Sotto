@@ -67,6 +67,17 @@ describe('Finding Cursor', () => {
     expect(await findCursorProgram({}, { platform: 'win32' })).toBeUndefined()
   })
 
+  it.skipIf(systemCursor)('takes Cursor’s node and index.js only as files, never folders by those names', async () => {
+    const local = await folder()
+    const version = join(local, 'cursor-agent', 'versions', '2026.10.22-27dcf5f')
+    await mkdir(join(version, 'node.exe'), { recursive: true }); await mkdir(join(version, 'index.js'), { recursive: true })
+    expect(await findCursorProgram({ LOCALAPPDATA: local }, { platform: 'win32' })).toBeUndefined()
+    const home = await folder(), plain = join(home, 'cursor-plain')
+    await mkdir(join(plain, 'node'), { recursive: true }); await mkdir(join(plain, 'index.js'), { recursive: true })
+    await writeFile(join(plain, 'agent'), '#!/usr/bin/env bash\n'); await chmod(join(plain, 'agent'), 0o755)
+    expect(await findCursorProgram({ PATH: plain, MISE_DATA_DIR: join(home, 'no-mise') }, { home, platform: 'linux', loginShellPath: async () => undefined })).toBeUndefined()
+  })
+
   it.skipIf(systemCursor)('takes an agent on macOS and Linux only from Cursor’s own program folder, never Grok Build’s agent on PATH', async () => {
     const home = await folder()
     const lookup = { home, platform: 'linux' as const, loginShellPath: async () => undefined }
