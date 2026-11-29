@@ -1,7 +1,7 @@
 // @vitest-environment node
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { compareCursorVersions, cursorEnvironment, cursorProgramOf, cursorPublishedVersion, findCursorProgram, newestCursorVersion, parseCursorVersion,
   writeCursorConfig, CURSOR_CLI_VERSION } from '../../../src/main/agents/cursorRpc'
@@ -55,6 +55,58 @@ describe('Finding Cursor', () => {
   it('finds nothing where Cursor is not installed', async () => {
     expect(await findCursorProgram({ LOCALAPPDATA: await folder() }, { platform: 'win32' })).toBeUndefined()
     expect(await findCursorProgram({}, { platform: 'win32' })).toBeUndefined()
+  })
+
+  it('takes an agent on macOS and Linux only from Cursor’s own program folder, never Grok Build’s agent on PATH', async () => {
+    const home = await folder()
+    const lookup = { home, platform: 'linux' as const, loginShellPath: async () => undefined }
+    const program = async (path: string, contents: string | Buffer): Promise<string> => {
+      await mkdir(dirname(path), { recursive: true }); await writeFile(path, contents); await chmod(path, 0o755); return path
+    }
+    // Grok Build's installer keeps an `agent` of its own beside `grok`, and puts that folder on PATH.
+    const grokBin = join(home, '.grok', 'bin')
+    await program(join(grokBin, 'grok'), Buffer.from([0x7f, 0x45, 0x4c, 0x46]))
+    await program(join(grokBin, 'agent'), Buffer.from([0x7f, 0x45, 0x4c, 0x46]))
+    const environment = { PATH: grokBin, MISE_DATA_DIR: join(home, 'no-mise') }
+    expect(await findCursorProgram(environment, lookup)).toBeUndefined()
+    // Cursor's installer: the version folder holds its launcher, its own node and index.js, and ~/.local/bin links to it.
+    const versionFolder = join(home, '.local', 'share', 'cursor-agent', 'versions', '2026.10.22-27dcf5f')
+    const launcher = await program(join(versionFolder, 'cursor-agent'), '#!/usr/bin/env bash\nexec -a "$0" "$(dirname "$(readlink -f "$0")")/node" --use-system-ca "$(dirname "$(readlink -f "$0")")/index.js" "$@"\n')
+    await program(join(versionFolder, 'node'), Buffer.from([0x7f, 0x45, 0x4c, 0x46]))
+    await writeFile(join(versionFolder, 'index.js'), '')
+    await mkdir(join(home, '.local', 'bin'), { recursive: true })
+    const linked = await symlink(launcher, join(home, '.local', 'bin', 'agent')).then(() => true, () => false)
+    if (linked) expect(await findCursorProgram(environment, lookup)).toEqual({ executable: await realpath(launcher), args: [] })
+    // Where this account may not make a link, an `agent` beside Cursor's node and index.js stands for one, after Grok's on PATH.
+    const plain = join(home, 'cursor-plain')
+    const agent = await program(join(plain, 'agent'), '#!/usr/bin/env bash\n')
+    await program(join(plain, 'node'), Buffer.from([0x7f, 0x45, 0x4c, 0x46])); await writeFile(join(plain, 'index.js'), '')
+    expect(await findCursorProgram({ ...environment, PATH: [grokBin, plain].join(delimiter) }, { ...lookup, home: join(home, 'elsewhere') }))
+      .toEqual({ executable: await realpath(agent), args: [] })
+  })
+
+  it('finds the cursor-agent Homebrew’s cask links on macOS, which puts no agent beside it', async () => {
+    const home = await folder()
+    const lookup = { home, platform: 'darwin' as const, loginShellPath: async () => undefined }
+    const program = async (path: string, contents: string | Buffer): Promise<string> => {
+      await mkdir(dirname(path), { recursive: true }); await writeFile(path, contents); await chmod(path, 0o755); return path
+    }
+    // The cask keeps Cursor's package as it ships, launcher beside its node and index.js, and links only cursor-agent.
+    const prefix = join(home, 'homebrew')
+    const dist = join(prefix, 'Caskroom', 'cursor-cli', '2026.11.22-e9042b2', 'dist-package')
+    const launcher = await program(join(dist, 'cursor-agent'), '#!/usr/bin/env bash\n')
+    await program(join(dist, 'node'), Buffer.from([0xcf, 0xfa, 0xed, 0xfe])); await writeFile(join(dist, 'index.js'), '')
+    const environment = { PATH: join(home, 'empty'), HOMEBREW_PREFIX: prefix, MISE_DATA_DIR: join(home, 'no-mise') }
+    await mkdir(join(prefix, 'bin'), { recursive: true })
+    const linked = await symlink(launcher, join(prefix, 'bin', 'cursor-agent')).then(() => true, () => false)
+    if (linked) expect(await findCursorProgram(environment, lookup)).toEqual({ executable: await realpath(launcher), args: [] })
+    // Where this account may not make a link, the cask's own folder on PATH stands for one.
+    expect(await findCursorProgram({ ...environment, PATH: dist, HOMEBREW_PREFIX: join(home, 'no-brew') }, lookup))
+      .toEqual({ executable: await realpath(launcher), args: [] })
+    // A cursor-agent that is not beside Cursor's node and index.js is not Cursor's.
+    const stray = join(home, 'stray')
+    await program(join(stray, 'cursor-agent'), '#!/usr/bin/env bash\n')
+    expect(await findCursorProgram({ ...environment, PATH: stray, HOMEBREW_PREFIX: join(home, 'no-brew') }, lookup)).toBeUndefined()
   })
 })
 

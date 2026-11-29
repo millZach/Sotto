@@ -4,7 +4,7 @@ import { access, constants, mkdir, readdir, readFile, realpath, rename, rm, writ
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { z } from 'zod'
-import { findCli, withCliPath, type CliLookupOptions } from './cliLookup'
+import { executableFile, findCli, withCliPath, type CliLookupOptions } from './cliLookup'
 
 /**
  * Cursor's floor: the oldest client Sotto connects (ADR-0042, ADR-0128). 2026.10.22-27dcf5f is the version whose ACP
@@ -85,7 +85,8 @@ export async function newestCursorVersion(versions: string): Promise<string | un
 
 /**
  * Cursor's program on this computer (ADR-0128): on Windows, the newest version folder's `node.exe` and `index.js`;
- * elsewhere `agent` by the shared CLI lookup (ADR-0036) with `~/.local/bin` first, followed to its real file.
+ * elsewhere `agent` by the shared CLI lookup (ADR-0036) with `~/.local/bin` first, followed to its real file, or by its
+ * other name `cursor-agent`, the only one Homebrew's cask links.
  */
 export async function findCursorProgram(environment: NodeJS.ProcessEnv = process.env, lookup: Omit<CliLookupOptions, 'environment'> = {}): Promise<CursorProgram | undefined> {
   const platform = lookup.platform ?? process.platform
@@ -98,9 +99,24 @@ export async function findCursorProgram(environment: NodeJS.ProcessEnv = process
     try { await access(node, constants.F_OK); await access(index, constants.F_OK) } catch { return undefined }
     return { executable: node, args: [index] }
   }
-  const found = await findCli({ name: 'agent', first: [join(lookup.home ?? homedir(), '.local', 'bin')] }, { ...lookup, environment })
+  const first = [join(lookup.home ?? homedir(), '.local', 'bin')], accept = (candidate: string) => cursorAgent(candidate, platform)
+  const found = await findCli({ name: 'agent', first, accept }, { ...lookup, environment })
+    ?? await findCli({ name: 'cursor-agent', first, accept }, { ...lookup, environment })
   if (!found) return undefined
   return { executable: await realpath(found).catch(() => found), args: [] }
+}
+/**
+ * An `agent` or `cursor-agent` that is Cursor's: its real file sits in Cursor's program folder, beside the `node` and
+ * `index.js` it runs.
+ * `agent` is a common name, and other programs use it: Grok Build's installer puts an `agent` of its own beside `grok`
+ * in `~/.grok/bin`, which its installer adds to PATH, and that one must never be started as Cursor.
+ */
+async function cursorAgent(candidate: string, platform: NodeJS.Platform): Promise<string | undefined> {
+  const executable = await executableFile(candidate, platform)
+  if (!executable) return undefined
+  const folder = dirname(await realpath(executable).catch(() => executable))
+  try { await access(join(folder, 'index.js'), constants.F_OK); await access(join(folder, 'node'), constants.F_OK) } catch { return undefined }
+  return executable
 }
 /** Cursor's program as one path, for the checks that need only that: its `node.exe` on Windows, its `agent` elsewhere. */
 export async function findCursorExecutable(environment: NodeJS.ProcessEnv = process.env, lookup: Omit<CliLookupOptions, 'environment'> = {}): Promise<string | undefined> {
