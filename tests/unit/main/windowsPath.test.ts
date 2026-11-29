@@ -154,6 +154,12 @@ describe('Windows\' own PATH', () => {
     expect(await windowsPath()).toEqual(['C:\\Plain', 'C:\\Prefix\\deep\\b\\a'])
   })
 
+  it('splits a variable that holds several folders, and unquotes a quoted one, once it is expanded', async () => {
+    // Windows expands Path as one string, so a variable holding `C:\A;C:\B` adds both folders to a new login's PATH.
+    registry.user = [expand('TOOLS', 'C:\\A;C:\\B'), sz('QUOTED', '"C:\\Program Files\\Foo"'), expand('Path', '%TOOLS%;%QUOTED%;C:\\Gone\\%UNSET%;C:\\After')]
+    expect(await windowsPath()).toEqual(['C:\\A', 'C:\\B', 'C:\\Program Files\\Foo', 'C:\\After'])
+  })
+
   it('takes only a folder named from a drive\'s root, never one relative to the current drive or folder, or on the network', async () => {
     registry.user = [sz('Path', '\\DriveRelative;/PosixPath;relative\\folder;C:relative;\\\\server\\share\\bin;//server/share/bin;\\\\?\\C:\\long;"C:\\Quoted Folder";C:\\ok;D:/forward')]
     expect(await windowsPath()).toEqual(['C:\\Quoted Folder', 'C:\\ok', 'D:/forward'])

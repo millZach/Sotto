@@ -96,9 +96,12 @@ function registryPathFolders(machine: RegistryValues | undefined, user: Registry
 }
 function pathFolders(path: RegistryValue | undefined, scope: RegistryValues): string[] {
   if (!path) return []
-  return path.text.split(';').map(entry => entry.trim().replace(/^"|"$/gu, ''))
-    .map(entry => path.expands ? expandWindows(entry, scope) : entry)
-    .filter((entry): entry is string => entry !== undefined && DRIVE_ROOTED.test(entry) && !entry.includes('%'))
+  const folder = (entry: string): string => entry.trim().replace(/^"|"$/gu, '')
+  // Each entry is expanded on its own, so one that cannot be drops only itself; Windows expands Path as one string,
+  // so a variable holding several folders, or a quoted one, is split and unquoted once expanded.
+  return path.text.split(';').map(folder)
+    .flatMap(entry => (path.expands ? expandWindows(entry, scope) : entry)?.split(';').map(folder) ?? [])
+    .filter(entry => DRIVE_ROOTED.test(entry) && !entry.includes('%'))
 }
 /**
  * Windows' own way of naming a variable in a path, expanded, or undefined when one is unknown or goes too deep. A
