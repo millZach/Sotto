@@ -22,7 +22,7 @@ vi.mock('node:fs/promises', async importOriginal => {
     stat: async (path: string) => { throw missing(path) },
   }
 })
-const { CLIENT_PACKAGES, detectClientInstall } = await import('../../../src/main/agents/providerClients')
+const { byHandFor, CLIENT_PACKAGES, detectClientInstall } = await import('../../../src/main/agents/providerClients')
 
 const HOME = 'C:\\Users\\Zach', APPDATA = `${HOME}\\AppData\\Roaming`
 const NATIVE = `${HOME}\\.local\\bin\\claude.exe`
@@ -81,6 +81,35 @@ describe('a Windows npm root claims only its own launcher (#1920)', () => {
     // The install script's copy updates itself, whatever npm package sits in a global root.
     leaveInstall(`${APPDATA}\\npm`, '@opencode/cli')
     expect(await detectClientInstall('opencode', `${HOME}\\.opencode\\bin\\opencode.exe`, env, 'win32')).toEqual({ channel: 'self-update' })
+  })
+
+  it('reads the program npm\u2019s claude.cmd starts as npm\u2019s, under its prefix, beside a native copy that updates itself', async () => {
+    // What the CLI lookup now finds behind npm's launcher, and the native install a user can have beside it: the update
+    // card names whichever the lookup found, with that copy's own update.
+    const env = { ...environment(), ...NO_MISE }
+    const prefix = `${APPDATA}\\npm`
+    leaveInstall(prefix, '@anthropic-ai/claude-code')
+    const program = `${prefix}\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe`
+    const npm = await detectClientInstall('claude', program, env, 'win32')
+    expect(npm).toEqual({ channel: 'npm', npmPrefix: prefix })
+    expect(byHandFor('claude', npm, 'win32')).toEqual([`npm install -g --prefix ${prefix} --allow-scripts=@anthropic-ai/claude-code @anthropic-ai/claude-code@latest`])
+    const own = await detectClientInstall('claude', NATIVE, env, 'win32')
+    expect(own).toEqual({ channel: 'self-update' })
+    expect(byHandFor('claude', own, 'win32')).toEqual(['claude update'])
+    // npm under fnm's or nvm-windows' Node keeps its packages in that Node's folder, which is npm's prefix there.
+    const fnm = `${APPDATA}\\fnm\\node-versions\\v24.22.1\\installation`
+    files.clear(); leaveInstall(fnm, '@anthropic-ai/claude-code')
+    expect(await detectClientInstall('claude', `${fnm}\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe`, env, 'win32')).toEqual({ channel: 'npm', npmPrefix: fnm })
+  })
+
+  it('leaves the copy pnpm\u2019s or Yarn\u2019s launcher starts to that tool, which npm would only install beside', async () => {
+    const env = { ...environment(), ...NO_MISE }
+    const pnpm = `${HOME}\\AppData\\Local\\pnpm\\global\\5`
+    leaveInstall(pnpm, '@anthropic-ai/claude-code')
+    expect(await detectClientInstall('claude', `${pnpm}\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe`, env, 'win32')).toEqual({ channel: 'unknown' })
+    const yarn = `${HOME}\\AppData\\Local\\Yarn\\Data\\global`
+    files.clear(); leaveInstall(yarn, '@anthropic-ai/claude-code')
+    expect(await detectClientInstall('claude', `${yarn}\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe`, env, 'win32')).toEqual({ channel: 'unknown' })
   })
 
   it('still lets the npm package claim Grok Build\u2019s copy in ~\\.grok\\bin, which its install script puts there (ADR-0042)', async () => {

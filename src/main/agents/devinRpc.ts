@@ -1,9 +1,9 @@
 import { stderrRateExceeded } from './stderrRate'
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { homedir } from 'node:os'
-import { isAbsolute, join } from 'node:path'
+import { join } from 'node:path'
 import { z } from 'zod'
-import { findCli, withCliPath, type CliLookupOptions } from './cliLookup'
+import { environmentFolder, findCli, withCliPath, type CliLookupOptions } from './cliLookup'
 
 /**
  * Devin's floor: the oldest client Sotto connects (ADR-0042), and what a host's tile says an update needs
@@ -33,11 +33,16 @@ const safeEnvironment = new Set(['path', 'pathext', 'systemroot', 'windir', 'tem
 export function devinEnvironment(environment: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   return Object.fromEntries(Object.entries(environment).filter(([key]) => safeEnvironment.has(key.toLowerCase())))
 }
-/** Where Devin's CLI is: the shared CLI lookup (ADR-0036), then inside the Devin app. The lookup never reads native credentials. */
+/**
+ * Where Devin's CLI is: the shared CLI lookup (ADR-0036); then on Windows the folder Devin's installer copies its program
+ * to, `%LOCALAPPDATA%\devin\cli\bin`, and the older `devin\bin` it leaves in place; then inside the Devin app. The lookup
+ * never reads native credentials.
+ */
 export async function findDevinExecutable(environment: NodeJS.ProcessEnv = process.env, lookup: Omit<CliLookupOptions, 'environment'> = {}): Promise<string | undefined> {
   const app = join('resources', 'app', 'extensions', 'windsurf', 'devin', 'bin')
+  const local = environmentFolder(environment, 'LOCALAPPDATA')
   const last = (lookup.platform ?? process.platform) === 'win32'
-    ? environment.LOCALAPPDATA && isAbsolute(environment.LOCALAPPDATA) ? [join(environment.LOCALAPPDATA, 'Programs', 'Devin', app)] : []
+    ? local ? [join(local, 'devin', 'cli', 'bin'), join(local, 'devin', 'bin'), join(local, 'Programs', 'Devin', app)] : []
     : ['/Applications/Devin.app/Contents/Resources/app/extensions/windsurf/devin/bin', join(lookup.home ?? homedir(), 'Applications/Devin.app/Contents/Resources/app/extensions/windsurf/devin/bin')]
   return findCli({ name: 'devin', last }, { ...lookup, environment })
 }

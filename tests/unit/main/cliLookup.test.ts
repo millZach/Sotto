@@ -8,6 +8,9 @@ import { findClaudeExecutable } from '../../../src/main/agents/subscriptionClaud
 import { findExecutable as findCodexExecutable } from '../../../src/main/agents/subscriptionCodex'
 import { findGrokExecutable } from '../../../src/main/agents/grokRpc'
 import { findDevinExecutable } from '../../../src/main/agents/devinRpc'
+import { findAntigravityExecutable } from '../../../src/main/agents/antigravityLookup'
+import { findCursorProgram } from '../../../src/main/agents/cursorRpc'
+import { byHandFor, detectClientInstall } from '../../../src/main/agents/providerClients'
 import type { ProviderId } from '../../../src/shared/agents'
 
 /**
@@ -176,6 +179,11 @@ describe('the CLI lookup', () => {
     expect(await find('codex', linux({ PATH: join(root, 'tools') }))).toBe(vendored)
   })
 
+  it('finds the Codex OpenAI\'s standalone installer keeps, when neither PATH nor ~/.local/bin leads to it', async () => {
+    const release = await native(join(home, '.codex', 'packages', 'standalone', 'current', 'bin', 'codex'))
+    expect(await find('codex', linux())).toBe(release)
+  })
+
   it('finds Grok Build in its own ~/.grok/bin before PATH', async () => {
     await native(join(root, 'on-path', 'grok'))
     const own = await native(join(home, '.grok', 'bin', 'grok'))
@@ -207,6 +215,66 @@ describe('the CLI lookup on Windows', () => {
     expect(await findDevinExecutable(options.environment, { home, platform: 'win32' })).toBe(devin)
   })
 
+  it('finds the Codex OpenAI\'s standalone installer puts in %LOCALAPPDATA%\\Programs\\OpenAI\\Codex\\bin, off PATH', async () => {
+    const local = join(root, 'AppData', 'Local')
+    const codex = await file(join(local, 'Programs', 'OpenAI', 'Codex', 'bin', 'codex.exe'), MZ)
+    expect(await findCodexExecutable(windows({ LOCALAPPDATA: local }))).toBe(codex)
+  })
+
+  it('takes the Codex OpenAI\'s standalone installer keeps now before the older ~\\.codex\\bin, under CODEX_HOME when it is set', async () => {
+    await file(join(home, '.codex', 'bin', 'codex.exe'), MZ)
+    const standalone = await file(join(home, '.codex', 'packages', 'standalone', 'current', 'bin', 'codex.exe'), MZ)
+    expect(await findCodexExecutable(windows({}))).toBe(standalone)
+    // The installer puts Codex under CODEX_HOME, as Codex keeps its own files there.
+    resetCliLookup()
+    const codexHome = join(root, 'codex-home')
+    const own = await file(join(codexHome, 'packages', 'standalone', 'current', 'bin', 'codex.exe'), MZ)
+    expect(await findCodexExecutable(windows({ CODEX_HOME: codexHome }))).toBe(own)
+  })
+
+  it('finds the Devin its installer copies to %LOCALAPPDATA%\\devin\\cli\\bin, or the older devin\\bin, off PATH', async () => {
+    const local = join(root, 'AppData', 'Local')
+    // Devin's installer moved its folder and takes the old one off PATH, but leaves the old program where it was.
+    const older = await file(join(local, 'devin', 'bin', 'devin.exe'), MZ)
+    expect(await findDevinExecutable({ PATH: empty, LOCALAPPDATA: local }, { home, platform: 'win32' })).toBe(older)
+    const devin = await file(join(local, 'devin', 'cli', 'bin', 'devin.exe'), MZ)
+    expect(await findDevinExecutable({ PATH: empty, LOCALAPPDATA: local }, { home, platform: 'win32' })).toBe(devin)
+  })
+
+  it('reads Windows\' folder variables in any case, as Windows does, from an environment given as a plain object', async () => {
+    // process.env matches LOCALAPPDATA in any case on Windows; an object built from another source keeps its spelling.
+    const local = join(root, 'AppData', 'Local'), appData = join(root, 'AppData', 'Roaming')
+    const devin = await file(join(local, 'devin', 'cli', 'bin', 'devin.exe'), MZ)
+    expect(await findDevinExecutable({ PATH: empty, LocalAppData: local }, { home, platform: 'win32' })).toBe(devin)
+    const agy = await file(join(local, 'agy', 'bin', 'agy.exe'), MZ)
+    expect(await findAntigravityExecutable({ PATH: empty, LocalAppData: local }, { home, platform: 'win32' })).toBe(agy)
+    const cursor = join(local, 'cursor-agent', 'versions', '2026.10.22-27dcf5f')
+    await file(join(cursor, 'node.exe'), MZ); await file(join(cursor, 'index.js'), '')
+    expect(await findCursorProgram({ PATH: empty, LocalAppData: local }, { home, platform: 'win32' })).toEqual({ executable: join(cursor, 'node.exe'), args: [join(cursor, 'index.js')] })
+    // mise's installs under %LOCALAPPDATA%\mise, and npm's prefix %APPDATA%\npm.
+    const mise = await file(join(local, 'mise', 'installs', 'claude', 'latest', 'claude.exe'), MZ)
+    expect(await findClaudeExecutable({ PATH: empty, LocalAppData: local }, undefined, { home, platform: 'win32' })).toBe(mise)
+    resetCliLookup()
+    const npm = await npmClaude(join(appData, 'npm'))
+    expect(await findClaudeExecutable({ PATH: empty, AppData: appData }, undefined, { home, platform: 'win32' })).toBe(npm)
+  })
+
+  it('knows a PATH folder however it is spelled, with forward slashes or a trailing one, as Git Bash and MSYS2 write them', async () => {
+    // mise's shims are passed over for the program mise installed, even when PATH names their folder with forward slashes.
+    const miseData = join(root, 'AppData', 'Local', 'mise')
+    await file(join(miseData, 'shims', 'claude.exe'), MZ)
+    const installed = await file(join(miseData, 'installs', 'claude', 'latest', 'claude.exe'), MZ)
+    for (const shims of [join(miseData, 'shims').replaceAll('\\', '/'), `${join(miseData, 'shims')}\\`]) {
+      resetCliLookup()
+      expect(await findClaudeExecutable({ PATH: shims, MISE_DATA_DIR: miseData }, undefined, { home, platform: 'win32' })).toBe(installed)
+    }
+    // One folder is searched once, by whichever spelling reaches it first.
+    const tools = join(root, 'tools')
+    const accept = vi.fn<(candidate: string) => Promise<string | undefined>>(async () => undefined)
+    await findCli({ name: 'tool', accept }, windows({ PATH: [tools, `${tools}\\`, `${tools.replaceAll('\\', '/')}/`, tools.toUpperCase()].join(delimiter) }))
+    expect(accept.mock.calls.filter(([candidate]) => candidate.toLowerCase() === join(tools, 'tool.exe').toLowerCase())).toHaveLength(1)
+  })
+
   it('never looks for the Codex npm package above a PATH folder', async () => {
     // A PATH folder just below a drive root, such as C:\tools: its parent's `lib` is one any account may create.
     const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64'
@@ -223,6 +291,241 @@ describe('the CLI lookup on Windows', () => {
     const binary = await file(join(home, '.local', 'bin', 'codex.exe'), MZ)
     expect(await findCodexExecutable({ ...windows({ PATH: join(root, 'on-path') }), loginShellPath: loginShell })).toBe(binary)
     expect(loginShell).not.toHaveBeenCalled()
+  })
+
+  /** What npm 11 writes for `@anthropic-ai/claude-code`, whose `bin` is `bin/claude.exe`: the three launchers, byte for byte. */
+  async function npmClaude(prefix: string, program: Buffer | string = MZ): Promise<string> {
+    await file(join(prefix, 'claude.cmd'), '@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe"   %*\r\n')
+    await file(join(prefix, 'claude'), '#!/bin/sh\nbasedir=$(dirname "$(echo "$0" | sed -e \'s,\\\\,/,g\')")\n\nexec "$basedir/node_modules/@anthropic-ai/claude-code/bin/claude.exe"   "$@"\n')
+    await file(join(prefix, 'claude.ps1'), '#!/usr/bin/env pwsh\n& "$basedir/node_modules/@anthropic-ai/claude-code/bin/claude.exe"   $args\n')
+    const packageFolder = join(prefix, 'node_modules', '@anthropic-ai', 'claude-code')
+    await file(join(packageFolder, 'package.json'), '{"name":"@anthropic-ai/claude-code","bin":{"claude":"bin/claude.exe"}}')
+    return file(join(packageFolder, 'bin', 'claude.exe'), program)
+  }
+  /** What Claude Code 2.1.332 ships in `bin/claude.exe` until its install script puts the program there. */
+  const CLAUDE_PLACEHOLDER = 'echo "Error: claude native binary not installed." >&2\necho "" >&2\necho "Either postinstall did not run (--ignore-scripts, some pnpm configs)" >&2\nexit 1\n'
+
+  it('follows npm\'s claude.cmd to the program in Claude Code\'s package, on PATH and in npm\'s own folder', async () => {
+    // Claude Code installed with npm: %APPDATA%\npm holds only npm's three launchers, and Settings said "Not installed".
+    const appData = join(root, 'AppData', 'Roaming')
+    const program = await npmClaude(join(appData, 'npm'))
+    expect(await findClaudeExecutable({ PATH: join(appData, 'npm') }, undefined, { home, platform: 'win32' })).toBe(program)
+    // Found through a launcher on PATH, it keeps the PATH it was given.
+    expect(withCliPath({ PATH: join(appData, 'npm') }, program)).toEqual({ PATH: join(appData, 'npm') })
+    resetCliLookup()
+    expect(await findClaudeExecutable({ PATH: empty, APPDATA: appData }, undefined, { home, platform: 'win32' })).toBe(program)
+  })
+
+  it('follows pnpm\'s and Yarn\'s launchers to Claude Code\'s program the same way', async () => {
+    const pnpm = join(root, 'AppData', 'Local', 'pnpm')
+    await file(join(pnpm, 'claude.cmd'), '@SETLOCAL\r\n@IF NOT DEFINED NODE_PATH (\r\n  @SET "NODE_PATH=%~dp0\\global\\5\\node_modules\\.pnpm\\node_modules"\r\n)\r\n@"%~dp0\\global\\5\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe"   %*\r\n')
+    const pnpmProgram = await file(join(pnpm, 'global', '5', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe'), MZ)
+    expect(await findClaudeExecutable({ PATH: pnpm }, undefined, { home, platform: 'win32' })).toBe(pnpmProgram)
+    resetCliLookup()
+    // Yarn 1's launcher starts the one in its global node_modules\.bin, which starts the program.
+    const yarn = join(root, 'AppData', 'Local', 'Yarn')
+    await file(join(yarn, 'bin', 'claude.cmd'), '@"%~dp0\\..\\Data\\global\\node_modules\\.bin\\claude.cmd"   %*\r\n')
+    await file(join(yarn, 'Data', 'global', 'node_modules', '.bin', 'claude.cmd'), '@"%~dp0\\..\\@anthropic-ai\\claude-code\\bin\\claude.exe"   %*\r\n')
+    const yarnProgram = await file(join(yarn, 'Data', 'global', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe'), MZ)
+    expect(await findClaudeExecutable({ PATH: join(yarn, 'bin') }, undefined, { home, platform: 'win32' })).toBe(yarnProgram)
+  })
+
+  it('keeps the path Yarn\'s launcher names when Yarn\'s global folder is a link elsewhere, so the update check still knows it is Yarn\'s', async () => {
+    const yarn = join(root, 'AppData', 'Local', 'Yarn')
+    await file(join(yarn, 'bin', 'claude.cmd'), '@"%~dp0\\..\\Data\\global\\node_modules\\.bin\\claude.cmd"   %*\r\n')
+    // The packages themselves are in a folder whose path names no Yarn.
+    const elsewhere = join(root, 'packages-elsewhere')
+    await file(join(elsewhere, 'node_modules', '.bin', 'claude.cmd'), '@"%~dp0\\..\\@anthropic-ai\\claude-code\\bin\\claude.exe"   %*\r\n')
+    await file(join(elsewhere, 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe'), MZ)
+    await mkdir(join(yarn, 'Data'), { recursive: true })
+    await symlink(elsewhere, join(yarn, 'Data', 'global'), 'junction')
+    const program = await findClaudeExecutable({ PATH: join(yarn, 'bin') }, undefined, { home, platform: 'win32' })
+    expect(program).toBe(join(yarn, 'Data', 'global', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe'))
+    expect(await detectClientInstall('claude', program!, { MISE_DATA_DIR: join(root, 'no-mise') }, 'win32')).toEqual({ channel: 'unknown' })
+  })
+
+  it('follows a launcher in a node_modules\\.bin that PATH names with a trailing separator, either way round', async () => {
+    const tools = join(root, 'tools')
+    const bin = join(tools, 'node_modules', '.bin')
+    await file(join(bin, 'claude.cmd'), '@"%~dp0\\..\\@anthropic-ai\\claude-code\\bin\\claude.exe"   %*\r\n')
+    const program = await file(join(tools, 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe'), MZ)
+    for (const spelling of [`${bin}\\`, `${bin.replaceAll('\\', '/')}/`]) {
+      resetCliLookup()
+      expect(await findClaudeExecutable({ PATH: spelling }, undefined, { home, platform: 'win32' }), spelling).toBe(program)
+    }
+  })
+
+  it('follows a launcher to another launcher only once, and only into a node_modules\\.bin', async () => {
+    const tools = join(root, 'tools')
+    // A launcher that names a claude.cmd outside node_modules\.bin is not followed there.
+    await file(join(tools, 'claude.cmd'), '@"%~dp0\\other\\claude.cmd"   %*\r\n@"%~dp0\\node_modules\\.bin\\claude.cmd"   %*\r\n')
+    await file(join(tools, 'other', 'claude.cmd'), '@"%~dp0\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe"   %*\r\n')
+    await file(join(tools, 'other', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe'), MZ)
+    // The .bin one names a further launcher, and then itself: neither is followed.
+    const bin = join(tools, 'node_modules', '.bin')
+    await file(join(bin, 'claude.cmd'), '@"%~dp0\\..\\deeper\\node_modules\\.bin\\claude.cmd"   %*\r\n@"%~dp0\\claude.cmd"   %*\r\n')
+    await file(join(tools, 'node_modules', 'deeper', 'node_modules', '.bin', 'claude.cmd'), '@"%~dp0\\..\\@anthropic-ai\\claude-code\\bin\\claude.exe"   %*\r\n')
+    await file(join(tools, 'node_modules', 'deeper', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe'), MZ)
+    expect(await findClaudeExecutable({ PATH: tools }, undefined, { home, platform: 'win32' })).toBeNull()
+  })
+
+  it('takes the native Claude Code or npm\'s, whichever comes first on PATH, as a shell would', async () => {
+    const npm = join(root, 'AppData', 'Roaming', 'npm')
+    const npmProgram = await npmClaude(npm)
+    const ownInstall = await file(join(home, '.local', 'bin', 'claude.exe'), MZ)
+    const lookup = { home, platform: 'win32' as const }
+    expect(await findClaudeExecutable({ PATH: [join(home, '.local', 'bin'), npm].join(delimiter) }, undefined, lookup)).toBe(ownInstall)
+    resetCliLookup()
+    expect(await findClaudeExecutable({ PATH: [npm, join(home, '.local', 'bin')].join(delimiter) }, undefined, lookup)).toBe(npmProgram)
+  })
+
+  it('never follows a launcher to a placeholder, another package, another name or a path of its own', async () => {
+    const npm = join(root, 'AppData', 'Roaming', 'npm')
+    // An install whose scripts did not run (npm --ignore-scripts, pnpm by default) leaves Claude Code's placeholder.
+    await npmClaude(npm, CLAUDE_PLACEHOLDER)
+    const tools = join(root, 'tools')
+    await file(join(tools, 'claude.cmd'), [
+      '"%~dp0\\node_modules\\@someone-else\\claude\\bin\\claude.exe" %*',
+      '"%~dp0\\node_modules\\@anthropic-ai\\claude-code\\bin\\other.exe" %*',
+      '"%~dp0\\node_modules\\@anthropic-ai\\claude-code\\claude.exe\\..\\..\\..\\..\\..\\claude.exe" %*',
+      `"${join(root, 'elsewhere', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe')}" %*`,
+      '"%APPDATA%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe" %*',
+    ].join('\r\n'))
+    await file(join(tools, 'node_modules', '@someone-else', 'claude', 'bin', 'claude.exe'), MZ)
+    await file(join(tools, 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'other.exe'), MZ)
+    await file(join(root, 'elsewhere', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe'), MZ)
+    await file(join(root, 'claude.exe'), MZ)
+    expect(await findClaudeExecutable({ PATH: [npm, tools].join(delimiter) }, undefined, { home, platform: 'win32' })).toBeNull()
+  })
+
+  it('never follows a launcher out of the folder its manager lays its packages out in', async () => {
+    // npm's and pnpm's launchers name a program below their own folder; one that climbs out of it is not theirs.
+    const tools = join(root, 'tools')
+    await file(join(tools, 'claude.cmd'), '@"%~dp0\\..\\escaped\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe"   %*\r\n')
+    await file(join(root, 'escaped', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe'), MZ)
+    expect(await findClaudeExecutable({ PATH: tools }, undefined, { home, platform: 'win32' })).toBeNull()
+    // Yarn's goes one folder up, to its own folder's global packages, and no further.
+    const yarn = join(root, 'Local', 'Yarn')
+    await file(join(yarn, 'bin', 'claude.cmd'), '@"%~dp0\\..\\..\\Other\\node_modules\\.bin\\claude.cmd"   %*\r\n')
+    await file(join(root, 'Local', 'Other', 'node_modules', '.bin', 'claude.cmd'), '@"%~dp0\\..\\@anthropic-ai\\claude-code\\bin\\claude.exe"   %*\r\n')
+    await file(join(root, 'Local', 'Other', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe'), MZ)
+    expect(await findClaudeExecutable({ PATH: join(yarn, 'bin') }, undefined, { home, platform: 'win32' })).toBeNull()
+    // The launcher in its node_modules\.bin names a program in that node_modules, and none above it.
+    const global = join(yarn, 'Data', 'global')
+    await file(join(yarn, 'bin2', 'claude.cmd'), '@"%~dp0\\..\\Data\\global\\node_modules\\.bin\\claude.cmd"   %*\r\n')
+    await file(join(global, 'node_modules', '.bin', 'claude.cmd'), '@"%~dp0\\..\\..\\..\\outside\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe"   %*\r\n')
+    await file(join(yarn, 'outside', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe'), MZ)
+    expect(await findClaudeExecutable({ PATH: join(yarn, 'bin2') }, undefined, { home, platform: 'win32' })).toBeNull()
+  })
+
+  it('never reads a launcher for a client that names no package, such as an editor\'s antigravity.cmd', async () => {
+    // The Antigravity editor's bin folder, as its installer puts it on PATH: a VS Code style launcher for the editor.
+    const editor = join(root, 'Antigravity')
+    await file(join(editor, 'bin', 'antigravity.cmd'), '@echo off\r\nsetlocal\r\nset VSCODE_DEV=\r\nset ELECTRON_RUN_AS_NODE=1\r\n"%~dp0..\\Antigravity.exe" "%~dp0..\\resources\\app\\out\\cli.js" %*\r\nendlocal\r\n')
+    await file(join(editor, 'Antigravity.exe'), MZ)
+    expect(await findAntigravityExecutable({ PATH: join(editor, 'bin') }, { home, platform: 'win32' })).toBeUndefined()
+  })
+
+  it('finds a client installed after Sotto started on Windows\' own PATH, before ~\\.local\\bin', async () => {
+    // WinGet, Hermes's installer and pnpm's setup add a folder to the account's PATH, which Sotto's own PATH lacks.
+    const links = join(root, 'AppData', 'Local', 'Microsoft', 'WinGet', 'Links')
+    const installed = await file(join(links, 'claude.exe'), MZ)
+    await file(join(home, '.local', 'bin', 'claude.exe'), MZ)
+    const registryPath = vi.fn(async () => [links])
+    expect(await findClaudeExecutable({ PATH: empty }, undefined, { home, platform: 'win32', registryPath })).toBe(installed)
+    expect(registryPath).toHaveBeenCalled()
+    // Its process gets its own folder ahead of the PATH Sotto was given.
+    expect(withCliPath({ PATH: empty }, installed).PATH!.split(delimiter)).toEqual([links, empty])
+  })
+
+  it('gives a client found off PATH the folders the registry adds after its own PATH', async () => {
+    const tools = join(root, 'tools'), local = join(home, '.local', 'bin')
+    const claude = await file(join(local, 'claude.exe'), MZ)
+    expect(await findClaudeExecutable({ PATH: empty }, undefined, { home, platform: 'win32', registryPath: async () => [empty, tools] })).toBe(claude)
+    expect(withCliPath({ PATH: empty }, claude).PATH!.split(delimiter)).toEqual([local, empty, tools])
+  })
+
+  it('finds a client npm installed under fnm\'s or nvm-windows\' Node, which a Sotto started from the Start menu has off PATH', async () => {
+    const appData = join(root, 'AppData', 'Roaming')
+    const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64'
+    // fnm's default alias, then its versions newest first.
+    const fnmDefault = join(appData, 'fnm', 'aliases', 'default')
+    const claude = await npmClaude(fnmDefault)
+    expect(await findClaudeExecutable({ PATH: empty, APPDATA: appData }, undefined, { home, platform: 'win32' })).toBe(claude)
+    // With no default alias, the newest version's copy: by version, where text order would take v22 or v9 first.
+    await rm(fnmDefault, { recursive: true, force: true })
+    resetCliLookup()
+    const fnmVersions = join(appData, 'fnm', 'node-versions')
+    for (const old of ['v9.11.2', 'v22.9.0']) await npmClaude(join(fnmVersions, old, 'installation'))
+    const newest = join(fnmVersions, 'v24.22.1', 'installation')
+    const newestClaude = await npmClaude(newest)
+    expect(await findClaudeExecutable({ PATH: empty, APPDATA: appData }, undefined, { home, platform: 'win32' })).toBe(newestClaude)
+    resetCliLookup()
+    const codex = await file(join(newest, 'node_modules', '@openai', 'codex', 'vendor', `${arch}-pc-windows-msvc`, 'bin', 'codex.exe'), MZ)
+    expect(await findCodexExecutable(windows({ APPDATA: appData }))).toBe(codex)
+    resetCliLookup()
+    // nvm-windows: its link to the current Node, then its versions, newest first.
+    const nvmLink = join(root, 'nvm4w', 'nodejs'), nvmHome = join(appData, 'nvm')
+    const linked = await npmClaude(nvmLink)
+    expect(await findClaudeExecutable({ PATH: empty, NVM_SYMLINK: nvmLink, NVM_HOME: nvmHome }, undefined, { home, platform: 'win32' })).toBe(linked)
+    resetCliLookup()
+    for (const old of ['v9.11.2', 'v22.9.0']) await npmClaude(join(nvmHome, old))
+    const version = await npmClaude(join(nvmHome, 'v24.11.0'))
+    expect(await findClaudeExecutable({ PATH: empty, NVM_HOME: nvmHome }, undefined, { home, platform: 'win32' })).toBe(version)
+  })
+
+  /** A package as a manager lays it out under `<folder>\node_modules`, with the program its install script put there. */
+  async function claudePackage(folder: string): Promise<string> {
+    const packageFolder = join(folder, 'node_modules', '@anthropic-ai', 'claude-code')
+    await file(join(packageFolder, 'package.json'), '{"name":"@anthropic-ai/claude-code","bin":{"claude":"bin/claude.exe"}}')
+    return file(join(packageFolder, 'bin', 'claude.exe'), MZ)
+  }
+
+  it('leaves a Claude Code that pnpm, Yarn or Bun installed to that tool, wherever its own folder is, and never updates it with npm', async () => {
+    const NO_MISE = { MISE_DATA_DIR: join(root, 'no-mise') }
+    // pnpm under a PNPM_HOME of the user's own: the global package is a junction into pnpm's store, and the launcher
+    // names the junction, so only the real path shows it is pnpm's.
+    const pnpmHome = join(root, 'tools-pnpm')
+    await file(join(pnpmHome, 'claude.cmd'), '@SETLOCAL\r\n@"%~dp0\\global\\5\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe"   %*\r\n')
+    const store = join(pnpmHome, 'global', '5', 'node_modules', '.pnpm', '@anthropic-ai+claude-code@2.1.332')
+    await claudePackage(store)
+    await mkdir(join(pnpmHome, 'global', '5', 'node_modules', '@anthropic-ai'), { recursive: true })
+    await symlink(join(store, 'node_modules', '@anthropic-ai', 'claude-code'), join(pnpmHome, 'global', '5', 'node_modules', '@anthropic-ai', 'claude-code'), 'junction')
+    const pnpm = await findClaudeExecutable({ PATH: pnpmHome }, undefined, { home, platform: 'win32' })
+    expect(pnpm).toBe(join(pnpmHome, 'global', '5', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe'))
+    const copies: [string, NodeJS.ProcessEnv][] = [[pnpm!, NO_MISE]]
+    // pnpm with its packages hoisted, Yarn and Bun under folders their own variables name.
+    for (const [variable, folder] of [['PNPM_HOME', join('pnpm-hoisted', 'global', '5')], ['YARN_GLOBAL_FOLDER', 'yarn-global'], ['BUN_INSTALL', join('bun-home', 'install', 'global')]] as const) {
+      const own = join(root, folder.split(/[\\/]/u)[0]!)
+      copies.push([await claudePackage(join(root, folder)), { ...NO_MISE, [variable]: own }])
+    }
+    // Older Yarn 1 kept its global packages in `Yarn\config\global` on Windows.
+    copies.push([await claudePackage(join(root, 'AppData', 'Local', 'Yarn', 'config', 'global')), NO_MISE])
+    for (const [program, environment] of copies) {
+      const install = await detectClientInstall('claude', program, environment, 'win32')
+      expect(install, program).toEqual({ channel: 'unknown' })
+      expect(byHandFor('claude', install, 'win32'), program).toBeUndefined()
+    }
+    // npm's own copy is still npm's, under its prefix.
+    const npm = join(root, 'AppData', 'Roaming', 'npm')
+    const program = await npmClaude(npm)
+    expect(await detectClientInstall('claude', program, NO_MISE, 'win32')).toEqual({ channel: 'npm', npmPrefix: npm })
+  })
+
+  it('knows a Claude Code under bun\'s, pnpm\'s or Yarn\'s own folder however that tool\'s variable spells the folder', async () => {
+    const NO_MISE = { MISE_DATA_DIR: join(root, 'no-mise') }
+    const own = join(root, 'my-manager')
+    const program = await claudePackage(own)
+    const linked = join(root, 'manager-link')
+    await symlink(own, linked, 'junction')
+    for (const variable of ['YARN_GLOBAL_FOLDER', 'PNPM_HOME', 'BUN_INSTALL']) {
+      // A trailing separator, forward slashes, both, or a link to the folder, as Git Bash and junctions leave them.
+      for (const spelling of [`${own}\\`, own.replaceAll('\\', '/'), `${own.replaceAll('\\', '/')}/`, linked]) {
+        const install = await detectClientInstall('claude', program, { ...NO_MISE, [variable]: spelling }, 'win32')
+        expect(install, `${variable}=${spelling}`).toEqual({ channel: 'unknown' })
+        expect(byHandFor('claude', install, 'win32'), `${variable}=${spelling}`).toBeUndefined()
+      }
+    }
   })
 })
 
