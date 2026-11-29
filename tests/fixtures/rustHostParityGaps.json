@@ -16,14 +16,9 @@
         "next-prompts",
         "plugin-account-copies",
         "plugin-elevenlabs-copies",
-        "plugin-elevenlabs-sounds",
-        "plugin-elevenlabs-spending",
         "plugin-github-sign-in",
         "plugin-mail-copies",
         "plugin-meshy-copies",
-        "plugin-meshy-models",
-        "plugin-meshy-phone",
-        "plugin-meshy-spending",
         "settle-worktree-cleanup",
         "thread-coordination-relay",
         "thread-coordination-views",
@@ -41,7 +36,6 @@
         "agents-view",
         "browser",
         "next-prompts",
-        "plugin-meshy-phone",
         "settle-worktree-cleanup",
         "worker-swarms"
       ],
@@ -93,31 +87,7 @@
       "node": "ok",
       "rust": "invalid_request"
     },
-    "plugin-elevenlabs-spending": {
-      "node": "ok",
-      "rust": "invalid_request"
-    },
     "plugin-github-sign-in": {
-      "node": "ok",
-      "rust": "invalid_request"
-    },
-    "plugin-meshy-model": {
-      "node": "ok",
-      "rust": "invalid_request"
-    },
-    "plugin-meshy-model-bytes": {
-      "node": "ok",
-      "rust": "invalid_request"
-    },
-    "plugin-meshy-model-remove": {
-      "node": "ok",
-      "rust": "invalid_request"
-    },
-    "plugin-meshy-models": {
-      "node": "ok",
-      "rust": "invalid_request"
-    },
-    "plugin-meshy-spending": {
       "node": "ok",
       "rust": "invalid_request"
     },

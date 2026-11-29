@@ -24,6 +24,7 @@ pub mod git_local;
 pub mod git_review;
 pub mod github_pr;
 pub mod host_facts;
+pub mod host_plugins;
 pub mod host_router;
 pub mod identity;
 pub mod linked_files;
