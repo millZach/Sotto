@@ -327,6 +327,26 @@ describe('the CLI lookup on Windows', () => {
     expect(await findClaudeExecutable({ PATH: [npm, tools].join(delimiter) }, undefined, { home, platform: 'win32' })).toBeNull()
   })
 
+  it('never follows a launcher out of the folder its manager lays its packages out in', async () => {
+    // npm's and pnpm's launchers name a program below their own folder; one that climbs out of it is not theirs.
+    const tools = join(root, 'tools')
+    await file(join(tools, 'claude.cmd'), '@"%~dp0\\..\\escaped\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe"   %*\r\n')
+    await file(join(root, 'escaped', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe'), MZ)
+    expect(await findClaudeExecutable({ PATH: tools }, undefined, { home, platform: 'win32' })).toBeNull()
+    // Yarn's goes one folder up, to its own folder's global packages, and no further.
+    const yarn = join(root, 'Local', 'Yarn')
+    await file(join(yarn, 'bin', 'claude.cmd'), '@"%~dp0\\..\\..\\Other\\node_modules\\.bin\\claude.cmd"   %*\r\n')
+    await file(join(root, 'Local', 'Other', 'node_modules', '.bin', 'claude.cmd'), '@"%~dp0\\..\\@anthropic-ai\\claude-code\\bin\\claude.exe"   %*\r\n')
+    await file(join(root, 'Local', 'Other', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe'), MZ)
+    expect(await findClaudeExecutable({ PATH: join(yarn, 'bin') }, undefined, { home, platform: 'win32' })).toBeNull()
+    // The launcher in its node_modules\.bin names a program in that node_modules, and none above it.
+    const global = join(yarn, 'Data', 'global')
+    await file(join(yarn, 'bin2', 'claude.cmd'), '@"%~dp0\\..\\Data\\global\\node_modules\\.bin\\claude.cmd"   %*\r\n')
+    await file(join(global, 'node_modules', '.bin', 'claude.cmd'), '@"%~dp0\\..\\..\\..\\outside\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe"   %*\r\n')
+    await file(join(yarn, 'outside', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe'), MZ)
+    expect(await findClaudeExecutable({ PATH: join(yarn, 'bin2') }, undefined, { home, platform: 'win32' })).toBeNull()
+  })
+
   it('never reads a launcher for a client that names no package, such as an editor\'s antigravity.cmd', async () => {
     // The Antigravity editor's bin folder, as its installer puts it on PATH: a VS Code style launcher for the editor.
     const editor = join(root, 'Antigravity')

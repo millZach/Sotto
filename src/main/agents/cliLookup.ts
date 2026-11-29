@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process'
 import { constants } from 'node:fs'
-import { access, open, readdir, readFile, realpath, stat } from 'node:fs/promises'
+import { access, lstat, open, readdir, readFile, readlink, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { basename, delimiter, dirname, isAbsolute, join } from 'node:path'
+import { basename, delimiter, dirname, isAbsolute, join, parse, relative, resolve } from 'node:path'
 import { resetWindowsPath, windowsPath } from './windowsPath'
 
 /**
@@ -297,6 +297,41 @@ export function isDispatcher(real: string): boolean {
 const LAUNCHER_READ_BYTES = 8 * 1024
 /** A launcher's path relative to its own folder: npm writes `%dp0%\…`, pnpm and Yarn `%~dp0\…`. */
 const FROM_LAUNCHER = /^%~?dp0%?[\\/]*(.*)$/iu
+/** A network path, `\\server\share` or `\\?\UNC\…`: opening anything there can sign in to the server. */
+const NETWORK = /^[\\/]{2}/u
+/** The folder a package manager keeps its packages' own launchers in. */
+const BIN_FOLDER = /[\\/]node_modules[\\/]\.bin$/iu
+/** How many links one path may lead through before the lookup gives up on it. */
+const MAX_LINKS = 16
+
+/** Whether a path lies below a folder, by its words alone: `..` that climbs out of the folder does not. */
+function below(folder: string, path: string): boolean {
+  const rest = relative(folder, path)
+  return rest !== '' && !isAbsolute(rest) && rest.split(/[\\/]+/u)[0] !== '..'
+}
+/**
+ * The real path of a path below `folder`, found by reading each link on the way with `lstat` and `readlink` rather
+ * than following it, or undefined when one leads to a network path, a part is missing or the links go on too long.
+ * Nothing a link leads to is opened before its target is known to be on this computer.
+ */
+async function realPathBelow(folder: string, path: string, links = { left: MAX_LINKS }): Promise<string | undefined> {
+  let current = folder
+  for (const part of relative(folder, path).split(/[\\/]+/u).filter(Boolean)) {
+    const next = join(current, part)
+    const info = await lstat(next).catch(() => undefined)
+    if (!info) return undefined
+    if (!info.isSymbolicLink()) { current = next; continue }
+    if (--links.left < 0) return undefined
+    const target = await readlink(next).catch(() => undefined)
+    if (target === undefined || NETWORK.test(target)) return undefined
+    const resolved = resolve(dirname(next), target)
+    // The target's own folders may be links too, so it is read the same way from its root.
+    const real = await realPathBelow(parse(resolved).root, resolved, links)
+    if (!real) return undefined
+    current = real
+  }
+  return current
+}
 
 /** Whether a path lies inside one of these npm packages, in a `node_modules` folder, with the file somewhere below it. */
 function insidePackage(path: string, packages: readonly string[]): boolean {
@@ -313,33 +348,44 @@ function insidePackage(path: string, packages: readonly string[]): boolean {
  * `"%dp0%\node_modules\@anthropic-ai\claude-code\bin\claude.exe"   %*` and pnpm `"%~dp0\global\5\node_modules\…"`, each
  * relative to the launcher's own folder. Yarn 1's starts the launcher of the same name in its global
  * `node_modules\.bin` (`"%~dp0\..\Data\global\node_modules\.bin\claude.cmd"`), which names the program, so one such
- * step into a `node_modules\.bin` is followed and read the same way. A program is taken only when it
- * is named for the client, lies inside one of the client's packages both by the path the launcher gives and by its real
- * path, is on this computer, and is a Windows program: an install whose scripts did not run leaves Claude Code's text
- * placeholder where its program goes, and another app's launcher of the same name (an editor's `antigravity.cmd`) names
- * no package of the client's.
+ * step into a `node_modules\.bin` is followed and read the same way.
+ *
+ * Each path stays where its manager lays its packages out: a program below the launcher's own folder, or for a
+ * launcher in a `node_modules\.bin` below that `node_modules`; Yarn's step below the folder that holds the launcher's
+ * folder, Yarn's own, and never a drive's root. A program is taken only when it is named for the client, lies inside
+ * one of the client's packages both by the path the launcher gives and by its real path, and is a Windows program: an
+ * install whose scripts did not run leaves Claude Code's text placeholder where its program goes, and another app's
+ * launcher of the same name (an editor's `antigravity.cmd`) names no package of the client's. The launcher and the
+ * program are opened only once their real paths are known to be on this computer.
  */
 export async function launchedPrograms(folder: string, file: string, packages: readonly string[], steps = 1): Promise<string[]> {
-  if (!packages.length || /^[\\/]{2}/u.test(folder)) return []
+  if (!packages.length || NETWORK.test(folder)) return []
   const name = `${file.replace(/\.exe$/iu, '')}.cmd`
-  const launcher = join(folder, name)
+  const launcher = await realPathBelow(folder, join(folder, name))
+  if (!launcher || NETWORK.test(launcher)) return []
   let text: string
   try {
     const info = await stat(launcher)
     if (!info.isFile() || info.size > LAUNCHER_READ_BYTES) return []
     text = await readFile(launcher, 'utf8')
   } catch { return [] }
+  const own = BIN_FOLDER.test(folder) ? dirname(folder) : folder
   const programs: string[] = []
   for (const [, quoted] of text.matchAll(/"([^"\r\n]+)"/gu)) {
-    const relative = FROM_LAUNCHER.exec(quoted!)?.[1]
-    if (!relative || relative.includes('%')) continue
-    const program = join(folder, ...relative.split(/[\\/]+/u))
-    if (steps > 0 && basename(program).toLowerCase() === name.toLowerCase() && /[\\/]node_modules[\\/]\.bin$/iu.test(dirname(program))) {
-      for (const next of await launchedPrograms(dirname(program), file, packages, steps - 1)) if (!programs.includes(next)) programs.push(next)
+    const named = FROM_LAUNCHER.exec(quoted!)?.[1]
+    if (!named || named.includes('%')) continue
+    const program = join(folder, ...named.split(/[\\/]+/u))
+    if (steps > 0 && basename(program).toLowerCase() === name.toLowerCase() && BIN_FOLDER.test(dirname(program))) {
+      const manager = dirname(folder)
+      if (manager === dirname(manager) || !below(manager, program)) continue
+      const next = await realPathBelow(manager, program)
+      if (!next || NETWORK.test(next) || !BIN_FOLDER.test(dirname(next))) continue
+      for (const found of await launchedPrograms(dirname(next), file, packages, steps - 1)) if (!programs.includes(found)) programs.push(found)
       continue
     }
-    if (basename(program).toLowerCase() !== file.toLowerCase() || programs.includes(program) || !insidePackage(program, packages)) continue
-    if (await windowsProgram(program) && insidePackage(await realpath(program).catch(() => ''), packages)) programs.push(program)
+    if (basename(program).toLowerCase() !== file.toLowerCase() || programs.includes(program) || !below(own, program) || !insidePackage(program, packages)) continue
+    const real = await realPathBelow(own, program)
+    if (real && !NETWORK.test(real) && insidePackage(real, packages) && await windowsProgram(real)) programs.push(program)
   }
   return programs
 }
