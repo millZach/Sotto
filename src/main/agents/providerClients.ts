@@ -15,7 +15,7 @@ import { findGrokExecutable } from './grokRpc'
 import { compareCursorVersions, cursorEnvironment, cursorInstallRoot, cursorProgramOf, cursorPublishedVersion, findCursorExecutable, parseCursorVersion } from './cursorRpc'
 import { findHermesExecutable } from './hermesRpc'
 import { findDeepSeekExecutable } from './deepseekRpc'
-import { findClaudeExecutable } from './subscriptionClaude'
+import { CLAUDE_PACKAGE, findClaudeExecutable } from './subscriptionClaude'
 import { findCli, miseDataFolder, withCliPath } from './cliLookup'
 import { findExecutable as findCodexExecutable } from './subscriptionCodex'
 import { antigravityInstallFolders, findAntigravityExecutable } from './antigravityLookup'
@@ -23,7 +23,7 @@ import { AntigravityRuntime, managedAntigravityExecutable } from './antigravityI
 
 /** The package whose `latest` tag says what each client has published. Devin ships inside its own app. */
 export const CLIENT_PACKAGES: Readonly<Partial<Record<ProviderId, string>>> = {
-  claude: '@anthropic-ai/claude-code', codex: '@openai/codex', grok: '@xai-official/grok',
+  claude: CLAUDE_PACKAGE, codex: '@openai/codex', grok: '@xai-official/grok',
   // OpenCode 2's package; OpenCode 1 is `opencode-ai`, and Sotto never moves an install between them (ADR-0087).
   opencode: '@opencode/cli',
   deepseek: '@deepseek-ai/dsh',
@@ -109,7 +109,7 @@ export type RunLike = (executable: string, args: readonly string[], asNode?: boo
 const MANAGED_ELSEWHERE = [`${sep}.bun${sep}`, `${sep}pnpm${sep}`, `${sep}.pnpm${sep}`, `${sep}.volta${sep}`, `${sep}.mise${sep}`, `${sep}mise${sep}installs${sep}`, `${sep}.asdf${sep}`, 'homebrew', 'linuxbrew']
 /** The managers above that are not Homebrew, whose own Node may hold an npm global root of its own. */
 const OTHER_PACKAGE_MANAGERS = MANAGED_ELSEWHERE.filter(marker => marker !== 'homebrew' && marker !== 'linuxbrew')
-/** yarn classic's global packages (`%LOCALAPPDATA%\Yarn\Data\global`, `~/.config/yarn/global`), which the OpenCode lookup searches. */
+/** yarn classic's global packages (`%LOCALAPPDATA%\Yarn\Data\global`, `~/.config/yarn/global`), which the lookup reaches through Yarn's launchers. */
 const YARN_GLOBAL = [`${sep}yarn${sep}data${sep}global${sep}`, `${sep}yarn${sep}global${sep}`, `${sep}.yarn${sep}`]
 
 /** The client's own home, when its own installer owns the binary there: `~/.local/bin/claude.exe`. */
@@ -452,7 +452,9 @@ export async function detectClientInstall(provider: ProviderId, executable: stri
     if (byHand) return { channel: 'unknown', byHand }
     return inOwnHome ? { channel: 'self-update' } : { channel: 'unknown' }
   }
-  if (MANAGED_ELSEWHERE.some(marker => lower.includes(marker))) return { channel: 'unknown' }
+  // Yarn lays its global packages out as npm does, and the lookup follows its launcher on Windows to the program inside
+  // one, so its copy is Yarn's: `npm install -g --prefix` over it would install a second copy beside Yarn's.
+  if ([...MANAGED_ELSEWHERE, ...YARN_GLOBAL].some(marker => lower.includes(marker))) return { channel: 'unknown' }
   // Only a copy Cursor's own installer put in its version folders updates itself; any other copy is left to whoever installed it.
   if (provider === 'cursor') {
     const real = await realpath(executable).catch(() => executable)

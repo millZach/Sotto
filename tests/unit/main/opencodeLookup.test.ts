@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { findCli, findClis, resetCliLookup, withCliPath } from '../../../src/main/agents/cliLookup'
-import { acceptOpenCode, isOpenCodeStandIn, opencodeMorePlaces, opencodeProgramPackages, parseRegistryPath, type OpenCodeLookupOptions } from '../../../src/main/agents/opencodeLookup'
+import { acceptOpenCode, isOpenCodeStandIn, opencodeMorePlaces, opencodeProgramPackages, type OpenCodeLookupOptions } from '../../../src/main/agents/opencodeLookup'
+import { parseRegistryPath } from '../../../src/main/agents/windowsPath'
 import { chooseOpenCode, findOpenCodeExecutable, OPENCODE_VERSION_TIMEOUT_MS, rememberOpenCodeChoice, resetOpenCodeChoice } from '../../../src/main/agents/opencodeServer'
 import { detectClientInstall } from '../../../src/main/agents/providerClients'
 
@@ -179,12 +180,11 @@ describe('finding OpenCode 2 on Windows', () => {
     expect(await channel(found)).toEqual({ channel: 'unknown' })
   })
 
-  it('lists the places after the shared order: Windows\' PATH, bun, pnpm, yarn, scoop, WinGet, then Chocolatey', async () => {
+  it('lists the places after the shared order: bun, pnpm, yarn, scoop, WinGet, then Chocolatey', async () => {
     await mkdir(join(home, 'AppData', 'Local', 'pnpm', 'global', '5'), { recursive: true })
     const local = join(home, 'AppData', 'Local')
-    const places = await opencodeMorePlaces({ LOCALAPPDATA: local, ProgramData: join(root, 'ProgramData'), ProgramFiles: join(root, 'Program Files') }, home, 'win32', async () => [join(root, 'new')])
+    const places = await opencodeMorePlaces({ LOCALAPPDATA: local, ProgramData: join(root, 'ProgramData'), ProgramFiles: join(root, 'Program Files') }, home, 'win32')
     expect(places).toEqual([
-      join(root, 'new'),
       join(home, '.bun', 'bin'), join(home, '.bun', 'install', 'global', 'node_modules'),
       join(local, 'pnpm'), join(local, 'pnpm', 'global', '5', 'node_modules'),
       join(local, 'Yarn', 'bin'), join(local, 'Yarn', 'Data', 'global', 'node_modules'),
@@ -268,7 +268,7 @@ describe.skipIf(systemOpenCode)('finding OpenCode 2 on macOS and Linux', () => {
   })
 
   it('lists the places after the shared order: bun, pnpm, yarn, the nix profiles, then the system folders', async () => {
-    expect(await opencodeMorePlaces({ USER: 'me' }, home, 'linux', async () => { throw new Error('Not on Windows') })).toEqual([
+    expect(await opencodeMorePlaces({ USER: 'me' }, home, 'linux')).toEqual([
       join(home, '.bun', 'bin'), join(home, '.bun', 'install', 'global', 'node_modules'),
       join(home, 'Library', 'pnpm'), join(home, '.local', 'share', 'pnpm'),
       join(home, '.yarn', 'bin'), join(home, '.config', 'yarn', 'global', 'node_modules'),

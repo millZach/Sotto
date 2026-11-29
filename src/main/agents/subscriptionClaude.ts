@@ -83,15 +83,19 @@ function claudePlan(subscriptionType: string): string | undefined {
   return `Claude ${plan.charAt(0).toUpperCase()}${plan.slice(1)}`
 }
 
+/** Claude Code's npm package, whose `bin` is its own program, `bin/claude.exe`, once its install script has run. */
+export const CLAUDE_PACKAGE = '@anthropic-ai/claude-code'
+
 /** Runs the user's unmodified Claude CLI; OAuth credentials never enter Sotto. */
 /**
- * Where Claude Code is, through the shared CLI lookup (ADR-0036): PATH, the login shell's PATH, then
- * `~/.local/bin`, where Claude Code's own installer puts it, then the version managers. Used by the client
- * and by the update check.
+ * Where Claude Code is, through the shared CLI lookup (ADR-0036): PATH, the PATH a new login would have, then
+ * `~/.local/bin`, where Claude Code's own installer puts it, then the version managers and npm. On Windows an npm, pnpm
+ * or Yarn install leaves only a `claude.cmd` in its folder, which the lookup follows to the package's `claude.exe`.
+ * Used by the client and by the update check.
  */
 export async function findClaudeExecutable(environment: NodeJS.ProcessEnv = process.env, override?: string, lookup: Omit<CliLookupOptions, 'environment'> = {}): Promise<string | null> {
   if (override) return isAbsolute(override) ? await executableFile(override) ?? null : null
-  return await findCli({ name: 'claude' }, { ...lookup, environment }) ?? null
+  return await findCli({ name: 'claude', packages: [CLAUDE_PACKAGE] }, { ...lookup, environment }) ?? null
 }
 
 export class ClaudeSubscriptionClient implements SubscriptionClient {
