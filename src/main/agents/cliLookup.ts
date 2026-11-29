@@ -388,7 +388,7 @@ export async function* findClis(spec: CliSpec, options: CliLookupOptions = {}): 
     environment, platform, home,
     loginShellPath: options.loginShellPath ?? (() => loginShellPath(environment)),
     // The registry is this computer's, so it stands for this process's own environment and no other.
-    registryPath: options.registryPath ?? (environment === process.env ? () => windowsPath(environment) : async () => []),
+    registryPath: options.registryPath ?? (environment === process.env ? windowsPath : async () => []),
   }
   const accept = spec.accept ?? ((candidate: string) => executableFile(candidate, platform))
   const tried = new Set<string>()

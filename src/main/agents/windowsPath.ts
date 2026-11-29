@@ -41,10 +41,16 @@ function expandWindows(value: string, lookup: (name: string) => string | undefin
  * 64 KiB at most for each, and shared by lookups within fifteen seconds of each other. `reg.exe` writes in the console's
  * code page, so a folder written into PATH with letters outside it is missed; one named through a variable such as
  * `%USERPROFILE%`, the usual way, is expanded and found.
+ *
+ * The registry is this computer's, so it is read for Sotto's own environment and no other: its variables expand what
+ * it holds, and the one reading kept is the one every lookup over that environment shares. A lookup over an
+ * environment it is given, as a test or a caller supplies one, never calls this (`findClis`).
  */
-export function windowsPath(environment: NodeJS.ProcessEnv = process.env, now = Date.now()): Promise<readonly string[]> {
+export function windowsPath(): Promise<readonly string[]> {
   if (process.platform !== 'win32') return Promise.resolve([])
+  const now = Date.now()
   if (registryReading && now - registryReading.at < REGISTRY_FRESH_MS) return registryReading.folders
+  const environment = process.env
   const root = absolute(variable(environment, 'SystemRoot')) ?? absolute(variable(environment, 'windir'))
   const folders = root ? Promise.all(ENVIRONMENT_KEYS.map(key => readRegistryKey(join(root, 'System32', 'reg.exe'), key)))
     .then(values => parseRegistryPath(values.filter((value): value is string => value !== undefined), environment)) : Promise.resolve([])

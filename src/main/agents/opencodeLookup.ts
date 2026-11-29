@@ -2,7 +2,7 @@ import { open, readdir, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { executableFile, findClis, newestFirst, type CliLookupOptions } from './cliLookup'
-import { resetWindowsPath, windowsPath } from './windowsPath'
+import { resetWindowsPath } from './windowsPath'
 
 /**
  * Where Sotto looks for OpenCode 2 (ADR-0087): the shared CLI lookup (ADR-0036) with `~/.opencode/bin` first, taught
@@ -24,7 +24,8 @@ import { resetWindowsPath, windowsPath } from './windowsPath'
 export interface OpenCodeLookupOptions extends Omit<CliLookupOptions, 'environment'> {
   /**
    * The folders on Windows' own PATH, the account's and the machine's, as they are now, which the shared order reads
-   * after PATH. Read from the registry by default, whatever environment the lookup is given.
+   * after PATH. Read from the registry by default for a lookup over this process's own environment, and never for an
+   * environment the lookup is given (ADR-0036).
    */
   readonly registryPath?: () => Promise<readonly string[]>
   /** The processor a program package is chosen for. This process's by default. */
@@ -233,10 +234,13 @@ export async function* opencodeCandidates(environment: NodeJS.ProcessEnv = proce
   const windows = platform === 'win32'
   const home = lookup.home ?? homedir()
   const arch = lookup.arch ?? process.arch
-  const registryPath = lookup.registryPath ?? (() => windowsPath(environment))
   const also = alsoIn(windows)
   const seen = new Set<string>()
-  const shared: CliLookupOptions = { environment, home, platform, registryPath, ...lookup.loginShellPath ? { loginShellPath: lookup.loginShellPath } : {} }
+  // The shared lookup reads Windows' own PATH for this process's own environment only, OpenCode's included.
+  const shared: CliLookupOptions = {
+    environment, home, platform,
+    ...lookup.registryPath ? { registryPath: lookup.registryPath } : {}, ...lookup.loginShellPath ? { loginShellPath: lookup.loginShellPath } : {},
+  }
   /** The rest of what each accepted candidate leads to, which the shared lookup hands over after it only if asked. */
   const rest = new Map<string, AsyncGenerator<string, void, undefined>>()
   async function* more(executable: string): AsyncGenerator<string, void, undefined> {
