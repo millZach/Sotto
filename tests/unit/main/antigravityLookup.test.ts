@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, dirname, join } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
 import { antigravityInstallFolders, findAntigravityExecutable, withAntigravityBinaryPath } from '../../../src/main/agents/antigravityLookup'
 import { locateClient } from '../../../src/main/agents/providerClients'
@@ -49,4 +49,56 @@ it('checks Google’s default install folders on POSIX and Windows', async () =>
   const winAgy = join(winBin, 'agy.exe')
   await writeFile(winAgy, 'fake\n')
   expect(await findAntigravityExecutable({ ...nowhere, LOCALAPPDATA: localAppData }, { platform: 'win32', home: root })).toBe(winAgy)
+})
+
+it('never takes the Antigravity editor’s own antigravity command for agy, on macOS, Linux or Windows', async () => {
+  // The editor is a VS Code build named `antigravity`; with no agy installed, its command is the only `antigravity` there.
+  const root = await mkdtemp(join(tmpdir(), 'sotto-antigravity-editor-')); roots.push(root)
+  const home = join(root, 'home')
+  const write = async (path: string, contents: string | Buffer): Promise<string> => {
+    await mkdir(dirname(path), { recursive: true }); await writeFile(path, contents); await chmod(path, 0o755); return path
+  }
+  const launcher = '#!/usr/bin/env sh\nAPP_NAME="antigravity"\nELECTRON="$VSCODE_PATH/$NAME"\nELECTRON_RUN_AS_NODE=1 "$ELECTRON" "$CLI" "$@"\n'
+  const ELF = Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0]), MACHO = Buffer.from([0xcf, 0xfa, 0xed, 0xfe]), MZ = Buffer.from([0x4d, 0x5a, 0x90, 0])
+  const lookup = (platform: NodeJS.Platform) => ({ home, platform, loginShellPath: async () => undefined, registryPath: async () => [] })
+  const environment = (...folders: string[]) => ({ PATH: folders.join(delimiter), MISE_DATA_DIR: join(root, 'no-mise') })
+  // macOS: the shell command links /usr/local/bin/antigravity to the script inside the app; its folder stands for the link here.
+  const app = join(root, 'Applications', 'Antigravity.app', 'Contents')
+  await write(join(app, 'Resources', 'app', 'bin', 'antigravity'), launcher)
+  await write(join(app, 'MacOS', 'antigravity'), MACHO)
+  expect(await findAntigravityExecutable(environment(join(app, 'Resources', 'app', 'bin'), join(app, 'MacOS')), lookup('darwin'))).toBeUndefined()
+  // Linux: /usr/bin/antigravity links to the script in /usr/share/antigravity/bin, beside the editor's own program.
+  const share = join(root, 'usr', 'share', 'antigravity')
+  await write(join(share, 'bin', 'antigravity'), launcher)
+  await write(join(share, 'antigravity'), ELF); await mkdir(join(share, 'resources', 'app'), { recursive: true })
+  expect(await findAntigravityExecutable(environment(join(share, 'bin'), share), lookup('linux'))).toBeUndefined()
+  // Windows: Antigravity.exe beside its resources\app, should its folder be on PATH.
+  const editor = join(root, 'Antigravity')
+  await write(join(editor, 'Antigravity.exe'), MZ); await mkdir(join(editor, 'resources', 'app'), { recursive: true })
+  expect(await findAntigravityExecutable(environment(editor), lookup('win32'))).toBeUndefined()
+  // Google's CLI under that name is one native program, and it is still found.
+  const cli = await write(join(home, '.local', 'bin', 'antigravity'), ELF)
+  expect(await findAntigravityExecutable(environment(join(share, 'bin')), lookup('linux'))).toBe(cli)
+})
+
+it('never takes an agy that leads into the Antigravity editor, as the editor’s first Homebrew cask linked it', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'sotto-antigravity-agy-')); roots.push(root)
+  const home = join(root, 'home')
+  const write = async (path: string, contents: string): Promise<string> => {
+    await mkdir(dirname(path), { recursive: true }); await writeFile(path, contents); await chmod(path, 0o755); return path
+  }
+  const launcher = '#!/usr/bin/env sh\nAPP_NAME="antigravity"\nELECTRON="$VSCODE_PATH/$NAME"\nELECTRON_RUN_AS_NODE=1 "$ELECTRON" "$CLI" "$@"\n'
+  const lookup = (platform: NodeJS.Platform) => ({ home, platform, loginShellPath: async () => undefined, registryPath: async () => [] })
+  const environment = (...folders: string[]) => ({ PATH: folders.join(delimiter), MISE_DATA_DIR: join(root, 'no-mise'), HOMEBREW_PREFIX: join(root, 'no-brew') })
+  // macOS: that cask linked $HOMEBREW_PREFIX/bin/agy to the launcher inside the app; the app's folder stands for the link.
+  const appBin = join(root, 'Applications', 'Antigravity.app', 'Contents', 'Resources', 'app', 'bin')
+  await write(join(appBin, 'agy'), launcher)
+  expect(await findAntigravityExecutable(environment(appBin), lookup('darwin'))).toBeUndefined()
+  // Linux: a launcher in the bin folder beside the editor's resources/app.
+  const share = join(root, 'usr', 'share', 'antigravity')
+  await write(join(share, 'bin', 'agy'), launcher); await mkdir(join(share, 'resources', 'app'), { recursive: true })
+  expect(await findAntigravityExecutable(environment(join(share, 'bin')), lookup('linux'))).toBeUndefined()
+  // The script Homebrew's antigravity-cli cask writes as agy starts Google's CLI, and it is still found after those.
+  const wrapper = await write(join(root, 'brew', 'bin', 'agy'), '#!/bin/bash\nexec "/opt/homebrew/Caskroom/antigravity-cli/1.0.0/antigravity" "$@"\n')
+  expect(await findAntigravityExecutable(environment(appBin, join(share, 'bin'), join(root, 'brew', 'bin')), lookup('darwin'))).toBe(wrapper)
 })

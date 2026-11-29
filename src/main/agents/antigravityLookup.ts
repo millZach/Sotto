@@ -1,6 +1,6 @@
-import { realpath } from 'node:fs/promises'
+import { open, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { basename, isAbsolute, join } from 'node:path'
+import { basename, dirname, isAbsolute, join } from 'node:path'
 import type { ProviderId } from '../../shared/providerIds'
 import { executableFile, findCli, type CliLookupOptions } from './cliLookup'
 
@@ -63,9 +63,55 @@ export async function findAntigravityExecutable(environment: NodeJS.ProcessEnv =
   const managed = await lookup.managed?.()
   if (managed) return managed
   const first = antigravityInstallFolders(environment, platform, home)
-  for (const name of ['agy', 'antigravity']) {
-    const found = await findCli({ name, first }, { ...lookup, environment })
-    if (found) return found
-  }
-  return undefined
+  const found = await findCli({ name: 'agy', first, accept: candidate => agyCli(candidate, platform) }, { ...lookup, environment })
+  return found ?? findCli({ name: 'antigravity', first, accept: candidate => antigravityCli(candidate, platform) }, { ...lookup, environment })
+}
+
+/**
+ * Whether an `agy` is Google's Antigravity CLI rather than a link into the Antigravity editor. The editor's first
+ * Homebrew cask linked `$HOMEBREW_PREFIX/bin/agy` to the editor's launcher, the name and folder Google's CLI takes now,
+ * so an `agy` whose real file is the editor's is passed over. Homebrew's cask for the CLI writes `agy` as a script that
+ * starts the CLI, so a script is not refused for this name.
+ */
+async function agyCli(candidate: string, platform: NodeJS.Platform): Promise<string | undefined> {
+  const executable = await executableFile(candidate, platform)
+  if (!executable) return undefined
+  return await editorFile(await realpath(executable).catch(() => executable)) ? undefined : executable
+}
+/**
+ * Whether a program found by the name `antigravity` is Google's Antigravity CLI rather than the Antigravity editor. The
+ * editor, a VS Code build, is named `antigravity` too: its command on PATH is a script on macOS and Linux
+ * (`/usr/local/bin/antigravity` into `Antigravity.app`, `/usr/bin/antigravity` into `/usr/share/antigravity/bin`) and
+ * `antigravity.cmd` on Windows, and its own program is `Antigravity.exe` or `/usr/share/antigravity/antigravity` beside
+ * its `resources/app`. Google's CLI is one native program, so a script, a program inside an app bundle and an Electron
+ * app's own program are passed over, and the editor is never started as `agy`.
+ */
+async function antigravityCli(candidate: string, platform: NodeJS.Platform): Promise<string | undefined> {
+  const executable = await executableFile(candidate, platform)
+  if (!executable) return undefined
+  const real = await realpath(executable).catch(() => executable)
+  if (/\.app[\\/]Contents[\\/]/iu.test(real) || await editorFile(real)) return undefined
+  return await nativeProgram(real) ? executable : undefined
+}
+const appFolder = (folder: string): Promise<boolean> => stat(join(folder, 'resources', 'app')).then(info => info.isDirectory(), () => false)
+/**
+ * Whether a real file is a VS Code build's own: its launcher in the app bundle's `Contents/Resources/app/bin` or in a
+ * `bin` folder beside the app's `resources/app`, or its program beside that `resources/app`.
+ */
+async function editorFile(real: string): Promise<boolean> {
+  if (/\.app[\\/]Contents[\\/]Resources[\\/]app[\\/]bin[\\/][^\\/]+$/iu.test(real)) return true
+  const folder = dirname(real)
+  return await appFolder(folder) || basename(folder).toLowerCase() === 'bin' && await appFolder(dirname(folder))
+}
+/** ELF, Mach-O (either width and byte order, and universal) or a Windows program. */
+async function nativeProgram(file: string): Promise<boolean> {
+  try {
+    const handle = await open(file, 'r')
+    try {
+      const head = Buffer.alloc(4)
+      const { bytesRead } = await handle.read(head, 0, 4, 0)
+      if (bytesRead >= 2 && head.toString('latin1', 0, 2) === 'MZ') return true
+      return bytesRead === 4 && ['7f454c46', 'feedface', 'cefaedfe', 'feedfacf', 'cffaedfe', 'cafebabe', 'bebafeca'].includes(head.toString('hex'))
+    } finally { await handle.close() }
+  } catch { return false }
 }
