@@ -829,13 +829,35 @@ fn strip_windows_verbatim(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// Resolves `path` through symlinks and Windows 8.3 short names even when trailing directory
+/// segments no longer exist on disk (e.g. a deleted `models` folder under macOS `/var` ->
+/// `/private/var` or Windows `RUNNER~1` -> `runneradmin`).
+fn resolve_path_preserving_missing_tail(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return strip_windows_verbatim(&canon);
+    }
+    let mut tail = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            let mut resolved = strip_windows_verbatim(&canon_parent);
+            for seg in tail.into_iter().rev() {
+                resolved.push(seg);
+            }
+            return resolved;
+        }
+        cur = parent;
+    }
+    strip_windows_verbatim(path)
+}
+
 fn relative_folder_for_view(root: &str, folder: &str) -> String {
-    let real_root = strip_windows_verbatim(
-        &fs::canonicalize(root).unwrap_or_else(|_| PathBuf::from(root)),
-    );
-    let real_folder = strip_windows_verbatim(
-        &fs::canonicalize(folder).unwrap_or_else(|_| PathBuf::from(folder)),
-    );
+    let real_root = resolve_path_preserving_missing_tail(Path::new(root));
+    let real_folder = resolve_path_preserving_missing_tail(Path::new(folder));
     let Ok(rel) = real_folder.strip_prefix(&real_root) else {
         return String::new();
     };
@@ -2201,5 +2223,20 @@ mod tests {
         assert_eq!(sound.state, "failed");
         assert_eq!(sound.failure.as_deref(), Some("stopped"));
         assert!(sound.words.is_none());
+
+        // Relative folder calculation preserves deleted nested tails and rejects traversal outside root.
+        let nested_missing = dir.path().join("models").join("nested");
+        assert_eq!(
+            relative_folder_for_view(
+                &dir.path().to_string_lossy(),
+                &nested_missing.to_string_lossy()
+            ),
+            "models/nested"
+        );
+        let escaped = dir.path().join("..").join("outside");
+        assert_eq!(
+            relative_folder_for_view(&dir.path().to_string_lossy(), &escaped.to_string_lossy()),
+            ""
+        );
     }
 }
