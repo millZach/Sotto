@@ -91,6 +91,8 @@ export const CLAUDE_PACKAGE = '@anthropic-ai/claude-code'
  * Where Claude Code is, through the shared CLI lookup (ADR-0036): PATH, the PATH a new login would have, then
  * `~/.local/bin`, where Claude Code's own installer puts it, then the version managers and npm. On Windows an npm, pnpm
  * or Yarn install leaves only a `claude.cmd` in its folder, which the lookup follows to the package's `claude.exe`.
+ * npm's `%APPDATA%\npm` is searched whether or not PATH names it; pnpm's or Yarn's folder only when PATH or the
+ * registry's PATH does.
  * Used by the client and by the update check.
  */
 export async function findClaudeExecutable(environment: NodeJS.ProcessEnv = process.env, override?: string, lookup: Omit<CliLookupOptions, 'environment'> = {}): Promise<string | null> {

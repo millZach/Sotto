@@ -8,24 +8,35 @@ October 5, 2026 amendment (#479, #169): a desktop on macOS or Linux whose inheri
 
 October 9, 2026 amendment (ADR-0063): on the desktop, **Connect providers**, on the Threads page or in first-run setup, now turns on every client it finds installed, Devin included, except one the user turned off, as a host does when it starts. A client already on stays on even when it is not found, since one being updated can be missing for a moment. The default stays as it is while its client is installed; when it is not, the default moves to the first installed client and the on set becomes the installed clients, as before. Main keeps the list it found in the state (`installedProviders`), not on disk, so setup can tell a missing client from one that is only off. The connect at launch is unchanged.
 
-November 29, 2026 amendment: the lookup now finds each provider's client wherever its official installer or a standard package manager puts it. Settings > Providers showed Claude Code installed with npm on Windows as not installed. Claude Code's package names a native `bin\claude.exe` as its command, so npm writes only `claude.cmd`, `claude.ps1` and a shell script into its prefix. The lookup looked for `claude.exe` there and found nothing. The changes:
+November 29, 2026 amendment: the lookup now finds each provider's client in more of the places its official installer or a standard package manager puts it. Settings > Providers showed Claude Code installed with npm on Windows as not installed. Claude Code's package names a native `bin\claude.exe` as its command, so npm writes only `claude.cmd`, `claude.ps1` and a shell script into its prefix. The lookup looked for `claude.exe` there and found nothing. The changes:
 
 - **npm, pnpm and Yarn on Windows.** The lookup now reads such a `.cmd` (at most 8 KiB) for the quoted `%dp0%`-relative path it starts, and never starts the `.cmd` itself. It takes that path only if all of these hold:
   - it is the client's own program name;
   - it is inside the client's own npm package;
+  - it is below the folder the launcher's manager lays packages out in: the launcher's own folder, or the `node_modules` around a `node_modules\.bin`;
   - it is a Windows program, by its first two bytes;
   - it is still inside the package once links are followed.
-  Yarn 1's launcher starts the launcher of the same name in Yarn's global `node_modules\.bin`, which names the program, so the lookup follows one such step into a `node_modules\.bin` and no more. Only Claude Code names its package for this (`packages` on its CLI spec).
-- **Stage 3 on Windows** is now the PATH a new login would get: the user's and the machine's `Path`, read from the registry with `reg.exe`, five seconds and 64 KiB at most, cached for 15 seconds (`src/main/agents/windowsPath.ts`).
-  - A client installed after Sotto started, or one whose installer changed only the user PATH, is found on **Retry connection**.
-  - The registry is read only for this process's own environment, never for an environment a caller or a test supplies.
-- **Stage 5 on Windows** adds fnm's default alias and installations, and nvm-windows' `NVM_SYMLINK` and `NVM_HOME` versions.
+  Yarn 1's launcher starts the launcher of the same name in Yarn's global `node_modules\.bin`, which names the program, so the lookup follows one such step, and no more, into a `node_modules\.bin` below the folder that holds Yarn's own `bin`. The links on the way are read one at a time, and a launcher or program that a link leads to a network share is never opened: opening a file there can sign in to the server it names. Only Claude Code names its package for this (`packages` on its CLI spec). npm's `%APPDATA%\npm` is searched even when it is not on PATH; pnpm's and Yarn's own folders are not, so their copy is found when their folder is on PATH or on the registry's PATH (stage 3).
+- **Stage 3 on Windows** is now the PATH a new login would get, built as Windows builds it (`src/main/agents/windowsPath.ts`):
+  - The machine's `Path` comes first, then the account's. `reg.exe export` writes each key into a folder of Sotto's own in the temporary folder, which is removed afterwards. The export is UTF-16, so a folder name in any language is read exactly. Each key has five seconds, and its export is read up to 1 MiB.
+  - A value stored as expandable has its `%NAME%` variables expanded, a plain one is taken as it is. The machine's values see only the computer's own variables and the machine key's. The account's see Sotto's environment, with the machine key's values over it and the account key's own over those. A variable that names others is expanded eight levels deep at most, and a folder that still holds a `%` afterwards is dropped. Only folders that start with a drive letter are kept.
+  - The answer is cached for 15 seconds. A client installed after Sotto started, or one whose installer changed only the user PATH, is found on **Retry connection**.
+  - The registry is read only for this process's own environment, never for an environment a caller or a test supplies, OpenCode's lookup included.
+- **Stage 5 on Windows** adds fnm's default alias and installations, and nvm-windows' `NVM_SYMLINK` and `NVM_HOME` versions, newest first.
 - **Stage 7** adds:
-  - Codex's standalone installer folders, `~/.codex/packages/standalone/current/bin` and `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin`;
+  - Codex's standalone installer folders, `$CODEX_HOME/packages/standalone/current/bin` (`~/.codex` when CODEX_HOME is not set) and `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin`, then the older `~/.codex/bin`;
   - Devin's Windows installer folders, `%LOCALAPPDATA%\devin\cli\bin` and then the older `devin\bin`, which its installer leaves in place.
-- **Cursor on macOS and Linux.** Its `agent` is taken only from beside Cursor's own `node` and `index.js`, because Grok Build's installer puts an `agent` of its own on PATH. `cursor-agent`, the only name Homebrew's cask links, is tried after it.
-- **Antigravity.** Its `agy`, and `antigravity` after it, are passed over when they lead into the Antigravity editor, whose first Homebrew cask linked `agy` to the editor. `antigravity` must also be one native program.
-- **Update check.** It now leaves a Yarn global copy to Yarn, as it already left pnpm's copy to pnpm.
+- **Windows folders and variables.** A PATH folder is the same folder in any case, with forward slashes or a trailing separator, as Git Bash and MSYS2 write them, so mise's shims are passed over and no folder is searched twice. `LOCALAPPDATA`, `APPDATA`, `USERPROFILE` and `CODEX_HOME` are read in any case from an environment given as a plain object, as Windows reads them.
+- **Cursor on macOS and Linux.** Its `agent` is taken only from beside Cursor's own `node` and `index.js`, which must be files, because Grok Build's installer puts an `agent` of its own on PATH. `cursor-agent`, the only name Homebrew's cask links, is tried after it. The program handed back is its real file, so the PATH the lookup remembers for it is found under the path Cursor is started by.
+- **Antigravity.** Its `agy`, and `antigravity` after it, are passed over when they lead into the Antigravity editor, whose first Homebrew cask linked `agy` to the editor, or into any app bundle. `antigravity` must also be one native program built for the system it is found on.
+- **Update check.** A copy pnpm, Yarn or Bun owns is left to them, never updated with `npm install -g --prefix`. Ownership is read from the path the copy was found at and its real path: their usual folders, Yarn 1's `Data\global` and older `config\global`, and wherever `PNPM_HOME`, `BUN_INSTALL` and `YARN_GLOBAL_FOLDER` put them.
+
+What the lookup still does not find, deliberately:
+
+- **DeepSeek's `dsh` from npm on Windows.** npm writes only a `dsh.cmd` that runs `node` with a script, so there is no program to start.
+- **Claude Code from pnpm or Yarn when their folder is on neither PATH.** `%PNPM_HOME%`, `%LOCALAPPDATA%\pnpm` and `%LOCALAPPDATA%\Yarn\bin` are not searched on their own.
+- **Volta on Windows.** Its `claude.cmd` runs `volta run`, which names no program.
+- **Hermes' Microsoft Store alias.** Node cannot read the file an App Execution Alias is, so the Store install is found only where Hermes' own installer puts it.
 
 ## Context
 
