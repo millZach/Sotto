@@ -109,8 +109,29 @@ export type RunLike = (executable: string, args: readonly string[], asNode?: boo
 const MANAGED_ELSEWHERE = [`${sep}.bun${sep}`, `${sep}pnpm${sep}`, `${sep}.pnpm${sep}`, `${sep}.volta${sep}`, `${sep}.mise${sep}`, `${sep}mise${sep}installs${sep}`, `${sep}.asdf${sep}`, 'homebrew', 'linuxbrew']
 /** The managers above that are not Homebrew, whose own Node may hold an npm global root of its own. */
 const OTHER_PACKAGE_MANAGERS = MANAGED_ELSEWHERE.filter(marker => marker !== 'homebrew' && marker !== 'linuxbrew')
-/** yarn classic's global packages (`%LOCALAPPDATA%\Yarn\Data\global`, `~/.config/yarn/global`), which the lookup reaches through Yarn's launchers. */
-const YARN_GLOBAL = [`${sep}yarn${sep}data${sep}global${sep}`, `${sep}yarn${sep}global${sep}`, `${sep}.yarn${sep}`]
+/**
+ * yarn classic's global packages (`%LOCALAPPDATA%\Yarn\Data\global`, the older `%LOCALAPPDATA%\Yarn\config\global`,
+ * `~/.config/yarn/global`), which the lookup reaches through Yarn's launchers.
+ */
+const YARN_GLOBAL = [`${sep}yarn${sep}data${sep}global${sep}`, `${sep}yarn${sep}config${sep}global${sep}`, `${sep}yarn${sep}global${sep}`, `${sep}.yarn${sep}`]
+/** The variables bun, pnpm and Yarn take their own folder from, which can be anywhere the user put it. */
+const MANAGER_HOMES = ['BUN_INSTALL', 'PNPM_HOME', 'YARN_GLOBAL_FOLDER']
+const variableOf = (environment: NodeJS.ProcessEnv, name: string): string | undefined =>
+  Object.entries(environment).find(([key]) => key.toLowerCase() === name.toLowerCase())?.[1]
+
+/**
+ * Whether a manager other than npm owns this copy: by one of its folders in the path the copy was found at or in its
+ * real path (pnpm's global package is a link into its `.pnpm` store, and the launcher names the link), or by lying
+ * under the folder bun's, pnpm's or Yarn's own variable names. Those managers lay a global package out the way npm
+ * does, so `npm install -g --prefix` over their copy would install a second one beside it and leave theirs as it was
+ * (ADR-0042).
+ */
+async function ownedByAnotherManager(executable: string, environment: NodeJS.ProcessEnv, markers: readonly string[]): Promise<boolean> {
+  const paths = [...new Set([executable, await realpath(executable).catch(() => executable)])]
+  if (paths.some(path => [...markers, ...YARN_GLOBAL].some(marker => path.toLowerCase().includes(marker)))) return true
+  const homes = MANAGER_HOMES.map(name => variableOf(environment, name)).filter((value): value is string => Boolean(value) && isAbsolute(value!))
+  return paths.some(path => homes.some(directory => within(path, directory)))
+}
 
 /** The client's own home, when its own installer owns the binary there: `~/.local/bin/claude.exe`. */
 function ownHome(provider: ProviderId, environment: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): readonly string[] {
@@ -436,11 +457,9 @@ export async function detectClientInstall(provider: ProviderId, executable: stri
   if (provider === 'opencode') {
     const real = await realpath(executable).catch(() => executable)
     // bun, pnpm, yarn, Volta and asdf lay a global package out the way npm does, so they are asked before npm: `npm install -g`
-    // over their copy would install a second one and leave theirs as it was (ADR-0042).
-    if ([executable, real].some(path => [...OTHER_PACKAGE_MANAGERS, ...YARN_GLOBAL].some(marker => path.toLowerCase().includes(marker)))) return { channel: 'unknown' }
-    // bun and pnpm can live anywhere their own variable says, which the OpenCode lookup searches too.
-    const managerHomes = ['BUN_INSTALL', 'PNPM_HOME'].map(name => environment[name]).filter((value): value is string => Boolean(value) && isAbsolute(value!))
-    if ([executable, real].some(path => managerHomes.some(directory => within(path, directory)))) return { channel: 'unknown' }
+    // over their copy would install a second one and leave theirs as it was (ADR-0042). Homebrew is not among them here:
+    // OpenCode's npm package under Homebrew's Node is npm's.
+    if (await ownedByAnotherManager(executable, environment, OTHER_PACKAGE_MANAGERS)) return { channel: 'unknown' }
     // npm's copy is npm's even under Homebrew's Node (`/opt/homebrew/lib/node_modules/@opencode/cli`), so npm is asked
     // before Homebrew (mise was asked above). Only the program's own prefix counts, so an npm package elsewhere on the
     // machine never claims a copy Homebrew, the install script or a system package put there.
@@ -452,9 +471,9 @@ export async function detectClientInstall(provider: ProviderId, executable: stri
     if (byHand) return { channel: 'unknown', byHand }
     return inOwnHome ? { channel: 'self-update' } : { channel: 'unknown' }
   }
-  // Yarn lays its global packages out as npm does, and the lookup follows its launcher on Windows to the program inside
-  // one, so its copy is Yarn's: `npm install -g --prefix` over it would install a second copy beside Yarn's.
-  if ([...MANAGED_ELSEWHERE, ...YARN_GLOBAL].some(marker => lower.includes(marker))) return { channel: 'unknown' }
+  // The lookup follows pnpm's and Yarn's launchers on Windows to the program inside their global package, which they lay
+  // out as npm does, so ownership is judged as OpenCode's is: by both paths and by the managers' own folders.
+  if (await ownedByAnotherManager(executable, environment, MANAGED_ELSEWHERE)) return { channel: 'unknown' }
   // Only a copy Cursor's own installer put in its version folders updates itself; any other copy is left to whoever installed it.
   if (provider === 'cursor') {
     const real = await realpath(executable).catch(() => executable)

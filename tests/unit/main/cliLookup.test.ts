@@ -9,6 +9,7 @@ import { findExecutable as findCodexExecutable } from '../../../src/main/agents/
 import { findGrokExecutable } from '../../../src/main/agents/grokRpc'
 import { findDevinExecutable } from '../../../src/main/agents/devinRpc'
 import { findAntigravityExecutable } from '../../../src/main/agents/antigravityLookup'
+import { byHandFor, detectClientInstall } from '../../../src/main/agents/providerClients'
 import type { ProviderId } from '../../../src/shared/agents'
 
 /**
@@ -373,6 +374,44 @@ describe('the CLI lookup on Windows', () => {
     resetCliLookup()
     const version = await npmClaude(join(nvmHome, 'v24.11.0'))
     expect(await findClaudeExecutable({ PATH: empty, NVM_HOME: nvmHome }, undefined, { home, platform: 'win32' })).toBe(version)
+  })
+
+  /** A package as a manager lays it out under `<folder>\node_modules`, with the program its install script put there. */
+  async function claudePackage(folder: string): Promise<string> {
+    const packageFolder = join(folder, 'node_modules', '@anthropic-ai', 'claude-code')
+    await file(join(packageFolder, 'package.json'), '{"name":"@anthropic-ai/claude-code","bin":{"claude":"bin/claude.exe"}}')
+    return file(join(packageFolder, 'bin', 'claude.exe'), MZ)
+  }
+
+  it('leaves a Claude Code that pnpm, Yarn or Bun installed to that tool, wherever its own folder is, and never updates it with npm', async () => {
+    const NO_MISE = { MISE_DATA_DIR: join(root, 'no-mise') }
+    // pnpm under a PNPM_HOME of the user's own: the global package is a junction into pnpm's store, and the launcher
+    // names the junction, so only the real path shows it is pnpm's.
+    const pnpmHome = join(root, 'tools-pnpm')
+    await file(join(pnpmHome, 'claude.cmd'), '@SETLOCAL\r\n@"%~dp0\\global\\5\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe"   %*\r\n')
+    const store = join(pnpmHome, 'global', '5', 'node_modules', '.pnpm', '@anthropic-ai+claude-code@2.1.332')
+    await claudePackage(store)
+    await mkdir(join(pnpmHome, 'global', '5', 'node_modules', '@anthropic-ai'), { recursive: true })
+    await symlink(join(store, 'node_modules', '@anthropic-ai', 'claude-code'), join(pnpmHome, 'global', '5', 'node_modules', '@anthropic-ai', 'claude-code'), 'junction')
+    const pnpm = await findClaudeExecutable({ PATH: pnpmHome }, undefined, { home, platform: 'win32' })
+    expect(pnpm).toBe(join(pnpmHome, 'global', '5', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe'))
+    const copies: [string, NodeJS.ProcessEnv][] = [[pnpm!, NO_MISE]]
+    // pnpm with its packages hoisted, Yarn and Bun under folders their own variables name.
+    for (const [variable, folder] of [['PNPM_HOME', join('pnpm-hoisted', 'global', '5')], ['YARN_GLOBAL_FOLDER', 'yarn-global'], ['BUN_INSTALL', join('bun-home', 'install', 'global')]] as const) {
+      const own = join(root, folder.split(/[\\/]/u)[0]!)
+      copies.push([await claudePackage(join(root, folder)), { ...NO_MISE, [variable]: own }])
+    }
+    // Older Yarn 1 kept its global packages in `Yarn\config\global` on Windows.
+    copies.push([await claudePackage(join(root, 'AppData', 'Local', 'Yarn', 'config', 'global')), NO_MISE])
+    for (const [program, environment] of copies) {
+      const install = await detectClientInstall('claude', program, environment, 'win32')
+      expect(install, program).toEqual({ channel: 'unknown' })
+      expect(byHandFor('claude', install, 'win32'), program).toBeUndefined()
+    }
+    // npm's own copy is still npm's, under its prefix.
+    const npm = join(root, 'AppData', 'Roaming', 'npm')
+    const program = await npmClaude(npm)
+    expect(await detectClientInstall('claude', program, NO_MISE, 'win32')).toEqual({ channel: 'npm', npmPrefix: npm })
   })
 })
 
