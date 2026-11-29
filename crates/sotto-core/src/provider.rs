@@ -332,6 +332,8 @@ pub struct MockProviderAdapter {
     side_answers: Arc<Mutex<std::collections::VecDeque<SideAnswer>>>,
     /// Each side call asked of it, in order, by thread.
     side_calls: Arc<Mutex<Vec<(String, ShortTextPrompt)>>>,
+    /// Whether an interrupt leaves its turn unended, as a provider's turn winds down after one.
+    hold_interrupts: Arc<Mutex<bool>>,
 }
 
 type SentOwletInstructions = Arc<Mutex<Vec<(String, Option<String>)>>>;
@@ -367,7 +369,13 @@ impl MockProviderAdapter {
             instruction_resets: Arc::new(Mutex::new(Vec::new())),
             side_answers: Arc::default(),
             side_calls: Arc::default(),
+            hold_interrupts: Arc::default(),
         }
+    }
+
+    /// Leaves each interrupted turn to the provider, unended, as a turn still winding down after its stop.
+    pub fn hold_interrupts(&self) {
+        *self.hold_interrupts.lock().unwrap() = true;
     }
 
     /// Queues what the next side call answers.
@@ -623,6 +631,9 @@ impl ProviderAdapter for MockProviderAdapter {
     }
 
     fn interrupt(&self, thread_id: String) -> BoxFuture<'_, Result<(), String>> {
+        if *self.hold_interrupts.lock().unwrap() {
+            return Box::pin(async { Ok(()) });
+        }
         let turn_id = self
             .active_turns
             .lock()

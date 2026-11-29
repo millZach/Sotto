@@ -6395,6 +6395,8 @@ mod tests {
         assert_eq!(sent["status"], "ok", "send_to_thread failed: {sent}");
         assert_eq!(sent["limits"]["promptCount"], 2);
 
+        // The provider's interrupted turn winds down after the stop returns, as a real provider's does.
+        mock.hold_interrupts();
         let stop_input = StopThreadInput {
             request_id: req_id.clone(),
             retry_key: Uuid::new_v4().to_string(),
@@ -6438,7 +6440,9 @@ mod tests {
         assert_eq!(stopped["stopRequested"], true);
 
         // 5c. Watcher's own stop leaves the thread Watcher's (Zach, November 29, 2026): nothing marks the participation
-        // stopped, and a send Watcher makes right after it is admitted and goes.
+        // stopped. A send Watcher queues while the provider is still ending the stopped turn starts the next turn rather
+        // than wait for the user's review (SBB-2950-L1): this host's coordinator ends the turn at the interrupt itself.
+        let stopped_turn = coordinator.shell(true).await.unwrap()["host"]["threads"][0]["lastTurn"]["id"].clone();
         let stopped_target = WatcherThreadTarget::new(&host_id, &thread_id);
         assert!(
             watcher
@@ -6455,7 +6459,7 @@ mod tests {
             retry_key: Uuid::new_v4().to_string(),
             target: stopped_target.clone(),
             text: "Prompt after the stop".into(),
-            delivery: Some("now".into()),
+            delivery: Some("queue".into()),
             expected_last_user_message_id: None,
             expected_turn_id: None,
             go_merge: None,
@@ -6480,7 +6484,7 @@ mod tests {
                         "action": "send",
                         "target": { "hostId": host_id, "threadId": thread_id },
                         "generation": 1,
-                        "delivery": "now",
+                        "delivery": "queue",
                         "deliveryState": "queued",
                         "createdAt": created_at,
                         "updatedAt": created_at,
@@ -6498,19 +6502,20 @@ mod tests {
             )
             .await;
         assert_eq!(after["status"], "ok", "send after Watcher's own stop_thread was refused: {after}");
-        // The settle below needs the thread at rest: the send's turn must have started before the mock completes it, and
-        // the coordinator must have seen it end. The deadlines are generous; each loop ends on the state it waits for.
+        // The queued send must start a turn of its own; the settle below then needs that turn ended. The deadlines are
+        // generous; each loop ends on the state it waits for.
         let mut status = Value::Null;
         for _ in 0..500 {
             let s = coordinator.shell(true).await.unwrap();
             watcher.observe_shell(&s);
-            status = s["host"]["threads"][0]["status"].clone();
-            if status == "running" {
+            let thread = &s["host"]["threads"][0];
+            status = thread["status"].clone();
+            if status == "running" && thread["lastTurn"]["id"] != stopped_turn {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert_eq!(status, "running", "the send after the stop never started a turn");
+        assert_eq!(status, "running", "the send queued after the stop never started the next turn");
         mock.complete_turn(&thread_id, "Synthetic reply after the stop");
         for _ in 0..500 {
             let s = coordinator.shell(true).await.unwrap();

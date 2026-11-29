@@ -4034,6 +4034,9 @@ export class AgentControl {
           if (this.state.threadDrafts?.find(d => d.threadId === thread.id)?.requestId) throw new Error('Send or clear the existing answer before queuing a prompt.')
           if (this.settledForWork(thread)) await this.reopenForWork(thread.id)
           const receivedAt = performance.now()
+          // Watcher's send while the turn its own stop interrupted is ending follows that turn, so the turn's interrupted
+          // end never holds it for the user's review (SBB-2950-L1). Anything else queued keeps its review.
+          const stopped = origin?.operationId ? this.watcherHooks?.stoppedTurn?.(thread.id) : undefined
           this.setDelivery(thread.id, command.draftId, 'queued')
           this.publish({ receivedAt, threadId: thread.id, draftId: command.draftId })
           await this.followupStore.enqueue({ threadId: thread.id, draftId: command.draftId, text: command.text,
@@ -4044,7 +4047,7 @@ export class AgentControl {
             // so it goes when the hold ends rather than waiting for a review (#2234).
             attachments: command.attachments ?? [], skills: command.skills, files: command.files, ...((thread.status === 'idle'
               || thread.status === 'error' && !isThreadTurnRunning(thread) && this.watcherHooks?.holdsWatcherQueue?.(thread.id) === true)
-              && !this.waitsOnRequest(thread) ? { resumeAfterTurnId: thread.lastTurn?.id ?? UNKNOWN_TURN } : {}) })
+              && !this.waitsOnRequest(thread) ? { resumeAfterTurnId: thread.lastTurn?.id ?? UNKNOWN_TURN } : stopped ? { resumeAfterTurnId: stopped } : {}) })
         } else {
           await this.followupStore.edit(thread.id, command.itemId, { text: command.text, attachments: command.attachments ?? existing?.attachments ?? [], skills: command.skills ?? existing?.skills, files: command.files ?? existing?.files })
         }
@@ -4282,8 +4285,10 @@ export class AgentControl {
         && items.some(item => item.threadId === threadId && item.status === 'queued' && !item.watcherOperationId && !isHiddenWakeUp(item))
         && this.watcherHooks?.preserveUserQueue(threadId)
       if (stopHeld || first.status === 'queued' && terminalBlocked) {
+        // Watcher's own send queued to follow the turn the thread rests on, as one after its own stop, needs no review of
+        // that turn: it stays queued and goes next (SBB-2950-L1).
         this.runFollowup(threadId, () => stopHeld ? this.followupStore.pause(threadId, WATCHER_STOP_PAUSE, 'watcher')
-          : this.followupStore.pause(threadId, 'The last turn did not confirm completion. Review the thread and resume its queue when ready.'),
+          : this.followupStore.pause(threadId, 'The last turn did not confirm completion. Review the thread and resume its queue when ready.', undefined, thread?.lastTurn?.id),
           { failure: 'Could not pause the follow-up queue.' })
         continue
       }

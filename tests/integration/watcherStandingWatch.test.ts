@@ -932,6 +932,33 @@ it('keeps the standing watch after Watcher\'s own Stop and lets Watcher send and
   expect(later, JSON.stringify(later)).toMatchObject({ status: 'ok' })
 })
 
+// SBB-2950-L1: stop_thread returns before the interrupted turn has ended. A send Watcher makes then used to steer into the
+// turn being stopped, or wait queued and be paused for the user's review once that turn ended interrupted.
+it.each([undefined, 'queue'] as const)('queues Watcher\'s send (delivery %s) right after its own Stop behind the turn still ending, and sends it next', async delivery => {
+  const f = await fixture(), requestId = await f.request()
+  const started = await f.call('start_thread', { requestId, retryKey: randomUUID(), project: { hostId: f.control.hostId()!, projectId: f.project.id },
+    modelId: f.model.id, title: 'Synthetic stopped worker', workingCopy: { kind: 'shared' }, firstPrompt: 'Synthetic worker turn' })
+  if (started.status !== 'ok') throw new Error('Synthetic start refused')
+  const threadId = started.target.threadId, codex = f.workspace.adapters.codex
+  // The worker's turn runs.
+  const running = async () => {
+    const thread = f.native(threadId); thread.status = 'running'; thread.lastTurn = { id: 'synthetic-stopped-turn', status: 'running' }
+    codex.emit(); await f.control.commandShell({ type: 'refresh', provider: 'codex' })
+  }
+  await running()
+  expect(await f.call('stop_thread', { requestId, retryKey: randomUUID(), target: started.target })).toMatchObject({ status: 'ok' })
+  // The interrupted turn is still ending when Watcher sends.
+  await running()
+  const sent = await f.call('send_to_thread', { requestId, retryKey: randomUUID(), target: started.target, text: 'Synthetic send after the stop', ...delivery ? { delivery } : {} })
+  expect(sent, JSON.stringify(sent)).toMatchObject({ status: 'ok', delivery: 'queue' })
+  expect(codex.commands.some(command => command.type === 'steer' && command.text === 'Synthetic send after the stop')).toBe(false)
+  // The stopped turn ends interrupted: Watcher's send goes next, not paused for the user's review of that turn.
+  const thread = f.native(threadId); thread.status = 'idle'; thread.lastTurn = { id: 'synthetic-stopped-turn', status: 'interrupted' }
+  codex.emit(); await f.control.commandShell({ type: 'refresh', provider: 'codex' })
+  await vi.waitFor(() => expect(codex.commands.some(command => command.type === 'send' && command.text === 'Synthetic send after the stop')).toBe(true))
+  expect(f.control.shell().followups!.filter(item => item.threadId === threadId && item.status === 'paused')).toEqual([])
+})
+
 // Watcher's own Stop no longer holds it off a thread (November 29, 2026); the user's Stop on Watcher and Stop all still do.
 it('still holds Watcher off its threads after the user stops Watcher, and after Stop all', async () => {
   const f = await fixture()
