@@ -118,15 +118,45 @@ describe('Windows\' own PATH', () => {
     vi.stubEnv('APPDATA', 'C:\\Users\\me\\AppData\\Roaming')
     registry.user = [expand('Path', '%USERPROFILE%\\.opencode\\bin;%APPDATA%\\npm;;%NOT_SET%\\bin;\\\\server\\share\\bin;"C:\\Quoted Folder"')]
     registry.machine = [sz('Path', 'C:\\Windows\\system32;relative\\folder')]
-    expect(await windowsPath()).toEqual(['C:\\Users\\me\\.opencode\\bin', 'C:\\Users\\me\\AppData\\Roaming\\npm', 'C:\\Quoted Folder', 'C:\\Windows\\system32'])
+    expect(await windowsPath()).toEqual(['C:\\Windows\\system32', 'C:\\Users\\me\\.opencode\\bin', 'C:\\Users\\me\\AppData\\Roaming\\npm', 'C:\\Quoted Folder'])
   })
 
   it('expands with the variables the registry holds now, which an installer may have set since Sotto started', async () => {
-    // Sotto started before PNPM_HOME was set, and with an older TOOLS.
+    // Sotto started before PNPM_HOME was set, and with an older TOOLS: each key's own value wins over it.
     vi.stubEnv('LOCALAPPDATA', 'C:\\Users\\me\\AppData\\Local'); vi.stubEnv('TOOLS', 'C:\\Old Tools')
     registry.user = [expand('PNPM_HOME', '%LOCALAPPDATA%\\pnpm'), sz('TOOLS', 'D:\\New Tools'), expand('Path', '%PNPM_HOME%;%TOOLS%\\bin')]
     registry.machine = [sz('TOOLS', 'C:\\Machine Tools'), expand('Path', '%TOOLS%\\sbin')]
-    expect(await windowsPath()).toEqual(['C:\\Users\\me\\AppData\\Local\\pnpm', 'D:\\New Tools\\bin', 'D:\\New Tools\\sbin'])
+    expect(await windowsPath()).toEqual(['C:\\Machine Tools\\sbin', 'C:\\Users\\me\\AppData\\Local\\pnpm', 'D:\\New Tools\\bin'])
+  })
+
+  it('puts the machine\'s folders before the account\'s, as Windows builds a new login\'s PATH', async () => {
+    registry.machine = [expand('Path', '%SystemRoot%\\system32;C:\\Program Files\\Git\\cmd')]
+    registry.user = [sz('Path', 'C:\\Users\\me\\AppData\\Local\\Microsoft\\WinGet\\Links')]
+    expect(await windowsPath()).toEqual(['C:\\Windows\\system32', 'C:\\Program Files\\Git\\cmd', 'C:\\Users\\me\\AppData\\Local\\Microsoft\\WinGet\\Links'])
+  })
+
+  it('expands the machine\'s folders with the machine\'s variables only, and the account\'s as Windows does', async () => {
+    // The account's own TOOLS, which any program the account runs may set, never moves a machine folder elsewhere, and a
+    // machine folder named through the account's variable is not the machine's.
+    registry.machine = [sz('TOOLS', 'C:\\Machine Tools'), expand('Path', '%TOOLS%\\bin;%ProgramFiles%\\Git\\cmd;%MINE%\\bin')]
+    registry.user = [sz('TOOLS', 'C:\\Users\\me\\tools'), sz('MINE', 'C:\\Users\\me\\mine'), expand('Path', '%TOOLS%\\bin;%MINE%\\bin;%USERPROFILE%\\bin')]
+    vi.stubEnv('ProgramFiles', 'C:\\Program Files')
+    expect(await windowsPath()).toEqual(['C:\\Machine Tools\\bin', 'C:\\Program Files\\Git\\cmd', 'C:\\Users\\me\\tools\\bin', 'C:\\Users\\me\\mine\\bin', 'C:\\Users\\me\\bin'])
+  })
+
+  it('expands a variable that names another however deep it goes, and drops a folder that still holds a %', async () => {
+    registry.user = [
+      expand('A', '%B%\\a'), expand('B', '%C%\\b'), sz('C', 'deep'), expand('LOOP', '%LOOP%'), sz('RAW', '%C%'),
+      expand('Path', 'C:\\Prefix\\%A%;C:\\Loop\\%LOOP%;C:\\Literal\\100%;C:\\Raw\\%RAW%;C:\\Gone\\%UNSET%'),
+    ]
+    // A plain string is not expanded, as Windows leaves it: a Path stored as one keeps its %SystemRoot% as written.
+    registry.machine = [sz('Path', '%SystemRoot%\\system32;C:\\Plain')]
+    expect(await windowsPath()).toEqual(['C:\\Plain', 'C:\\Prefix\\deep\\b\\a'])
+  })
+
+  it('takes only a folder named from a drive\'s root, never one relative to the current drive or folder, or on the network', async () => {
+    registry.user = [sz('Path', '\\DriveRelative;/PosixPath;relative\\folder;C:relative;\\\\server\\share\\bin;//server/share/bin;\\\\?\\C:\\long;"C:\\Quoted Folder";C:\\ok;D:/forward')]
+    expect(await windowsPath()).toEqual(['C:\\Quoted Folder', 'C:\\ok', 'D:/forward'])
   })
 
   it('reads each key from a file of its own that is gone once read, and only the key itself, not its subkeys', async () => {
