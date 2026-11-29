@@ -90,9 +90,17 @@ const pathValue = (environment: NodeJS.ProcessEnv): string | undefined =>
   Object.entries(environment).find(([key]) => key.toLowerCase() === 'path')?.[1]
 const entries = (value: string | undefined): string[] =>
   (value ?? '').split(delimiter).map(entry => entry.trim().replace(/^"|"$/gu, '')).filter(entry => entry && isAbsolute(entry))
-const sameFolder = (windows: boolean) => (a: string, b: string): boolean => {
-  const clean = (value: string): string => value.replace(/[\\/]+$/u, '')
-  return windows ? clean(a).toLowerCase() === clean(b).toLowerCase() : clean(a) === clean(b)
+/**
+ * A folder as it is compared, without a trailing separator. Windows reads `/` as `\` and ignores case, and Git Bash and
+ * MSYS2 write PATH with forward slashes, so there both are made one.
+ */
+const folderKey = (windows: boolean) => (folder: string): string => {
+  const clean = folder.replace(/[\\/]+$/u, '')
+  return windows ? clean.replaceAll('/', '\\').toLowerCase() : clean
+}
+const sameFolder = (windows: boolean) => {
+  const key = folderKey(windows)
+  return (a: string, b: string): boolean => key(a) === key(b)
 }
 const absolute = (value: string | undefined): string | undefined => value && isAbsolute(value) ? value : undefined
 
@@ -426,7 +434,7 @@ export async function* findClis(spec: CliSpec, options: CliLookupOptions = {}): 
   const windows = platform === 'win32'
   const home = options.home ?? homedir()
   const file = windows ? `${spec.name}.exe` : spec.name
-  const same = sameFolder(windows)
+  const same = sameFolder(windows), keyOf = folderKey(windows)
   const inherited = entries(pathValue(environment))
   const miseData = miseDataFolder(environment, home, windows)
   const shimFolders = [...(miseData ? [join(miseData, 'shims')] : []), join(absolute(environment.ASDF_DATA_DIR) ?? join(home, '.asdf'), 'shims')]
@@ -449,7 +457,7 @@ export async function* findClis(spec: CliSpec, options: CliLookupOptions = {}): 
   ]
   for (const stage of stages) {
     for (const folder of await stage()) {
-      const key = windows ? folder.toLowerCase() : folder
+      const key = keyOf(folder)
       if (tried.has(key) || shimFolders.some(shims => same(shims, folder))) continue
       tried.add(key)
       const launched = windows && spec.packages ? await launchedPrograms(folder, file, spec.packages) : []

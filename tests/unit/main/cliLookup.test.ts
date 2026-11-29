@@ -229,6 +229,22 @@ describe('the CLI lookup on Windows', () => {
     expect(await findDevinExecutable({ PATH: empty, LOCALAPPDATA: local }, { home, platform: 'win32' })).toBe(devin)
   })
 
+  it('knows a PATH folder however it is spelled, with forward slashes or a trailing one, as Git Bash and MSYS2 write them', async () => {
+    // mise's shims are passed over for the program mise installed, even when PATH names their folder with forward slashes.
+    const miseData = join(root, 'AppData', 'Local', 'mise')
+    await file(join(miseData, 'shims', 'claude.exe'), MZ)
+    const installed = await file(join(miseData, 'installs', 'claude', 'latest', 'claude.exe'), MZ)
+    for (const shims of [join(miseData, 'shims').replaceAll('\\', '/'), `${join(miseData, 'shims')}\\`]) {
+      resetCliLookup()
+      expect(await findClaudeExecutable({ PATH: shims, MISE_DATA_DIR: miseData }, undefined, { home, platform: 'win32' })).toBe(installed)
+    }
+    // One folder is searched once, by whichever spelling reaches it first.
+    const tools = join(root, 'tools')
+    const accept = vi.fn<(candidate: string) => Promise<string | undefined>>(async () => undefined)
+    await findCli({ name: 'tool', accept }, windows({ PATH: [tools, `${tools}\\`, `${tools.replaceAll('\\', '/')}/`, tools.toUpperCase()].join(delimiter) }))
+    expect(accept.mock.calls.filter(([candidate]) => candidate.toLowerCase() === join(tools, 'tool.exe').toLowerCase())).toHaveLength(1)
+  })
+
   it('never looks for the Codex npm package above a PATH folder', async () => {
     // A PATH folder just below a drive root, such as C:\tools: its parent's `lib` is one any account may create.
     const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64'
