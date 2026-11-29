@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -905,18 +905,21 @@ describe('Antigravity ACP background work, reactive continuations, worker questi
     await mkdir(config, { recursive: true })
     await writeFile(join(config, 'mcp_config.json'), JSON.stringify({ mcpServers: ownServers }), 'utf8')
   }
+  const writeUserServers = async (mcpServers: Record<string, unknown>) => {
+    const userDir = await mkdtemp(join(tmpdir(), 'sotto-agy-user-mcp-'))
+    cleanups.push(() => rm(userDir, { recursive: true, force: true }))
+    const config = join(userDir, 'mcp_config.json')
+    await writeFile(config, JSON.stringify({ mcpServers }), 'utf8')
+    return config
+  }
   // A thread's own sessions, not the probe `connect` runs in a scratch folder.
   const handedServers = async (statePath: string, projectDir: string, method: string) => {
-    const { readFile } = await import('node:fs/promises')
     return (await readFile(statePath, 'utf8')).trim().split('\n').map(line => JSON.parse(line) as { method: string; params?: { cwd?: string; mcpServers?: { name: string }[] } })
       .filter(entry => entry.method === method && entry.params?.cwd === projectDir).map(entry => entry.params?.mcpServers?.map(server => server.name))
   }
 
   it('never counts the local servers agy starts from Sotto’s own MCP file as Watcher’s background work, and never hands Watcher’s session them or the user’s', async () => {
-    const userDir = await mkdtemp(join(tmpdir(), 'sotto-agy-user-mcp-'))
-    cleanups.push(() => rm(userDir, { recursive: true, force: true }))
-    const userMcpConfig = join(userDir, 'mcp_config.json')
-    await writeFile(userMcpConfig, JSON.stringify({ mcpServers: { files: { command: 'files-mcp' } } }), 'utf8')
+    const userMcpConfig = await writeUserServers({ files: { command: 'files-mcp' } })
     const { host, dir, projectDir, statePath } = await setup({ userMcpConfig, childRows: ownServerRows })
     await writeOwnServers(dir)
     host.useLaunchProfiles({ profileFor: async id => id === 't-watcher'
@@ -939,10 +942,7 @@ describe('Antigravity ACP background work, reactive continuations, worker questi
   })
 
   it('never counts the local servers agy starts from Sotto’s own MCP file or the user’s as another thread’s background work', async () => {
-    const userDir = await mkdtemp(join(tmpdir(), 'sotto-agy-user-mcp-'))
-    cleanups.push(() => rm(userDir, { recursive: true, force: true }))
-    const userMcpConfig = join(userDir, 'mcp_config.json')
-    await writeFile(userMcpConfig, JSON.stringify({ mcpServers: { files: { command: 'files-mcp', args: ['--root', '.'] } } }), 'utf8')
+    const userMcpConfig = await writeUserServers({ files: { command: 'files-mcp', args: ['--root', '.'] } })
     const { host, dir, projectDir, statePath } = await setup({
       userMcpConfig,
       childRows: () => [...ownServerRows(), { pid: 604, startedAt: Date.now() - 60_000, argv: ['files-mcp', '--root', '.'], marks: [] }],

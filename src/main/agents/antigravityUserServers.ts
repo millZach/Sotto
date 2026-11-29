@@ -34,6 +34,8 @@ const entrySchema = z.object({
 type Entry = z.infer<typeof entrySchema>
 const needsMoreThanAcp = (entry: Entry) => entry.enabledTools !== undefined || entry.cwd !== undefined || entry.oauth !== undefined
   || entry.authProviderType !== undefined || (entry.disabledTools !== undefined && !(Array.isArray(entry.disabledTools) && entry.disabledTools.length === 0))
+// Sotto's own file is read only for the processes `agy` starts from it: what names one, and whether it is switched off.
+const ownEntrySchema = z.object({ command: z.string().min(1).optional(), args: z.array(z.string()).optional(), disabled: z.boolean().optional() })
 const configSchema = z.object({ mcpServers: z.record(z.string(), z.unknown()).optional() })
 const pairs = (record: Record<string, string> | undefined) => Object.entries(record ?? {}).map(([name, value]) => ({ name, value }))
 
@@ -45,7 +47,10 @@ const pairs = (record: Record<string, string> | undefined) => Object.entries(rec
  */
 export async function readAntigravityUserServers(path: string, httpServers: boolean): Promise<AntigravitySessionServer[]> {
   const servers: AntigravitySessionServer[] = []
-  for (const [name, entry] of await readEntries(path)) {
+  for (const [name, value] of await readEntries(path)) {
+    const parsed = entrySchema.safeParse(value)
+    if (!parsed.success) continue
+    const entry = parsed.data
     if (entry.disabled || needsMoreThanAcp(entry)) continue
     const url = entry.url ?? entry.serverUrl
     if (entry.command) servers.push({ name, command: entry.command, args: entry.args ?? [], env: pairs(entry.env) })
@@ -66,16 +71,18 @@ export function antigravityOwnMcpConfig(gemini: string): string { return join(ge
  * switched off, settings ACP cannot carry included, since `agy` reads those itself. Only for knowing their processes as
  * the session's own rather than background work; never handed to a session.
  */
-export async function readAntigravityStartedServers(path: string): Promise<AntigravityStdioServer[]> {
+export async function readAntigravityOwnServers(path: string): Promise<AntigravityStdioServer[]> {
   const servers: AntigravityStdioServer[] = []
-  for (const [name, entry] of await readEntries(path)) {
-    if (!entry.disabled && entry.command) servers.push({ name, command: entry.command, args: entry.args ?? [], env: [] })
+  for (const [name, value] of await readEntries(path)) {
+    // Only what names the process is read, so a field it does not need, malformed or not, never hides a server.
+    const entry = ownEntrySchema.safeParse(value)
+    if (entry.success && !entry.data.disabled && entry.data.command) servers.push({ name, command: entry.data.command, args: entry.data.args ?? [], env: [] })
   }
   return servers
 }
 
-/** A file's entries in `agy`'s schema, in its order. A missing, empty or unreadable file has none, and a malformed entry is left out alone. */
-async function readEntries(path: string): Promise<[string, Entry][]> {
+/** A file's named entries, in its order, unparsed. A missing, empty or unreadable file has none. */
+async function readEntries(path: string): Promise<[string, unknown][]> {
   let text: string
   try { text = await readFile(path, 'utf8') } catch { return [] }
   if (!text.trim()) return []
@@ -83,10 +90,5 @@ async function readEntries(path: string): Promise<[string, Entry][]> {
   try { parsed = JSON.parse(text) } catch { return [] }
   const config = configSchema.safeParse(parsed)
   if (!config.success) return []
-  const entries: [string, Entry][] = []
-  for (const [name, value] of Object.entries(config.data.mcpServers ?? {})) {
-    const entry = entrySchema.safeParse(value)
-    if (name && entry.success) entries.push([name, entry.data])
-  }
-  return entries
+  return Object.entries(config.data.mcpServers ?? {}).filter(([name]) => name)
 }

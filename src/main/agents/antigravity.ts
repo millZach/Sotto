@@ -52,7 +52,7 @@ import type { MediaCapture, MediaFileCapture } from './threadMedia'
 import { ThreadMessageLog } from './threadMessageLog'
 import { effortAfterChange, validatePromptAttachments, validateThreadOptions } from './threadOptions'
 import { scopedThreadServers, type ScopedThreadTools } from './threadToolServer'
-import { antigravityOwnMcpConfig, readAntigravityStartedServers, readAntigravityUserServers, type AntigravitySessionServer, type AntigravityStdioServer } from './antigravityUserServers'
+import { antigravityOwnMcpConfig, readAntigravityOwnServers, readAntigravityUserServers, type AntigravitySessionServer, type AntigravityStdioServer } from './antigravityUserServers'
 import { existingWorkingDirectory } from './threadWorktrees'
 import { markTurnActivity } from './turnActivity'
 import { validateWatcherProfile, WatcherHistoryRefusal, WatcherProfileRefusal } from './watcherProfile'
@@ -591,7 +591,7 @@ export class AntigravityAcpHost implements ProviderHost {
    * file under `--gemini-dir`, and those of the user's it is handed here.
    */
   private async toolServers(id: string, connection: Connection): Promise<AntigravitySessionServer[]> {
-    const started = await readAntigravityStartedServers(antigravityOwnMcpConfig(this.folders.gemini))
+    const started = await readAntigravityOwnServers(antigravityOwnMcpConfig(this.folders.gemini))
     if (connection.watcher) {
       connection.stdioMcpServers = started
       const profile = await this.launchProfile(id)

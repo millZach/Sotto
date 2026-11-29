@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { antigravityOwnMcpConfig, antigravityUserMcpConfig, readAntigravityStartedServers, readAntigravityUserServers } from '../../../src/main/agents/antigravityUserServers'
+import { antigravityOwnMcpConfig, antigravityUserMcpConfig, readAntigravityOwnServers, readAntigravityUserServers } from '../../../src/main/agents/antigravityUserServers'
 
 describe('the user’s own agy MCP servers', () => {
   let folder = '', config = ''
@@ -63,25 +63,26 @@ describe('the local servers agy starts from Sotto’s own MCP file', () => {
   let folder = '', config = ''
   beforeEach(async () => { folder = await mkdtemp(join(tmpdir(), 'sotto-agy-own-mcp-')); config = join(folder, 'mcp_config.json') })
   afterEach(async () => { await rm(folder, { recursive: true, force: true }) })
-  const read = async (text: string) => { await writeFile(config, text); return readAntigravityStartedServers(config) }
+  const read = async (text: string) => { await writeFile(config, text); return readAntigravityOwnServers(config) }
 
   it('is the config file under Sotto’s Gemini folder', () => {
     expect(antigravityOwnMcpConfig(join('data', 'antigravity', 'gemini'))).toBe(join('data', 'antigravity', 'gemini', 'config', 'mcp_config.json'))
   })
 
   it('is none when the file is missing, empty, not JSON or not agy’s shape', async () => {
-    expect(await readAntigravityStartedServers(join(folder, 'missing.json'))).toEqual([])
+    expect(await readAntigravityOwnServers(join(folder, 'missing.json'))).toEqual([])
     expect(await read('')).toEqual([])
     expect(await read('{ not json')).toEqual([])
     expect(await read('{"mcpServers": []}')).toEqual([])
   })
 
-  it('takes every local server switched on, settings ACP cannot carry included, and no HTTP server, without its variables', async () => {
+  it('takes every local server switched on, settings ACP cannot carry and malformed fields it does not need included, and no HTTP server, without its variables', async () => {
     expect(await read(JSON.stringify({ mcpServers: {
       colab: { command: 'C:\\Users\\someone\\.local\\bin\\colab-mcp.exe', args: [] },
       folder: { command: 'folder-mcp', args: ['--serve'], cwd: '/srv/mcp', env: { TOKEN: 'secret' } },
       signin: { command: 'signin-mcp', oauth: { clientId: 'id' } },
       hidden: { command: 'hidden-mcp', disabledTools: ['delete_everything'], enabledTools: ['read'], authProviderType: 'google_credentials' },
+      loose: { command: 'loose-mcp', url: '', env: { COUNT: 3 }, headers: null },
       off: { command: 'off-mcp', disabled: true },
       remote: { url: 'https://mcp.example.com/mcp' },
       wrong: { command: 7 },
@@ -90,6 +91,7 @@ describe('the local servers agy starts from Sotto’s own MCP file', () => {
       { name: 'folder', command: 'folder-mcp', args: ['--serve'], env: [] },
       { name: 'signin', command: 'signin-mcp', args: [], env: [] },
       { name: 'hidden', command: 'hidden-mcp', args: [], env: [] },
+      { name: 'loose', command: 'loose-mcp', args: [], env: [] },
     ])
   })
 })
