@@ -221,6 +221,17 @@ describe('the CLI lookup on Windows', () => {
     expect(await findCodexExecutable(windows({ LOCALAPPDATA: local }))).toBe(codex)
   })
 
+  it('takes the Codex OpenAI\'s standalone installer keeps now before the older ~\\.codex\\bin, under CODEX_HOME when it is set', async () => {
+    await file(join(home, '.codex', 'bin', 'codex.exe'), MZ)
+    const standalone = await file(join(home, '.codex', 'packages', 'standalone', 'current', 'bin', 'codex.exe'), MZ)
+    expect(await findCodexExecutable(windows({}))).toBe(standalone)
+    // The installer puts Codex under CODEX_HOME, as Codex keeps its own files there.
+    resetCliLookup()
+    const codexHome = join(root, 'codex-home')
+    const own = await file(join(codexHome, 'packages', 'standalone', 'current', 'bin', 'codex.exe'), MZ)
+    expect(await findCodexExecutable(windows({ CODEX_HOME: codexHome }))).toBe(own)
+  })
+
   it('finds the Devin its installer copies to %LOCALAPPDATA%\\devin\\cli\\bin, or the older devin\\bin, off PATH', async () => {
     const local = join(root, 'AppData', 'Local')
     // Devin's installer moved its folder and takes the old one off PATH, but leaves the old program where it was.

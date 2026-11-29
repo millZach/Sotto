@@ -67,13 +67,17 @@ export async function findExecutable(lookup: CliLookupOptions = {}): Promise<str
     : `${architecture === 'arm64' ? 'aarch64' : 'x86_64'}-${platform === 'darwin' ? 'apple-darwin' : 'unknown-linux-musl'}`
   const packageName = `codex-${platform}-${architecture}`
   const home = lookup.home ?? homedir()
-  const localAppData = windows ? environmentFolder(lookup.environment ?? process.env, 'LOCALAPPDATA') : undefined
+  const environment = lookup.environment ?? process.env
+  const localAppData = windows ? environmentFolder(environment, 'LOCALAPPDATA') : undefined
+  const codexHome = (windows ? environmentFolder(environment, 'CODEX_HOME') : environment.CODEX_HOME && isAbsolute(environment.CODEX_HOME) ? environment.CODEX_HOME : undefined)
+    ?? join(home, '.codex')
   const executable = await findCli({
     name: 'codex',
-    // OpenAI's standalone installer keeps the program in `~/.codex/packages/standalone/current/bin`, and on Windows puts
-    // `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin` on PATH, a junction to it; `~/.codex/bin` is an older layout.
-    last: [join(home, '.codex', 'bin'), join(home, '.codex', 'packages', 'standalone', 'current', 'bin'),
-      ...localAppData && isAbsolute(localAppData) ? [join(localAppData, 'Programs', 'OpenAI', 'Codex', 'bin')] : []],
+    // OpenAI's standalone installer keeps the program in `$CODEX_HOME/packages/standalone/current/bin` (`~/.codex`
+    // when CODEX_HOME is not set), and on Windows puts `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin` on PATH, a junction
+    // to it. `~/.codex/bin` is an older layout, searched after them.
+    last: [join(codexHome, 'packages', 'standalone', 'current', 'bin'),
+      ...localAppData ? [join(localAppData, 'Programs', 'OpenAI', 'Codex', 'bin')] : [], join(home, '.codex', 'bin')],
     // npm's layouts: the package beside a Windows prefix's commands, under `lib` beside a POSIX prefix's `bin`, or
     // beside the `node_modules/.bin` a local install links from. Only a folder named `bin` or `.bin` is looked above,
     // and never on Windows: a PATH folder just below a drive root would reach `C:\lib`, which any account may create.
