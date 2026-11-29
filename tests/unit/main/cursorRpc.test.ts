@@ -130,7 +130,7 @@ describe('Finding Cursor', () => {
     expect(await findCursorProgram({ ...environment, PATH: stray, HOMEBREW_PREFIX: join(home, 'no-brew') }, lookup)).toBeUndefined()
   })
 
-  it('gives a Cursor found off PATH through a link the PATH its folder needs, under the path it is started by', async () => {
+  it.skipIf(systemCursor)('gives a Cursor found off PATH through a link the PATH its folder needs, under the path it is started by', async () => {
     resetCliLookup()
     const home = await folder()
     const lookup = { home, platform: 'darwin' as const, loginShellPath: async () => undefined }
