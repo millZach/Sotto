@@ -8,7 +8,7 @@ import { capabilitiesForThread, isThreadProviderConnected, lastUserMessageIdOf, 
   type AgentCommand, type AgentDelivery, type AgentHostSnapshot, type AgentModel, type AgentProject, type AgentRuntimeMode, type AgentSpeed, type AgentThread, type HandoverCounts, type ProviderId, isVisualMessage, PROVIDER_RESULT_UNCONFIRMED } from '../../shared/agents'
 import { resolveModel } from '../../shared/modelCatalog'
 import { withoutUltracode } from '../../shared/ultracode'
-import { capRuntimeMode, fitSpeed, messageNamesModel, roleHold, roleStartNote, startFromRole, workerCounts, WORKER_KINDS, type HeldPermission, type RoleField, type WorkerKind, type WorkerRoleChoices } from '../../shared/workerRoles'
+import { capRuntimeMode, fitSpeed, roleStartNote, startFromRole, workerCounts, WORKER_KINDS, type HeldPermission, type RoleField, type WorkerKind, type WorkerRoleChoices } from '../../shared/workerRoles'
 import { nearestReasoningEffort, RUNTIME_MODE_ORDER, resolveNewThreadPermission } from '../../shared/newThreadDefaults'
 import { isThreadClosed, isThreadTurnRunning, isWorkspaceThreadSettled } from '../../shared/threadActivity'
 import { countMachineWorkingThreads, countWorkingThreads, machineWorkingThreadsWarning, workingThreadsWarning, THIS_COMPUTER } from '../../shared/workingThreads'
@@ -65,12 +65,11 @@ import { WatcherToldNews } from './watcherToldNews'
 import { WatcherQuestions } from './watcherQuestions'
 import { WATCHER_ASK_NOTE, watcherAskInputSchema, watcherQuestionChoice, watcherQuestionOf, type WatcherQuestion } from '../../shared/watcherQuestions'
 import type { TeamFacts, TeamProjectFact, TeamThreadFact } from '../../shared/teams'
-import { answeredRequestOf, answeredRequestRoot, isToldRequest, toldRequestMessage, toldRequestRoot, toldUserMessage, type ReadyToMerge, type TellWatcherAnswer, type TellWatcherAsk, type ToldUserMessage } from '../../shared/tellWatcher'
+import { answeredRequestOf, answeredRequestRoot, isToldRequest, toldRequestRoot, toldUserMessage, type ReadyToMerge, type TellWatcherAnswer, type TellWatcherAsk, type ToldUserMessage } from '../../shared/tellWatcher'
 import type { CheckpointObservation, PullRequestObservation } from './watcherEvidence'
 import type { WatcherCommand, WatcherCommandOrigin, WatcherControlHooks } from './watcherCommands'
 import type { HiddenWakeUpOutcome } from './hiddenWakeUp'
 import { watcherOwnChanges } from './watcherOwnChanges'
-import { userWordsOf } from './continueThread'
 import { watcherReceiptReplies } from './watcherReceiptReplies'
 import { watcherAskPlacements } from './watcherAskPlacements'
 import { WatcherHoldState } from './watcherHold'
@@ -3426,50 +3425,6 @@ export class WatcherService implements WatcherControlHooks {
    * by the host's own record of what it sent, or a brief delegation sent. Neither is ever the user's turn or a takeover.
    * Watcher's own sends are known by their operations.
    */
-  /**
-   * The user's own words in a request, from Sotto's record, so no agent can write them (#1202): the message that started it
-   * less any handover ahead of it, which is another Watcher's, and the newest they have sent it since. For a told request,
-   * the message in that thread, which only a thread on this computer's record holds. A standing watch's request has none.
-   * A request the user's answer on a card opened has the words of the request Watcher asked under (#2482). A message to
-   * Watcher also carries the user's previous request's words while no thread has been started under it (#2483): that work
-   * is still what the user asked for, so a "go" after it keeps the model they named.
-   */
-  private requestWords(request: WatcherRequest): readonly string[] {
-    const record = this.view(), answered = answeredRequestOf(request.rootUserMessageId)
-    if (answered) {
-      const asked = this.questionRequest(record, answered.askedUnder)
-      return asked ? this.requestWords(asked) : []
-    }
-    const own = this.ownRequestWords(request)
-    if (isToldRequest(request) || request.standingWatchId || request.remoteOrigin) return own
-    // By when it began, not its place in the record: a request a queued message started can sit before its own (#1184).
-    let previous: WatcherRequest | undefined
-    for (const item of record.requests) {
-      if (item.id === request.id || item.createdAt > request.createdAt || key(item.watcher) !== key(request.watcher) || isToldRequest(item) || item.standingWatchId || item.remoteOrigin) continue
-      if (!previous || item.createdAt >= previous.createdAt) previous = item
-    }
-    return previous && !this.startedUnder(record, previous) ? [...own, ...this.ownRequestWords(previous)] : own
-  }
-  /** Whether Watcher started a thread under a request, or under a request an answer to a question asked under it opened. */
-  private startedUnder(record: Readonly<WatcherRecord>, request: WatcherRequest): boolean {
-    const under = new Set([request.id])
-    for (const item of record.requests) if (answeredRequestOf(item.rootUserMessageId)?.askedUnder === request.id) under.add(item.id)
-    return record.operations.some(operation => operation.action === 'start' && operation.deliveryState !== 'failed' && under.has(operation.requestId))
-  }
-  /** A request's own words: its first message and its newest since, or a told request's message in its thread. */
-  private ownRequestWords(request: WatcherRequest): readonly string[] {
-    const told = toldRequestMessage(request.rootUserMessageId)
-    if (told) {
-      const thread = this.localThread(told.threadId), message = this.options.host.threadMessage(told.threadId, told.messageId)
-      const words = thread && message?.role === 'user' ? userWordsOf(thread, message) : undefined
-      return words === undefined ? [] : [words]
-    }
-    const master = request.watcher.threadId
-    const root = this.options.host.threadMessage(master, request.rootUserMessageId)
-    const newest = (request.userFollowups ?? []).findLast(item => item.messageId !== undefined)?.messageId
-    const followup = newest ? this.options.host.threadMessage(master, newest) : undefined
-    return [...root?.role === 'user' ? [root.text.slice(request.handover?.prefixLength ?? 0)] : [], ...followup?.role === 'user' ? [followup.text] : []]
-  }
   /** Whether Watcher sent this message to a thread on this computer, so that it is Watcher's words and not the user's (#1202). */
   sentToThread(threadId: string, messageId: string): boolean {
     const target = { hostId: this.hostId(), threadId }
@@ -5360,12 +5315,11 @@ export class WatcherService implements WatcherControlHooks {
         // A start by worker role reads the user's Settings here, once, and only when a start is asked (#1041). What the
         // request named wins; a retry of a recorded start returned above and never resolves the role again.
         const choices = !imported && create.role && this.options.roles ? this.options.roles() : undefined
-        // The role holds against a model the start names unless the user's own message in this request names it (#1202).
-        const roleHeld = choices && create.role && create.modelId ? roleHold(create.role, choices, snapshot.models, { id: create.modelId }, named => this.requestWords(request!).some(words => messageNamesModel(words, named))) : undefined
-        const namedEffort = roleHeld ? undefined : create.reasoningEffort, namedSpeed = roleHeld ? undefined : create.speed
-        // A permission the start named stays where the role's model offers it, still held to the ceiling.
-        const namedPermission = roleHeld && (create.permission?.kind !== 'runtime' || !roleHeld.model.runtimeModes?.includes(create.permission.mode)) ? undefined : create.permission
-        const byRole = choices && create.role ? startFromRole(create.role, choices, snapshot.models, { modelId: roleHeld ? undefined : create.modelId,
+        // A model, effort, speed or permission Watcher names goes as named, at any point in a request: Zach chose on
+        // November 29, 2026 that Watcher's starts are not held to the role by the user's words (ADR-0091 decision 11).
+        // The model must still be ready and offer what is named, and a named permission keeps the ceiling's refusal.
+        const namedEffort = create.reasoningEffort, namedSpeed = create.speed, namedPermission = create.permission
+        const byRole = choices && create.role ? startFromRole(create.role, choices, snapshot.models, { modelId: create.modelId,
           reasoningEffort: namedEffort, speed: namedSpeed, runtimeMode: namedPermission?.kind === 'runtime' ? namedPermission.mode : undefined }) : undefined
         const modelId = byRole ? byRole.modelId : create.modelId
         if (!modelId) refuse(byRole ? 'PROVIDER_UNAVAILABLE' : 'INVALID_INPUT', byRole
@@ -5401,7 +5355,7 @@ export class WatcherService implements WatcherControlHooks {
         }
         if (byRole) {
           const named = namedPermission?.kind === 'provider' && !byRole.named.includes('permission') ? [...byRole.named, 'permission' as const] : byRole.named
-          roleResult = { id: byRole.role, named: [...named], speed: byRole.speed, note: `${roleHeld ? `${roleHeld.note} ` : ''}${roleStartNote({ ...byRole, named }, snapshot.models, held)}` }
+          roleResult = { id: byRole.role, named: [...named], speed: byRole.speed, note: roleStartNote({ ...byRole, named }, snapshot.models, held) }
         }
         this.checkRemoteCeiling(request.id, permission.kind === 'runtime' ? permission.mode : undefined)
         this.prunePages()

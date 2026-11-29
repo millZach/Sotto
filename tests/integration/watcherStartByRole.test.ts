@@ -24,7 +24,7 @@ const cleanups: (() => Promise<void>)[] = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
 const ALL_MODES: AgentRuntimeMode[] = ['approval-required', 'auto-accept-edits', 'auto', 'full-access']
 
-async function fixture(options: { roles?: boolean; newThread?: AgentRuntimeMode; otherModes?: AgentRuntimeMode[]; request?: string } = {}) {
+async function fixture(options: { roles?: boolean; newThread?: AgentRuntimeMode; otherModes?: AgentRuntimeMode[] } = {}) {
   const workspace = await workspaceFixture(undefined, { history: true })
   cleanups.push(workspace.remove)
   // Codex offers every mode and a second model, so only the ceiling narrows a permission and a named model can differ.
@@ -51,7 +51,7 @@ async function fixture(options: { roles?: boolean; newThread?: AgentRuntimeMode;
   const project = f.control.shell().host.projects.find(item => item.providerId === 'codex')!
   expect(await service.open({ provider: 'codex', modelId: base.id })).toMatchObject({ status: 'ok' })
   const id = service.state().current!.target.threadId
-  expect((await f.control.commandShell({ type: 'manual-send', threadId: id, draftId: randomUUID(), text: options.request ?? 'Synthetic Watcher user request' })).error).toBeNull()
+  expect((await f.control.commandShell({ type: 'manual-send', threadId: id, draftId: randomUUID(), text: 'Synthetic Watcher user request' })).error).toBeNull()
   const requestId = service.state().requests.at(-1)!.id
   const existing = new Set(f.control.shell().host.threads.map(thread => thread.id))
   const start = (extra: Record<string, unknown> = {}) => ({ requestId, retryKey: randomUUID(), project: { hostId: f.control.hostId()!, projectId: project.id },
@@ -125,18 +125,19 @@ it('says the model does not offer the default\'s mode when that, not the default
   expect(result.role!.note).toContain('Its permission, Full access, was held to Ask for approval: the user\'s new-thread default is Allow edits, which this model does not offer, so it starts on the nearest mode the model does.')
 })
 
-it('holds the role against a model the start names when the user\'s own message does not name it (#1202)', async () => {
+it('starts on the model, effort and speed the start names although the user\'s own message does not name them', async () => {
+  // Zach chose on November 29, 2026 that Watcher's starts are not held to the role by the user's words (ADR-0091 decision 11).
   const f = await fixture({ newThread: 'full-access' })
   f.setChoices({ building: { modelId: f.base.id, reasoningEffort: 'high', runtimeMode: 'auto' } })
   const result = f.ok(await f.call(f.start({ role: 'building', modelId: f.other.id, reasoningEffort: 'low', speed: 'fast' })))
-  expect(result.effectiveChoices.modelId).toBe(f.base.id)
-  expect(f.created(result.target.threadId)).toMatchObject({ reasoningEffort: 'high', speed: null, runtimeMode: 'auto' })
-  expect(result.role).toMatchObject({ id: 'building', named: [] })
-  expect(result.role!.note).toContain('This call named Synthetic other model, but the user\'s Building role starts on Test model')
+  expect(result.effectiveChoices.modelId).toBe(f.other.id)
+  expect(f.created(result.target.threadId)).toMatchObject({ reasoningEffort: 'low', speed: 'fast', runtimeMode: 'auto' })
+  expect(result.role).toMatchObject({ id: 'building', named: ['model', 'effort', 'speed'] })
+  expect(result.role!.note).not.toContain('This call named')
 })
 
-it('lets a named model override the role for this start only when the user\'s own message names it, with effort and permission still from the role', async () => {
-  const f = await fixture({ newThread: 'full-access', request: 'Use the Synthetic other model for this' })
+it('lets a named model override the role for this start only, with effort and permission still from the role', async () => {
+  const f = await fixture({ newThread: 'full-access' })
   f.setChoices({ building: { modelId: f.base.id, reasoningEffort: 'high', runtimeMode: 'auto' } })
   const result = f.ok(await f.call(f.start({ role: 'building', modelId: f.other.id })))
   expect(result.effectiveChoices.modelId).toBe(f.other.id)
@@ -239,7 +240,7 @@ it('sends a paired host the concrete start, with no role key an older host would
   expect(watcherHostControlSchema.safeParse(packets[0]).success).toBe(true)
 })
 
-it('starts Antigravity Gemini 4 Neon explicitly and by role, delivers the first prompt to agy, preserves retry receipts and never falls back on explicit disconnection', async () => {
+it('starts Antigravity Gemini 4 Neon explicitly, on another provider than Watcher\'s although the user\'s message does not name it, and by role, delivers the first prompt to agy, preserves retry receipts and never falls back on explicit disconnection', async () => {
   const antigravity = await antigravityFixture(undefined, 10_000)
   cleanups.push(antigravity.cleanup)
   await antigravity.script({ newModels: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon', thinking: ['low', 'high'] }] })
@@ -268,7 +269,7 @@ it('starts Antigravity Gemini 4 Neon explicitly and by role, delivers the first 
 
   expect(await runtime.watcher!.open({ provider: 'codex', modelId: codexModel.id })).toMatchObject({ status: 'ok' })
   const watcherId = runtime.watcher!.state().current!.target.threadId
-  expect((await runtime.agentControl.commandShell({ type: 'manual-send', threadId: watcherId, draftId: randomUUID(), text: 'Start a worker on Gemini 4 Neon.' })).error).toBeNull()
+  expect((await runtime.agentControl.commandShell({ type: 'manual-send', threadId: watcherId, draftId: randomUUID(), text: 'Start a research worker and a building worker.' })).error).toBeNull()
   const requestId = runtime.watcher!.state().requests.at(-1)!.id
   const projects = watcherToolSchemas.list_projects.output.parse((await runtime.watcherTools!.call(watcherId, 'list_projects', { includeModels: true })).structuredContent)
   if (projects.status !== 'ok') throw new Error('list_projects refused')

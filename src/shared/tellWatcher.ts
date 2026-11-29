@@ -91,9 +91,3 @@ export function answeredRequestOf(root: string): { readonly questionId: string; 
 }
 /** Whether news opened this request, a thread's message or the user's answer on a card, rather than a message to Watcher. */
 export const isToldRequest = (request: { readonly rootUserMessageId: string }): boolean => request.rootUserMessageId.startsWith(TOLD_ROOT) || request.rootUserMessageId.startsWith(ANSWERED_ROOT)
-/** The user's message a told request is rooted in, and its thread. Undefined for any other request's root. */
-export function toldRequestMessage(root: string): { readonly threadId: string; readonly messageId: string } | undefined {
-  if (!root.startsWith(TOLD_ROOT)) return undefined
-  const [, threadId, ...message] = root.slice(TOLD_ROOT.length).split(':')
-  return threadId && message.length ? { threadId, messageId: message.join(':') } : undefined
-}
