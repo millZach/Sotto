@@ -330,6 +330,31 @@ describe('the CLI lookup on Windows', () => {
     expect(await findClaudeExecutable({ PATH: join(yarn, 'bin') }, undefined, { home, platform: 'win32' })).toBe(yarnProgram)
   })
 
+  it('keeps the path Yarn\'s launcher names when Yarn\'s global folder is a link elsewhere, so the update check still knows it is Yarn\'s', async () => {
+    const yarn = join(root, 'AppData', 'Local', 'Yarn')
+    await file(join(yarn, 'bin', 'claude.cmd'), '@"%~dp0\\..\\Data\\global\\node_modules\\.bin\\claude.cmd"   %*\r\n')
+    // The packages themselves are in a folder whose path names no Yarn.
+    const elsewhere = join(root, 'packages-elsewhere')
+    await file(join(elsewhere, 'node_modules', '.bin', 'claude.cmd'), '@"%~dp0\\..\\@anthropic-ai\\claude-code\\bin\\claude.exe"   %*\r\n')
+    await file(join(elsewhere, 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe'), MZ)
+    await mkdir(join(yarn, 'Data'), { recursive: true })
+    await symlink(elsewhere, join(yarn, 'Data', 'global'), 'junction')
+    const program = await findClaudeExecutable({ PATH: join(yarn, 'bin') }, undefined, { home, platform: 'win32' })
+    expect(program).toBe(join(yarn, 'Data', 'global', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe'))
+    expect(await detectClientInstall('claude', program!, { MISE_DATA_DIR: join(root, 'no-mise') }, 'win32')).toEqual({ channel: 'unknown' })
+  })
+
+  it('follows a launcher in a node_modules\\.bin that PATH names with a trailing separator, either way round', async () => {
+    const tools = join(root, 'tools')
+    const bin = join(tools, 'node_modules', '.bin')
+    await file(join(bin, 'claude.cmd'), '@"%~dp0\\..\\@anthropic-ai\\claude-code\\bin\\claude.exe"   %*\r\n')
+    const program = await file(join(tools, 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe'), MZ)
+    for (const spelling of [`${bin}\\`, `${bin.replaceAll('\\', '/')}/`]) {
+      resetCliLookup()
+      expect(await findClaudeExecutable({ PATH: spelling }, undefined, { home, platform: 'win32' }), spelling).toBe(program)
+    }
+  })
+
   it('follows a launcher to another launcher only once, and only into a node_modules\\.bin', async () => {
     const tools = join(root, 'tools')
     // A launcher that names a claude.cmd outside node_modules\.bin is not followed there.

@@ -375,8 +375,10 @@ function insidePackage(path: string, packages: readonly string[]): boolean {
  * launcher of the same name (an editor's `antigravity.cmd`) names no package of the client's. The launcher and the
  * program are opened only once their real paths are known to be on this computer.
  */
-async function launchedPrograms(folder: string, file: string, packages: readonly string[], steps = 1): Promise<string[]> {
-  if (!packages.length || NETWORK.test(folder)) return []
+async function launchedPrograms(given: string, file: string, packages: readonly string[], steps = 1): Promise<string[]> {
+  if (!packages.length || NETWORK.test(given)) return []
+  // PATH may name the folder with a trailing separator, `…\node_modules\.bin\`; a drive's root keeps its own.
+  const folder = given.replace(/(?<=[^\\/:])[\\/]+$/u, '')
   const name = `${file.replace(/\.exe$/iu, '')}.cmd`
   const launcher = await realPathBelow(folder, join(folder, name))
   if (!launcher || NETWORK.test(launcher)) return []
@@ -397,7 +399,9 @@ async function launchedPrograms(folder: string, file: string, packages: readonly
       if (manager === dirname(manager) || !below(manager, program)) continue
       const next = await realPathBelow(manager, program)
       if (!next || NETWORK.test(next) || !BIN_FOLDER.test(dirname(next))) continue
-      for (const found of await launchedPrograms(dirname(next), file, packages, steps - 1)) if (!programs.includes(found)) programs.push(found)
+      // Read on from the path the launcher names, not the real one, so a global folder Yarn reaches through a link is
+      // still named as Yarn's and the update check leaves it to Yarn; its real path was checked above.
+      for (const found of await launchedPrograms(dirname(program), file, packages, steps - 1)) if (!programs.includes(found)) programs.push(found)
       continue
     }
     if (basename(program).toLowerCase() !== file.toLowerCase() || programs.includes(program) || !below(own, program) || !insidePackage(program, packages)) continue
