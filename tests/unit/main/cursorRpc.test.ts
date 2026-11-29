@@ -147,9 +147,11 @@ describe('Finding Cursor', () => {
     const empty = join(home, 'empty')
     const program = await findCursorProgram({ PATH: empty, HOMEBREW_PREFIX: prefix, MISE_DATA_DIR: join(home, 'no-mise') }, lookup)
     expect(program).toEqual({ executable: await realpath(join(dist, 'cursor-agent')), args: [] })
-    // The process Cursor's adapter starts by that path gets its folder ahead of the PATH it was given.
+    // The process Cursor's adapter starts by that path gets the link's folder ahead of the PATH it was given, as a
+    // login with that folder on PATH would, and never Cursor's own folder, whose node and rg would go ahead of the user's.
     const path = withCliPath({ PATH: empty }, program!.executable).PATH!.split(delimiter)
-    expect(path[0]).toBe(dirname(program!.executable))
+    expect(path[0]).toBe(join(prefix, 'bin'))
+    expect(path).not.toContain(dirname(program!.executable))
     expect(path).toContain(empty)
     resetCliLookup()
   })

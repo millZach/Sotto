@@ -477,11 +477,12 @@ export async function* findClis(spec: CliSpec, options: CliLookupOptions = {}): 
       for (const candidate of [join(folder, file), ...(spec.within?.(folder, file) ?? []), ...launched]) {
         const executable = await accept(candidate)
         if (!executable) continue
-        // The folder it was found in, which for a followed link or launcher is not the client's own folder.
-        await rememberClientPath(executable, folder, spec.name, shared, inherited)
+        // The path it was found at and the folder it was found in, which for a followed link or launcher is not the
+        // client's own folder.
+        await rememberClientPath(executable, candidate, folder, spec.name, shared, inherited)
         yield executable
         for await (const next of spec.more?.(executable) ?? []) {
-          await rememberClientPath(next, folder, spec.name, shared, inherited)
+          await rememberClientPath(next, next, folder, spec.name, shared, inherited)
           yield next
         }
       }
@@ -500,12 +501,14 @@ async function newLoginPath(context: LookupContext): Promise<readonly string[]> 
  * A client found outside the inherited PATH can still need what its manager puts on PATH: an npm-installed
  * client runs `#!/usr/bin/env node`. Its own folder and Node's go ahead of the inherited PATH, and the other folders
  * a new login would have (the login shell's, or on Windows the registry's) after it. A client found on the inherited
- * PATH is left with that PATH as it is.
+ * PATH is left with that PATH as it is. Its own folder is the one it was found at: a client whose check hands back the
+ * file a link leads to, as Cursor's does, gets the link's folder, never the program folder behind it, where Cursor's own
+ * `node` and `rg` would go ahead of the user's.
  */
-async function rememberClientPath(executable: string, foundIn: string, name: string, context: LookupContext, inherited: readonly string[]): Promise<void> {
+async function rememberClientPath(executable: string, foundAt: string, foundIn: string, name: string, context: LookupContext, inherited: readonly string[]): Promise<void> {
   const same = sameFolder(context.platform === 'win32')
   const onPath = (folder: string): boolean => inherited.some(entry => same(entry, folder))
-  const folder = dirname(executable)
+  const folder = dirname(foundAt)
   if (onPath(foundIn)) { clientPaths.delete(executable); return }
   const ahead = [folder]
   if (name !== 'node') {
