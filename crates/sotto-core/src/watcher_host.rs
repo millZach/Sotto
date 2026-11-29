@@ -6498,7 +6498,30 @@ mod tests {
             )
             .await;
         assert_eq!(after["status"], "ok", "send after Watcher's own stop_thread was refused: {after}");
+        // The settle below needs the thread at rest: the send's turn must have started before the mock completes it, and
+        // the coordinator must have seen it end. The deadlines are generous; each loop ends on the state it waits for.
+        let mut status = Value::Null;
+        for _ in 0..500 {
+            let s = coordinator.shell(true).await.unwrap();
+            watcher.observe_shell(&s);
+            status = s["host"]["threads"][0]["status"].clone();
+            if status == "running" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(status, "running", "the send after the stop never started a turn");
         mock.complete_turn(&thread_id, "Synthetic reply after the stop");
+        for _ in 0..500 {
+            let s = coordinator.shell(true).await.unwrap();
+            watcher.observe_shell(&s);
+            status = s["host"]["threads"][0]["status"].clone();
+            if status == "idle" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(status, "idle", "the turn after the stop never ended");
 
         // 6. Settle thread (generation bumped to 1 by stop) and verify workspaceSettledAt is set.
         let settle_input = SettleThreadInput {
