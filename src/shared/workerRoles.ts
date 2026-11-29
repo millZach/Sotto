@@ -398,8 +398,8 @@ export function messageNamesModel(text: string, model: Pick<AgentModel, 'id' | '
   return spokenWords(model.name).trim().split(' ').some(word => word.length >= 3 && /^\p{L}+$/u.test(word) && !GENERAL_MODEL_WORDS.has(word) && says(word))
 }
 /**
- * Whether a role holds against the model a start names (#1202), which every path that starts by role asks: the role's
- * model and what the receipt says, for the agent to pass on. Undefined where the start stands: it names the role's own
+ * Whether a role holds against the model a start names (#1202), which `delegate` asks (Watcher's own starts do not, since
+ * November 29, 2026, ADR-0091): the role's model and what the receipt says, for the agent to pass on. Undefined where the start stands: it names the role's own
  * model, the role has no model, or `userNames` finds that model in the user's own words.
  */
 export function roleHold(role: WorkerKind, choices: WorkerRoleChoices, models: readonly AgentModel[], named: { readonly id: string; readonly providerId?: ProviderId | undefined },
