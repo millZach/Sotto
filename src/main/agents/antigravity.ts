@@ -52,7 +52,7 @@ import type { MediaCapture, MediaFileCapture } from './threadMedia'
 import { ThreadMessageLog } from './threadMessageLog'
 import { effortAfterChange, validatePromptAttachments, validateThreadOptions } from './threadOptions'
 import { scopedThreadServers, type ScopedThreadTools } from './threadToolServer'
-import { readAntigravityUserServers, type AntigravitySessionServer, type AntigravityStdioServer } from './antigravityUserServers'
+import { antigravityOwnMcpConfig, readAntigravityOwnServers, readAntigravityUserServers, type AntigravitySessionServer, type AntigravityStdioServer } from './antigravityUserServers'
 import { existingWorkingDirectory } from './threadWorktrees'
 import { markTurnActivity } from './turnActivity'
 import { validateWatcherProfile, WatcherHistoryRefusal, WatcherProfileRefusal } from './watcherProfile'
@@ -586,10 +586,14 @@ export class AntigravityAcpHost implements ProviderHost {
   }
   /**
    * Sotto's tool servers for this thread, each with the thread's bearer token, then the user's own from their `agy` setup.
-   * Watcher's thread gets its own only: never the browser, never the user's.
+   * Watcher's thread gets its own only: never the browser, never the user's. Either way it records the local servers
+   * `agy` runs as its children, so they are never taken for background work: those it starts itself from Sotto's own
+   * file under `--gemini-dir`, and those of the user's it is handed here.
    */
   private async toolServers(id: string, connection: Connection): Promise<AntigravitySessionServer[]> {
+    const started = await readAntigravityOwnServers(antigravityOwnMcpConfig(this.folders.gemini))
     if (connection.watcher) {
+      connection.stdioMcpServers = started
       const profile = await this.launchProfile(id)
       if (!profile) throw new WatcherProfileRefusal('Watcher’s tools are no longer admitted. Nothing was sent. Reopen Watcher to recover.')
       if (!this.httpToolServers || !this.appendsSystemPrompt) throw new WatcherProfileRefusal(WATCHER_WITHOUT_TOOLS)
@@ -608,11 +612,11 @@ export class AntigravityAcpHost implements ProviderHost {
       if (this.browserTools) servers.push(await this.browserTools.mcpServer(id))
       for (const { server } of await scopedThreadServers(this.threadTools, id)) servers.push(server)
     }
-    if (!this.options.userMcpConfig) { connection.stdioMcpServers = []; return servers }
+    if (!this.options.userMcpConfig) { connection.stdioMcpServers = started; return servers }
     // Sotto's own keep their names: a server of the user's with one of them is left out.
     const taken = new Set(servers.map(server => server.name))
     for (const server of await readAntigravityUserServers(this.options.userMcpConfig, this.httpToolServers)) if (!taken.has(server.name)) servers.push(server)
-    connection.stdioMcpServers = servers.filter((server): server is AntigravityStdioServer => 'command' in server)
+    connection.stdioMcpServers = [...started, ...servers.filter((server): server is AntigravityStdioServer => 'command' in server)]
     return servers
   }
   /** What a session starts with besides its folder and tools: Watcher's instructions, or Sotto's question panel reminder. */

@@ -34,6 +34,8 @@ const entrySchema = z.object({
 type Entry = z.infer<typeof entrySchema>
 const needsMoreThanAcp = (entry: Entry) => entry.enabledTools !== undefined || entry.cwd !== undefined || entry.oauth !== undefined
   || entry.authProviderType !== undefined || (entry.disabledTools !== undefined && !(Array.isArray(entry.disabledTools) && entry.disabledTools.length === 0))
+// Sotto's own file is read only for the processes `agy` starts from it: what names one, and whether it is switched off.
+const ownEntrySchema = z.object({ command: z.string().min(1).optional(), args: z.array(z.string()).optional(), disabled: z.boolean().optional() })
 const configSchema = z.object({ mcpServers: z.record(z.string(), z.unknown()).optional() })
 const pairs = (record: Record<string, string> | undefined) => Object.entries(record ?? {}).map(([name, value]) => ({ name, value }))
 
@@ -44,6 +46,43 @@ const pairs = (record: Record<string, string> | undefined) => Object.entries(rec
  * servers, so only local ones go.
  */
 export async function readAntigravityUserServers(path: string, httpServers: boolean): Promise<AntigravitySessionServer[]> {
+  const servers: AntigravitySessionServer[] = []
+  for (const [name, value] of await readEntries(path)) {
+    const parsed = entrySchema.safeParse(value)
+    if (!parsed.success) continue
+    const entry = parsed.data
+    if (entry.disabled || needsMoreThanAcp(entry)) continue
+    const url = entry.url ?? entry.serverUrl
+    if (entry.command) servers.push({ name, command: entry.command, args: entry.args ?? [], env: pairs(entry.env) })
+    else if (url && httpServers && /^https?:\/\/./i.test(url)) servers.push({ name, type: 'http', url, headers: pairs(entry.headers) })
+  }
+  return servers
+}
+
+/**
+ * Sotto's own `agy` MCP file, under the `--gemini-dir` every thread's `agy` runs with (`antigravityFolders.ts`). Unlike
+ * the user's file, `agy` reads this one itself, for Watcher's thread as for every other, and starts its local servers
+ * as its own children for as long as it runs.
+ */
+export function antigravityOwnMcpConfig(gemini: string): string { return join(gemini, 'config', 'mcp_config.json') }
+
+/**
+ * The local servers `agy` starts by itself from a file it reads directly: every entry with a command that is not
+ * switched off, settings ACP cannot carry included, since `agy` reads those itself. Only for knowing their processes as
+ * the session's own rather than background work; never handed to a session.
+ */
+export async function readAntigravityOwnServers(path: string): Promise<AntigravityStdioServer[]> {
+  const servers: AntigravityStdioServer[] = []
+  for (const [name, value] of await readEntries(path)) {
+    // Only what names the process is read, so a field it does not need, malformed or not, never hides a server.
+    const entry = ownEntrySchema.safeParse(value)
+    if (entry.success && !entry.data.disabled && entry.data.command) servers.push({ name, command: entry.data.command, args: entry.data.args ?? [], env: [] })
+  }
+  return servers
+}
+
+/** A file's named entries, in its order, unparsed. A missing, empty or unreadable file has none. */
+async function readEntries(path: string): Promise<[string, unknown][]> {
   let text: string
   try { text = await readFile(path, 'utf8') } catch { return [] }
   if (!text.trim()) return []
@@ -51,13 +90,5 @@ export async function readAntigravityUserServers(path: string, httpServers: bool
   try { parsed = JSON.parse(text) } catch { return [] }
   const config = configSchema.safeParse(parsed)
   if (!config.success) return []
-  const servers: AntigravitySessionServer[] = []
-  for (const [name, value] of Object.entries(config.data.mcpServers ?? {})) {
-    const entry = entrySchema.safeParse(value)
-    if (!name || !entry.success || entry.data.disabled || needsMoreThanAcp(entry.data)) continue
-    const url = entry.data.url ?? entry.data.serverUrl
-    if (entry.data.command) servers.push({ name, command: entry.data.command, args: entry.data.args ?? [], env: pairs(entry.data.env) })
-    else if (url && httpServers && /^https?:\/\/./i.test(url)) servers.push({ name, type: 'http', url, headers: pairs(entry.data.headers) })
-  }
-  return servers
+  return Object.entries(config.data.mcpServers ?? {}).filter(([name]) => name)
 }
