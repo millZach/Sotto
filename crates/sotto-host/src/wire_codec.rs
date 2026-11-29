@@ -80,6 +80,18 @@ pub struct ClientWireState {
     pub selected_thread_id: Option<String>,
     pub selected_project_id: Option<String>,
     pub editing_thread_id: Option<String>,
+    /// Per-socket one-at-a-time guard for large binary byte reads (`plugin-meshy-model-bytes`, `plugin-elevenlabs-sound-bytes`).
+    pub preview_busy: Arc<AtomicBool>,
+    /// Plugin feature negotiation state matching `Peer` in `src/host/socketServer.ts:2059-2068`.
+    pub meshy_spending_asked: bool,
+    pub meshy_spending: bool,
+    pub elevenlabs_spending_asked: bool,
+    pub elevenlabs_spending: bool,
+    pub meshy_models_asked: bool,
+    pub meshy_models: bool,
+    pub meshy_phone: bool,
+    pub elevenlabs_sounds_asked: bool,
+    pub elevenlabs_sounds: bool,
 }
 
 impl Default for ClientWireState {
@@ -109,6 +121,16 @@ impl Default for ClientWireState {
             selected_thread_id: None,
             selected_project_id: None,
             editing_thread_id: None,
+            preview_busy: Arc::new(AtomicBool::new(false)),
+            meshy_spending_asked: false,
+            meshy_spending: false,
+            elevenlabs_spending_asked: false,
+            elevenlabs_spending: false,
+            meshy_models_asked: false,
+            meshy_models: false,
+            meshy_phone: false,
+            elevenlabs_sounds_asked: false,
+            elevenlabs_sounds: false,
         }
     }
 }
@@ -139,6 +161,42 @@ impl ClientWireState {
         self.held_details.retain(|tid, _| next.contains(tid));
         self.step_windows.retain(|tid, _| next.contains(tid));
         self.observed = next;
+    }
+
+    pub fn observed_held_thread_ids(&self) -> Vec<String> {
+        self.observed
+            .iter()
+            .filter(|tid| self.held_details.contains_key(*tid))
+            .cloned()
+            .collect()
+    }
+
+    /// Forces a whole `detail` event push for an observed thread (`repush_observed_held_details`).
+    pub fn encode_whole_detail_push(
+        &mut self,
+        thread_id: &str,
+        detail: Option<&AgentThreadDetail>,
+    ) -> Value {
+        let Some(detail) = detail else {
+            self.held_details.remove(thread_id);
+            self.step_windows.remove(thread_id);
+            return json!({
+                "v": HOST_PROTOCOL_VERSION,
+                "event": "detail",
+                "threadId": thread_id,
+                "detail": Value::Null,
+            });
+        };
+        let formatted = self.format_detail(detail);
+        let windowed = self.apply_step_window(&formatted, None);
+        self.held_details
+            .insert(thread_id.to_string(), formatted);
+        json!({
+            "v": HOST_PROTOCOL_VERSION,
+            "event": "detail",
+            "threadId": thread_id,
+            "detail": windowed,
+        })
     }
 
     /// Whether this client's hello did not accept `provider`'s feature (`peer.unknownProviders` in Node).

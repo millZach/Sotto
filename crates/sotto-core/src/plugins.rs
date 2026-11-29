@@ -516,6 +516,119 @@ impl PluginAccountsStore {
             .collect();
         PluginAccountResult::ok(visible)
     }
+
+    /// Removes `id` and its secret from `credentials`, matching `PluginAccounts.remove`
+    /// (`src/main/plugins/accounts.ts:197-205`).
+    pub fn remove_with_credentials(
+        &mut self,
+        id: &str,
+        credentials: &mut crate::credentials::HostCredentials,
+    ) -> PluginAccountResult {
+        let Ok(accounts) = self.load(|slot| credentials.has(slot)) else {
+            return PluginAccountResult::err("store");
+        };
+        if !accounts.iter().any(|a| a.id == id) {
+            return PluginAccountResult::err("gone");
+        }
+        let next: Vec<PluginAccount> = accounts.into_iter().filter(|a| a.id != id).collect();
+        if credentials.remove(&plugin_account_slot(id)).is_err() {
+            return PluginAccountResult::err("store");
+        }
+        if self.write(&next).is_err() {
+            self.accounts = Some(next.clone());
+        }
+        PluginAccountResult::ok(next)
+    }
+
+    /// Keeps an account copy sent by a paired desktop, matching `PluginAccounts.adopt`
+    /// (`src/main/plugins/accounts.ts:244-290`). Returns `Ok(replaced_id)` on success or
+    /// `Err("store" | "limit" | "held" | "name-taken")`.
+    pub fn adopt<F>(
+        &mut self,
+        account: PluginAccount,
+        secret: &str,
+        mine: F,
+        credentials: &mut crate::credentials::HostCredentials,
+    ) -> Result<Option<String>, &'static str>
+    where
+        F: Fn(&PluginAccount) -> bool,
+    {
+        let Ok(accounts) = self.load(|slot| credentials.has(slot)) else {
+            return Err("store");
+        };
+        let prior = accounts.iter().find(|entry| entry.id == account.id);
+        if let Some(prior) = prior {
+            if !mine(prior) {
+                return Err("held");
+            }
+            if let (Ok(incoming), Ok(existing)) = (
+                DateTime::parse_from_rfc3339(&account.saved_at),
+                DateTime::parse_from_rfc3339(&prior.saved_at),
+            ) {
+                if incoming < existing {
+                    return Ok(None);
+                }
+            }
+        }
+        let clash = accounts.iter().find(|entry| {
+            entry.plugin == account.plugin
+                && entry.id != account.id
+                && same_account_name(&entry.name, &account.name)
+        });
+        if let Some(clash) = clash {
+            if !mine(clash) {
+                return Err("name-taken");
+            }
+        }
+        let clash_id = clash.map(|c| c.id.clone());
+        let base: Vec<PluginAccount> = match clash_id.as_deref() {
+            Some(cid) => accounts.iter().filter(|e| e.id != cid).cloned().collect(),
+            None => accounts.clone(),
+        };
+        let held = prior.is_some();
+        if !held
+            && base.iter().filter(|e| e.plugin == account.plugin).count() >= PLUGIN_ACCOUNTS_MAX
+        {
+            return Err("limit");
+        }
+        let next: Vec<PluginAccount> = if held {
+            base.into_iter()
+                .map(|e| if e.id == account.id { account.clone() } else { e })
+                .collect()
+        } else {
+            let mut v = base;
+            v.push(account.clone());
+            v
+        };
+        let slot = plugin_account_slot(&account.id);
+        if held {
+            let Some(before) = credentials.get(&slot).map(str::to_string) else {
+                return Err("store");
+            };
+            if credentials.set(slot.clone(), secret.to_string()).is_err() {
+                return Err("store");
+            }
+            if self.write(&next).is_err() {
+                let _ = credentials.set(slot, before);
+                return Err("store");
+            }
+        } else {
+            if self.write(&next).is_err() {
+                return Err("store");
+            }
+            if credentials.set(slot.clone(), secret.to_string()).is_err() {
+                if self.write(&accounts).is_err() {
+                    self.accounts = Some(accounts);
+                }
+                let _ = credentials.remove(&slot);
+                return Err("store");
+            }
+        }
+        if let Some(ref cid) = clash_id {
+            let _ = credentials.remove(&plugin_account_slot(cid));
+        }
+        Ok(clash_id)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1219,6 +1332,16 @@ impl HeardSpendingStore {
             .sum())
     }
 
+    pub fn has_this_month(
+        &mut self,
+        from: &str,
+        account_id: &str,
+        month: &str,
+    ) -> Result<bool, String> {
+        let reports = self.heard_from(account_id, month)?;
+        Ok(reports.iter().any(|r| r.from == from))
+    }
+
     fn read(&mut self) -> Result<HeardSpendingFile, String> {
         if let Some(ref f) = self.kept {
             return Ok(f.clone());
@@ -1389,6 +1512,14 @@ impl ModelRecordsStore {
             .collect()
     }
 
+    pub fn list_records(&mut self) -> Result<Vec<ModelRecord>, String> {
+        self.load();
+        if self.unreadable {
+            return Err("3d-models.json could not be read.".into());
+        }
+        Ok(self.records.as_ref().unwrap().clone())
+    }
+
     pub fn model(&mut self, id: &str) -> Option<Value> {
         self.load();
         self.records
@@ -1399,12 +1530,83 @@ impl ModelRecordsStore {
             .map(Self::strip_job)
     }
 
+    pub fn record(&mut self, id: &str) -> Result<Option<ModelRecord>, String> {
+        self.load();
+        if self.unreadable {
+            return Err("3d-models.json could not be read.".into());
+        }
+        Ok(self
+            .records
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|r| r.id == id)
+            .cloned())
+    }
+
+    /// Removes one record while `may` holds, keeping its spent credits for the month's count
+    /// (`ModelRecords.remove` in `src/main/tools/meshy/records.ts:183-192`).
+    pub fn remove_matching<F>(&mut self, id: &str, may: F) -> Result<bool, String>
+    where
+        F: Fn(&ModelRecord) -> bool,
+    {
+        self.load();
+        if self.unreadable {
+            return Err("3d-models.json could not be read.".into());
+        }
+        let records = self.records.as_ref().unwrap();
+        let Some(pos) = records.iter().position(|r| r.id == id) else {
+            return Ok(false);
+        };
+        if !may(&records[pos]) {
+            return Ok(false);
+        }
+        let mut next = records.clone();
+        let removed = next.remove(pos);
+        let prev_records = self.records.replace(next);
+        let prev_spent = self.spent.clone();
+        if removed.credits > 0 {
+            self.spent.push(ModelSpentEntry {
+                account_id: removed.account_id,
+                asked_at: removed.asked_at,
+                credits: removed.credits,
+                extra: Map::new(),
+            });
+        }
+        self.prune_spent();
+        if let Err(err) = self.write() {
+            self.records = prev_records;
+            self.spent = prev_spent;
+            return Err(err);
+        }
+        Ok(true)
+    }
+
     pub fn month_credits(&mut self, month: &str) -> BTreeMap<String, u64> {
         self.load();
+        self.sum_month_credits(month)
+    }
+
+    pub fn month_credits_checked(&mut self, month: &str) -> Result<BTreeMap<String, u64>, String> {
+        self.load();
+        if self.unreadable {
+            return Err("3d-models.json could not be read.".into());
+        }
+        Ok(self.sum_month_credits(month))
+    }
+
+    fn sum_month_credits(&self, month: &str) -> BTreeMap<String, u64> {
         let mut out: BTreeMap<String, u64> = BTreeMap::new();
         for r in self.records.as_ref().unwrap() {
-            if r.credits > 0 && month_of_rfc3339(&r.asked_at).as_deref() == Some(month) {
-                *out.entry(r.account_id.clone()).or_insert(0) += r.credits;
+            // A model still being made counts at full cost (30 credits for words or photo),
+            // matching `fullCost` in `src/main/tools/meshy/records.ts:206,286`.
+            let cost = if r.state == "making" {
+                r.credits.max(30)
+            } else {
+                r.credits
+            };
+            if cost > 0 && month_of_rfc3339(&r.asked_at).as_deref() == Some(month) {
+                *out.entry(r.account_id.clone()).or_insert(0) += cost;
             }
         }
         for s in &self.spent {
@@ -1619,6 +1821,28 @@ impl SoundRecordsStore {
             .iter()
             .find(|r| r.id == id)
             .cloned()
+    }
+
+    pub fn sound_checked(&mut self, id: &str) -> Result<Option<SoundRecord>, String> {
+        self.load();
+        if self.unreadable {
+            return Err("sounds.json could not be read.".into());
+        }
+        Ok(self
+            .records
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|r| r.id == id)
+            .cloned())
+    }
+
+    pub fn month_spent_checked(&mut self, month: &str) -> Result<BTreeMap<String, f64>, String> {
+        self.load();
+        if self.unreadable {
+            return Err("sounds.json could not be read.".into());
+        }
+        Ok(self.month_spent(month))
     }
 
     pub fn list(&mut self) -> Vec<SoundRecord> {

@@ -123,6 +123,16 @@ pub fn advertised_features() -> Vec<String> {
         "project-setup".into(),
         "project-git-init".into(),
         "branch-moves".into(),
+        "plugin-account-copies".into(),
+        "plugin-mail-copies".into(),
+        "plugin-meshy-copies".into(),
+        "plugin-elevenlabs-copies".into(),
+        "plugin-meshy-spending".into(),
+        "plugin-elevenlabs-spending".into(),
+        "plugin-meshy-models".into(),
+        "plugin-elevenlabs-sounds".into(),
+        "plugin-meshy-phone".into(),
+        "plugin-github-sign-in".into(),
         "thread-words".into(),
         "thread-prompts".into(),
         "activity-bodies".into(),
@@ -494,7 +504,19 @@ fn features_for_client(features: &[String], is_desktop: bool, desktop_on_listene
         .filter(|feat| {
             let s = feat.as_str();
             let is_desktop_watcher = s.starts_with("watcher-") && !s.starts_with("watcher-phone");
-            let is_recorded_desktop_only = matches!(s, "branch-moves");
+            let is_recorded_desktop_only = matches!(
+                s,
+                "branch-moves"
+                    | "plugin-account-copies"
+                    | "plugin-mail-copies"
+                    | "plugin-meshy-copies"
+                    | "plugin-elevenlabs-copies"
+                    | "plugin-meshy-spending"
+                    | "plugin-elevenlabs-spending"
+                    | "plugin-meshy-models"
+                    | "plugin-elevenlabs-sounds"
+                    | "plugin-github-sign-in"
+            );
             !is_desktop_watcher && !is_recorded_desktop_only
         })
         .cloned()
@@ -513,7 +535,7 @@ pub struct HostState {
     pub desktops: Arc<Mutex<DesktopClients>>,
     pub memory: Mutex<MemoryStore>,
     pub subagents: Mutex<SubagentStore>,
-    pub credentials: Mutex<HostCredentials>,
+    pub credentials: Arc<Mutex<HostCredentials>>,
     pub coordinator: CoordinatorHandle,
     pub phones: Arc<HostPhoneAccess>,
     pub watcher: Arc<WatcherHostService>,
@@ -535,6 +557,8 @@ pub struct HostState {
     pub sign_ins: Arc<sotto_core::provider_sign_in::ProviderSignIns>,
     /// Branch bundle transfers (`branch-moves`, ADR-0105 decision 8), shared by both listeners.
     pub branch_moves: Arc<sotto_core::branch_moves::HostBranchMoves>,
+    /// Host plugins: account copies, shared spending, 3D model/sound views, and GitHub sign-in (ADR-0205).
+    pub plugins: Arc<sotto_core::host_plugins::HostPlugins>,
 }
 
 impl HostState {
@@ -1072,6 +1096,25 @@ impl RunningServer {
         )));
         let _ = branch_moves.start().await;
 
+        let credentials = Arc::new(Mutex::new(config.credentials));
+        let plugins = Arc::new(sotto_core::host_plugins::HostPlugins::new(
+            &abs_data_directory,
+            Arc::clone(&credentials),
+        ));
+        {
+            let plugins_start = Arc::clone(&plugins);
+            let pairing_start = Arc::clone(&pairing);
+            let _ = tokio::task::spawn_blocking(move || {
+                plugins_start.start(|cid| {
+                    pairing_start
+                        .lock()
+                        .ok()
+                        .is_some_and(|p| p.list().iter().any(|c| c.client_id == cid))
+                });
+            })
+            .await;
+        }
+
         let state = Arc::new(HostState {
             data_directory: config.data_directory.clone(),
             host_id: config.host_id,
@@ -1084,7 +1127,7 @@ impl RunningServer {
             desktops,
             memory: Mutex::new(memory),
             subagents: Mutex::new(subagents),
-            credentials: Mutex::new(config.credentials),
+            credentials,
             coordinator,
             phones: Arc::clone(&phones),
             watcher,
@@ -1101,6 +1144,7 @@ impl RunningServer {
             project_copies: sotto_core::project_setup::ProjectCopies::new(),
             sign_ins,
             branch_moves,
+            plugins,
         });
 
         let initial_descriptor = state.descriptor();
@@ -1546,7 +1590,10 @@ async fn handle_connection(
             let revoke_result = state.pairing.lock().unwrap().revoke(&parsed.client_id);
             match revoke_result {
                 Ok(revoked) => {
+                    let revoked_cid = parsed.client_id.clone();
                     state.phones.handle_client_revoked(parsed.client_id);
+                    let plugins = Arc::clone(&state.plugins);
+                    tokio::task::spawn_blocking(move || plugins.forget_desktop(&revoked_cid));
                     send_http_json(
                         &mut stream,
                         200,
@@ -1709,7 +1756,10 @@ async fn handle_connection(
         let revoke_result = state.pairing.lock().unwrap().revoke(&client_id);
         match revoke_result {
             Ok(revoked) => {
+                let revoked_cid = client_id.clone();
                 state.phones.handle_client_revoked(client_id);
+                let plugins = Arc::clone(&state.plugins);
+                tokio::task::spawn_blocking(move || plugins.forget_desktop(&revoked_cid));
                 if let ListenerMode::Tailnet(ref ctrl) = mode {
                     (ctrl.on_peers_changed)();
                 }
@@ -1989,6 +2039,7 @@ async fn handle_websocket_upgrade(
     let mut capabilities_rx = state.capabilities_tx.subscribe();
     let mut coord_rx = state.coordinator.subscribe();
     let mut watcher_rx = state.watcher.subscribe();
+    let mut plugins_rx = state.plugins.subscribe();
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -2071,6 +2122,126 @@ async fn handle_websocket_upgrade(
                         }
                     }
                     Err(broadcast::error::RecvError::Closed) => {}
+                }
+            }
+            plugin_ev = plugins_rx.recv() => {
+                if !wire.hello_done {
+                    continue;
+                }
+                if let Ok(ev) = plugin_ev {
+                    match ev {
+                        sotto_core::host_plugins::HostPluginEvent::MeshyModelsNews(news) => {
+                            let wants_desktop = wire.meshy_models
+                                && offered_features(&state, &mode, &client_id)
+                                    .iter()
+                                    .any(|f| f == "plugin-meshy-models");
+                            let wants_phone = wire.meshy_phone;
+                            if wants_desktop {
+                                let frame = json!({
+                                    "v": HOST_PROTOCOL_VERSION,
+                                    "event": "plugin-meshy-models",
+                                    "news": news,
+                                });
+                                if let Ok(encoded) = serde_json::to_string(&frame) {
+                                    if out_tx.send(OutboundFrame::Text(encoded)).is_err() {
+                                        break;
+                                    }
+                                }
+                            } else if wants_phone {
+                                let mut filtered = serde_json::Map::new();
+                                if let Some(changed) = news.get("changed") {
+                                    let tid = changed
+                                        .get("threadId")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    if !tid.is_empty() && !hides_thread(&state, &wire, tid).await {
+                                        filtered.insert("changed".into(), changed.clone());
+                                    }
+                                }
+                                if let Some(removed) = news.get("removed") {
+                                    filtered.insert("removed".into(), removed.clone());
+                                }
+                                if !filtered.is_empty() {
+                                    let frame = json!({
+                                        "v": HOST_PROTOCOL_VERSION,
+                                        "event": "plugin-meshy-models",
+                                        "news": Value::Object(filtered),
+                                    });
+                                    if let Ok(encoded) = serde_json::to_string(&frame) {
+                                        if out_tx.send(OutboundFrame::Text(encoded)).is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        sotto_core::host_plugins::HostPluginEvent::ElevenLabsSoundsNews(news) => {
+                            if wire.elevenlabs_sounds
+                                && offered_features(&state, &mode, &client_id)
+                                    .iter()
+                                    .any(|f| f == "plugin-elevenlabs-sounds")
+                            {
+                                let frame = json!({
+                                    "v": HOST_PROTOCOL_VERSION,
+                                    "event": "plugin-elevenlabs-sounds",
+                                    "news": news,
+                                });
+                                if let Ok(encoded) = serde_json::to_string(&frame) {
+                                    if out_tx.send(OutboundFrame::Text(encoded)).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        sotto_core::host_plugins::HostPluginEvent::MeshySpendingChanged => {
+                            if wire.meshy_spending
+                                && offered_features(&state, &mode, &client_id)
+                                    .iter()
+                                    .any(|f| f == "plugin-meshy-spending")
+                            {
+                                let plugins = Arc::clone(&state.plugins);
+                                let cid = client_id.clone();
+                                if let Ok(Ok(reports)) =
+                                    tokio::task::spawn_blocking(move || plugins.own_meshy_spending(&cid)).await
+                                {
+                                    let frame = json!({
+                                        "v": HOST_PROTOCOL_VERSION,
+                                        "event": "plugin-meshy-spending",
+                                        "reports": reports,
+                                    });
+                                    if let Ok(encoded) = serde_json::to_string(&frame) {
+                                        if out_tx.send(OutboundFrame::Text(encoded)).is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        sotto_core::host_plugins::HostPluginEvent::ElevenLabsSpendingChanged => {
+                            if wire.elevenlabs_spending
+                                && offered_features(&state, &mode, &client_id)
+                                    .iter()
+                                    .any(|f| f == "plugin-elevenlabs-spending")
+                            {
+                                let plugins = Arc::clone(&state.plugins);
+                                let cid = client_id.clone();
+                                if let Ok(Ok(reports)) =
+                                    tokio::task::spawn_blocking(move || plugins.own_elevenlabs_spending(&cid)).await
+                                {
+                                    let frame = json!({
+                                        "v": HOST_PROTOCOL_VERSION,
+                                        "event": "plugin-elevenlabs-spending",
+                                        "reports": reports,
+                                    });
+                                    if let Ok(encoded) = serde_json::to_string(&frame) {
+                                        if out_tx.send(OutboundFrame::Text(encoded)).is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             maybe_msg = in_rx.recv() => {
@@ -2269,6 +2440,14 @@ impl<'a> CommandReceipt<'a> {
             receipts.record(client_id, &request_id, digest);
         }
         let cmd_kind = command.get("type").and_then(Value::as_str).unwrap_or_default().to_string();
+        let deleted_thread_id = (cmd_kind == "delete-thread")
+            .then(|| {
+                command
+                    .get("threadId")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+            })
+            .flatten();
         let is_answer = cmd_kind == "answer" || (cmd_kind == "send" && answering_draft);
         // Always supply the deterministic decision ID for both `answer` and `send` so a question arriving between the
         // socket pre-check and coordinator execution still records the client's exact decision ID (no TOCTOU).
@@ -2289,6 +2468,7 @@ impl<'a> CommandReceipt<'a> {
             selected_thread_id,
         );
         let receipts = Arc::clone(&state.receipts);
+        let plugins_on_delete = deleted_thread_id.map(|tid| (Arc::clone(&state.plugins), tid));
         let (client_key, request_key) = (client_id.to_string(), request_id.clone());
         let (ended_tx, ended_rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
@@ -2297,6 +2477,26 @@ impl<'a> CommandReceipt<'a> {
                 Err(err) => Err(err),
             };
             receipts.lock().unwrap().settle(&client_key, &request_key, ended_receipt(is_answer, &outcome));
+            if let (Some((plugins, tid)), Ok(raw_shell)) = (plugins_on_delete, &outcome) {
+                let has_err = raw_shell
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .is_some_and(|e| !e.is_empty());
+                let still_present = raw_shell
+                    .get("host")
+                    .and_then(|h| h.get("threads"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|threads| {
+                        threads
+                            .iter()
+                            .any(|t| t.get("id").and_then(Value::as_str) == Some(tid.as_str()))
+                    });
+                if !has_err && !still_present {
+                    tokio::task::spawn_blocking(move || {
+                        plugins.forget_threads(&[tid]);
+                    });
+                }
+            }
             let _ = ended_tx.send(outcome);
         });
         match ended_rx.await {
@@ -2557,6 +2757,666 @@ async fn dispatch_ws_request(
         });
         return None;
     }
+    if req.op == "plugin-account-copy" {
+        let Some(parsed) = sotto_core::host_plugins::parse_plugin_account_copy(&req.fields) else {
+            return Some(HostResponseEnvelope::err(
+                req.id,
+                HostErrorCode::InvalidRequest,
+                HostErrorCode::InvalidRequest.default_message(),
+            ));
+        };
+        {
+            let mut desktops = state.desktops.lock().unwrap();
+            desktops.refresh();
+        }
+        let offered = offered_features(state, mode, client_id);
+        let plugin = parsed.account.plugin.as_str();
+        let allowed = wire.hello_done
+            && offered.iter().any(|f| f == "plugin-account-copies")
+            && !sotto_core::is_bridge_plugin(plugin)
+            && (!sotto_core::is_mail_plugin(plugin)
+                || offered.iter().any(|f| f == "plugin-mail-copies"))
+            && (plugin != "meshy" || offered.iter().any(|f| f == "plugin-meshy-copies"))
+            && (plugin != "elevenlabs" || offered.iter().any(|f| f == "plugin-elevenlabs-copies"));
+        if !allowed {
+            return Some(HostResponseEnvelope::err(
+                req.id,
+                HostErrorCode::InvalidRequest,
+                HostErrorCode::InvalidRequest.default_message(),
+            ));
+        }
+        let plugins = Arc::clone(&state.plugins);
+        let cid = client_id.to_string();
+        let task_out_tx = out_tx.clone();
+        let req_id = req.id;
+        tokio::spawn(async move {
+            let reply = match tokio::task::spawn_blocking(move || {
+                plugins.keep_account_copy(parsed, &cid)
+            })
+            .await
+            {
+                Ok(receipt) => HostResponseEnvelope::ok(req_id, receipt),
+                Err(_) => HostResponseEnvelope::err(
+                    req_id,
+                    HostErrorCode::Unavailable,
+                    HostErrorCode::Unavailable.default_message(),
+                ),
+            };
+            if let Ok(encoded) = encode_ws_reply(&reply, "plugin-account-copy") {
+                let _ = task_out_tx.send(OutboundFrame::Text(encoded));
+            }
+        });
+        return None;
+    }
+    if req.op == "plugin-account-copy-remove" {
+        let Some(account_id) =
+            sotto_core::host_plugins::parse_plugin_account_copy_remove(&req.fields)
+        else {
+            return Some(HostResponseEnvelope::err(
+                req.id,
+                HostErrorCode::InvalidRequest,
+                HostErrorCode::InvalidRequest.default_message(),
+            ));
+        };
+        {
+            let mut desktops = state.desktops.lock().unwrap();
+            desktops.refresh();
+        }
+        if !wire.hello_done
+            || !offered_features(state, mode, client_id)
+                .iter()
+                .any(|f| f == "plugin-account-copies")
+        {
+            return Some(HostResponseEnvelope::err(
+                req.id,
+                HostErrorCode::InvalidRequest,
+                HostErrorCode::InvalidRequest.default_message(),
+            ));
+        }
+        let plugins = Arc::clone(&state.plugins);
+        let cid = client_id.to_string();
+        let task_out_tx = out_tx.clone();
+        let req_id = req.id;
+        tokio::spawn(async move {
+            let reply = match tokio::task::spawn_blocking(move || {
+                plugins.remove_account_copy(&account_id, &cid)
+            })
+            .await
+            {
+                Ok(Ok(res)) => HostResponseEnvelope::ok(req_id, res),
+                _ => HostResponseEnvelope::err(
+                    req_id,
+                    HostErrorCode::Unavailable,
+                    HostErrorCode::Unavailable.default_message(),
+                ),
+            };
+            if let Ok(encoded) = encode_ws_reply(&reply, "plugin-account-copy-remove") {
+                let _ = task_out_tx.send(OutboundFrame::Text(encoded));
+            }
+        });
+        return None;
+    }
+    if req.op == "plugin-account-copies" {
+        if !req.fields.is_empty() {
+            return Some(HostResponseEnvelope::err(
+                req.id,
+                HostErrorCode::InvalidRequest,
+                HostErrorCode::InvalidRequest.default_message(),
+            ));
+        }
+        {
+            let mut desktops = state.desktops.lock().unwrap();
+            desktops.refresh();
+        }
+        if !wire.hello_done
+            || !offered_features(state, mode, client_id)
+                .iter()
+                .any(|f| f == "plugin-account-copies")
+        {
+            return Some(HostResponseEnvelope::err(
+                req.id,
+                HostErrorCode::InvalidRequest,
+                HostErrorCode::InvalidRequest.default_message(),
+            ));
+        }
+        let plugins = Arc::clone(&state.plugins);
+        let cid = client_id.to_string();
+        let task_out_tx = out_tx.clone();
+        let req_id = req.id;
+        tokio::spawn(async move {
+            let reply =
+                match tokio::task::spawn_blocking(move || plugins.list_account_copies(&cid)).await {
+                    Ok(Ok(list)) => HostResponseEnvelope::ok(req_id, list),
+                    _ => HostResponseEnvelope::err(
+                        req_id,
+                        HostErrorCode::Unavailable,
+                        HostErrorCode::Unavailable.default_message(),
+                    ),
+                };
+            if let Ok(encoded) = encode_ws_reply(&reply, "plugin-account-copies") {
+                let _ = task_out_tx.send(OutboundFrame::Text(encoded));
+            }
+        });
+        return None;
+    }
+    if req.op == "plugin-meshy-spending" || req.op == "plugin-elevenlabs-spending" {
+        let Some(reports) = sotto_core::host_plugins::parse_spending_reports(&req.fields) else {
+            return Some(HostResponseEnvelope::err(
+                req.id,
+                HostErrorCode::InvalidRequest,
+                HostErrorCode::InvalidRequest.default_message(),
+            ));
+        };
+        {
+            let mut desktops = state.desktops.lock().unwrap();
+            desktops.refresh();
+        }
+        let is_meshy = req.op == "plugin-meshy-spending";
+        let feature = if is_meshy {
+            "plugin-meshy-spending"
+        } else {
+            "plugin-elevenlabs-spending"
+        };
+        if !wire.hello_done
+            || !offered_features(state, mode, client_id)
+                .iter()
+                .any(|f| f == feature)
+        {
+            return Some(HostResponseEnvelope::err(
+                req.id,
+                HostErrorCode::InvalidRequest,
+                HostErrorCode::InvalidRequest.default_message(),
+            ));
+        }
+        if is_meshy {
+            if wire.meshy_spending_asked {
+                wire.meshy_spending = true;
+            }
+        } else if wire.elevenlabs_spending_asked {
+            wire.elevenlabs_spending = true;
+        }
+        let plugins = Arc::clone(&state.plugins);
+        let cid = client_id.to_string();
+        let task_out_tx = out_tx.clone();
+        let req_id = req.id;
+        let op_name = req.op;
+        tokio::spawn(async move {
+            let reply = match tokio::task::spawn_blocking(move || {
+                if is_meshy {
+                    plugins.share_meshy_spending(&reports, &cid)
+                } else {
+                    plugins.share_elevenlabs_spending(&reports, &cid)
+                }
+            })
+            .await
+            {
+                Ok(Ok(out)) => HostResponseEnvelope::ok(req_id, out),
+                _ => HostResponseEnvelope::err(
+                    req_id,
+                    HostErrorCode::Unavailable,
+                    HostErrorCode::Unavailable.default_message(),
+                ),
+            };
+            if let Ok(encoded) = encode_ws_reply(&reply, &op_name) {
+                let _ = task_out_tx.send(OutboundFrame::Text(encoded));
+            }
+        });
+        return None;
+    }
+    if req.op == "plugin-meshy-models"
+        || req.op == "plugin-meshy-model"
+        || req.op == "plugin-meshy-model-remove"
+    {
+        if req.op == "plugin-meshy-models" {
+            let Some(thread_id) =
+                sotto_core::host_plugins::parse_model3d_list_request(&req.fields)
+            else {
+                return Some(HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                ));
+            };
+            {
+                let mut desktops = state.desktops.lock().unwrap();
+                desktops.refresh();
+            }
+            if wire.meshy_phone {
+                let Some(tid) = thread_id else {
+                    return Some(HostResponseEnvelope::err(
+                        req.id,
+                        HostErrorCode::InvalidRequest,
+                        HostErrorCode::InvalidRequest.default_message(),
+                    ));
+                };
+                if hides_thread(state, wire, &tid).await {
+                    return Some(HostResponseEnvelope::err(
+                        req.id,
+                        HostErrorCode::Forbidden,
+                        HostErrorCode::Forbidden.default_message(),
+                    ));
+                }
+                let plugins = Arc::clone(&state.plugins);
+                let task_out_tx = out_tx.clone();
+                let req_id = req.id;
+                tokio::spawn(async move {
+                    let reply = match tokio::task::spawn_blocking(move || {
+                        plugins.list_models(Some(&tid))
+                    })
+                    .await
+                    {
+                        Ok(Ok(out)) => HostResponseEnvelope::ok(req_id, out),
+                        _ => HostResponseEnvelope::err(
+                            req_id,
+                            HostErrorCode::Unavailable,
+                            HostErrorCode::Unavailable.default_message(),
+                        ),
+                    };
+                    if let Ok(encoded) = encode_ws_reply(&reply, "plugin-meshy-models") {
+                        let _ = task_out_tx.send(OutboundFrame::Text(encoded));
+                    }
+                });
+                return None;
+            }
+            if !wire.hello_done
+                || !offered_features(state, mode, client_id)
+                    .iter()
+                    .any(|f| f == "plugin-meshy-models")
+            {
+                return Some(HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::InvalidRequest,
+                    HostErrorCode::InvalidRequest.default_message(),
+                ));
+            }
+            if wire.meshy_models_asked && !wire.meshy_models {
+                wire.meshy_models = true;
+                for tid in wire.observed_held_thread_ids() {
+                    if let Ok(detail) = state.coordinator.detail(tid.clone()).await {
+                        let frame = wire.encode_whole_detail_push(&tid, detail.as_ref());
+                        if let Ok(encoded) = serde_json::to_string(&frame) {
+                            let _ = out_tx.send(OutboundFrame::Text(encoded));
+                        }
+                    }
+                }
+            }
+            let plugins = Arc::clone(&state.plugins);
+            let task_out_tx = out_tx.clone();
+            let req_id = req.id;
+            tokio::spawn(async move {
+                let reply = match tokio::task::spawn_blocking(move || {
+                    plugins.list_models(thread_id.as_deref())
+                })
+                .await
+                {
+                    Ok(Ok(out)) => HostResponseEnvelope::ok(req_id, out),
+                    _ => HostResponseEnvelope::err(
+                        req_id,
+                        HostErrorCode::Unavailable,
+                        HostErrorCode::Unavailable.default_message(),
+                    ),
+                };
+                if let Ok(encoded) = encode_ws_reply(&reply, "plugin-meshy-models") {
+                    let _ = task_out_tx.send(OutboundFrame::Text(encoded));
+                }
+            });
+            return None;
+        }
+
+        let Some(model_id) = sotto_core::host_plugins::parse_id_request(&req.fields) else {
+            return Some(HostResponseEnvelope::err(
+                req.id,
+                HostErrorCode::InvalidRequest,
+                HostErrorCode::InvalidRequest.default_message(),
+            ));
+        };
+        let is_remove = req.op == "plugin-meshy-model-remove";
+        if !is_remove && wire.meshy_phone {
+            let plugins = Arc::clone(&state.plugins);
+            let task_out_tx = out_tx.clone();
+            let req_id = req.id;
+            tokio::spawn(async move {
+                let reply =
+                    match tokio::task::spawn_blocking(move || plugins.model_view(&model_id)).await {
+                        Ok(Ok(out)) => HostResponseEnvelope::ok(req_id, out),
+                        _ => HostResponseEnvelope::err(
+                            req_id,
+                            HostErrorCode::Unavailable,
+                            HostErrorCode::Unavailable.default_message(),
+                        ),
+                    };
+                if let Ok(encoded) = encode_ws_reply(&reply, "plugin-meshy-model") {
+                    let _ = task_out_tx.send(OutboundFrame::Text(encoded));
+                }
+            });
+            return None;
+        }
+        if !wire.hello_done
+            || !offered_features(state, mode, client_id)
+                .iter()
+                .any(|f| f == "plugin-meshy-models")
+        {
+            return Some(HostResponseEnvelope::err(
+                req.id,
+                HostErrorCode::InvalidRequest,
+                HostErrorCode::InvalidRequest.default_message(),
+            ));
+        }
+        if wire.meshy_models_asked && !wire.meshy_models {
+            wire.meshy_models = true;
+            for tid in wire.observed_held_thread_ids() {
+                if let Ok(detail) = state.coordinator.detail(tid.clone()).await {
+                    let frame = wire.encode_whole_detail_push(&tid, detail.as_ref());
+                    if let Ok(encoded) = serde_json::to_string(&frame) {
+                        let _ = out_tx.send(OutboundFrame::Text(encoded));
+                    }
+                }
+            }
+        }
+        let plugins = Arc::clone(&state.plugins);
+        let task_out_tx = out_tx.clone();
+        let req_id = req.id;
+        let op_name = req.op;
+        tokio::spawn(async move {
+            let reply = match tokio::task::spawn_blocking(move || {
+                if is_remove {
+                    plugins.remove_gone_model(&model_id)
+                } else {
+                    plugins.model_view(&model_id)
+                }
+            })
+            .await
+            {
+                Ok(Ok(out)) => HostResponseEnvelope::ok(req_id, out),
+                _ => HostResponseEnvelope::err(
+                    req_id,
+                    HostErrorCode::Unavailable,
+                    HostErrorCode::Unavailable.default_message(),
+                ),
+            };
+            if let Ok(encoded) = encode_ws_reply(&reply, &op_name) {
+                let _ = task_out_tx.send(OutboundFrame::Text(encoded));
+            }
+        });
+        return None;
+    }
+    if req.op == "plugin-meshy-model-bytes" {
+        let Some(parsed) = sotto_core::host_plugins::parse_model3d_host_bytes_request(&req.fields)
+        else {
+            return Some(HostResponseEnvelope::err(
+                req.id,
+                HostErrorCode::InvalidRequest,
+                HostErrorCode::InvalidRequest.default_message(),
+            ));
+        };
+        let phone = wire.meshy_phone;
+        let desktop_allowed = wire.hello_done
+            && offered_features(state, mode, client_id)
+                .iter()
+                .any(|f| f == "plugin-meshy-models");
+        let part_ok = if phone {
+            parsed.part == "still" || parsed.part == "usdz"
+        } else {
+            desktop_allowed && parsed.part != "usdz"
+        };
+        if !part_ok {
+            return Some(HostResponseEnvelope::err(
+                req.id,
+                HostErrorCode::InvalidRequest,
+                HostErrorCode::InvalidRequest.default_message(),
+            ));
+        }
+        if wire.preview_busy.swap(true, Ordering::SeqCst) {
+            return Some(HostResponseEnvelope::err(
+                req.id,
+                HostErrorCode::Busy,
+                HostErrorCode::Busy.default_message(),
+            ));
+        }
+        let busy_flag = Arc::clone(&wire.preview_busy);
+        let plugins = Arc::clone(&state.plugins);
+        let cid = client_id.to_string();
+        let task_out_tx = out_tx.clone();
+        let req_id = req.id;
+        tokio::spawn(async move {
+            struct BusyReset(Arc<AtomicBool>);
+            impl Drop for BusyReset {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::SeqCst);
+                }
+            }
+            let _reset = BusyReset(busy_flag);
+            let reply = match tokio::task::spawn_blocking(move || {
+                plugins.model_bytes(&parsed, &cid)
+            })
+            .await
+            {
+                Ok(Ok(out)) => HostResponseEnvelope::ok(req_id, out),
+                _ => HostResponseEnvelope::err(
+                    req_id,
+                    HostErrorCode::Unavailable,
+                    HostErrorCode::Unavailable.default_message(),
+                ),
+            };
+            if let Ok(encoded) = encode_ws_reply(&reply, "plugin-meshy-model-bytes") {
+                let _ = task_out_tx.send(OutboundFrame::Text(encoded));
+            }
+        });
+        return None;
+    }
+    if req.op == "plugin-elevenlabs-sound" {
+        let Some(sound_id) = sotto_core::host_plugins::parse_id_request(&req.fields) else {
+            return Some(HostResponseEnvelope::err(
+                req.id,
+                HostErrorCode::InvalidRequest,
+                HostErrorCode::InvalidRequest.default_message(),
+            ));
+        };
+        if !wire.hello_done || !wire.elevenlabs_sounds_asked {
+            return Some(HostResponseEnvelope::err(
+                req.id,
+                HostErrorCode::InvalidRequest,
+                HostErrorCode::InvalidRequest.default_message(),
+            ));
+        }
+        let late = !wire.elevenlabs_sounds;
+        if late {
+            let mut desktops = state.desktops.lock().unwrap();
+            desktops.refresh();
+        }
+        if !offered_features(state, mode, client_id)
+            .iter()
+            .any(|f| f == "plugin-elevenlabs-sounds")
+        {
+            return Some(HostResponseEnvelope::err(
+                req.id,
+                HostErrorCode::InvalidRequest,
+                HostErrorCode::InvalidRequest.default_message(),
+            ));
+        }
+        if late {
+            wire.elevenlabs_sounds = true;
+            for tid in wire.observed_held_thread_ids() {
+                if let Ok(detail) = state.coordinator.detail(tid.clone()).await {
+                    let frame = wire.encode_whole_detail_push(&tid, detail.as_ref());
+                    if let Ok(encoded) = serde_json::to_string(&frame) {
+                        let _ = out_tx.send(OutboundFrame::Text(encoded));
+                    }
+                }
+            }
+        }
+        let plugins = Arc::clone(&state.plugins);
+        let coordinator = state.coordinator.clone();
+        let task_out_tx = out_tx.clone();
+        let req_id = req.id;
+        tokio::spawn(async move {
+            let rec_res =
+                tokio::task::spawn_blocking(move || plugins.sound_record(&sound_id)).await;
+            let reply = match rec_res {
+                Ok(Ok(None)) => HostResponseEnvelope::ok(req_id, Value::Null),
+                Ok(Ok(Some(sound))) => {
+                    let folder = coordinator.thread_folder(sound.thread_id.clone()).await;
+                    match tokio::task::spawn_blocking(move || {
+                        sotto_core::host_plugins::HostPlugins::sound_view_for_record(
+                            &sound,
+                            folder.as_deref(),
+                        )
+                    })
+                    .await
+                    {
+                        Ok(view) => HostResponseEnvelope::ok(req_id, view),
+                        Err(_) => HostResponseEnvelope::err(
+                            req_id,
+                            HostErrorCode::Unavailable,
+                            HostErrorCode::Unavailable.default_message(),
+                        ),
+                    }
+                }
+                _ => HostResponseEnvelope::err(
+                    req_id,
+                    HostErrorCode::Unavailable,
+                    HostErrorCode::Unavailable.default_message(),
+                ),
+            };
+            if let Ok(encoded) = encode_ws_reply(&reply, "plugin-elevenlabs-sound") {
+                let _ = task_out_tx.send(OutboundFrame::Text(encoded));
+            }
+        });
+        return None;
+    }
+    if req.op == "plugin-elevenlabs-sound-bytes" {
+        let Some(parsed) = sotto_core::host_plugins::parse_sound_host_bytes_request(&req.fields)
+        else {
+            return Some(HostResponseEnvelope::err(
+                req.id,
+                HostErrorCode::InvalidRequest,
+                HostErrorCode::InvalidRequest.default_message(),
+            ));
+        };
+        if !wire.hello_done
+            || !wire.elevenlabs_sounds
+            || !offered_features(state, mode, client_id)
+                .iter()
+                .any(|f| f == "plugin-elevenlabs-sounds")
+        {
+            return Some(HostResponseEnvelope::err(
+                req.id,
+                HostErrorCode::InvalidRequest,
+                HostErrorCode::InvalidRequest.default_message(),
+            ));
+        }
+        if wire.preview_busy.swap(true, Ordering::SeqCst) {
+            return Some(HostResponseEnvelope::err(
+                req.id,
+                HostErrorCode::Busy,
+                HostErrorCode::Busy.default_message(),
+            ));
+        }
+        let busy_flag = Arc::clone(&wire.preview_busy);
+        let plugins = Arc::clone(&state.plugins);
+        let coordinator = state.coordinator.clone();
+        let cid = client_id.to_string();
+        let task_out_tx = out_tx.clone();
+        let req_id = req.id;
+        tokio::spawn(async move {
+            struct BusyReset(Arc<AtomicBool>);
+            impl Drop for BusyReset {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::SeqCst);
+                }
+            }
+            let _reset = BusyReset(busy_flag);
+            let cached_plugins = Arc::clone(&plugins);
+            let cached_req = parsed.clone();
+            let cached_cid = cid.clone();
+            if let Ok(Some(hit)) = tokio::task::spawn_blocking(move || {
+                cached_plugins.sound_bytes_cached(&cached_req, &cached_cid)
+            })
+            .await
+            {
+                let reply = HostResponseEnvelope::ok(req_id, hit);
+                if let Ok(encoded) = encode_ws_reply(&reply, "plugin-elevenlabs-sound-bytes") {
+                    let _ = task_out_tx.send(OutboundFrame::Text(encoded));
+                }
+                return;
+            }
+            let lookup_plugins = Arc::clone(&plugins);
+            let sound_id = parsed.id.clone();
+            let rec_res =
+                tokio::task::spawn_blocking(move || lookup_plugins.sound_record(&sound_id)).await;
+            let reply = match rec_res {
+                Ok(Ok(sound)) => {
+                    let folder = match sound.as_ref() {
+                        Some(s) => coordinator.thread_folder(s.thread_id.clone()).await,
+                        None => None,
+                    };
+                    match tokio::task::spawn_blocking(move || {
+                        plugins.sound_bytes(&parsed, &cid, sound.as_ref(), folder.as_deref())
+                    })
+                    .await
+                    {
+                        Ok(out) => HostResponseEnvelope::ok(req_id, out),
+                        Err(_) => HostResponseEnvelope::err(
+                            req_id,
+                            HostErrorCode::Unavailable,
+                            HostErrorCode::Unavailable.default_message(),
+                        ),
+                    }
+                }
+                _ => HostResponseEnvelope::err(
+                    req_id,
+                    HostErrorCode::Unavailable,
+                    HostErrorCode::Unavailable.default_message(),
+                ),
+            };
+            if let Ok(encoded) = encode_ws_reply(&reply, "plugin-elevenlabs-sound-bytes") {
+                let _ = task_out_tx.send(OutboundFrame::Text(encoded));
+            }
+        });
+        return None;
+    }
+    if req.op == "plugin-github-sign-in" {
+        if !req.fields.is_empty() {
+            return Some(HostResponseEnvelope::err(
+                req.id,
+                HostErrorCode::InvalidRequest,
+                HostErrorCode::InvalidRequest.default_message(),
+            ));
+        }
+        {
+            let mut desktops = state.desktops.lock().unwrap();
+            desktops.refresh();
+        }
+        if !wire.hello_done
+            || !offered_features(state, mode, client_id)
+                .iter()
+                .any(|f| f == "plugin-github-sign-in")
+        {
+            return Some(HostResponseEnvelope::err(
+                req.id,
+                HostErrorCode::InvalidRequest,
+                HostErrorCode::InvalidRequest.default_message(),
+            ));
+        }
+        let plugins = Arc::clone(&state.plugins);
+        let task_out_tx = out_tx.clone();
+        let req_id = req.id;
+        tokio::spawn(async move {
+            let status = plugins.github_sign_in().await;
+            let reply = match serde_json::to_value(status) {
+                Ok(val) => HostResponseEnvelope::ok(req_id, val),
+                Err(_) => HostResponseEnvelope::err(
+                    req_id,
+                    HostErrorCode::Unavailable,
+                    HostErrorCode::Unavailable.default_message(),
+                ),
+            };
+            if let Ok(encoded) = encode_ws_reply(&reply, "plugin-github-sign-in") {
+                let _ = task_out_tx.send(OutboundFrame::Text(encoded));
+            }
+        });
+        return None;
+    }
     if req.op == "project-setup" {
         let parsed = req
             .fields
@@ -2783,19 +3643,34 @@ async fn handle_ws_request(
             let client_features = features_for_client(&state.features, is_desktop, on_desktop);
             let advertised: std::collections::HashSet<&str> =
                 client_features.iter().map(String::as_str).collect();
-            let accepts: Vec<String> = req
+            let raw_accepts: HashSet<&str> = req
                 .fields
                 .get("accepts")
                 .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .filter(|feat| advertised.contains(feat))
-                        .map(ToString::to_string)
-                        .collect()
-                })
+                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
                 .unwrap_or_default();
+            let accepts: Vec<String> = raw_accepts
+                .iter()
+                .copied()
+                .filter(|feat| advertised.contains(feat))
+                .map(ToString::to_string)
+                .collect();
             wire.is_phone_peer = !on_desktop;
+            wire.meshy_spending_asked = raw_accepts.contains("plugin-meshy-spending");
+            wire.meshy_spending =
+                wire.meshy_spending_asked && advertised.contains("plugin-meshy-spending");
+            wire.elevenlabs_spending_asked = raw_accepts.contains("plugin-elevenlabs-spending");
+            wire.elevenlabs_spending = wire.elevenlabs_spending_asked
+                && advertised.contains("plugin-elevenlabs-spending");
+            wire.meshy_models_asked = raw_accepts.contains("plugin-meshy-models");
+            wire.meshy_models =
+                wire.meshy_models_asked && advertised.contains("plugin-meshy-models");
+            wire.elevenlabs_sounds_asked = raw_accepts.contains("plugin-elevenlabs-sounds");
+            wire.elevenlabs_sounds =
+                wire.elevenlabs_sounds_asked && advertised.contains("plugin-elevenlabs-sounds");
+            wire.meshy_phone = raw_accepts.contains("plugin-meshy-phone")
+                && advertised.contains("plugin-meshy-phone")
+                && wire.is_phone_peer;
             wire.apply_hello(accepts);
             watcher_peer.reset();
             // Clear a previously selected thread and prune observed threads if a narrower re-hello now hides them
@@ -5544,6 +6419,16 @@ mod tests {
             "project-setup",
             "project-git-init",
             "branch-moves",
+            "plugin-account-copies",
+            "plugin-mail-copies",
+            "plugin-meshy-copies",
+            "plugin-elevenlabs-copies",
+            "plugin-meshy-spending",
+            "plugin-elevenlabs-spending",
+            "plugin-meshy-models",
+            "plugin-elevenlabs-sounds",
+            "plugin-meshy-phone",
+            "plugin-github-sign-in",
         ] {
             assert!(
                 feats.iter().any(|f| f == required),
@@ -6918,6 +7803,203 @@ mod tests {
             )
             .await;
         assert_eq!(extra_field["error"]["code"], "invalid_request");
+
+        host.server.close().await;
+    }
+
+    #[tokio::test]
+    async fn host_plugins_gated_and_answers_over_ws() {
+        let all = advertised_features();
+        let recorded_desktop = features_for_client(&all, true, true);
+        let unrecorded_loopback = features_for_client(&all, false, true);
+        let tailnet_phone = features_for_client(&all, false, false);
+
+        for desktop_only in [
+            "plugin-account-copies",
+            "plugin-mail-copies",
+            "plugin-meshy-copies",
+            "plugin-elevenlabs-copies",
+            "plugin-meshy-spending",
+            "plugin-elevenlabs-spending",
+            "plugin-meshy-models",
+            "plugin-elevenlabs-sounds",
+            "plugin-github-sign-in",
+        ] {
+            assert!(
+                recorded_desktop.iter().any(|f| f == desktop_only),
+                "expected {desktop_only} for recorded desktop"
+            );
+            assert!(
+                !unrecorded_loopback.iter().any(|f| f == desktop_only),
+                "unexpected {desktop_only} for unrecorded loopback"
+            );
+            assert!(
+                !tailnet_phone.iter().any(|f| f == desktop_only),
+                "unexpected {desktop_only} for tailnet phone"
+            );
+        }
+        assert!(recorded_desktop.iter().any(|f| f == "plugin-meshy-phone"));
+        assert!(unrecorded_loopback.iter().any(|f| f == "plugin-meshy-phone"));
+        assert!(tailnet_phone.iter().any(|f| f == "plugin-meshy-phone"));
+
+        let host = AskingHost::start().await;
+        // Connect without `plugin-elevenlabs-sounds` first, and before recording desktop.
+        let mut peer = host
+            .connect(&[
+                "plugin-meshy-spending",
+                "plugin-elevenlabs-spending",
+                "plugin-meshy-models",
+            ])
+            .await;
+
+        // Unrecorded client is refused for desktop-only plugin ops.
+        let unrec = host
+            .ask(&mut peer, json!({ "v": 1, "id": "p-0", "op": "plugin-account-copies" }))
+            .await;
+        assert_eq!(unrec["error"]["code"], "invalid_request");
+
+        // Record this client in `desktop-clients.json` (late recording!).
+        std::fs::write(
+            host.server.state.data_directory.join("desktop-clients.json"),
+            serde_json::to_string(&vec![host.client_id.clone()]).unwrap(),
+        )
+        .unwrap();
+
+        // Keyless host answers `store` on copy, empty list on copies, ok on remove/spending/models/github.
+        let acc_id = uuid::Uuid::new_v4().to_string();
+        let copy_res = host
+            .ask(
+                &mut peer,
+                json!({
+                    "v": 1,
+                    "id": "p-1",
+                    "op": "plugin-account-copy",
+                    "copy": {
+                        "account": {
+                            "id": acc_id,
+                            "plugin": "vercel",
+                            "name": "Probe",
+                            "savedAt": "2026-11-28T10:00:00.000Z",
+                            "signedInAs": null,
+                            "on": true,
+                            "projects": null
+                        },
+                        "secret": "probe-secret"
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(copy_res["ok"], true, "{copy_res}");
+        assert_eq!(copy_res["result"], json!({ "kept": false, "problem": "store" }));
+
+        // Proton Mail bridge plugin is never copied.
+        let proton_refused = host
+            .ask(
+                &mut peer,
+                json!({
+                    "v": 1,
+                    "id": "p-2",
+                    "op": "plugin-account-copy",
+                    "copy": {
+                        "account": {
+                            "id": uuid::Uuid::new_v4().to_string(),
+                            "plugin": "proton-mail",
+                            "name": "Proton",
+                            "savedAt": "2026-11-28T10:00:00.000Z",
+                            "signedInAs": null,
+                            "address": "a@proton.me",
+                            "on": true,
+                            "projects": null
+                        },
+                        "secret": "bridge-pass"
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(proton_refused["error"]["code"], "invalid_request");
+
+        let copies_res = host
+            .ask(&mut peer, json!({ "v": 1, "id": "p-3", "op": "plugin-account-copies" }))
+            .await;
+        assert_eq!(copies_res["ok"], true, "{copies_res}");
+        assert_eq!(copies_res["result"], json!([]));
+
+        let remove_res = host
+            .ask(
+                &mut peer,
+                json!({ "v": 1, "id": "p-4", "op": "plugin-account-copy-remove", "accountId": acc_id }),
+            )
+            .await;
+        assert_eq!(remove_res["ok"], true, "{remove_res}");
+        assert_eq!(remove_res["result"], json!({ "removed": true }));
+
+        let meshy_spend = host
+            .ask(&mut peer, json!({ "v": 1, "id": "p-5", "op": "plugin-meshy-spending", "reports": [] }))
+            .await;
+        assert_eq!(meshy_spend["ok"], true, "{meshy_spend}");
+        assert_eq!(meshy_spend["result"], json!([]));
+
+        let el_spend = host
+            .ask(&mut peer, json!({ "v": 1, "id": "p-6", "op": "plugin-elevenlabs-spending", "reports": [] }))
+            .await;
+        assert_eq!(el_spend["ok"], true, "{el_spend}");
+        assert_eq!(el_spend["result"], json!([]));
+
+        let models_list = host
+            .ask(&mut peer, json!({ "v": 1, "id": "p-7", "op": "plugin-meshy-models", "request": {} }))
+            .await;
+        assert_eq!(models_list["ok"], true, "{models_list}");
+        assert_eq!(models_list["result"], json!([]));
+
+        let model_one = host
+            .ask(&mut peer, json!({ "v": 1, "id": "p-8", "op": "plugin-meshy-model", "request": { "id": "missing" } }))
+            .await;
+        assert_eq!(model_one["ok"], true, "{model_one}");
+        assert_eq!(model_one["result"], Value::Null);
+
+        let model_bytes = host
+            .ask(&mut peer, json!({ "v": 1, "id": "p-9", "op": "plugin-meshy-model-bytes", "request": { "id": "missing", "part": "model", "offset": 0 } }))
+            .await;
+        assert_eq!(model_bytes["ok"], true, "{model_bytes}");
+        assert_eq!(model_bytes["result"], Value::Null);
+
+        // Desktop cannot ask for `usdz` part.
+        let desktop_usdz = host
+            .ask(&mut peer, json!({ "v": 1, "id": "p-10", "op": "plugin-meshy-model-bytes", "request": { "id": "missing", "part": "usdz", "offset": 0 } }))
+            .await;
+        assert_eq!(desktop_usdz["error"]["code"], "invalid_request");
+
+        let model_remove = host
+            .ask(&mut peer, json!({ "v": 1, "id": "p-11", "op": "plugin-meshy-model-remove", "request": { "id": "missing" } }))
+            .await;
+        assert_eq!(model_remove["ok"], true, "{model_remove}");
+        assert_eq!(model_remove["result"], json!("no-record"));
+
+        // `plugin-elevenlabs-sound` is refused when hello did not accept `plugin-elevenlabs-sounds`!
+        let sound_unasked = host
+            .ask(&mut peer, json!({ "v": 1, "id": "p-12", "op": "plugin-elevenlabs-sound", "request": { "id": "missing" } }))
+            .await;
+        assert_eq!(sound_unasked["error"]["code"], "invalid_request");
+
+        // Reconnect accepting `plugin-elevenlabs-sounds`: sound view + bytes now succeed.
+        let mut sound_peer = host.connect(&["plugin-elevenlabs-sounds"]).await;
+        let sound_ok = host
+            .ask(&mut sound_peer, json!({ "v": 1, "id": "p-13", "op": "plugin-elevenlabs-sound", "request": { "id": "missing" } }))
+            .await;
+        assert_eq!(sound_ok["ok"], true, "{sound_ok}");
+        assert_eq!(sound_ok["result"], Value::Null);
+        let sound_bytes_ok = host
+            .ask(&mut sound_peer, json!({ "v": 1, "id": "p-14", "op": "plugin-elevenlabs-sound-bytes", "request": { "id": "missing", "offset": 0 } }))
+            .await;
+        assert_eq!(sound_bytes_ok["ok"], true, "{sound_bytes_ok}");
+        assert_eq!(sound_bytes_ok["result"], Value::Null);
+
+        // `plugin-github-sign-in` returns a valid state object.
+        let gh_res = host
+            .ask(&mut peer, json!({ "v": 1, "id": "p-15", "op": "plugin-github-sign-in" }))
+            .await;
+        assert_eq!(gh_res["ok"], true, "{gh_res}");
+        assert!(gh_res["result"]["state"].is_string(), "{gh_res}");
 
         host.server.close().await;
     }

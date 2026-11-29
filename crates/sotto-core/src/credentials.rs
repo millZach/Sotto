@@ -194,16 +194,31 @@ impl HostCredentials {
         if !self.encryption.is_available() {
             return Err(CredentialError::NoKey);
         }
-        self.values.insert(slot.into(), value.into());
-        self.save()
+        let key = slot.into();
+        let prev = self.values.insert(key.clone(), value.into());
+        if let Err(err) = self.save() {
+            match prev {
+                Some(old) => {
+                    self.values.insert(key, old);
+                }
+                None => {
+                    self.values.remove(&key);
+                }
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub fn remove(&mut self, slot: &str) -> Result<bool, CredentialError> {
-        let removed = self.values.remove(slot).is_some();
-        if removed {
-            self.save()?;
+        let Some(prev) = self.values.remove(slot) else {
+            return Ok(false);
+        };
+        if let Err(err) = self.save() {
+            self.values.insert(slot.to_string(), prev);
+            return Err(err);
         }
-        Ok(removed)
+        Ok(true)
     }
 
     fn save(&self) -> Result<(), CredentialError> {
