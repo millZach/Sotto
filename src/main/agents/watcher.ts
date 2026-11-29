@@ -231,6 +231,12 @@ function standingScope(record: WatcherRecord, watcher: WatcherThreadTarget, watc
 /** The fields an owning host keeps of an operation's outcome. Each host observes its own threads, so none crosses to another. */
 const REFERENCE_FIELDS = ['turnMessageId', 'nativeTurnId', 'replyMessageId'] as const
 const OUTCOME_FIELDS = ['outcome', 'outcomeAt', ...REFERENCE_FIELDS] as const
+/**
+ * Whether an accepted operation fences the turn's standing scope for its thread: a settle, or the user's confirmed Stop.
+ * Watcher's own stop_thread fences nothing (Zach, November 29, 2026).
+ */
+const fencesStandingTurn = (operation: Pick<WatcherOperation, 'action' | 'confirmedStop' | 'deliveryState'>): boolean =>
+  operation.deliveryState === 'accepted' && (operation.action === 'settle' || operation.action === 'stop' && operation.confirmedStop === true)
 /** A participation a standing watch keeps: one still taking part, or one the user's message took before watches outlasted it. */
 function keptByWatch(participant: WatcherRecord['requests'][number]['participants'][number], target: WatcherThreadTarget): boolean {
   return key(participant.target) === key(target) && !participant.automationStopped && participant.state !== 'relinquished'
@@ -5787,8 +5793,7 @@ ${operation.draftId}`)
       if (!wasFailed) this.refundPrompt(record, operation, operation.refusalCode)
     }
     if (operation.action === 'settle' && operation.deliveryState === 'accepted') record.requests.find(item => item.id === operation.requestId)!.participants.find(item => key(item.target) === key(operation.target))!.state = 'relinquished'
-    // A settle or the user's confirmed Stop fences the turn's standing scope; Watcher's own stop_thread fences nothing (November 29, 2026).
-    if ((operation.action === 'settle' || operation.action === 'stop' && operation.confirmedStop) && operation.deliveryState === 'accepted') this.fenceStandingTurn(record, operation.target)
+    if (fencesStandingTurn(operation)) this.fenceStandingTurn(record, operation.target)
     // A failed send waiting in the queue is recorded again on every snapshot: only a change is one, so the record stays.
     if (JSON.stringify(operation) !== before) operation.updatedAt = now()
   }
@@ -6205,7 +6210,7 @@ ${operation.draftId}`)
     if (receipt.commandId) setIfChanged(own, 'commandId', receipt.commandId)
     if (receipt.itemId) setIfChanged(own, 'itemId', receipt.itemId)
     if (receipt.messageId) setIfChanged(own, 'messageId', receipt.messageId)
-    if ((own.action === 'settle' || own.action === 'stop' && own.confirmedStop) && own.deliveryState === 'accepted') this.fenceStandingTurn(record, own.target)
+    if (fencesStandingTurn(own)) this.fenceStandingTurn(record, own.target)
     if (receipt.creationUncertain) setIfChanged(own, 'creationUncertain', true)
     else delete own.creationUncertain
     setIfChanged(own, 'updatedAt', receipt.updatedAt)
