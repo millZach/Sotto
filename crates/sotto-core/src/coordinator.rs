@@ -1002,6 +1002,53 @@ enum SettledTarget {
     Thread,
 }
 
+/// Snapshot of projects, models and threads read for thread-move eligibility and creation (`watcherSnapshot`).
+#[derive(Debug, Clone)]
+pub struct MoveSnapshot {
+    pub projects: Vec<AgentProject>,
+    pub models: Vec<AgentModel>,
+    pub threads: Vec<AgentThread>,
+}
+
+/// Outcome of an atomic move-source hold check and fence inside the coordinator actor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HoldThreadOutcome {
+    /// Eligible and fenced (and persisted in `agents.json`).
+    Fenced,
+    /// Definitely not movable now, with plain-English refusal words.
+    Refused(String),
+    /// Coordinator failed to persist the fence.
+    Error(String),
+}
+
+/// Dispatch-time guard evaluated right when a move command leaves its lane (ADR-0004).
+pub type MoveGuard = Box<dyn FnOnce() -> Result<(), String> + Send>;
+
+const MOVE_FENCES_KEY: &str = "moveFences";
+const MOVE_FENCES_MAX: usize = 10_000;
+const THREAD_CONTINUED_IN_MAX: usize = 100;
+const MOVED_WORKTREE_NOT_MOVED: &str = "That is not a branch Sotto moved here. Nothing was made.";
+const MOVED_WORKTREE_NOT_IN_PROJECT: &str =
+    "The branch this worker starts from is not in this project. Start the worker again. Nothing was made.";
+const MOVED_WORKTREE_GONE: &str =
+    "The branch this worker starts from is no longer here. Start the worker again. Nothing was made.";
+const MOVED_WORKTREE_NO_SUBDIRECTORY: &str =
+    "The project subdirectory is not on the branch this worker starts from. Nothing was made.";
+
+fn is_move_fenced_command(cmd_type: &str) -> bool {
+    matches!(
+        cmd_type,
+        "send"
+            | "manual-send"
+            | "steer"
+            | "steer-followup"
+            | "queue-followup"
+            | "answer"
+            | "compact-thread"
+            | "start-thread-session"
+    )
+}
+
 struct PendingCommand {
     client: ClientContext,
     command: Map<String, Value>,
@@ -1011,6 +1058,8 @@ struct PendingCommand {
     match_head_commit: Option<String>,
     /// The socket peer's selected thread (`peer.selectedThreadId` in `src/host/socketServer.ts`).
     selected_thread_id: Option<String>,
+    /// Internal move origin (`commandFromMove`, #1178): evaluated at lane dispatch right before running.
+    move_guard: Option<MoveGuard>,
     reply: oneshot::Sender<Result<Value, CoordinatorError>>,
 }
 
@@ -1533,6 +1582,55 @@ enum ActorMessage {
         thread_id: String,
         delegating_thread_id: String,
         reply: oneshot::Sender<Result<(), CoordinatorError>>,
+    },
+    MoveSnapshot {
+        reply: oneshot::Sender<MoveSnapshot>,
+    },
+    RunMoveCommand {
+        command: Map<String, Value>,
+        guard: MoveGuard,
+        reply: oneshot::Sender<Result<Value, CoordinatorError>>,
+    },
+    SetContinuedFrom {
+        thread_id: String,
+        from: Value,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    AddContinuedIn {
+        thread_id: String,
+        link: Value,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    ThreadHandover {
+        thread_id: String,
+        reply: oneshot::Sender<Option<crate::thread_starts::BuiltHandover>>,
+    },
+    MoveHoldReason {
+        thread_id: String,
+        reply: oneshot::Sender<bool>,
+    },
+    FenceForMove {
+        thread_id: String,
+        words: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    LiftMoveFence {
+        thread_id: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    MoveFenceOf {
+        thread_id: String,
+        reply: oneshot::Sender<Option<String>>,
+    },
+    FencedForMove {
+        reply: oneshot::Sender<Vec<String>>,
+    },
+    HoldThreadForMove {
+        thread_id: String,
+        machine: String,
+        moving_to: Option<String>,
+        delegated_open: bool,
+        reply: oneshot::Sender<HoldThreadOutcome>,
     },
     Shutdown {
         reply: oneshot::Sender<()>,
@@ -2238,6 +2336,165 @@ impl CoordinatorHandle {
             .map_err(|_| CoordinatorError::unavailable("Host coordinator stopped."))?
     }
 
+    pub async fn move_snapshot(&self) -> Result<MoveSnapshot, CoordinatorError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(ActorMessage::MoveSnapshot { reply: reply_tx })
+            .map_err(|_| CoordinatorError::unavailable("Host coordinator stopped."))?;
+        reply_rx
+            .await
+            .map_err(|_| CoordinatorError::unavailable("Host coordinator stopped."))
+    }
+
+    pub async fn move_command(
+        &self,
+        command: Map<String, Value>,
+        guard: MoveGuard,
+    ) -> Result<Value, CoordinatorError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(ActorMessage::RunMoveCommand {
+                command,
+                guard,
+                reply: reply_tx,
+            })
+            .map_err(|_| CoordinatorError::unavailable("Host coordinator stopped."))?;
+        reply_rx
+            .await
+            .map_err(|_| CoordinatorError::unavailable("Host coordinator stopped."))?
+    }
+
+    pub async fn set_continued_from(&self, thread_id: String, from: Value) -> Result<(), String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(ActorMessage::SetContinuedFrom {
+                thread_id,
+                from,
+                reply: reply_tx,
+            })
+            .map_err(|_| "Host coordinator stopped.".to_string())?;
+        reply_rx
+            .await
+            .map_err(|_| "Host coordinator stopped.".to_string())?
+    }
+
+    pub async fn add_continued_in(&self, thread_id: String, link: Value) -> Result<(), String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(ActorMessage::AddContinuedIn {
+                thread_id,
+                link,
+                reply: reply_tx,
+            })
+            .map_err(|_| "Host coordinator stopped.".to_string())?;
+        reply_rx
+            .await
+            .map_err(|_| "Host coordinator stopped.".to_string())?
+    }
+
+    pub async fn thread_handover(
+        &self,
+        thread_id: String,
+    ) -> Result<Option<crate::thread_starts::BuiltHandover>, CoordinatorError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(ActorMessage::ThreadHandover {
+                thread_id,
+                reply: reply_tx,
+            })
+            .map_err(|_| CoordinatorError::unavailable("Host coordinator stopped."))?;
+        reply_rx
+            .await
+            .map_err(|_| CoordinatorError::unavailable("Host coordinator stopped."))
+    }
+
+    pub async fn move_hold_reason(&self, thread_id: String) -> Result<bool, CoordinatorError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(ActorMessage::MoveHoldReason {
+                thread_id,
+                reply: reply_tx,
+            })
+            .map_err(|_| CoordinatorError::unavailable("Host coordinator stopped."))?;
+        reply_rx
+            .await
+            .map_err(|_| CoordinatorError::unavailable("Host coordinator stopped."))
+    }
+
+    pub async fn fence_for_move(&self, thread_id: String, words: String) -> Result<(), String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(ActorMessage::FenceForMove {
+                thread_id,
+                words,
+                reply: reply_tx,
+            })
+            .map_err(|_| "Host coordinator stopped.".to_string())?;
+        reply_rx
+            .await
+            .map_err(|_| "Host coordinator stopped.".to_string())?
+    }
+
+    pub async fn lift_move_fence(&self, thread_id: String) -> Result<(), String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(ActorMessage::LiftMoveFence {
+                thread_id,
+                reply: reply_tx,
+            })
+            .map_err(|_| "Host coordinator stopped.".to_string())?;
+        reply_rx
+            .await
+            .map_err(|_| "Host coordinator stopped.".to_string())?
+    }
+
+    pub async fn move_fence_of(&self, thread_id: String) -> Result<Option<String>, CoordinatorError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(ActorMessage::MoveFenceOf {
+                thread_id,
+                reply: reply_tx,
+            })
+            .map_err(|_| CoordinatorError::unavailable("Host coordinator stopped."))?;
+        reply_rx
+            .await
+            .map_err(|_| CoordinatorError::unavailable("Host coordinator stopped."))
+    }
+
+    pub async fn fenced_for_move(&self) -> Result<Vec<String>, CoordinatorError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(ActorMessage::FencedForMove { reply: reply_tx })
+            .map_err(|_| CoordinatorError::unavailable("Host coordinator stopped."))?;
+        reply_rx
+            .await
+            .map_err(|_| CoordinatorError::unavailable("Host coordinator stopped."))
+    }
+
+    /// Atomically checks move eligibility (including pending work, follow-ups, fences, and
+    /// delegated children) and fences `thread_id` in one coordinator actor turn (#1178).
+    pub async fn hold_thread_for_move(
+        &self,
+        thread_id: String,
+        machine: String,
+        moving_to: Option<String>,
+        delegated_open: bool,
+    ) -> Result<HoldThreadOutcome, CoordinatorError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(ActorMessage::HoldThreadForMove {
+                thread_id,
+                machine,
+                moving_to,
+                delegated_open,
+                reply: reply_tx,
+            })
+            .map_err(|_| CoordinatorError::unavailable("Host coordinator stopped."))?;
+        reply_rx
+            .await
+            .map_err(|_| CoordinatorError::unavailable("Host coordinator stopped."))
+    }
+
     /// A client that went: it shows nothing now.
     pub fn forget_observer(&self, observer: Observer) {
         let _ = self.tx.send(ActorMessage::ForgetObserver { observer });
@@ -2372,6 +2629,8 @@ struct CoordinatorActor {
     failures_seen: FailuresSeen,
     /// The answers providers took, kept in `agents.json` as Node keeps them (`answeredRequests`).
     answered_requests: AnsweredRequests,
+    /// Threads fenced while moving to another machine (`moveFences` in `agents.json`, #1178).
+    move_fences: BTreeMap<String, String>,
     /// How many answers each thread has on their way to its provider, as Node's `answerActivities` counts them.
     answers_in_flight: HashMap<String, usize>,
     /// How many answers each thread has ever started, as Node's `answerActivities` revision counts them, so a check can
@@ -2473,6 +2732,21 @@ impl CoordinatorActor {
         let thread_snoozes = ThreadSnoozes::take_saved(&mut agents_json_extra);
         let failures_seen = FailuresSeen::take_saved(&mut agents_json_extra);
         let answered_requests = AnsweredRequests::take_saved(&mut agents_json_extra);
+        let mut move_fences: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(Value::Array(items)) = agents_json_extra.remove(MOVE_FENCES_KEY) {
+            for item in items.into_iter().take(MOVE_FENCES_MAX) {
+                let Some(obj) = item.as_object() else { continue };
+                let Some(tid) = obj.get("threadId").and_then(Value::as_str) else { continue };
+                let Some(words) = obj.get("words").and_then(Value::as_str) else { continue };
+                if !tid.is_empty()
+                    && tid.encode_utf16().count() <= 512
+                    && !words.is_empty()
+                    && words.encode_utf16().count() <= 600
+                {
+                    move_fences.insert(tid.to_string(), words.to_string());
+                }
+            }
+        }
         let mut thread_drafts = ThreadDrafts::take_saved(&mut agents_json_extra);
         // A crash between `agents.json` and the queue leaves both copies; the queue's ownership wins (`syncFollowups`).
         thread_drafts.forget_sent(|thread, draft| {
@@ -2568,6 +2842,7 @@ impl CoordinatorActor {
             thread_snoozes,
             failures_seen,
             answered_requests,
+            move_fences,
             answers_in_flight: HashMap::new(),
             answer_revisions: HashMap::new(),
             observations: HashMap::new(),
@@ -3174,7 +3449,7 @@ impl CoordinatorActor {
                 let _ = reply.send(found);
             }
             ActorMessage::WatcherCreateThread { command, reply } => {
-                let res = self.cmd_create_thread(&command, true);
+                let res = self.cmd_create_thread(&command, true, false);
                 if res.is_ok() {
                     self.shell_dirty = true;
                     self.flush_dirty();
@@ -3190,6 +3465,10 @@ impl CoordinatorActor {
                 client,
                 reply,
             } => {
+                if let Some(words) = self.move_fences.get(&thread_id) {
+                    let _ = reply.send(Err(CoordinatorError::invalid(words.clone())));
+                    return;
+                }
                 let Some(thread) = self.threads.iter().find(|t| t.id == thread_id) else {
                     let _ = reply.send(Err(CoordinatorError::invalid("Unknown thread.")));
                     return;
@@ -3352,6 +3631,117 @@ impl CoordinatorActor {
                     let _ = reply.send(Err(CoordinatorError::invalid("Unknown thread.")));
                 }
             }
+            ActorMessage::MoveSnapshot { reply } => {
+                let _ = reply.send(MoveSnapshot {
+                    projects: self.projects.clone(),
+                    models: self.models.clone(),
+                    threads: self.threads.clone(),
+                });
+            }
+            ActorMessage::RunMoveCommand {
+                command,
+                guard,
+                reply,
+            } => {
+                self.enqueue_or_dispatch(PendingCommand {
+                    client: ClientContext {
+                        client_id: String::new(),
+                        user: String::new(),
+                        may_answer: true,
+                    },
+                    command,
+                    decision_id: None,
+                    match_head_commit: None,
+                    selected_thread_id: None,
+                    move_guard: Some(guard),
+                    reply,
+                });
+            }
+            ActorMessage::SetContinuedFrom {
+                thread_id,
+                from,
+                reply,
+            } => {
+                let res = self.set_continued_from_inner(&thread_id, from);
+                let _ = reply.send(res);
+            }
+            ActorMessage::AddContinuedIn {
+                thread_id,
+                link,
+                reply,
+            } => {
+                let res = self.add_continued_in_inner(&thread_id, link);
+                let _ = reply.send(res);
+            }
+            ActorMessage::ThreadHandover { thread_id, reply } => {
+                let handover = self.build_thread_handover_inner(&thread_id);
+                let _ = reply.send(handover);
+            }
+            ActorMessage::MoveHoldReason { thread_id, reply } => {
+                let held = self.pending_thread_work(&thread_id)
+                    || self
+                        .followups
+                        .items()
+                        .iter()
+                        .any(|item| item.thread_id == thread_id);
+                let _ = reply.send(held);
+            }
+            ActorMessage::FenceForMove {
+                thread_id,
+                words,
+                reply,
+            } => {
+                let prev = self.move_fences.insert(thread_id.clone(), words);
+                let res = self.save_agents_file();
+                if res.is_err() {
+                    match prev {
+                        Some(old) => {
+                            self.move_fences.insert(thread_id, old);
+                        }
+                        None => {
+                            self.move_fences.remove(&thread_id);
+                        }
+                    }
+                }
+                let _ = reply.send(res);
+            }
+            ActorMessage::LiftMoveFence { thread_id, reply } => {
+                let prev = self.move_fences.remove(&thread_id);
+                if prev.is_none() {
+                    let _ = reply.send(Ok(()));
+                } else {
+                    let res = self.save_agents_file();
+                    if res.is_err() {
+                        if let Some(old) = prev {
+                            self.move_fences.insert(thread_id, old);
+                        }
+                    } else {
+                        self.pump_followups();
+                    }
+                    let _ = reply.send(res);
+                }
+            }
+            ActorMessage::MoveFenceOf { thread_id, reply } => {
+                let _ = reply.send(self.move_fences.get(&thread_id).cloned());
+            }
+            ActorMessage::FencedForMove { reply } => {
+                let _ = reply.send(self.move_fences.keys().cloned().collect());
+            }
+            ActorMessage::HoldThreadForMove {
+                thread_id,
+                machine,
+                moving_to,
+                delegated_open,
+                reply,
+            } => {
+                let outcome = self.hold_thread_for_move_inner(
+                    &thread_id,
+                    &machine,
+                    moving_to.as_deref(),
+                    delegated_open,
+                );
+                let _ = reply.send(outcome);
+            }
             ActorMessage::RunCommand {
                 client,
                 command,
@@ -3366,6 +3756,7 @@ impl CoordinatorActor {
                     decision_id,
                     match_head_commit,
                     selected_thread_id,
+                    move_guard: None,
                     reply,
                 });
             }
@@ -3575,7 +3966,16 @@ impl CoordinatorActor {
                 Ok("snooze-thread") => self.cmd_snooze_thread(&command),
                 Ok("dismiss-failures") => self.cmd_dismiss_failures(&command),
                 Ok("observe-threads") => self.cmd_observe_threads(&client, &command),
-                Ok("queue-followup") => self.cmd_queue_followup(&client, &command).map(|()| None),
+                Ok("queue-followup") => {
+                    if let Some(tid) = command.get("threadId").and_then(Value::as_str) {
+                        if let Some(words) = self.move_fences.get(tid).cloned() {
+                            self.command_refused(words);
+                            self.answer_with_shell(&client, Ok(None), reply);
+                            return;
+                        }
+                    }
+                    self.cmd_queue_followup(&client, &command).map(|()| None)
+                }
                 Ok("save-thread-draft") => {
                     // A socket client's save hears its own outcome alone, null when it went (`saveThreadDraft`).
                     let outcome = self.cmd_save_thread_draft(&command);
@@ -3702,20 +4102,43 @@ impl CoordinatorActor {
             decision_id,
             match_head_commit,
             selected_thread_id,
+            move_guard,
             reply,
         } = pending;
 
-        let cmd_type = match validate_remote_command(&command, client.may_answer) {
-            Ok(t) => t,
-            Err(refusal) => {
-                let _ = reply.send(Err(CoordinatorError {
-                    code: refusal.code,
-                    message: refusal
-                        .message
-                        .unwrap_or_else(|| refusal.code.default_message().to_string()),
-                }));
+        let from_move = move_guard.is_some();
+        if let Some(guard) = move_guard {
+            if let Err(words) = guard() {
+                let _ = reply.send(Err(CoordinatorError::invalid(words)));
                 self.drain_lane(lane);
                 return;
+            }
+        }
+
+        let cmd_type = if from_move {
+            match command.get("type").and_then(Value::as_str) {
+                Some(t @ ("create-thread" | "manual-send" | "interrupt" | "settle-thread")) => t,
+                _ => {
+                    let _ = reply.send(Err(CoordinatorError::invalid(
+                        HostErrorCode::InvalidRequest.default_message(),
+                    )));
+                    self.drain_lane(lane);
+                    return;
+                }
+            }
+        } else {
+            match validate_remote_command(&command, client.may_answer) {
+                Ok(t) => t,
+                Err(refusal) => {
+                    let _ = reply.send(Err(CoordinatorError {
+                        code: refusal.code,
+                        message: refusal
+                            .message
+                            .unwrap_or_else(|| refusal.code.default_message().to_string()),
+                    }));
+                    self.drain_lane(lane);
+                    return;
+                }
             }
         };
 
@@ -3724,6 +4147,30 @@ impl CoordinatorActor {
             self.busy_thread_ids.insert(tid.clone());
         } else {
             self.global_lane_busy = true;
+        }
+
+        // Refuse any command that would start or steer a turn on a thread fenced for a move (#1178).
+        if is_move_fenced_command(cmd_type) && !self.move_fences.is_empty() {
+            let target_tid = self.fenced_command_thread_id(
+                cmd_type,
+                &command,
+                &client,
+                selected_thread_id.as_deref(),
+            );
+            if let Some(words) = target_tid
+                .as_deref()
+                .and_then(|tid| self.move_fences.get(tid))
+                .cloned()
+            {
+                if cmd_type == "send" && !client.client_id.is_empty() {
+                    self.release_lane(&lane);
+                    self.answer_privately(&client, Ok(Some(words)), reply);
+                    self.drain_lane(lane);
+                } else {
+                    self.refuse_sync_command(lane, &client, words, reply);
+                }
+                return;
+            }
         }
 
         match cmd_type {
@@ -3746,7 +4193,7 @@ impl CoordinatorActor {
             "create-thread" => {
                 // A command in a lane starts with no error of its own, as Node's command path clears it.
                 self.error = None;
-                let res = self.cmd_create_thread(&command, false);
+                let res = self.cmd_create_thread(&command, from_move, from_move);
                 self.finish_sync_command(lane, &client, res, reply);
             }
             "select-thread" => {
@@ -4288,6 +4735,12 @@ impl CoordinatorActor {
                 .filter(|&b| b)
                 .and_then(|_| w.branch.clone())
         });
+        let incoming_ref = thread.worktree.as_ref().and_then(|w| {
+            w.extra
+                .get("incomingRef")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+        });
         // The thread's own working folder first, as Node's `resolveThreadWorkingDirectory` reads it: for an existing
         // worktree it is the project's place in it, which the worktree's root is not when the project is a subfolder of
         // its repository; without one, the worktree with the project's place in it, then the project.
@@ -4384,8 +4837,20 @@ impl CoordinatorActor {
                 let alloc = tokio::task::spawn_blocking(move || match existing_worktree {
                     Some(existing) => crate::worktree_reclaim::existing_worktree(&project_path, &existing)
                         .and_then(|wt| crate::worktree_reclaim::project_working_directory(&wt).map(|folder| (wt, Some(folder)))),
-                    None => allocate_independent_worktree_with_checkout(&data_dir, &project_path, base_branch.as_deref(), checkout_branch.as_deref())
+                    None => match incoming_ref.as_deref() {
+                        Some(ref_name) => allocate_moved_worktree(&data_dir, &project_path, ref_name)
+                            .and_then(|wt| {
+                                crate::worktree_reclaim::project_working_directory(&wt)
+                                    .map(|folder| (wt, Some(folder)))
+                            }),
+                        None => allocate_independent_worktree_with_checkout(
+                            &data_dir,
+                            &project_path,
+                            base_branch.as_deref(),
+                            checkout_branch.as_deref(),
+                        )
                         .map(|wt| (wt, None)),
+                    },
                 })
                 .await
                 .map_err(|_| "Could not create worktree.".to_string())
@@ -4401,19 +4866,14 @@ impl CoordinatorActor {
                         let _ = self_tx.send(ActorMessage::AsyncCommandDone {
                             lane,
                             client,
-                            outcome: Box::new(AsyncCommandOutcome::ManualSend {
+                            outcome: Box::new(AsyncCommandOutcome::SendRefused {
                                 thread_id: tid,
                                 command_id,
                                 draft_id,
-                                content_digest,
-                                text,
-                                attachments,
-                                elapsed_ms: started.elapsed().as_millis() as u64,
-                                allocated_worktree: None,
-                                allocated_folder: None,
+                                words: err,
                                 held_folder: None,
                                 start_handover_sent,
-                                result: Err(err),
+                                drop_start_handover: false,
                             }),
                             reply,
                         });
@@ -5994,6 +6454,7 @@ impl CoordinatorActor {
         &mut self,
         command: &Map<String, Value>,
         preserve_selection: bool,
+        from_move: bool,
     ) -> Result<(), CoordinatorError> {
         let Some(project_id) = command.get("projectId").and_then(Value::as_str) else {
             return Err(CoordinatorError::invalid("Thread projectId is required."));
@@ -6010,9 +6471,15 @@ impl CoordinatorActor {
             .map(|(prov, _, _)| prov.to_string())
             .or_else(|| project.provider_id.clone())
             .unwrap_or_else(|| self.configuration.provider.clone());
-        let thread_id = command
-            .get("threadId")
-            .and_then(Value::as_str)
+        let explicit_thread_id = command.get("threadId").and_then(Value::as_str);
+        if let Some(tid) = explicit_thread_id {
+            if self.threads.iter().any(|t| t.id == tid) {
+                return Err(CoordinatorError::invalid(
+                    "This thread already exists. Select it instead of creating it again.",
+                ));
+            }
+        }
+        let thread_id = explicit_thread_id
             .map(ToString::to_string)
             .unwrap_or_else(|| Uuid::new_v4().to_string());
         let title = command
@@ -6062,8 +6529,98 @@ impl CoordinatorActor {
             .get("existingWorktreePath")
             .and_then(Value::as_str)
             .map(ToString::to_string);
+        let start_from_move = command
+            .get("startFromMove")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let has_made_from = command.get("madeFrom").is_some_and(|v| !v.is_null());
+        if start_from_move.is_some()
+            && (!from_move
+                || working_copy == "shared"
+                || existing_worktree_path.is_some()
+                || base_branch.is_some())
+            || (has_made_from && start_from_move.is_none())
+        {
+            return Err(CoordinatorError::invalid(
+                "A thread starts from a moved branch only in a new worktree that Watcher or a delegation makes. Nothing was made.",
+            ));
+        }
+        if from_move {
+            let Some(resolved) = crate::thread_moves::resolve_model(&self.models, &model_id) else {
+                return Err(CoordinatorError::invalid(
+                    crate::thread_moves::WORD_MODEL_UNAVAILABLE,
+                ));
+            };
+            if !resolved.ready {
+                return Err(CoordinatorError::invalid(
+                    crate::thread_moves::WORD_MODEL_UNAVAILABLE,
+                ));
+            }
+            if let Some(ref effort) = reasoning_effort {
+                let supported = resolved
+                    .reasoning_efforts
+                    .as_ref()
+                    .is_some_and(|efforts| efforts.iter().any(|e| e == effort));
+                if !supported {
+                    return Err(CoordinatorError::invalid(
+                        "That reasoning effort is not offered by the selected model.",
+                    ));
+                }
+            }
+            if let Some(ref rm) = runtime_mode {
+                let supported = resolved
+                    .runtime_modes
+                    .as_ref()
+                    .is_some_and(|modes| modes.iter().any(|m| m == rm));
+                if !supported {
+                    return Err(CoordinatorError::invalid(
+                        "That permission mode is not offered by the selected model.",
+                    ));
+                }
+            }
+            if let Some(ref pm) = provider_mode {
+                let supported = resolved.provider_modes.as_ref().is_some_and(|modes| {
+                    modes
+                        .iter()
+                        .any(|m| m.get("id").and_then(Value::as_str) == Some(pm.as_str()))
+                });
+                if !supported {
+                    return Err(CoordinatorError::invalid(
+                        "That provider permission mode is not offered by the selected model.",
+                    ));
+                }
+            }
+        }
 
-        let (worktree, working_directory) = if working_copy == "independent" {
+        let (worktree, working_directory) = if let Some(move_id) = start_from_move {
+            if !crate::branch_moves::is_valid_lowercase_uuid(&move_id) {
+                return Err(CoordinatorError::invalid(MOVED_WORKTREE_NOT_MOVED));
+            }
+            let Some(incoming_ref) = crate::bring_back::moved_branch_ref(&project.path, &move_id)
+            else {
+                return Err(CoordinatorError::invalid(MOVED_WORKTREE_NOT_IN_PROJECT));
+            };
+            let mut extra = Map::new();
+            extra.insert("incomingRef".into(), Value::String(incoming_ref));
+            (
+                AgentThreadWorktree {
+                    extra,
+                    mode: "independent".into(),
+                    status: "pending".into(),
+                    path: None,
+                    repository_root: None,
+                    branch: None,
+                    base_branch: None,
+                    start_from_origin: None,
+                    existing_worktree_path: None,
+                    reused: None,
+                    temporary_branch: None,
+                    error: None,
+                    git: None,
+                },
+                None,
+            )
+        } else if working_copy == "independent" {
             if let Some(existing) = existing_worktree_path {
                 // A draft pointed at a worktree that exists waits for its first send to take it, with that worktree's
                 // branch when the project offers it, so the toolbar can name it, as Node's `selectedWorkingCopy` records it.
@@ -10931,7 +11488,10 @@ impl CoordinatorActor {
             }
         }
         for thread_id in thread_ids {
-            if self.busy_thread_ids.contains(&thread_id) || self.in_flight_sends.contains_key(&thread_id) {
+            if self.busy_thread_ids.contains(&thread_id)
+                || self.in_flight_sends.contains_key(&thread_id)
+                || self.move_fences.contains_key(&thread_id)
+            {
                 continue;
             }
             let Some(thread) = self.threads.iter().find(|t| t.id == thread_id) else {
@@ -11358,6 +11918,13 @@ impl CoordinatorActor {
                     }
                 }
             }
+            if let Some(continued_from) = thread.extra.get("continuedFrom") {
+                if continued_from.get("handover").is_some() {
+                    for msg in &mut detail.messages {
+                        crate::thread_starts::apply_continued_handover_split(msg, continued_from);
+                    }
+                }
+            }
         }
         detail
     }
@@ -11518,14 +12085,26 @@ impl CoordinatorActor {
                     .unwrap_or_else(|| t.provider_id.clone());
                 Some((start.clone(), prov))
             });
+        let continued_from = self
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .and_then(|t| t.extra.get("continuedFrom").filter(|v| v.get("handover").is_some()).cloned());
         if let (Some(thread), Some(detail)) = (
             self.threads.iter_mut().find(|t| t.id == thread_id),
             self.details.get(thread_id),
         ) {
-            if let Some((ref started_from, ref prov)) = from_provider {
+            if from_provider.is_some() || continued_from.is_some() {
                 let mut shown = detail.messages.clone();
-                for msg in &mut shown {
-                    crate::thread_starts::apply_start_handover_split(msg, started_from, prov);
+                if let Some((ref started_from, ref prov)) = from_provider {
+                    for msg in &mut shown {
+                        crate::thread_starts::apply_start_handover_split(msg, started_from, prov);
+                    }
+                }
+                if let Some(ref continued) = continued_from {
+                    for msg in &mut shown {
+                        crate::thread_starts::apply_continued_handover_split(msg, continued);
+                    }
                 }
                 thread.summary = summarize_thread(&shown, &detail.activities, &thread.status);
             } else {
@@ -11723,6 +12302,34 @@ impl CoordinatorActor {
     }
 
     fn save_workspace(&self) {
+        let _ = self.save_workspace_file();
+
+        // Persist `threads.json` in TypeScript `ThreadRegistry` format (`{ bindings: [{ threadId, provider, sessionId, projectId, createdAt }] }`),
+        // preserving all existing bindings (including bindings for other/unloaded providers).
+        let mut merged = self.thread_bindings.clone();
+        for t in &self.threads {
+            merged.entry(t.id.clone()).or_insert_with(|| ThreadBindingRecord {
+                thread_id: t.id.clone(),
+                provider: t.provider_id.clone(),
+                session_id: t.id.clone(),
+                project_id: t.project_id.clone(),
+                created_at: if t.created_at.is_empty() {
+                    now_iso()
+                } else {
+                    t.created_at.clone()
+                },
+            });
+        }
+        let mut registry_bindings: Vec<ThreadBindingRecord> = merged.into_values().collect();
+        registry_bindings
+            .sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.thread_id.cmp(&b.thread_id)));
+        let registry = json!({ "bindings": registry_bindings });
+        let _ = write_atomic_json(&self.data_directory.join("threads.json"), &registry);
+
+        let _ = self.save_agents_file();
+    }
+
+    fn save_workspace_file(&self) -> Result<(), String> {
         // Persist `workspace.json` in TypeScript's exact `workspaceSchema` format:
         // `{ snapshot, projectAliases, creations, clearedThreadIds }`, preserving extra fields.
         let mut snapshot = self.snapshot_extra.clone();
@@ -11755,10 +12362,10 @@ impl CoordinatorActor {
                     obj.remove("summary");
                     obj.remove("bringBack");
                     obj.remove("broughtBack");
-                    // A default this host fills in on reading is not written, so a thread Node wrote without the
-                    // field reads in Node after a rollback as it did before (ADR-0214).
                     for key in ["activities", "createdAt", "updatedAt"] {
-                        let empty = obj.get(key).is_some_and(|v| v.as_array().is_some_and(Vec::is_empty) || v.as_str() == Some(""));
+                        let empty = obj.get(key).is_some_and(|v| {
+                            v.as_array().is_some_and(Vec::is_empty) || v.as_str() == Some("")
+                        });
                         if empty {
                             obj.remove(key);
                         }
@@ -11781,30 +12388,11 @@ impl CoordinatorActor {
             "configuration".into(),
             serde_json::to_value(&self.configuration).unwrap_or_else(|_| json!({})),
         );
-        let _ = write_atomic_json(&self.data_directory.join("workspace.json"), &Value::Object(file_obj));
+        write_atomic_json(&self.data_directory.join("workspace.json"), &Value::Object(file_obj))
+            .map_err(|e| format!("Could not save workspace.json: {e}"))
+    }
 
-        // Persist `threads.json` in TypeScript `ThreadRegistry` format (`{ bindings: [{ threadId, provider, sessionId, projectId, createdAt }] }`),
-        // preserving all existing bindings (including bindings for other/unloaded providers).
-        let mut merged = self.thread_bindings.clone();
-        for t in &self.threads {
-            merged.entry(t.id.clone()).or_insert_with(|| ThreadBindingRecord {
-                thread_id: t.id.clone(),
-                provider: t.provider_id.clone(),
-                session_id: t.id.clone(),
-                project_id: t.project_id.clone(),
-                created_at: if t.created_at.is_empty() {
-                    now_iso()
-                } else {
-                    t.created_at.clone()
-                },
-            });
-        }
-        let mut registry_bindings: Vec<ThreadBindingRecord> = merged.into_values().collect();
-        registry_bindings
-            .sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.thread_id.cmp(&b.thread_id)));
-        let registry = json!({ "bindings": registry_bindings });
-        let _ = write_atomic_json(&self.data_directory.join("threads.json"), &registry);
-
+    fn save_agents_file(&self) -> Result<(), String> {
         // Persist `agents.json` preserving every existing Node field so switching between
         // Node and Rust hosts never loses provider choices (`disconnectedProviders`) or
         // Node-only coordinator records (`savedSchema` in `src/main/agents/control.ts`).
@@ -11835,8 +12423,265 @@ impl CoordinatorActor {
         agents_obj.insert(THREAD_SNOOZES_KEY.into(), self.thread_snoozes.saved());
         agents_obj.insert(FAILURES_SEEN_KEY.into(), self.failures_seen.saved());
         agents_obj.insert(ANSWERED_REQUESTS_KEY.into(), self.answered_requests.saved());
+        if self.move_fences.is_empty() {
+            agents_obj.remove(MOVE_FENCES_KEY);
+        } else {
+            let fences: Vec<Value> = self
+                .move_fences
+                .iter()
+                .map(|(thread_id, words)| json!({ "threadId": thread_id, "words": words }))
+                .collect();
+            agents_obj.insert(MOVE_FENCES_KEY.into(), Value::Array(fences));
+        }
         self.thread_drafts.save_into(&mut agents_obj);
-        let _ = write_atomic_json(&self.data_directory.join("agents.json"), &Value::Object(agents_obj));
+        write_atomic_json(&self.data_directory.join("agents.json"), &Value::Object(agents_obj))
+            .map_err(|e| format!("Could not save agents.json: {e}"))
+    }
+
+    fn fenced_command_thread_id(
+        &self,
+        cmd_type: &str,
+        command: &Map<String, Value>,
+        client: &ClientContext,
+        selected_thread_id: Option<&str>,
+    ) -> Option<String> {
+        if cmd_type == "send" {
+            if let Some(tid) = command
+                .get("draft")
+                .and_then(|d| d.get("threadId"))
+                .and_then(Value::as_str)
+            {
+                return Some(tid.to_string());
+            }
+            if !client.client_id.is_empty() {
+                return selected_thread_id.map(ToString::to_string);
+            }
+            return self
+                .draft_thread_id
+                .clone()
+                .or_else(|| self.active_thread_id.clone());
+        }
+        if cmd_type == "steer-followup" {
+            if let Some(tid) = command.get("threadId").and_then(Value::as_str) {
+                return Some(tid.to_string());
+            }
+            if let Some(item_id) = command.get("itemId").and_then(Value::as_str) {
+                return self
+                    .followups
+                    .items()
+                    .iter()
+                    .find(|i| i.id == item_id)
+                    .map(|i| i.thread_id.clone());
+            }
+            return None;
+        }
+        command
+            .get("threadId")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+    }
+
+    /// Records the thread this one continues on another machine/provider (`workspace.ts:885-894`).
+    fn set_continued_from_inner(&mut self, thread_id: &str, from: Value) -> Result<(), String> {
+        let Some(idx) = self.threads.iter().position(|t| t.id == thread_id) else {
+            return Err("Unknown thread.".into());
+        };
+        let incoming_tid = from.get("threadId").and_then(Value::as_str);
+        if let Some(existing) = self.threads[idx].extra.get("continuedFrom") {
+            if existing.get("threadId").and_then(Value::as_str) != incoming_tid {
+                return Err("This thread continues another thread.".into());
+            }
+        }
+        let prev_from = self.threads[idx].extra.get("continuedFrom").cloned();
+        let prev_title_source = self.threads[idx].title_source.clone();
+        let prev_titled = self.threads[idx].extra.get("titledFromFirstMessage").cloned();
+        let prev_updated_at = self.threads[idx].updated_at.clone();
+
+        self.threads[idx].extra.insert("continuedFrom".into(), from);
+        if self.threads[idx].title_source.as_deref() != Some("user") {
+            self.threads[idx].title_source = Some("generated".into());
+            self.threads[idx].extra.remove("titledFromFirstMessage");
+        }
+        self.threads[idx].updated_at = now_iso();
+
+        if let Err(err) = self.save_workspace_file() {
+            match prev_from {
+                Some(v) => {
+                    self.threads[idx].extra.insert("continuedFrom".into(), v);
+                }
+                None => {
+                    self.threads[idx].extra.remove("continuedFrom");
+                }
+            }
+            self.threads[idx].title_source = prev_title_source;
+            match prev_titled {
+                Some(v) => {
+                    self.threads[idx]
+                        .extra
+                        .insert("titledFromFirstMessage".into(), v);
+                }
+                None => {
+                    self.threads[idx].extra.remove("titledFromFirstMessage");
+                }
+            }
+            self.threads[idx].updated_at = prev_updated_at;
+            return Err(err);
+        }
+        self.refresh_thread_summary(thread_id);
+        self.shell_dirty = true;
+        self.flush_dirty();
+        Ok(())
+    }
+
+    /// Records a thread that continues this one, newest last (`workspace.ts:907-914`).
+    fn add_continued_in_inner(&mut self, thread_id: &str, link: Value) -> Result<(), String> {
+        let Some(idx) = self.threads.iter().position(|t| t.id == thread_id) else {
+            return Err("Unknown thread.".into());
+        };
+        let link_tid = link.get("threadId").and_then(Value::as_str).map(ToString::to_string);
+        let prev_in = self.threads[idx].extra.get("continuedIn").cloned();
+        let prev_updated_at = self.threads[idx].updated_at.clone();
+
+        let mut list: Vec<Value> = prev_in
+            .as_ref()
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|item| {
+                link_tid.as_deref().is_none_or(|tid| {
+                    item.get("threadId").and_then(Value::as_str) != Some(tid)
+                })
+            })
+            .collect();
+        list.push(link);
+        if list.len() > THREAD_CONTINUED_IN_MAX {
+            let drain_count = list.len() - THREAD_CONTINUED_IN_MAX;
+            list.drain(..drain_count);
+        }
+        self.threads[idx]
+            .extra
+            .insert("continuedIn".into(), Value::Array(list));
+        self.threads[idx].updated_at = now_iso();
+
+        if let Err(err) = self.save_workspace_file() {
+            match prev_in {
+                Some(v) => {
+                    self.threads[idx].extra.insert("continuedIn".into(), v);
+                }
+                None => {
+                    self.threads[idx].extra.remove("continuedIn");
+                }
+            }
+            self.threads[idx].updated_at = prev_updated_at;
+            return Err(err);
+        }
+        self.shell_dirty = true;
+        self.flush_dirty();
+        Ok(())
+    }
+
+    /// Atomically evaluates move eligibility and persists the move fence in one actor turn (#1178).
+    fn hold_thread_for_move_inner(
+        &mut self,
+        thread_id: &str,
+        machine: &str,
+        moving_to: Option<&str>,
+        delegated_open: bool,
+    ) -> HoldThreadOutcome {
+        let Some(thread) = self.threads.iter().find(|t| t.id == thread_id) else {
+            return HoldThreadOutcome::Refused(crate::thread_moves::WORD_GONE.into());
+        };
+        let unresolved = self.pending_thread_work(thread_id)
+            || self
+                .followups
+                .items()
+                .iter()
+                .any(|item| item.thread_id == thread_id);
+        let fenced = moving_to.is_none() && self.move_fences.contains_key(thread_id);
+        let delegated_working = delegated_open
+            || crate::thread_moves::delegated_threads_below(&self.threads, thread_id)
+                .iter()
+                .any(|child| {
+                    self.threads
+                        .iter()
+                        .find(|t| t.id == *child)
+                        .is_some_and(crate::thread_moves::is_thread_turn_running)
+                });
+        let elig = crate::thread_moves::MoveEligibility {
+            delegated_working,
+            background_work: crate::thread_moves::watcher_background_work_count(thread),
+            unresolved,
+            moving_to,
+            fenced,
+        };
+        if let Some(refusal) = crate::thread_moves::thread_move_refusal(thread, &elig) {
+            return HoldThreadOutcome::Refused(refusal);
+        }
+        let words = crate::thread_moves::fence_words(machine);
+        let prev = self.move_fences.insert(thread_id.to_string(), words);
+        if let Err(err) = self.save_agents_file() {
+            match prev {
+                Some(old) => {
+                    self.move_fences.insert(thread_id.to_string(), old);
+                }
+                None => {
+                    self.move_fences.remove(thread_id);
+                }
+            }
+            return HoldThreadOutcome::Error(err);
+        }
+        HoldThreadOutcome::Fenced
+    }
+
+    /// Builds a handover of an ordinary thread (`workspace.ts:661-674`), stripping any prior
+    /// `continuedFrom` handover prefix so a thread moved twice carries only its own words.
+    fn build_thread_handover_inner(
+        &self,
+        thread_id: &str,
+    ) -> Option<crate::thread_starts::BuiltHandover> {
+        let thread = self.threads.iter().find(|t| t.id == thread_id)?;
+        if matches!(thread.kind.as_deref(), Some("watcher" | "watcher-history"))
+            || thread.provider_id.is_empty()
+        {
+            return None;
+        }
+        let history_kept = crate::attachment_previews::history_enabled(&self.data_directory);
+        let store_messages = match self.thread_store.read_messages(thread_id) {
+            Ok(msgs) => Some(msgs),
+            // Fail closed when local history is enabled and SQLite cannot be read (`workspace.ts:668`).
+            Err(_) if history_kept => return None,
+            Err(_) => None,
+        };
+        let raw_messages = match store_messages {
+            Some(ref msgs) if !msgs.is_empty() => msgs.as_slice(),
+            _ => self
+                .details
+                .get(thread_id)
+                .map(|d| d.messages.as_slice())
+                .unwrap_or(&[]),
+        };
+        let wake_ups = self.thread_store.read_wake_ups(thread_id).unwrap_or_default();
+        let tool_records = self
+            .thread_store
+            .activity_count(thread_id)
+            .ok()
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| self.details.get(thread_id).map_or(0, |d| d.activities.len()));
+        let continued_from = thread.extra.get("continuedFrom");
+        let shown: Vec<StoredMessage> = raw_messages
+            .iter()
+            .map(|msg| crate::thread_starts::continued_words_only(msg, continued_from))
+            .collect();
+        Some(crate::thread_starts::build_thread_handover(
+            &thread.id,
+            Some(&thread.title),
+            &thread.provider_id,
+            &shown,
+            &wake_ups,
+            tool_records,
+            history_kept,
+        ))
     }
 }
 
@@ -12352,6 +13197,126 @@ fn allocate_independent_worktree_with_checkout(
     })
 }
 
+/// Allocates a new independent worktree from a branch move's incoming ref (`allocateFromMove` +
+/// `addMovedWorktree` in `src/main/agents/threadWorktrees.ts:877-920`).
+fn allocate_moved_worktree(
+    data_dir: &Path,
+    project_path: &str,
+    incoming_ref: &str,
+) -> Result<AgentThreadWorktree, String> {
+    let Some(moved_name) = crate::bring_back::incoming_ref_branch(Some(incoming_ref)) else {
+        return Err(MOVED_WORKTREE_NOT_MOVED.into());
+    };
+    let cwd = crate::worktree_reclaim::existing_folder(project_path)?;
+    let repo_root = run_git_sync(&cwd, &["rev-parse", "--show-toplevel"])
+        .map(|s| s.trim().to_string())
+        .map_err(|_| "Separate worktrees require a Git repository.".to_string())?;
+    let repo_root_path = crate::worktree_reclaim::realpath(Path::new(&repo_root))
+        .map_err(|_| "Separate worktrees require a Git repository.".to_string())?;
+    let repo_root_str = repo_root_path.to_string_lossy().into_owned();
+    run_git_sync(&repo_root_str, &["check-ref-format", incoming_ref])
+        .map_err(|_| MOVED_WORKTREE_NOT_MOVED.to_string())?;
+    let commit_spec = format!("{incoming_ref}^{{commit}}");
+    let base_commit = run_git_sync(&repo_root_str, &["rev-parse", "--verify", &commit_spec])
+        .map(|s| s.trim().to_string())
+        .map_err(|_| MOVED_WORKTREE_GONE.to_string())?;
+    let project_rel = crate::worktree_reclaim::relative_inside(&repo_root_path, Path::new(&cwd))
+        .ok_or_else(|| MOVED_WORKTREE_NO_SUBDIRECTORY.to_string())?;
+    if !project_rel.is_empty() {
+        let tree_spec = format!("{base_commit}:{project_rel}");
+        let kind = run_git_sync(&repo_root_str, &["cat-file", "-t", &tree_spec])
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        if kind != "tree" {
+            return Err(MOVED_WORKTREE_NO_SUBDIRECTORY.into());
+        }
+    }
+    let real_data = crate::worktree_reclaim::realpath(data_dir)
+        .map_err(|_| "Could not create thread-worktrees folder.".to_string())?;
+    let worktrees_root = real_data.join(crate::worktree_reclaim::THREAD_WORKTREE_FOLDER);
+    std::fs::create_dir_all(&worktrees_root)
+        .map_err(|_| "Could not create thread-worktrees folder.".to_string())?;
+    let token = Uuid::new_v4().to_string();
+    let wt_path = worktrees_root.join(&token);
+    let wt_str = wt_path.to_string_lossy().into_owned();
+
+    // Serialize moved-branch picks per repository (`addMovedWorktree` in `threadWorktrees.ts:910`)
+    // so concurrent moved starts in the same repository take distinct `<name>-<n>` branches.
+    static MOVED_BRANCH_LOCKS: std::sync::LazyLock<
+        std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<()>>>>,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+    let repo_key = if cfg!(windows) {
+        repo_root_str.to_lowercase()
+    } else {
+        repo_root_str.clone()
+    };
+    let repo_lock = {
+        let mut map = MOVED_BRANCH_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(repo_key)
+                .or_insert_with(|| Arc::new(std::sync::Mutex::new(()))),
+        )
+    };
+    let _repo_guard = repo_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    let pick_free_branch = |repo: &str, name: &str, tok: &str| -> String {
+        for n in 1..=99usize {
+            let candidate = if n == 1 {
+                name.to_string()
+            } else {
+                format!("{name}-{n}")
+            };
+            let ref_check = format!("refs/heads/{candidate}");
+            if run_git_sync(repo, &["rev-parse", "--verify", "--quiet", &ref_check]).is_err() {
+                return candidate;
+            }
+        }
+        format!("sotto/{}", &tok[..8])
+    };
+
+    let mut chosen_branch = String::new();
+    for attempt in 1..=3usize {
+        let candidate = pick_free_branch(&repo_root_str, moved_name, &token);
+        match run_git_sync(
+            &repo_root_str,
+            &["worktree", "add", "-b", &candidate, "--", &wt_str, &base_commit],
+        ) {
+            Ok(_) => {
+                chosen_branch = candidate;
+                break;
+            }
+            Err(err) => {
+                let ref_check = format!("refs/heads/{candidate}");
+                let taken = err.contains("already exists")
+                    && run_git_sync(&repo_root_str, &["rev-parse", "--verify", "--quiet", &ref_check]).is_ok();
+                if !taken || attempt >= 3 {
+                    return Err("Could not create separate Git worktree.".into());
+                }
+            }
+        }
+    }
+
+    let mut extra = Map::new();
+    extra.insert("incomingRef".into(), Value::String(incoming_ref.to_string()));
+    extra.insert("baseCommit".into(), Value::String(base_commit));
+    extra.insert("projectRelativePath".into(), Value::String(project_rel));
+    Ok(AgentThreadWorktree {
+        extra,
+        mode: "independent".into(),
+        status: "ready".into(),
+        path: Some(wt_str),
+        repository_root: Some(repo_root_str),
+        branch: Some(chosen_branch),
+        base_branch: None,
+        start_from_origin: None,
+        existing_worktree_path: None,
+        reused: Some(false),
+        temporary_branch: Some(false),
+        error: None,
+        git: None,
+    })
+}
+
 fn run_git_sync(folder: &str, args: &[&str]) -> Result<String, String> {
     let opts = crate::cli_lookup::CliLookupOptions::from_process_env();
     let mut cmd = match crate::cli_lookup::resolve_tool_cli("git", &opts) {
@@ -12362,7 +13327,11 @@ fn run_git_sync(folder: &str, args: &[&str]) -> Result<String, String> {
         }
         None => Command::new("git"),
     };
-    cmd.args(args).current_dir(folder);
+    cmd.args(args)
+        .current_dir(folder)
+        .env("LC_ALL", "C")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

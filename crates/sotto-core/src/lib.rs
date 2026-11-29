@@ -52,6 +52,7 @@ pub mod thread_clearing;
 pub mod thread_lifecycle;
 pub mod thread_drafts;
 pub mod thread_media;
+pub mod thread_moves;
 pub mod thread_snoozes;
 pub mod thread_starts;
 #[cfg(test)]
