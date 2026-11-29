@@ -33,11 +33,16 @@ const safeEnvironment = new Set(['path', 'pathext', 'systemroot', 'windir', 'tem
 export function devinEnvironment(environment: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   return Object.fromEntries(Object.entries(environment).filter(([key]) => safeEnvironment.has(key.toLowerCase())))
 }
-/** Where Devin's CLI is: the shared CLI lookup (ADR-0036), then inside the Devin app. The lookup never reads native credentials. */
+/**
+ * Where Devin's CLI is: the shared CLI lookup (ADR-0036); then on Windows the folder Devin's installer copies its program
+ * to, `%LOCALAPPDATA%\devin\cli\bin`, and the older `devin\bin` it leaves in place; then inside the Devin app. The lookup
+ * never reads native credentials.
+ */
 export async function findDevinExecutable(environment: NodeJS.ProcessEnv = process.env, lookup: Omit<CliLookupOptions, 'environment'> = {}): Promise<string | undefined> {
   const app = join('resources', 'app', 'extensions', 'windsurf', 'devin', 'bin')
+  const local = environment.LOCALAPPDATA && isAbsolute(environment.LOCALAPPDATA) ? environment.LOCALAPPDATA : undefined
   const last = (lookup.platform ?? process.platform) === 'win32'
-    ? environment.LOCALAPPDATA && isAbsolute(environment.LOCALAPPDATA) ? [join(environment.LOCALAPPDATA, 'Programs', 'Devin', app)] : []
+    ? local ? [join(local, 'devin', 'cli', 'bin'), join(local, 'devin', 'bin'), join(local, 'Programs', 'Devin', app)] : []
     : ['/Applications/Devin.app/Contents/Resources/app/extensions/windsurf/devin/bin', join(lookup.home ?? homedir(), 'Applications/Devin.app/Contents/Resources/app/extensions/windsurf/devin/bin')]
   return findCli({ name: 'devin', last }, { ...lookup, environment })
 }

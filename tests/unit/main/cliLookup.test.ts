@@ -177,6 +177,11 @@ describe('the CLI lookup', () => {
     expect(await find('codex', linux({ PATH: join(root, 'tools') }))).toBe(vendored)
   })
 
+  it('finds the Codex OpenAI\'s standalone installer keeps, when neither PATH nor ~/.local/bin leads to it', async () => {
+    const release = await native(join(home, '.codex', 'packages', 'standalone', 'current', 'bin', 'codex'))
+    expect(await find('codex', linux())).toBe(release)
+  })
+
   it('finds Grok Build in its own ~/.grok/bin before PATH', async () => {
     await native(join(root, 'on-path', 'grok'))
     const own = await native(join(home, '.grok', 'bin', 'grok'))
@@ -206,6 +211,21 @@ describe('the CLI lookup on Windows', () => {
     expect(await findClaudeExecutable(options.environment, undefined, { home, platform: 'win32' })).toBe(claude)
     expect(await findGrokExecutable(options.environment, { home, platform: 'win32' })).toBe(grok)
     expect(await findDevinExecutable(options.environment, { home, platform: 'win32' })).toBe(devin)
+  })
+
+  it('finds the Codex OpenAI\'s standalone installer puts in %LOCALAPPDATA%\\Programs\\OpenAI\\Codex\\bin, off PATH', async () => {
+    const local = join(root, 'AppData', 'Local')
+    const codex = await file(join(local, 'Programs', 'OpenAI', 'Codex', 'bin', 'codex.exe'), MZ)
+    expect(await findCodexExecutable(windows({ LOCALAPPDATA: local }))).toBe(codex)
+  })
+
+  it('finds the Devin its installer copies to %LOCALAPPDATA%\\devin\\cli\\bin, or the older devin\\bin, off PATH', async () => {
+    const local = join(root, 'AppData', 'Local')
+    // Devin's installer moved its folder and takes the old one off PATH, but leaves the old program where it was.
+    const older = await file(join(local, 'devin', 'bin', 'devin.exe'), MZ)
+    expect(await findDevinExecutable({ PATH: empty, LOCALAPPDATA: local }, { home, platform: 'win32' })).toBe(older)
+    const devin = await file(join(local, 'devin', 'cli', 'bin', 'devin.exe'), MZ)
+    expect(await findDevinExecutable({ PATH: empty, LOCALAPPDATA: local }, { home, platform: 'win32' })).toBe(devin)
   })
 
   it('never looks for the Codex npm package above a PATH folder', async () => {
