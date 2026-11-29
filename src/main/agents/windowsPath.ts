@@ -1,4 +1,6 @@
 import { spawn } from 'node:child_process'
+import { mkdtemp, open, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { isAbsolute, join, win32 } from 'node:path'
 
 /**
@@ -9,7 +11,14 @@ import { isAbsolute, join, win32 } from 'node:path'
  */
 
 const REGISTRY_TIMEOUT_MS = 5_000
-const REGISTRY_MAX_BYTES = 64 * 1024
+/** How long after asking `reg.exe` to stop the reading gives up on it anyway. */
+const REGISTRY_STOP_MS = 1_000
+/**
+ * The most of one key's export that is read. An export is UTF-16 and writes each byte of an expandable value as two hex
+ * digits and a comma, about thirteen bytes for each letter, so this holds a PATH of Windows' full 32,767 letters and the
+ * key's other values beside it.
+ */
+const EXPORT_MAX_BYTES = 1024 * 1024
 /** How long one reading answers for: long enough for one connect, short enough that the next sees a new install. */
 const REGISTRY_FRESH_MS = 15_000
 const ENVIRONMENT_KEYS = ['HKCU\\Environment', 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment']
@@ -37,10 +46,11 @@ function expandWindows(value: string, lookup: (name: string) => string | undefin
 
 /**
  * The folders on the account's PATH and the machine's, as the registry holds them now. A variable such as `PNPM_HOME`
- * that an installer set since Sotto started is in the registry too. Read with `reg.exe` and no shell, five seconds and
- * 64 KiB at most for each, and shared by lookups within fifteen seconds of each other. `reg.exe` writes in the console's
- * code page, so a folder written into PATH with letters outside it is missed; one named through a variable such as
- * `%USERPROFILE%`, the usual way, is expanded and found.
+ * that an installer set since Sotto started is in the registry too. Each key is exported with `reg.exe` and no shell
+ * to a file in a folder of Sotto's own, five seconds and 1 MiB at most for each, and the folder is removed once it is
+ * read. An export is UTF-16, so a folder is read exactly whatever letters its name holds; `reg query` writes in the
+ * console's code page, which has no letter for most of them. A reading is shared by lookups within fifteen seconds
+ * of each other.
  *
  * The registry is this computer's, so it is read for Sotto's own environment and no other: its variables expand what
  * it holds, and the one reading kept is the one every lookup over that environment shares. A lookup over an
@@ -50,54 +60,95 @@ export function windowsPath(): Promise<readonly string[]> {
   if (process.platform !== 'win32') return Promise.resolve([])
   const now = Date.now()
   if (registryReading && now - registryReading.at < REGISTRY_FRESH_MS) return registryReading.folders
-  const environment = process.env
-  const root = absolute(variable(environment, 'SystemRoot')) ?? absolute(variable(environment, 'windir'))
-  const folders = root ? Promise.all(ENVIRONMENT_KEYS.map(key => readRegistryKey(join(root, 'System32', 'reg.exe'), key)))
-    .then(values => parseRegistryPath(values.filter((value): value is string => value !== undefined), environment)) : Promise.resolve([])
+  const folders = readWindowsPath(process.env).catch(() => [] as readonly string[])
   registryReading = { at: now, folders }
   return folders
 }
-/** The string values of one `reg query` answer, by name in lower case. */
-function registryValues(answer: string): Map<string, string> {
-  const values = new Map<string, string>()
-  for (const line of answer.split(/\r?\n/u)) {
-    const match = /^\s+(\S.*?)\s+REG_(?:EXPAND_)?SZ(?:\s+(.*?))?\s*$/u.exec(line)
-    if (match) values.set(match[1]!.toLowerCase(), match[2] ?? '')
+async function readWindowsPath(environment: NodeJS.ProcessEnv): Promise<readonly string[]> {
+  const root = absolute(variable(environment, 'SystemRoot')) ?? absolute(variable(environment, 'windir'))
+  if (!root) return []
+  const reg = join(root, 'System32', 'reg.exe')
+  const folder = await mkdtemp(join(tmpdir(), 'sotto-path-'))
+  try {
+    const keys = await Promise.all(ENVIRONMENT_KEYS.map((key, index) => exportKey(reg, key, join(folder, `${index}.reg`))))
+    return parseRegistryPath(keys.filter((values): values is Map<string, string> => values !== undefined), environment)
+  } finally {
+    await rm(folder, { recursive: true, force: true, maxRetries: 3 }).catch(() => undefined)
   }
-  return values
 }
+
 /**
- * The PATH folders in `reg query` answers for the account's environment key and then the machine's, each folder's
- * `%VAR%` expanded from the registry's variables (the account's over the machine's) before Sotto's own, which is how a
- * new process would see them. A network folder is dropped: opening one can sign in to the server it names. Exported for
- * its test.
+ * The PATH folders in the account's environment key and then the machine's, each folder's `%VAR%` expanded from the
+ * registry's variables (the account's over the machine's) before Sotto's own, which is how a new process would see
+ * them. A network folder is dropped: opening one can sign in to the server it names.
  */
-export function parseRegistryPath(answers: readonly string[], environment: NodeJS.ProcessEnv): string[] {
-  const keys = answers.map(registryValues)
+function parseRegistryPath(keys: readonly ReadonlyMap<string, string>[], environment: NodeJS.ProcessEnv): string[] {
   const variables = new Map(Object.entries(environment).map(([name, value]) => [name.toLowerCase(), value]))
   for (const values of [...keys].reverse()) for (const [name, value] of values) if (name !== 'path') variables.set(name, value)
   const lookup = (name: string): string | undefined => variables.get(name.toLowerCase())
   return keys.flatMap(values => (values.get('path') ?? '').split(';').map(entry => expandWindows(entry.trim().replace(/^"|"$/gu, ''), lookup))
     .filter((entry): entry is string => Boolean(entry) && win32.isAbsolute(entry!) && !/^[\\/]{2}/u.test(entry!)))
 }
-function readRegistryKey(reg: string, key: string): Promise<string | undefined> {
+
+/** One key's string values as `reg export` writes them, by name in lower case, or undefined when it could not. */
+function exportKey(reg: string, key: string, file: string): Promise<Map<string, string> | undefined> {
   return new Promise(resolve => {
     let child: ReturnType<typeof spawn>
     try {
-      child = spawn(reg, ['query', key], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, shell: false })
+      child = spawn(reg, ['export', key, file, '/y'], { stdio: 'ignore', windowsHide: true, shell: false })
     } catch { resolve(undefined); return }
-    let output = ''
     let settled = false
-    const finish = (value: string | undefined): void => { if (!settled) { settled = true; clearTimeout(timer); resolve(value) } }
-    const timer = setTimeout(() => { child.kill(); finish(undefined) }, REGISTRY_TIMEOUT_MS)
-    child.stdout?.on('data', (chunk: Buffer) => {
-      output += chunk.toString('utf8')
-      if (output.length > REGISTRY_MAX_BYTES) { child.kill(); finish(undefined) }
-    })
-    child.once('error', () => finish(undefined))
-    child.once('close', code => finish(code === 0 ? output : undefined))
+    const finish = (code: number | null): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer); clearTimeout(giveUp)
+      resolve(code === 0 ? readExport(file) : undefined)
+    }
+    // Asked to stop, `reg.exe` is waited for a moment longer, so its file is closed before its folder is removed.
+    const timer = setTimeout(() => child.kill(), REGISTRY_TIMEOUT_MS)
+    const giveUp = setTimeout(() => finish(null), REGISTRY_TIMEOUT_MS + REGISTRY_STOP_MS)
+    child.once('error', () => finish(null))
+    child.once('close', code => finish(code))
   })
 }
+/** The values in an export file, when it is the size and the UTF-16 an export is. */
+async function readExport(file: string): Promise<Map<string, string> | undefined> {
+  try {
+    const handle = await open(file, 'r')
+    try {
+      const { size } = await handle.stat()
+      if (size > EXPORT_MAX_BYTES) return undefined
+      const bytes = Buffer.alloc(size)
+      const { bytesRead } = await handle.read(bytes, 0, size, 0)
+      if (bytesRead < 2 || bytes[0] !== 0xff || bytes[1] !== 0xfe) return undefined
+      return registryExportValues(bytes.subarray(2, bytesRead).toString('utf16le'))
+    } finally { await handle.close() }
+  } catch { return undefined }
+}
+/**
+ * The string values of the first key in a `.reg` export, by name in lower case: `"Name"="text"` with `\\` and `\"`
+ * for a backslash and a quote, or `"Name"=hex(2):43,00,…` for an expandable string, UTF-16 bytes that may run on over
+ * lines ending in `\`. The key's subkeys follow it, and their values are not the key's.
+ */
+function registryExportValues(text: string): Map<string, string> {
+  const values = new Map<string, string>()
+  let section = 0
+  for (const line of text.replace(/\\\r?\n[ \t]*/gu, '').split(/\r?\n/u)) {
+    if (line.startsWith('[')) { section += 1; continue }
+    if (section !== 1) continue
+    const entry = /^"((?:[^"\\]|\\.)*)"=(.*)$/u.exec(line)
+    if (!entry) continue
+    const data = entry[2]!
+    const quoted = /^"((?:[^"\\]|\\.)*)"$/u.exec(data)?.[1]
+    const bytes = /^hex\([12]\):([0-9a-f]{2}(?:,[0-9a-f]{2})*)?$/iu.exec(data)
+    const value = quoted !== undefined ? unescapeExport(quoted)
+      : bytes ? Buffer.from((bytes[1] ?? '').split(',').filter(Boolean).map(byte => Number.parseInt(byte, 16))).toString('utf16le').split('\0')[0]
+        : undefined
+    if (value !== undefined) values.set(unescapeExport(entry[1]!).toLowerCase(), value)
+  }
+  return values
+}
+const unescapeExport = (value: string): string => value.replace(/\\(.)/gu, '$1')
 
 /** Forgets the last reading of Windows' PATH, so a test starts clean. */
 export function resetWindowsPath(): void { registryReading = undefined }

@@ -51,9 +51,10 @@ function fakeReg(args: string[]): EventEmitter {
     kill: () => { setImmediate(() => { child.signalCode = 'SIGTERM'; child.emit('exit', null, 'SIGTERM'); child.emit('close', null, 'SIGTERM') }); return true },
   })
   const exit = (): void => { child.exitCode = 0; child.emit('exit', 0, null); child.emit('close', 0, null) }
+  const [verb, key, file] = args
+  if (verb === 'export' && file) registry.exports.push(file)
   if (registry.mode === 'hang') return child
   setImmediate(async () => {
-    const [verb, key, file] = args
     const values = valuesOf(key!)
     if (verb === 'query') {
       const lines = values.map(({ name, type, value }) => `    ${name}    ${type}    ${value}`)
@@ -62,7 +63,6 @@ function fakeReg(args: string[]): EventEmitter {
       return
     }
     if (verb === 'export' && file) {
-      registry.exports.push(file)
       const lines = values.map(({ name, type, value }) => `${quoted(name)}=${type === 'REG_SZ' ? quoted(value) : hex(value)}`)
       // A subkey follows its key, and its values are not the key's.
       const text = `Windows Registry Editor Version 5.00\r\n\r\n[${fullKey(key!)}]\r\n${lines.join('\r\n')}\r\n\r\n[${fullKey(key!)}\\Sub]\r\n"Path"="C:\\\\Subkey"\r\n\r\n`
@@ -104,5 +104,52 @@ describe('Windows\' own PATH', () => {
     expect(registry.calls).toEqual([])
     // ...and the next lookup over Sotto's own reads the registry as it is, expanded with Sotto's own variables.
     expect(await windowsPath()).toEqual(['C:\\Users\\me\\bin'])
+  })
+
+  it('reads each folder exactly, whatever letters its name holds', async () => {
+    // Devin's and Codex's installers write their folder itself into the account's PATH, not through %USERPROFILE%, so
+    // an account named in letters the console's code page lacks, or has only as one byte, names its folders that way.
+    const folders = ['C:\\Users\\José\\AppData\\Local\\devin\\cli\\bin', 'C:\\Users\\Łukasz\\.local\\bin', 'C:\\Users\\李\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin']
+    registry.user = [sz('Path', folders.join(';'))]
+    expect(await windowsPath()).toEqual(folders)
+  })
+
+  it('expands each folder\'s variables and drops what it cannot', async () => {
+    vi.stubEnv('APPDATA', 'C:\\Users\\me\\AppData\\Roaming')
+    registry.user = [expand('Path', '%USERPROFILE%\\.opencode\\bin;%APPDATA%\\npm;;%NOT_SET%\\bin;\\\\server\\share\\bin;"C:\\Quoted Folder"')]
+    registry.machine = [sz('Path', 'C:\\Windows\\system32;relative\\folder')]
+    expect(await windowsPath()).toEqual(['C:\\Users\\me\\.opencode\\bin', 'C:\\Users\\me\\AppData\\Roaming\\npm', 'C:\\Quoted Folder', 'C:\\Windows\\system32'])
+  })
+
+  it('expands with the variables the registry holds now, which an installer may have set since Sotto started', async () => {
+    // Sotto started before PNPM_HOME was set, and with an older TOOLS.
+    vi.stubEnv('LOCALAPPDATA', 'C:\\Users\\me\\AppData\\Local'); vi.stubEnv('TOOLS', 'C:\\Old Tools')
+    registry.user = [expand('PNPM_HOME', '%LOCALAPPDATA%\\pnpm'), sz('TOOLS', 'D:\\New Tools'), expand('Path', '%PNPM_HOME%;%TOOLS%\\bin')]
+    registry.machine = [sz('TOOLS', 'C:\\Machine Tools'), expand('Path', '%TOOLS%\\sbin')]
+    expect(await windowsPath()).toEqual(['C:\\Users\\me\\AppData\\Local\\pnpm', 'D:\\New Tools\\bin', 'D:\\New Tools\\sbin'])
+  })
+
+  it('reads each key from a file of its own that is gone once read, and only the key itself, not its subkeys', async () => {
+    registry.user = [sz('Path', 'C:\\Users\\me\\bin'), sz('Quoted "name" \\ value', 'x')]
+    expect(await windowsPath()).toEqual(['C:\\Users\\me\\bin'])
+    expect(registry.calls.map(([verb, key, , overwrite]) => `${verb} ${key} ${overwrite}`).sort()).toEqual([
+      'export HKCU\\Environment /y', 'export HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment /y',
+    ])
+    expect(new Set(registry.exports.map(file => dirname(file))).size).toBe(1)
+    for (const file of registry.exports) expect(existsSync(dirname(file)), file).toBe(false)
+  })
+
+  it('gives up on a key reg.exe does not answer for in five seconds, or answers for with more than an environment holds', async () => {
+    registry.mode = 'huge'
+    registry.user = [sz('Path', 'C:\\Users\\me\\bin')]
+    expect(await windowsPath()).toEqual([])
+    resetWindowsPath()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    registry.mode = 'hang'
+    const reading = windowsPath()
+    await vi.waitFor(() => expect(registry.calls).toHaveLength(4))
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(await reading).toEqual([])
+    for (const file of registry.exports) expect(existsSync(dirname(file)), file).toBe(false)
   })
 })
