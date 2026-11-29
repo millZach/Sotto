@@ -5,6 +5,7 @@ import { delimiter, dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { compareCursorVersions, cursorEnvironment, cursorProgramOf, cursorPublishedVersion, findCursorProgram, newestCursorVersion, parseCursorVersion,
   writeCursorConfig, CURSOR_CLI_VERSION } from '../../../src/main/agents/cursorRpc'
+import { resetCliLookup, withCliPath } from '../../../src/main/agents/cliLookup'
 
 const folders: string[] = []
 afterEach(async () => { for (const folder of folders.splice(0)) await rm(folder, { recursive: true, force: true }) })
@@ -107,6 +108,30 @@ describe('Finding Cursor', () => {
     const stray = join(home, 'stray')
     await program(join(stray, 'cursor-agent'), '#!/usr/bin/env bash\n')
     expect(await findCursorProgram({ ...environment, PATH: stray, HOMEBREW_PREFIX: join(home, 'no-brew') }, lookup)).toBeUndefined()
+  })
+
+  it('gives a Cursor found off PATH through a link the PATH its folder needs, under the path it is started by', async () => {
+    resetCliLookup()
+    const home = await folder()
+    const lookup = { home, platform: 'darwin' as const, loginShellPath: async () => undefined }
+    // Every macOS and Linux install of Cursor is a link to its program folder. A folder link stands for a file link here,
+    // which this account may not make on Windows.
+    const dist = join(home, 'Caskroom', 'cursor-cli', '2026.11.22-e9042b2', 'dist-package')
+    await mkdir(dist, { recursive: true })
+    await writeFile(join(dist, 'cursor-agent'), '#!/usr/bin/env bash\n'); await chmod(join(dist, 'cursor-agent'), 0o755)
+    await writeFile(join(dist, 'node'), Buffer.from([0xcf, 0xfa, 0xed, 0xfe])); await chmod(join(dist, 'node'), 0o755)
+    await writeFile(join(dist, 'index.js'), '')
+    const prefix = join(home, 'homebrew')
+    await mkdir(prefix, { recursive: true })
+    await symlink(dist, join(prefix, 'bin'), 'junction')
+    const empty = join(home, 'empty')
+    const program = await findCursorProgram({ PATH: empty, HOMEBREW_PREFIX: prefix, MISE_DATA_DIR: join(home, 'no-mise') }, lookup)
+    expect(program).toEqual({ executable: await realpath(join(dist, 'cursor-agent')), args: [] })
+    // The process Cursor's adapter starts by that path gets its folder ahead of the PATH it was given.
+    const path = withCliPath({ PATH: empty }, program!.executable).PATH!.split(delimiter)
+    expect(path[0]).toBe(dirname(program!.executable))
+    expect(path).toContain(empty)
+    resetCliLookup()
   })
 })
 
