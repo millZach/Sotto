@@ -1,7 +1,7 @@
 // @vitest-environment node
 // #2482: the user's choice on a card Watcher asked while it worked on their request opens a request for the one turn that
-// answer's news starts, so Watcher can act on it without the user sending again. #2483: a start under it, and under a
-// follow-up message after a request that did nothing, keeps the model the user named in that earlier message.
+// answer's news starts, so Watcher can act on it without the user sending again. A start under it, or under any later
+// message, goes on the model Watcher names (#2483; not held to the role since November 29, 2026).
 import { randomUUID } from 'node:crypto'
 import { afterEach, expect, it, vi } from 'vitest'
 import { WatcherService } from '../../src/main/agents/watcher'
@@ -131,14 +131,16 @@ it('sends the answer back to the request it was asked under while that request i
   expect(await f.start(asked, f.other.id)).toMatchObject({ status: 'ok', effectiveChoices: { modelId: f.other.id } })
 })
 
-it('keeps the model a request named for a follow-up “go” while no thread was started under it, and not after (#2483)', async () => {
+it('starts on the model Watcher names under a follow-up “go”, and under a later message after a thread started', async () => {
   const f = await fixture()
   const first = await f.send('Start the Synthetic project, run by the Synthetic other model.')
   await f.closes(first)
   const go = await f.send('go')
   expect(await f.start(go, f.other.id)).toMatchObject({ status: 'ok', effectiveChoices: { modelId: f.other.id } })
   await f.endTurn()
-  // That request started a thread, so a later message carries its words no further.
+  // Messages in between no longer send a named model back to the role's (Zach, November 29, 2026).
   const next = await f.send('Start another one')
-  expect(await f.start(next, f.other.id)).toMatchObject({ status: 'ok', effectiveChoices: { modelId: f.base.id } })
+  expect(await f.start(next, f.other.id)).toMatchObject({ status: 'ok', effectiveChoices: { modelId: f.other.id } })
+  // A start that names no model still starts on the role's.
+  expect(await f.start(next)).toMatchObject({ status: 'ok', effectiveChoices: { modelId: f.base.id } })
 })
