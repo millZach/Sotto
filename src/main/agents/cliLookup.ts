@@ -103,6 +103,14 @@ const sameFolder = (windows: boolean) => {
   return (a: string, b: string): boolean => key(a) === key(b)
 }
 const absolute = (value: string | undefined): string | undefined => value && isAbsolute(value) ? value : undefined
+/**
+ * The absolute folder a variable names, by its name in any case. Windows matches variable names that way and so does
+ * process.env there, but an environment built as a plain object keeps the spelling it came with (`LocalAppData`).
+ */
+export function environmentFolder(environment: NodeJS.ProcessEnv, name: string): string | undefined {
+  const value = environment[name] ?? Object.entries(environment).find(([key]) => key.toLowerCase() === name.toLowerCase())?.[1]
+  return absolute(value)
+}
 
 async function list(directory: string): Promise<string[]> {
   try { return (await readdir(directory, { withFileTypes: true })).filter(entry => entry.isDirectory() || entry.isSymbolicLink()).map(entry => entry.name) }
@@ -145,7 +153,7 @@ export function miseDataFolder(environment: NodeJS.ProcessEnv, home: string, win
   const own = absolute(environment.MISE_DATA_DIR)
   if (own) return own
   if (!windows) return join(absolute(environment.XDG_DATA_HOME) ?? join(home, '.local', 'share'), 'mise')
-  const local = absolute(environment.LOCALAPPDATA)
+  const local = environmentFolder(environment, 'LOCALAPPDATA')
   return local ? join(local, 'mise') : undefined
 }
 
@@ -199,7 +207,7 @@ async function managerFolders(name: string, environment: NodeJS.ProcessEnv, home
  * (`%NVM_SYMLINK%`) and its versions newest first (`%NVM_HOME%`).
  */
 async function windowsNodeFolders(environment: NodeJS.ProcessEnv): Promise<string[]> {
-  const variable = (name: string): string | undefined => absolute(Object.entries(environment).find(([key]) => key.toLowerCase() === name.toLowerCase())?.[1])
+  const variable = (name: string): string | undefined => environmentFolder(environment, name)
   const folders: string[] = []
   const appData = variable('APPDATA')
   const fnm = variable('FNM_DIR') ?? (appData ? join(appData, 'fnm') : undefined)
@@ -216,7 +224,8 @@ async function windowsNodeFolders(environment: NodeJS.ProcessEnv): Promise<strin
 async function npmFolders(environment: NodeJS.ProcessEnv, home: string, windows: boolean): Promise<string[]> {
   const prefixes = await npmPrefixes(environment, home)
   // npm puts a global command in the prefix itself on Windows and in its `bin` elsewhere.
-  if (windows) return [...prefixes, ...(absolute(environment.APPDATA) ? [join(environment.APPDATA!, 'npm')] : [])]
+  const appData = windows ? environmentFolder(environment, 'APPDATA') : undefined
+  if (windows) return [...prefixes, ...(appData ? [join(appData, 'npm')] : [])]
   return [...prefixes.map(prefix => join(prefix, 'bin')), join(home, '.npm-global', 'bin'), join(home, '.local', 'share', 'npm', 'bin')]
 }
 

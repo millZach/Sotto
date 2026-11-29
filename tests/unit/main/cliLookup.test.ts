@@ -9,6 +9,7 @@ import { findExecutable as findCodexExecutable } from '../../../src/main/agents/
 import { findGrokExecutable } from '../../../src/main/agents/grokRpc'
 import { findDevinExecutable } from '../../../src/main/agents/devinRpc'
 import { findAntigravityExecutable } from '../../../src/main/agents/antigravityLookup'
+import { findCursorProgram } from '../../../src/main/agents/cursorRpc'
 import { byHandFor, detectClientInstall } from '../../../src/main/agents/providerClients'
 import type { ProviderId } from '../../../src/shared/agents'
 
@@ -227,6 +228,24 @@ describe('the CLI lookup on Windows', () => {
     expect(await findDevinExecutable({ PATH: empty, LOCALAPPDATA: local }, { home, platform: 'win32' })).toBe(older)
     const devin = await file(join(local, 'devin', 'cli', 'bin', 'devin.exe'), MZ)
     expect(await findDevinExecutable({ PATH: empty, LOCALAPPDATA: local }, { home, platform: 'win32' })).toBe(devin)
+  })
+
+  it('reads Windows\' folder variables in any case, as Windows does, from an environment given as a plain object', async () => {
+    // process.env matches LOCALAPPDATA in any case on Windows; an object built from another source keeps its spelling.
+    const local = join(root, 'AppData', 'Local'), appData = join(root, 'AppData', 'Roaming')
+    const devin = await file(join(local, 'devin', 'cli', 'bin', 'devin.exe'), MZ)
+    expect(await findDevinExecutable({ PATH: empty, LocalAppData: local }, { home, platform: 'win32' })).toBe(devin)
+    const agy = await file(join(local, 'agy', 'bin', 'agy.exe'), MZ)
+    expect(await findAntigravityExecutable({ PATH: empty, LocalAppData: local }, { home, platform: 'win32' })).toBe(agy)
+    const cursor = join(local, 'cursor-agent', 'versions', '2026.10.22-27dcf5f')
+    await file(join(cursor, 'node.exe'), MZ); await file(join(cursor, 'index.js'), '')
+    expect(await findCursorProgram({ PATH: empty, LocalAppData: local }, { home, platform: 'win32' })).toEqual({ executable: join(cursor, 'node.exe'), args: [join(cursor, 'index.js')] })
+    // mise's installs under %LOCALAPPDATA%\mise, and npm's prefix %APPDATA%\npm.
+    const mise = await file(join(local, 'mise', 'installs', 'claude', 'latest', 'claude.exe'), MZ)
+    expect(await findClaudeExecutable({ PATH: empty, LocalAppData: local }, undefined, { home, platform: 'win32' })).toBe(mise)
+    resetCliLookup()
+    const npm = await npmClaude(join(appData, 'npm'))
+    expect(await findClaudeExecutable({ PATH: empty, AppData: appData }, undefined, { home, platform: 'win32' })).toBe(npm)
   })
 
   it('knows a PATH folder however it is spelled, with forward slashes or a trailing one, as Git Bash and MSYS2 write them', async () => {

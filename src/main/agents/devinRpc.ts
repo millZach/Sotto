@@ -1,9 +1,9 @@
 import { stderrRateExceeded } from './stderrRate'
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { homedir } from 'node:os'
-import { isAbsolute, join } from 'node:path'
+import { join } from 'node:path'
 import { z } from 'zod'
-import { findCli, withCliPath, type CliLookupOptions } from './cliLookup'
+import { environmentFolder, findCli, withCliPath, type CliLookupOptions } from './cliLookup'
 
 /**
  * Devin's floor: the oldest client Sotto connects (ADR-0042), and what a host's tile says an update needs
@@ -40,7 +40,7 @@ export function devinEnvironment(environment: NodeJS.ProcessEnv = process.env): 
  */
 export async function findDevinExecutable(environment: NodeJS.ProcessEnv = process.env, lookup: Omit<CliLookupOptions, 'environment'> = {}): Promise<string | undefined> {
   const app = join('resources', 'app', 'extensions', 'windsurf', 'devin', 'bin')
-  const local = environment.LOCALAPPDATA && isAbsolute(environment.LOCALAPPDATA) ? environment.LOCALAPPDATA : undefined
+  const local = environmentFolder(environment, 'LOCALAPPDATA')
   const last = (lookup.platform ?? process.platform) === 'win32'
     ? local ? [join(local, 'devin', 'cli', 'bin'), join(local, 'devin', 'bin'), join(local, 'Programs', 'Devin', app)] : []
     : ['/Applications/Devin.app/Contents/Resources/app/extensions/windsurf/devin/bin', join(lookup.home ?? homedir(), 'Applications/Devin.app/Contents/Resources/app/extensions/windsurf/devin/bin')]

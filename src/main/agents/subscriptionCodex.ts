@@ -7,7 +7,7 @@ import { z } from 'zod'
 
 import { orderReasoningEfforts } from '../../shared/reasoningEfforts'
 import type { SubscriptionAccount, SubscriptionClient } from './subscriptionTypes'
-import { findCli, isDispatcher, withCliPath, type CliLookupOptions } from './cliLookup'
+import { environmentFolder, findCli, isDispatcher, withCliPath, type CliLookupOptions } from './cliLookup'
 import { launchProviderProcess, type InteractiveProcess } from './git/gitLauncher'
 
 const UNAVAILABLE = 'Codex subscription request failed. Check Codex sign-in, model access and usage limits, then retry.'
@@ -67,7 +67,7 @@ export async function findExecutable(lookup: CliLookupOptions = {}): Promise<str
     : `${architecture === 'arm64' ? 'aarch64' : 'x86_64'}-${platform === 'darwin' ? 'apple-darwin' : 'unknown-linux-musl'}`
   const packageName = `codex-${platform}-${architecture}`
   const home = lookup.home ?? homedir()
-  const localAppData = windows ? Object.entries(lookup.environment ?? process.env).find(([key]) => key.toLowerCase() === 'localappdata')?.[1] : undefined
+  const localAppData = windows ? environmentFolder(lookup.environment ?? process.env, 'LOCALAPPDATA') : undefined
   const executable = await findCli({
     name: 'codex',
     // OpenAI's standalone installer keeps the program in `~/.codex/packages/standalone/current/bin`, and on Windows puts

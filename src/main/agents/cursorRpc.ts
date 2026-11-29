@@ -2,9 +2,9 @@ import { stderrRateExceeded } from './stderrRate'
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { access, constants, mkdir, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { z } from 'zod'
-import { executableFile, findCli, withCliPath, type CliLookupOptions } from './cliLookup'
+import { environmentFolder, executableFile, findCli, withCliPath, type CliLookupOptions } from './cliLookup'
 
 /**
  * Cursor's floor: the oldest client Sotto connects (ADR-0042, ADR-0128). 2026.10.22-27dcf5f is the version whose ACP
@@ -73,7 +73,7 @@ export interface CursorProgram { readonly executable: string; readonly args: rea
 
 /** Where Cursor's installer keeps its version folders on this platform. */
 export function cursorInstallRoot(environment: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform, home = homedir()): string | undefined {
-  if (platform === 'win32') return environment.LOCALAPPDATA && isAbsolute(environment.LOCALAPPDATA) ? join(environment.LOCALAPPDATA, 'cursor-agent') : undefined
+  if (platform === 'win32') { const local = environmentFolder(environment, 'LOCALAPPDATA'); return local ? join(local, 'cursor-agent') : undefined }
   return join(home, '.local', 'share', 'cursor-agent')
 }
 

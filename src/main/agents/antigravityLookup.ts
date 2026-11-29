@@ -2,7 +2,7 @@ import { open, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import type { ProviderId } from '../../shared/providerIds'
-import { executableFile, findCli, type CliLookupOptions } from './cliLookup'
+import { environmentFolder, executableFile, findCli, type CliLookupOptions } from './cliLookup'
 
 /**
  * Where Antigravity's `agy` comes from, in T3 Code's order (the research note, "Launch"): the binary path the user set,
@@ -46,9 +46,9 @@ export async function withAntigravityBinaryPath(installed: readonly ProviderId[]
  */
 export function antigravityInstallFolders(environment: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform, home?: string): readonly string[] {
   const userHome = home ?? (platform === 'win32'
-    ? (environment.USERPROFILE && isAbsolute(environment.USERPROFILE) ? environment.USERPROFILE : homedir())
+    ? environmentFolder(environment, 'USERPROFILE') ?? homedir()
     : (environment.HOME && isAbsolute(environment.HOME) ? environment.HOME : homedir()))
-  const localAppData = environment.LOCALAPPDATA && isAbsolute(environment.LOCALAPPDATA) ? environment.LOCALAPPDATA : undefined
+  const localAppData = environmentFolder(environment, 'LOCALAPPDATA')
   return platform === 'win32'
     ? [...(localAppData ? [join(localAppData, 'agy', 'bin')] : []), join(userHome, '.local', 'bin')]
     : [join(userHome, '.local', 'bin')]
