@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { existsSync } from 'node:fs'
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
@@ -17,6 +18,13 @@ async function program(name: string): Promise<string> {
   return path
 }
 const nowhere = { PATH: '', Path: '' }
+/**
+ * Whether this computer has an agy or antigravity in the system folders the shared order searches last on macOS and
+ * Linux (`/opt/homebrew/bin`, `/usr/local/bin`, Linuxbrew's), whatever HOMEBREW_PREFIX says. A lookup that should find
+ * nothing would find that one, so the tests that expect nothing are skipped there, as OpenCode's are.
+ */
+const systemAntigravity = ['/opt/homebrew/bin', '/usr/local/bin', '/home/linuxbrew/.linuxbrew/bin']
+  .some(folder => existsSync(join(folder, 'agy')) || existsSync(join(folder, 'antigravity')))
 
 it('refuses a batch file for agy, since agy is started without a shell and Windows runs one only through a shell', async () => {
   expect(await findAntigravityExecutable(nowhere, { binaryPath: await program('agy.cmd') })).toBeUndefined()
@@ -51,7 +59,7 @@ it('checks Google’s default install folders on POSIX and Windows', async () =>
   expect(await findAntigravityExecutable({ ...nowhere, LOCALAPPDATA: localAppData }, { platform: 'win32', home: root })).toBe(winAgy)
 })
 
-it('never takes the Antigravity editor’s own antigravity command for agy, on macOS, Linux or Windows', async () => {
+it.skipIf(systemAntigravity)('never takes the Antigravity editor’s own antigravity command for agy, on macOS, Linux or Windows', async () => {
   // The editor is a VS Code build named `antigravity`; with no agy installed, its command is the only `antigravity` there.
   const root = await mkdtemp(join(tmpdir(), 'sotto-antigravity-editor-')); roots.push(root)
   const home = join(root, 'home')
@@ -81,7 +89,7 @@ it('never takes the Antigravity editor’s own antigravity command for agy, on m
   expect(await findAntigravityExecutable(environment(join(share, 'bin')), lookup('linux'))).toBe(cli)
 })
 
-it('never takes an agy that leads into the Antigravity editor, as the editor’s first Homebrew cask linked it', async () => {
+it.skipIf(systemAntigravity)('never takes an agy that leads into the Antigravity editor, as the editor’s first Homebrew cask linked it', async () => {
   const root = await mkdtemp(join(tmpdir(), 'sotto-antigravity-agy-')); roots.push(root)
   const home = join(root, 'home')
   const write = async (path: string, contents: string): Promise<string> => {

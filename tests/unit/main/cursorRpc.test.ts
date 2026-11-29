@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { existsSync } from 'node:fs'
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
@@ -40,6 +41,14 @@ describe('Cursor versions', () => {
   })
 })
 
+/**
+ * Whether this computer has an agent or cursor-agent in the system folders the shared order searches last on macOS and
+ * Linux (`/opt/homebrew/bin`, `/usr/local/bin`, Linuxbrew's), whatever HOMEBREW_PREFIX says. A lookup that should find
+ * nothing would find that one, so the tests that expect nothing are skipped there, as OpenCode's are.
+ */
+const systemCursor = ['/opt/homebrew/bin', '/usr/local/bin', '/home/linuxbrew/.linuxbrew/bin']
+  .some(folder => existsSync(join(folder, 'agent')) || existsSync(join(folder, 'cursor-agent')))
+
 describe('Finding Cursor', () => {
   it('starts the newest version folder’s own node.exe with its index.js on Windows', async () => {
     const local = await folder()
@@ -58,7 +67,7 @@ describe('Finding Cursor', () => {
     expect(await findCursorProgram({}, { platform: 'win32' })).toBeUndefined()
   })
 
-  it('takes an agent on macOS and Linux only from Cursor’s own program folder, never Grok Build’s agent on PATH', async () => {
+  it.skipIf(systemCursor)('takes an agent on macOS and Linux only from Cursor’s own program folder, never Grok Build’s agent on PATH', async () => {
     const home = await folder()
     const lookup = { home, platform: 'linux' as const, loginShellPath: async () => undefined }
     const program = async (path: string, contents: string | Buffer): Promise<string> => {
@@ -86,7 +95,7 @@ describe('Finding Cursor', () => {
       .toEqual({ executable: await realpath(agent), args: [] })
   })
 
-  it('finds the cursor-agent Homebrew’s cask links on macOS, which puts no agent beside it', async () => {
+  it.skipIf(systemCursor)('finds the cursor-agent Homebrew’s cask links on macOS, which puts no agent beside it', async () => {
     const home = await folder()
     const lookup = { home, platform: 'darwin' as const, loginShellPath: async () => undefined }
     const program = async (path: string, contents: string | Buffer): Promise<string> => {
