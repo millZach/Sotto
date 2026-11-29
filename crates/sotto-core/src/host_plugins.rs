@@ -96,15 +96,22 @@ pub struct SoundHostBytesRequest {
     pub digest: Option<String>,
 }
 
-/// Standard hyphenated UUID check matching Zod's `z.uuid()`.
+/// Strict RFC 4122/9562 hyphenated UUID check matching Zod v4's `z.uuid()`
+/// (version nibble 1..=8 and variant nibble 8/9/a/b, plus nil and max UUIDs).
 pub fn is_hyphenated_uuid(s: &str) -> bool {
     let b = s.as_bytes();
-    b.len() == 36
-        && b[8] == b'-'
-        && b[13] == b'-'
-        && b[18] == b'-'
-        && b[23] == b'-'
-        && Uuid::parse_str(s).is_ok()
+    if b.len() != 36 || b[8] != b'-' || b[13] != b'-' || b[18] != b'-' || b[23] != b'-' {
+        return false;
+    }
+    if Uuid::parse_str(s).is_err() {
+        return false;
+    }
+    if s == "00000000-0000-0000-0000-000000000000"
+        || s.eq_ignore_ascii_case("ffffffff-ffff-ffff-ffff-ffffffffffff")
+    {
+        return true;
+    }
+    matches!(b[14], b'1'..=b'8') && matches!(b[19], b'8' | b'9' | b'a' | b'b' | b'A' | b'B')
 }
 
 fn is_valid_month(s: &str) -> bool {
@@ -155,8 +162,11 @@ fn parse_trimmed_mail_address(value: &Value) -> Option<String> {
 }
 
 fn is_valid_iso_datetime(s: &str) -> bool {
-    // Zod `z.iso.datetime()` requires RFC3339 with explicit UTC offset or `Z`.
-    DateTime::parse_from_rfc3339(s).is_ok()
+    // Zod `z.iso.datetime()` (default `offset: false`) requires uppercase `T` and trailing `Z`.
+    s.len() >= 20
+        && s.as_bytes().get(10) == Some(&b'T')
+        && s.ends_with('Z')
+        && DateTime::parse_from_rfc3339(s).is_ok()
 }
 
 /// Strictly parses `copy` matching `pluginAccountCopySchema` (`src/shared/pluginAccountCopies.ts:24-34`).
@@ -1093,6 +1103,7 @@ struct HostPluginsInner {
     elevenlabs_revisions: SpendingSession,
     held_model_bytes: HashMap<String, HeldModelBytes>,
     held_sound_bytes: HashMap<String, HeldSoundBytes>,
+    last_month: String,
 }
 
 /// Host-side plugins manager backing all `plugin-*` WebSocket operations and lifecycle sweeps.
@@ -1130,6 +1141,7 @@ impl HostPlugins {
                 elevenlabs_revisions: SpendingSession::new(),
                 held_model_bytes: HashMap::new(),
                 held_sound_bytes: HashMap::new(),
+                last_month: current_local_month(),
             }),
             credentials,
             events_tx,
@@ -1217,9 +1229,47 @@ impl HostPlugins {
         }
     }
 
-    /// Deletes every copy and secret sent by a revoked desktop (`forgetDesktop`).
+    /// Drops expired per-client held model/sound byte caches without waiting for another request
+    /// (matching Node's 60 s `HELD_BYTES_MS` timer).
+    pub fn sweep_expired_held_bytes(&self) {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap();
+        inner.held_model_bytes.retain(|_, v| v.expires_at > now);
+        inner.held_sound_bytes.retain(|_, v| v.expires_at > now);
+    }
+
+    /// Emits spending-changed news when the local calendar month turns (`everyMonthStart` parity).
+    pub fn check_month_rollover(&self, month: &str) -> bool {
+        let rolled = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.last_month != month {
+                inner.last_month = month.to_string();
+                true
+            } else {
+                false
+            }
+        };
+        if rolled {
+            let _ = self.events_tx.send(HostPluginEvent::MeshySpendingChanged);
+            let _ = self
+                .events_tx
+                .send(HostPluginEvent::ElevenLabsSpendingChanged);
+        }
+        rolled
+    }
+
+    /// Periodic maintenance tick: sweeps expired held byte buffers and checks for month rollover.
+    pub fn tick_maintenance(&self) {
+        self.sweep_expired_held_bytes();
+        let month = current_local_month();
+        self.check_month_rollover(&month);
+    }
+
+    /// Deletes every copy, secret, and cached binary buffer held for a revoked desktop (`forgetDesktop`).
     pub fn forget_desktop(&self, client_id: &str) {
         let mut inner = self.inner.lock().unwrap();
+        inner.held_model_bytes.remove(client_id);
+        inner.held_sound_bytes.remove(client_id);
         let mut creds = self.credentials.lock().unwrap();
         let Ok(senders) = read_senders(&inner.senders_path) else {
             return;
@@ -1270,9 +1320,22 @@ impl HostPlugins {
     }
 
     /// Keeps an account copy sent by `client_id` (`plugin-account-copy`).
-    pub fn keep_account_copy(&self, copy: PluginAccountCopyRequest, client_id: &str) -> Value {
+    /// Re-checks `paired(client_id)` while holding `inner` so a keep racing a revoke's
+    /// `forget_desktop` never leaves a revoked desktop's copy or secret behind.
+    pub fn keep_account_copy<F>(
+        &self,
+        copy: PluginAccountCopyRequest,
+        client_id: &str,
+        paired: F,
+    ) -> Value
+    where
+        F: Fn(&str) -> bool,
+    {
         let mut inner = self.inner.lock().unwrap();
         let mut creds = self.credentials.lock().unwrap();
+        if !paired(client_id) {
+            return json!({ "kept": false, "problem": "store" });
+        }
         let Ok(senders) = read_senders(&inner.senders_path) else {
             return json!({ "kept": false, "problem": "store" });
         };
@@ -1363,13 +1426,21 @@ impl HostPlugins {
     }
 
     /// Shares monthly Meshy spending with `client_id` (`plugin-meshy-spending`).
-    pub fn share_meshy_spending(
+    /// Re-checks `paired(client_id)` under `inner` so a revoked desktop writes nothing.
+    pub fn share_meshy_spending<F>(
         &self,
         reports: &[SpendingReport],
         client_id: &str,
-    ) -> Result<Value, String> {
+        paired: F,
+    ) -> Result<Value, String>
+    where
+        F: Fn(&str) -> bool,
+    {
         let mut inner = self.inner.lock().unwrap();
         let creds = self.credentials.lock().unwrap();
+        if !paired(client_id) {
+            return Err("UNPAIRED".into());
+        }
         let senders = read_senders(&inner.senders_path)?;
         let mine: Vec<SpendingReport> = reports
             .iter()
@@ -1427,13 +1498,21 @@ impl HostPlugins {
     }
 
     /// Shares monthly ElevenLabs spending (in whole US cents) with `client_id` (`plugin-elevenlabs-spending`).
-    pub fn share_elevenlabs_spending(
+    /// Re-checks `paired(client_id)` under `inner` so a revoked desktop writes nothing.
+    pub fn share_elevenlabs_spending<F>(
         &self,
         reports: &[SpendingReport],
         client_id: &str,
-    ) -> Result<Value, String> {
+        paired: F,
+    ) -> Result<Value, String>
+    where
+        F: Fn(&str) -> bool,
+    {
         let mut inner = self.inner.lock().unwrap();
         let creds = self.credentials.lock().unwrap();
+        if !paired(client_id) {
+            return Err("UNPAIRED".into());
+        }
         let senders = read_senders(&inner.senders_path)?;
         let mine: Vec<SpendingReport> = reports
             .iter()
@@ -1994,6 +2073,7 @@ mod tests {
         let receipt = no_key.keep_account_copy(
             copy_req(&acc_id, "vercel", "Work", "2026-11-28T10:00:00.000Z"),
             "desktop-a",
+            |_| true,
         );
         assert_eq!(receipt, json!({ "kept": false, "problem": "store" }));
         assert_eq!(no_key.list_account_copies("desktop-a").unwrap(), json!([]));
@@ -2004,6 +2084,7 @@ mod tests {
         let kept = plugins.keep_account_copy(
             copy_req(&acc_id, "vercel", "Work", "2026-11-28T10:00:00.000Z"),
             "desktop-a",
+            |_| true,
         );
         assert_eq!(kept["kept"], true);
         let list_a = plugins.list_account_copies("desktop-a").unwrap();
@@ -2014,6 +2095,7 @@ mod tests {
         let held = plugins.keep_account_copy(
             copy_req(&acc_id, "vercel", "Work", "2026-11-28T10:01:00.000Z"),
             "desktop-b",
+            |_| true,
         );
         assert_eq!(held, json!({ "kept": false, "problem": "held" }));
 
@@ -2025,6 +2107,7 @@ mod tests {
                 "2026-11-28T10:01:00.000Z",
             ),
             "desktop-b",
+            |_| true,
         );
         assert_eq!(clash, json!({ "kept": false, "problem": "name-taken" }));
 
@@ -2037,6 +2120,22 @@ mod tests {
         plugins.forget_desktop("desktop-a");
         assert_eq!(plugins.list_account_copies("desktop-a").unwrap(), json!([]));
         assert!(!creds.lock().unwrap().has(&plugin_account_slot(&acc_id)));
+
+        // L3: a keep or spending share arriving after revoke (paired == false) writes nothing.
+        let late_id = Uuid::new_v4().to_string();
+        let late_keep = plugins.keep_account_copy(
+            copy_req(&late_id, "vercel", "Late", "2026-11-28T10:02:00.000Z"),
+            "desktop-a",
+            |cid| cid != "desktop-a",
+        );
+        assert_eq!(late_keep, json!({ "kept": false, "problem": "store" }));
+        assert!(!creds.lock().unwrap().has(&plugin_account_slot(&late_id)));
+        assert!(plugins
+            .share_meshy_spending(&[], "desktop-a", |cid| cid != "desktop-a")
+            .is_err());
+        assert!(plugins
+            .share_elevenlabs_spending(&[], "desktop-a", |cid| cid != "desktop-a")
+            .is_err());
     }
 
     #[test]
@@ -2238,5 +2337,60 @@ mod tests {
             relative_folder_for_view(&dir.path().to_string_lossy(), &escaped.to_string_lossy()),
             ""
         );
+
+        // N3: strict RFC 4122/9562 UUID validation matching Zod v4 `z.uuid()`.
+        assert!(is_hyphenated_uuid(&Uuid::new_v4().to_string()));
+        assert!(is_hyphenated_uuid("00000000-0000-0000-0000-000000000000"));
+        assert!(is_hyphenated_uuid("ffffffff-ffff-ffff-ffff-ffffffffffff"));
+        assert!(!is_hyphenated_uuid("11111111-1111-0111-8111-111111111111")); // version 0
+        assert!(!is_hyphenated_uuid("11111111-1111-4111-0111-111111111111")); // bad variant 0
+        assert!(!is_hyphenated_uuid("11111111-1111-9111-a111-111111111111")); // version 9
+
+        // N4: strict `Z`-only ISO datetime matching Zod `z.iso.datetime()` default.
+        assert!(is_valid_iso_datetime("2026-11-28T10:00:00.000Z"));
+        assert!(is_valid_iso_datetime("2026-11-28T10:00:00Z"));
+        assert!(!is_valid_iso_datetime("2026-11-28T10:00:00+02:00"));
+        assert!(!is_valid_iso_datetime("2026-11-28 10:00:00Z"));
+        assert!(!is_valid_iso_datetime("2026-11-28t10:00:00z"));
+
+        // N1 + N2: held byte sweep + forget_desktop drop + month rollover events.
+        {
+            let mut inner = plugins.inner.lock().unwrap();
+            inner.held_model_bytes.insert(
+                "client-expired".into(),
+                HeldModelBytes {
+                    id: "m1".into(),
+                    part: "model".into(),
+                    digest: "a".repeat(64),
+                    bytes: vec![1, 2, 3],
+                    expires_at: Instant::now() - Duration::from_secs(1),
+                },
+            );
+            inner.held_sound_bytes.insert(
+                "client-revoked".into(),
+                HeldSoundBytes {
+                    id: "s1".into(),
+                    digest: "b".repeat(64),
+                    bytes: vec![4, 5, 6],
+                    expires_at: Instant::now() + Duration::from_secs(60),
+                },
+            );
+        }
+        plugins.sweep_expired_held_bytes();
+        assert!(!plugins.inner.lock().unwrap().held_model_bytes.contains_key("client-expired"));
+        plugins.forget_desktop("client-revoked");
+        assert!(!plugins.inner.lock().unwrap().held_sound_bytes.contains_key("client-revoked"));
+
+        let mut rx = plugins.subscribe();
+        assert!(plugins.check_month_rollover("2099-01"));
+        assert!(!plugins.check_month_rollover("2099-01"));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(HostPluginEvent::MeshySpendingChanged)
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(HostPluginEvent::ElevenLabsSpendingChanged)
+        ));
     }
 }

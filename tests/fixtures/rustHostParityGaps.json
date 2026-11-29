@@ -14,6 +14,11 @@
         "every-agent-picture",
         "host-delegation",
         "next-prompts",
+        "plugin-account-copies",
+        "plugin-elevenlabs-copies",
+        "plugin-github-sign-in",
+        "plugin-mail-copies",
+        "plugin-meshy-copies",
         "settle-worktree-cleanup",
         "thread-coordination-relay",
         "thread-coordination-views",
@@ -67,6 +72,22 @@
       "rust": "invalid_request"
     },
     "desktop-defaults": {
+      "node": "ok",
+      "rust": "invalid_request"
+    },
+    "plugin-account-copies": {
+      "node": "ok",
+      "rust": "invalid_request"
+    },
+    "plugin-account-copy": {
+      "node": "ok",
+      "rust": "invalid_request"
+    },
+    "plugin-account-copy-remove": {
+      "node": "ok",
+      "rust": "invalid_request"
+    },
+    "plugin-github-sign-in": {
       "node": "ok",
       "rust": "invalid_request"
     },

@@ -123,16 +123,16 @@ pub fn advertised_features() -> Vec<String> {
         "project-setup".into(),
         "project-git-init".into(),
         "branch-moves".into(),
-        "plugin-account-copies".into(),
-        "plugin-mail-copies".into(),
-        "plugin-meshy-copies".into(),
-        "plugin-elevenlabs-copies".into(),
+        // Host plugin copy and GitHub sign-in features (`plugin-account-copies`, `plugin-mail-copies`,
+        // `plugin-meshy-copies`, `plugin-elevenlabs-copies`, `plugin-github-sign-in`) stay unadvertised
+        // until Rust threads run the `sotto_plugins` MCP server, so desktops never ship secrets the host
+        // cannot use (ADR-0205). Spending and view/phone features stay advertised so existing Node-created
+        // models, sounds, and monthly spend remain visible and counted across an engine switch.
         "plugin-meshy-spending".into(),
         "plugin-elevenlabs-spending".into(),
         "plugin-meshy-models".into(),
         "plugin-elevenlabs-sounds".into(),
         "plugin-meshy-phone".into(),
-        "plugin-github-sign-in".into(),
         "thread-words".into(),
         "thread-prompts".into(),
         "activity-bodies".into(),
@@ -1156,12 +1156,18 @@ impl RunningServer {
         let mut phones_rx = state.phones.subscribe();
         let desc_state = Arc::clone(&state);
         let descriptor_task = tokio::spawn(async move {
+            let mut plugin_tick = tokio::time::interval(Duration::from_secs(30));
+            plugin_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            plugin_tick.tick().await;
             loop {
                 tokio::select! {
                     _ = descriptor_stop_rx.changed() => {
                         if *descriptor_stop_rx.borrow() {
                             break;
                         }
+                    }
+                    _ = plugin_tick.tick() => {
+                        desc_state.plugins.tick_maintenance();
                     }
                     changed = phones_rx.changed() => {
                         if changed.is_err() || *descriptor_stop_rx.borrow() {
@@ -2128,8 +2134,8 @@ async fn handle_websocket_upgrade(
                 if !wire.hello_done {
                     continue;
                 }
-                if let Ok(ev) = plugin_ev {
-                    match ev {
+                match plugin_ev {
+                    Ok(ev) => match ev {
                         sotto_core::host_plugins::HostPluginEvent::MeshyModelsNews(news) => {
                             let wants_desktop = wire.meshy_models
                                 && offered_features(&state, &mode, &client_id)
@@ -2241,7 +2247,49 @@ async fn handle_websocket_upgrade(
                                 }
                             }
                         }
+                    },
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let offered = offered_features(&state, &mode, &client_id);
+                        if wire.meshy_spending && offered.iter().any(|f| f == "plugin-meshy-spending") {
+                            let plugins = Arc::clone(&state.plugins);
+                            let cid = client_id.clone();
+                            if let Ok(Ok(reports)) =
+                                tokio::task::spawn_blocking(move || plugins.own_meshy_spending(&cid)).await
+                            {
+                                let frame = json!({
+                                    "v": HOST_PROTOCOL_VERSION,
+                                    "event": "plugin-meshy-spending",
+                                    "reports": reports,
+                                });
+                                if let Ok(encoded) = serde_json::to_string(&frame) {
+                                    if out_tx.send(OutboundFrame::Text(encoded)).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if wire.elevenlabs_spending
+                            && offered.iter().any(|f| f == "plugin-elevenlabs-spending")
+                        {
+                            let plugins = Arc::clone(&state.plugins);
+                            let cid = client_id.clone();
+                            if let Ok(Ok(reports)) =
+                                tokio::task::spawn_blocking(move || plugins.own_elevenlabs_spending(&cid)).await
+                            {
+                                let frame = json!({
+                                    "v": HOST_PROTOCOL_VERSION,
+                                    "event": "plugin-elevenlabs-spending",
+                                    "reports": reports,
+                                });
+                                if let Ok(encoded) = serde_json::to_string(&frame) {
+                                    if out_tx.send(OutboundFrame::Text(encoded)).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                     }
+                    Err(broadcast::error::RecvError::Closed) => {}
                 }
             }
             maybe_msg = in_rx.recv() => {
@@ -2478,10 +2526,9 @@ impl<'a> CommandReceipt<'a> {
             };
             receipts.lock().unwrap().settle(&client_key, &request_key, ended_receipt(is_answer, &outcome));
             if let (Some((plugins, tid)), Ok(raw_shell)) = (plugins_on_delete, &outcome) {
-                let has_err = raw_shell
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .is_some_and(|e| !e.is_empty());
+                // `delete-thread` does not clear a stale `coordinator.error` left by an earlier refused
+                // command, so forget plugin records whenever the thread is no longer present in the shell
+                // (matching Node's `onThreadsDeleted` in `src/host/index.ts:350`).
                 let still_present = raw_shell
                     .get("host")
                     .and_then(|h| h.get("threads"))
@@ -2491,7 +2538,7 @@ impl<'a> CommandReceipt<'a> {
                             .iter()
                             .any(|t| t.get("id").and_then(Value::as_str) == Some(tid.as_str()))
                     });
-                if !has_err && !still_present {
+                if !still_present {
                     tokio::task::spawn_blocking(move || {
                         plugins.forget_threads(&[tid]);
                     });
@@ -2786,12 +2833,18 @@ async fn dispatch_ws_request(
             ));
         }
         let plugins = Arc::clone(&state.plugins);
+        let pairing = Arc::clone(&state.pairing);
         let cid = client_id.to_string();
         let task_out_tx = out_tx.clone();
         let req_id = req.id;
         tokio::spawn(async move {
             let reply = match tokio::task::spawn_blocking(move || {
-                plugins.keep_account_copy(parsed, &cid)
+                plugins.keep_account_copy(parsed, &cid, |client| {
+                    pairing
+                        .lock()
+                        .ok()
+                        .is_some_and(|p| p.list().iter().any(|c| c.client_id == client))
+                })
             })
             .await
             {
@@ -2936,16 +2989,23 @@ async fn dispatch_ws_request(
             wire.elevenlabs_spending = true;
         }
         let plugins = Arc::clone(&state.plugins);
+        let pairing = Arc::clone(&state.pairing);
         let cid = client_id.to_string();
         let task_out_tx = out_tx.clone();
         let req_id = req.id;
         let op_name = req.op;
         tokio::spawn(async move {
             let reply = match tokio::task::spawn_blocking(move || {
+                let is_paired = |client: &str| {
+                    pairing
+                        .lock()
+                        .ok()
+                        .is_some_and(|p| p.list().iter().any(|c| c.client_id == client))
+                };
                 if is_meshy {
-                    plugins.share_meshy_spending(&reports, &cid)
+                    plugins.share_meshy_spending(&reports, &cid, is_paired)
                 } else {
-                    plugins.share_elevenlabs_spending(&reports, &cid)
+                    plugins.share_elevenlabs_spending(&reports, &cid, is_paired)
                 }
             })
             .await
@@ -6089,7 +6149,12 @@ mod tests {
 
     impl AskingHost {
         async fn start() -> Self {
+            Self::start_with_setup(|_| {}).await
+        }
+
+        async fn start_with_setup(setup: impl FnOnce(&Path)) -> Self {
             let dir = tempfile::tempdir().unwrap();
+            setup(dir.path());
             let mock = Arc::new(sotto_core::MockProviderAdapter::new("codex"));
             let mut providers: BTreeMap<String, Arc<dyn ProviderAdapter>> = BTreeMap::new();
             providers.insert("codex".into(), mock.clone());
@@ -6419,24 +6484,28 @@ mod tests {
             "project-setup",
             "project-git-init",
             "branch-moves",
-            "plugin-account-copies",
-            "plugin-mail-copies",
-            "plugin-meshy-copies",
-            "plugin-elevenlabs-copies",
             "plugin-meshy-spending",
             "plugin-elevenlabs-spending",
             "plugin-meshy-models",
             "plugin-elevenlabs-sounds",
             "plugin-meshy-phone",
-            "plugin-github-sign-in",
         ] {
             assert!(
                 feats.iter().any(|f| f == required),
                 "expected advertised feature {required}"
             );
         }
-        // Never advertise unimplemented host-side MCP or swarm features.
-        for unimplemented in ["watcher-tell", "watcher-ready", "worker-swarms"] {
+        // Never advertise unimplemented host-side MCP, swarm, or unused secret-copy features.
+        for unimplemented in [
+            "watcher-tell",
+            "watcher-ready",
+            "worker-swarms",
+            "plugin-account-copies",
+            "plugin-mail-copies",
+            "plugin-meshy-copies",
+            "plugin-elevenlabs-copies",
+            "plugin-github-sign-in",
+        ] {
             assert!(
                 !feats.iter().any(|f| f == unimplemented),
                 "must not advertise unimplemented feature {unimplemented}"
@@ -7815,15 +7884,10 @@ mod tests {
         let tailnet_phone = features_for_client(&all, false, false);
 
         for desktop_only in [
-            "plugin-account-copies",
-            "plugin-mail-copies",
-            "plugin-meshy-copies",
-            "plugin-elevenlabs-copies",
             "plugin-meshy-spending",
             "plugin-elevenlabs-spending",
             "plugin-meshy-models",
             "plugin-elevenlabs-sounds",
-            "plugin-github-sign-in",
         ] {
             assert!(
                 recorded_desktop.iter().any(|f| f == desktop_only),
@@ -7838,11 +7902,52 @@ mod tests {
                 "unexpected {desktop_only} for tailnet phone"
             );
         }
+        // L1: unused copy/sign-in features are never advertised until Rust runs plugin tools.
+        for unadvertised in [
+            "plugin-account-copies",
+            "plugin-mail-copies",
+            "plugin-meshy-copies",
+            "plugin-elevenlabs-copies",
+            "plugin-github-sign-in",
+        ] {
+            assert!(!recorded_desktop.iter().any(|f| f == unadvertised));
+            assert!(!unrecorded_loopback.iter().any(|f| f == unadvertised));
+            assert!(!tailnet_phone.iter().any(|f| f == unadvertised));
+        }
         assert!(recorded_desktop.iter().any(|f| f == "plugin-meshy-phone"));
         assert!(unrecorded_loopback.iter().any(|f| f == "plugin-meshy-phone"));
         assert!(tailnet_phone.iter().any(|f| f == "plugin-meshy-phone"));
 
-        let host = AskingHost::start().await;
+        let acc_id = uuid::Uuid::new_v4().to_string();
+        let stale_model_id = "model-on-deleted-thread";
+        let del_thread_id = "thread-to-delete-with-stale-error";
+        let seed_acc = acc_id.clone();
+        let host = AskingHost::start_with_setup(move |dir| {
+            std::fs::write(
+                dir.join("3d-models.json"),
+                serde_json::to_string(&json!({
+                    "version": 1,
+                    "models": [{
+                        "id": stale_model_id,
+                        "threadId": del_thread_id,
+                        "accountId": seed_acc,
+                        "name": "Cube",
+                        "source": { "kind": "words", "words": "a cube" },
+                        "root": dir.to_string_lossy(),
+                        "folder": dir.to_string_lossy(),
+                        "formats": ["glb"],
+                        "state": "done",
+                        "credits": 30,
+                        "askedAt": "2026-11-28T10:00:00.000Z",
+                        "files": [],
+                        "job": {}
+                    }]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        })
+        .await;
         // Connect without `plugin-elevenlabs-sounds` first, and before recording desktop.
         let mut peer = host
             .connect(&[
@@ -7854,7 +7959,7 @@ mod tests {
 
         // Unrecorded client is refused for desktop-only plugin ops.
         let unrec = host
-            .ask(&mut peer, json!({ "v": 1, "id": "p-0", "op": "plugin-account-copies" }))
+            .ask(&mut peer, json!({ "v": 1, "id": "p-0", "op": "plugin-meshy-spending", "reports": [] }))
             .await;
         assert_eq!(unrec["error"]["code"], "invalid_request");
 
@@ -7865,8 +7970,7 @@ mod tests {
         )
         .unwrap();
 
-        // Keyless host answers `store` on copy, empty list on copies, ok on remove/spending/models/github.
-        let acc_id = uuid::Uuid::new_v4().to_string();
+        // L1: copy & GitHub sign-in ops stay gated off (`invalid_request`) until Rust runs plugin tools.
         let copy_res = host
             .ask(
                 &mut peer,
@@ -7889,40 +7993,12 @@ mod tests {
                 }),
             )
             .await;
-        assert_eq!(copy_res["ok"], true, "{copy_res}");
-        assert_eq!(copy_res["result"], json!({ "kept": false, "problem": "store" }));
-
-        // Proton Mail bridge plugin is never copied.
-        let proton_refused = host
-            .ask(
-                &mut peer,
-                json!({
-                    "v": 1,
-                    "id": "p-2",
-                    "op": "plugin-account-copy",
-                    "copy": {
-                        "account": {
-                            "id": uuid::Uuid::new_v4().to_string(),
-                            "plugin": "proton-mail",
-                            "name": "Proton",
-                            "savedAt": "2026-11-28T10:00:00.000Z",
-                            "signedInAs": null,
-                            "address": "a@proton.me",
-                            "on": true,
-                            "projects": null
-                        },
-                        "secret": "bridge-pass"
-                    }
-                }),
-            )
-            .await;
-        assert_eq!(proton_refused["error"]["code"], "invalid_request");
+        assert_eq!(copy_res["error"]["code"], "invalid_request", "{copy_res}");
 
         let copies_res = host
             .ask(&mut peer, json!({ "v": 1, "id": "p-3", "op": "plugin-account-copies" }))
             .await;
-        assert_eq!(copies_res["ok"], true, "{copies_res}");
-        assert_eq!(copies_res["result"], json!([]));
+        assert_eq!(copies_res["error"]["code"], "invalid_request", "{copies_res}");
 
         let remove_res = host
             .ask(
@@ -7930,8 +8006,12 @@ mod tests {
                 json!({ "v": 1, "id": "p-4", "op": "plugin-account-copy-remove", "accountId": acc_id }),
             )
             .await;
-        assert_eq!(remove_res["ok"], true, "{remove_res}");
-        assert_eq!(remove_res["result"], json!({ "removed": true }));
+        assert_eq!(remove_res["error"]["code"], "invalid_request", "{remove_res}");
+
+        let gh_res = host
+            .ask(&mut peer, json!({ "v": 1, "id": "p-15", "op": "plugin-github-sign-in" }))
+            .await;
+        assert_eq!(gh_res["error"]["code"], "invalid_request", "{gh_res}");
 
         let meshy_spend = host
             .ask(&mut peer, json!({ "v": 1, "id": "p-5", "op": "plugin-meshy-spending", "reports": [] }))
@@ -7949,7 +8029,8 @@ mod tests {
             .ask(&mut peer, json!({ "v": 1, "id": "p-7", "op": "plugin-meshy-models", "request": {} }))
             .await;
         assert_eq!(models_list["ok"], true, "{models_list}");
-        assert_eq!(models_list["result"], json!([]));
+        assert_eq!(models_list["result"].as_array().unwrap().len(), 1);
+        assert_eq!(models_list["result"][0]["id"], stale_model_id);
 
         let model_one = host
             .ask(&mut peer, json!({ "v": 1, "id": "p-8", "op": "plugin-meshy-model", "request": { "id": "missing" } }))
@@ -7994,12 +8075,87 @@ mod tests {
         assert_eq!(sound_bytes_ok["ok"], true, "{sound_bytes_ok}");
         assert_eq!(sound_bytes_ok["result"], Value::Null);
 
-        // `plugin-github-sign-in` returns a valid state object.
-        let gh_res = host
-            .ask(&mut peer, json!({ "v": 1, "id": "p-15", "op": "plugin-github-sign-in" }))
+        // L2: delete-thread forgets plugin records even when coordinator.error carries a stale refusal.
+        // Verify seeded model is initially visible via `plugin-meshy-model`.
+        let before_del = host
+            .ask(&mut peer, json!({ "v": 1, "id": "p-16", "op": "plugin-meshy-model", "request": { "id": stale_model_id } }))
             .await;
-        assert_eq!(gh_res["ok"], true, "{gh_res}");
-        assert!(gh_res["result"]["state"].is_string(), "{gh_res}");
+        assert_eq!(before_del["result"]["id"], stale_model_id);
+        // Create an idle thread without an open question, settle it, trigger stale `recover-draft` error, then delete.
+        let shell_now = host
+            .ask(&mut peer, json!({ "v": 1, "id": "p-16b", "op": "shell" }))
+            .await;
+        let project_id = shell_now["result"]["host"]["projects"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        host.server
+            .state
+            .memory
+            .lock()
+            .unwrap()
+            .set_remote_answers(&host.client_id, true, "test")
+            .unwrap();
+        let created = host
+            .ask(
+                &mut peer,
+                json!({
+                    "v": 1,
+                    "id": "p-16c",
+                    "op": "command",
+                    "command": {
+                        "type": "create-thread",
+                        "threadId": del_thread_id,
+                        "projectId": project_id,
+                        "title": "To Delete",
+                        "modelId": "native:codex:model:fixture-model",
+                        "workingCopy": "shared"
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(created["ok"], true, "{created}");
+        let _ = host
+            .ask(
+                &mut peer,
+                json!({ "v": 1, "id": "p-17", "op": "command", "command": { "type": "settle-thread", "threadId": del_thread_id } }),
+            )
+            .await;
+        let stale_err = host
+            .ask(
+                &mut peer,
+                json!({ "v": 1, "id": "p-18", "op": "command", "command": { "type": "recover-draft", "threadId": del_thread_id } }),
+            )
+            .await;
+        assert!(
+            stale_err["result"]["error"].as_str().is_some_and(|e| !e.is_empty()),
+            "expected stale error from recover-draft: {stale_err}"
+        );
+        let del = host
+            .ask(
+                &mut peer,
+                json!({ "v": 1, "id": "p-19", "op": "command", "command": { "type": "delete-thread", "threadId": del_thread_id } }),
+            )
+            .await;
+        assert_eq!(del["ok"], true, "{del}");
+        // Confirm the stale error is STILL present in the shell even though the thread was erased!
+        assert!(
+            del["result"]["error"].as_str().is_some_and(|e| !e.is_empty()),
+            "expected stale error to still sit on delete-thread shell: {del}"
+        );
+        // Wait briefly for the spawned `forget_threads` task to complete and confirm model record is gone.
+        let mut forgotten = false;
+        for _ in 0..40 {
+            let after_del = host
+                .ask(&mut peer, json!({ "v": 1, "id": "p-20", "op": "plugin-meshy-model", "request": { "id": stale_model_id } }))
+                .await;
+            if after_del["result"].is_null() {
+                forgotten = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(forgotten, "delete-thread must forget plugin records even with a stale shell error");
 
         host.server.close().await;
     }
