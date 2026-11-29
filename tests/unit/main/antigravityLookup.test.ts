@@ -136,4 +136,10 @@ it.skipIf(systemAntigravity)('takes neither an agy inside an app bundle nor an a
   expect(await findAntigravityExecutable(environment(windowsBuild), lookup('win32'))).toBe(windowsCli)
   const linuxCli = await write(join(linuxBuild, 'antigravity'), ELF)
   expect(await findAntigravityExecutable(environment(linuxBuild), lookup('linux'))).toBe(linuxCli)
+  // macOS takes only a Mach-O, and Linux only an ELF.
+  expect(await findAntigravityExecutable(environment(linuxBuild), lookup('darwin'))).toBeUndefined()
+  const macBuild = join(root, 'mac-build')
+  const macCli = await write(join(macBuild, 'antigravity'), MACHO)
+  expect(await findAntigravityExecutable(environment(macBuild), lookup('linux'))).toBeUndefined()
+  expect(await findAntigravityExecutable(environment(macBuild), lookup('darwin'))).toBe(macCli)
 })

@@ -107,7 +107,9 @@ async function editorFile(real: string): Promise<boolean> {
   const folder = dirname(real)
   return await appFolder(folder) || basename(folder).toLowerCase() === 'bin' && await appFolder(dirname(folder))
 }
-/** A Windows program on Windows; ELF or Mach-O (either width and byte order, and universal) elsewhere. */
+/** The first four bytes of a Mach-O program, of either width and byte order, or universal. */
+const MACH_O = ['feedface', 'cefaedfe', 'feedfacf', 'cffaedfe', 'cafebabe', 'bebafeca']
+/** A Windows program on Windows, a Mach-O on macOS, and an ELF elsewhere: a program built for the system it is found on. */
 async function nativeProgram(file: string, platform: NodeJS.Platform): Promise<boolean> {
   try {
     const handle = await open(file, 'r')
@@ -115,7 +117,8 @@ async function nativeProgram(file: string, platform: NodeJS.Platform): Promise<b
       const head = Buffer.alloc(4)
       const { bytesRead } = await handle.read(head, 0, 4, 0)
       if (platform === 'win32') return bytesRead >= 2 && head.toString('latin1', 0, 2) === 'MZ'
-      return bytesRead === 4 && ['7f454c46', 'feedface', 'cefaedfe', 'feedfacf', 'cffaedfe', 'cafebabe', 'bebafeca'].includes(head.toString('hex'))
+      if (bytesRead !== 4) return false
+      return platform === 'darwin' ? MACH_O.includes(head.toString('hex')) : head.toString('hex') === '7f454c46'
     } finally { await handle.close() }
   } catch { return false }
 }
