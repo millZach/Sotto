@@ -5642,10 +5642,20 @@ export class WatcherService implements WatcherControlHooks {
         this.checkStopTurn(this.thread(operation.target), this.view(), operation.requestId)
         await this.options.control.watcherRecords.update(record => {
           const request = record.requests.find(item => item.id === operation.requestId)!
-          const watch = record.watches?.find(item => item.id === (request.standingWatchId ?? operation.standingWatchId))
-          if (watch) watch.generation++
-          for (const request of record.requests) for (const participant of request.participants) if (key(participant.target) === key(operation.target) && participant.state === 'participating') {
-            participant.generation++; participant.automationStopped = true
+          const parts = record.requests.flatMap(item => item.participants).filter(item => key(item.target) === key(operation.target) && item.state === 'participating')
+          if (operation.confirmedStop) {
+            // The user's confirmed Stop ends Watcher's work with the thread under every request (ADR-0073).
+            const watch = record.watches?.find(item => item.id === (request.standingWatchId ?? operation.standingWatchId))
+            if (watch) watch.generation++
+            for (const participant of parts) { participant.generation++; participant.automationStopped = true }
+          } else {
+            // Watcher's own stop_thread interrupts the turn and voids what Watcher prepared before it, and the thread stays
+            // Watcher's to send to or start beside at once (Zach, November 29, 2026): its watch and every participation
+            // move to one new generation, so a send admitted after the stop lines up with both.
+            const watch = record.watches?.find(item => key(item.target) === key(operation.target))
+            const generation = Math.max(watch?.generation ?? 0, ...parts.map(item => item.generation)) + 1
+            if (watch) watch.generation = generation
+            for (const participant of parts) participant.generation = generation
           }
           const participant = record.requests.find(item => item.id === operation.requestId)!.participants.find(item => key(item.target) === key(operation.target))!
           record.operations.find(item => item.id === operation.id)!.generation = participant.generation
@@ -5777,7 +5787,8 @@ ${operation.draftId}`)
       if (!wasFailed) this.refundPrompt(record, operation, operation.refusalCode)
     }
     if (operation.action === 'settle' && operation.deliveryState === 'accepted') record.requests.find(item => item.id === operation.requestId)!.participants.find(item => key(item.target) === key(operation.target))!.state = 'relinquished'
-    if ((operation.action === 'stop' || operation.action === 'settle') && operation.deliveryState === 'accepted') this.fenceStandingTurn(record, operation.target)
+    // A settle or the user's confirmed Stop fences the turn's standing scope; Watcher's own stop_thread fences nothing (November 29, 2026).
+    if ((operation.action === 'settle' || operation.action === 'stop' && operation.confirmedStop) && operation.deliveryState === 'accepted') this.fenceStandingTurn(record, operation.target)
     // A failed send waiting in the queue is recorded again on every snapshot: only a change is one, so the record stays.
     if (JSON.stringify(operation) !== before) operation.updatedAt = now()
   }
@@ -6194,7 +6205,7 @@ ${operation.draftId}`)
     if (receipt.commandId) setIfChanged(own, 'commandId', receipt.commandId)
     if (receipt.itemId) setIfChanged(own, 'itemId', receipt.itemId)
     if (receipt.messageId) setIfChanged(own, 'messageId', receipt.messageId)
-    if ((own.action === 'stop' || own.action === 'settle') && own.deliveryState === 'accepted') this.fenceStandingTurn(record, own.target)
+    if ((own.action === 'settle' || own.action === 'stop' && own.confirmedStop) && own.deliveryState === 'accepted') this.fenceStandingTurn(record, own.target)
     if (receipt.creationUncertain) setIfChanged(own, 'creationUncertain', true)
     else delete own.creationUncertain
     setIfChanged(own, 'updatedAt', receipt.updatedAt)

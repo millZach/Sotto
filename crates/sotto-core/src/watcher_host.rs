@@ -3559,30 +3559,70 @@ impl WatcherHostService {
                     return Ok(self.operation_result(&shell, &record, call, live));
                 }
 
-                // Increment watch/participant generation, mark automationStopped, fail queued ops, cancel queued followups.
+                // Move the watch and participations past what was prepared before the stop, fail queued ops and cancel
+                // queued followups. Only the user's confirmed Stop also marks automationStopped: Watcher's own stop_thread
+                // leaves the thread Watcher's to send to or start beside at once (Zach, November 29, 2026), as Node does.
                 let cancelled_drafts: HashSet<String> = self.update_record(|next| {
-                    let req_watch_id = next
-                        .requests
-                        .iter()
-                        .find(|r| r.id == op.request_id)
-                        .and_then(|r| r.standing_watch_id.clone())
-                        .or_else(|| op.standing_watch_id.clone());
-                    if let Some(ref wid) = req_watch_id {
+                    if op.confirmed_stop == Some(true) {
+                        let req_watch_id = next
+                            .requests
+                            .iter()
+                            .find(|r| r.id == op.request_id)
+                            .and_then(|r| r.standing_watch_id.clone())
+                            .or_else(|| op.standing_watch_id.clone());
+                        if let Some(ref wid) = req_watch_id {
+                            if let Some(w) = next
+                                .watches
+                                .as_deref_mut()
+                                .unwrap_or(&mut [])
+                                .iter_mut()
+                                .find(|w| w.id == *wid)
+                            {
+                                w.generation = w.generation.saturating_add(1);
+                            }
+                        }
+                        for req in &mut next.requests {
+                            for part in &mut req.participants {
+                                if part.target == op.target && part.state == "participating" {
+                                    part.generation = part.generation.saturating_add(1);
+                                    part.automation_stopped = Some(true);
+                                }
+                            }
+                        }
+                    } else {
+                        // One new generation for the watch and every participation, so a send admitted after the stop
+                        // lines up with both.
+                        let watch_generation = next
+                            .watches
+                            .as_deref()
+                            .unwrap_or(&[])
+                            .iter()
+                            .find(|w| w.target == op.target)
+                            .map(|w| w.generation);
+                        let generation = next
+                            .requests
+                            .iter()
+                            .flat_map(|r| r.participants.iter())
+                            .filter(|p| p.target == op.target && p.state == "participating")
+                            .map(|p| p.generation)
+                            .chain(watch_generation)
+                            .max()
+                            .unwrap_or(0)
+                            .saturating_add(1);
                         if let Some(w) = next
                             .watches
                             .as_deref_mut()
                             .unwrap_or(&mut [])
                             .iter_mut()
-                            .find(|w| w.id == *wid)
+                            .find(|w| w.target == op.target)
                         {
-                            w.generation = w.generation.saturating_add(1);
+                            w.generation = generation;
                         }
-                    }
-                    for req in &mut next.requests {
-                        for part in &mut req.participants {
-                            if part.target == op.target && part.state == "participating" {
-                                part.generation = part.generation.saturating_add(1);
-                                part.automation_stopped = Some(true);
+                        for req in &mut next.requests {
+                            for part in &mut req.participants {
+                                if part.target == op.target && part.state == "participating" {
+                                    part.generation = generation;
+                                }
                             }
                         }
                     }
@@ -6396,6 +6436,69 @@ mod tests {
             .await;
         assert_eq!(stopped["status"], "ok", "stop_thread failed: {stopped}");
         assert_eq!(stopped["stopRequested"], true);
+
+        // 5c. Watcher's own stop leaves the thread Watcher's (Zach, November 29, 2026): nothing marks the participation
+        // stopped, and a send Watcher makes right after it is admitted and goes.
+        let stopped_target = WatcherThreadTarget::new(&host_id, &thread_id);
+        assert!(
+            watcher
+                .record_snapshot()
+                .requests
+                .iter()
+                .flat_map(|r| r.participants.iter())
+                .filter(|p| p.target == stopped_target)
+                .all(|p| p.automation_stopped != Some(true)),
+            "Watcher's own stop marked the participation automationStopped"
+        );
+        let after_input = SendToThreadInput {
+            request_id: req_id.clone(),
+            retry_key: Uuid::new_v4().to_string(),
+            target: stopped_target.clone(),
+            text: "Prompt after the stop".into(),
+            delivery: Some("now".into()),
+            expected_last_user_message_id: None,
+            expected_turn_id: None,
+            go_merge: None,
+        };
+        let after_digest = WatcherControlCall::SendToThread(after_input.clone()).digest();
+        let after = watcher
+            .admit_remote(
+                json!({
+                    "master": master,
+                    "request": {
+                        "id": req_id,
+                        "watcher": master.target,
+                        "rootUserMessageId": "root-1",
+                        "createdAt": created_at,
+                    },
+                    "ceiling": "full-access",
+                    "operation": {
+                        "id": Uuid::new_v4().to_string(),
+                        "requestId": req_id,
+                        "retryKey": after_input.retry_key,
+                        "digest": after_digest,
+                        "action": "send",
+                        "target": { "hostId": host_id, "threadId": thread_id },
+                        "generation": 1,
+                        "delivery": "now",
+                        "deliveryState": "queued",
+                        "createdAt": created_at,
+                        "updatedAt": created_at,
+                        "receiptId": Uuid::new_v4().to_string(),
+                        "cardId": Uuid::new_v4().to_string(),
+                        "draftId": Uuid::new_v4().to_string(),
+                        "messageId": Uuid::new_v4().to_string(),
+                        "anchorMessageId": "root-1",
+                    },
+                    "call": { "name": "send_to_thread", "input": after_input },
+                }),
+                "desktop-1",
+                "Desktop",
+                true,
+            )
+            .await;
+        assert_eq!(after["status"], "ok", "send after Watcher's own stop_thread was refused: {after}");
+        mock.complete_turn(&thread_id, "Synthetic reply after the stop");
 
         // 6. Settle thread (generation bumped to 1 by stop) and verify workspaceSettledAt is set.
         let settle_input = SettleThreadInput {

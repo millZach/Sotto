@@ -66,7 +66,8 @@ const unsettled = (operation: Readonly<WatcherOperation>): boolean => operation.
   || operation.deliveryState === 'queued' || operation.deliveryState === 'dispatching' || operation.deliveryState === 'uncertain'
 
 /**
- * A participation Watcher stopped: Watcher's own Stop of the thread, or a stopped request on a thread Watcher started.
+ * A participation Watcher stopped: one marked `automationStopped`, as a confirmed Stop all on a paired host or an unwatch
+ * marks it, or a stopped request on a thread Watcher started. Watcher's own Stop marks none (November 29, 2026).
  * It holds the thread's queue for the user's review, and the user's own command in the thread is that review (ADR-0073).
  */
 export const stoppedParticipation = (request: Readonly<WatcherRequest>, participant: Readonly<WatcherRequest['participants'][number]>): boolean =>

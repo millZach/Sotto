@@ -12,7 +12,6 @@ import { antigravityFixture } from '../fixtures/fakeAntigravityFixture'
 import { FakeProviderHost } from '../fixtures/fakeProviderHost'
 import { testCredentials } from '../fixtures/testCredentials'
 import { DEFAULT_SETTINGS } from '../../src/shared/settings'
-import { WATCHER_STOP_PAUSE } from '../../src/main/agents/followups'
 import { queueHold } from '../../src/main/agents/watcherSendHolds'
 import { watcherMessageRequests, watcherRequestLine, watcherRequestNote, watcherTextAsTyped } from '../../src/main/agents/watcherRequestNote'
 import { watcherDisplayPrompt } from '../../src/main/agents/watcherMessageDisplay'
@@ -467,7 +466,7 @@ it('refuses a request appearing during the read without consuming new-thread sta
   expect(f.service.startsInFlight()).toBe(0)
 })
 
-it('fences an admitted send still waiting on a read before targeted Stop', async () => {
+it('fences an admitted send still waiting on a read before targeted Stop, and admits the next one at once', async () => {
   const f = await fixture(), first = await f.call('start_thread', f.start())
   if (first.status !== 'ok' || !('target' in first)) throw new Error('start refused')
   await f.finish(first.target.threadId)
@@ -483,8 +482,9 @@ it('fences an admitted send still waiting on a read before targeted Stop', async
     released.resolve()
     expect(await machine).toMatchObject({ status: 'refused', code: 'REQUEST_NOT_ACTIVE' })
     expect(f.workspace.adapters.codex.commands.some(item => item.type === 'send' && item.text === 'Synthetic stopped preparation')).toBe(false)
+    // Watcher's own Stop voids what it prepared before, not what it sends after (November 29, 2026).
     expect(await f.call('send_to_thread', { requestId: f.requestId, retryKey: randomUUID(), target: first.target, delivery: 'queue', text: 'Synthetic stopped replenishment' }))
-      .toMatchObject({ status: 'refused', code: 'REQUEST_NOT_ACTIVE' })
+      .toMatchObject({ status: 'ok' })
   } finally { released.resolve(); await machine }
 })
 
@@ -761,72 +761,26 @@ it('fences remove-followup and branch controls as user reconfiguration', async (
   expect(generation(other.target.threadId)).toBeGreaterThan(otherBefore)
 })
 
-// A machine Stop keeps the user's queue whole for their review, paused by Watcher so Resume queue is there to give it.
-const pausedByWatcher = <T extends object>(items: T[]): T[] => items.map(item => ({ ...item, status: 'paused', pausedBy: 'watcher', error: WATCHER_STOP_PAUSE }))
-
-it('keeps preexisting user queues intact when machine Stop interrupts their thread', async () => {
+// Watcher's own Stop is a plain interrupt (Zach, November 29, 2026): it no longer holds the thread's queue for the user's
+// review as Watcher's. What the user had queued waits only as after any interrupted turn, and Resume queue sends it.
+it('pauses the user\'s queue after Watcher\'s own Stop only as any interrupted turn does, not as Watcher\'s hold', async () => {
   const f = await fixture()
   await f.control.commandShell({ type: 'create-thread', projectId: f.project.id, title: 'Synthetic user worker', modelId: f.model.id })
   const threadId = f.control.shell().activeThreadId!
   await f.control.commandShell({ type: 'manual-send', threadId, draftId: randomUUID(), text: 'Synthetic user work' })
   await f.control.commandShell({ type: 'queue-followup', threadId, draftId: randomUUID(), text: 'Synthetic preexisting user queue' })
-  const queued = f.control.shell().followups!.filter(item => item.threadId === threadId)
-  expect(queued).toHaveLength(1)
+  expect(f.control.shell().followups!.filter(item => item.threadId === threadId)).toHaveLength(1)
   expect(await f.call('stop_thread', { requestId: f.requestId, retryKey: randomUUID(), target: { hostId: f.control.hostId()!, threadId } })).toMatchObject({ status: 'ok' })
-  await vi.waitFor(() => expect(f.control.shell().followups!.filter(item => item.threadId === threadId)).toEqual(pausedByWatcher(queued)))
-  expect(f.workspace.adapters.codex.commands.some(item => item.type === 'send' && item.text === 'Synthetic preexisting user queue')).toBe(false)
-})
-
-
-it('pauses news that joins a queue the Watcher stop paused, so the whole queue says why it waits', async () => {
-  const f = await fixture()
-  await f.control.commandShell({ type: 'create-thread', projectId: f.project.id, title: 'Synthetic user worker', modelId: f.model.id })
-  const threadId = f.control.shell().activeThreadId!
-  await f.control.commandShell({ type: 'manual-send', threadId, draftId: randomUUID(), text: 'Synthetic user work' })
-  await f.control.commandShell({ type: 'queue-followup', threadId, draftId: randomUUID(), text: 'Synthetic preexisting user queue' })
-  expect(await f.call('stop_thread', { requestId: f.requestId, retryKey: randomUUID(), target: { hostId: f.control.hostId()!, threadId } })).toMatchObject({ status: 'ok' })
-  await vi.waitFor(() => expect(f.control.shell().followups!.find(item => item.threadId === threadId)?.pausedBy).toBe('watcher'))
-  await f.control.deliverWakeUp(threadId, { pullRequest: { url: 'https://github.com/synthetic/project/pull/6', number: 6, title: 'Synthetic pull request' },
-    startedBy: 'agent', startedAt: new Date().toISOString(), head: null, ended: null, changes: [{ kind: 'checks-passed', count: 1, required: true }] }, { tool: false })
-  await vi.waitFor(() => expect(f.control.shell().followups!.filter(item => item.threadId === threadId).map(item => [item.wakeUp ? 'wake-up' : item.text, item.status, item.pausedBy]))
-    .toEqual([['Synthetic preexisting user queue', 'paused', 'watcher'], ['wake-up', 'paused', 'watcher']]))
-  expect(f.workspace.adapters.codex.commands.some(item => item.type === 'send' && item.text.includes('pull/6'))).toBe(false)
-})
-
-it.each(['persistence', 'queue cleanup'])('keeps saved user prompts waiting when a worker completes during machine Stop %s', async delay => {
-  const f = await fixture()
-  await f.control.commandShell({ type: 'create-thread', projectId: f.project.id, title: 'Synthetic user worker', modelId: f.model.id })
-  const threadId = f.control.shell().activeThreadId!
-  await f.control.commandShell({ type: 'manual-send', threadId, draftId: randomUUID(), text: 'Synthetic user work' })
-  await f.control.commandShell({ type: 'queue-followup', threadId, draftId: randomUUID(), text: 'Synthetic saved user prompt' })
-  const queued = f.control.shell().followups!.filter(item => item.threadId === threadId)
-  const entered = deferred<void>(), release = deferred<void>()
-  let held = false
-  const update = f.control.watcherRecords.update.bind(f.control.watcherRecords), cancel = f.control.cancelWatcherQueue.bind(f.control)
-  const saving = vi.spyOn(f.control.watcherRecords, 'update').mockImplementation(async change => {
-    const pending = update(change)
-    if (delay === 'persistence' && !held && f.service.preserveUserQueue(threadId)) { held = true; entered.resolve(); await release.promise }
-    await pending
-  })
-  const cancelling = vi.spyOn(f.control, 'cancelWatcherQueue').mockImplementation(async ids => {
-    if (delay === 'queue cleanup' && !held && f.service.preserveUserQueue(threadId)) { held = true; entered.resolve(); await release.promise }
-    await cancel(ids)
-  })
-  const stop = f.call('stop_thread', { requestId: f.requestId, retryKey: randomUUID(), target: { hostId: f.control.hostId()!, threadId } })
-  try {
-    await entered.promise
-    expect(f.service.preserveUserQueue(threadId)).toBe(true)
-    await f.finish(threadId)
-  } finally { release.resolve() }
-  const result = await stop
-  saving.mockRestore(); cancelling.mockRestore()
-  expect(f.workspace.adapters.codex.commands.filter(item => item.type === 'send' && item.text === 'Synthetic saved user prompt')).toHaveLength(0)
-  await vi.waitFor(() => expect(f.control.shell().followups!.filter(item => item.threadId === threadId)).toEqual(pausedByWatcher(queued)))
-  expect(result).toMatchObject({ status: 'ok' })
+  expect(f.service.preserveUserQueue(threadId)).toBe(false)
+  await f.finish(threadId)
+  const queued = () => f.control.shell().followups!.filter(item => item.threadId === threadId)
+  await vi.waitFor(() => expect(queued()).toEqual([expect.objectContaining({ status: 'paused', text: 'Synthetic preexisting user queue' })]))
+  expect(queued()[0]).not.toHaveProperty('pausedBy')
+  expect(queued()[0]!.error).not.toContain('Watcher stopped this thread')
   expect((await f.control.commandShell({ type: 'resume-followups', threadId })).error).toBeNull()
-  await vi.waitFor(() => expect(f.workspace.adapters.codex.commands.filter(item => item.type === 'send' && item.text === 'Synthetic saved user prompt')).toHaveLength(1))
-  expect(f.service.state().watchedThreads.find(item => item.target.threadId === threadId)!.participation[0]!.state).toBe('taken-over')
+  await vi.waitFor(() => expect(f.workspace.adapters.codex.commands.some(item => item.type === 'send' && item.text === 'Synthetic preexisting user queue')).toBe(true))
 })
+
 
 it('automatically sends an ordinary user queue on completion while Watcher has never participated', async () => {
   const f = await fixture()
@@ -1773,8 +1727,8 @@ it('keeps Watcher’s waiting news queued and a stopped thread’s queue held wh
     await expect(f.control.pruneWatcherWakeUps()).resolves.toBeUndefined()
     expect(hidden().map(item => item.id)).toEqual(waiting)
   } finally { restore() }
-  // The queue asks whether Watcher's Stop holds the thread: it still does.
-  expect(await f.call('stop_thread', { requestId: f.requestId, retryKey: randomUUID(), target: started.target })).toMatchObject({ status: 'ok' })
+  // The queue asks whether the user's Stop on Watcher holds the thread Watcher started: it still does.
+  expect((await f.control.commandShell({ type: 'interrupt', threadId: f.id })).error).toBeNull()
   await vi.waitFor(() => expect(f.service.preserveUserQueue(worker)).toBe(true))
   restore = hostless()
   try { expect(f.service.preserveUserQueue(worker)).toBe(true) } finally { restore() }
@@ -2354,7 +2308,7 @@ it.each(['list_threads', 'list_projects', 'list_working_copies'] as const)('rest
 })
 
 
-it('keeps news and checkpoint evidence from restarting a worker stopped by Watcher until user review', async () => {
+it('keeps news and checkpoint evidence of a worker Watcher stopped, and lets its wake-up go once the stopped turn ends', async () => {
   const f = await fixture(), first = await f.call('start_thread', f.start())
   if (first.status !== 'ok' || !('target' in first)) throw new Error('start refused')
   expect(await f.call('stop_thread', { requestId: f.requestId, retryKey: randomUUID(), target: first.target })).toMatchObject({ status: 'ok' })
@@ -2364,18 +2318,15 @@ it('keeps news and checkpoint evidence from restarting a worker stopped by Watch
     availability: 'available', changedFiles: 1 })
   await f.service.wakes.drained()
   const watched = f.service.state().watchedThreads.find(item => item.target.threadId === first.target.threadId)!
-  expect(watched.participation[0]).toMatchObject({ automationStopped: true, promptCount: 1 })
+  expect(watched.participation[0]).toMatchObject({ state: 'participating', promptCount: 1 })
+  expect(watched.participation[0]).not.toHaveProperty('automationStopped')
   expect(watched.evidence).toEqual(expect.arrayContaining([expect.objectContaining({ source: 'checkpoint', checkpointId, changedFiles: 1 })]))
   expect(f.service.watchedThreadIds()).toContain(first.target.threadId)
   expect(f.service.state().news?.some(item => item.target.threadId === first.target.threadId)).toBe(true)
   await f.control.deliverWakeUp(first.target.threadId, { pullRequest: { url: 'https://github.com/synthetic/project/pull/4', number: 4, title: 'Synthetic pull request' },
     startedBy: 'user', head: null, ended: null, changes: [{ kind: 'checks-passed', count: 1, required: true }] }, { tool: false })
   await f.control.commandShell({ type: 'refresh', provider: 'codex' })
-  expect(f.control.shell().followups!.find(item => item.threadId === first.target.threadId && item.wakeUp)).toMatchObject({ status: 'queued' })
-  expect(f.workspace.adapters.codex.commands.filter(item => item.type === 'send' && item.text.includes('pull/4'))).toHaveLength(0)
-  expect((await f.control.commandShell({ type: 'resume-followups', threadId: first.target.threadId })).error).toBeNull()
   await vi.waitFor(() => expect(f.workspace.adapters.codex.commands.filter(item => item.type === 'send' && item.text.includes('pull/4'))).toHaveLength(1))
-  expect(f.service.state().watchedThreads.find(item => item.target.threadId === first.target.threadId)!.participation[0]).toMatchObject({ state: 'taken-over', promptCount: 1 })
   expect(f.workspace.adapters.codex.commands.filter(item => item.type === 'answer')).toHaveLength(0)
 })
 
