@@ -44,6 +44,38 @@ const pairs = (record: Record<string, string> | undefined) => Object.entries(rec
  * servers, so only local ones go.
  */
 export async function readAntigravityUserServers(path: string, httpServers: boolean): Promise<AntigravitySessionServer[]> {
+  const servers: AntigravitySessionServer[] = []
+  for (const [name, entry] of await readEntries(path)) {
+    if (entry.disabled || needsMoreThanAcp(entry)) continue
+    const url = entry.url ?? entry.serverUrl
+    if (entry.command) servers.push({ name, command: entry.command, args: entry.args ?? [], env: pairs(entry.env) })
+    else if (url && httpServers && /^https?:\/\/./i.test(url)) servers.push({ name, type: 'http', url, headers: pairs(entry.headers) })
+  }
+  return servers
+}
+
+/**
+ * Sotto's own `agy` MCP file, under the `--gemini-dir` every thread's `agy` runs with (`antigravityFolders.ts`). Unlike
+ * the user's file, `agy` reads this one itself, for Watcher's thread as for every other, and starts its local servers
+ * as its own children for as long as it runs.
+ */
+export function antigravityOwnMcpConfig(gemini: string): string { return join(gemini, 'config', 'mcp_config.json') }
+
+/**
+ * The local servers `agy` starts by itself from a file it reads directly: every entry with a command that is not
+ * switched off, settings ACP cannot carry included, since `agy` reads those itself. Only for knowing their processes as
+ * the session's own rather than background work; never handed to a session.
+ */
+export async function readAntigravityStartedServers(path: string): Promise<AntigravityStdioServer[]> {
+  const servers: AntigravityStdioServer[] = []
+  for (const [name, entry] of await readEntries(path)) {
+    if (!entry.disabled && entry.command) servers.push({ name, command: entry.command, args: entry.args ?? [], env: [] })
+  }
+  return servers
+}
+
+/** A file's entries in `agy`'s schema, in its order. A missing, empty or unreadable file has none, and a malformed entry is left out alone. */
+async function readEntries(path: string): Promise<[string, Entry][]> {
   let text: string
   try { text = await readFile(path, 'utf8') } catch { return [] }
   if (!text.trim()) return []
@@ -51,13 +83,10 @@ export async function readAntigravityUserServers(path: string, httpServers: bool
   try { parsed = JSON.parse(text) } catch { return [] }
   const config = configSchema.safeParse(parsed)
   if (!config.success) return []
-  const servers: AntigravitySessionServer[] = []
+  const entries: [string, Entry][] = []
   for (const [name, value] of Object.entries(config.data.mcpServers ?? {})) {
     const entry = entrySchema.safeParse(value)
-    if (!name || !entry.success || entry.data.disabled || needsMoreThanAcp(entry.data)) continue
-    const url = entry.data.url ?? entry.data.serverUrl
-    if (entry.data.command) servers.push({ name, command: entry.data.command, args: entry.data.args ?? [], env: pairs(entry.data.env) })
-    else if (url && httpServers && /^https?:\/\/./i.test(url)) servers.push({ name, type: 'http', url, headers: pairs(entry.data.headers) })
+    if (name && entry.success) entries.push([name, entry.data])
   }
-  return servers
+  return entries
 }

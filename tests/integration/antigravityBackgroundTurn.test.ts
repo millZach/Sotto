@@ -888,6 +888,75 @@ describe('Antigravity ACP background work, reactive continuations, worker questi
     expect(overflowWork.some(item => item.label === 'sleep 30')).toBe(true)
   })
 
+  // agy reads Sotto's own `--gemini-dir/config/mcp_config.json` itself and runs every local server switched on there,
+  // settings ACP cannot carry included, for as long as it runs: those are its own, not background work.
+  const ownServers = {
+    'colab-mcp': { command: 'C:\\Users\\someone\\.local\\bin\\colab-mcp.exe', args: [] },
+    folder: { command: 'folder-mcp', args: ['--serve'], cwd: '/srv/mcp', oauth: { clientId: 'id' } },
+    off: { command: 'off-mcp', disabled: true },
+  }
+  const ownServerRows = (): ChildProcessRow[] => [
+    { pid: 601, startedAt: Date.now() - 60_000, argv: ['C:\\Users\\someone\\.local\\bin\\colab-mcp.exe'], marks: [] },
+    { pid: 602, startedAt: Date.now() - 60_000, argv: ['folder-mcp', '--serve'], marks: [] },
+    { pid: 603, startedAt: Date.now() - 100, argv: ['bash', '-c', 'sleep 30'], marks: [] },
+  ]
+  const writeOwnServers = async (dir: string) => {
+    const config = join(dir, 'antigravity', 'gemini', 'config')
+    await mkdir(config, { recursive: true })
+    await writeFile(join(config, 'mcp_config.json'), JSON.stringify({ mcpServers: ownServers }), 'utf8')
+  }
+  // A thread's own sessions, not the probe `connect` runs in a scratch folder.
+  const handedServers = async (statePath: string, projectDir: string, method: string) => {
+    const { readFile } = await import('node:fs/promises')
+    return (await readFile(statePath, 'utf8')).trim().split('\n').map(line => JSON.parse(line) as { method: string; params?: { cwd?: string; mcpServers?: { name: string }[] } })
+      .filter(entry => entry.method === method && entry.params?.cwd === projectDir).map(entry => entry.params?.mcpServers?.map(server => server.name))
+  }
+
+  it('never counts the local servers agy starts from Sotto’s own MCP file as Watcher’s background work, and never hands Watcher’s session them or the user’s', async () => {
+    const userDir = await mkdtemp(join(tmpdir(), 'sotto-agy-user-mcp-'))
+    cleanups.push(() => rm(userDir, { recursive: true, force: true }))
+    const userMcpConfig = join(userDir, 'mcp_config.json')
+    await writeFile(userMcpConfig, JSON.stringify({ mcpServers: { files: { command: 'files-mcp' } } }), 'utf8')
+    const { host, dir, projectDir, statePath } = await setup({ userMcpConfig, childRows: ownServerRows })
+    await writeOwnServers(dir)
+    host.useLaunchProfiles({ profileFor: async id => id === 't-watcher'
+      ? { kind: 'watcher', server: { name: 'sotto_threads', type: 'http', url: 'http://127.0.0.1:9/mcp', headers: [] }, toolNames: ['list_threads'], revoke: () => undefined }
+      : undefined })
+    await host.execute({ type: 'create-thread', commandId: 'c-watcher', projectId: 'proj-1', threadId: 't-watcher', title: 'Watcher', modelId: 'gemini-3.1-pro' })
+    expect(await handedServers(statePath, projectDir, 'session/new')).toEqual([['sotto_threads']])
+
+    const work = async () => (await host.snapshot()).threads.find(t => t.id === 't-watcher')?.backgroundWork?.map(item => item.label)
+    await host.execute({ type: 'send', threadId: 't-watcher', commandId: 's-watcher-1', messageId: 'm-watcher-1', text: 'command-with-mcp-and-conhost' })
+    await expect.poll(async () => (await host.snapshot()).threads.find(t => t.id === 't-watcher')?.lastTurn).toEqual({ id: 'm-watcher-1', status: 'completed' })
+    expect(await work()).toEqual(['sleep 30'])
+
+    // A new process resumes the session and reads Sotto's file again before it looks.
+    host.disconnect(); await host.closed(); await host.connect()
+    await host.execute({ type: 'send', threadId: 't-watcher', commandId: 's-watcher-2', messageId: 'm-watcher-2', text: 'command-with-mcp-and-conhost' })
+    await expect.poll(async () => (await host.snapshot()).threads.find(t => t.id === 't-watcher')?.lastTurn).toEqual({ id: 'm-watcher-2', status: 'completed' })
+    expect(await handedServers(statePath, projectDir, 'session/resume')).toEqual([['sotto_threads']])
+    expect(await work()).toEqual(['sleep 30'])
+  })
+
+  it('never counts the local servers agy starts from Sotto’s own MCP file or the user’s as another thread’s background work', async () => {
+    const userDir = await mkdtemp(join(tmpdir(), 'sotto-agy-user-mcp-'))
+    cleanups.push(() => rm(userDir, { recursive: true, force: true }))
+    const userMcpConfig = join(userDir, 'mcp_config.json')
+    await writeFile(userMcpConfig, JSON.stringify({ mcpServers: { files: { command: 'files-mcp', args: ['--root', '.'] } } }), 'utf8')
+    const { host, dir, projectDir, statePath } = await setup({
+      userMcpConfig,
+      childRows: () => [...ownServerRows(), { pid: 604, startedAt: Date.now() - 60_000, argv: ['files-mcp', '--root', '.'], marks: [] }],
+    })
+    await writeOwnServers(dir)
+    await host.execute({ type: 'create-thread', commandId: 'c-worker', projectId: 'proj-1', threadId: 't-worker', title: 'Worker', modelId: 'gemini-3.1-pro' })
+    // agy reads its own file itself; only the user's servers go in the session.
+    expect(await handedServers(statePath, projectDir, 'session/new')).toEqual([['files']])
+
+    await host.execute({ type: 'send', threadId: 't-worker', commandId: 's-worker-1', messageId: 'm-worker-1', text: 'command-with-mcp-and-conhost' })
+    await expect.poll(async () => (await host.snapshot()).threads.find(t => t.id === 't-worker')?.lastTurn).toEqual({ id: 'm-worker-1', status: 'completed' })
+    expect((await host.snapshot()).threads.find(t => t.id === 't-worker')?.backgroundWork?.map(item => item.label)).toEqual(['sleep 30'])
+  })
+
   it('keeps text-backgrounded agy commands in backgroundWork and delivers Watcher turn-finished news when wakeup posts GPU DONE', async () => {
     const { host } = await setup({ reactiveTurnSettleMs: 30, reactiveTurnWaitMs: 60, lookBeforeEndMs: 50 })
     await host.execute({ type: 'create-thread', commandId: 'c-colab', projectId: 'proj-1', threadId: 't-colab', title: 'Colab', modelId: 'gemini-3.1-pro' })
