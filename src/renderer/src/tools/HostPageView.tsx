@@ -57,17 +57,23 @@ export function keyInput(event: { key: string; code: string; keyCode: number; al
 /** How close in time and place a press must follow the last to count as a double or triple click, as most systems take it. */
 export const MULTI_CLICK_MS = 500
 const MULTI_CLICK_DISTANCE = 4
+type PointerAt = { readonly button: number; readonly x: number; readonly y: number }
+const near = (a: PointerAt, b: PointerAt): boolean => Math.abs(a.x - b.x) <= MULTI_CLICK_DISTANCE && Math.abs(a.y - b.y) <= MULTI_CLICK_DISTANCE
 /**
  * Counts presses into single, double and triple clicks. A pointer event's own `detail` is 0 in Chromium, so it can't say.
+ * A release away from its press was a drag, which starts the count again.
  */
-export function clickCounter(now: () => number = () => performance.now()): (press: { button: number; x: number; y: number }) => number {
-  let last: { button: number; x: number; y: number; at: number; count: number } | null = null
-  return press => {
-    const at = now()
-    const again = last && last.button === press.button && at - last.at <= MULTI_CLICK_MS && Math.abs(press.x - last.x) <= MULTI_CLICK_DISTANCE && Math.abs(press.y - last.y) <= MULTI_CLICK_DISTANCE
-    const count = again ? Math.min(3, last!.count + 1) : 1
-    last = { ...press, at, count }
-    return count
+export function clickCounter(now: () => number = () => performance.now()): { press(at: PointerAt): number; release(at: PointerAt): void } {
+  let last: (PointerAt & { readonly at: number; readonly count: number }) | null = null
+  return {
+    press: press => {
+      const at = now()
+      const again = last && last.button === press.button && at - last.at <= MULTI_CLICK_MS && near(press, last)
+      const count = again ? Math.min(3, last!.count + 1) : 1
+      last = { ...press, at, count }
+      return count
+    },
+    release: release => { if (last && last.button === release.button && !near(release, last)) last = null },
   }
 }
 
@@ -133,13 +139,17 @@ export class PageInputQueue {
     if (!next) return
     if (next === this.move) this.move = null
     this.busy = true
-    if (next.type === 'mouse') this.sent = { x: next.x, y: next.y }
     const moved = next.type === 'mouse' && next.action === 'move'
+    // Only a new action that arrives says the page is reachable again: a move, a release or a key let go may follow a
+    // press that was lost, and must not take its warning away.
+    const fresh = next.type === 'mouse' ? next.action === 'down' : next.type === 'key' ? next.action === 'down' : true
     void this.deliver(next).then(result => result.ok ? { ok: true as const } : { ok: false as const, ...result.message ? { message: result.message } : {} }, () => ({ ok: false as const }))
       .then(outcome => {
         this.busy = false
+        // Where the pointer is on the page is known only from a mouse event that arrived.
+        if (next.type === 'mouse') this.sent = outcome.ok ? { x: next.x, y: next.y } : null
         // A lost hover is not worth a warning; the next input says whether the page is reachable.
-        if (outcome.ok || !moved) this.report(outcome)
+        if (outcome.ok ? fresh : !moved) this.report(outcome)
         this.pump()
       })
   }
@@ -231,16 +241,16 @@ export function HostPageView({ page, threadId, bridge, shown, connected, link = 
   const send = useCallback((input: HostPageInputRequest): void => { if (live) inputs.push(input) }, [live, inputs])
   const shownFrame = useRef(frame)
   shownFrame.current = frame
-  const picture = useRef<HTMLImageElement>(null)
+  // The picture's own pixels, once the picture that holds them has loaded; until then the page's size stands in for them.
+  const loaded = useRef<{ readonly frame: HostBrowserFrame; readonly width: number; readonly height: number } | null>(null)
   /** Where a point in the pane is on the page, through the picture drawn there now (`pagePoint`). */
   const at = (event: { clientX: number; clientY: number }): { x: number; y: number } => {
     const rect = element.current!.getBoundingClientRect()
-    const image = picture.current
     const drawn = shownFrame.current
-    const natural = image && image.naturalWidth > 0 && image.naturalHeight > 0 ? { width: image.naturalWidth, height: image.naturalHeight } : null
+    const natural = loaded.current && loaded.current.frame === drawn ? { width: loaded.current.width, height: loaded.current.height } : null
     return pagePoint({ x: event.clientX - rect.left, y: event.clientY - rect.top }, rect, natural, drawn ? { width: drawn.width, height: drawn.height } : null)
   }
-  const [countClick] = useState(() => clickCounter())
+  const [counter] = useState(() => clickCounter())
   const clicks = useRef<Partial<Record<number, number>>>({})
   const onPointerMove = (event: React.PointerEvent<HTMLDivElement>): void => {
     if (!live) return
@@ -252,8 +262,10 @@ export function HostPageView({ page, threadId, bridge, shown, connected, link = 
     if (action === 'down') { element.current?.focus(); event.currentTarget.setPointerCapture?.(event.pointerId) }
     event.preventDefault()
     // A release carries the count its press had, so a double click's second press and release both say two.
-    const clickCount = action === 'down' ? countClick({ button: event.button, x: event.clientX, y: event.clientY }) : clicks.current[event.button] ?? 1
+    const where = { button: event.button, x: event.clientX, y: event.clientY }
+    const clickCount = action === 'down' ? counter.press(where) : clicks.current[event.button] ?? 1
     if (action === 'down') clicks.current[event.button] = clickCount
+    else counter.release(where)
     send({ type: 'mouse', action, ...at(event), button, clickCount, modifiers: inputModifiers(event) })
   }
   // Wheel events are taken here rather than scrolling the window behind the page, so the listener is not passive.
@@ -285,7 +297,7 @@ export function HostPageView({ page, threadId, bridge, shown, connected, link = 
       onContextMenu={event => event.preventDefault()} onKeyDown={event => onKey(event, 'down')} onKeyUp={event => onKey(event, 'up')}
       onPaste={event => { const text = event.clipboardData.getData('text/plain').slice(0, 4000); if (text) { event.preventDefault(); send({ type: 'text', text }) } }}
       onCompositionEnd={event => { if (event.data) send({ type: 'text', text: event.data.slice(0, 4000) }) }}>
-      {frame ? <img ref={picture} className="host-page__frame" src={`data:image/jpeg;base64,${frame.data}`} alt="" draggable={false} data-size={`${frame.width}x${frame.height}`} /> : null}
+      {frame ? <img onLoad={event => { const image = event.currentTarget; if (frame && image.naturalWidth > 0 && image.naturalHeight > 0) loaded.current = { frame, width: image.naturalWidth, height: image.naturalHeight } }} className="host-page__frame" src={`data:image/jpeg;base64,${frame.data}`} alt="" draggable={false} data-size={`${frame.width}x${frame.height}`} /> : null}
     </div>
     {problem ? <p className="browser-problem host-page__problem" role="alert">{problem.message}</p> : null}
   </div>

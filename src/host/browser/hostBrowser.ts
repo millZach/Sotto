@@ -291,11 +291,7 @@ export interface UserAgentMetadata {
   readonly mobile: boolean; readonly bitness: string; readonly wow64: boolean
 }
 /** What a page's `navigator.userAgentData` says of the browser, as read before any override. */
-export interface UserAgentData {
-  readonly brands?: readonly UserAgentBrand[]; readonly fullVersionList?: readonly UserAgentBrand[]
-  readonly platform?: string; readonly platformVersion?: string; readonly architecture?: string; readonly model?: string
-  readonly mobile?: boolean; readonly bitness?: string; readonly wow64?: boolean
-}
+export type UserAgentData = Partial<UserAgentMetadata>
 
 /** The brand a browser names itself by in its client hints, from where it is installed; Chromium names only Chromium. */
 export function browserBrand(executable: string): string | null {

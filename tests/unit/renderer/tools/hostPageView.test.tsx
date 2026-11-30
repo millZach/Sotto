@@ -193,9 +193,10 @@ describe('a paired host\'s page drawn from its pictures (ADR-0198)', () => {
     expect(pagePoint({ x: 12.4, y: -3 }, box, null, null)).toEqual({ x: 12, y: 0 })
   })
 
-  it('counts presses close in time and place, by button, up to three', () => {
+  it('counts presses close in time and place, by button, up to three, and starts again after a drag', () => {
     let now = 0
-    const count = clickCounter(() => now)
+    const counter = clickCounter(() => now)
+    const count = counter.press
     expect(count({ button: 0, x: 10, y: 10 })).toBe(1)
     now += 200; expect(count({ button: 0, x: 12, y: 11 })).toBe(2)
     now += 200; expect(count({ button: 0, x: 12, y: 11 })).toBe(3)
@@ -203,6 +204,40 @@ describe('a paired host\'s page drawn from its pictures (ADR-0198)', () => {
     now += MULTI_CLICK_MS + 1; expect(count({ button: 0, x: 12, y: 11 })).toBe(1)
     now += 100; expect(count({ button: 2, x: 12, y: 11 })).toBe(1)
     now += 100; expect(count({ button: 2, x: 40, y: 11 })).toBe(1)
+    // A quick drag, then a press back where it started, is a new click.
+    now += 100; expect(count({ button: 0, x: 100, y: 100 })).toBe(1)
+    counter.release({ button: 0, x: 160, y: 100 })
+    now += 100; expect(count({ button: 0, x: 100, y: 100 })).toBe(1)
+  })
+
+  it('keeps a lost press\'s warning when its release or a move arrives, and takes it away at the next press that does', async () => {
+    const outcomes: boolean[] = []
+    const queue = new PageInputQueue(async input => ({ ok: !(input.type === 'mouse' && input.action === 'down' && input.x === 10) }), outcome => { outcomes.push(outcome.ok) })
+    const settle = (): Promise<void> => new Promise(resolve => setTimeout(resolve, 0))
+    queue.push({ type: 'mouse', action: 'down', x: 10, y: 10, button: 'left', clickCount: 1, modifiers: 0 })
+    queue.push({ type: 'mouse', action: 'up', x: 10, y: 10, button: 'left', clickCount: 1, modifiers: 0 })
+    queue.pointer({ type: 'mouse', action: 'move', x: 15, y: 10, button: 'none', clickCount: 0, modifiers: 0 })
+    for (let step = 0; step < 6; step++) await settle()
+    expect(outcomes).toEqual([false])
+    queue.push({ type: 'mouse', action: 'down', x: 20, y: 10, button: 'left', clickCount: 1, modifiers: 0 })
+    for (let step = 0; step < 6; step++) await settle()
+    expect(outcomes).toEqual([false, true])
+  })
+
+  it('sends the newest of the moves made while one was on its way, and moves to a press\'s point again after a move there was lost', async () => {
+    const sent: HostPageInputRequest[] = []
+    const answers: ((ok: boolean) => void)[] = []
+    const queue = new PageInputQueue(input => { sent.push(input); return new Promise(resolve => { answers.push(ok => resolve({ ok })) }) }, () => undefined)
+    const answer = async (ok: boolean): Promise<void> => { answers.shift()!(ok); await new Promise(resolve => setTimeout(resolve, 0)) }
+    const move = (x: number) => queue.pointer({ type: 'mouse', action: 'move', x, y: 10, button: 'none', clickCount: 0, modifiers: 0 })
+    move(1); move(2); move(3); move(4)
+    await answer(true)
+    expect(sent.map(input => input.type === 'mouse' ? input.x : -1)).toEqual([1, 4])
+    // The move to 4 is lost, so a press at 4 is sent with a move there first.
+    await answer(false)
+    queue.push({ type: 'mouse', action: 'down', x: 4, y: 10, button: 'left', clickCount: 1, modifiers: 0 })
+    await answer(true); await answer(true)
+    expect(sent.slice(2).map(input => input.type === 'mouse' ? `${input.action}@${input.x}` : '')).toEqual(['move@4', 'down@4'])
   })
 
   it('keeps a drag\'s button held on the way to its release, and sends only the newest drag move', async () => {
