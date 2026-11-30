@@ -5,7 +5,8 @@ import type { BrowserPage } from '../../../../src/shared/browser'
 import type { HostBrowserFrame } from '../../../../src/shared/hostBrowser'
 import { addressFromHost } from '../../../../src/shared/hostBrowser'
 import { hostEntityKey } from '../../../../src/shared/clientIdentity'
-import { HostPageView, inputModifiers, keyInput, threadHost } from '../../../../src/renderer/src/tools/HostPageView'
+import { HostPageView, MULTI_CLICK_MS, PageInputQueue, clickCounter, inputModifiers, keyInput, pagePoint, threadHost } from '../../../../src/renderer/src/tools/HostPageView'
+import type { HostPageInputRequest } from '../../../../src/shared/hostBrowser'
 import { ToolsPanel } from '../../../../src/renderer/src/tools/ToolsPanel'
 import { ToolsPanelStore } from '../../../../src/renderer/src/tools/toolsPanelStore'
 import { browserBridgeFixture, browserPage } from '../../../fixtures/renderer/browserBridge'
@@ -69,8 +70,10 @@ describe('a paired host\'s page drawn from its pictures (ADR-0198)', () => {
     fireEvent.keyDown(picture, { key: 'Tab', code: 'Tab', keyCode: 9 })
     fireEvent.wheel(picture, { deltaY: 3, deltaMode: 1, clientX: 200, clientY: 150 })
     fireEvent.paste(picture, { clipboardData: { getData: () => 'hello forge' } })
-    await waitFor(() => expect(browser.bridge.input).toHaveBeenCalledTimes(5))
+    await waitFor(() => expect(browser.bridge.input).toHaveBeenCalledTimes(6))
     expect(vi.mocked(browser.bridge.input).mock.calls.map(([request]) => request.input)).toEqual([
+      // The pointer arrives where it is pressed before the press, as a mouse's would.
+      { type: 'mouse', action: 'move', x: 60, y: 40, button: 'none', clickCount: 0, modifiers: 0 },
       { type: 'mouse', action: 'down', x: 60, y: 40, button: 'left', clickCount: 1, modifiers: 0 },
       { type: 'mouse', action: 'up', x: 60, y: 40, button: 'left', clickCount: 1, modifiers: 0 },
       { type: 'key', action: 'down', key: 'a', code: 'KeyA', keyCode: 65, text: 'a', modifiers: 0 },
@@ -84,15 +87,68 @@ describe('a paired host\'s page drawn from its pictures (ADR-0198)', () => {
     vi.useFakeTimers()
     const browser = hostBridge()
     vi.mocked(browser.bridge.watch).mockResolvedValueOnce({ ok: false, error: { code: 'unavailable', message: 'Forge is disconnected. Nothing was changed. Connect again to use its browser.' } })
-    vi.mocked(browser.bridge.input).mockResolvedValueOnce({ ok: false, error: { code: 'page-unavailable', message: 'This browser page has closed.' } })
+    vi.mocked(browser.bridge.input).mockImplementation(async request => request.input.type === 'mouse' && request.input.action === 'down'
+      ? { ok: false, error: { code: 'page-unavailable', message: 'This browser page has closed.' } } : { ok: true, value: undefined })
     render(<HostPageView page={page} threadId={threadId} bridge={browser.bridge} shown connected />)
     await act(async () => { await vi.advanceTimersByTimeAsync(150) })
     expect(screen.getByRole('alert').textContent).toBe('Forge is disconnected. Nothing was changed. Connect again to use its browser.')
     fireEvent.pointerDown(screen.getByRole('application'), { button: 0, clientX: 160, clientY: 90 })
     await act(async () => { await vi.advanceTimersByTimeAsync(0) })
-    expect(screen.getByRole('alert').textContent).toBe('Your click or key didn\'t reach the page. Nothing was changed there. Try again.')
+    // The host's own words say what happened.
+    expect(screen.getByRole('alert').textContent).toBe('This browser page has closed.')
     browser.draw({ pageId: PAGE, data: 'QUJD', width: 800, height: 600 })
     expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('says a lost click until the next input reaches the page, on a page that sends no new picture, and never says a lost hover', async () => {
+    const browser = hostBridge()
+    let failing = true
+    vi.mocked(browser.bridge.input).mockImplementation(async () => { if (failing) throw new Error('socket closed'); return { ok: true, value: undefined } })
+    render(<HostPageView page={page} threadId={threadId} bridge={browser.bridge} shown connected />)
+    const picture = screen.getByRole('application')
+    fireEvent.pointerMove(picture, { clientX: 300, clientY: 300, buttons: 0 })
+    await waitFor(() => expect(browser.bridge.input).toHaveBeenCalledTimes(1))
+    await act(async () => { await Promise.resolve() })
+    expect(screen.queryByRole('alert')).toBeNull()
+    fireEvent.keyDown(picture, { key: 'a', code: 'KeyA', keyCode: 65 })
+    expect((await screen.findByRole('alert')).textContent).toBe('Your click or key didn\'t reach the page. Nothing was changed there. Try again.')
+    failing = false
+    fireEvent.keyDown(picture, { key: 'b', code: 'KeyB', keyCode: 66 })
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())
+  })
+
+  it('never queues moves ahead of a click: moves made while one is on its way wait as the newest, and a press drops it for a move to its own point', async () => {
+    const browser = hostBridge()
+    const answers: (() => void)[] = []
+    vi.mocked(browser.bridge.input).mockImplementation(() => new Promise(resolve => { answers.push(() => resolve({ ok: true, value: undefined })) }))
+    const answer = async (): Promise<void> => { await waitFor(() => expect(answers.length).toBeGreaterThan(0)); await act(async () => { answers.shift()!() }) }
+    render(<HostPageView page={page} threadId={threadId} bridge={browser.bridge} shown connected />)
+    const picture = screen.getByRole('application')
+    for (let step = 0; step < 40; step++) fireEvent.pointerMove(picture, { clientX: 110 + step * 10, clientY: 60, buttons: 0 })
+    fireEvent.pointerDown(picture, { button: 0, clientX: 160, clientY: 90 })
+    fireEvent.pointerUp(picture, { button: 0, clientX: 160, clientY: 90 })
+    for (let sent = 0; sent < 4; sent++) await answer()
+    const inputs = vi.mocked(browser.bridge.input).mock.calls.map(([request]) => request.input)
+    expect(inputs).toEqual([
+      { type: 'mouse', action: 'move', x: 10, y: 10, button: 'none', clickCount: 0, modifiers: 0 },
+      { type: 'mouse', action: 'move', x: 60, y: 40, button: 'none', clickCount: 0, modifiers: 0 },
+      { type: 'mouse', action: 'down', x: 60, y: 40, button: 'left', clickCount: 1, modifiers: 0 },
+      { type: 'mouse', action: 'up', x: 60, y: 40, button: 'left', clickCount: 1, modifiers: 0 },
+    ])
+    expect(answers).toHaveLength(0)
+  })
+
+  it('counts a double click, though a pointer event\'s own detail is 0, and sends the count with both press and release', async () => {
+    const browser = hostBridge()
+    render(<HostPageView page={page} threadId={threadId} bridge={browser.bridge} shown connected />)
+    const picture = screen.getByRole('application')
+    for (let press = 0; press < 2; press++) {
+      fireEvent.pointerDown(picture, { button: 0, clientX: 160, clientY: 90, detail: 0 })
+      fireEvent.pointerUp(picture, { button: 0, clientX: 160, clientY: 90, detail: 0 })
+    }
+    await waitFor(() => expect(browser.bridge.input).toHaveBeenCalledTimes(5))
+    const buttons = vi.mocked(browser.bridge.input).mock.calls.map(([request]) => request.input).filter(input => input.type === 'mouse' && input.action !== 'move')
+    expect(buttons.map(input => input.type === 'mouse' ? `${input.action}${input.clickCount}` : '')).toEqual(['down1', 'up1', 'down2', 'up2'])
   })
 
   it('scales a click on a picture shrunk to fit back to the page, and watches again over a new connection', async () => {
@@ -120,6 +176,46 @@ describe('a paired host\'s page drawn from its pictures (ADR-0198)', () => {
     expect(browser.bridge.watch).not.toHaveBeenCalled()
     expect(browser.bridge.input).not.toHaveBeenCalled()
     expect(view.container.querySelector('.host-page')?.hasAttribute('data-off')).toBe(true)
+  })
+
+  it('maps a point through the picture as drawn to the page, at any device scale or shrink', () => {
+    const box = { width: 800, height: 600 }
+    // A page laid out at 1600 by 1200 by a larger pane, drawn here at half size.
+    expect(pagePoint({ x: 400, y: 300 }, box, { width: 1600, height: 1200 }, { width: 1600, height: 1200 })).toEqual({ x: 800, y: 600 })
+    // A page drawn at twice its CSS pixels, shrunk to fit: the point is the page's own.
+    expect(pagePoint({ x: 400, y: 300 }, box, { width: 1600, height: 1200 }, { width: 800, height: 600 })).toEqual({ x: 400, y: 300 })
+    // A picture the host drew smaller than the page, shown at its own size from the top left.
+    expect(pagePoint({ x: 200, y: 150 }, box, { width: 400, height: 300 }, { width: 800, height: 600 })).toEqual({ x: 400, y: 300 })
+    // A picture narrower than the pane keeps its own proportions.
+    expect(pagePoint({ x: 300, y: 300 }, box, { width: 1200, height: 1200 }, { width: 1200, height: 1200 })).toEqual({ x: 600, y: 600 })
+    // No picture loaded yet: the page's size, then the point as it is.
+    expect(pagePoint({ x: 400, y: 300 }, box, null, { width: 1600, height: 1200 })).toEqual({ x: 800, y: 600 })
+    expect(pagePoint({ x: 12.4, y: -3 }, box, null, null)).toEqual({ x: 12, y: 0 })
+  })
+
+  it('counts presses close in time and place, by button, up to three', () => {
+    let now = 0
+    const count = clickCounter(() => now)
+    expect(count({ button: 0, x: 10, y: 10 })).toBe(1)
+    now += 200; expect(count({ button: 0, x: 12, y: 11 })).toBe(2)
+    now += 200; expect(count({ button: 0, x: 12, y: 11 })).toBe(3)
+    now += 200; expect(count({ button: 0, x: 12, y: 11 })).toBe(3)
+    now += MULTI_CLICK_MS + 1; expect(count({ button: 0, x: 12, y: 11 })).toBe(1)
+    now += 100; expect(count({ button: 2, x: 12, y: 11 })).toBe(1)
+    now += 100; expect(count({ button: 2, x: 40, y: 11 })).toBe(1)
+  })
+
+  it('keeps a drag\'s button held on the way to its release, and sends only the newest drag move', async () => {
+    const sent: HostPageInputRequest[] = []
+    const answers: (() => void)[] = []
+    const queue = new PageInputQueue(input => { sent.push(input); return new Promise(resolve => { answers.push(() => resolve({ ok: true })) }) }, () => undefined)
+    const settle = async (): Promise<void> => { while (answers.length) { answers.shift()!(); await new Promise(resolve => setTimeout(resolve, 0)) } }
+    queue.push({ type: 'mouse', action: 'down', x: 10, y: 10, button: 'left', clickCount: 1, modifiers: 0 })
+    queue.pointer({ type: 'mouse', action: 'move', x: 20, y: 10, button: 'left', clickCount: 0, modifiers: 0 })
+    queue.pointer({ type: 'mouse', action: 'move', x: 30, y: 10, button: 'left', clickCount: 0, modifiers: 0 })
+    queue.push({ type: 'mouse', action: 'up', x: 40, y: 10, button: 'left', clickCount: 1, modifiers: 0 })
+    await settle()
+    expect(sent.map(input => input.type === 'mouse' ? `${input.action}@${input.x}:${input.button}` : input.type)).toEqual(['move@10:none', 'down@10:left', 'move@40:left', 'up@40:left'])
   })
 
   it('reads keys, modifiers, the thread\'s host and the address to open on this computer', () => {

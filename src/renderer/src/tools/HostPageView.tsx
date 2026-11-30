@@ -54,6 +54,97 @@ export function keyInput(event: { key: string; code: string; keyCode: number; al
   const typed = event.key === 'Enter' ? '\r' : event.key.length === 1 && !event.ctrlKey && !event.metaKey ? event.key : undefined
   return { type: 'key', action, key: event.key, code: event.code, keyCode: Math.min(255, Math.max(0, event.keyCode)), ...typed ? { text: typed } : {}, modifiers: inputModifiers(event) }
 }
+/** How close in time and place a press must follow the last to count as a double or triple click, as most systems take it. */
+export const MULTI_CLICK_MS = 500
+const MULTI_CLICK_DISTANCE = 4
+/**
+ * Counts presses into single, double and triple clicks. A pointer event's own `detail` is 0 in Chromium, so it can't say.
+ */
+export function clickCounter(now: () => number = () => performance.now()): (press: { button: number; x: number; y: number }) => number {
+  let last: { button: number; x: number; y: number; at: number; count: number } | null = null
+  return press => {
+    const at = now()
+    const again = last && last.button === press.button && at - last.at <= MULTI_CLICK_MS && Math.abs(press.x - last.x) <= MULTI_CLICK_DISTANCE && Math.abs(press.y - last.y) <= MULTI_CLICK_DISTANCE
+    const count = again ? Math.min(3, last!.count + 1) : 1
+    last = { ...press, at, count }
+    return count
+  }
+}
+
+/**
+ * Where a point in the pane is on the page. The picture is drawn from the top left at its own size, or shrunk to fit and
+ * never enlarged (`object-fit: scale-down`), and it may hold more pixels than the page has CSS pixels (a page drawn at a
+ * higher device scale, or shrunk by the host to fit a smaller pane). So the point is mapped through the size the picture
+ * is drawn at to the page's own size, which the host reads from Chromium for each picture.
+ */
+export function pagePoint(point: { x: number; y: number }, box: { width: number; height: number }, picture: { width: number; height: number } | null, page: { width: number; height: number } | null): { x: number; y: number } {
+  const source = picture && picture.width > 0 && picture.height > 0 ? picture : page && page.width > 0 && page.height > 0 ? page : null
+  if (!source || box.width <= 0 || box.height <= 0) return { x: Math.max(0, Math.round(point.x)), y: Math.max(0, Math.round(point.y)) }
+  const shrink = Math.min(1, box.width / source.width, box.height / source.height)
+  const drawn = { width: source.width * shrink, height: source.height * shrink }
+  const target = page && page.width > 0 && page.height > 0 ? page : source
+  const x = point.x * target.width / drawn.width, y = point.y * target.height / drawn.height
+  return { x: Math.max(0, Math.min(8192, Math.round(x))), y: Math.max(0, Math.min(8192, Math.round(y))) }
+}
+
+/**
+ * The user's input for one page, sent one request at a time in the order it was made. A pointer that only moves keeps
+ * one move waiting, the newest, so moving across the pane never queues requests ahead of a click or a key: those go
+ * first, and a press is sent with a move to its own point before it, so the page sees the pointer arrive where it is
+ * pressed. A move that is lost is not said; a lost click or key is.
+ */
+export class PageInputQueue {
+  private readonly queue: HostPageInputRequest[] = []
+  private move: Extract<HostPageInputRequest, { type: 'mouse' }> | null = null
+  private sent: { x: number; y: number } | null = null
+  private busy = false
+
+  constructor(private readonly deliver: (input: HostPageInputRequest) => Promise<{ ok: boolean; message?: string }>, private readonly report: (outcome: { ok: true } | { ok: false; message?: string }) => void) {}
+
+  /** The pointer moved: this takes the place of any move still waiting. */
+  pointer(move: Extract<HostPageInputRequest, { type: 'mouse' }>): void {
+    this.move = move
+    this.pump()
+  }
+
+  /** A press or release, a key, typed text or a scroll, sent ahead of any move still waiting. */
+  push(input: HostPageInputRequest): void {
+    if (input.type === 'mouse' && input.action !== 'move') {
+      const waiting = this.move
+      this.move = null
+      const last = this.queue.findLast(item => item.type === 'mouse')
+      const at = last?.type === 'mouse' ? { x: last.x, y: last.y } : this.sent
+      if (!at || at.x !== input.x || at.y !== input.y) {
+        // Held buttons stay held on the way to a release; nothing is held on the way to a press from a hover.
+        const holding = input.action === 'up' ? input.button : waiting && waiting.button !== 'none' ? waiting.button : 'none'
+        this.queue.push({ type: 'mouse', action: 'move', x: input.x, y: input.y, button: holding, clickCount: 0, modifiers: input.modifiers })
+      }
+    }
+    this.queue.push(input)
+    this.pump()
+  }
+
+  /** Forgets what has not been sent, as when the page or its host goes. */
+  clear(): void { this.queue.length = 0; this.move = null; this.sent = null }
+
+  private pump(): void {
+    if (this.busy) return
+    const next = this.queue.shift() ?? this.move
+    if (!next) return
+    if (next === this.move) this.move = null
+    this.busy = true
+    if (next.type === 'mouse') this.sent = { x: next.x, y: next.y }
+    const moved = next.type === 'mouse' && next.action === 'move'
+    void this.deliver(next).then(result => result.ok ? { ok: true as const } : { ok: false as const, ...result.message ? { message: result.message } : {} }, () => ({ ok: false as const }))
+      .then(outcome => {
+        this.busy = false
+        // A lost hover is not worth a warning; the next input says whether the page is reachable.
+        if (outcome.ok || !moved) this.report(outcome)
+        this.pump()
+      })
+  }
+}
+
 /** The pane's size, as the page lays out at, within what a host takes. */
 function pageSize(element: HTMLElement): { width: number; height: number } | null {
   const width = Math.round(element.clientWidth), height = Math.round(element.clientHeight)
@@ -76,11 +167,11 @@ export function HostPageView({ page, threadId, bridge, shown, connected, link = 
   const element = useRef<HTMLDivElement>(null)
   const [size, setSize] = useState<{ width: number; height: number } | null>(null)
   const [frame, setFrame] = useState<HostBrowserFrame | null>(() => LAST_FRAMES.get(page.id) ?? null)
-  // What did not reach the host, said over the picture until the next picture comes.
-  const [problem, setProblem] = useState<string | null>(null)
+  // What did not reach the host, said over the picture until the next picture comes. One about input also goes when the
+  // next input reaches the page, since a still page sends no picture.
+  const [problem, setProblem] = useState<{ readonly message: string; readonly from: 'input' | 'watch' } | null>(null)
   const target = { threadId, workspaceId: page.workspace.workspaceId, pageId: page.id }
   const targetKey = `${target.workspaceId}:${target.pageId}`
-  const sending = useRef<Promise<unknown>>(Promise.resolve())
   // A hidden or minimised window shows no page, so it is sent no pictures (ADR-0198, decision 5).
   const [visible, setVisible] = useState(() => document.visibilityState !== 'hidden')
   useEffect(() => {
@@ -108,8 +199,8 @@ export function HostPageView({ page, threadId, bridge, shown, connected, link = 
   useEffect(() => {
     if (!live || !size) return
     const timer = setTimeout(() => {
-      void bridge.watch({ ...target, size }).then(result => { if (!result.ok) setProblem(result.error.message) },
-        () => setProblem(t`The host didn't answer, so this picture may be old. Nothing was changed. Try again.`))
+      void bridge.watch({ ...target, size }).then(result => { if (!result.ok) setProblem({ message: result.error.message, from: 'watch' }) },
+        () => setProblem({ message: t`The host didn't answer, so this picture may be old. Nothing was changed. Try again.`, from: 'watch' }))
     }, 120)
     return () => clearTimeout(timer)
     // The target is read through its key, so a new object for the same page does not watch again.
@@ -119,41 +210,51 @@ export function HostPageView({ page, threadId, bridge, shown, connected, link = 
     return () => { void bridge.unwatch(target).catch(() => undefined) }
   }, [live, bridge, targetKey, link])
 
-  /** Sends the user's input in the order it was made; one that fails is dropped, as a lost click is. */
-  const send = useCallback((input: HostPageInputRequest): void => {
-    if (!live) return
-    const lost = t`Your click or key didn't reach the page. Nothing was changed there. Try again.`
-    sending.current = sending.current.then(() => bridge.input({ ...target, input })).then(result => { if (!result.ok) setProblem(lost) }, () => setProblem(lost))
-  }, [live, bridge, targetKey])
+  // The page's input goes through one queue, kept across renders, which reads the bridge and page through a ref.
+  const lost = t`Your click or key didn't reach the page. Nothing was changed there. Try again.`
+  const latest = useRef({ bridge, target, lost })
+  latest.current = { bridge, target, lost }
+  const [inputs] = useState(() => new PageInputQueue(
+    async input => {
+      const { bridge: current, target: to } = latest.current
+      if (!current) return { ok: false }
+      const result = await current.input({ ...to, input })
+      return result.ok ? { ok: true } : { ok: false, message: result.error.message }
+    },
+    outcome => {
+      if (outcome.ok) { setProblem(current => current?.from === 'input' ? null : current); return }
+      setProblem({ message: outcome.message ?? latest.current.lost, from: 'input' })
+    },
+  ))
+  // A page or host that goes takes what was still waiting with it.
+  useEffect(() => { if (!live) inputs.clear() }, [live, targetKey, link, inputs])
+  const send = useCallback((input: HostPageInputRequest): void => { if (live) inputs.push(input) }, [live, inputs])
   const shownFrame = useRef(frame)
   shownFrame.current = frame
-  /**
-   * Where a point in the picture is on the page. A picture is drawn at its own size or shrunk to fit, never enlarged, so
-   * a page another pane laid out larger is drawn smaller here, and the point is scaled back up by as much.
-   */
+  const picture = useRef<HTMLImageElement>(null)
+  /** Where a point in the pane is on the page, through the picture drawn there now (`pagePoint`). */
   const at = (event: { clientX: number; clientY: number }): { x: number; y: number } => {
     const rect = element.current!.getBoundingClientRect()
+    const image = picture.current
     const drawn = shownFrame.current
-    const scale = drawn && rect.width > 0 && rect.height > 0 ? Math.min(1, rect.width / drawn.width, rect.height / drawn.height) : 1
-    return { x: Math.max(0, Math.round((event.clientX - rect.left) / scale)), y: Math.max(0, Math.round((event.clientY - rect.top) / scale)) }
+    const natural = image && image.naturalWidth > 0 && image.naturalHeight > 0 ? { width: image.naturalWidth, height: image.naturalHeight } : null
+    return pagePoint({ x: event.clientX - rect.left, y: event.clientY - rect.top }, rect, natural, drawn ? { width: drawn.width, height: drawn.height } : null)
   }
-  const moving = useRef<number | null>(null)
-  const lastMove = useRef<{ x: number; y: number; buttons: number; modifiers: number } | null>(null)
+  const [countClick] = useState(() => clickCounter())
+  const clicks = useRef<Partial<Record<number, number>>>({})
   const onPointerMove = (event: React.PointerEvent<HTMLDivElement>): void => {
-    lastMove.current = { ...at(event), buttons: event.buttons, modifiers: inputModifiers(event) }
-    if (moving.current !== null) return
-    moving.current = requestAnimationFrame(() => {
-      moving.current = null
-      const move = lastMove.current
-      if (move) send({ type: 'mouse', action: 'move', x: move.x, y: move.y, button: move.buttons & 1 ? 'left' : 'none', clickCount: 0, modifiers: move.modifiers })
-    })
+    if (!live) return
+    inputs.pointer({ type: 'mouse', action: 'move', ...at(event), button: event.buttons & 1 ? 'left' : event.buttons & 4 ? 'middle' : event.buttons & 2 ? 'right' : 'none', clickCount: 0, modifiers: inputModifiers(event) })
   }
   const onPointerButton = (event: React.PointerEvent<HTMLDivElement>, action: 'down' | 'up'): void => {
     const button = BUTTONS[event.button]
     if (!button) return
     if (action === 'down') { element.current?.focus(); event.currentTarget.setPointerCapture?.(event.pointerId) }
     event.preventDefault()
-    send({ type: 'mouse', action, ...at(event), button, clickCount: Math.min(3, Math.max(1, event.detail || 1)), modifiers: inputModifiers(event) })
+    // A release carries the count its press had, so a double click's second press and release both say two.
+    const clickCount = action === 'down' ? countClick({ button: event.button, x: event.clientX, y: event.clientY }) : clicks.current[event.button] ?? 1
+    if (action === 'down') clicks.current[event.button] = clickCount
+    send({ type: 'mouse', action, ...at(event), button, clickCount, modifiers: inputModifiers(event) })
   }
   // Wheel events are taken here rather than scrolling the window behind the page, so the listener is not passive.
   useEffect(() => {
@@ -184,8 +285,8 @@ export function HostPageView({ page, threadId, bridge, shown, connected, link = 
       onContextMenu={event => event.preventDefault()} onKeyDown={event => onKey(event, 'down')} onKeyUp={event => onKey(event, 'up')}
       onPaste={event => { const text = event.clipboardData.getData('text/plain').slice(0, 4000); if (text) { event.preventDefault(); send({ type: 'text', text }) } }}
       onCompositionEnd={event => { if (event.data) send({ type: 'text', text: event.data.slice(0, 4000) }) }}>
-      {frame ? <img className="host-page__frame" src={`data:image/jpeg;base64,${frame.data}`} alt="" draggable={false} data-size={`${frame.width}x${frame.height}`} /> : null}
+      {frame ? <img ref={picture} className="host-page__frame" src={`data:image/jpeg;base64,${frame.data}`} alt="" draggable={false} data-size={`${frame.width}x${frame.height}`} /> : null}
     </div>
-    {problem ? <p className="browser-problem host-page__problem" role="alert">{problem}</p> : null}
+    {problem ? <p className="browser-problem host-page__problem" role="alert">{problem.message}</p> : null}
   </div>
 }
