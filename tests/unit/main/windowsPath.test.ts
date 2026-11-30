@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join } from 'node:path'
+import { dirname, join, win32 } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -21,7 +21,7 @@ const registry = vi.hoisted(() => ({
 }))
 vi.mock('node:child_process', async importOriginal => {
   const actual = await importOriginal<typeof import('node:child_process')>()
-  return { ...actual, spawn: (command: string, args: readonly string[], options: object) => basename(command).toLowerCase() === 'reg.exe' ? fakeReg([...args]) : actual.spawn(command, [...args], options) }
+  return { ...actual, spawn: (command: string, args: readonly string[], options: object) => win32.basename(command).toLowerCase() === 'reg.exe' ? fakeReg([...args]) : actual.spawn(command, [...args], options) }
 })
 const { windowsPath, resetWindowsPath } = await import('../../../src/main/agents/windowsPath')
 const { findCli, resetCliLookup } = await import('../../../src/main/agents/cliLookup')
