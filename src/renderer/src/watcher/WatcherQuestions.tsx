@@ -9,23 +9,27 @@ import type { RequestAnswer, SubmitOutcome } from '../agents/requests/requestAns
 import { prefersReducedMotion } from '../state/reducedMotion'
 import { WatcherAskAnsweringContext } from './WatcherAsks'
 
+/** Whether the transcript draws a message of Watcher's conversation, and so whatever follows it. */
+const shown = (message: AgentMessage): boolean => message.role === 'user' || isShownReply(message)
+
 /**
  * Where each of Watcher's own questions goes in its conversation (#2228, Zach's pick A): after the last message shown
  * from before Watcher asked, so news replies that came while it waited follow it. A question from before every message
- * there is follows the first.
+ * shown there follows the first one shown: a silent `NO_REPLY` first in the window is never drawn, and a card placed
+ * under it was counted in Needs you but never on screen.
  */
 export function placeQuestions(messages: readonly AgentMessage[], questions: readonly WatcherQuestion[] | undefined): ReadonlyMap<string, readonly WatcherQuestion[]> {
   const placed = new Map<string, WatcherQuestion[]>()
-  if (!questions?.length || messages.length === 0) return placed
+  const first = messages.find(shown)
+  if (!questions?.length || first === undefined) return placed
   for (const question of questions) {
     const at = Date.parse(question.at)
-    let anchor: string | undefined
+    let anchor = first.id
     for (const message of messages) {
       if (Date.parse(message.createdAt) > at) break
-      if (message.role === 'user' || isShownReply(message)) anchor = message.id
+      if (shown(message)) anchor = message.id
     }
-    const key = anchor ?? messages[0]!.id
-    placed.set(key, [...placed.get(key) ?? [], question])
+    placed.set(anchor, [...placed.get(anchor) ?? [], question])
   }
   return placed
 }

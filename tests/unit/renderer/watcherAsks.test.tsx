@@ -1,5 +1,5 @@
 import React from 'react'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { AgentCommand, AgentRequest, AgentState, AgentThread } from '../../../src/shared/agents'
@@ -443,6 +443,40 @@ describe('Watcher’s own question in its conversation', () => {
     await screen.findAllByRole('region', { name: 'Question from Watcher' })
     fireEvent.click(await screen.findByRole('button', { name: /^Show the \d+ things that need you$/ }))
     for (const index of [1, 2, 3, 4, 5, 6]) expect(await screen.findByRole('button', { name: `Go to Watcher’s question in this conversation: Question ${index}?` })).toBeInTheDocument()
+  })
+
+  it('keeps the user’s choice and Send answer through agent states, which hold no request of Watcher’s, until the room closes it', async () => {
+    const question = asked({ id: '6d4e9f5b-8e0a-4b1c-8d3e-4f5a6b7c8d9e' })
+    const view = renderRoom({ ...roomState([]), questions: [question] }, carriedOn())
+    const card = await screen.findByRole('region', { name: 'Question from Watcher' })
+    fireEvent.click(within(card).getByRole('radio', { name: /Settle it/ }))
+    // What every agent state does for the Watcher thread, whose requests never hold Watcher's own question.
+    act(() => { for (let broadcast = 0; broadcast < 3; broadcast++) requestAnswerStore.prune('watcher', []) })
+    expect(within(card).getByRole('radio', { name: /Settle it/ })).toBeChecked()
+    expect(within(card).getByRole('button', { name: 'Send answer' })).toBeEnabled()
+    act(() => { view.publish({ ...roomState([]), questions: [{ ...question, state: 'answered', choice: 'Settle it' }] }) })
+    expect(await screen.findByText('You answered: Settle it.')).toBeInTheDocument()
+    expect(requestAnswerStore.get('watcher', watcherQuestionRequestId(question.id)).selections).toEqual({})
+  })
+
+  it('draws a question from before the window under the first message shown, not a silent NO_REPLY ahead of it', async () => {
+    const state = carriedOn()
+    // Main hands a silent reply over with its words taken off, and the transcript draws nothing for it.
+    state.host.threads.find(thread => thread.id === 'watcher')!.messages.unshift({ id: 'watcher-0', role: 'assistant', text: '', createdAt: new Date(NOW - 80_000).toISOString() })
+    renderRoom({ ...roomState([]), questions: [asked({ id: '7e5f0a6c-9f1b-4c2d-9e4f-5a6b7c8d9e0f', at: new Date(NOW - 120_000).toISOString() })] }, state)
+    const card = await screen.findByRole('region', { name: 'Question from Watcher' })
+    expect(document.querySelector('[data-message-id="watcher-1"]')!.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  })
+
+  it('places a question from before every message shown under the first shown, past a silent NO_REPLY', () => {
+    const messages = carriedOn().host.threads.find(thread => thread.id === 'watcher')!.messages
+    const early = asked({ at: new Date(NOW - 120_000).toISOString() })
+    for (const text of ['', 'NO_REPLY']) {
+      const silent = { id: 'watcher-0', role: 'assistant' as const, text, createdAt: new Date(NOW - 80_000).toISOString() }
+      expect([...placeQuestions([silent, ...messages], [early]).keys()]).toEqual(['watcher-1'])
+    }
+    // Nothing shown at all: nowhere a card would be drawn.
+    expect(placeQuestions([{ id: 'watcher-0', role: 'assistant', text: 'NO_REPLY', createdAt: new Date(NOW - 80_000).toISOString() }], [early]).size).toBe(0)
   })
 
   it('places each question after the last message shown from before Watcher asked', () => {
