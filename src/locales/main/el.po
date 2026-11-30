@@ -110,6 +110,10 @@ msgid "{host} could not read this thread's files. Nothing was changed. Try again
 msgstr ""
 
 #: src/main/hosts/desktopHostRouter.ts
+msgid "{host} could not read this thread's swarm board. Nothing was changed. Try again."
+msgstr ""
+
+#: src/main/hosts/desktopHostRouter.ts
 msgid "{host} did not answer, so its threads still say Needs attention. Nothing was changed there. Connect to it again, then press Dismiss all again."
 msgstr ""
 
@@ -1516,6 +1520,10 @@ msgstr ""
 msgid "Open Settings in the main Sotto window."
 msgstr ""
 
+#: src/main/agents/antigravitySwarmIpc.ts
+msgid "Open Swarm board in the main Sotto window."
+msgstr ""
+
 #: src/main/teams/ipc.ts
 msgid "Open Teams in the main Sotto window."
 msgstr ""
@@ -2308,6 +2316,14 @@ msgstr ""
 
 #: src/main/plugins/changeWords.ts
 msgid "Subject: {subject}"
+msgstr ""
+
+#: src/main/agents/antigravitySwarmIpc.ts
+msgid "Swarm board cannot reach the host machine from this window. Nothing was changed. Restart Sotto and try again."
+msgstr ""
+
+#: src/main/hosts/desktopHostRouter.ts
+msgid "Swarm board is unavailable on this host. Update Sotto on the host in Settings > Hosts & phones."
 msgstr ""
 
 #: src/main/teams/teams.ts
@@ -3717,6 +3733,10 @@ msgstr ""
 
 #: src/main/hosts/desktopHostRouter.ts
 msgid "This host is disconnected. Nothing was changed. Connect again to read its files."
+msgstr ""
+
+#: src/main/hosts/desktopHostRouter.ts
+msgid "This host is disconnected. Nothing was changed. Connect again to read its swarm board."
 msgstr ""
 
 #: src/main/hosts/desktopHostRouter.ts

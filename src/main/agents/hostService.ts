@@ -19,6 +19,7 @@ import type { HostFoldersRequest, HostFoldersResult } from '../../shared/hostFol
 import type { FileLinkPreview, FileLinkRequest, FileListing, FileListRequest, FilePreview, FileRequest, FilesResult, LinkedFile, LinkedFileRequest } from '../../shared/files'
 import type { GitChangeListing, GitReview, GitReviewRequest } from '../../shared/gitChanges'
 import type { SubagentAssignmentsPage, SubagentAssignmentsRequest, SubagentPage, SubagentPageRequest } from '../../shared/subagents'
+import { emptyAntigravitySwarmBoard, type AntigravitySwarmBoard, type AntigravitySwarmImage, type AntigravitySwarmImageRequest, type AntigravitySwarmReadRequest } from '../../shared/antigravitySwarm'
 import type { HostThreadDelegations } from '../../shared/agentsView'
 import type { ToolListRequest, ToolsResult } from '../../shared/tools'
 import { listHostFolders } from './hostFolders'
@@ -432,6 +433,10 @@ export interface HostService {
   subagentPage?(request: SubagentPageRequest): Promise<SubagentPage>
   /** One agent's assignments, for Agents. */
   subagentAssignments?(request: SubagentAssignmentsRequest): Promise<SubagentAssignmentsPage>
+  /** Antigravity native `/swarm` board reads (`antigravity-swarm-board`, ADR-0223): true only when the Owl answer is on. */
+  readonly supportsAntigravitySwarmBoard?: boolean
+  antigravitySwarmRead?(request: AntigravitySwarmReadRequest): Promise<AntigravitySwarmBoard>
+  antigravitySwarmImage?(request: AntigravitySwarmImageRequest): Promise<AntigravitySwarmImage>
   /** The host offers the iPhone's Agents view (ADR-0103): its Owl answer turns it on. */
   readonly supportsAgentsView?: boolean
   /** The host keeps attached files that are not images (`file-staging`, ADR-0131): its Owl answer turns it on. */
@@ -573,7 +578,7 @@ export class LocalHostService implements HostService {
 
   /** `tools` are the runtime's reads of its threads' Files, Changes and Agents, for a paired client (ADR-0025, October 5 amendment). */
   /** `facts` reads this machine's report, the same way on the desktop and on a headless host (#1031). */
-  constructor(private readonly options: { control: LocalHostControl; owlets?: boolean; owletThreadIds?: () => ReadonlySet<string>; events?: ThreadEventSource; tools?: HostThreadToolReads; babysitting?: boolean; usage?: HostUsageReads; mayClearUsage?: (client: ClientIdentity) => boolean; watcher?: WatcherService; watcherPhone?: WatcherPhoneService; facts?: () => Promise<HostMachineReport>
+  constructor(private readonly options: { control: LocalHostControl; owlets?: boolean; owletThreadIds?: () => ReadonlySet<string>; events?: ThreadEventSource; tools?: HostThreadToolReads; antigravitySwarmBoard?: boolean; babysitting?: boolean; usage?: HostUsageReads; mayClearUsage?: (client: ClientIdentity) => boolean; watcher?: WatcherService; watcherPhone?: WatcherPhoneService; facts?: () => Promise<HostMachineReport>
     /** Continuing agents and forking at a reply (#1028), present only when the host's Owl answer turns them on. */
     threadStarts?: { startHandover(threadId: string): { readonly text: string } | undefined }
     /** The prompts the thread store holds above a pane's window, for the message scrubber (ADR-0109). */
@@ -917,6 +922,15 @@ export class LocalHostService implements HostService {
   async gitReview(request: GitReviewRequest): Promise<ToolsResult<GitReview>> { return this.reads().gitReview(request) }
   async subagentPage(request: SubagentPageRequest): Promise<SubagentPage> { return this.reads().subagentPage(request) }
   async subagentAssignments(request: SubagentAssignmentsRequest): Promise<SubagentAssignmentsPage> { return this.reads().subagentAssignments(request) }
+  get supportsAntigravitySwarmBoard(): boolean { return this.options.antigravitySwarmBoard === true && this.tools?.antigravitySwarmRead !== undefined }
+  async antigravitySwarmRead(request: AntigravitySwarmReadRequest): Promise<AntigravitySwarmBoard> {
+    if (!this.supportsAntigravitySwarmBoard) return emptyAntigravitySwarmBoard(request.threadId)
+    return this.reads().antigravitySwarmRead!(request)
+  }
+  async antigravitySwarmImage(request: AntigravitySwarmImageRequest): Promise<AntigravitySwarmImage> {
+    if (!this.supportsAntigravitySwarmBoard || !this.tools?.antigravitySwarmImage) return null
+    return this.reads().antigravitySwarmImage!(request)
+  }
   private reads(): HostThreadToolReads {
     if (!this.tools) throw new Error('Files, Changes and Agents are unavailable on this host.')
     return this.tools

@@ -1230,7 +1230,9 @@ export const agentStateSchema = z.object({
     /** A paired host that shows its threads' 3D models here (`plugin-meshy-models`; the Meshy plan's ticket 6, part 2). */
     models3d: z.literal(true).optional(),
     /** The host makes owlets (`owlets`, ADR-0213), so it can be an owlet's home computer. */
-    owlets: z.literal(true).optional() })).optional(),
+    owlets: z.literal(true).optional(),
+    /** A paired host that reads Antigravity swarm boards (`antigravity-swarm-board`, ADR-0223). */
+    swarmBoard: z.literal(true).optional() })).optional(),
   hostId: z.uuid().optional(),
   configuration: agentConfigurationSchema,
   skillCatalogs: z.array(agentSkillCatalogSchema).optional(),

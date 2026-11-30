@@ -23,6 +23,7 @@ import { hostFoldersResultSchema, type HostFoldersRequest, type HostFoldersResul
 import { fileLinkPreviewSchema, fileListingSchema, filePreviewSchema, filesResultSchema, linkedFileSchema, type LinkedFile, type LinkedFileRequest, type FileLinkPreview, type FileLinkRequest, type FileListing, type FileListRequest, type FilePreview, type FileRequest, type FilesResult } from '../../shared/files'
 import { gitListingSchema, gitReviewSchema, type GitChangeListing, type GitReview, type GitReviewRequest } from '../../shared/gitChanges'
 import { subagentAssignmentsPageSchema, subagentPageSchema, type SubagentAssignmentsPage, type SubagentAssignmentsRequest, type SubagentPage, type SubagentPageRequest } from '../../shared/subagents'
+import { antigravitySwarmBoardSchema, antigravitySwarmImageSchema, type AntigravitySwarmBoard, type AntigravitySwarmImage, type AntigravitySwarmImageRequest, type AntigravitySwarmReadRequest } from '../../shared/antigravitySwarm'
 import { toolsResultSchema, type ToolListRequest, type ToolsResult } from '../../shared/tools'
 import { hostSignInSchema, type HostSignIn } from '../../shared/hostProviders'
 import { OPENCODE_HOST_ANSWERS, type OpenCodeHostAnswer, type OpenCodeHostCall } from '../../shared/opencodeSignIn'
@@ -161,6 +162,8 @@ export interface SocketHostServiceOptions {
   relaysDelegation?: boolean
   /** Parent-to-parent thread coordination (ADR-0216 Slice 3; Owl only): accepts `thread-coordination-views` and `thread-coordination-relay`. */
   parentCoordinationEnabled?: boolean
+  /** Antigravity native `/swarm` board reads (ADR-0223; Owl only): accepts `antigravity-swarm-board`. */
+  antigravitySwarmBoardEnabled?: boolean
   streamingPublishCost?: boolean
   /** The providers held to Owl on this run (ADR-0072); absent holds every one. */
   heldProviders?: HeldProviders
@@ -467,7 +470,7 @@ export class SocketHostService implements HostService {
       // This connection holds no shell push's thread records yet, so the host's first push lists every one (#996).
       // Nor any push's parts, so its first push keeps none (ADR-0028, November 10 amendment).
       this.pushedThreads = createThreadReassembly(); this.pushedParts = null
-      const accepted = (['detached-runs-elsewhere', 'client-liveness', 'detail-delta', 'detail-read-held', 'message-aliases', 'client-updates', 'client-update-not-listed', 'answer-receipts', 'usage-history', 'usage-muse-opencode', 'usage-antigravity', 'usage-antigravity-no-limits', 'model-catalog-revision', 'host-update', 'activity-bodies', 'changed-thread-records', 'kept-parts', 'plugin-meshy-spending', 'plugin-elevenlabs-spending', ...Object.values(PROVIDER_HOST_FEATURES), ...this.options.watcherEnabled === true ? ['watcher-reads', 'watcher-tell', 'watcher-ready', 'watcher-progress'] : [], ...this.options.crossMachineEnabled === true ? ['delegation-views', 'check-queue-views'] : [], ...this.options.parentCoordinationEnabled === true ? ['thread-coordination-views', 'thread-coordination-relay'] : [], ...this.options.pairedHostBrowser === true ? ['browser'] : [], ...this.options.meshyModels === true ? ['plugin-meshy-models'] : [], ...this.options.elevenLabsSounds === true ? ['plugin-elevenlabs-sounds'] : [], ...this.options.nextPromptsWanted ? ['next-prompts'] : [], ...this.relays ? ['delegation-relay', 'delegation-relay-send', 'delegation-remote', 'delegation-branch-starts'] : []] as const).filter(feature => health.features.includes(feature))
+      const accepted = (['detached-runs-elsewhere', 'client-liveness', 'detail-delta', 'detail-read-held', 'message-aliases', 'client-updates', 'client-update-not-listed', 'answer-receipts', 'usage-history', 'usage-muse-opencode', 'usage-antigravity', 'usage-antigravity-no-limits', 'model-catalog-revision', 'host-update', 'activity-bodies', 'changed-thread-records', 'kept-parts', 'plugin-meshy-spending', 'plugin-elevenlabs-spending', ...Object.values(PROVIDER_HOST_FEATURES), ...this.options.watcherEnabled === true ? ['watcher-reads', 'watcher-tell', 'watcher-ready', 'watcher-progress'] : [], ...this.options.crossMachineEnabled === true ? ['delegation-views', 'check-queue-views'] : [], ...this.options.parentCoordinationEnabled === true ? ['thread-coordination-views', 'thread-coordination-relay'] : [], ...this.options.antigravitySwarmBoardEnabled === true ? ['antigravity-swarm-board'] : [], ...this.options.pairedHostBrowser === true ? ['browser'] : [], ...this.options.meshyModels === true ? ['plugin-meshy-models'] : [], ...this.options.elevenLabsSounds === true ? ['plugin-elevenlabs-sounds'] : [], ...this.options.nextPromptsWanted ? ['next-prompts'] : [], ...this.relays ? ['delegation-relay', 'delegation-relay-send', 'delegation-remote', 'delegation-branch-starts'] : []] as const).filter(feature => health.features.includes(feature))
       const accepts = { accepts: [...accepted] }
       const hello = this.read(hostHelloSchema, await this.call({ op: 'hello', afterSeq: this.catchesUp ? this.latestSeq : NO_EVENTS_AFTER, ...accepts }))
       if (hello.hostId !== session.hostId) throw new HostConnectionError(CONNECT_FAILURES.identityChangedConnect(), 'unauthenticated')
@@ -1711,6 +1714,17 @@ export class SocketHostService implements HostService {
   async subagentPage(request: SubagentPageRequest): Promise<SubagentPage> {
     this.offers('subagents')
     return this.read(subagentPageSchema, await this.call({ op: 'subagent-page', request }))
+  }
+  /** The host lists `antigravity-swarm-board`: it reads Antigravity native `/swarm` boards (ADR-0223). */
+  get supportsAntigravitySwarmBoard(): boolean { return this.options.antigravitySwarmBoardEnabled === true && this.features.includes('antigravity-swarm-board') }
+  async antigravitySwarmRead(request: AntigravitySwarmReadRequest): Promise<AntigravitySwarmBoard> {
+    if (this.options.antigravitySwarmBoardEnabled !== true) throw new HostConnectionError(this.mismatch(), 'version_mismatch')
+    this.offers('antigravity-swarm-board')
+    return this.read(antigravitySwarmBoardSchema, await this.call({ op: 'antigravity-swarm-read', request }))
+  }
+  antigravitySwarmImage(request: AntigravitySwarmImageRequest): Promise<AntigravitySwarmImage> {
+    if (this.options.antigravitySwarmBoardEnabled !== true) return Promise.reject(new HostConnectionError(this.mismatch(), 'version_mismatch'))
+    return this.large('antigravity-swarm-board', async () => this.read(antigravitySwarmImageSchema, await this.call({ op: 'antigravity-swarm-image', request })))
   }
   /** The host lists `host-facts`: it reports its machine's facts and running thread count (#1031). An older host's read unknown. */
   get supportsHostFacts(): boolean { return this.features.includes('host-facts') }

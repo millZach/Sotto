@@ -302,6 +302,8 @@ export class DesktopHosts {
     relaysDelegation?: boolean;
     /** Parent-to-parent thread coordination (ADR-0216 Slice 3; Owl only): accepts `thread-coordination-views` and `thread-coordination-relay`. */
     parentCoordinationEnabled?: boolean;
+    /** Antigravity native `/swarm` board reads (ADR-0223; Owl only): accepts `antigravity-swarm-board`. */
+    antigravitySwarmBoardEnabled?: boolean;
     /**
      * The host version the update this computer is downloading brings, with Update all on (ADR-0077 decision 6). A host
      * updated to it before Sotto restarts runs ahead of this computer until then, and is told apart from a newer host.
@@ -1662,7 +1664,7 @@ export class DesktopHosts {
     // A push error stays on the row only until what it was about arrives, so a thread that was once too large
     // does not keep saying so after it fits again.
     const socket = new SocketHostService({ ...(this.options.clientVersion ? { clientVersion: this.options.clientVersion } : {}),
-      ...(this.options.waitingClientVersion ? { waitingVersion: this.options.waitingClientVersion } : {}), watcherEnabled: this.options.watcherEnabled === true, crossMachineEnabled: this.options.crossMachineEnabled === true, parentCoordinationEnabled: this.options.parentCoordinationEnabled === true, pairedHostBrowser: this.options.pairedHostBrowser === true, meshyModels: this.options.meshyModels === true, elevenLabsSounds: this.options.elevenLabsSounds === true, ...(this.options.nextPromptsWanted ? { nextPromptsWanted: this.options.nextPromptsWanted } : {}), relaysDelegation: this.options.relaysDelegation === true, heldProviders: this.heldProviders, streamingPublishCost: this.options.streamingPublishCost === true, retainedDrafts: this.retainedDrafts, retainedRegistrationId: host.id, getSelectedThreadId: () => {
+      ...(this.options.waitingClientVersion ? { waitingVersion: this.options.waitingClientVersion } : {}), watcherEnabled: this.options.watcherEnabled === true, crossMachineEnabled: this.options.crossMachineEnabled === true, parentCoordinationEnabled: this.options.parentCoordinationEnabled === true, antigravitySwarmBoardEnabled: this.options.antigravitySwarmBoardEnabled === true, pairedHostBrowser: this.options.pairedHostBrowser === true, meshyModels: this.options.meshyModels === true, elevenLabsSounds: this.options.elevenLabsSounds === true, ...(this.options.nextPromptsWanted ? { nextPromptsWanted: this.options.nextPromptsWanted } : {}), relaysDelegation: this.options.relaysDelegation === true, heldProviders: this.heldProviders, streamingPublishCost: this.options.streamingPublishCost === true, retainedDrafts: this.retainedDrafts, retainedRegistrationId: host.id, getSelectedThreadId: () => {
       const selected = this.options.router.shell().activeThreadId
       const picked = selected ? parseHostEntityKey(selected) : null
       return picked?.hostId === target.expectedHostId ? picked.id : null
@@ -1725,6 +1727,7 @@ export class DesktopHosts {
       threadFiles: request => socket.threadFiles(request), threadFilePreview: request => socket.threadFilePreview(request), threadFileLink: request => socket.threadFileLink(request), threadLinkedFile: request => socket.threadLinkedFile(request),
       gitChanges: request => socket.gitChanges(request), gitReview: request => socket.gitReview(request),
       subagentPage: request => socket.subagentPage(request), subagentAssignments: request => socket.subagentAssignments(request),
+      ...socket.supportsAntigravitySwarmBoard ? { antigravitySwarmRead: request => socket.antigravitySwarmRead(request), antigravitySwarmImage: request => socket.antigravitySwarmImage(request) } : {},
       subscribeDetail: listener => socket.subscribeThreadDetail(listener), available: () => connected,
       // Sotto's browser for the host's own threads, where this computer and the host both offer it (ADR-0198).
       ...socket.supportsBrowser ? { browser: <M extends HostBrowserMethod>(request: Extract<HostBrowserRequest, { method: M }>) => socket.browser(request),

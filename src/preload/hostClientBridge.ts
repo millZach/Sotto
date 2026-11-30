@@ -41,7 +41,7 @@ export function hostClientBridge<T extends object>(bridge: T): T {
   }
   // A remote host's thread has no cloud iPhone here (ADR-0047): wrapped, so a host-scoped thread ID reaching this local
   // bridge is refused.
-  const domains = new Set(['agents', 'terminal', 'browser', 'cloudIphone', 'gitChanges', 'files', 'subagents', 'requestDrafts', 'memory', 'visuals'])
+  const domains = new Set(['agents', 'terminal', 'browser', 'cloudIphone', 'gitChanges', 'files', 'subagents', 'antigravitySwarm', 'requestDrafts', 'memory', 'visuals'])
   // These members return their unsubscribe immediately. Every other call in these domains returns a Promise.
   const subscriptions = new Set([
     'agents.onState', 'agents.onThreadDetail', 'terminal.onEvent', 'browser.onEvent', 'browser.onFrame',
@@ -52,7 +52,7 @@ export function hostClientBridge<T extends object>(bridge: T): T {
   // A link's Markdown file is read the same way, and main itself says a link's file cannot be shown in a folder here (ADR-0120).
   // So are a linked file's place, preview and download, and main says that a host's file cannot be opened here (November 12 amendment).
   const hostReads: Readonly<Record<string, ReadonlySet<string>>> = {
-    files: new Set(['list', 'preview', 'copyPath', 'previewLink', 'revealLink', 'openLink', 'linkedFile', 'download', 'stopDownload']), gitChanges: new Set(['list', 'review', 'copyPath']), subagents: new Set(['page', 'assignments']),
+    files: new Set(['list', 'preview', 'copyPath', 'previewLink', 'revealLink', 'openLink', 'linkedFile', 'download', 'stopDownload']), gitChanges: new Set(['list', 'review', 'copyPath']), subagents: new Set(['page', 'assignments']), antigravitySwarm: new Set(['read', 'image']),
     // An interactive visual's page is asked of main, which says itself that a paired host's page is on another computer.
     visuals: new Set(['open']),
     // A thread on a paired host opens its terminal over SSH from this computer (ADR-0183): main knows the key names a host.

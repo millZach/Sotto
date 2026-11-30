@@ -460,6 +460,12 @@ export class AntigravityAcpHost implements ProviderHost {
   private emit(streaming = false): void { this.publisher.publish(streaming); this.stopOutdated() }
   /** The program this adapter starts, so the row's sign-in uses the same client with the same folder. */
   async clientExecutable(): Promise<string | undefined> { return this.executable ?? this.options.executable ?? findAntigravityExecutable(this.options.environment, await this.options.lookup?.()) }
+  /** Read-only swarm session identity for an Antigravity thread (ADR-0223): appData root and conversation ID, never mutating or copying state. */
+  async swarmSessionInfo(id: string): Promise<{ readonly appData: string; readonly conversationId?: string | undefined } | undefined> {
+    const alias = this.aliasesLoaded ? this.aliases[id] : (await this.aliasStore.peek().catch(() => ({} as Record<string, Alias>)))[id]
+    if (!alias) return undefined
+    return { appData: this.folders.appData, ...(alias.antigravitySessionId ? { conversationId: alias.antigravitySessionId } : {}) }
+  }
   async signInNow(): Promise<AntigravitySignIn> { return await this.options.signIn?.() ?? GOOGLE_ACCOUNT }
   subscribe(listener: (snapshot: AgentHostSnapshot) => void): () => void { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
   subscribeActivitySnapshots(listener: (snapshot: AgentHostSnapshot) => void, options?: ActivitySubscriptionOptions): () => void {
