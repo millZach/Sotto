@@ -475,6 +475,9 @@ describe('Watcher’s own question in its conversation', () => {
       const silent = { id: 'watcher-0', role: 'assistant' as const, text, createdAt: new Date(NOW - 80_000).toISOString() }
       expect([...placeQuestions([silent, ...messages], [early]).keys()]).toEqual(['watcher-1'])
     }
+    // Nor under a provider error's reply, which Restart stopped threads keeps off the transcript.
+    const failed = { id: 'watcher-0', role: 'assistant' as const, text: 'The provider stopped.', providerError: true as const, createdAt: new Date(NOW - 80_000).toISOString() }
+    expect([...placeQuestions([failed, ...messages], [early]).keys()]).toEqual(['watcher-1'])
     // Nothing shown at all: nowhere a card would be drawn.
     expect(placeQuestions([{ id: 'watcher-0', role: 'assistant', text: 'NO_REPLY', createdAt: new Date(NOW - 80_000).toISOString() }], [early]).size).toBe(0)
   })

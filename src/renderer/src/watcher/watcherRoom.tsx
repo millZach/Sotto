@@ -158,8 +158,8 @@ export function WatcherRoomProvider({ bridge, children }: { readonly bridge?: Wa
   // Watcher's own questions live here rather than in its thread's requests, so answers to them are forgotten against the
   // room's list: only once main has sent one, and only for questions it no longer holds open.
   const questions = state?.questions
-  const roomHeard = state !== null
-  useEffect(() => { if (roomHeard) requestAnswerStore.pruneWatcherQuestions(questions ?? []) }, [roomHeard, questions])
+  const hasRoomState = state !== null
+  useEffect(() => { if (hasRoomState) requestAnswerStore.pruneWatcherQuestions(questions ?? []) }, [hasRoomState, questions])
   const settle = useCallback((result: WatcherRoomResult): string | null => {
     if (result.status === 'ok') { setState(current => newer(current, result.state)); setError(null); return null }
     return result.message

@@ -9,8 +9,11 @@ import type { RequestAnswer, SubmitOutcome } from '../agents/requests/requestAns
 import { prefersReducedMotion } from '../state/reducedMotion'
 import { WatcherAskAnsweringContext } from './WatcherAsks'
 
-/** Whether the transcript draws a message of Watcher's conversation, and so whatever follows it. */
-const shown = (message: AgentMessage): boolean => message.role === 'user' || isShownReply(message)
+/**
+ * Whether the transcript always draws a message of Watcher's conversation, and so whatever follows it. A provider error's
+ * reply is not drawn while Restart stopped threads is on (#2234), so a card never waits under one.
+ */
+const shown = (message: AgentMessage): boolean => message.role === 'user' || isShownReply(message) && message.providerError !== true
 
 /**
  * Where each of Watcher's own questions goes in its conversation (#2228, Zach's pick A): after the last message shown
