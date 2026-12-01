@@ -367,6 +367,32 @@ describe('the Update all card', () => {
     expect(screen.getByText('Threads keep working while clients update.')).toBeTruthy()
     expect(steps.every(step => step.querySelector('.update-all__mark')!.getAttribute('aria-hidden') === 'true')).toBe(true)
   })
+
+  it('keeps paired-host client and host steps rendered across a transient reconnect without changing the card', async () => {
+    provideApp(available)
+    const agy = behind({ id: 'antigravity', installed: '1.5.20', published: '1.5.21' })
+    provideAgents(agentState({ local: [agy], forge: [agy] }))
+    const offer = hostUpdate({ from: '0.1.37-owl.20261012.1', to: '0.1.37-owl.20261013.1', working: 1 })
+    const hosts = hostsBridge({ hosts: [forge], localHostEnabled: true, localHostRunning: true, updates: [offer] })
+    const view = render(<UpdateAllCard hosts={hosts.asBridge} />)
+    await screen.findByRole('listitem', { name: 'Update forge’s host, to do' })
+    expect(within(screen.getByRole('list', { name: 'Steps, in order' })).getAllByRole('listitem')).toHaveLength(5)
+
+    // forge briefly drops into Reconnecting: its client and host rows stay in the Updates card.
+    const reconnectingAgent = agentState({ local: [agy], forge: [agy] })
+    provideAgents({
+      ...reconnectingAgent,
+      host: { ...reconnectingAgent.host, clientHosts: reconnectingAgent.host.clientHosts!.map(entry => ({ ...entry, connected: false, reconnecting: true as const })) },
+    })
+    hosts.change({ hosts: [{ ...forge, phase: 'connecting' as const, reconnecting: true }], localHostEnabled: true, localHostRunning: true, updates: [offer] })
+    view.rerender(<UpdateAllCard hosts={hosts.asBridge} />)
+    const stepsWhileReconnecting = within(screen.getByRole('list', { name: 'Steps, in order' })).getAllByRole('listitem')
+    expect(stepsWhileReconnecting.map(step => step.getAttribute('aria-label'))).toEqual([
+      'Download Sotto Owl, to do', 'Update Antigravity, to do', 'Update Antigravity, to do', 'Update forge’s host, to do', 'Restart Sotto, comes last',
+    ])
+    expect(stepsWhileReconnecting[2]).toHaveTextContent('forge')
+    expect(stepsWhileReconnecting[3]).toHaveTextContent('1 thread on forge is working. It updates once they finish.')
+  })
 })
 
 // The owner's choice, October 16, 2026: a run that ended with everything updated goes by itself 5 seconds later, and
