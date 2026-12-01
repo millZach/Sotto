@@ -38,7 +38,7 @@ export interface HostUpdateHosts {
   /** Whether a saved host is actively reconnecting with its threads held on screen, so its update offer stays listed. */
   reconnecting?(id: string): boolean
   /** Waits briefly for a reconnecting host to finish reconnecting before starting its update. */
-  waitWhileReconnecting?(id: string): Promise<boolean>
+  waitWhileReconnecting?(id: string): Promise<void>
   /** One operation of the update, over the host's SSH connection. */
   run(id: string, operation: SshHostUpdateOperation, options?: SshHostUpdateOptions): Promise<SshHostUpdateResult>
   /**
@@ -310,7 +310,9 @@ export class HostUpdates {
   }
 
   async command(id: string, action: HostUpdateAction): Promise<void> {
-    if (action === 'update' && this.options.hosts.reconnecting?.(id) && this.options.hosts.waitWhileReconnecting) {
+    // Only yield when the host is actually reconnecting so synchronous state transitions on connected hosts stay immediate.
+    if ((action === 'update' || action === 'when-idle' || action === 'stop-threads')
+      && this.options.hosts.reconnecting?.(id) && this.options.hosts.waitWhileReconnecting) {
       await this.options.hosts.waitWhileReconnecting(id)
     }
     const entry = this.entries.get(id)
@@ -318,7 +320,13 @@ export class HostUpdates {
     delete entry.error
     try {
       if (action === 'update') this.update(entry)
-      else if (action === 'when-idle') { if (entry.phase === 'confirm') { if (whenIdle(this.workingNow(entry).length) === 'waiting' || this.clientsUpdating(entry)) entry.phase = 'waiting'; else this.begin(entry) } }
+      else if (action === 'when-idle') {
+        if (entry.phase === 'confirm') {
+          if (!this.options.hosts.candidates().some(item => item.id === entry.id)) entry.error = 'not-connected'
+          else if (whenIdle(this.workingNow(entry).length) === 'waiting' || this.clientsUpdating(entry)) entry.phase = 'waiting'
+          else this.begin(entry)
+        }
+      }
       else if (action === 'stop-threads') { if (entry.phase === 'confirm' || entry.phase === 'waiting') await this.stopThreadsAndUpdate(entry) }
       else if (action === 'cancel') this.cancel(entry)
       else if (action === 'not-now') {
@@ -345,8 +353,12 @@ export class HostUpdates {
     this.begin(entry)
   }
   private async stopThreadsAndUpdate(entry: Entry): Promise<void> {
+    if (!this.options.hosts.candidates().some(item => item.id === entry.id)) { entry.error = 'not-connected'; return }
     await stopWorkingThreads(this.options.threads, entry.hostId)
-    if (entry.phase === 'confirm' || entry.phase === 'waiting') this.begin(entry)
+    if (entry.phase === 'confirm' || entry.phase === 'waiting') {
+      if (!this.options.hosts.candidates().some(item => item.id === entry.id)) { entry.error = 'not-connected'; return }
+      this.begin(entry)
+    }
   }
   private cancel(entry: Entry): void {
     if (entry.phase === 'confirm' || entry.phase === 'waiting') { entry.phase = 'needs'; return }

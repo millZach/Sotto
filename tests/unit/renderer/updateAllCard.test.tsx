@@ -384,7 +384,7 @@ describe('the Update all card', () => {
       ...reconnectingAgent,
       host: { ...reconnectingAgent.host, clientHosts: reconnectingAgent.host.clientHosts!.map(entry => ({ ...entry, connected: false, reconnecting: true as const })) },
     })
-    hosts.change({ hosts: [{ ...forge, phase: 'connecting', reconnecting: true } as unknown as HostStatus], localHostEnabled: true, localHostRunning: true, updates: [offer] })
+    hosts.change({ hosts: [{ ...forge, phase: 'connecting' as const, reconnecting: true }], localHostEnabled: true, localHostRunning: true, updates: [offer] })
     view.rerender(<UpdateAllCard hosts={hosts.asBridge} />)
     const stepsWhileReconnecting = within(screen.getByRole('list', { name: 'Steps, in order' })).getAllByRole('listitem')
     expect(stepsWhileReconnecting.map(step => step.getAttribute('aria-label'))).toEqual([

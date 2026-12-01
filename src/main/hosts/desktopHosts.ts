@@ -427,18 +427,18 @@ export class DesktopHosts {
     return this.saved.some(host => host.id === id)
   }
   /** Whether a saved host's connection dropped and its threads are held on screen while Sotto reconnects. */
-  isReconnecting(id: string): boolean {
+  holdingReconnect(id: string): boolean {
     return this.held.has(id)
   }
   /**
    * Waits briefly for a held reconnecting host to finish reconnecting before an update press acts on it,
    * returning at once when the host is already connected or genuinely disconnected.
    */
-  async waitWhileReconnecting(id: string): Promise<boolean> {
-    if (!this.held.has(id) || this.status.get(id)?.phase === 'connected') return this.status.get(id)?.phase === 'connected'
+  async waitWhileReconnecting(id: string): Promise<void> {
+    if (!this.held.has(id) || this.status.get(id)?.phase === 'connected') return
     const waitMs = this.options.transientReconnectWaitMs ?? TRANSIENT_RECONNECT_WAIT_MS
-    if (waitMs <= 0) return false
-    return this.until(() => {
+    if (waitMs <= 0) return
+    await this.until(() => {
       if (this.closed || !this.saved.some(host => host.id === id)) return false
       if (this.status.get(id)?.phase === 'connected' && this.live.has(id)) return true
       return this.held.has(id) ? undefined : false
@@ -1130,7 +1130,7 @@ export class DesktopHosts {
    * `client-updates` shows no update on its tiles; if one is asked for anyway, nothing is sent to it.
    */
   async updateClients(request: HostClientUpdateRequest): Promise<HostProviderActionResult> {
-    await this.waitWhileReconnecting(request.id)
+    if (this.holdingReconnect(request.id)) await this.waitWhileReconnecting(request.id)
     const { host, socket } = this.connectedSocket(request.id)
     if (!socket.offersClientUpdates()) throw new Error(t`The host on ${{ host: host.name }} cannot update its clients from here. Nothing was changed. Put this computer's version of the host on ${{ host: host.name }}, stop the host and connect again.`)
     const state = await socket.command({ type: request.action === 'cancel' ? 'cancel-client-updates' : 'queue-client-updates', providers: request.providers })

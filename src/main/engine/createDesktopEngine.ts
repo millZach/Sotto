@@ -961,7 +961,7 @@ export async function createDesktopEngine(options: DesktopEngineOptions, shellBr
     hosts: {
       candidates: () => desktopHosts.updateCandidates(),
       saved: id => desktopHosts.hasSaved(id),
-      reconnecting: id => desktopHosts.isReconnecting(id),
+      reconnecting: id => desktopHosts.holdingReconnect(id),
       waitWhileReconnecting: id => desktopHosts.waitWhileReconnecting(id),
       run: (id, operation, runOptions) => desktopHosts.runUpdate(id, operation, runOptions),
       restart: (id, version, restartOptions) => desktopHosts.restartForUpdate(id, version, restartOptions),

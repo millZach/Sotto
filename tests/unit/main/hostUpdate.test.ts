@@ -33,7 +33,7 @@ class Hosts implements HostUpdateHosts {
   after: string | null = DESKTOP
   saved?: (id: string) => boolean
   reconnecting?: (id: string) => boolean
-  waitWhileReconnecting?: (id: string) => Promise<boolean>
+  waitWhileReconnecting?: (id: string) => Promise<void>
   candidates(): readonly HostUpdateCandidate[] { return this.list }
   async run(_id: string, operation: SshHostUpdateOperation, options: SshHostUpdateOptions = {}): Promise<SshHostUpdateResult> {
     this.operations.push(operation)
@@ -976,13 +976,12 @@ describe('forgetting a host and stale entries', () => {
 
   it('keeps offered and waiting host updates across a transient reconnect, waits on Update, and clears once permanently disconnected', async () => {
     let reconnecting = false
-    const wait = deferred<boolean>()
+    const wait = deferred<void>()
     const hosts = new Hosts(), threads = new Threads()
     hosts.saved = () => true
     hosts.reconnecting = (id: string) => id === ID && reconnecting
     hosts.waitWhileReconnecting = async (id: string) => {
-      if (id !== ID || !reconnecting) return hosts.list.some(item => item.id === id)
-      return wait.promise
+      if (id === ID && reconnecting) await wait.promise
     }
     const updates = new HostUpdates({ hosts, threads, version: DESKTOP, releasesUrl: 'https://releases.example/download' })
     threads.set(['thread-1'])
@@ -997,7 +996,7 @@ describe('forgetting a host and stale entries', () => {
     const updatePress = updates.command(ID, 'update')
     reconnecting = false
     hosts.list = [forge()]; hosts.emit()
-    wait.resolve(true)
+    wait.resolve()
     await updatePress
     expect(updates.state()).toMatchObject([{ id: ID, phase: 'confirm', working: 1 }])
 
@@ -1012,6 +1011,49 @@ describe('forgetting a host and stale entries', () => {
     reconnecting = false
     hosts.emit()
     expect(updates.state()).toEqual([])
+    updates.dispose()
+  })
+
+  it('waits on when-idle and stop-threads while reconnecting, and refuses as not connected without running if reconnect times out', async () => {
+    let reconnecting = false
+    let wait = deferred<void>()
+    const hosts = new Hosts(), threads = new Threads()
+    hosts.saved = () => true
+    hosts.reconnecting = (id: string) => id === ID && reconnecting
+    hosts.waitWhileReconnecting = async (id: string) => {
+      if (id === ID && reconnecting) await wait.promise
+    }
+    const updates = new HostUpdates({ hosts, threads, version: DESKTOP, releasesUrl: 'https://releases.example/download' })
+    threads.set(['thread-1'])
+    await updates.command(ID, 'update')
+    expect(updates.state()).toMatchObject([{ id: ID, phase: 'confirm', working: 1 }])
+
+    // Host drops transiently before user picks when-idle, and wait times out without reconnecting: reports not connected and never runs.
+    reconnecting = true
+    hosts.list = []; hosts.emit()
+    const whenIdlePress = updates.command(ID, 'when-idle')
+    wait.resolve()
+    await whenIdlePress
+    expect(updates.state()).toMatchObject([{ id: ID, phase: 'confirm', error: 'forge is not connected, so nothing was updated. Switch it on in Settings > Hosts & phones, then try again.' }])
+    expect(hosts.operations).toEqual([])
+
+    // Same for stop-threads: if reconnect times out, nothing is interrupted or run.
+    wait = deferred<void>()
+    const stopPress = updates.command(ID, 'stop-threads')
+    wait.resolve()
+    await stopPress
+    expect(updates.state()).toMatchObject([{ id: ID, phase: 'confirm', error: 'forge is not connected, so nothing was updated. Switch it on in Settings > Hosts & phones, then try again.' }])
+    expect(threads.interrupted).toEqual([])
+    expect(hosts.operations).toEqual([])
+
+    // When reconnect succeeds before timeout, stop-threads proceeds normally.
+    wait = deferred<void>()
+    const stopRetry = updates.command(ID, 'stop-threads')
+    reconnecting = false
+    hosts.list = [forge()]; hosts.emit()
+    wait.resolve()
+    await stopRetry
+    expect(threads.interrupted).toEqual(['thread-1'])
     updates.dispose()
   })
 })

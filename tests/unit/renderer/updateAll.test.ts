@@ -425,7 +425,7 @@ describe('clients found behind while a press is under way (ADR-0077, October 21 
 describe('a paired host briefly reconnecting', () => {
   const antigravity = (patch: Partial<ProviderClientUpdate> = {}) =>
     client({ id: 'antigravity', installed: '1.5.20', published: '1.5.21', behind: true, canInstall: true, state: 'idle', ...patch })
-  const reconnectingForge = { ...forge, phase: 'connecting', reconnecting: true } as unknown as HostStatus
+  const reconnectingForge: HostStatus = { ...forge, phase: 'connecting', reconnecting: true }
 
   it('keeps paired-host client and host update rows visible while the host is reconnecting, and hides them when genuinely disconnected', () => {
     const app = status({ phase: 'available', version: '0.1.37-owl.20261013.1', problem: null })
@@ -449,7 +449,7 @@ describe('a paired host briefly reconnecting', () => {
     expect(fromHostStatus.items.map(item => item.key)).toContain(clientKey(FORGE, 'antigravity'))
 
     // Genuinely disconnected (neither connected nor reconnecting): paired-host client rows are omitted.
-    const disconnectedForge = { ...forge, phase: 'disconnected' } as unknown as HostStatus
+    const disconnectedForge: HostStatus = { ...forge, phase: 'disconnected' }
     const whileDisconnected = updateAllView(sources({
       app, local, hosts: [disconnectedForge], clientHosts: [{ ...forgeClients([antigravity()]), connected: false }], hostUpdates: [],
     }), null)

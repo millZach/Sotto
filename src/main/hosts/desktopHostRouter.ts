@@ -1182,24 +1182,27 @@ export class DesktopHostRouter {
         projects: entries.flatMap(item => item.state.host.projects), threads,
         // The selected host's catalog is the same array as `host.models`, which structured clone sends once:
         // a copy here would put every model on the wire twice with each publish.
-        clientHosts: entries.map(({ connection, original, state }) => ({ hostId: connection.hostId,
-          connected: connection.available?.() !== false && original.host.connected,
-          ...(connection.available?.() === false && this.reconnecting.has(connection.hostId) ? { reconnecting: true as const } : {}),
-          models: state.host.models, capabilities: original.host.capabilities,
-          ...(original.host.providers ? { providers: this.namedProviders(connection, original.host.providers) } : {}),
-          ...((connection.kind === 'local' || connection.offersClientUpdates?.()) && original.clientUpdates ? { clientUpdates: original.clientUpdates } : {}),
-          ...((connection.kind === 'local' || connection.offersClientUpdates?.()) && original.clientUpdateRun ? { clientUpdateRun: original.clientUpdateRun } : {}),
-          ...(this.options.babysittingRetired !== true && connection.offersBabysitting?.() ? { pullRequestBabysit: true as const } : {}),
-          // Delete thread… is on only for a host that deletes its threads (ADR-0140 decision 7).
-          ...(connection.service.supportsThreadDelete === true ? { threadDelete: true as const } : {}),
-          projectsDirectory: original.configuration.projectsDirectory,
-          // This computer may always answer its own host; a remote one says so in the shell it sends this client.
-          mayAnswer: connection.kind === 'local' || (original as HostClientShell).clientCapabilities?.mayAnswer === true,
-          // Settings > Providers is this computer's own page, whichever host is selected for new work.
-          ...(connection.kind === 'local' ? { enabledProviders: enabledThreadProviders(original.configuration), checkClientUpdates: original.configuration.checkClientUpdates,
-            museDisableSandbox: original.configuration.museDisableSandbox, claudeUltracodeEffort: original.configuration.claudeUltracodeEffort,
-            agentModelId: modelInForce(original.host.models, defaultThreadModelId(original.configuration, original.host.models, original.reasoningAccounts)) } : {}),
-        })),
+        clientHosts: entries.map(({ connection, original, state }) => {
+          const available = connection.available?.() !== false
+          return { hostId: connection.hostId,
+            connected: available && original.host.connected,
+            ...(!available && this.reconnecting.has(connection.hostId) ? { reconnecting: true as const } : {}),
+            models: state.host.models, capabilities: original.host.capabilities,
+            ...(original.host.providers ? { providers: this.namedProviders(connection, original.host.providers) } : {}),
+            ...((connection.kind === 'local' || connection.offersClientUpdates?.()) && original.clientUpdates ? { clientUpdates: original.clientUpdates } : {}),
+            ...((connection.kind === 'local' || connection.offersClientUpdates?.()) && original.clientUpdateRun ? { clientUpdateRun: original.clientUpdateRun } : {}),
+            ...(this.options.babysittingRetired !== true && connection.offersBabysitting?.() ? { pullRequestBabysit: true as const } : {}),
+            // Delete thread… is on only for a host that deletes its threads (ADR-0140 decision 7).
+            ...(connection.service.supportsThreadDelete === true ? { threadDelete: true as const } : {}),
+            projectsDirectory: original.configuration.projectsDirectory,
+            // This computer may always answer its own host; a remote one says so in the shell it sends this client.
+            mayAnswer: connection.kind === 'local' || (original as HostClientShell).clientCapabilities?.mayAnswer === true,
+            // Settings > Providers is this computer's own page, whichever host is selected for new work.
+            ...(connection.kind === 'local' ? { enabledProviders: enabledThreadProviders(original.configuration), checkClientUpdates: original.configuration.checkClientUpdates,
+              museDisableSandbox: original.configuration.museDisableSandbox, claudeUltracodeEffort: original.configuration.claudeUltracodeEffort,
+              agentModelId: modelInForce(original.host.models, defaultThreadModelId(original.configuration, original.host.models, original.reasoningAccounts)) } : {}),
+          }
+        }),
       },
       threadDrafts: entries.flatMap(item => item.state.threadDrafts ?? []),
       threadDraftPersistence: entries.flatMap(item => item.state.threadDraftPersistence ?? []),

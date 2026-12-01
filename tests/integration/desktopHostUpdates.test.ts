@@ -284,7 +284,7 @@ describe('updating a host from the Threads page (ADR-0040)', () => {
       hosts: {
         candidates: () => fixture.manager.updateCandidates(),
         saved: id => fixture.manager.hasSaved(id),
-        reconnecting: id => fixture.manager.isReconnecting(id),
+        reconnecting: id => fixture.manager.holdingReconnect(id),
         waitWhileReconnecting: id => fixture.manager.waitWhileReconnecting(id),
         run: (id, operation, options) => fixture.manager.runUpdate(id, operation, options),
         restart: (id, version, options) => fixture.manager.restartForUpdate(id, version, options),
@@ -304,7 +304,7 @@ describe('updating a host from the Threads page (ADR-0040)', () => {
       published.length = 0
       await fixture.host.close()
       await vi.waitFor(() => {
-        expect(fixture.manager.isReconnecting(remote.id)).toBe(true)
+        expect(fixture.manager.holdingReconnect(remote.id)).toBe(true)
         expect(fixture.router.shell().host.clientHosts?.find(host => host.hostId === fixture.reportedHostId))
           .toMatchObject({ hostId: fixture.reportedHostId, connected: false, reconnecting: true })
       })
@@ -317,7 +317,7 @@ describe('updating a host from the Threads page (ADR-0040)', () => {
       fixture.host = await startHeadlessHost({ dataDirectory: join(fixture.root, 'remote'), port: 0, providers: providers(), reasoner: e2eAgentReasoner, sottoVersion: '0.0.1' })
       reconnectGate.resolve()
       await vi.waitFor(() => expect(fixture.manager.get().hosts[0]).toMatchObject({ phase: 'connected' }))
-      expect(fixture.manager.isReconnecting(remote.id)).toBe(false)
+      expect(fixture.manager.holdingReconnect(remote.id)).toBe(false)
       expect(fixture.manager.get().updates).toMatchObject([{ id: remote.id, phase: 'needs' }])
       expect(published.some(state => (state.updates?.length ?? 0) === 0)).toBe(false)
       expect(published.some(state => state.hosts[0]?.phase === 'disconnected')).toBe(false)
