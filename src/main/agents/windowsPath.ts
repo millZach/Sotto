@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
 import { mkdtemp, open, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { isAbsolute, join } from 'node:path'
+import { join, win32 } from 'node:path'
 
 /**
  * Windows' PATH as it is now, the machine's and the account's, read from the registry (ADR-0036). Sotto's own
@@ -42,7 +42,7 @@ type RegistryValues = ReadonlyMap<string, RegistryValue>
 function variable(environment: NodeJS.ProcessEnv, name: string): string | undefined {
   return Object.entries(environment).find(([key]) => key.toLowerCase() === name.toLowerCase())?.[1]
 }
-const absolute = (value: string | undefined): string | undefined => value && isAbsolute(value) ? value : undefined
+const absolute = (value: string | undefined): string | undefined => value && win32.isAbsolute(value) ? value : undefined
 
 /**
  * The folders on PATH as Windows builds a new login's, as the registry holds them now. A variable such as `PNPM_HOME`
@@ -67,7 +67,8 @@ export function windowsPath(): Promise<readonly string[]> {
 async function readWindowsPath(environment: NodeJS.ProcessEnv): Promise<readonly string[]> {
   const root = absolute(variable(environment, 'SystemRoot')) ?? absolute(variable(environment, 'windir'))
   if (!root) return []
-  const reg = join(root, 'System32', 'reg.exe')
+  // A Windows folder is read with Windows' path rules on every runner; the export folder is this computer's own.
+  const reg = win32.join(root, 'System32', 'reg.exe')
   const folder = await mkdtemp(join(tmpdir(), 'sotto-path-'))
   try {
     const [machine, user] = await Promise.all([MACHINE_KEY, USER_KEY].map((key, index) => exportKey(reg, key, join(folder, `${index}.reg`))))
