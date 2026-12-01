@@ -18,6 +18,7 @@ import { SwarmBoardStore, swarmBoardStore, useSwarmBoard, useSwarmImage, windowA
 import './swarmSurface.css'
 
 const POLL_MS = 2_000
+const ERROR_BACKOFF_POLL_MS = 30_000
 const LONG_POST_CHARS = 420
 const LONG_POST_LINES = 6
 const MENTION_SPLIT_RE = /(@#?[A-Za-z0-9][A-Za-z0-9_-]{0,63})/gu
@@ -259,14 +260,18 @@ export function SwarmSurface({ threadId, activitySignal, bridge: providedBridge,
     setLightboxIndex(null)
   }, [threadId])
 
-  // Initial load + periodic live polling while visible.
+  // Initial load on thread switch, plus periodic live polling while visible (backed off on refresh errors, SBB-2955-N3).
   useEffect(() => {
     void store.refresh(threadId, bridge)
+  }, [store, threadId, bridge])
+
+  const pollMs = state.error !== null ? ERROR_BACKOFF_POLL_MS : POLL_MS
+  useEffect(() => {
     const timer = setInterval(() => {
       if (document.visibilityState !== 'hidden') void store.refresh(threadId, bridge, { silent: true })
-    }, POLL_MS)
+    }, pollMs)
     return () => clearInterval(timer)
-  }, [store, threadId, bridge])
+  }, [store, threadId, bridge, pollMs])
 
   const prevSignal = useRef(activitySignal)
   useEffect(() => {

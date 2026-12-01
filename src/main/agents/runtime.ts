@@ -797,11 +797,13 @@ export async function createAgentRuntime(options: AgentRuntimeOptions) {
       if (!binding || binding.provider !== 'antigravity') return emptyAntigravitySwarmBoard(request.threadId)
       const session = await antigravitySwarmSession(request.threadId)
       const detail = agentControl.threadDetail(request.threadId)
+      const threadStatus = agentControl.liveThread(request.threadId)?.status
       return readAntigravitySwarmBoard({
         threadId: request.threadId,
         appData: session?.appData,
         conversationId: session?.conversationId,
         activities: detail?.activities,
+        threadStatus,
       })
     },
     image: async (request: { threadId: string; screenshotId: string }) => {

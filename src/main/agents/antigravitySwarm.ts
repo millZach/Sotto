@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { lstat, open, readFile, realpath } from 'node:fs/promises'
 import { basename, isAbsolute, join, relative } from 'node:path'
 import { z } from 'zod'
-import { AGENT_MAX_IMAGE_BYTES } from '../../shared/agents'
+import { AGENT_MAX_IMAGE_BYTES, type AgentThread } from '../../shared/agents'
 import type { AgentActivity } from '../../shared/agentActivity'
 import {
   SWARM_BOARD_MAX_CHANNELS,
@@ -49,98 +49,102 @@ const CONVERSATION_ID_RE = /^[A-Za-z0-9-]{1,64}$/u
 const MENTION_RE = /(?:^|[\s([{"'])@(#?[A-Za-z0-9][A-Za-z0-9_-]{0,63})\b/gu
 const DONE_MARKER_RE = /(?:^|\s)\[done\](?:\s|$)/iu
 const SCREENSHOT_LINE_RE = /^\s*Screenshot:\s*([^\r\n|]+?)\s*\|\s*([^\r\n]+?)\s*$/gmu
+const SCREENSHOT_BARE_PATH_RE = /^(\s*Screenshot:\s*)((?:[A-Za-z]:\\|\/)[^\r\n|]+?)\s*$/gmu
 const SWARM_TOOL_TITLE_RE = /^(?:run(?:ning)?\s+)?swarm(?:\s*\?|\b)/iu
 const POST_MESSAGE_TOOL_TITLE_RE = /^(?:run(?:ning)?\s+)?post_message(?:\s*\?|\b)/iu
+const MAX_MEMBER_NAME = 128
 
 // All zod schemas hoisted at module scope (zodSchemaSites.test.ts).
+// Disk schemas parse leniently without hard `.max()` rejections so a single oversized field truncates/slices cleanly
+// instead of discarding the whole file (`SBB-2955-L2`). Wire bounds are enforced before returning.
 const swarmMetaSchema = z.object({
   version: z.number().int().optional(),
-  backend: z.string().max(64).optional(),
-  swarm_id: z.string().max(128).optional(),
-  created_at: z.string().max(64).optional(),
+  backend: z.string().optional(),
+  swarm_id: z.string().optional(),
+  created_at: z.string().optional(),
 }).passthrough()
 
 const memberEntrySchema = z.object({
-  conversation_id: z.string().max(128).optional(),
-  role: z.string().max(64).optional(),
-  desired_state: z.string().max(64).optional(),
-  phase: z.string().max(64).optional(),
-  wake_mode: z.string().max(64).optional(),
-  workspace_mode: z.string().max(64).optional(),
+  conversation_id: z.string().optional(),
+  role: z.string().optional(),
+  desired_state: z.string().optional(),
+  phase: z.string().optional(),
+  wake_mode: z.string().optional(),
+  workspace_mode: z.string().optional(),
   killed: z.boolean().optional(),
-  model: z.string().max(256).optional(),
-  desired_model: z.string().max(256).optional(),
-  applied_model: z.string().max(256).optional(),
+  model: z.string().optional(),
+  desired_model: z.string().optional(),
+  applied_model: z.string().optional(),
   last_read_seq: z.number().int().nonnegative().optional(),
   wait_since: z.number().int().nonnegative().optional(),
-  channels: z.array(z.string().max(64)).max(32).optional(),
+  channels: z.array(z.string()).optional(),
 }).passthrough()
 
 const channelEntrySchema = z.object({
-  topic: z.string().max(512).optional(),
+  topic: z.string().optional(),
   archived: z.boolean().optional(),
 }).passthrough()
 
 const membersFileSchema = z.object({
-  title: z.string().max(256).optional(),
+  title: z.string().optional(),
   members: z.record(z.string(), memberEntrySchema).optional(),
   channels: z.record(z.string(), channelEntrySchema).optional(),
 }).passthrough()
 
 const planGoalSchema = z.object({
-  title: z.string().min(1).max(256),
-  line: z.string().max(512).optional(),
+  title: z.string(),
+  line: z.string().optional(),
 }).passthrough()
 
 const planThreadSchema = z.object({
-  id: z.string().min(1).max(128),
-  title: z.string().min(1).max(256),
-  goal: z.string().max(512).optional(),
-  tasks: z.array(z.string().min(1).max(128)).max(64).default([]),
+  id: z.string(),
+  title: z.string(),
+  goal: z.string().optional(),
+  tasks: z.array(z.string()).default([]),
 }).passthrough()
 
 const planScreenshotSchema = z.object({
-  path: z.string().min(1).max(4096),
-  caption: z.string().max(512).optional(),
-  agent: z.string().max(128).optional(),
+  path: z.string(),
+  caption: z.string().optional(),
+  agent: z.string().optional(),
   seq: z.number().int().positive().optional(),
-  time: z.string().max(64).optional(),
+  time: z.string().optional(),
 }).passthrough()
 
 const planFileSchema = z.object({
   goal: planGoalSchema.optional(),
-  tasks: z.record(z.string(), z.string().max(1_024)).optional(),
-  threads: z.array(planThreadSchema).max(SWARM_BOARD_MAX_GROUPS).optional(),
-  screenshots: z.array(planScreenshotSchema).max(SWARM_BOARD_MAX_SCREENSHOTS).optional(),
+  tasks: z.record(z.string(), z.string()).optional(),
+  threads: z.array(planThreadSchema).optional(),
+  screenshots: z.array(planScreenshotSchema).optional(),
 }).passthrough()
 
 const boardLineSchema = z.object({
   seq: z.number().int().positive(),
-  agent: z.string().min(1).max(128),
+  agent: z.string(),
   text: z.string(),
-  time: z.string().max(64).optional(),
-  kind: z.string().max(64).optional(),
-  channel: z.string().max(64).optional(),
+  time: z.string().optional(),
+  kind: z.string().optional(),
+  channel: z.string().optional(),
 }).passthrough()
 
 const acpSwarmInputSchema = z.object({
   action: z.enum(['add', 'title', 'status', 'kill', 'model', 'models', 'channel']).optional(),
-  name: z.string().min(1).max(128).optional(),
-  title: z.string().max(256).optional(),
+  name: z.string().optional(),
+  title: z.string().optional(),
   brief: z.string().optional(),
-  model: z.string().max(256).optional(),
-  workspace: z.string().max(64).optional(),
-  n: z.number().int().min(1).max(32).optional(),
-  tasks: z.array(z.string()).max(32).optional(),
-  channels: z.array(z.string().max(64)).max(32).optional(),
-  op: z.string().max(64).optional(),
-  channel: z.string().max(64).optional(),
-  topic: z.string().max(512).optional(),
+  model: z.string().optional(),
+  workspace: z.string().optional(),
+  n: z.number().int().min(1).optional(),
+  tasks: z.array(z.string()).optional(),
+  channels: z.array(z.string()).optional(),
+  op: z.string().optional(),
+  channel: z.string().optional(),
+  topic: z.string().optional(),
 }).passthrough()
 
 const acpPostInputSchema = z.object({
-  text: z.string().min(1),
-  channel: z.string().max(64).optional(),
+  text: z.string(),
+  channel: z.string().optional(),
 }).passthrough()
 
 type MemberEntry = z.infer<typeof memberEntrySchema>
@@ -218,6 +222,40 @@ function safeFileName(rawPath: string): string {
   const normalized = rawPath.replaceAll('\\', '/')
   const base = basename(normalized).trim()
   return (base || 'screenshot.png').slice(0, 256)
+}
+
+/**
+ * Scrubs raw host paths from `Screenshot: <path> | <caption>` (and captionless `Screenshot: <absPath>`) lines
+ * before board message text leaves main (`SBB-2955-B1`), keeping only the safe basename and caption.
+ */
+export function scrubBoardMessagePaths(text: string): string {
+  return text
+    .replace(SCREENSHOT_LINE_RE, (full, rawPath: string, caption: string) => {
+      const lead = /^\s*/u.exec(full)?.[0] ?? ''
+      return `${lead}Screenshot: ${safeFileName(rawPath.trim())} | ${caption.trim()}`
+    })
+    .replace(SCREENSHOT_BARE_PATH_RE, (_full, prefix: string, rawPath: string) => `${prefix}${safeFileName(rawPath.trim())}`)
+}
+
+function boundedMemberName(raw: string): string | undefined {
+  const trimmed = raw.trim()
+  return trimmed ? trimmed.slice(0, MAX_MEMBER_NAME) : undefined
+}
+
+function boundedIndexedMemberName(base: string, index: number): string {
+  const suffix = `-${index + 1}`
+  return `${base.trim().slice(0, Math.max(1, MAX_MEMBER_NAME - suffix.length))}${suffix}`
+}
+
+function cleanChannels(channels: readonly string[] | undefined): string[] | undefined {
+  if (!channels?.length) return undefined
+  const out: string[] = []
+  for (const ch of channels) {
+    const cleaned = cleanText(ch, 64)
+    if (cleaned) out.push(cleaned)
+    if (out.length >= 32) break
+  }
+  return out.length ? out : undefined
 }
 
 function extractScreenshotsFromMessage(seq: number, agent: string, text: string, time: string | undefined): ScreenshotCandidate[] {
@@ -406,7 +444,8 @@ function parseStatusFromOutput(output: string | undefined, members: Map<string, 
   const title = cleanText(typeof obj.title === 'string' ? obj.title : undefined, 256)
   const rawMembers = obj.members
   if (rawMembers && typeof rawMembers === 'object' && !Array.isArray(rawMembers)) {
-    for (const [name, value] of Object.entries(rawMembers as Record<string, unknown>)) {
+    for (const [rawName, value] of Object.entries(rawMembers as Record<string, unknown>)) {
+      const name = boundedMemberName(rawName)
       if (!name || value === null || typeof value !== 'object') continue
       const rec = value as Record<string, unknown>
       const stateRaw = typeof rec.state === 'string' ? rec.state.toLowerCase() : undefined
@@ -431,7 +470,10 @@ function parseStatusFromOutput(output: string | undefined, members: Map<string, 
 }
 
 /** Reconstructs live swarm state from ACP `swarm` and `post_message` tool call activities when disk records are absent or incomplete. */
-export function extractAcpSwarmFallback(activities: readonly AgentActivity[] | undefined): AcpSwarmFallback {
+export function extractAcpSwarmFallback(
+  activities: readonly AgentActivity[] | undefined,
+  options?: { readonly threadStatus?: AgentThread['status'] | undefined },
+): AcpSwarmFallback {
   const members = new Map<string, AntigravitySwarmMember>()
   const channels = new Map<string, AntigravitySwarmChannel>()
   const messages: AntigravitySwarmMessage[] = []
@@ -463,18 +505,22 @@ export function extractAcpSwarmFallback(activities: readonly AgentActivity[] | u
         const nextTitle = cleanText(input.title, 256)
         if (nextTitle) title = nextTitle
       } else if (input.action === 'add' && input.name) {
-        const names = input.tasks?.length
-          ? input.tasks.map((_, index) => `${input.name}-${index + 1}`)
-          : input.n && input.n > 1
-            ? Array.from({ length: input.n }, (_, index) => `${input.name}-${index + 1}`)
-            : [input.name]
+        const baseName = boundedMemberName(input.name)
+        if (!baseName) continue
+        const boundedTasks = input.tasks?.slice(0, 32)
+        const count = input.n ? Math.min(input.n, 32) : undefined
+        const names = boundedTasks?.length
+          ? boundedTasks.map((_, index) => boundedIndexedMemberName(baseName, index))
+          : count && count > 1
+            ? Array.from({ length: count }, (_, index) => boundedIndexedMemberName(baseName, index))
+            : [baseName]
         const model = cleanText(input.model, 256)
         const workspaceMode = cleanText(input.workspace, 64)
-        const brief = cleanText(input.brief, SWARM_BOARD_MAX_MESSAGE_CHARS)
-        const memberChannels = input.channels?.length ? input.channels.filter(Boolean) : undefined
+        const brief = cleanText(input.brief ? scrubBoardMessagePaths(input.brief) : undefined, SWARM_BOARD_MAX_MESSAGE_CHARS)
+        const memberChannels = cleanChannels(input.channels)
         for (let i = 0; i < names.length; i++) {
           const memberName = names[i]!
-          const slice = input.tasks?.[i]
+          const slice = boundedTasks?.[i] ? scrubBoardMessagePaths(boundedTasks[i]!) : undefined
           const taskSummary = cleanText(slice ?? brief, 1_024)
           members.set(memberName, {
             name: memberName,
@@ -489,11 +535,12 @@ export function extractAcpSwarmFallback(activities: readonly AgentActivity[] | u
             const fullText = `@${memberName} ${slice ? `${slice}\n\n${brief}` : brief}`
             const truncated = fullText.length > SWARM_BOARD_MAX_MESSAGE_CHARS
             const text = truncated ? fullText.slice(0, SWARM_BOARD_MAX_MESSAGE_CHARS) : fullText
+            const startedAt = cleanText(activity.startedAt, 64)
             messages.push({
               seq: ++seq,
               agent: 'coordinator',
               text,
-              ...(activity.startedAt ? { time: activity.startedAt } : {}),
+              ...(startedAt ? { time: startedAt } : {}),
               kind: 'brief',
               ...(memberChannels?.[0] ? { channel: memberChannels[0] } : {}),
               mentions: extractBoardMentions(text),
@@ -502,19 +549,22 @@ export function extractAcpSwarmFallback(activities: readonly AgentActivity[] | u
           }
         }
       } else if (input.action === 'kill' && input.name) {
-        const existing = members.get(input.name)
-        if (existing) members.set(input.name, { ...existing, state: 'killed' })
+        const target = boundedMemberName(input.name)
+        const existing = target ? members.get(target) : undefined
+        if (target && existing) members.set(target, { ...existing, state: 'killed' })
       } else if (input.action === 'model' && input.model) {
-        const target = input.name ?? 'coordinator'
+        const target = (input.name ? boundedMemberName(input.name) : undefined) ?? 'coordinator'
+        const model = cleanText(input.model, 256)
         const existing = members.get(target)
-        if (existing) members.set(target, { ...existing, model: input.model })
+        if (existing && model) members.set(target, { ...existing, model })
       } else if (input.action === 'channel' && input.channel) {
-        const channelName = input.channel.trim()
+        const channelName = cleanText(input.channel, 64)
         if (channelName) {
           const existing = channels.get(channelName)
+          const topic = cleanText(input.topic, 512)
           channels.set(channelName, {
             name: channelName,
-            ...(input.topic ? { topic: input.topic } : existing?.topic ? { topic: existing.topic } : {}),
+            ...(topic ? { topic } : existing?.topic ? { topic: existing.topic } : {}),
             ...(input.op === 'archive' ? { archived: true } : existing?.archived ? { archived: true } : {}),
           })
         }
@@ -525,18 +575,35 @@ export function extractAcpSwarmFallback(activities: readonly AgentActivity[] | u
     } else if (isPost && detected) {
       const parsed = rawObj ? acpPostInputSchema.safeParse(rawObj) : undefined
       if (!parsed?.success) continue
-      const truncated = parsed.data.text.length > SWARM_BOARD_MAX_MESSAGE_CHARS
-      const text = truncated ? parsed.data.text.slice(0, SWARM_BOARD_MAX_MESSAGE_CHARS) : parsed.data.text
+      const scrubbed = scrubBoardMessagePaths(parsed.data.text)
+      if (!scrubbed.trim()) continue
+      const truncated = scrubbed.length > SWARM_BOARD_MAX_MESSAGE_CHARS
+      const text = truncated ? scrubbed.slice(0, SWARM_BOARD_MAX_MESSAGE_CHARS) : scrubbed
+      const startedAt = cleanText(activity.startedAt, 64)
+      const channel = cleanText(parsed.data.channel, 64)
+      const isDone = isBoardDoneMessage(text)
       messages.push({
         seq: ++seq,
         agent: 'coordinator',
         text,
-        ...(activity.startedAt ? { time: activity.startedAt } : {}),
-        ...(parsed.data.channel ? { channel: parsed.data.channel } : {}),
+        ...(startedAt ? { time: startedAt } : {}),
+        ...(channel ? { channel } : {}),
         mentions: extractBoardMentions(text),
-        ...(isBoardDoneMessage(text) ? { isDone: true } : {}),
+        ...(isDone ? { isDone: true } : {}),
         ...(truncated ? { truncated: true } : {}),
       })
+    }
+  }
+
+  // Live-only ACP fallback has no authoritative disk state: once the thread is no longer running (or the board
+  // explicitly marked completion), transition synthetic `working` members to `waiting` so they don't stick forever (`SBB-2955-L3`).
+  const threadNotRunning = options?.threadStatus !== undefined && options.threadStatus !== 'running'
+  const anyDonePost = messages.some(message => message.isDone)
+  if (threadNotRunning || anyDonePost) {
+    for (const [name, member] of members) {
+      if (member.state === 'working' && (threadNotRunning || messages.some(message => message.isDone && message.agent === name))) {
+        members.set(name, { ...member, state: 'waiting' })
+      }
     }
   }
 
@@ -552,7 +619,8 @@ function computeGroupStatus(
   const matched = tasks.map(name => membersByName.get(name)).filter((member): member is AntigravitySwarmMember => member !== undefined)
   if (!matched.length) return 'waiting'
   if (matched.some(member => member.state === 'working')) return 'working'
-  if (matched.every(member => doneAgents.has(member.name) || member.state === 'killed')) return 'done'
+  const hasDone = matched.some(member => doneAgents.has(member.name))
+  if (hasDone && matched.every(member => doneAgents.has(member.name) || member.state === 'killed')) return 'done'
   if (matched.every(member => member.state === 'stopped' || member.state === 'killed')) return 'stopped'
   return 'waiting'
 }
@@ -587,18 +655,20 @@ function countMembers(members: readonly AntigravitySwarmMember[]) {
 function collectPlanScreenshots(plan: PlanFile | undefined): ScreenshotCandidate[] {
   if (!plan?.screenshots?.length) return []
   const items: ScreenshotCandidate[] = []
-  for (let i = 0; i < plan.screenshots.length; i++) {
+  for (let i = 0; i < plan.screenshots.length && items.length < SWARM_BOARD_MAX_SCREENSHOTS; i++) {
     const entry = plan.screenshots[i]!
-    if (!entry.path || entry.path.includes('\0')) continue
+    const rawPath = entry.path.trim()
+    if (!rawPath || rawPath.length > 4096 || rawPath.includes('\0')) continue
     const seq = entry.seq ?? (i + 1)
+    const time = cleanText(entry.time, 64)
     items.push({
-      id: screenshotIdFor(seq, i, entry.path),
+      id: screenshotIdFor(seq, i, rawPath),
       seq,
-      agent: cleanText(entry.agent, 128) ?? 'coordinator',
-      caption: cleanText(entry.caption, 512) ?? safeFileName(entry.path),
-      rawPath: entry.path,
-      fileName: safeFileName(entry.path),
-      ...(entry.time ? { time: entry.time } : {}),
+      agent: cleanText(entry.agent, MAX_MEMBER_NAME) ?? 'coordinator',
+      caption: cleanText(entry.caption, 512) ?? safeFileName(rawPath),
+      rawPath,
+      fileName: safeFileName(rawPath),
+      ...(time ? { time } : {}),
     })
   }
   return items
@@ -609,6 +679,7 @@ export interface ReadAntigravitySwarmOptions {
   readonly appData?: string | undefined
   readonly conversationId?: string | undefined
   readonly activities?: readonly AgentActivity[] | undefined
+  readonly threadStatus?: AgentThread['status'] | undefined
   readonly now?: () => string
 }
 
@@ -618,7 +689,7 @@ export interface ReadAntigravitySwarmOptions {
  */
 export async function readAntigravitySwarmBoard(options: ReadAntigravitySwarmOptions): Promise<AntigravitySwarmBoard> {
   const updatedAt = options.now ? options.now() : new Date().toISOString()
-  const acp = extractAcpSwarmFallback(options.activities)
+  const acp = extractAcpSwarmFallback(options.activities, { threadStatus: options.threadStatus })
 
   let brainReal: string | undefined
   let swarmDirReal: string | undefined
@@ -650,21 +721,27 @@ export async function readAntigravitySwarmBoard(options: ReadAntigravitySwarmOpt
   if (boardData && boardData.lines.length > 0) {
     totalMessages = boardData.totalLines
     for (const line of boardData.lines) {
+      const agent = boundedMemberName(line.agent)
+      if (!agent) continue
+      const time = cleanText(line.time, 64)
+      const kind = cleanText(line.kind, 64)
+      const channel = cleanText(line.channel, 64)
       const done = isBoardDoneMessage(line.text)
-      if (done) doneAgents.add(line.agent)
-      const summary = summarizeActivityLine(line.text)
-      if (summary) latestByAgent.set(line.agent, { text: summary, time: line.time, seq: line.seq })
-      const shots = extractScreenshotsFromMessage(line.seq, line.agent, line.text, line.time)
+      if (done) doneAgents.add(agent)
+      const shots = extractScreenshotsFromMessage(line.seq, agent, line.text, time)
       for (const shot of shots) screenshotCandidates.push(shot)
-      const truncated = line.text.length > SWARM_BOARD_MAX_MESSAGE_CHARS
-      const text = truncated ? line.text.slice(0, SWARM_BOARD_MAX_MESSAGE_CHARS) : line.text
+      const scrubbed = scrubBoardMessagePaths(line.text)
+      const summary = summarizeActivityLine(scrubbed)
+      if (summary) latestByAgent.set(agent, { text: summary, time, seq: line.seq })
+      const truncated = scrubbed.length > SWARM_BOARD_MAX_MESSAGE_CHARS
+      const text = truncated ? scrubbed.slice(0, SWARM_BOARD_MAX_MESSAGE_CHARS) : scrubbed
       allMessages.push({
         seq: line.seq,
-        agent: line.agent,
+        agent,
         text,
-        ...(line.time ? { time: line.time } : {}),
-        ...(line.kind ? { kind: line.kind } : {}),
-        ...(line.channel ? { channel: line.channel } : {}),
+        ...(time ? { time } : {}),
+        ...(kind ? { kind } : {}),
+        ...(channel ? { channel } : {}),
         mentions: extractBoardMentions(text),
         ...(done ? { isDone: true } : {}),
         ...(truncated ? { truncated: true } : {}),
@@ -688,25 +765,28 @@ export async function readAntigravitySwarmBoard(options: ReadAntigravitySwarmOpt
 
   const membersByName = new Map<string, AntigravitySwarmMember>()
   const memberConversationIds: string[] = []
+  const threadNotRunning = options.threadStatus !== undefined && options.threadStatus !== 'running'
 
   if (membersFile?.members) {
-    for (const [name, entry] of Object.entries(membersFile.members)) {
+    for (const [rawName, entry] of Object.entries(membersFile.members)) {
+      const name = boundedMemberName(rawName)
       if (!name || membersByName.size >= SWARM_BOARD_MAX_MEMBERS) break
       if (entry.conversation_id && CONVERSATION_ID_RE.test(entry.conversation_id)) {
         memberConversationIds.push(entry.conversation_id)
       }
       const model = cleanText(entry.applied_model ?? entry.model ?? entry.desired_model, 256)
       const workspaceMode = cleanText(entry.workspace_mode, 64)
-      const task = cleanText(planTasks[name], 1_024)
+      const task = cleanText(planTasks[rawName] ?? planTasks[name], 1_024)
       const latest = latestByAgent.get(name)
+      const memberChannels = cleanChannels(entry.channels)
       membersByName.set(name, {
-        name: name.slice(0, 128),
+        name,
         role: normalizeRole(entry.role, name),
         state: normalizeMemberState(entry),
         ...(model ? { model } : {}),
         ...(workspaceMode ? { workspaceMode } : {}),
         ...(task ? { task } : {}),
-        ...(entry.channels?.length ? { channels: entry.channels.filter(Boolean).slice(0, 32) } : {}),
+        ...(memberChannels ? { channels: memberChannels } : {}),
         ...(entry.last_read_seq !== undefined ? { lastReadSeq: entry.last_read_seq } : {}),
         ...(entry.wait_since !== undefined ? { waitSince: entry.wait_since } : {}),
         ...(latest?.text ? { latestActivity: latest.text.slice(0, 512) } : {}),
@@ -721,8 +801,10 @@ export async function readAntigravitySwarmBoard(options: ReadAntigravitySwarmOpt
     if (membersByName.has(name) || membersByName.size >= SWARM_BOARD_MAX_MEMBERS) continue
     const task = cleanText(planTasks[name], 1_024) ?? acpMember.task
     const latest = latestByAgent.get(name)
+    const fallbackState = acpMember.state === 'working' && (doneAgents.has(name) || threadNotRunning) ? 'waiting' : acpMember.state
     membersByName.set(name, {
       ...acpMember,
+      state: fallbackState,
       ...(task ? { task } : {}),
       ...(latest?.text ? { latestActivity: latest.text.slice(0, 512) } : {}),
       ...(latest?.time ? { latestActivityAt: latest.time } : {}),
@@ -731,14 +813,16 @@ export async function readAntigravitySwarmBoard(options: ReadAntigravitySwarmOpt
   }
 
   // Ensure any task named in plan.json has a member entry even before members.json flushes.
-  for (const [name, taskDesc] of Object.entries(planTasks)) {
+  for (const [rawName, taskDesc] of Object.entries(planTasks)) {
+    const name = boundedMemberName(rawName)
     if (!name || membersByName.has(name) || membersByName.size >= SWARM_BOARD_MAX_MEMBERS) continue
     const latest = latestByAgent.get(name)
+    const task = cleanText(taskDesc, 1_024)
     membersByName.set(name, {
-      name: name.slice(0, 128),
+      name,
       role: normalizeRole(undefined, name),
-      state: doneAgents.has(name) ? 'waiting' : 'working',
-      ...(cleanText(taskDesc, 1_024) ? { task: cleanText(taskDesc, 1_024) } : {}),
+      state: doneAgents.has(name) || threadNotRunning ? 'waiting' : 'working',
+      ...(task ? { task } : {}),
       ...(latest?.text ? { latestActivity: latest.text.slice(0, 512) } : {}),
       ...(latest?.time ? { latestActivityAt: latest.time } : {}),
       ...(latest?.seq ? { latestActivitySeq: latest.seq } : {}),
@@ -747,21 +831,32 @@ export async function readAntigravitySwarmBoard(options: ReadAntigravitySwarmOpt
 
   const members = sortMembers([...membersByName.values()])
 
-  const groups: AntigravitySwarmGroup[] = (planFile?.threads ?? []).slice(0, SWARM_BOARD_MAX_GROUPS).map(group => ({
-    id: group.id,
-    title: group.title,
-    ...(group.goal ? { goal: group.goal } : {}),
-    tasks: group.tasks.slice(0, 64),
-    status: computeGroupStatus(group.tasks, membersByName, doneAgents),
-  }))
+  const groups: AntigravitySwarmGroup[] = []
+  for (const group of planFile?.threads ?? []) {
+    if (groups.length >= SWARM_BOARD_MAX_GROUPS) break
+    const id = cleanText(group.id, 128)
+    const groupTitle = cleanText(group.title, 256)
+    if (!id || !groupTitle) continue
+    const groupGoal = cleanText(group.goal, 512)
+    const groupTasks = group.tasks.map(t => boundedMemberName(t)).filter((t): t is string => t !== undefined).slice(0, 64)
+    groups.push({
+      id,
+      title: groupTitle,
+      ...(groupGoal ? { goal: groupGoal } : {}),
+      tasks: groupTasks,
+      status: computeGroupStatus(groupTasks, membersByName, doneAgents),
+    })
+  }
 
   const channelMap = new Map<string, AntigravitySwarmChannel>()
   if (membersFile?.channels) {
-    for (const [name, info] of Object.entries(membersFile.channels)) {
+    for (const [rawName, info] of Object.entries(membersFile.channels)) {
+      const name = cleanText(rawName, 64)
       if (!name || channelMap.size >= SWARM_BOARD_MAX_CHANNELS) break
-      channelMap.set(name.slice(0, 64), {
-        name: name.slice(0, 64),
-        ...(info.topic ? { topic: info.topic } : {}),
+      const topic = cleanText(info.topic, 512)
+      channelMap.set(name, {
+        name,
+        ...(topic ? { topic } : {}),
         ...(info.archived ? { archived: true } : {}),
       })
     }
@@ -792,16 +887,21 @@ export async function readAntigravitySwarmBoard(options: ReadAntigravitySwarmOpt
     })),
   )
 
-  const title = cleanText(membersFile?.title, 256) ?? acp.title ?? cleanText(planFile?.goal?.title, 256)
+  const planGoalTitle = cleanText(planFile?.goal?.title, 256)
+  const planGoalLine = cleanText(planFile?.goal?.line, 512)
+  const goal = planGoalTitle ? { title: planGoalTitle, ...(planGoalLine ? { line: planGoalLine } : {}) } : undefined
+  const swarmId = cleanText(swarmMeta?.swarm_id, 128)
+  const createdAt = cleanText(swarmMeta?.created_at, 64)
+  const title = cleanText(membersFile?.title, 256) ?? acp.title ?? planGoalTitle
   const source: AntigravitySwarmBoard['source'] = hasDisk && acp.detected ? 'merged' : hasDisk ? 'disk' : 'acp'
 
   return {
     threadId: options.threadId,
     source,
-    ...(swarmMeta?.swarm_id ? { swarmId: swarmMeta.swarm_id } : {}),
+    ...(swarmId ? { swarmId } : {}),
     ...(title ? { title } : {}),
-    ...(swarmMeta?.created_at ? { createdAt: swarmMeta.created_at } : {}),
-    ...(planFile?.goal ? { goal: { title: planFile.goal.title, ...(planFile.goal.line ? { line: planFile.goal.line } : {}) } } : {}),
+    ...(createdAt ? { createdAt } : {}),
+    ...(goal ? { goal } : {}),
     groups,
     members,
     channels: [...channelMap.values()],

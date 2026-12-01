@@ -57,7 +57,7 @@ import { useProactiveChanges } from './proactivePanels'
 import type { PathAction } from './filesBrowser'
 import { TerminalSurface } from './TerminalSurface'
 import { SwarmSurface } from './SwarmSurface'
-import { useSwarmBoard } from './swarmBoardStore'
+import { effectiveSwarmWorkingCount, useSwarmBoard } from './swarmBoardStore'
 import { ToolsChrome } from './ToolsChrome'
 import { windowTerminalBridge, type TerminalViewFactory } from './terminalStore'
 import { useTerminalViewFactory } from './terminalViewLoader'
@@ -436,7 +436,7 @@ export function ToolsPanel({ focusedThreadId, state, command, onOpenBeside, file
   const threadModels = useModels3d(modelsOn && open, workingCopyThread && (!workingCopyThread.remoteHost || modelsHost?.models3d === true && modelsHost.connected) ? workingCopyThread.id : null, { watchFiles: chrome.surface === 'models' })
   const live = useLiveSurfaces(store, workingCopyThread, agentsThread, changedFiles, open && chrome.surface === 'changes', cloudStore, delegated,
     threadModels.models?.some(model => model.state === 'making') ?? false,
-    swarmShown ? (swarmState.board?.counts.working ?? 0) : 0)
+    swarmShown && (!thread?.remoteHost || swarmHost?.connected === true) ? effectiveSwarmWorkingCount(swarmState) : 0)
   const attention = useMemo(() => ({ agents: (delegated?.needs ?? 0) > 0 }), [delegated])
   // The roster's delegated threads open in the pane and keep Tools here, pinned to this roster's thread.
   const rosterThreadId = thread?.id

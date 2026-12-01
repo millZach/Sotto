@@ -1,5 +1,5 @@
 import { useEffect, useSyncExternalStore } from 'react'
-import type { AntigravitySwarmBoard, AntigravitySwarmBridge, AntigravitySwarmImage } from '../../../shared/antigravitySwarm'
+import { SWARM_BOARD_MAX_SCREENSHOTS, type AntigravitySwarmBoard, type AntigravitySwarmBridge, type AntigravitySwarmImage } from '../../../shared/antigravitySwarm'
 
 export interface SwarmThreadState {
   readonly status: 'idle' | 'loading' | 'ready' | 'error'
@@ -15,7 +15,14 @@ export interface SwarmImageState {
 const IDLE_THREAD: SwarmThreadState = Object.freeze({ status: 'idle', board: null, error: null })
 const IDLE_IMAGE: SwarmImageState = Object.freeze({ status: 'idle', image: null })
 const MAX_CACHED_THREADS = 32
-const MAX_CACHED_IMAGES = 64
+// Must hold at least one full Timeline (SWARM_BOARD_MAX_SCREENSHOTS = 128) so mounted tiles never evict each other (`SBB-2955-L1`).
+export const MAX_CACHED_SWARM_IMAGES = SWARM_BOARD_MAX_SCREENSHOTS * 2
+
+/** Working count for badges and rail indicators: degrades to 0 when the last refresh failed (`SBB-2955-N3`). */
+export function effectiveSwarmWorkingCount(state: SwarmThreadState): number {
+  if (state.error !== null) return 0
+  return state.board?.counts.working ?? 0
+}
 
 export function windowAntigravitySwarmBridge(): AntigravitySwarmBridge | undefined {
   return (window.sotto as { antigravitySwarm?: AntigravitySwarmBridge } | undefined)?.antigravitySwarm
@@ -119,7 +126,7 @@ export class SwarmBoardStore {
   private setImage(key: string, state: SwarmImageState): void {
     this.images.delete(key)
     this.images.set(key, state)
-    while (this.images.size > MAX_CACHED_IMAGES) {
+    while (this.images.size > MAX_CACHED_SWARM_IMAGES) {
       const oldest = this.images.keys().next().value
       if (oldest !== undefined) this.images.delete(oldest)
     }

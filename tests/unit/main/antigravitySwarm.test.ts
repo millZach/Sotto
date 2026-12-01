@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { AgentActivity } from '../../../src/shared/agentActivity'
-import { extractAcpSwarmFallback, extractBoardMentions, isBoardDoneMessage, readAntigravitySwarmBoard, readAntigravitySwarmImage } from '../../../src/main/agents/antigravitySwarm'
+import { antigravitySwarmBoardSchema } from '../../../src/shared/antigravitySwarm'
+import { extractAcpSwarmFallback, extractBoardMentions, isBoardDoneMessage, readAntigravitySwarmBoard, readAntigravitySwarmImage, scrubBoardMessagePaths } from '../../../src/main/agents/antigravitySwarm'
 
 // Minimal valid 1x1 PNG raster image (magic header + IHDR + IDAT + IEND).
 const VALID_PNG = Buffer.from(
@@ -162,8 +163,13 @@ describe('antigravitySwarm', () => {
       fileName: 'step-01.png',
       available: true,
     })
-    // Raw host filesystem path must never leak into the board JSON.
+    // Raw host filesystem path must never leak into the board JSON or message text (SBB-2955-B1).
+    expect(board.messages[2]?.text).toContain('Screenshot: step-01.png | Settled 10k bodies at 60 fps')
+    expect(board.messages[2]?.text).not.toContain(workerDir)
+    expect(board.messages[2]?.text).not.toContain(appData)
     expect(JSON.stringify(board)).not.toContain(workerDir)
+    expect(JSON.stringify(board)).not.toContain(workerDir.replaceAll('\\', '\\\\'))
+    expect(() => antigravitySwarmBoardSchema.parse(board)).not.toThrow()
 
     const image = await readAntigravitySwarmImage(appData, convId, board.screenshots[0]!.id)
     expect(image).not.toBeNull()
@@ -289,5 +295,76 @@ describe('antigravitySwarm', () => {
     await writeFile(join(swarmDir, 'members.json'), 'null', 'utf8')
     const malformed = await readAntigravitySwarmBoard({ threadId: 't-bad', appData, conversationId: convId })
     expect(malformed.source).toBe('none')
+  })
+
+  it('scrubs POSIX and Windows screenshot host paths from board messages and ACP fallback posts (SBB-2955-B1)', async () => {
+    expect(scrubBoardMessagePaths('Done.\nScreenshot: /home/alice/.gemini/brain/abc/proof.png | Linux build'))
+      .toBe('Done.\nScreenshot: proof.png | Linux build')
+    expect(scrubBoardMessagePaths('Screenshot: C:\\Users\\alice\\AppData\\Roaming\\sotto\\shot.png | Win build'))
+      .toBe('Screenshot: shot.png | Win build')
+    expect(scrubBoardMessagePaths('Screenshot: /home/alice/secret/bare.png'))
+      .toBe('Screenshot: bare.png')
+
+    const activities: AgentActivity[] = [
+      { id: 'a1', turnId: 'u1', sequence: 1, kind: 'tool', status: 'completed', title: 'Run swarm', text: JSON.stringify({ action: 'add', name: 'w1', brief: 'Screenshot: /home/alice/private/brief.png | Brief' }) },
+      { id: 'a2', turnId: 'u1', sequence: 2, kind: 'tool', status: 'completed', title: 'Run post_message', text: JSON.stringify({ text: 'Ready.\nScreenshot: /home/alice/private/post.png | Post' }) },
+    ]
+    const board = await readAntigravitySwarmBoard({ threadId: 't-scrub', activities })
+    expect(JSON.stringify(board)).not.toContain('/home/alice')
+    expect(board.messages[0]?.text).toContain('Screenshot: brief.png | Brief')
+    expect(board.messages[1]?.text).toContain('Screenshot: post.png | Post')
+  })
+
+  it('truncates oversized plan.json and members.json fields instead of discarding the board (SBB-2955-L2) and marks all-killed groups stopped (SBB-2955-N1)', async () => {
+    const appData = await makeAppData()
+    const convId = 'eeee5555-5555-5555-5555-555555555555'
+    const swarmDir = join(appData, 'brain', convId, '.system_generated', 'swarm')
+    await mkdir(swarmDir, { recursive: true })
+
+    await writeFile(join(swarmDir, 'members.json'), JSON.stringify({
+      title: 'T'.repeat(400),
+      members: {
+        coordinator: { conversation_id: convId, role: 'coordinator', phase: 'RUNNING', wake_mode: 'mentions', killed: false, channels: Array.from({ length: 40 }, (_, i) => `ch-${i}-${'x'.repeat(80)}`) },
+        fallen: { role: 'worker', phase: 'KILLED', wake_mode: 'mentions', killed: true, applied_model: 'm'.repeat(300) },
+      },
+    }), 'utf8')
+    await writeFile(join(swarmDir, 'plan.json'), JSON.stringify({
+      goal: { title: 'G'.repeat(300), line: 'L'.repeat(700) },
+      tasks: { fallen: 'X'.repeat(2_000) },
+      threads: [
+        { id: 'killed-only', title: 'Aborted group', goal: 'Should be stopped, not done.', tasks: ['fallen'] },
+        ...Array.from({ length: 40 }, (_, i) => ({ id: `extra-${i}`, title: `Extra ${i}`, tasks: [] })),
+      ],
+    }), 'utf8')
+
+    const board = await readAntigravitySwarmBoard({ threadId: 't-oversized', appData, conversationId: convId })
+    expect(board.source).toBe('disk')
+    expect(() => antigravitySwarmBoardSchema.parse(board)).not.toThrow()
+    expect(board.title).toHaveLength(256)
+    expect(board.goal?.title).toHaveLength(256)
+    expect(board.goal?.line).toHaveLength(512)
+    expect(board.members.find(m => m.name === 'coordinator')?.channels).toHaveLength(32)
+    expect(board.members.find(m => m.name === 'fallen')?.task).toHaveLength(1_024)
+    expect(board.groups).toHaveLength(32)
+    expect(board.groups[0]).toMatchObject({ id: 'killed-only', status: 'stopped' })
+  })
+
+  it('transitions ACP fallback members out of working when the thread is idle (SBB-2955-L3) and caps synthesized and status member names at 128 chars (SBB-2955-N2)', async () => {
+    const longBase = 'w'.repeat(128)
+    const longStatusName = 's'.repeat(150)
+    const activities: AgentActivity[] = [
+      { id: 'a1', turnId: 'u1', sequence: 1, kind: 'tool', status: 'completed', title: 'Run swarm', text: JSON.stringify({ action: 'add', name: longBase, n: 2, brief: 'Shard work' }) },
+      { id: 'a2', turnId: 'u1', sequence: 2, kind: 'tool', status: 'completed', title: 'Run swarm', text: JSON.stringify({ action: 'status' }), output: JSON.stringify({ members: { [longStatusName]: { role: 'worker', state: 'working' } } }) },
+    ]
+
+    const runningBoard = await readAntigravitySwarmBoard({ threadId: 't-acp-run', activities, threadStatus: 'running' })
+    expect(() => antigravitySwarmBoardSchema.parse(runningBoard)).not.toThrow()
+    expect(runningBoard.counts.working).toBeGreaterThan(0)
+    for (const member of runningBoard.members) expect(member.name.length).toBeLessThanOrEqual(128)
+
+    const idleBoard = await readAntigravitySwarmBoard({ threadId: 't-acp-idle', activities, threadStatus: 'idle' })
+    expect(() => antigravitySwarmBoardSchema.parse(idleBoard)).not.toThrow()
+    expect(idleBoard.counts.working).toBe(0)
+    expect(idleBoard.members.every(member => member.state === 'waiting')).toBe(true)
   })
 })

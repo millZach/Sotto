@@ -5,7 +5,7 @@ import { useLingui } from '@lingui/react/macro'
 import type { AgentThread } from '../../../shared/agents'
 import type { AntigravitySwarmBridge } from '../../../shared/antigravitySwarm'
 import { useOwlFeature } from '../state/owlFeature'
-import { SwarmBoardStore, swarmBoardStore, useSwarmBoard, windowAntigravitySwarmBridge } from './swarmBoardStore'
+import { SwarmBoardStore, effectiveSwarmWorkingCount, swarmBoardStore, useSwarmBoard, windowAntigravitySwarmBridge } from './swarmBoardStore'
 import { toolsPanelStore, type ToolsPanelStore } from './toolsPanelStore'
 
 const BADGE_POLL_MS = 4_000
@@ -41,18 +41,19 @@ export function SwarmHeaderBadge({
     void resolvedStore.refresh(thread.id, bridge, { silent: true })
   }, [eligible, thread.id, signal, bridge, resolvedStore])
 
-  const workingCount = state.board?.counts.working ?? 0
+  const working = effectiveSwarmWorkingCount(state)
+  const shouldPoll = eligible && working > 0 && state.error === null && (state.board?.source !== 'acp' || thread.status === 'running')
   useEffect(() => {
-    if (!eligible || workingCount <= 0) return
+    if (!shouldPoll) return
     const timer = setInterval(() => {
       if (document.visibilityState !== 'hidden') void resolvedStore.refresh(thread.id, bridge, { silent: true })
     }, BADGE_POLL_MS)
     return () => clearInterval(timer)
-  }, [eligible, thread.id, workingCount, bridge, resolvedStore])
+  }, [shouldPoll, thread.id, bridge, resolvedStore])
 
   if (!eligible || !state.board || state.board.source === 'none') return null
 
-  const { working, total } = state.board.counts
+  const { total } = state.board.counts
   const label = working > 0
     ? plural(working, { one: 'Swarm · # working', other: 'Swarm · # working' })
     : plural(total, { one: 'Swarm · # member', other: 'Swarm · # members' })

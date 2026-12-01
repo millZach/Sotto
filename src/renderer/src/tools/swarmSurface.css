@@ -352,7 +352,6 @@
   border-radius: var(--tt-radius-control);
   color: var(--tt-text-muted);
   font-size: var(--tt-type-caption);
-  cursor: pointer;
 }
 .swarm-killed__summary:hover { background: var(--tt-hover); color: var(--tt-text); }
 .swarm-killed > .swarm-roster { margin-top: 6px; }
@@ -470,7 +469,6 @@
   color: var(--tt-link);
   font: inherit;
   font-size: var(--tt-type-caption);
-  cursor: pointer;
 }
 .swarm-post__more:hover { text-decoration: underline; }
 
@@ -499,9 +497,7 @@
   color: inherit;
   font: inherit;
   text-align: left;
-  cursor: pointer;
 }
-.swarm-shot__button:disabled { cursor: default; }
 .swarm-shot__frame {
   position: relative;
   display: grid;

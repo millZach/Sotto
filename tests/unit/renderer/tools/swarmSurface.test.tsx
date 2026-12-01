@@ -4,12 +4,11 @@ import React from 'react'
 import { cleanup, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { AntigravitySwarmBoard, AntigravitySwarmBridge } from '../../../../src/shared/antigravitySwarm'
-import { emptyAntigravitySwarmBoard } from '../../../../src/shared/antigravitySwarm'
+import { SWARM_BOARD_MAX_SCREENSHOTS, emptyAntigravitySwarmBoard, type AntigravitySwarmBoard, type AntigravitySwarmBridge } from '../../../../src/shared/antigravitySwarm'
 import { useOptionalApp, type AppContextValue } from '../../../../src/renderer/src/state/AppContext'
 import { SwarmSurface } from '../../../../src/renderer/src/tools/SwarmSurface'
 import { SwarmHeaderBadge } from '../../../../src/renderer/src/tools/SwarmHeaderBadge'
-import { SwarmBoardStore } from '../../../../src/renderer/src/tools/swarmBoardStore'
+import { MAX_CACHED_SWARM_IMAGES, SwarmBoardStore, effectiveSwarmWorkingCount } from '../../../../src/renderer/src/tools/swarmBoardStore'
 import { ToolsPanel } from '../../../../src/renderer/src/tools/ToolsPanel'
 import { ToolsPanelStore } from '../../../../src/renderer/src/tools/toolsPanelStore'
 import { threadsStateFixture } from '../../../fixtures/renderer/liveAgentState'
@@ -221,5 +220,80 @@ describe('SwarmHeaderBadge and ToolsPanel integration', () => {
 
     expect(screen.getByText('This host does not show its swarm board here.')).toBeInTheDocument()
     expect(screen.getByText(/Update Sotto on forge/)).toBeInTheDocument()
+  })
+
+  it('keeps at least SWARM_BOARD_MAX_SCREENSHOTS cached images without evicting mounted Timeline tiles (SBB-2955-L1)', async () => {
+    expect(MAX_CACHED_SWARM_IMAGES).toBeGreaterThanOrEqual(SWARM_BOARD_MAX_SCREENSHOTS)
+    const store = new SwarmBoardStore()
+    const imageSpy = vi.fn(async ({ screenshotId }: { threadId: string; screenshotId: string }) => ({
+      screenshotId,
+      mimeType: 'image/png' as const,
+      dataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+      width: 1,
+      height: 1,
+    }))
+    const bridge: AntigravitySwarmBridge = { read: vi.fn(async () => SAMPLE_BOARD), image: imageSpy }
+    for (let i = 0; i < SWARM_BOARD_MAX_SCREENSHOTS; i++) {
+      await store.loadImage('t-many', `a${String(i).padStart(15, '0')}`, bridge)
+    }
+    expect(imageSpy).toHaveBeenCalledTimes(SWARM_BOARD_MAX_SCREENSHOTS)
+    // First tile is still cached — re-loading it makes zero extra bridge calls.
+    expect(store.imageState('t-many', 'a000000000000000').status).toBe('ready')
+    await store.loadImage('t-many', 'a000000000000000', bridge)
+    expect(imageSpy).toHaveBeenCalledTimes(SWARM_BOARD_MAX_SCREENSHOTS)
+  })
+
+  it('degrades stale working state and stops aggressive 4s badge polling on failed silent refresh or idle ACP fallback (SBB-2955-L3, SBB-2955-N3)', async () => {
+    vi.useFakeTimers()
+    try {
+      setOwl(true)
+      const store = new SwarmBoardStore()
+      const panelStore = new ToolsPanelStore()
+      let shouldFail = false
+      const readSpy = vi.fn(async () => {
+        if (shouldFail) throw new Error('Host disconnected')
+        return SAMPLE_BOARD
+      })
+      const bridge: AntigravitySwarmBridge = { read: readSpy, image: vi.fn(async () => null) }
+
+      render(
+        <SwarmHeaderBadge
+          thread={{ id: 'agy-offline', providerId: 'antigravity', status: 'running' }}
+          store={store}
+          panelStore={panelStore}
+          bridge={bridge}
+        />,
+      )
+      await vi.advanceTimersByTimeAsync(0)
+      expect(screen.getByRole('button', { name: /Swarm · 1 working/i })).toBeInTheDocument()
+      expect(effectiveSwarmWorkingCount(store.thread('agy-offline'))).toBe(1)
+
+      // Next 4s poll fails (e.g. paired host goes offline): badge clears stale "1 working" and stops polling every 4s.
+      shouldFail = true
+      await vi.advanceTimersByTimeAsync(4_000)
+      expect(effectiveSwarmWorkingCount(store.thread('agy-offline'))).toBe(0)
+      expect(screen.getByRole('button', { name: /Swarm · 5 members/i })).toBeInTheDocument()
+      const callsAfterError = readSpy.mock.calls.length
+      await vi.advanceTimersByTimeAsync(12_000)
+      expect(readSpy.mock.calls.length).toBe(callsAfterError)
+
+      // ACP-only fallback board while thread is idle does not poll every 4s.
+      const acpStore = new SwarmBoardStore()
+      const acpRead = vi.fn(async () => ({ ...SAMPLE_BOARD, source: 'acp' as const }))
+      render(
+        <SwarmHeaderBadge
+          thread={{ id: 'agy-acp-idle', providerId: 'antigravity', status: 'idle' }}
+          store={acpStore}
+          panelStore={panelStore}
+          bridge={{ read: acpRead, image: vi.fn(async () => null) }}
+        />,
+      )
+      await vi.advanceTimersByTimeAsync(0)
+      expect(acpRead).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(12_000)
+      expect(acpRead).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
