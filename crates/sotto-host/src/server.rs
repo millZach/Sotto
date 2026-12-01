@@ -1128,6 +1128,9 @@ impl RunningServer {
         let thread_move_sources = Arc::new(sotto_core::thread_moves::HostThreadMoveSources::new(
             &abs_data_directory,
             coordinator.clone(),
+            // No open-delegations check until this host owns delegations (`host-delegation` is
+            // still a parity gap). The delegation slice passes `delegations.hasOpen` here, as
+            // `threadMovesHost.ts` does, so a parent with open but idle workers is never moved.
             None,
         ));
         let may_answer_memory = Arc::clone(&memory);

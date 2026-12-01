@@ -13204,7 +13204,11 @@ fn allocate_moved_worktree(
     project_path: &str,
     incoming_ref: &str,
 ) -> Result<AgentThreadWorktree, String> {
-    let Some(moved_name) = crate::bring_back::incoming_ref_branch(Some(incoming_ref)) else {
+    // A moved name that `branchNameSchema` would refuse (a leading `-` reads as a `git worktree add`
+    // option) is refused here too, whichever way its incoming ref was planted.
+    let Some(moved_name) = crate::bring_back::incoming_ref_branch(Some(incoming_ref))
+        .filter(|name| crate::branch_moves::is_valid_branch_name(name))
+    else {
         return Err(MOVED_WORKTREE_NOT_MOVED.into());
     };
     let cwd = crate::worktree_reclaim::existing_folder(project_path)?;
@@ -18852,5 +18856,19 @@ mod tests {
         assert_eq!(codex_done["failure"], "not-listed");
 
         coord.shutdown().await;
+    }
+
+    #[test]
+    fn moved_worktree_refuses_a_moved_name_git_would_read_as_an_option() {
+        let data = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let incoming = "refs/sotto/incoming/00000000-0000-4000-8000-000000000000/-M";
+        let err = super::allocate_moved_worktree(
+            data.path(),
+            &project.path().to_string_lossy(),
+            incoming,
+        )
+        .unwrap_err();
+        assert_eq!(err, super::MOVED_WORKTREE_NOT_MOVED);
     }
 }
