@@ -88,6 +88,14 @@ test('makes an owlet on the Owlets page, opens its thread, renames it, and keeps
       await expect(page.getByRole('region', { name: 'Tawny' }).getByRole('heading', { name: 'Tawny' })).toBeVisible()
       await expect(page.getByText('Owlets/Tawny').first()).toBeVisible()
 
+      // The Tools panel opens beside the owlet's thread on its folder, just as on the Threads page.
+      await page.getByRole('button', { name: 'Tools' }).click()
+      const tools = page.getByRole('complementary', { name: 'Tools' })
+      await expect(tools).toBeVisible()
+      await expect(tools).toContainText('Owlets/Tawny')
+      await page.getByRole('button', { name: 'Close tools panel' }).click()
+      await expect(tools).toBeHidden()
+
       // A second owlet, on Codex, so the list has an order to show.
       await page.getByRole('button', { name: 'New owlet' }).first().click()
       await setup.getByLabel('Name').fill('Scops')

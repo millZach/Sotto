@@ -9,6 +9,7 @@ import { useDetachedRunStop } from '../agents/DelegatedWork'
 import { useMark } from '../components/marks'
 import { Box, Copy, FileDiff, Folder, FolderGit2, FolderOutput, FolderTree, GitBranch, GitPullRequest, Globe, Maximize2, Minimize2, Network, Pin, PinOff, Server, Smartphone, SquareTerminal, Users, X, type LucideIcon } from 'lucide-react'
 import { hostForThread, PROVIDER_LABELS, type AgentProject, type AgentState, type AgentThread } from '../../../shared/agents'
+import { owletFolderLabel } from '../../../shared/owlets'
 import type { AntigravitySwarmBridge } from '../../../shared/antigravitySwarm'
 import type { BrowserBridge } from '../../../shared/browser'
 import type { FilesBridge } from '../../../shared/files'
@@ -62,8 +63,8 @@ import { ToolsChrome } from './ToolsChrome'
 import { windowTerminalBridge, type TerminalViewFactory } from './terminalStore'
 import { useTerminalViewFactory } from './terminalViewLoader'
 import {
-  TOOL_SURFACES, TOOLS_PANEL_MAX_WIDTH, TOOLS_PANEL_MIN_PANE_WIDTH, TOOLS_PANEL_MIN_WIDTH, toolsPanelStore, toolsTarget,
-  useToolsPanelChrome, type ToolSurfaceId, type ToolsPanelStore,
+  TOOL_SURFACES, TOOLS_PANEL_MAX_WIDTH, TOOLS_PANEL_MIN_PANE_WIDTH, TOOLS_PANEL_MIN_WIDTH, toolsTarget,
+  useToolsPanelChrome, useToolsPanelStore, type ToolSurfaceId, type ToolsPanelStore,
 } from './toolsPanelStore'
 import './tools.css'
 import './toolsRail.css'
@@ -143,10 +144,11 @@ function WorkingCopyLine({ thread, project, knownBranch, host }: { readonly thre
   // A ready record's label is its branch, which now has its own place; the folder's kind stands in for it.
   const place = facts.status === 'ready' && facts.mode === 'independent' ? t({ message: 'Worktree', context: 'thread folder', comment: 'The kind of folder a thread works in: a worktree of its own.' }) : facts.status === 'ready' && facts.mode === 'shared' && facts.label === facts.branch ? t`Project folder` : facts.label
   const onHost = host === undefined ? undefined : t({ message: `on ${host}`, comment: '{host} is the name of a paired host, as in forge.' })
-  const words = [project?.title, branch === undefined ? undefined : t({ message: `Branch ${branch}`, comment: '{branch} is a Git branch name.' }), place, onHost].filter(Boolean).join(' · ')
+  const projectTitle = project ? (thread.owlet ? owletFolderLabel(project.title) : project.title) : undefined
+  const words = [projectTitle, branch === undefined ? undefined : t({ message: `Branch ${branch}`, comment: '{branch} is a Git branch name.' }), place, onHost].filter(Boolean).join(' · ')
   return <div className="tools-panel__copy" title={words}>
     <Icon size={14} aria-hidden="true" />
-    {project ? <><span className="tools-panel__project">{project.title}</span><span className="tools-panel__sep" aria-hidden="true">·</span></> : null}
+    {projectTitle ? <><span className="tools-panel__project">{projectTitle}</span><span className="tools-panel__sep" aria-hidden="true">·</span></> : null}
     {branch !== undefined ? <><bdi className="tools-panel__branch">{branch}</bdi><span className="tools-panel__sep" aria-hidden="true">·</span></> : null}
     <span className="tools-panel__label">{place}</span>
     {host !== undefined ? <><span className="tools-panel__sep" aria-hidden="true">·</span>
@@ -263,8 +265,9 @@ function useTransientStatus(): [string, (message: string) => void] {
  * The shared tools panel beside the thread panes. Agents follows the focused thread; the working-copy surfaces
  * follow the pin when set. The panel docks only while the panes keep a readable width; otherwise it overlays them.
  */
-export function ToolsPanel({ focusedThreadId, state, command, onOpenBeside, files: filesBridge, gitChanges, terminal, browser, subagents, antigravitySwarm, terminalView, store = toolsPanelStore, playerStore = browserPlayerStore, phoneStore = phonePlayerStore, cloudStore = cloudIphoneStore, cloudBridge = bridgeCloudIphone() }: ToolsPanelProps): ReactNode {
+export function ToolsPanel({ focusedThreadId, state, command, onOpenBeside, files: filesBridge, gitChanges, terminal, browser, subagents, antigravitySwarm, terminalView, store: storeOverride, playerStore = browserPlayerStore, phoneStore = phonePlayerStore, cloudStore = cloudIphoneStore, cloudBridge = bridgeCloudIphone() }: ToolsPanelProps): ReactNode {
   const { t } = useLingui()
+  const store = useToolsPanelStore(storeOverride)
   const chrome = useToolsPanelChrome(store)
   const { factory: viewFactory, failed: viewFailed } = useTerminalViewFactory(terminalView, chrome.open && chrome.surface === 'terminal')
   const bridge = filesBridge ?? bridgeFiles()
@@ -302,7 +305,7 @@ export function ToolsPanel({ focusedThreadId, state, command, onOpenBeside, file
   // The thread is read by the fields the form shows, so a publish that changes none of them keeps the form as it is.
   }, [startsOn, thread?.id, thread?.title, thread?.providerId, thread?.projectId, thread?.remoteHost, thread?.hostLabel, thread?.modelId, thread?.kind, continueModels, command, sourceRepository, sourceBranch, t])
   const filesFor = thread?.remoteHost ? hostFiles : bridge
-  const peerCoordination = useMemo(() => command && thread ? { state, command, onOpenBeside } : undefined, [command, thread, state, onOpenBeside])
+  const peerCoordination = useMemo(() => command && thread && thread.owlet === undefined ? { state, command, onOpenBeside } : undefined, [command, thread, state, onOpenBeside])
   const changesFor = thread?.remoteHost ? hostChanges : changesBridge
   const workingCopyTarget = chrome.pinnedThreadId ?? focusedThreadId
   const workingCopyThread = state.host.threads.find(item => item.id === workingCopyTarget)
@@ -438,11 +441,19 @@ export function ToolsPanel({ focusedThreadId, state, command, onOpenBeside, file
     threadModels.models?.some(model => model.state === 'making') ?? false,
     swarmShown && (!thread?.remoteHost || swarmHost?.connected === true) ? effectiveSwarmWorkingCount(swarmState) : 0)
   const attention = useMemo(() => ({ agents: (delegated?.needs ?? 0) > 0 }), [delegated])
-  // The roster's delegated threads open in the pane and keep Tools here, pinned to this roster's thread.
+  // The roster's delegated threads open in the pane and keep Tools here, pinned to this roster's thread. A thread
+  // delegated by an owlet is an ordinary thread, so opening it takes the window to Threads without pinning the owlet there.
   const rosterThreadId = thread?.id
+  const rosterOwlet = thread?.owlet !== undefined
   const openFromRoster = useCallback((threadId: string): void => {
-    if (command && rosterThreadId !== undefined) openDelegatedThread(command, threadId, rosterThreadId, store)
-  }, [command, rosterThreadId, store])
+    if (!command || rosterThreadId === undefined) return
+    if (rosterOwlet) {
+      void command({ type: 'select-thread', threadId })
+      app?.actions.navigate('threads')
+      return
+    }
+    openDelegatedThread(command, threadId, rosterThreadId, store)
+  }, [command, rosterThreadId, rosterOwlet, app, store])
   // The Agents thread's detached runs (ADR-0204), listed above its agents, and Stop for each through the host that runs the
   // thread, as its row under the last reply stops it.
   const agentsRuns = useShared(useMemo(() => thread?.backgroundWork?.filter(work => work.type === 'detached-run'), [thread?.backgroundWork]))

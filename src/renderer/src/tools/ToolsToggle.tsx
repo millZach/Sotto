@@ -6,7 +6,7 @@ import { delegatedThreadsBelow } from '../../../shared/delegation'
 import { useDelegationsEnabled } from '../agents/delegations'
 import { useThreadBrowserTasks } from './browserStore'
 import { delegatedBelow } from './delegatedRoster'
-import { toolsPanelStore, useToolsPanelChrome, type ToolsPanelStore } from './toolsPanelStore'
+import { useToolsPanelChrome, useToolsPanelStore, type ToolsPanelStore } from './toolsPanelStore'
 
 export const TOOLS_PANEL_ID = 'sotto-tools-panel'
 
@@ -17,7 +17,7 @@ export const TOOLS_PANEL_ID = 'sotto-tools-panel'
  * shrunk, hidden or showing another pane's thread, so a waiting request still shows here. In a pane that does not hold
  * focus, the press that focuses the pane moves Tools to its thread, so that press opens the panel and never closes it.
  */
-export function ToolsToggle({ threadId, focused, store = toolsPanelStore, state }: {
+export function ToolsToggle({ threadId, focused, store: storeOverride, state }: {
   readonly threadId: string
   /** This pane holds focus, so Tools is showing its thread and the panel hands focus back here. */
   readonly focused: boolean
@@ -26,6 +26,7 @@ export function ToolsToggle({ threadId, focused, store = toolsPanelStore, state 
   readonly state: AgentState
 }): ReactNode {
   const { t } = useLingui()
+  const store = useToolsPanelStore(storeOverride)
   const chrome = useToolsPanelChrome(store)
   const button = useRef<HTMLButtonElement | null>(null)
   const pressedUnfocused = useRef(false)
