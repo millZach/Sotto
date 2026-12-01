@@ -10,7 +10,7 @@ import { ProviderMark } from './ProviderMark'
 import { clockLabel } from './threadFacts'
 import { coordinationStore, isActiveExchange, useCoordinationEnabled, useThreadCoordination, type CoordinationStore } from './coordination'
 import { useInterfaceLanguageState } from '../state/interfaceLanguage'
-import { toolsPanelStore, type ToolsPanelStore } from '../tools/toolsPanelStore'
+import { useToolsPanelStore, type ToolsPanelStore } from '../tools/toolsPanelStore'
 import './peerCoordination.css'
 
 export type PeerVisualState = 'queued' | 'working' | 'background' | 'answered' | 'paused' | 'stopped' | 'failed' | 'unknown'
@@ -226,12 +226,13 @@ export function PeerCoordinationWork({ views }: { readonly views: readonly Coord
 }
 
 /** Quiet header indicator shown ONLY while a peer exchange is actively running or queued. */
-export function PeerCoordinationHeaderBadge({ threadId, store = coordinationStore, panelStore = toolsPanelStore }: {
+export function PeerCoordinationHeaderBadge({ threadId, store = coordinationStore, panelStore: panelStoreOverride }: {
   readonly threadId: string
   readonly store?: CoordinationStore
   readonly panelStore?: ToolsPanelStore
 }): ReactNode {
   const { t } = useLingui()
+  const panelStore = useToolsPanelStore(panelStoreOverride)
   const enabled = useCoordinationEnabled()
   const { sent, received } = useThreadCoordination(enabled ? threadId : undefined, store)
   if (!enabled) return null

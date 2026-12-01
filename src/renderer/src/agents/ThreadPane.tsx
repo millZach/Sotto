@@ -219,14 +219,8 @@ function ThreadRequests({ row, below, state, command, onAnswer, place }: {
     const asking = owner.thread
     const own = owner === row
     const kind = request.kind
-    const open = (): void => {
-      if (thread.owlet !== undefined) {
-        void command({ type: 'select-thread', threadId: asking.id })
-        app?.actions.navigate('threads')
-        return
-      }
-      openDelegatedThread(command, asking.id, asking.delegatedBy ?? thread.id, toolsStore)
-    }
+    const open = (): void => openDelegatedThread(command, asking.id, asking.delegatedBy ?? thread.id, toolsStore,
+      { fromOwlet: thread.owlet !== undefined, openThreads: () => app?.actions.navigate('threads') })
     const card = <AgentRequestCard placement={place === 'composer' ? 'composer' : undefined} key={request.id} ownerId={asking.id} ownerTitle={asking.title} request={request} providerId={owner.providerId}
       blocked={threadRequestBlocked(owner, state)}
       messageLinks={kind === 'question' ? messageLinks(asking.messages) : []}

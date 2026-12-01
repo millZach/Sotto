@@ -75,17 +75,17 @@ export function OwletsView({ now: fixedNow, toolsStore = owletsToolsPanelStore }
   const observed = selected?.thread.id ?? null
   const pinnedId = chrome.pinnedThreadId
   const latestCommand = useRef(command)
-  latestCommand.current = command
-  const shownPanes = useRef<readonly string[]>([])
-  shownPanes.current = observed === null ? [] : [observed]
+  const visibleThreads = useRef<readonly string[]>([])
   useEffect(() => {
+    latestCommand.current = command
+    visibleThreads.current = observed === null ? [] : [observed]
     const ids = new Set<string>()
     if (observed !== null) ids.add(observed)
     if (pinnedId !== null) ids.add(pinnedId)
     void command({ type: 'observe-threads', threadIds: [...ids] })
   }, [command, observed, pinnedId])
   useEffect(() => () => { void latestCommand.current({ type: 'observe-threads', threadIds: [] }) }, [])
-  usePaneTerminalWorkspace(observed, shownPanes)
+  usePaneTerminalWorkspace(observed, visibleThreads)
   // A switch press hands focus to the lit tile; arriving any other way, focus goes to the owlet's composer when one is open.
   useLayoutEffect(() => {
     if (claimRoomFocus('owlets')) return
@@ -175,12 +175,12 @@ function OwletPane({ row, state, command, store, error, now, hostedTerminal, onE
   const owlet = row.thread.owlet!
   const name = owlet.name
   const folder = owletFolderLabel(row.project?.title ?? name)
-  const terminal = hostedTerminal || row.thread.remoteHost !== true
-  const drawer = terminal ? <PaneTerminalDrawer key={`terminal-drawer-${row.thread.id}`} threadId={row.thread.id} thread={row.thread} project={row.project}
+  const terminalOffered = hostedTerminal || row.thread.remoteHost !== true
+  const drawer = terminalOffered ? <PaneTerminalDrawer key={`terminal-drawer-${row.thread.id}`} threadId={row.thread.id} thread={row.thread} project={row.project}
     machine={row.thread.remoteHost ? threadMachineName(state, row.thread) : undefined} /> : undefined
   return <section id={OWLET_PANE_ID} className="thread-pane owlet-pane" data-part={modPart('thread')} data-region="pane" data-thread-id={row.thread.id} data-focused="" data-under-controls="" role="region" aria-label={name}>
     <ThreadPane row={row} state={state} command={command} store={store} focused promptId={OWLET_PROMPT_ID} error={error} now={now}
-      tools terminal={terminal} drawer={drawer}
+      tools terminal={terminalOffered} drawer={drawer}
       actions={<button type="button" className="pane-action tt-focusable" aria-label={t`Edit ${name}`} title={t`Edit owlet`} onClick={onEdit}><Pencil size={16} aria-hidden="true" /></button>}
       notice={<p className="owlet-pane__facts tt-paragraph">
         {owlet.role ? <span>{owlet.role}</span> : null}

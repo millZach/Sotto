@@ -6,7 +6,7 @@ import type { AgentThread } from '../../../shared/agents'
 import type { AntigravitySwarmBridge } from '../../../shared/antigravitySwarm'
 import { useOwlFeature } from '../state/owlFeature'
 import { SwarmBoardStore, effectiveSwarmWorkingCount, swarmBoardStore, useSwarmBoard, windowAntigravitySwarmBridge } from './swarmBoardStore'
-import { toolsPanelStore, type ToolsPanelStore } from './toolsPanelStore'
+import { useToolsPanelStore, type ToolsPanelStore } from './toolsPanelStore'
 
 const BADGE_POLL_MS = 4_000
 
@@ -17,7 +17,7 @@ const BADGE_POLL_MS = 4_000
 export function SwarmHeaderBadge({
   thread,
   store,
-  panelStore = toolsPanelStore,
+  panelStore: panelStoreOverride,
   bridge: providedBridge,
 }: {
   readonly thread: Pick<AgentThread, 'id' | 'providerId' | 'status' | 'lastTurn'> & { readonly activityCount?: number }
@@ -26,6 +26,7 @@ export function SwarmHeaderBadge({
   readonly bridge?: AntigravitySwarmBridge | undefined
 }): ReactNode {
   const { t } = useLingui()
+  const panelStore = useToolsPanelStore(panelStoreOverride)
   const resolvedStore = store ?? panelStore.swarm ?? swarmBoardStore
   const enabled = useOwlFeature('antigravity-swarm-board')
   const bridge = providedBridge ?? windowAntigravitySwarmBridge()

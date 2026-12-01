@@ -441,18 +441,11 @@ export function ToolsPanel({ focusedThreadId, state, command, onOpenBeside, file
     threadModels.models?.some(model => model.state === 'making') ?? false,
     swarmShown && (!thread?.remoteHost || swarmHost?.connected === true) ? effectiveSwarmWorkingCount(swarmState) : 0)
   const attention = useMemo(() => ({ agents: (delegated?.needs ?? 0) > 0 }), [delegated])
-  // The roster's delegated threads open in the pane and keep Tools here, pinned to this roster's thread. A thread
-  // delegated by an owlet is an ordinary thread, so opening it takes the window to Threads without pinning the owlet there.
+  // The roster's delegated threads open in the pane and keep Tools here, pinned to this roster's thread.
   const rosterThreadId = thread?.id
   const rosterOwlet = thread?.owlet !== undefined
   const openFromRoster = useCallback((threadId: string): void => {
-    if (!command || rosterThreadId === undefined) return
-    if (rosterOwlet) {
-      void command({ type: 'select-thread', threadId })
-      app?.actions.navigate('threads')
-      return
-    }
-    openDelegatedThread(command, threadId, rosterThreadId, store)
+    if (command && rosterThreadId !== undefined) openDelegatedThread(command, threadId, rosterThreadId, store, { fromOwlet: rosterOwlet, openThreads: () => app?.actions.navigate('threads') })
   }, [command, rosterThreadId, rosterOwlet, app, store])
   // The Agents thread's detached runs (ADR-0204), listed above its agents, and Stop for each through the host that runs the
   // thread, as its row under the last reply stops it.

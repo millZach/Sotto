@@ -105,8 +105,7 @@ export function useDelegationWorld(state: AgentState, command: AgentConnection['
       open: id => {
         const from = byId.get(id)?.delegatedBy
         if (from === undefined) void command({ type: 'select-thread', threadId: id })
-        else if (byId.get(from)?.owlet !== undefined) { void command({ type: 'select-thread', threadId: id }); app?.actions.navigate('threads') }
-        else openDelegatedThread(command, id, from, toolsStore)
+        else openDelegatedThread(command, id, from, toolsStore, { fromOwlet: byId.get(from)?.owlet !== undefined, openThreads: () => app?.actions.navigate('threads') })
       }, liveClock: now === undefined, now,
       machineName: hostId => { const listed = connections?.find(item => item.hostId === hostId); return listed === undefined ? undefined : listed.kind === 'local' ? t`this computer` : listed.name },
       ...(awayName !== undefined ? { away: { name: awayName, connected: awayConnected !== false, lastReadAt: lastReadAt ?? Number.NaN } } : {}),
