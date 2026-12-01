@@ -8,6 +8,15 @@ It is an Owl feature (`paired-host-browser`, ADR-0072), and it builds on the bro
 
 Amends [ADR-0020](0020-sotto-owned-browser-tasks.md) and [ADR-0029](0029-a-thread-uses-the-browser-without-asking-by-default.md) for threads on a paired host, and the "Terminal, Browser and iPhone say they are on the host machine" line of [ADR-0025](0025-headless-host-and-client-identity.md)'s October 5 amendment, for Browser only. Adds a host feature to the host protocol. Changes no pairing rule and no policy record.
 
+## November 30 amendment: the host's browser says it is the browser it is, and keeps its profile in the host's folder
+
+On forge, Google refused to sign the user in ("This browser or app may not be secure"), and clicks in the pane often failed with "Your click or key didn't reach the page." Both came from how the host started Chromium. Decision 1 holds; these are how it is started.
+
+- **No automation mark.** Chromium driven over `--remote-debugging-pipe` tells every page it is automated (`navigator.webdriver`). The host's browser is the user's own, driven by the user and by agents the user lets act, so it starts with `--disable-blink-features=AutomationControlled`.
+- **The browser's own user agent, without `HeadlessChrome`.** Each page reports the user agent the browser would send with a window: `HeadlessChrome/` becomes `Chrome/`, and the client hints are the browser's own, with `HeadlessChrome` named as Google Chrome or Microsoft Edge when that is what is installed, and left out for Chromium. Only a secure page can read client hints, so the host reads them once a browser starts, in a throwaway page at `http://127.0.0.1/` whose request it answers itself over DevTools. Nothing reaches the network, and decision 8 holds.
+- **The temporary profile lives in the host's data folder** (`browser-profiles`), not the system's temporary folder. forge's `/tmp` was over its per-user quota, so Chromium could not write its profile, its GPU process failed, and it quit seconds after drawing a page, closing every page under the pane. The profile is still deleted when the browser closes, and one a host stopped hard left behind is deleted the next time the browser starts.
+- **What this does not do.** A host's pages still start signed out each time (ADR-0221, decision 7). Google may still refuse a sign-in for other reasons, such as after an agent has used the page, since an agent's actions turn on DevTools domains a page can notice. A host profile that keeps the user's sign-ins would be an amendment to ADR-0221.
+
 ## Context
 
 A thread on a paired host has no Sotto browser. Its agent gets no browser tools, since the host's tool servers leave the browser to the desktop (`src/host/index.ts`), and Tools > Browser says "Browser is on the host machine." Zach views forge's threads from his laptop, and those agents start dev servers on forge and need to look at them.

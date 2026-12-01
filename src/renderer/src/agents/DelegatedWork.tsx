@@ -14,6 +14,7 @@ import { ProviderMark } from './ProviderMark'
 import { askedFor, DELEGATION_OUTCOME_WORDS, delegatedKind, delegatedKindWord, delegatedLine, delegatedNote, delegatedState, delegatedSummary, delegationRefusalLine, finishedDelegation, heldLine, lastReadOutcome, lastReadWord, pendingRequestOf, settledDelegation, stopLine, userTurnRunning, workingDelegatedThreads, type DelegatedKind, type DelegatedState } from './delegationWords'
 import { useDelegations, useDelegationsEnabled, useNewestBrief } from './delegations'
 import { openDelegatedThread, rosterMachine } from '../tools/delegatedRoster'
+import { useToolsPanelStore } from '../tools/toolsPanelStore'
 import { useOwlFeature } from '../state/owlFeature'
 import { resolveModel } from '../../../shared/modelCatalog'
 import { effortLabel } from './EffortPicker'
@@ -80,8 +81,10 @@ export function useDelegationWorld(state: AgentState, command: AgentConnection['
   const checkReply = useMemo(() => delegating !== undefined && readReply ? (delegation: string) => readReply({ threadId: delegating, delegation }) : undefined, [delegating, readReply])
   // Give it to another model… on an overseer's worker rows (ADR-0191), only for a Dynamic thread on this computer, from the
   // models its allowed list lets it use.
+  const app = useOptionalApp()
+  const toolsStore = useToolsPanelStore()
   const dynamicThreads = useOwlFeature('dynamic-threads')
-  const dynamicSettings = useOptionalApp()?.settings?.dynamicThreads
+  const dynamicSettings = app?.settings?.dynamicThreads
   const giveBridge = typeof window === 'undefined' ? undefined : window.sotto?.delegations?.give
   const overseerId = dynamicThreads && from?.thread.dynamic === true && from.thread.remoteHost !== true ? from.thread.id : undefined
   const overseerProvider = from?.thread.providerId
@@ -102,12 +105,12 @@ export function useDelegationWorld(state: AgentState, command: AgentConnection['
       open: id => {
         const from = byId.get(id)?.delegatedBy
         if (from === undefined) void command({ type: 'select-thread', threadId: id })
-        else openDelegatedThread(command, id, from)
+        else openDelegatedThread(command, id, from, toolsStore, { fromOwlet: byId.get(from)?.owlet !== undefined, openThreads: () => app?.actions.navigate('threads') })
       }, liveClock: now === undefined, now,
       machineName: hostId => { const listed = connections?.find(item => item.hostId === hostId); return listed === undefined ? undefined : listed.kind === 'local' ? t`this computer` : listed.name },
       ...(awayName !== undefined ? { away: { name: awayName, connected: awayConnected !== false, lastReadAt: lastReadAt ?? Number.NaN } } : {}),
       ...(checkReply ? { checkReply } : {}), ...(give && giveChoices ? { give, giveChoices } : {}) }
-  }, [threads, models, connections, command, now, awayName, awayConnected, lastReadAt, checkReply, give, giveChoices, t])
+  }, [threads, models, connections, command, now, awayName, awayConnected, lastReadAt, checkReply, give, giveChoices, app, toolsStore, t])
 }
 /** The transcript's world for its rows, and its check reply tray, one open at a time (#1312). */
 export function DelegationWorldProvider({ world, children }: { readonly world: DelegationWorld; readonly children: ReactNode }): ReactNode {

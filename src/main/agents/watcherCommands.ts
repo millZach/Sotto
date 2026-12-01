@@ -49,6 +49,8 @@ export interface WatcherControlHooks {
   queueFailed?(operationIds: ReadonlySet<string>): void
   guardOperation(operationId: string): void
   preserveUserQueue(threadId: string): boolean
+  /** The turn Watcher's own stop interrupted in this thread on this computer, while it may still be ending. */
+  stoppedTurn?(threadId: string): string | undefined
   watchedThreadIds?(): string[]
   /** Whether Watcher started this thread. */
   startedByWatcher?(hostId: string, threadId: string): boolean

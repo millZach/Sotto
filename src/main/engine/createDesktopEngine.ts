@@ -38,6 +38,7 @@ import { CouncilToolServer, councilUserMessage } from '../agents/councilTools'
 import { CursorAcpHost } from '../agents/cursor'
 import { registerCursorSignInIpc } from '../agents/cursorSignInIpc'
 import { registerAntigravityAccountIpc } from '../agents/antigravityAccountIpc'
+import { registerAntigravitySwarmIpc } from '../agents/antigravitySwarmIpc'
 import { registerDelegationIpc } from '../agents/delegationIpc'
 import { DelegationToolServer } from '../agents/delegationTools'
 import { CoordinationToolServer } from '../agents/threadCoordinationTools'
@@ -354,6 +355,7 @@ export async function createDesktopEngine(options: DesktopEngineOptions, shellBr
     streamingPublishCost: owlFeatures['streaming-publish-cost'],
     delegationEnabled,
     parentCoordinationEnabled,
+    antigravitySwarmBoardEnabled: owlFeatures['antigravity-swarm-board'],
     workerRolesEnabled,
     workerSwarmsEnabled: owlFeatures['worker-swarms'],
     continueEnabled,
@@ -594,6 +596,7 @@ export async function createDesktopEngine(options: DesktopEngineOptions, shellBr
     ...(nextPromptEnabled ? { nextPromptsWanted: () => workingCopySettings.nextPromptSuggestions } : {}),
     relaysDelegation: delegationRelay !== undefined,
     parentCoordinationEnabled: owlFeatures['parent-thread-coordination'],
+    antigravitySwarmBoardEnabled: owlFeatures['antigravity-swarm-board'],
     heldProviders,
     streamingPublishCost: owlFeatures['streaming-publish-cost'],
     clientVersion: hostVersion,
@@ -958,6 +961,8 @@ export async function createDesktopEngine(options: DesktopEngineOptions, shellBr
     hosts: {
       candidates: () => desktopHosts.updateCandidates(),
       saved: id => desktopHosts.hasSaved(id),
+      reconnecting: id => desktopHosts.holdingReconnect(id),
+      waitWhileReconnecting: id => desktopHosts.waitWhileReconnecting(id),
       run: (id, operation, runOptions) => desktopHosts.runUpdate(id, operation, runOptions),
       restart: (id, version, restartOptions) => desktopHosts.restartForUpdate(id, version, restartOptions),
       subscribe: listener => desktopHosts.subscribe(() => listener()),
@@ -1194,6 +1199,7 @@ export async function createDesktopEngine(options: DesktopEngineOptions, shellBr
     reveal: path => { if (e2eConfiguration !== null) shellBridge.onE2EFileAction?.('show', path); else shellBridge.revealInFolder(path) },
   })
   const cleanupSubagents = registerSubagentIpc(ipc, agentHost, senders, change => shellBridge.sendToMain(SUBAGENTS_CHANGED, change), hostRouter)
+  const cleanupAntigravitySwarm = owlFeatures['antigravity-swarm-board'] ? registerAntigravitySwarmIpc(ipc, localRuntime.antigravitySwarm, senders, hostRouter) : () => undefined
   const cleanupUsage = registerUsageIpc(ipc, {
     read: query => hostRouter.usageRead(query),
     refresh: query => hostRouter.usageRefresh(query),
@@ -1472,6 +1478,7 @@ export async function createDesktopEngine(options: DesktopEngineOptions, shellBr
     cleanupRequestDrafts()
     cleanupFiles()
     cleanupSubagents()
+    cleanupAntigravitySwarm()
     cleanupUsage()
     cleanupDelegations()
     cleanupCoordination()

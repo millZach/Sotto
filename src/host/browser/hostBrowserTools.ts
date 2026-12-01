@@ -12,6 +12,8 @@ export interface HostBrowserToolsOptions {
   readonly withoutAsking: boolean
   saveWithoutAsking(value: boolean): Promise<void>
   readonly browser?: HostBrowser
+  /** A folder of the host's own for the browser's temporary profile (`HostBrowserOptions.profileRoot`). */
+  readonly profileRoot?: string
   /** The full catalog (ADR-0220): the host's own `browser-parity` Owl answer. */
   readonly parity?: boolean
   /** Where screenshots an agent saves on this host are kept (ADR-0220). */
@@ -33,7 +35,7 @@ const notHere = (): never => { throw new Error('The browser does not copy or ope
 export function hostBrowserTools(options: HostBrowserToolsOptions): HostBrowserTools {
   const files = new FilesService({ resolveBinding: options.resolveBinding, copyPath: notHere, reveal: notHere })
   const listeners = new Set<(event: BrowserEvent) => void>()
-  const service = new HostBrowserService({ browser: options.browser ?? new HostBrowser(), files, withoutAsking: options.withoutAsking, saveWithoutAsking: options.saveWithoutAsking,
+  const service = new HostBrowserService({ browser: options.browser ?? new HostBrowser(options.profileRoot ? { profileRoot: options.profileRoot } : {}), files, withoutAsking: options.withoutAsking, saveWithoutAsking: options.saveWithoutAsking,
     ...options.parity ? { parity: true } : {}, ...options.browserFiles ? { browserFiles: options.browserFiles } : {},
     emit: event => { for (const listener of [...listeners]) { try { listener(event) } catch { /* A listener's failure is its own. */ } } } })
   const tools = createHostBrowserAgentServer(service, options.parity === true)

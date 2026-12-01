@@ -896,15 +896,19 @@ describe('a host restarting for an update (ADR-0040)', () => {
     router.setReconnecting(REMOTE, true)
     const restarting = router.shell().host.threads.find(thread => thread.hostId === REMOTE)!
     expect(restarting).toMatchObject({ id: hostEntityKey(REMOTE, 'thread'), clientConnected: false, clientReconnecting: true })
+    expect(router.shell().host.clientHosts?.find(host => host.hostId === REMOTE)).toMatchObject({ hostId: REMOTE, connected: false, reconnecting: true })
     expect(router.shell().activeThreadId).toBe(hostEntityKey(REMOTE, 'thread'))
     // This computer's own thread does not read Reconnecting.
     expect(router.shell().host.threads.find(thread => thread.hostId === LOCAL)!.clientReconnecting).toBeUndefined()
+    expect(router.shell().host.clientHosts?.find(host => host.hostId === LOCAL)?.reconnecting).toBeUndefined()
     // The new connection takes its place: same thread, same selection, connected, and no longer reconnecting.
     const next = fixture(REMOTE, 'remote')
     router.replace(next.connection)
     const back = router.shell().host.threads.find(thread => thread.hostId === REMOTE)!
     expect(back).toMatchObject({ id: hostEntityKey(REMOTE, 'thread'), clientConnected: true })
     expect(back.clientReconnecting).toBeUndefined()
+    expect(router.shell().host.clientHosts?.find(host => host.hostId === REMOTE)).toMatchObject({ hostId: REMOTE, connected: true })
+    expect(router.shell().host.clientHosts?.find(host => host.hostId === REMOTE)?.reconnecting).toBeUndefined()
     expect(router.shell().activeThreadId).toBe(hostEntityKey(REMOTE, 'thread'))
     await router.command({ type: 'manual-send', threadId: hostEntityKey(REMOTE, 'thread'), text: 'After the update' }, desktopWindowClient())
     expect(next.command).toHaveBeenCalledWith({ type: 'manual-send', threadId: 'thread', text: 'After the update' }, desktopWindowClient())

@@ -66,7 +66,8 @@ const unsettled = (operation: Readonly<WatcherOperation>): boolean => operation.
   || operation.deliveryState === 'queued' || operation.deliveryState === 'dispatching' || operation.deliveryState === 'uncertain'
 
 /**
- * A participation Watcher stopped: Watcher's own Stop of the thread, or a stopped request on a thread Watcher started.
+ * A participation Watcher stopped: one marked `automationStopped`, as a confirmed Stop all on a paired host or an unwatch
+ * marks it, or a stopped request on a thread Watcher started. Watcher's own Stop marks none (November 29, 2026).
  * It holds the thread's queue for the user's review, and the user's own command in the thread is that review (ADR-0073).
  */
 export const stoppedParticipation = (request: Readonly<WatcherRequest>, participant: Readonly<WatcherRequest['participants'][number]>): boolean =>
@@ -92,8 +93,8 @@ export function closedWatcherRequests(record: Readonly<WatcherRecord>): number {
  * - for each thread with a stopped participation, the newest closed request that records one, with no work still under
  *   way and not a paired desktop's: it holds the thread's queue for the user's review (`preserveUserQueue`, which asks only
  *   whether any request does), and only an act on the whole thread, the user's command there, clears it.
- *   Stop watching and Watcher's Stop mark every request the thread took part in, so keeping each of them kept nearly
- *   every closed request of a record for good: 3,036 of 3,206 in the owner's on November 12, 2026. With it stays the
+ *   Stop watching, and Watcher's Stop until November 29, 2026, mark every request the thread took part in, so keeping
+ *   each of them kept nearly every closed request of a record for good: 3,036 of 3,206 in the owner's on November 12, 2026. With it stays the
  *   newest one of each Watcher conversation that is not a standing watch's, which the takeover line of the user's next
  *   send there is drawn from (`watcherTakeovers`): a standing watch's request draws none. A paired desktop's
  *   request (`remoteOrigin`) with one stays whatever its age, as before: it can come back to the record, and one that

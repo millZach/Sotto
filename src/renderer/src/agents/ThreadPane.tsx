@@ -12,6 +12,7 @@ import { useMailGrantMenu } from './mailGrantMenu'
 import { PaneMenu, type PaneMenuItem } from './PaneMenu'
 import { PaneCouncilToggle, PaneTerminalOnHost, PaneTerminalToggle } from '../tools/PaneTerminalToggle'
 import { ToolsToggle } from '../tools/ToolsToggle'
+import { useToolsPanelStore } from '../tools/toolsPanelStore'
 import type { PaneChrome, PaneClose } from './ThreadPanes'
 import { GitActionButton, type GitActionHandle } from './GitActionButton'
 import { quickAction } from './gitActionButton.logic'
@@ -54,6 +55,7 @@ import { WatchHeaderToggle, WatchToast } from '../watcher/WatchControls'
 import { prefersReducedMotion } from '../state/reducedMotion'
 import { DelegatedBy, DelegationComposerNote } from './DelegatedWork'
 import { PeerCoordinationHeaderBadge } from './PeerCoordination'
+import { SwarmHeaderBadge } from '../tools/SwarmHeaderBadge'
 import { useDelegationsEnabled } from './delegations'
 import { openDelegatedThread } from '../tools/delegatedRoster'
 import { delegatedThreadsBelow } from '../../../shared/delegation'
@@ -203,6 +205,8 @@ function ThreadRequests({ row, below, state, command, onAnswer, place }: {
   readonly row: ThreadRow; readonly below: readonly ThreadRow[]; readonly state: AgentState; readonly command: Command; readonly onAnswer: () => void; readonly place: 'composer' | 'transcript'
 }): ReactNode {
   const { t } = useLingui()
+  const app = useOptionalApp()
+  const toolsStore = useToolsPanelStore()
   // What this window answered is kept for Watcher's lines alone, so only where Watcher is on (ADR-0072).
   const watcherOn = useWatcherEnabled()
   const thread = row.thread
@@ -215,7 +219,8 @@ function ThreadRequests({ row, below, state, command, onAnswer, place }: {
     const asking = owner.thread
     const own = owner === row
     const kind = request.kind
-    const open = (): void => openDelegatedThread(command, asking.id, asking.delegatedBy ?? thread.id)
+    const open = (): void => openDelegatedThread(command, asking.id, asking.delegatedBy ?? thread.id, toolsStore,
+      { fromOwlet: thread.owlet !== undefined, openThreads: () => app?.actions.navigate('threads') })
     const card = <AgentRequestCard placement={place === 'composer' ? 'composer' : undefined} key={request.id} ownerId={asking.id} ownerTitle={asking.title} request={request} providerId={owner.providerId}
       blocked={threadRequestBlocked(owner, state)}
       messageLinks={kind === 'question' ? messageLinks(asking.messages) : []}
@@ -544,6 +549,8 @@ export function ThreadPane({ row, state, command, store, focused, promptId, erro
         {terminal && !thread.remoteHost ? <PaneCouncilToggle threadId={thread.id} /> : null}
         {/* Active/queued peer parent-thread coordination indicator (ADR-0216, Slices 2 & 3; Owl only). */}
         {tools && thread.delegatedBy === undefined && thread.owlet === undefined ? <PeerCoordinationHeaderBadge threadId={thread.id} /> : null}
+        {/* Antigravity native `/swarm` header badge (ADR-0223; Owl only). */}
+        {tools && thread.providerId === 'antigravity' ? <SwarmHeaderBadge thread={{ id: thread.id, providerId: thread.providerId, status: thread.status, lastTurn: thread.lastTurn, activityCount: thread.activities?.length ?? 0 }} /> : null}
         {tools ? <ToolsToggle threadId={thread.id} focused={focused} state={state} /> : null}
         {terminal ? <PaneTerminalToggle threadId={thread.id} /> : tools && thread.remoteHost ? <PaneTerminalOnHost host={threadMachineName(state, thread)} /> : null}
         {actions}

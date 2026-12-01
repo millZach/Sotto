@@ -110,6 +110,10 @@ msgid "{host} could not read this thread's files. Nothing was changed. Try again
 msgstr "{host} could not read this thread's files. Nothing was changed. Try again."
 
 #: src/main/hosts/desktopHostRouter.ts
+msgid "{host} could not read this thread's swarm board. Nothing was changed. Try again."
+msgstr "{host} could not read this thread's swarm board. Nothing was changed. Try again."
+
+#: src/main/hosts/desktopHostRouter.ts
 msgid "{host} did not answer, so its threads still say Needs attention. Nothing was changed there. Connect to it again, then press Dismiss all again."
 msgstr "{host} did not answer, so its threads still say Needs attention. Nothing was changed there. Connect to it again, then press Dismiss all again."
 
@@ -1517,6 +1521,10 @@ msgstr "Open Settings › Mods in the main Sotto window."
 msgid "Open Settings in the main Sotto window."
 msgstr "Open Settings in the main Sotto window."
 
+#: src/main/agents/antigravitySwarmIpc.ts
+msgid "Open Swarm board in the main Sotto window."
+msgstr "Open Swarm board in the main Sotto window."
+
 #: src/main/teams/ipc.ts
 msgid "Open Teams in the main Sotto window."
 msgstr "Open Teams in the main Sotto window."
@@ -2310,6 +2318,14 @@ msgstr "Stopped in its thread."
 #: src/main/plugins/changeWords.ts
 msgid "Subject: {subject}"
 msgstr "Subject: {subject}"
+
+#: src/main/agents/antigravitySwarmIpc.ts
+msgid "Swarm board cannot reach the host machine from this window. Nothing was changed. Restart Sotto and try again."
+msgstr "Swarm board cannot reach the host machine from this window. Nothing was changed. Restart Sotto and try again."
+
+#: src/main/hosts/desktopHostRouter.ts
+msgid "Swarm board is unavailable on this host. Update Sotto on the host in Settings > Hosts & phones."
+msgstr "Swarm board is unavailable on this host. Update Sotto on the host in Settings > Hosts & phones."
 
 #: src/main/teams/teams.ts
 msgid "Tailscale could not set up the link's address. Nothing was linked. Try again."
@@ -3719,6 +3735,10 @@ msgstr "This host is disconnected. Nothing was changed. Connect again to read it
 #: src/main/hosts/desktopHostRouter.ts
 msgid "This host is disconnected. Nothing was changed. Connect again to read its files."
 msgstr "This host is disconnected. Nothing was changed. Connect again to read its files."
+
+#: src/main/hosts/desktopHostRouter.ts
+msgid "This host is disconnected. Nothing was changed. Connect again to read its swarm board."
+msgstr "This host is disconnected. Nothing was changed. Connect again to read its swarm board."
 
 #: src/main/hosts/desktopHostRouter.ts
 msgid "This host is disconnected. Nothing was changed. Connect again to see its folders."

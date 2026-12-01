@@ -41,6 +41,7 @@ import type { HostFoldersClientRequest, HostFoldersRequest, HostFoldersResult } 
 import type { FileLinkPreview, FileLinkRequest, FileListing, FileListRequest, FilePath, FilePreview, FileRequest, FilesResult, LinkedFile, LinkedFileRequest } from '../../shared/files'
 import type { GitChangeListing, GitPathRequest, GitReview, GitReviewRequest } from '../../shared/gitChanges'
 import type { SubagentAssignmentsPage, SubagentAssignmentsRequest, SubagentPage, SubagentPageRequest } from '../../shared/subagents'
+import type { AntigravitySwarmBoard, AntigravitySwarmImage, AntigravitySwarmImageRequest, AntigravitySwarmReadRequest } from '../../shared/antigravitySwarm'
 import type { ToolListRequest, ToolsResult } from '../../shared/tools'
 import type { HostThreadToolReads } from '../agents/threadToolReads'
 import type { HostThreadFolders } from './hostedTerminals'
@@ -62,7 +63,7 @@ export interface DesktopHostConnection extends Partial<HostThreadToolReads> {
   subscribeBrowserFrames?(listener: (frame: HostBrowserFrame) => void): () => void
   name: string
   kind: 'local' | 'remote'
-  service: Pick<HostService, 'supportsDetachedRunsElsewhere' | 'detachedRunsElsewhere' | 'subscribeDetachedRunsElsewhere' | 'lookForDetachedRuns' | 'stopDetachedRunElsewhere' | 'subscribeWatcherTell' | 'answerWatcherTell' | 'shell' | 'view' | 'activeSelection' | 'replyView' | 'threadKind' | 'command' | 'subscribe' | 'requestAnswerRecovery' | 'checkRequestAnswer' | 'supportsAtomicSend' | 'supportsDraftRevisions' | 'supportsUsage' | 'usageRead' | 'usageRefresh' | 'usageClear' | 'supportsWatcherControl' | 'supportsWatcherReads' | 'supportsWatcherStandingWatch' | 'supportsWatcherWorkSettled' | 'supportsWatcherOutcomes' | 'supportsWatcherCheckQueue' | 'supportsWatcherMuse' | 'supportsWatcherCursor' | 'supportsWatcherAntigravity' | 'supportsHostFacts' | 'supportsWorkerSwarms' | 'hostFacts' | 'supportsProjectOrigins' | 'projectOrigins' | 'supportsHostDelegation' | 'desktopDefaults' | 'supportsPluginGitHubSignIn' | 'pluginGitHubSignIn' | 'supportsPluginAccountCopies' | 'supportsPluginMailCopies' | 'supportsPluginMeshySpending' | 'sharePluginMeshySpending' | 'subscribePluginMeshySpending' | 'supportsPluginElevenLabsSpending' | 'sharePluginElevenLabsSpending' | 'subscribePluginElevenLabsSpending' | 'supportsPluginMeshyModels' | 'pluginMeshyModels' | 'supportsPluginElevenLabsSounds' | 'pluginElevenLabsSounds' | 'keepPluginAccountCopy' | 'removePluginAccountCopy' | 'pluginAccountCopies' | 'supportsBranchMoves' | 'branchMove' | 'supportsThreadMove' | 'supportsThreadMoveSource' | 'supportsThreadMoveKeep' | 'threadMove' | 'supportsThreadStarts' | 'supportsFailureSeen' | 'startHandover' | 'supportsThreadDelete' | 'supportsProjectGitInit' | 'supportsOwlets' | 'supportsBringBack' | 'threadPrompts' | 'threadWords' | 'watcherControl' | 'subscribeWatcher' | 'cachedWatcherProjection' | 'watcherRead' | 'watcherRoomThreads' | 'supportsDelegationViews' | 'delegationViews' | 'delegationBrief' | 'subscribeDelegationViews' | 'supportsCoordinationViews' | 'coordinationViews' | 'coordinationReply' | 'subscribeCoordinationViews' | 'supportsCoordinationRelay' | 'coordinationRemoteAsk' | 'subscribeCoordinationRelay' | 'answerCoordinationRelay' | 'coordinationRelayNews' | 'subscribeCoordinationRemoteNews' | 'supportsCheckQueueViews' | 'checkQueue' | 'subscribeCheckQueue' | 'supportsNextPrompts' | 'nextPrompts' | 'subscribeNextPrompts' | 'setNextPromptsWanted' | 'supportsDelegationRelay' | 'subscribeDelegationRelay' | 'answerDelegationRelay' | 'delegationRelayNews' | 'delegationRelayName' | 'supportsWatcherCheckStop' | 'supportsWatcherNewOwner' | 'supportsProjectSetup' | 'setUpProject' | 'supportsDelegationRemote' | 'delegationRemoteAsk' | 'subscribeDelegationRemoteNews' | 'supportsDelegationBranchStarts'>
+  service: Pick<HostService, 'supportsDetachedRunsElsewhere' | 'detachedRunsElsewhere' | 'subscribeDetachedRunsElsewhere' | 'lookForDetachedRuns' | 'stopDetachedRunElsewhere' | 'subscribeWatcherTell' | 'answerWatcherTell' | 'shell' | 'view' | 'activeSelection' | 'replyView' | 'threadKind' | 'command' | 'subscribe' | 'requestAnswerRecovery' | 'checkRequestAnswer' | 'supportsAtomicSend' | 'supportsDraftRevisions' | 'supportsUsage' | 'usageRead' | 'usageRefresh' | 'usageClear' | 'supportsWatcherControl' | 'supportsWatcherReads' | 'supportsWatcherStandingWatch' | 'supportsWatcherWorkSettled' | 'supportsWatcherOutcomes' | 'supportsWatcherCheckQueue' | 'supportsWatcherMuse' | 'supportsWatcherCursor' | 'supportsWatcherAntigravity' | 'supportsHostFacts' | 'supportsWorkerSwarms' | 'hostFacts' | 'supportsProjectOrigins' | 'projectOrigins' | 'supportsHostDelegation' | 'desktopDefaults' | 'supportsPluginGitHubSignIn' | 'pluginGitHubSignIn' | 'supportsPluginAccountCopies' | 'supportsPluginMailCopies' | 'supportsPluginMeshySpending' | 'sharePluginMeshySpending' | 'subscribePluginMeshySpending' | 'supportsPluginElevenLabsSpending' | 'sharePluginElevenLabsSpending' | 'subscribePluginElevenLabsSpending' | 'supportsPluginMeshyModels' | 'pluginMeshyModels' | 'supportsPluginElevenLabsSounds' | 'pluginElevenLabsSounds' | 'keepPluginAccountCopy' | 'removePluginAccountCopy' | 'pluginAccountCopies' | 'supportsBranchMoves' | 'branchMove' | 'supportsThreadMove' | 'supportsThreadMoveSource' | 'supportsThreadMoveKeep' | 'threadMove' | 'supportsThreadStarts' | 'supportsFailureSeen' | 'startHandover' | 'supportsThreadDelete' | 'supportsProjectGitInit' | 'supportsOwlets' | 'supportsBringBack' | 'threadPrompts' | 'threadWords' | 'watcherControl' | 'subscribeWatcher' | 'cachedWatcherProjection' | 'watcherRead' | 'watcherRoomThreads' | 'supportsDelegationViews' | 'delegationViews' | 'delegationBrief' | 'subscribeDelegationViews' | 'supportsCoordinationViews' | 'coordinationViews' | 'coordinationReply' | 'subscribeCoordinationViews' | 'supportsCoordinationRelay' | 'coordinationRemoteAsk' | 'subscribeCoordinationRelay' | 'answerCoordinationRelay' | 'coordinationRelayNews' | 'subscribeCoordinationRemoteNews' | 'supportsCheckQueueViews' | 'checkQueue' | 'subscribeCheckQueue' | 'supportsNextPrompts' | 'nextPrompts' | 'subscribeNextPrompts' | 'setNextPromptsWanted' | 'supportsDelegationRelay' | 'subscribeDelegationRelay' | 'answerDelegationRelay' | 'delegationRelayNews' | 'delegationRelayName' | 'supportsWatcherCheckStop' | 'supportsWatcherNewOwner' | 'supportsProjectSetup' | 'setUpProject' | 'supportsDelegationRemote' | 'delegationRemoteAsk' | 'subscribeDelegationRemoteNews' | 'supportsDelegationBranchStarts' | 'supportsAntigravitySwarmBoard'>
   refreshRequestAnswer?(decisionId: string, target: HostAnswerTarget): Promise<void>
   detail(threadId: string): AgentThreadDetail | null | Promise<AgentThreadDetail | null>
   preview(request: AgentAttachmentPreviewRequest): AgentAttachmentPreviewResult | Promise<AgentAttachmentPreviewResult>
@@ -151,23 +152,26 @@ function withoutClientUpdates(state: AgentState): AgentState {
 }
 
 /** Which surface each tool read is for, as its refusals name it. */
-const TOOL_SURFACES: Record<keyof HostThreadToolReads, 'files' | 'changes' | 'agents'> = {
-  threadFiles: 'files', threadFilePreview: 'files', threadFileLink: 'files', threadLinkedFile: 'files', gitChanges: 'changes', gitReview: 'changes', subagentPage: 'agents', subagentAssignments: 'agents',
+const TOOL_SURFACES: Record<keyof HostThreadToolReads, 'files' | 'changes' | 'agents' | 'swarm'> = {
+  threadFiles: 'files', threadFilePreview: 'files', threadFileLink: 'files', threadLinkedFile: 'files', gitChanges: 'changes', gitReview: 'changes', subagentPage: 'agents', subagentAssignments: 'agents', antigravitySwarmRead: 'swarm', antigravitySwarmImage: 'swarm',
 }
 /** A tool read's refusals, one whole sentence per surface so each language can word it. */
 const toolReadRefusal = {
   unavailable: (surface: typeof TOOL_SURFACES[keyof HostThreadToolReads]): string => surface === 'files'
     ? t`Files is unavailable on this host. Nothing was changed. Check the host in Settings > Hosts & phones.`
     : surface === 'changes' ? t`Changes is unavailable on this host. Nothing was changed. Check the host in Settings > Hosts & phones.`
-      : t`Agents is unavailable on this host. Nothing was changed. Check the host in Settings > Hosts & phones.`,
+      : surface === 'swarm' ? t`Swarm board is unavailable on this host. Update Sotto on the host in Settings > Hosts & phones.`
+        : t`Agents is unavailable on this host. Nothing was changed. Check the host in Settings > Hosts & phones.`,
   disconnected: (surface: typeof TOOL_SURFACES[keyof HostThreadToolReads]): string => surface === 'files'
     ? t`This host is disconnected. Nothing was changed. Connect again to read its files.`
     : surface === 'changes' ? t`This host is disconnected. Nothing was changed. Connect again to read its changes.`
-      : t`This host is disconnected. Nothing was changed. Connect again to read its agents.`,
+      : surface === 'swarm' ? t`This host is disconnected. Nothing was changed. Connect again to read its swarm board.`
+        : t`This host is disconnected. Nothing was changed. Connect again to read its agents.`,
   failed: (surface: typeof TOOL_SURFACES[keyof HostThreadToolReads], host: string): string => surface === 'files'
     ? t`${host} could not read this thread's files. Nothing was changed. Try again.`
     : surface === 'changes' ? t`${host} could not read this thread's changes. Nothing was changed. Try again.`
-      : t`${host} could not read this thread's agents. Nothing was changed. Try again.`,
+      : surface === 'swarm' ? t`${host} could not read this thread's swarm board. Nothing was changed. Try again.`
+        : t`${host} could not read this thread's agents. Nothing was changed. Try again.`,
 }
 
 /** A host's browser request that did not reach the host's browser, in words the pane shows where the answer would go. */
@@ -1173,28 +1177,32 @@ export class DesktopHostRouter {
     const threads = entries.flatMap(entry => entry.threads)
     const state: AgentState = {
       ...base, clientScoped: true,
-      connections: entries.map(({ connection }) => ({ hostId: connection.hostId, name: connection.name, kind: connection.kind, connected: connection.available?.() !== false, ...connection.kind === 'remote' && connection.browser ? { browser: this.hosts.get(connection.hostId)?.run ?? 1 } : {}, ...connection.kind === 'remote' && connection.service.supportsPluginMeshyModels === true ? { models3d: true } : {}, ...connection.service.supportsOwlets === true ? { owlets: true } : {} })),
+      connections: entries.map(({ connection }) => ({ hostId: connection.hostId, name: connection.name, kind: connection.kind, connected: connection.available?.() !== false, ...connection.kind === 'remote' && connection.browser ? { browser: this.hosts.get(connection.hostId)?.run ?? 1 } : {}, ...connection.kind === 'remote' && connection.service.supportsPluginMeshyModels === true ? { models3d: true } : {}, ...connection.service.supportsOwlets === true ? { owlets: true } : {}, ...connection.kind === 'remote' && connection.service.supportsAntigravitySwarmBoard === true ? { swarmBoard: true } : {} })),
       host: { ...base.host, connected: threads.some(thread => thread.clientConnected) || entries.some(item => item.state.host.connected),
         projects: entries.flatMap(item => item.state.host.projects), threads,
         // The selected host's catalog is the same array as `host.models`, which structured clone sends once:
         // a copy here would put every model on the wire twice with each publish.
-        clientHosts: entries.map(({ connection, original, state }) => ({ hostId: connection.hostId,
-          connected: connection.available?.() !== false && original.host.connected,
-          models: state.host.models, capabilities: original.host.capabilities,
-          ...(original.host.providers ? { providers: this.namedProviders(connection, original.host.providers) } : {}),
-          ...((connection.kind === 'local' || connection.offersClientUpdates?.()) && original.clientUpdates ? { clientUpdates: original.clientUpdates } : {}),
-          ...((connection.kind === 'local' || connection.offersClientUpdates?.()) && original.clientUpdateRun ? { clientUpdateRun: original.clientUpdateRun } : {}),
-          ...(this.options.babysittingRetired !== true && connection.offersBabysitting?.() ? { pullRequestBabysit: true as const } : {}),
-          // Delete thread… is on only for a host that deletes its threads (ADR-0140 decision 7).
-          ...(connection.service.supportsThreadDelete === true ? { threadDelete: true as const } : {}),
-          projectsDirectory: original.configuration.projectsDirectory,
-          // This computer may always answer its own host; a remote one says so in the shell it sends this client.
-          mayAnswer: connection.kind === 'local' || (original as HostClientShell).clientCapabilities?.mayAnswer === true,
-          // Settings > Providers is this computer's own page, whichever host is selected for new work.
-          ...(connection.kind === 'local' ? { enabledProviders: enabledThreadProviders(original.configuration), checkClientUpdates: original.configuration.checkClientUpdates,
-            museDisableSandbox: original.configuration.museDisableSandbox, claudeUltracodeEffort: original.configuration.claudeUltracodeEffort,
-            agentModelId: modelInForce(original.host.models, defaultThreadModelId(original.configuration, original.host.models, original.reasoningAccounts)) } : {}),
-        })),
+        clientHosts: entries.map(({ connection, original, state }) => {
+          const available = connection.available?.() !== false
+          return { hostId: connection.hostId,
+            connected: available && original.host.connected,
+            ...(!available && this.reconnecting.has(connection.hostId) ? { reconnecting: true as const } : {}),
+            models: state.host.models, capabilities: original.host.capabilities,
+            ...(original.host.providers ? { providers: this.namedProviders(connection, original.host.providers) } : {}),
+            ...((connection.kind === 'local' || connection.offersClientUpdates?.()) && original.clientUpdates ? { clientUpdates: original.clientUpdates } : {}),
+            ...((connection.kind === 'local' || connection.offersClientUpdates?.()) && original.clientUpdateRun ? { clientUpdateRun: original.clientUpdateRun } : {}),
+            ...(this.options.babysittingRetired !== true && connection.offersBabysitting?.() ? { pullRequestBabysit: true as const } : {}),
+            // Delete thread… is on only for a host that deletes its threads (ADR-0140 decision 7).
+            ...(connection.service.supportsThreadDelete === true ? { threadDelete: true as const } : {}),
+            projectsDirectory: original.configuration.projectsDirectory,
+            // This computer may always answer its own host; a remote one says so in the shell it sends this client.
+            mayAnswer: connection.kind === 'local' || (original as HostClientShell).clientCapabilities?.mayAnswer === true,
+            // Settings > Providers is this computer's own page, whichever host is selected for new work.
+            ...(connection.kind === 'local' ? { enabledProviders: enabledThreadProviders(original.configuration), checkClientUpdates: original.configuration.checkClientUpdates,
+              museDisableSandbox: original.configuration.museDisableSandbox, claudeUltracodeEffort: original.configuration.claudeUltracodeEffort,
+              agentModelId: modelInForce(original.host.models, defaultThreadModelId(original.configuration, original.host.models, original.reasoningAccounts)) } : {}),
+          }
+        }),
       },
       threadDrafts: entries.flatMap(item => item.state.threadDrafts ?? []),
       threadDraftPersistence: entries.flatMap(item => item.state.threadDraftPersistence ?? []),
@@ -1723,13 +1731,13 @@ export class DesktopHostRouter {
    * the window's stores keep the key they asked with. A read the host could not make throws a sentence the surface shows:
    * the version sentence for a host from before the read, or what the connection said.
    */
-  private async threadToolRead<K extends keyof HostThreadToolReads>(read: K, request: Parameters<HostThreadToolReads[K]>[0]): Promise<Awaited<ReturnType<HostThreadToolReads[K]>>> {
+  private async threadToolRead<K extends keyof HostThreadToolReads>(read: K, request: Parameters<NonNullable<HostThreadToolReads[K]>>[0]): Promise<Awaited<ReturnType<NonNullable<HostThreadToolReads[K]>>>> {
     const { connection, id } = this.target(request.threadId)
     const surface = TOOL_SURFACES[read]
-    const method = connection[read] as ((request: Parameters<HostThreadToolReads[K]>[0]) => ReturnType<HostThreadToolReads[K]>) | undefined
+    const method = connection[read] as ((request: Parameters<NonNullable<HostThreadToolReads[K]>>[0]) => ReturnType<NonNullable<HostThreadToolReads[K]>>) | undefined
     if (!method) throw new Error(toolReadRefusal.unavailable(surface))
     if (connection.available?.() === false) throw new Error(toolReadRefusal.disconnected(surface))
-    let answer: Awaited<ReturnType<HostThreadToolReads[K]>>
+    let answer: Awaited<ReturnType<NonNullable<HostThreadToolReads[K]>>>
     try { answer = await method({ ...request, threadId: id! }) }
     catch (error) { throw new Error(error instanceof HostConnectionError ? error.message : toolReadRefusal.failed(surface, connection.name), { cause: error }) }
     return mapHostReferences(answer, value => hostEntityKey(connection.hostId, value))
@@ -1757,6 +1765,8 @@ export class DesktopHostRouter {
   /** Hears window keys of remote threads whose coordination views changed, or whose host reconnected/disconnected. */
   subscribeCoordinationViews(listener: (threadIds: readonly string[]) => void): () => void { return this.coordination.subscribe(listener) }
   subagentAssignments(request: SubagentAssignmentsRequest): Promise<SubagentAssignmentsPage> { return this.threadToolRead('subagentAssignments', request) }
+  antigravitySwarmRead(request: AntigravitySwarmReadRequest): Promise<AntigravitySwarmBoard> { return this.threadToolRead('antigravitySwarmRead', request) }
+  antigravitySwarmImage(request: AntigravitySwarmImageRequest): Promise<AntigravitySwarmImage> { return this.threadToolRead('antigravitySwarmImage', request) }
   /**
    * Copy path in Files for a thread on a paired host: the host's own path to the file or folder, in the host's format,
    * once a listing of its folder shows the working folder is still the one the window read and the entry is still there.

@@ -997,7 +997,10 @@ export const clientUpdateRunSchema = z.object({ total: z.number().int().min(1).m
   line: z.array(providerIdSchema).max(8).optional() })
 export type ClientUpdateRun = z.infer<typeof clientUpdateRunSchema>
 /** One connected host's catalog, as the desktop keeps it apart from the others when it combines threads. */
-export const agentClientHostSchema = z.object({ hostId: z.uuid(), connected: z.boolean(), models: z.array(agentModelSchema),
+export const agentClientHostSchema = z.object({ hostId: z.uuid(), connected: z.boolean(),
+  /** True while the host's connection dropped and Sotto holds its threads on screen while reconnecting. */
+  reconnecting: z.literal(true).optional(),
+  models: z.array(agentModelSchema),
   capabilities: agentCapabilitiesSchema, providers: z.array(agentProviderStatusSchema).optional(),
   /** The host's client updates and its update line, sent only from a host that offers `client-updates` (ADR-0042). */
   clientUpdates: z.array(providerClientUpdateSchema).max(PROVIDER_COUNT).optional(), clientUpdateRun: clientUpdateRunSchema.optional(),
@@ -1230,7 +1233,9 @@ export const agentStateSchema = z.object({
     /** A paired host that shows its threads' 3D models here (`plugin-meshy-models`; the Meshy plan's ticket 6, part 2). */
     models3d: z.literal(true).optional(),
     /** The host makes owlets (`owlets`, ADR-0213), so it can be an owlet's home computer. */
-    owlets: z.literal(true).optional() })).optional(),
+    owlets: z.literal(true).optional(),
+    /** A paired host that reads Antigravity swarm boards (`antigravity-swarm-board`, ADR-0223). */
+    swarmBoard: z.literal(true).optional() })).optional(),
   hostId: z.uuid().optional(),
   configuration: agentConfigurationSchema,
   skillCatalogs: z.array(agentSkillCatalogSchema).optional(),

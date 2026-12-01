@@ -26,6 +26,11 @@ again 4, 8 and 16 minutes after it answers 404 or gives no answer, and then at t
 next check (decision 6). A release's host archives are uploaded just after the desktop's files, so a 404 right after a
 new version is found is ordinary.
 
+Amended December 1, 2026: a paired host that is briefly reconnecting while Sotto still holds its threads on screen keeps
+its client and host update steps in the Updates card rather than dropping them during the reconnect, and pressing an
+update action while it reconnects waits up to 2.5 seconds for the connection to return before refusing as disconnected
+(decisions 1 and 2). A host that is switched off or stops retrying leaves the card as before.
+
 ## Context
 
 Three things in Sotto go out of date, and each had its own place: the update control for Sotto itself (Windows only),
@@ -42,6 +47,12 @@ corner, where the client update card was, whenever any of these is true: Sotto h
 downloading one or has one ready to install; a client on this computer or on a connected host is behind; or a host
 runs an older Sotto than this computer asks for. It pops up by itself when something new appears. Its chevron folds it
 into a pill that says where things stand, and Not now hides it until something new is published or Sotto restarts.
+
+December 1, 2026 amendment: while a paired host is briefly reconnecting and Sotto still holds its threads on screen, its
+offered client updates (from its last shell) and its offered, waiting or confirmable host update stay in the card, so
+the list does not drop paired hosts on a brief connection blip. A step already seen running in the host's client line
+still reads "Waiting to hear from forge…" and records the drop. Once the host is switched off or stops retrying, its
+offered rows leave the card as before.
 
 October 14, 2026 amendment: the list is the press's steps, in the order it runs them, as an ordered list with a thin
 rail between the marks that turns green once a step is done. **Download Sotto Owl** (its detail begins "This computer
@@ -62,6 +73,10 @@ letters wide.
 line (on this computer and on each connected host that offers client updates), and updates each host that needs it.
 A host's own update waits until the clients it was asked to update have finished, so its restart does not cut one
 off. Everything else runs side by side, each in the updater that already owned it.
+
+December 1, 2026 amendment: if a host is briefly reconnecting when an update action (`Update all`, `Try again`,
+`Update when they finish`, `Stop N threads and update` or a client update press) runs, Sotto waits up to 2.5 seconds
+for the host's connection to return before refusing the step as disconnected.
 
 October 16, 2026 amendment: the wait is now kept by the host update itself (`HostUpdates` in main), whatever starts it.
 Only the card's first press kept it before, and on October 16 Try again on forge's host restarted it while Codex was

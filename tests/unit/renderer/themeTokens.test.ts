@@ -366,6 +366,7 @@ describe('main-window theme tokens', () => {
       'src/renderer/src/features/performance/mainActivity.css',
       'src/renderer/src/features/memory/memory.css',
       'src/renderer/src/tools/agentsSurface.css',
+      'src/renderer/src/tools/swarmSurface.css',
       'src/renderer/src/tools/browserPlayer.css',
       'src/renderer/src/tools/browserReview.css',
       'src/renderer/src/tools/browserPane.css',

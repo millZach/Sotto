@@ -41,9 +41,67 @@ msgstr ""
 msgid "(file did not exist)"
 msgstr ""
 
+#. placeholder {0}: board.counts.total
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "{0, plural, one {# member} other {# members}}"
+msgstr ""
+
+#. placeholder {0}: board.totalMessages
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "{0, plural, one {# post} other {# posts}}"
+msgstr ""
+
+#. placeholder {0}: board.counts.waiting
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "{0, plural, one {# waiting} other {# waiting}}"
+msgstr ""
+
+#. placeholder {0}: board.counts.working
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "{0, plural, one {# working} other {# working}}"
+msgstr ""
+
+#. placeholder {0}: killedMembers.length
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "{0, plural, one {Killed (#)} other {Killed (#)}}"
+msgstr ""
+
+#. placeholder {0}: screenshots.length
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "{0, plural, one {View # screenshot} other {View all #}}"
+msgstr ""
+
 #. placeholder {0}: list.pullRequests.length
 #: src/renderer/src/tools/OpenPullRequests.tsx
 msgid "{0, plural, other {The # most recently updated of {total}.}}"
+msgstr ""
+
+#. placeholder {0}: shownCount(board.counts.killed)
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "{0} killed"
+msgstr ""
+
+#. placeholder {0}: shownCount(board.counts.stopped)
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "{0} stopped"
+msgstr ""
+
+#. placeholder {0}: shownCount(board.counts.waiting)
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "{0} waiting"
+msgstr ""
+
+#. placeholder {0}: shownCount(board.counts.working)
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "{0} working"
+msgstr ""
+
+#. placeholder {0}: board.counts.working
+#. placeholder {1}: board.counts.waiting
+#. placeholder {2}: board.counts.stopped
+#. placeholder {3}: board.counts.killed
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "{0} working, {1} waiting, {2} stopped, {3} killed"
 msgstr ""
 
 #. {added} and {removed} are counts of lines in a pull request.
@@ -177,6 +235,7 @@ msgstr ""
 msgid "{host} wants to download a file. Where should it go?"
 msgstr ""
 
+#. {hostName} is the name of a paired host, as in forge.
 #. {hostName} is the name of a paired host, as in forge.
 #: src/renderer/src/tools/ToolsPanel.tsx
 msgid "{hostName} isn’t connected"
@@ -433,6 +492,10 @@ msgstr ""
 msgid "{surfaceLabel} is on the host machine."
 msgstr ""
 
+#: src/renderer/src/tools/ToolsPanel.tsx
+msgid "{swarmWorking, plural, one {# swarm member is working} other {# swarm members are working}}"
+msgstr ""
+
 #: src/renderer/src/tools/delegatedRoster.ts
 msgid "{threads, plural, one {# thread} other {# threads}}"
 msgstr ""
@@ -440,6 +503,10 @@ msgstr ""
 #: src/renderer/src/tools/AgentsSurface.tsx
 #: src/renderer/src/tools/delegatedRoster.ts
 msgid "{total, plural, one {# agent} other {# agents}}"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmHeaderBadge.tsx
+msgid "{total, plural, one {Swarm · # member} other {Swarm · # members}}"
 msgstr ""
 
 #: src/renderer/src/tools/AgentsSurface.tsx
@@ -461,6 +528,10 @@ msgstr ""
 
 #: src/renderer/src/tools/delegatedRoster.ts
 msgid "{working, plural, one {# working} other {# working}}"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmHeaderBadge.tsx
+msgid "{working, plural, one {Swarm · # working} other {Swarm · # working}}"
 msgstr ""
 
 #: src/renderer/src/tools/AgentsSurface.tsx
@@ -722,6 +793,10 @@ msgstr ""
 msgid "All agents"
 msgstr ""
 
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "All channels"
+msgstr ""
+
 #. Opens the list of a comparison's files over its lines in Changes, where the panel has no room for it beside them.
 #: src/renderer/src/tools/ChangesSurface.tsx
 msgid "All files"
@@ -730,6 +805,10 @@ msgstr ""
 #. Opens the list of a comparison's files over its lines, in a narrow panel; it shows which file is in view, as in "All files, 3 of 30".
 #: src/renderer/src/tools/ChangesSurface.tsx
 msgid "All files, {place} of {total}"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "All members"
 msgstr ""
 
 #: src/renderer/src/tools/BrowserPane.tsx
@@ -884,6 +963,11 @@ msgstr ""
 msgid "Binary or larger than 256 KiB: no text diff."
 msgstr ""
 
+#. Swarm board Messages tab showing the chronological message feed.
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Board"
+msgstr ""
+
 #. Column heading in the base branch list.
 #. Heads the side of a split diff that shows the thread's branch.
 #: src/renderer/src/tools/ChangesBasePicker.tsx
@@ -902,9 +986,15 @@ msgstr ""
 msgid "Branch changes"
 msgstr ""
 
+#. Badge on a swarm coordinator worker brief post.
 #. Heading over the instructions a delegated thread was sent.
 #: src/renderer/src/tools/DelegatedThreads.tsx
+#: src/renderer/src/tools/SwarmSurface.tsx
 msgid "Brief"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Briefs & done"
 msgstr ""
 
 #. The Tools surface that shows a thread's browser pages.
@@ -1211,6 +1301,7 @@ msgid "Close page: {label}"
 msgstr ""
 
 #: src/renderer/src/tools/FilePreview.tsx
+#: src/renderer/src/tools/SwarmSurface.tsx
 msgid "Close preview"
 msgstr ""
 
@@ -1370,6 +1461,11 @@ msgstr ""
 msgid "Convert to draft"
 msgstr ""
 
+#. Role badge for the swarm coordinator.
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Coordinator"
+msgstr ""
+
 #: src/renderer/src/tools/DiffBlock.tsx
 msgid "Copied"
 msgstr ""
@@ -1469,6 +1565,14 @@ msgstr ""
 
 #: src/renderer/src/tools/AgentsSurface.tsx
 msgid "Could not load assignments. Saved work is unchanged."
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Could not load image"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Could not load the swarm board."
 msgstr ""
 
 #: src/renderer/src/tools/BrowserDraw.tsx
@@ -1658,7 +1762,10 @@ msgid "Does not block"
 msgstr ""
 
 #. A merge checklist line's state, said before its words.
+#. A swarm work group whose members finished their tasks.
+#. Badge on a swarm worker completion post.
 #: src/renderer/src/tools/PullRequestSurface.tsx
+#: src/renderer/src/tools/SwarmSurface.tsx
 msgid "Done"
 msgstr ""
 
@@ -1913,6 +2020,14 @@ msgstr ""
 msgid "Files is not available in this window."
 msgstr ""
 
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Filter board by channel"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Filter board by member"
+msgstr ""
+
 #: src/renderer/src/tools/ChangesSurface.tsx
 msgid "Filter files"
 msgstr ""
@@ -2034,6 +2149,10 @@ msgstr ""
 msgid "GitHub reports none for this pull request"
 msgstr ""
 
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Group members"
+msgstr ""
+
 #. Gives a browser page the user took over back to the agent.
 #: src/renderer/src/tools/BrowserPane.tsx
 msgid "Hand back"
@@ -2114,6 +2233,10 @@ msgstr ""
 msgid "Hide whitespace changes"
 msgstr ""
 
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Image unavailable"
+msgstr ""
+
 #. {folder} is the folder a downloaded file was saved in, such as Downloads.
 #: src/renderer/src/tools/BrowserDownloads.tsx
 msgid "in {folder}"
@@ -2187,6 +2310,10 @@ msgstr ""
 msgid "Its output stays here until you close it."
 msgstr ""
 
+#: src/renderer/src/tools/ToolsPanel.tsx
+msgid "Its swarm board shows here again once it is."
+msgstr ""
+
 #: src/renderer/src/tools/WaitingChecks.tsx
 msgid "Its turn has come, and its thread is being made."
 msgstr ""
@@ -2211,6 +2338,11 @@ msgstr ""
 msgid "Keeps sign-ins"
 msgstr ""
 
+#. An Antigravity swarm member that has been ended.
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Killed"
+msgstr ""
+
 #. A size of the phone player.
 #: src/renderer/src/tools/phonePlayerStore.ts
 msgid "Large"
@@ -2232,6 +2364,16 @@ msgstr ""
 #: src/renderer/src/tools/DelegatedThreads.tsx
 #: src/renderer/src/tools/WaitingChecks.tsx
 msgid "Latest outcome"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Latest post"
+msgstr ""
+
+#. Heading for a swarm member latest board post.
+#. placeholder {0}: member.latestActivitySeq
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Latest post (#{0})"
 msgstr ""
 
 #: src/renderer/src/tools/ChangesSurface.tsx
@@ -2310,6 +2452,10 @@ msgstr ""
 msgid "Linking..."
 msgstr ""
 
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Live stream"
+msgstr ""
+
 #. Loads the address typed beside it on the test iPhone.
 #: src/renderer/src/tools/IPhoneSurface.tsx
 msgid "Load"
@@ -2345,6 +2491,14 @@ msgstr ""
 msgid "Loading pages…"
 msgstr ""
 
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Loading screenshot…"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Loading swarm board…"
+msgstr ""
+
 #: src/renderer/src/tools/TerminalSurface.tsx
 msgid "Loading terminals…"
 msgstr ""
@@ -2357,6 +2511,7 @@ msgstr ""
 #: src/renderer/src/tools/FilePreview.tsx
 #: src/renderer/src/tools/FilesSurface.tsx
 #: src/renderer/src/tools/FileTree.tsx
+#: src/renderer/src/tools/SwarmSurface.tsx
 msgid "Loading…"
 msgstr ""
 
@@ -2446,6 +2601,10 @@ msgstr ""
 #. A size of the phone player.
 #: src/renderer/src/tools/phonePlayerStore.ts
 msgid "Medium"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Members"
 msgstr ""
 
 #. {number} is the pull request's number.
@@ -2629,8 +2788,16 @@ msgstr ""
 msgid "Next match (Enter)"
 msgstr ""
 
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Next screenshot"
+msgstr ""
+
 #: src/renderer/src/tools/ModelsSurface.tsx
 msgid "No 3D models in this thread yet"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "No active members right now."
 msgstr ""
 
 #: src/renderer/src/tools/AgentsSurface.tsx
@@ -2690,8 +2857,16 @@ msgstr ""
 msgid "No matching refs."
 msgstr ""
 
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "No messages posted to the board yet."
+msgstr ""
+
 #: src/renderer/src/tools/OpenPullRequests.tsx
 msgid "No open pull request matches that search."
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "No posts match these filters."
 msgstr ""
 
 #: src/renderer/src/tools/FilePreview.tsx
@@ -2717,6 +2892,10 @@ msgstr ""
 
 #: src/renderer/src/tools/pullRequestSurface.logic.ts
 msgid "No review required"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "No swarm running in this thread yet."
 msgstr ""
 
 #: src/renderer/src/tools/TerminalSurface.tsx
@@ -2984,6 +3163,10 @@ msgstr ""
 msgid "Open all checks on GitHub"
 msgstr ""
 
+#: src/renderer/src/tools/ToolsPanel.tsx
+msgid "Open an Antigravity thread to see its swarm board."
+msgstr ""
+
 #: src/renderer/src/tools/BrowserSurface.tsx
 msgid "Open another page"
 msgstr ""
@@ -3046,6 +3229,14 @@ msgstr ""
 msgid "Open Settings"
 msgstr ""
 
+#: src/renderer/src/tools/SwarmHeaderBadge.tsx
+msgid "Open Swarm board"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmHeaderBadge.tsx
+msgid "Open Swarm board: {label}"
+msgstr ""
+
 #: src/renderer/src/tools/terminalLinks.ts
 #: src/renderer/src/tools/terminalSearch.ts
 msgid "Open terminal link"
@@ -3082,6 +3273,11 @@ msgstr ""
 #. Heads the addresses this thread's browser opened since Sotto started.
 #: src/renderer/src/tools/BrowserPane.tsx
 msgid "Opened this session"
+msgstr ""
+
+#. Swarm board Overview tab showing goal, groups, and roster.
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Overview"
 msgstr ""
 
 #: src/renderer/src/tools/BrowserPane.tsx
@@ -3186,6 +3382,10 @@ msgstr ""
 msgid "Point at something stopped because the page did not answer. Try again."
 msgstr ""
 
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Post was cut short to keep the board responsive."
+msgstr ""
+
 #. Short for pull request: the Tools surface's word on the narrow rail.
 #: src/renderer/src/tools/toolsPanelStore.ts
 msgid "PR"
@@ -3226,6 +3426,11 @@ msgstr ""
 msgid "Preview of {name}"
 msgstr ""
 
+#. Button that opens a swarm timeline screenshot preview.
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Preview screenshot: {caption}"
+msgstr ""
+
 #. {status} is the assignment's state, as in Finished.
 #: src/renderer/src/tools/AgentsSurface.tsx
 msgid "Previous assignment · {status}"
@@ -3247,6 +3452,10 @@ msgstr ""
 
 #: src/renderer/src/tools/terminalSearch.ts
 msgid "Previous match (Shift+Enter)"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Previous screenshot"
 msgstr ""
 
 #: src/renderer/src/tools/BrowserProfiles.tsx
@@ -3298,6 +3507,12 @@ msgstr ""
 
 #: src/renderer/src/tools/FilePreview.tsx
 msgid "Read {name} again"
+msgstr ""
+
+#. Highest board sequence number this swarm member has read.
+#. placeholder {0}: member.lastReadSeq
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Read #{0}"
 msgstr ""
 
 #: src/renderer/src/tools/FilePreview.tsx
@@ -3363,6 +3578,10 @@ msgstr ""
 msgid "Rebase"
 msgstr ""
 
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Recent screenshots"
+msgstr ""
+
 #. {machine} is the name of a paired host, as in forge.
 #: src/renderer/src/tools/BrowserPane.tsx
 msgid "Reconnecting to {machine}. The page stays open there, and the agent keeps browsing."
@@ -3374,6 +3593,7 @@ msgid "Recording this page"
 msgstr ""
 
 #: src/renderer/src/tools/FileTree.tsx
+#: src/renderer/src/tools/SwarmSurface.tsx
 msgid "Refresh"
 msgstr ""
 
@@ -3399,6 +3619,10 @@ msgstr ""
 
 #: src/renderer/src/tools/PullRequestSurface.tsx
 msgid "Refresh pull request"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Refresh swarm board"
 msgstr ""
 
 #: src/renderer/src/tools/ChangesBasePicker.tsx
@@ -3655,8 +3879,21 @@ msgstr ""
 msgid "Saving {file}"
 msgstr ""
 
+#. Accessible label for swarm screenshot lightbox.
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Screenshot preview: {caption}"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Screenshot timeline"
+msgstr ""
+
 #: src/renderer/src/tools/BrowserPane.tsx
 msgid "Screenshot to message"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Screenshot unavailable."
 msgstr ""
 
 #: src/renderer/src/tools/browserSteps.ts
@@ -3778,6 +4015,10 @@ msgstr ""
 msgid "Show every file in this comparison"
 msgstr ""
 
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Show full post"
+msgstr ""
+
 #: src/renderer/src/tools/FilePreview.tsx
 msgid "Show in File Explorer"
 msgstr ""
@@ -3797,6 +4038,10 @@ msgstr ""
 
 #: src/renderer/src/tools/PhonePlayer.tsx
 msgid "Show in Tools"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Show less"
 msgstr ""
 
 #: src/renderer/src/tools/BrowserPane.tsx
@@ -4011,6 +4256,10 @@ msgstr ""
 msgid "Stacked diff view"
 msgstr ""
 
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Start a swarm with /swarm to see its goal, workers, message board, and screenshot timeline here."
+msgstr ""
+
 #: src/renderer/src/tools/AgentContinue.tsx
 msgid "Start from a handover"
 msgstr ""
@@ -4102,7 +4351,10 @@ msgid "Stop sharing the test iPhone with the agent"
 msgstr ""
 
 #. A subagent step that was stopped before finishing.
+#. A swarm work group whose members are stopped.
+#. An Antigravity swarm member that is not loaded.
 #: src/renderer/src/tools/AgentsSurface.tsx
+#: src/renderer/src/tools/SwarmSurface.tsx
 msgid "Stopped"
 msgstr ""
 
@@ -4113,6 +4365,37 @@ msgstr ""
 
 #: src/renderer/src/tools/PullRequestSurface.tsx
 msgid "Stopping..."
+msgstr ""
+
+#. Short for Swarm board: the Tools surface showing an Antigravity thread's native /swarm.
+#: src/renderer/src/tools/toolsPanelStore.ts
+msgid "Swarm"
+msgstr ""
+
+#. The Tools surface that shows an Antigravity thread's native /swarm board.
+#: src/renderer/src/tools/SwarmSurface.tsx
+#: src/renderer/src/tools/ToolsPanel.tsx
+msgid "Swarm board"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Swarm board views"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Swarm goal"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Swarm message board"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Swarm roster"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Swarm screenshot timeline"
 msgstr ""
 
 #: src/renderer/src/tools/browserSteps.ts
@@ -4128,9 +4411,11 @@ msgstr ""
 msgid "tapped in the page"
 msgstr ""
 
+#. Heading for a swarm member task summary.
 #. Heading over what a subagent was asked to do.
 #. Heading over what a subagent was asked to do.
 #: src/renderer/src/tools/AgentsSurface.tsx
+#: src/renderer/src/tools/SwarmSurface.tsx
 msgid "Task"
 msgstr ""
 
@@ -4507,6 +4792,10 @@ msgstr ""
 msgid "This host does not show its 3D models here."
 msgstr ""
 
+#: src/renderer/src/tools/ToolsPanel.tsx
+msgid "This host does not show its swarm board here."
+msgstr ""
+
 #: src/renderer/src/tools/LinkedFilePanel.tsx
 msgid "This link does not lead to a Markdown file. Nothing was opened."
 msgstr ""
@@ -4714,6 +5003,11 @@ msgstr ""
 msgid "Thread"
 msgstr ""
 
+#. Swarm board Timeline tab showing worker screenshots.
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Timeline"
+msgstr ""
+
 #. A merge checklist line's state, said before its words.
 #: src/renderer/src/tools/PullRequestSurface.tsx
 msgid "To do"
@@ -4808,6 +5102,7 @@ msgstr ""
 #: src/renderer/src/tools/OpenPullRequests.tsx
 #: src/renderer/src/tools/PhonePlayer.tsx
 #: src/renderer/src/tools/PullRequestSurface.tsx
+#: src/renderer/src/tools/SwarmSurface.tsx
 #: src/renderer/src/tools/TerminalSurface.tsx
 msgid "Try again"
 msgstr ""
@@ -4894,8 +5189,17 @@ msgstr ""
 msgid "Update Sotto on {hostName} in Settings > Hosts & phones to use it here."
 msgstr ""
 
+#. {hostName} is the name of a paired host, as in forge.
+#: src/renderer/src/tools/ToolsPanel.tsx
+msgid "Update Sotto on {hostName} in Settings > Hosts & phones to view its swarm boards here."
+msgstr ""
+
 #: src/renderer/src/tools/ToolsPanel.tsx
 msgid "Update Sotto on the host in Settings > Hosts & phones to use it here."
+msgstr ""
+
+#: src/renderer/src/tools/ToolsPanel.tsx
+msgid "Update Sotto on the host in Settings > Hosts & phones to view its swarm boards here."
 msgstr ""
 
 #: src/renderer/src/tools/pullRequestSurface.logic.ts
@@ -4943,7 +5247,10 @@ msgid "View options"
 msgstr ""
 
 #. A merge checklist line's state, said before its words.
+#. A swarm work group whose members are waiting.
+#. An Antigravity swarm member asleep on the board until mentioned.
 #: src/renderer/src/tools/PullRequestSurface.tsx
+#: src/renderer/src/tools/SwarmSurface.tsx
 msgid "Waiting"
 msgstr ""
 
@@ -5004,6 +5311,10 @@ msgstr ""
 msgid "Work"
 msgstr ""
 
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Work groups"
+msgstr ""
+
 #: src/renderer/src/tools/browserSteps.ts
 msgid "worked in the page"
 msgstr ""
@@ -5016,7 +5327,10 @@ msgid "Workflow"
 msgstr ""
 
 #. A subagent's state.
+#. A swarm work group with at least one working member.
+#. An Antigravity swarm member that is actively working.
 #: src/renderer/src/tools/AgentsSurface.tsx
+#: src/renderer/src/tools/SwarmSurface.tsx
 msgid "Working"
 msgstr ""
 

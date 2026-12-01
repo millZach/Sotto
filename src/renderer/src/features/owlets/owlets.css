@@ -19,6 +19,9 @@
 .owlets-row__unread { display: inline-grid; color: var(--tt-accent-text); }
 .owlets-row__last { grid-column: 2 / 4; min-width: 0; overflow: hidden; color: var(--tt-text-muted); font-size: var(--tt-type-caption); text-overflow: ellipsis; white-space: nowrap; }
 
+/* Holds the owlet's pane or empty state beside the docked Tools panel, giving `.owlet-pane` its box. */
+.owlets-stage { position: relative; display: flex; flex: 1; min-width: 0; min-height: 0; }
+
 /* The owlet's role, home computer and folder, directly above its composer. */
 .owlet-pane__facts { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 0 0 6px; padding: 0 16px; color: var(--tt-text-muted); font-size: var(--tt-type-caption); }
 .owlet-pane__folder { font-family: var(--tt-font-mono); }

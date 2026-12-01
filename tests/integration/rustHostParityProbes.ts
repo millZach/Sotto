@@ -158,6 +158,8 @@ export const OPERATION_PROBES: { readonly [O in Operation]: OperationProbe<O> } 
   'thread-changes-review': ({ threadId }) => ({ op: 'thread-changes-review', request: { threadId, workspaceId: SHA, scope: { kind: 'working' } } }),
   'subagent-page': ({ threadId }) => ({ op: 'subagent-page', request: { threadId } }),
   'subagent-assignments': ({ threadId }) => ({ op: 'subagent-assignments', request: { threadId, agentId: 'agent-probe' } }),
+  'antigravity-swarm-read': ({ threadId }) => ({ op: 'antigravity-swarm-read', request: { threadId } }),
+  'antigravity-swarm-image': ({ threadId }) => ({ op: 'antigravity-swarm-image', request: { threadId, screenshotId: SHA } }),
   'host-facts': () => ({ op: 'host-facts' }),
   'detached-runs-look': () => ({ op: 'detached-runs-look' }),
   'detached-run-elsewhere-stop': () => ({ op: 'detached-run-elsewhere-stop', runId: randomUUID(), mark: { name: 'CODEX_THREAD_ID', value: 'probe' } }),

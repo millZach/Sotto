@@ -397,6 +397,12 @@ it('starts, reads positions, sends, stops and settles through the owning host wi
   expect(second).toMatchObject({ status: 'ok', limits: { promptCount: 2 } })
   expect(await f.call('stop_thread', { requestId: f.requestId, retryKey: randomUUID(), target: first.target })).toMatchObject({ status: 'ok', stopRequested: true })
   await vi.waitFor(() => expect(f.socket.shell().host.threads.find(item => item.id === first.target.threadId)?.status).toBe('idle'))
+  // Watcher's own stop leaves the paired thread Watcher's: its next send goes at once (Zach, November 29, 2026).
+  const afterStop = await f.call('send_to_thread', { requestId: f.requestId, retryKey: randomUUID(), target: first.target, text: 'Synthetic prompt after the stop', delivery: 'now' })
+  expect(afterStop, JSON.stringify(afterStop)).toMatchObject({ status: 'ok', limits: { promptCount: 3 } })
+  remote.native.event({ type: 'ready', threadId: (await remote.native.snapshot()).threads.find(item => item.title === input.title)!.id, text: 'Synthetic completion after the stop' })
+  await f.socket.command({ type: 'refresh', provider: 'codex' })
+  await vi.waitFor(() => expect(f.socket.shell().host.threads.find(item => item.id === first.target.threadId)?.status).toBe('idle'))
   // The master ends the watch on a settled thread at its next look for settled threads, about a second after an update
   // (ADR-0073, October 28, 2026). This test revives that watch's stale generation below, so the look is held from before the
   // settle: a run that took more than a second there found the watch gone (#2473).

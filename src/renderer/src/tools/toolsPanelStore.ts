@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from 'react'
+import { createContext, useContext, useSyncExternalStore } from 'react'
 import { t } from '@lingui/core/macro'
 import type { BrowserPage, BrowserTask, BrowserBridge } from '../../../shared/browser'
 import type { GitChangesBridge } from '../../../shared/gitChanges'
@@ -8,6 +8,7 @@ import { FilesBrowserStore } from './filesBrowser'
 import type { LinkedFile } from './linkedFile'
 import { TerminalStore } from './terminalStore'
 import { SubagentsStore } from './subagentsStore'
+import { SwarmBoardStore } from './swarmBoardStore'
 
 /** Surfaces that actually work. Later tools append here; nothing is listed before it exists. */
 /** Pull request's word on the rail is T3's short one, the one its Git action says (Create PR, View PR); the tile is too narrow for two words. */
@@ -22,6 +23,8 @@ export const TOOL_SURFACES = [
   { id: 'changes', get label(): string { return t({ message: 'Changes', comment: 'The Tools surface that shows a thread\'s changed files.' }) } },
   { id: 'pull-request', get label(): string { return t({ message: 'PR', comment: 'Short for pull request: the Tools surface\'s word on the narrow rail.' }) } },
   { id: 'agents', get label(): string { return t({ message: 'Agents', comment: 'The subagents a provider reports for a thread.' }) } },
+  // Listed only for Antigravity threads while the antigravity-swarm-board Owl feature is on (ADR-0223).
+  { id: 'swarm', get label(): string { return t({ message: 'Swarm', comment: 'Short for Swarm board: the Tools surface showing an Antigravity thread\'s native /swarm.' }) } },
 ] as const
 export type ToolSurfaceId = typeof TOOL_SURFACES[number]['id']
 
@@ -54,19 +57,32 @@ function clampPanelWidth(width: number): number {
 /** How long a closed panel keeps asking for its toggle to take focus, for a toggle re-mounted by the layout change. */
 const TOGGLE_FOCUS_RETURN_MS = 1_500
 
+/** The per-thread surface stores a room's tools panel can share so one subscription serves every room. */
+export type ToolsSurfaceStores = Pick<ToolsPanelStore, 'files' | 'changes' | 'terminals' | 'browser' | 'subagents' | 'swarm'>
+
 /** The shared tools panel for this session: its chrome plus each thread's retained browsing and review. */
 export class ToolsPanelStore {
-  readonly files = new FilesBrowserStore()
-  readonly changes = new ChangesStore()
-  readonly terminals = new TerminalStore()
-  readonly browser = new BrowserStore()
-  readonly subagents = new SubagentsStore()
+  readonly files: FilesBrowserStore
+  readonly changes: ChangesStore
+  readonly terminals: TerminalStore
+  readonly browser: BrowserStore
+  readonly subagents: SubagentsStore
+  readonly swarm: SwarmBoardStore
   private chrome: ToolsPanelChrome = { open: false, surface: 'files', pinnedThreadId: null, width: TOOLS_PANEL_DEFAULT_WIDTH, resized: false, expanded: false }
   private readonly listeners = new Set<() => void>()
   private focusReturnUntil = 0
   private quietOpen = false
   private readonly linkedFiles = new Map<string, LinkedFile>()
   private linkedRevision = 0
+
+  constructor(shared?: ToolsSurfaceStores) {
+    this.files = shared?.files ?? new FilesBrowserStore()
+    this.changes = shared?.changes ?? new ChangesStore()
+    this.terminals = shared?.terminals ?? new TerminalStore()
+    this.browser = shared?.browser ?? new BrowserStore()
+    this.subagents = shared?.subagents ?? new SubagentsStore()
+    this.swarm = shared?.swarm ?? new SwarmBoardStore()
+  }
 
   subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener)
@@ -166,6 +182,12 @@ export class ToolsPanelStore {
     this.update({ open: true, surface: 'iphone', ...(pinned !== null && pinned !== threadId ? { pinnedThreadId: threadId } : {}) })
   }
 
+  /** Opens Tools › Swarm for an Antigravity thread (ADR-0223). */
+  showSwarm(threadId: string): void {
+    const pinned = this.chrome.pinnedThreadId
+    this.update({ open: true, surface: 'swarm', ...(pinned !== null && pinned !== threadId ? { pinnedThreadId: threadId } : {}) })
+  }
+
   /**
    * Opens a Markdown file a thread's message linked in Tools > Files (ADR-0120, November 3 amendment). The press names this
    * thread, so a panel pinned to another one, or following another pane, is pinned to it instead.
@@ -208,11 +230,27 @@ export class ToolsPanelStore {
   private notify(): void { for (const listener of [...this.listeners]) listener() }
 }
 
-/** In-session singleton: leaving the Threads page or changing focus keeps the panel and its browsing. */
+/** In-session singleton for the Threads room: leaving the page or changing focus keeps the panel and its browsing. */
 export const toolsPanelStore = new ToolsPanelStore()
 
-export function useToolsPanelChrome(store: ToolsPanelStore = toolsPanelStore): ToolsPanelChrome {
-  return useSyncExternalStore(store.subscribe, store.getSnapshot)
+/**
+ * In-session singleton for the Owlets room (ADR-0213): shares the underlying per-thread resource stores with Threads so
+ * subscriptions and terminal/browser state are never duplicated, while keeping its own open, surface and pin chrome so a
+ * pin in one room never leaks into the other.
+ */
+export const owletsToolsPanelStore = new ToolsPanelStore(toolsPanelStore)
+
+/** The tools panel store for the current room (Threads by default; Owlets provides `owletsToolsPanelStore`). */
+export const ToolsPanelStoreContext = createContext<ToolsPanelStore>(toolsPanelStore)
+
+export function useToolsPanelStore(store?: ToolsPanelStore): ToolsPanelStore {
+  const current = useContext(ToolsPanelStoreContext)
+  return store ?? current
+}
+
+export function useToolsPanelChrome(store?: ToolsPanelStore): ToolsPanelChrome {
+  const active = useToolsPanelStore(store)
+  return useSyncExternalStore(active.subscribe, active.getSnapshot)
 }
 
 /**

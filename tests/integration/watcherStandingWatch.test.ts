@@ -312,9 +312,10 @@ it('bounds standing prompts by Watcher turn, retains retries across turns, and n
 })
 
 // November 10-11, 2026 (#2435): a Stop on two watched threads at 17:18 refused every send under their watches until the
-// user's next message to Watcher, about ten hours, while the news kept naming those watches. Zach's pick: the rest of that
-// turn of Watcher's only.
-it('holds a watched thread after a Stop for the rest of that Watcher turn only, then sends under its watch again', async () => {
+// user's next message to Watcher, about ten hours, and Zach then picked "the rest of that turn of Watcher's". On November
+// 29, 2026 he asked that Watcher's own stop_thread not block its next send at all: it interrupts, and the thread stays
+// Watcher's under its watch, in the same turn and the next.
+it('lets Watcher send to a watched thread at once after its own Stop, in the same Watcher turn and the next', async () => {
   const f = await fixture(), target = await f.create()
   await f.request(); await f.service.watchThread({ target })
   const watch = f.service.state().standingWatches![0]!
@@ -326,24 +327,20 @@ it('holds a watched thread after a Stop for the rest of that Watcher turn only, 
   expect(await send()).toMatchObject({ status: 'ok' })
   const stopped = await f.call('stop_thread', { requestId: watch.id, retryKey: randomUUID(), target })
   expect(stopped, JSON.stringify(stopped)).toMatchObject({ status: 'ok' })
-  await vi.waitFor(() => expect(f.service.state().requests.some(request => request.standingWatchId === watch.id
-    && request.participants.some(item => item.target.threadId === target.threadId && item.automationStopped))).toBe(true))
+  await vi.waitFor(() => expect(f.workspace.adapters.codex.commands.some(item => item.type === 'interrupt')).toBe(true))
   await f.finish(target.threadId)
-  // The same turn of Watcher's: still held.
-  expect(await send()).toMatchObject({ status: 'refused', code: 'REQUEST_NOT_ACTIVE', message: expect.stringContaining('Watcher stopped this participation') })
-  // Watcher's next turn, woken by news with no new message from the user: the watch sends again.
+  expect(f.service.state().requests.some(request => request.participants.some(item => item.target.threadId === target.threadId && item.automationStopped))).toBe(false)
+  // The same turn of Watcher's: the send goes.
+  const same = await send()
+  expect(same, JSON.stringify(same)).toMatchObject({ status: 'ok' })
+  await f.finish(target.threadId)
+  // Watcher's next turn, woken by news: a Stop there leaves the next send free too.
   master.lastTurn = { id: 'synthetic-next-news-turn', status: 'running' }
   f.workspace.adapters.codex.emit(); await f.control.commandShell({ type: 'refresh', provider: 'codex' })
-  const after = await send()
-  expect(after, JSON.stringify(after)).toMatchObject({ status: 'ok' })
-  await f.finish(target.threadId)
-  // A Stop in this turn holds the scope this turn sends under, for this turn, and the turn after sends again.
   expect(await f.call('stop_thread', { requestId: watch.id, retryKey: randomUUID(), target })).toMatchObject({ status: 'ok' })
   await f.finish(target.threadId)
-  await vi.waitFor(async () => expect(await send()).toMatchObject({ status: 'refused', code: 'REQUEST_NOT_ACTIVE' }))
-  master.lastTurn = { id: 'synthetic-third-turn', status: 'running' }
-  f.workspace.adapters.codex.emit(); await f.control.commandShell({ type: 'refresh', provider: 'codex' })
-  expect(await send()).toMatchObject({ status: 'ok' })
+  const after = await send()
+  expect(after, JSON.stringify(after)).toMatchObject({ status: 'ok' })
 })
 
 it('shares four prompts across ordinary and standing origins without renewing for steer, late turn IDs or restart', async () => {
@@ -906,17 +903,82 @@ it('persists the remembered permission before first creation and permits widenin
   expect((await savedWatcherRecord<{ lastRuntimeMode: string }>(f.f.root))!.lastRuntimeMode).toBe('full-access')
 })
 
-it('keeps Stop bounded within the current Watcher turn while retaining the standing watch', async () => {
+it('keeps the standing watch after Watcher\'s own Stop and lets Watcher send and start at once, under the watch and the user\'s request', async () => {
   const f = await fixture(), requestId = await f.request()
-  const started = await f.call('start_thread', { requestId, retryKey: randomUUID(), project: { hostId: f.control.hostId()!, projectId: f.project.id },
+  const startInput = () => ({ requestId, retryKey: randomUUID(), project: { hostId: f.control.hostId()!, projectId: f.project.id },
     modelId: f.model.id, title: 'Synthetic stoppable worker', workingCopy: { kind: 'shared' }, firstPrompt: 'Synthetic worker turn' })
+  const started = await f.call('start_thread', startInput())
   if (started.status !== 'ok') throw new Error('Synthetic start refused')
   const watch = f.service.state().standingWatches![0]!
+  const send = (under: string) => f.call('send_to_thread', { requestId: under, retryKey: randomUUID(), target: started.target, text: 'Synthetic same-turn continuation', delivery: 'now' })
   expect(await f.call('stop_thread', { requestId, retryKey: randomUUID(), target: started.target })).toMatchObject({ status: 'ok' })
   await f.finish(started.target.threadId)
   expect(f.service.state().standingWatches).toHaveLength(1)
-  expect(await f.call('send_to_thread', { requestId: watch.id, retryKey: randomUUID(), target: started.target, text: 'Synthetic forbidden same-turn restart', delivery: 'now' }))
-    .toMatchObject({ status: 'refused', code: 'REQUEST_NOT_ACTIVE' })
+  const underWatch = await send(watch.id)
+  expect(underWatch, JSON.stringify(underWatch)).toMatchObject({ status: 'ok' })
+  await f.finish(started.target.threadId)
+  const underRequest = await send(requestId)
+  expect(underRequest, JSON.stringify(underRequest)).toMatchObject({ status: 'ok' })
+  await f.finish(started.target.threadId)
+  const another = await f.call('start_thread', startInput())
+  expect(another, JSON.stringify(another)).toMatchObject({ status: 'ok' })
+  // A later turn of Watcher's under the same request: a Stop there leaves the next send free as well.
+  const master = f.native(f.watcherId())
+  master.lastTurn = { id: 'synthetic-later-turn', status: 'running' }
+  f.workspace.adapters.codex.emit(); await f.control.commandShell({ type: 'refresh', provider: 'codex' })
+  expect(await f.call('stop_thread', { requestId, retryKey: randomUUID(), target: started.target })).toMatchObject({ status: 'ok' })
+  await f.finish(started.target.threadId)
+  const later = await send(requestId)
+  expect(later, JSON.stringify(later)).toMatchObject({ status: 'ok' })
+})
+
+// SBB-2950-L1: stop_thread returns before the interrupted turn has ended. A send Watcher makes then used to steer into the
+// turn being stopped, or wait queued and be paused for the user's review once that turn ended interrupted.
+it.each([undefined, 'queue'] as const)('queues Watcher\'s send (delivery %s) right after its own Stop behind the turn still ending, and sends it next', async delivery => {
+  const f = await fixture(), requestId = await f.request()
+  const started = await f.call('start_thread', { requestId, retryKey: randomUUID(), project: { hostId: f.control.hostId()!, projectId: f.project.id },
+    modelId: f.model.id, title: 'Synthetic stopped worker', workingCopy: { kind: 'shared' }, firstPrompt: 'Synthetic worker turn' })
+  if (started.status !== 'ok') throw new Error('Synthetic start refused')
+  const threadId = started.target.threadId, codex = f.workspace.adapters.codex
+  // The worker's turn runs.
+  const running = async () => {
+    const thread = f.native(threadId); thread.status = 'running'; thread.lastTurn = { id: 'synthetic-stopped-turn', status: 'running' }
+    codex.emit(); await f.control.commandShell({ type: 'refresh', provider: 'codex' })
+  }
+  await running()
+  expect(await f.call('stop_thread', { requestId, retryKey: randomUUID(), target: started.target })).toMatchObject({ status: 'ok' })
+  // The interrupted turn is still ending when Watcher sends.
+  await running()
+  const sent = await f.call('send_to_thread', { requestId, retryKey: randomUUID(), target: started.target, text: 'Synthetic send after the stop', ...delivery ? { delivery } : {} })
+  expect(sent, JSON.stringify(sent)).toMatchObject({ status: 'ok', delivery: 'queue' })
+  expect(codex.commands.some(command => command.type === 'steer' && command.text === 'Synthetic send after the stop')).toBe(false)
+  // The stopped turn ends interrupted: Watcher's send goes next, not paused for the user's review of that turn.
+  const thread = f.native(threadId); thread.status = 'idle'; thread.lastTurn = { id: 'synthetic-stopped-turn', status: 'interrupted' }
+  codex.emit(); await f.control.commandShell({ type: 'refresh', provider: 'codex' })
+  await vi.waitFor(() => expect(codex.commands.some(command => command.type === 'send' && command.text === 'Synthetic send after the stop')).toBe(true))
+  expect(f.control.shell().followups!.filter(item => item.threadId === threadId && item.status === 'paused')).toEqual([])
+})
+
+// Watcher's own Stop no longer holds it off a thread (November 29, 2026); the user's Stop on Watcher and Stop all still do.
+it('still holds Watcher off its threads after the user stops Watcher, and after Stop all', async () => {
+  const f = await fixture()
+  const start = (requestId: string) => f.call('start_thread', { requestId, retryKey: randomUUID(), project: { hostId: f.control.hostId()!, projectId: f.project.id },
+    modelId: f.model.id, title: 'Synthetic user-stopped worker', workingCopy: { kind: 'shared' }, firstPrompt: 'Synthetic worker turn' })
+  const send = (requestId: string, target: { hostId: string; threadId: string }) =>
+    f.call('send_to_thread', { requestId, retryKey: randomUUID(), target, text: 'Synthetic send after the user stopped', delivery: 'now' })
+  const first = await f.request(), stoppedWorker = await start(first)
+  if (stoppedWorker.status !== 'ok') throw new Error('Synthetic start refused')
+  expect((await f.control.commandShell({ type: 'interrupt', threadId: f.watcherId() })).error).toBeNull()
+  await vi.waitFor(() => expect(f.service.state().requests.find(request => request.id === first)?.state).toBe('stopped'))
+  await f.finish(stoppedWorker.target.threadId)
+  expect(await send(first, stoppedWorker.target)).toMatchObject({ status: 'refused', code: 'REQUEST_NOT_ACTIVE' })
+  const second = await f.request(), stoppedAll = await start(second)
+  if (stoppedAll.status !== 'ok') throw new Error('Synthetic start refused')
+  const preview = f.service.prepareStopAll()
+  if (preview.status !== 'ok') throw new Error('Stop all preview refused')
+  expect(await f.service.stopAll(preview.confirmationId)).toMatchObject({ status: 'ok' })
+  await f.finish(stoppedAll.target.threadId)
+  expect(await send(second, stoppedAll.target)).toMatchObject({ status: 'refused', code: 'REQUEST_NOT_ACTIVE' })
 })
 
 it('archives a paired desktop\'s closed work on the owning host and answers its reads, retries, sends and Stop as before (#1759)', async () => {

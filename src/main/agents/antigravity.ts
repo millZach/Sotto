@@ -52,7 +52,7 @@ import type { MediaCapture, MediaFileCapture } from './threadMedia'
 import { ThreadMessageLog } from './threadMessageLog'
 import { effortAfterChange, validatePromptAttachments, validateThreadOptions } from './threadOptions'
 import { scopedThreadServers, type ScopedThreadTools } from './threadToolServer'
-import { readAntigravityUserServers, type AntigravitySessionServer, type AntigravityStdioServer } from './antigravityUserServers'
+import { antigravityOwnMcpConfig, readAntigravityOwnServers, readAntigravityUserServers, type AntigravitySessionServer, type AntigravityStdioServer } from './antigravityUserServers'
 import { existingWorkingDirectory } from './threadWorktrees'
 import { markTurnActivity } from './turnActivity'
 import { validateWatcherProfile, WatcherHistoryRefusal, WatcherProfileRefusal } from './watcherProfile'
@@ -460,6 +460,12 @@ export class AntigravityAcpHost implements ProviderHost {
   private emit(streaming = false): void { this.publisher.publish(streaming); this.stopOutdated() }
   /** The program this adapter starts, so the row's sign-in uses the same client with the same folder. */
   async clientExecutable(): Promise<string | undefined> { return this.executable ?? this.options.executable ?? findAntigravityExecutable(this.options.environment, await this.options.lookup?.()) }
+  /** Read-only swarm session identity for an Antigravity thread (ADR-0223): appData root and conversation ID, never mutating or copying state. */
+  async swarmSessionInfo(id: string): Promise<{ readonly appData: string; readonly conversationId?: string | undefined } | undefined> {
+    const alias = this.aliasesLoaded ? this.aliases[id] : (await this.aliasStore.peek().catch(() => ({} as Record<string, Alias>)))[id]
+    if (!alias) return undefined
+    return { appData: this.folders.appData, ...(alias.antigravitySessionId ? { conversationId: alias.antigravitySessionId } : {}) }
+  }
   async signInNow(): Promise<AntigravitySignIn> { return await this.options.signIn?.() ?? GOOGLE_ACCOUNT }
   subscribe(listener: (snapshot: AgentHostSnapshot) => void): () => void { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
   subscribeActivitySnapshots(listener: (snapshot: AgentHostSnapshot) => void, options?: ActivitySubscriptionOptions): () => void {
@@ -586,10 +592,14 @@ export class AntigravityAcpHost implements ProviderHost {
   }
   /**
    * Sotto's tool servers for this thread, each with the thread's bearer token, then the user's own from their `agy` setup.
-   * Watcher's thread gets its own only: never the browser, never the user's.
+   * Watcher's thread gets its own only: never the browser, never the user's. Either way it records the local servers
+   * `agy` runs as its children, so they are never taken for background work: those it starts itself from Sotto's own
+   * file under `--gemini-dir`, and those of the user's it is handed here.
    */
   private async toolServers(id: string, connection: Connection): Promise<AntigravitySessionServer[]> {
+    const started = await readAntigravityOwnServers(antigravityOwnMcpConfig(this.folders.gemini))
     if (connection.watcher) {
+      connection.stdioMcpServers = started
       const profile = await this.launchProfile(id)
       if (!profile) throw new WatcherProfileRefusal('Watcher’s tools are no longer admitted. Nothing was sent. Reopen Watcher to recover.')
       if (!this.httpToolServers || !this.appendsSystemPrompt) throw new WatcherProfileRefusal(WATCHER_WITHOUT_TOOLS)
@@ -608,11 +618,11 @@ export class AntigravityAcpHost implements ProviderHost {
       if (this.browserTools) servers.push(await this.browserTools.mcpServer(id))
       for (const { server } of await scopedThreadServers(this.threadTools, id)) servers.push(server)
     }
-    if (!this.options.userMcpConfig) { connection.stdioMcpServers = []; return servers }
+    if (!this.options.userMcpConfig) { connection.stdioMcpServers = started; return servers }
     // Sotto's own keep their names: a server of the user's with one of them is left out.
     const taken = new Set(servers.map(server => server.name))
     for (const server of await readAntigravityUserServers(this.options.userMcpConfig, this.httpToolServers)) if (!taken.has(server.name)) servers.push(server)
-    connection.stdioMcpServers = servers.filter((server): server is AntigravityStdioServer => 'command' in server)
+    connection.stdioMcpServers = [...started, ...servers.filter((server): server is AntigravityStdioServer => 'command' in server)]
     return servers
   }
   /** What a session starts with besides its folder and tools: Watcher's instructions, or Sotto's question panel reminder. */

@@ -4,7 +4,7 @@ import { i18n, type MessageDescriptor } from '@lingui/core'
 import { msg, plural } from '@lingui/core/macro'
 import { Trans, useLingui } from '@lingui/react/macro'
 import type { ProviderClientUpdate, ProviderId } from '../../../../shared/agents'
-import type { HostsBridge, HostsState } from '../../../../shared/hosts'
+import type { HostsBridge } from '../../../../shared/hosts'
 import { threadKeepsHostBusy } from '../../../../shared/hostUpdates'
 import { Button } from '../../components/Button'
 import { SottoMark } from '../../components/SottoMark'
@@ -13,6 +13,7 @@ import { ProviderMark } from '../../agents/ProviderMark'
 import { useTransientFlag, writeClipboard } from '../../agents/richActions'
 import { focusedComposerField } from '../../agents/promptSelection'
 import { useOptionalApp } from '../../state/AppContext'
+import { useHostsState } from '../../state/hostsState'
 import { useOwlFeature } from '../../state/owlFeature'
 import { RESTART_STOPPED_FEATURE } from '../../../../shared/limitRestart'
 import { APP_KEY, clientKey, clientsJoining, hostKey, newlyDropped, newlyInLine, pressUnderWay, updateAllSteps, updateAllView, updateAllWords, type UpdateAllItem, type UpdateAllPass, type UpdateAllPhase, type UpdateAllStep, type UpdateAllStepState } from './updateAll'
@@ -30,18 +31,6 @@ const UNREACHABLE = msg`Sotto could not reach the update. Nothing was changed. T
  * pointer and focus have both left it (October 16, 2026, the owner's choice).
  */
 export const UPDATE_ALL_DONE_MS = 5_000
-
-function useHostsState(bridge: HostsBridge | undefined): HostsState | null {
-  const [state, setState] = useState<HostsState | null>(null)
-  useEffect(() => {
-    if (!bridge) return
-    let live = true
-    void bridge.get().then(next => { if (live) setState(next) }, () => undefined)
-    const off = bridge.onChanged(next => { if (live) setState(next) })
-    return () => { live = false; off() }
-  }, [bridge])
-  return state
-}
 
 function PhaseGlyph({ phase, failed }: { readonly phase: UpdateAllPhase; readonly failed: boolean }): ReactNode {
   if (phase === 'running') return <LoaderCircle size={14} aria-hidden="true" className="update-all__spin" />

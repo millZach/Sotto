@@ -6,6 +6,7 @@ import type { WatcherThreadTarget } from '../../../shared/watcher'
 import { isWatchedRow, newerWatcherRoom, type WatcherBridge, type WatcherContinueHandoverRequest, type WatcherHandoverRead, type WatcherMachinesRead, type WatcherRoomResult, type WatcherRoomState } from '../../../shared/watcherRoom'
 import { watcherRoomChanges } from '../../../shared/watcherRoomChanges'
 import { useOptionalAgents } from '../agents/AgentContext'
+import { requestAnswerStore } from '../agents/requests/requestAnswers'
 import type { LaterWords } from '../features/settings/laterWords'
 import { useWatcherEnabled } from '../state/watcherFeature'
 import { firstMessage, useFirstMessageDelivery } from './watcherFirstMessage'
@@ -154,6 +155,11 @@ export function WatcherRoomProvider({ bridge, children }: { readonly bridge?: Wa
     }, () => { if (active) { setAnswered(true); setError(UNREADABLE) } })
     return () => { active = false; unsubscribe() }
   }, [live, bridge, roomChanges])
+  // Watcher's own questions live here rather than in its thread's requests, so answers to them are forgotten against the
+  // room's list: only once main has sent one, and only for questions it no longer holds open.
+  const questions = state?.questions
+  const hasRoomState = state !== null
+  useEffect(() => { if (hasRoomState) requestAnswerStore.pruneWatcherQuestions(questions ?? []) }, [hasRoomState, questions])
   const settle = useCallback((result: WatcherRoomResult): string | null => {
     if (result.status === 'ok') { setState(current => newer(current, result.state)); setError(null); return null }
     return result.message

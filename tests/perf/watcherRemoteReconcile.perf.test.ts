@@ -50,12 +50,12 @@ async function pairedWatcher(watcherScale: number) {
   record.operations[0]!.target.hostId = hostId; record.reservations[0]!.target.hostId = hostId
   const targets = Array.from({ length: 40 }, (_, index) => ({ hostId, threadId: `worker-${index}` }))
   addWatcherHistory(record, targets, ownerScaleCounts({ threads: 1, history: 1, watcher: watcherScale }))
-  // A watched thread on the host that Watcher stopped, under the request still open: each pass hears the stop's receipt
-  // again and fences the watch's turn.
+  // A watched thread on the host that the user's Stop all stopped, under the request still open: each pass hears the
+  // stop's receipt again and fences the watch's turn. Watcher's own stop fences nothing (November 29, 2026).
   const request = record.requests[0]!, watched = request.participants[0]!.target
   record.watches = [{ id: randomUUID(), target: watched, createdAt: request.createdAt, generation: 0 }]
   record.operations.push({ ...structuredClone(record.operations.at(-1)!), id: randomUUID(), requestId: request.id, retryKey: randomUUID(), action: 'stop', target: watched,
-    receiptId: 'stop-receipt', cardId: 'stop-card' })
+    receiptId: 'stop-receipt', cardId: 'stop-card', confirmedStop: true })
   await f.control.watcherRecords.update(next => Object.assign(next, structuredClone(record)))
   const snapshot: AgentHostSnapshot = { ...localSnapshot, hostId, connected: true,
     threads: [{ ...native, id: 'worker', hostId, status: 'running' }, ...targets.map(target => ({ ...native, id: target.threadId, hostId, status: 'idle' as const }))] }

@@ -472,11 +472,15 @@ export class FollowupStore {
     const ordinary = new Set(receipts.filter(receipt => this.active(receipt.threadId)).slice(-MAX_DELIVERED_DRAFTS))
     state.receipts = receipts.filter(receipt => !this.active(receipt.threadId) || ordinary.has(receipt))
   }
-  /** Pauses the thread's queued follow-ups. A hidden wake-up never pauses: no one could resume it. */
-  pause(threadId: string, error: string, by?: 'watcher'): Promise<void> {
+  /**
+   * Pauses the thread's queued follow-ups. A hidden wake-up never pauses: no one could resume it. Nor does Watcher's own
+   * send queued to follow `after`, the turn the queue pauses for, as one after Watcher's own stop (SBB-2950-L1).
+   */
+  pause(threadId: string, error: string, by?: 'watcher', after?: string): Promise<void> {
     return this.change(state => {
       // A Watcher stop's pause holds the user's queue and Sotto's news; Watcher's own sends are fenced by the stop itself.
-      for (const item of state.items) if (item.threadId === threadId && item.status === 'queued' && !isHiddenWakeUp(item) && !(by && item.watcherOperationId)) {
+      for (const item of state.items) if (item.threadId === threadId && item.status === 'queued' && !isHiddenWakeUp(item) && !(by && item.watcherOperationId)
+        && !(after !== undefined && item.watcherOperationId && item.resumeAfterTurnId === after)) {
         Object.assign(item, { status: 'paused', error, ...by ? { pausedBy: by } : {} })
       }
     })
