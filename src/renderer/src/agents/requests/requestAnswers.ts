@@ -2,6 +2,7 @@ import { useEffect, useSyncExternalStore } from 'react'
 import { t } from '@lingui/core/macro'
 import type { AgentAttachmentHandle, AgentQuestionAnswers, AgentRequest } from '../../../../shared/agents'
 import { requestDraftQuestions, requestDraftKey, requestDraftOwnerKey, requestDraftSchema, sameRequestQuestions, withoutSecretWords, type RequestDraftBridge, type RequestDraftCheckResult, type RequestDraftOwner, type RequestDraftStatus, type RequestDraftTarget } from '../../../../shared/requestDrafts'
+import { isWatcherQuestionRequest, watcherQuestionRequestId, type WatcherQuestion } from '../../../../shared/watcherQuestions'
 
 export type StructuredQuestion = NonNullable<AgentRequest['questions']>[number]
 export type PermissionChoice = NonNullable<AgentRequest['permissionChoices']>[number]
@@ -571,19 +572,38 @@ export class RequestAnswerStore {
     if (needsSave) await this.flush(ownerId, requestId)
   }
 
-  /** Forget answers for requests the owner no longer has. */
+  /**
+   * Forget answers for requests the owner no longer has. Watcher's own questions are not among its thread's requests but in
+   * its room, so they are kept here and forgotten by `pruneWatcherQuestions`: pruning them here wiped the user's choice on
+   * every agent state while any thread worked.
+   */
   prune(ownerId: string, live: readonly AgentRequest[]): void {
     const prefix = `${ownerId}\0`
     let changed = false
     for (const key of [...this.entries.keys()]) {
+      if (this.bindings.has(key) || !key.startsWith(prefix)) continue
+      const requestId = key.slice(prefix.length)
       // Renderer snapshots are not authoritative. Durable records are retired only by main.
-      if (!this.bindings.has(key) && key.startsWith(prefix) && !live.some(request => request.id === key.slice(prefix.length))) { this.entries.delete(key); changed = true }
+      if (!isWatcherQuestionRequest(requestId) && !live.some(request => request.id === requestId)) { this.entries.delete(key); changed = true }
     }
     for (const [key, binding] of this.bindings) {
       if (binding.target.kind !== 'thread' || binding.target.ownerId !== ownerId || binding.retiring
         || live.some(request => request.id === binding.target.requestId && sameRequestQuestions(requestDraftQuestions(request), binding.target.questions))) continue
       // A missing card alone retires nothing. Main must confirm that its saved draft is gone.
       binding.retiring = this.retire(key, binding).finally(() => { binding.retiring = null })
+    }
+    if (changed) this.emit()
+  }
+
+  /** Forget answers to Watcher's own questions that its room no longer holds open, whichever Watcher asked them. */
+  pruneWatcherQuestions(questions: readonly Pick<WatcherQuestion, 'id' | 'watcherThreadId' | 'state'>[]): void {
+    const open = new Set(questions.filter(question => question.state === 'open')
+      .map(question => RequestAnswerStore.key(question.watcherThreadId, watcherQuestionRequestId(question.id))))
+    let changed = false
+    for (const key of [...this.entries.keys()]) {
+      if (this.bindings.has(key) || open.has(key) || !isWatcherQuestionRequest(key.slice(key.lastIndexOf('\0') + 1))) continue
+      this.entries.delete(key)
+      changed = true
     }
     if (changed) this.emit()
   }
