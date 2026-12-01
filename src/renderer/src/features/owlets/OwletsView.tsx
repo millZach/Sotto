@@ -1,5 +1,5 @@
 import { modPart } from '../../../../shared/modParts'
-import React, { useEffect, useLayoutEffect, useMemo, useState, type ReactNode } from 'react'
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Pencil, Plus } from 'lucide-react'
 import { Trans, useLingui } from '@lingui/react/macro'
 import type { AgentState } from '../../../../shared/agents'
@@ -8,6 +8,8 @@ import { Button } from '../../components/Button'
 import { Marked } from '../../components/marks'
 import { PageWindowControls } from '../../components/WindowControls'
 import { claimRoomFocus } from '../../components/pageShortcuts'
+import { useOptionalApp } from '../../state/AppContext'
+import { useOwlFeature } from '../../state/owlFeature'
 import { useAgents } from '../../agents/AgentContext'
 import { useClock } from '../../agents/paneGrid'
 import { SidebarFrame } from '../../agents/SidebarFrame'
@@ -16,6 +18,10 @@ import { ThreadPane } from '../../agents/ThreadPane'
 import { useShared } from '../../agents/stateSharing'
 import { threadDescriber, useWordsRevision, type ThreadRow } from '../../agents/threadFacts'
 import { useContinueEnabled } from '../../agents/continuations'
+import { PaneTerminalDrawer, usePaneTerminalWorkspace } from '../../tools/PaneTerminalDrawer'
+import { threadMachineName } from '../../tools/TerminalSurface'
+import { ToolsPanel } from '../../tools/ToolsPanel'
+import { owletsToolsPanelStore, ToolsPanelStoreContext, useToolsPanelChrome, type ToolsPanelStore } from '../../tools/toolsPanelStore'
 import { OwletMark } from './OwletMark'
 import { OwletSetup, owletHomeName } from './OwletSetup'
 import './owlets.css'
@@ -43,14 +49,17 @@ const unread = (row: ThreadRow): boolean => row.thread.finishedUnread === true |
  * and the chosen owlet's one thread beside it, as on the Threads page. Zach picked the sidebar look's R2 rows: the owlet's
  * mark (`OwletMark`), its name with its role, and under them its home computer and what it last did.
  */
-export function OwletsView({ now: fixedNow }: { readonly now?: number | undefined }): ReactNode {
+export function OwletsView({ now: fixedNow, toolsStore = owletsToolsPanelStore }: { readonly now?: number | undefined; readonly toolsStore?: ToolsPanelStore | undefined }): ReactNode {
   const { t } = useLingui()
+  const app = useOptionalApp()
   const agents = useAgents()
   const state = agents.state
   const command = agents.command
   const now = useClock(fixedNow)
   const continued = useContinueEnabled()
+  const hostedTerminal = useOwlFeature('paired-host-terminal')
   const words = useWordsRevision()
+  const chrome = useToolsPanelChrome(toolsStore)
   const [describeRows] = useState(threadDescriber)
   const rows = useShared(useMemo(() => state === null ? [] : describeRows(state, now, { continued }), [state, now, continued, words]))
   const owlets = useMemo(() => rows.filter(row => row.thread.owlet !== undefined), [rows])
@@ -61,17 +70,30 @@ export function OwletsView({ now: fixedNow }: { readonly now?: number | undefine
   const selected = ordered.find(row => row.thread.id === selectedId) ?? null
   const select = (threadId: string | null): void => { shownOwlet = threadId; setSelectedId(threadId) }
 
-  // The owlet on screen is read and counted as seen, which is what clears its unread mark; leaving the page lets it go.
+  // The owlet on screen (and any owlet Tools is pinned to) is read and counted as seen, which is what clears its unread
+  // mark; leaving the page lets it go.
   const observed = selected?.thread.id ?? null
-  useEffect(() => { void command({ type: 'observe-threads', threadIds: observed === null ? [] : [observed] }) }, [command, observed])
-  useEffect(() => () => { void command({ type: 'observe-threads', threadIds: [] }) }, [command])
+  const pinnedId = chrome.pinnedThreadId
+  const latestCommand = useRef(command)
+  const visibleThreads = useRef<readonly string[]>([])
+  useEffect(() => {
+    latestCommand.current = command
+    visibleThreads.current = observed === null ? [] : [observed]
+    const ids = new Set<string>()
+    if (observed !== null) ids.add(observed)
+    if (pinnedId !== null) ids.add(pinnedId)
+    void command({ type: 'observe-threads', threadIds: [...ids] })
+  }, [command, observed, pinnedId])
+  useEffect(() => () => { void latestCommand.current({ type: 'observe-threads', threadIds: [] }) }, [])
+  usePaneTerminalWorkspace(observed, visibleThreads)
   // A switch press hands focus to the lit tile; arriving any other way, focus goes to the owlet's composer when one is open.
   useLayoutEffect(() => {
     if (claimRoomFocus('owlets')) return
     if (document.activeElement === null || document.activeElement === document.body) document.getElementById(OWLET_PROMPT_ID)?.focus()
   }, [])
 
-  if (state === null) return <div className="threads-view threads-view--bare">
+  const mac = app?.platform === 'darwin'
+  if (state === null) return <div className={mac ? 'threads-view threads-view--bare threads-view--mac' : 'threads-view threads-view--bare'}>
     <p className="tt-paragraph" role="status">{agents.error ?? t`Preparing agent controls…`}</p>
     <PageWindowControls />
   </div>
@@ -81,7 +103,8 @@ export function OwletsView({ now: fixedNow }: { readonly now?: number | undefine
   const rest = found.filter(row => !row.attention)
   const open = (threadId: string): void => { select(threadId); requestAnimationFrame(() => document.getElementById(OWLET_PROMPT_ID)?.focus()) }
   const editing = setup?.threadId ? owlets.find(row => row.thread.id === setup.threadId) : undefined
-  return <Marked>{marks => <div className="management-view threads-view owlets-view" data-room-backdrop="" {...marks}>
+  const page = `management-view threads-view owlets-view${mac ? ' threads-view--mac' : ''}`
+  return <ToolsPanelStoreContext.Provider value={toolsStore}><Marked>{marks => <div className={page} data-room-backdrop="" {...marks}>
     <SidebarFrame state={state} command={command} label={t`Owlets`} title="Owlets" query={query} searchPlaceholder={t`Search owlets`} onQuery={setQuery}
       onNew={() => setSetup({ threadId: null })} newLabel={t`New owlet`} NewIcon={Plus} projectActions={false}>
       <nav className="owlets-list" aria-label={t`Owlets`}>
@@ -95,15 +118,20 @@ export function OwletsView({ now: fixedNow }: { readonly now?: number | undefine
     </SidebarFrame>
     <section className="thread-workspace" data-room-backdrop="" data-region="room" aria-label={t`Owlet`}>
       <div className="thread-workspace__body" data-room-backdrop="" data-panes={selected ? true : undefined}>
-        {selected ? <OwletPane row={selected} state={state} command={command} store={agents.threadDrafts} error={state.error ?? agents.error} now={fixedNow}
-          onEdit={() => setSetup({ threadId: selected.thread.id })} />
-          : <OwletsEmpty count={owlets.length} onNew={() => setSetup({ threadId: null })} />}
+        <div className="owlets-stage">
+          {selected ? <OwletPane row={selected} state={state} command={command} store={agents.threadDrafts} error={state.error ?? agents.error} now={fixedNow}
+            hostedTerminal={hostedTerminal} onEdit={() => setSetup({ threadId: selected.thread.id })} />
+            : <OwletsEmpty count={owlets.length} onNew={() => setSetup({ threadId: null })} />}
+        </div>
+        <div className="thread-workspace__tools">
+          <ToolsPanel focusedThreadId={observed} state={state} command={command} store={toolsStore} />
+        </div>
       </div>
     </section>
     {setup ? <OwletSetup state={state} command={command} owlet={editing} onClose={() => setSetup(null)}
       onMade={threadId => { setSetup(null); open(threadId) }} /> : null}
     <PageWindowControls />
-  </div>}</Marked>
+  </div>}</Marked></ToolsPanelStoreContext.Provider>
 }
 
 /** Search finds an owlet by its name, its role or its home computer's name. */
@@ -137,17 +165,22 @@ function OwletRow({ row, state, current, live, onOpen }: { readonly row: ThreadR
   </li>
 }
 
-/** The chosen owlet's thread, with its role, home computer and folder above the conversation, and Edit owlet in its header. */
-function OwletPane({ row, state, command, store, error, now, onEdit }: {
+/** The chosen owlet's thread, with its Tools panel, terminal drawer, role, home computer and folder, and Edit owlet in its header. */
+function OwletPane({ row, state, command, store, error, now, hostedTerminal, onEdit }: {
   readonly row: ThreadRow; readonly state: AgentState; readonly command: ReturnType<typeof useAgents>['command']
-  readonly store: ReturnType<typeof useAgents>['threadDrafts']; readonly error: string | null; readonly now: number | undefined; readonly onEdit: () => void
+  readonly store: ReturnType<typeof useAgents>['threadDrafts']; readonly error: string | null; readonly now: number | undefined
+  readonly hostedTerminal: boolean; readonly onEdit: () => void
 }): ReactNode {
   const { t } = useLingui()
   const owlet = row.thread.owlet!
   const name = owlet.name
   const folder = owletFolderLabel(row.project?.title ?? name)
+  const terminalOffered = hostedTerminal || row.thread.remoteHost !== true
+  const drawer = terminalOffered ? <PaneTerminalDrawer key={`terminal-drawer-${row.thread.id}`} threadId={row.thread.id} thread={row.thread} project={row.project}
+    machine={row.thread.remoteHost ? threadMachineName(state, row.thread) : undefined} /> : undefined
   return <section id={OWLET_PANE_ID} className="thread-pane owlet-pane" data-part={modPart('thread')} data-region="pane" data-thread-id={row.thread.id} data-focused="" data-under-controls="" role="region" aria-label={name}>
     <ThreadPane row={row} state={state} command={command} store={store} focused promptId={OWLET_PROMPT_ID} error={error} now={now}
+      tools terminal={terminalOffered} drawer={drawer}
       actions={<button type="button" className="pane-action tt-focusable" aria-label={t`Edit ${name}`} title={t`Edit owlet`} onClick={onEdit}><Pencil size={16} aria-hidden="true" /></button>}
       notice={<p className="owlet-pane__facts tt-paragraph">
         {owlet.role ? <span>{owlet.role}</span> : null}

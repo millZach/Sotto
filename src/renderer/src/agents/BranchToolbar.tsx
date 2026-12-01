@@ -1,4 +1,4 @@
-import React, { createContext, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import React, { createContext, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { samePaneWorld, sameWhileStreaming } from './paneWorld'
 import { createPortal } from 'react-dom'
 import { i18n } from '@lingui/core'
@@ -10,7 +10,7 @@ import type { GitPullRequestSummary } from '../../../shared/gitStatus'
 import type { GitRef, GitRefsPage } from '../../../shared/gitRefs'
 import { parsePullRequestReference } from '../../../shared/gitPullRequests'
 import { CheckoutPullRequestDialog } from '../tools/PullRequestDialogs'
-import { toolsPanelStore } from '../tools/toolsPanelStore'
+import { useToolsPanelStore } from '../tools/toolsPanelStore'
 import { useOptionalApp } from '../state/AppContext'
 import { Isolated } from '../components/isolated'
 import { holdingThread, openHolderWords } from './checkoutHold'
@@ -47,8 +47,7 @@ export interface PullRequestOpener {
   readonly where: string
 }
 const IN_TOOLS_WHERE = msg({ message: 'in Tools', comment: 'Where the pull request opens: Open PR #12 - Open: title in Tools.' })
-const IN_TOOLS: PullRequestOpener = { open: threadId => toolsPanelStore.showPullRequest(threadId), get where() { return i18n._(IN_TOOLS_WHERE) } }
-export const PullRequestOpenerContext = createContext<PullRequestOpener>(IN_TOOLS)
+export const PullRequestOpenerContext = createContext<PullRequestOpener | null>(null)
 
 /**
  * T3's branch toolbar, under the composer of a thread whose folder is a Git repository. Run on and Workspace
@@ -74,7 +73,9 @@ function BranchToolbarView({ row, state, command, focused = true, onExplainedErr
   const app = useOptionalApp()
   const platform = app?.platform ?? 'win32'
   const hotkey = app?.settings?.hotkey
-  const opener = useContext(PullRequestOpenerContext)
+  const toolsStore = useToolsPanelStore()
+  const contextOpener = useContext(PullRequestOpenerContext)
+  const opener = useMemo<PullRequestOpener>(() => contextOpener ?? { open: threadId => toolsStore.showPullRequest(threadId), get where() { return i18n._(IN_TOOLS_WHERE) } }, [contextOpener, toolsStore])
   const [busy, setBusy] = useState<'workspace' | 'branch' | null>(null)
   // Sotto's words are kept as messages and read when shown, so a change of language rewords them; main's come as written.
   // A refusal because another thread holds the folder names it, and the line offers to open it (#1823).

@@ -6,11 +6,12 @@ import type { TerminalBridge } from '../../../shared/terminal'
 import { folderKey } from '../agents/projectFolders'
 import { focusInPane } from '../agents/paneDom'
 import { describeWorkingCopy, type WorkingCopyThread } from '../agents/ThreadWorkingCopy'
-import { isDrawerShortcut, setDrawerShortcut } from './paneTerminalShortcut'
+import { isDrawerShortcut, paneTerminalTarget, setDrawerShortcut } from './paneTerminalShortcut'
 import { usePaneTerminalShortcut } from './PaneTerminalToggle'
 import { paneTerminalChromeStore, paneTerminalStore, shownView, usePaneTerminalChrome, type PaneTerminalChromeStore } from './paneTerminalStore'
 import { TerminalMachine, TerminalSurface, type LeadTab } from './TerminalSurface'
 import { CouncilView } from '../features/council/CouncilView'
+import { openCouncilFor } from '../features/council/councilDraft'
 import { useCouncilEnabled } from '../features/council/useCouncils'
 import { useThreadTerminals, windowTerminalBridge, type TerminalStore, type TerminalViewFactory } from './terminalStore'
 import { useTerminalViewFactory } from './terminalViewLoader'
@@ -32,6 +33,41 @@ function nested(first: string, second: string): boolean {
 export function hideDrawerFromInside(threadId: string, chromeStore: PaneTerminalChromeStore = paneTerminalChromeStore): void {
   chromeStore.setOpen(threadId, false)
   requestAnimationFrame(() => focusInPane(threadId))
+}
+
+/**
+ * Wires a room's pane-level terminal drawer bindings: Ctrl+J (Cmd+J on a Mac) toggles the drawer of the pane it lands in
+ * or `selectedThreadId`'s pane, and a Council or Climb started by an agent opens the Council tab of its pane's drawer
+ * when that thread is currently shown in `shownPanes` (ADR-0177).
+ */
+export function usePaneTerminalWorkspace(selectedThreadId: string | null | undefined, shownPanes: React.RefObject<readonly string[]>): void {
+  const shortcut = usePaneTerminalShortcut()
+  const council = useCouncilEnabled()
+  useEffect(() => {
+    const bridge = council ? window.sotto?.council : undefined
+    if (!bridge) return
+    return bridge.onChanged(change => {
+      for (const item of change.open ?? []) if (shownPanes.current.includes(item.thread)) openCouncilFor(item.thread, item.mode)
+    })
+  }, [council, shownPanes])
+  useEffect(() => {
+    if (shortcut === null) return
+    const onKey = (event: globalThis.KeyboardEvent): void => {
+      const threadId = paneTerminalTarget(event, shortcut, selectedThreadId)
+      if (threadId === null) return
+      event.preventDefault()
+      const drawer = paneTerminalChromeStore.get(threadId)
+      if (drawer.open && shownView(drawer, council) === 'terminal') {
+        if (document.activeElement?.closest('.pane-terminal') != null) hideDrawerFromInside(threadId)
+        else paneTerminalChromeStore.setOpen(threadId, false)
+      } else {
+        paneTerminalChromeStore.requestFocus(threadId)
+        paneTerminalChromeStore.show(threadId, 'terminal')
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [shortcut, selectedThreadId, council])
 }
 
 export interface PaneTerminalDrawerProps {

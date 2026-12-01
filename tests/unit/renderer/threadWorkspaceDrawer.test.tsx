@@ -7,7 +7,7 @@ vi.mock('../../../src/renderer/src/agents/AgentContext', () => ({ useAgents: () 
 vi.mock('../../../src/renderer/src/tools/toolsPanelStore', () => ({ useToolsPanelChrome: () => ({ pinnedThreadId: null }) }))
 vi.mock('../../../src/renderer/src/tools/ToolsPanel', () => ({ ToolsPanel: () => null }))
 vi.mock('../../../src/renderer/src/agents/ThreadWorkingCopy', () => ({ ThreadWorkingCopy: () => null, ThreadWorkingCopyNotice: () => null, describeWorkingCopy: () => ({}) }))
-vi.mock('../../../src/renderer/src/tools/PaneTerminalDrawer', () => ({ PaneTerminalDrawer: ({ threadId, machine }: { threadId: string; machine?: string }) => <div data-drawer={threadId} data-machine={machine} />, hideDrawerFromInside: vi.fn() }))
+vi.mock('../../../src/renderer/src/tools/PaneTerminalDrawer', () => ({ PaneTerminalDrawer: ({ threadId, machine }: { threadId: string; machine?: string }) => <div data-drawer={threadId} data-machine={machine} />, hideDrawerFromInside: vi.fn(), usePaneTerminalWorkspace: vi.fn() }))
 vi.mock('../../../src/renderer/src/state/owlFeature', () => ({ useOwlFeature: () => owl.hosted }))
 
 const owl = vi.hoisted(() => ({ hosted: false }))

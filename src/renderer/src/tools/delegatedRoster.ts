@@ -346,9 +346,16 @@ export function openAction(row: Pick<DelegatedRosterRow, 'thread' | 'waitingFor'
 /**
  * Opens a delegated thread in the pane, as its roster row or its card in the transcript asks, and keeps Tools on the
  * thread it was opened from (`from`), pinned, so the next one is a press away. Tools is pinned only while it is open: a
- * closed panel's pin would be news the next time it opens.
+ * closed panel's pin would be news the next time it opens. When `from` is an owlet, its delegated thread is an ordinary
+ * thread on the Threads page, so the window moves there without pinning the owlet in Threads' Tools panel.
  */
-export function openDelegatedThread(command: AgentConnection['command'], threadId: string, from: string, store: ToolsPanelStore = toolsPanelStore): void {
+export function openDelegatedThread(command: AgentConnection['command'], threadId: string, from: string, store: ToolsPanelStore = toolsPanelStore,
+  options?: { readonly fromOwlet?: boolean; readonly openThreads?: () => void }): void {
+  if (options?.fromOwlet) {
+    void command({ type: 'select-thread', threadId })
+    options.openThreads?.()
+    return
+  }
   if (store.getSnapshot().open) store.pin(from)
   void command({ type: 'select-thread', threadId })
 }

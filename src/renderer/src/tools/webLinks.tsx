@@ -4,7 +4,7 @@ import { t } from '@lingui/core/macro'
 import type { BrowserBridge, BrowserPage } from '../../../shared/browser'
 import type { FilesBridge, FilesError } from '../../../shared/files'
 import { fileDownloads } from './fileDownloads'
-import { toolsPanelStore, type ToolsPanelStore } from './toolsPanelStore'
+import { toolsPanelStore, useToolsPanelStore, type ToolsPanelStore } from './toolsPanelStore'
 import './webLinks.css'
 
 export type WebLinkDestination = 'external' | 'embedded'
@@ -186,11 +186,12 @@ export function ThreadWebLinks({ threadId, threadTitle, children, bridge, store,
   readonly threadId: string; readonly threadTitle: string; readonly children: ReactNode; readonly bridge?: BrowserBridge | undefined; readonly store?: ToolsPanelStore
   readonly focused?: boolean; readonly onPairedHost?: boolean
 }): ReactNode {
+  const resolvedStore = useToolsPanelStore(store)
   const route = useContext(BrowserPageRouteContext)
   // A thread whose browser cannot be shown from here has none to open links in.
   const resolved = route === null || onPairedHost ? undefined : bridge ?? bridgeBrowser()
   const fileRoute = useContext(LinkedFileRouteContext)
-  const router = useMemo(() => threadLinkRouter(threadId, threadTitle, resolved, store, focused, route ?? undefined, fileRoute, onPairedHost), [threadId, threadTitle, resolved, store, focused, route, fileRoute, onPairedHost])
+  const router = useMemo(() => threadLinkRouter(threadId, threadTitle, resolved, resolvedStore, focused, route ?? undefined, fileRoute, onPairedHost), [threadId, threadTitle, resolved, resolvedStore, focused, route, fileRoute, onPairedHost])
   return <WebLinkRouterContext.Provider value={router}>{children}</WebLinkRouterContext.Provider>
 }
 

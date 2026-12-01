@@ -1,18 +1,24 @@
 // ADR-0213: owlets live only on their own page, which the room switch reaches while the Owl feature is on; the setup makes
 // one on a computer that lists `owlets`, on Claude Code or Codex.
 import React from 'react'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AgentCommand, AgentModel, AgentState } from '../../../src/shared/agents'
 import { appRooms, layoutFor, roomFor } from '../../../src/renderer/src/components/AppShell'
 import { withoutOwlets } from '../../../src/shared/owletVisibility'
 import { owletInstructions, owletNameProblem, sameOwletName } from '../../../src/shared/owlets'
-import { owletOrder } from '../../../src/renderer/src/features/owlets/OwletsView'
+import { OwletsView, owletOrder } from '../../../src/renderer/src/features/owlets/OwletsView'
 import { owletLook } from '../../../src/renderer/src/features/owlets/OwletMark'
 import { OwletSetup, owletHomes, owletModels } from '../../../src/renderer/src/features/owlets/OwletSetup'
 import type { ThreadRow } from '../../../src/renderer/src/agents/threadFacts'
-import { threadsStateFixture } from '../../fixtures/agentState'
+import { useAgents, useOptionalAgents } from '../../../src/renderer/src/agents/AgentContext'
+import { owletsToolsPanelStore, ToolsPanelStore, toolsPanelStore } from '../../../src/renderer/src/tools/toolsPanelStore'
+import { paneTerminalChromeStore } from '../../../src/renderer/src/tools/paneTerminalStore'
+import { liveAgentState, threadsStateFixture } from '../../fixtures/renderer/liveAgentState'
 
+vi.mock('../../../src/renderer/src/agents/AgentContext', () => ({ useAgents: vi.fn(), useOptionalAgents: vi.fn() }))
+
+beforeEach(() => { vi.mocked(useAgents).mockReset(); vi.mocked(useOptionalAgents).mockReset() })
 afterEach(cleanup)
 
 const LOCAL = '11111111-1111-4111-8111-111111111111', FORGE = '22222222-2222-4222-8222-222222222222'
@@ -119,5 +125,131 @@ describe('OwletSetup', () => {
     expect(await screen.findByRole('alert')).toBeTruthy()
     expect(screen.getByRole('alert').textContent).toContain('or a folder by that name')
     expect(made).not.toHaveBeenCalled()
+  })
+})
+
+describe('OwletsView tools pane', () => {
+  function twoOwletsState(): AgentState {
+    return threadsStateFixture({
+      projects: [
+        { id: 'owl-tawny', title: 'Tawny', path: '/data/owlets/Tawny' },
+        { id: 'owl-scops', title: 'Scops', path: '/data/owlets/Scops' },
+        { id: 'work', title: 'Work', path: '/work' },
+      ],
+      threads: [
+        { id: 'tawny', projectId: 'owl-tawny', title: 'Tawny', owlet: { name: 'Tawny', role: 'Keeps my inbox' } },
+        { id: 'scops', projectId: 'owl-scops', title: 'Scops', owlet: { name: 'Scops', role: 'Keeps repos tidy' } },
+        { id: 'task', projectId: 'work', title: 'A task' },
+      ],
+      host: { models: [model({}), model({ id: 'codex:gpt', provider: 'Codex', providerId: 'codex', name: 'GPT' })] },
+      topLevel: { activeThreadId: 'task', activeProjectId: 'work',
+        connections: [{ hostId: LOCAL, name: 'laptop', kind: 'local', connected: true, owlets: true }] },
+    })
+  }
+
+  it('opens the Tools panel and terminal drawer for the selected owlet, with its Owlets/<name> folder', async () => {
+    const current = twoOwletsState()
+    const live = liveAgentState(current)
+    vi.mocked(useAgents).mockImplementation(live.useLive)
+    vi.mocked(useOptionalAgents).mockImplementation(live.useLive)
+    const store = new ToolsPanelStore()
+
+    render(<OwletsView toolsStore={store} />)
+    const nav = screen.getByRole('navigation', { name: 'Owlets' })
+    fireEvent.click(within(nav).getByRole('button', { name: /Tawny/u }))
+
+    const toolsToggle = screen.getByRole('button', { name: 'Tools' })
+    expect(toolsToggle.getAttribute('aria-pressed')).toBe('false')
+    expect(screen.getByRole('button', { name: 'Terminal drawer' })).toBeTruthy()
+    expect(screen.queryByRole('complementary', { name: 'Tools' })).toBeNull()
+
+    fireEvent.click(toolsToggle)
+    const panel = await screen.findByRole('complementary', { name: 'Tools' })
+    expect(toolsToggle.getAttribute('aria-pressed')).toBe('true')
+    expect(panel.textContent).toContain('Owlets/Tawny')
+    expect(screen.getByRole('tab', { name: 'Browser' })).toBeTruthy()
+    expect(screen.getByRole('tab', { name: 'Files' })).toBeTruthy()
+    expect(screen.getByRole('tab', { name: 'Terminal' })).toBeTruthy()
+    expect(screen.getByRole('tab', { name: 'Changes' })).toBeTruthy()
+    expect(screen.getByRole('tab', { name: 'Agents' })).toBeTruthy()
+
+    // Terminal drawer opens from its header toggle on local owlets.
+    const drawerToggle = screen.getByRole('button', { name: 'Terminal drawer' })
+    expect(paneTerminalChromeStore.get('tawny').open).toBe(false)
+    fireEvent.click(drawerToggle)
+    expect(paneTerminalChromeStore.get('tawny').open).toBe(true)
+    paneTerminalChromeStore.setOpen('tawny', false)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Close tools panel' }))
+    expect(screen.queryByRole('complementary', { name: 'Tools' })).toBeNull()
+  })
+
+  it('keeps Owlets room Tools chrome and pins separate from Threads while sharing surface stores, and observes pinned owlets', async () => {
+    // Shared singleton shares per-thread resource stores with Threads, with independent room chrome.
+    expect(owletsToolsPanelStore.files).toBe(toolsPanelStore.files)
+    expect(owletsToolsPanelStore.browser).toBe(toolsPanelStore.browser)
+    expect(owletsToolsPanelStore.terminals).toBe(toolsPanelStore.terminals)
+    expect(owletsToolsPanelStore.changes).toBe(toolsPanelStore.changes)
+    expect(owletsToolsPanelStore.subagents).toBe(toolsPanelStore.subagents)
+    expect(owletsToolsPanelStore.swarm).toBe(toolsPanelStore.swarm)
+
+    const threadsStore = new ToolsPanelStore()
+    const owletsStore = new ToolsPanelStore(threadsStore)
+    threadsStore.pin('task')
+    threadsStore.setOpen(true)
+
+    const current = twoOwletsState()
+    const live = liveAgentState(current)
+    vi.mocked(useAgents).mockImplementation(live.useLive)
+    vi.mocked(useOptionalAgents).mockImplementation(live.useLive)
+
+    render(<OwletsView toolsStore={owletsStore} />)
+    const nav = screen.getByRole('navigation', { name: 'Owlets' })
+    fireEvent.click(within(nav).getByRole('button', { name: /Tawny/u }))
+
+    // Threads' open/pin state never leaks into Owlets.
+    expect(screen.queryByRole('complementary', { name: 'Tools' })).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Tools' }))
+    await screen.findByRole('complementary', { name: 'Tools' })
+    fireEvent.click(screen.getByRole('button', { name: 'Pin to Tawny' }))
+    expect(owletsStore.getSnapshot().pinnedThreadId).toBe('tawny')
+    expect(threadsStore.getSnapshot().pinnedThreadId).toBe('task')
+
+    // Switching to another owlet while Tawny is pinned observes both owlets.
+    fireEvent.click(within(nav).getByRole('button', { name: /Scops/u }))
+    await waitFor(() => expect(live.command).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'observe-threads',
+      threadIds: expect.arrayContaining(['scops', 'tawny']),
+    })))
+  })
+
+  it('shows the host folder in Tools and the host-terminal indicator for a paired-host owlet', async () => {
+    const remoteState = threadsStateFixture({
+      projects: [{ id: 'owl-elf', title: 'Elf', path: '/home/zach/.sotto/owlets/Elf' }],
+      threads: [{ id: `host:${FORGE}:elf`, hostId: FORGE, hostLabel: 'forge', remoteHost: true, projectId: 'owl-elf', title: 'Elf', owlet: { name: 'Elf', role: 'Morning brief' } }],
+      host: { models: [model({})] },
+      topLevel: {
+        connections: [
+          { hostId: LOCAL, name: 'laptop', kind: 'local', connected: true, owlets: true },
+          { hostId: FORGE, name: 'forge', kind: 'remote', connected: true, owlets: true },
+        ],
+      },
+    })
+    const live = liveAgentState(remoteState)
+    vi.mocked(useAgents).mockImplementation(live.useLive)
+    vi.mocked(useOptionalAgents).mockImplementation(live.useLive)
+    const store = new ToolsPanelStore()
+
+    render(<OwletsView toolsStore={store} />)
+    fireEvent.click(within(screen.getByRole('navigation', { name: 'Owlets' })).getByRole('button', { name: /Elf/u }))
+
+    const drawerButton = screen.getByRole('button', { name: 'Terminal drawer' })
+    expect(drawerButton.getAttribute('aria-disabled')).toBe('true')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Tools' }))
+    const panel = await screen.findByRole('complementary', { name: 'Tools' })
+    expect(panel.textContent).toContain('Owlets/Elf')
+    expect(panel.textContent).toContain('on forge')
   })
 })
