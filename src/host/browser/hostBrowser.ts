@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Readable, Writable } from 'node:stream'
@@ -34,6 +34,14 @@ const REFUSED_PERMISSIONS = ['accelerometer', 'ambient-light-sensor', 'backgroun
  * its fields, which a typed secret's rules must not take for a new one (ADR-0222, November 27 amendment).
  */
 const QUIET_FLAGS = ['--no-first-run', '--no-default-browser-check', '--disable-background-networking', '--disable-component-update', '--disable-sync', '--disable-default-apps', '--disable-extensions', '--disable-domain-reliability', '--disable-breakpad', '--metrics-recording-only', '--no-pings', '--disable-features=Translate,OptimizationHints,MediaRouter,AutofillServerCommunication,BackForwardCache', '--password-store=basic', '--use-mock-keychain', '--mute-audio']
+/**
+ * Chromium started over a DevTools pipe marks its pages as driven by automation (`navigator.webdriver`), which sign-in
+ * pages such as Google's refuse as "not secure". A host's browser is the user's own, driven by the user's clicks, so it
+ * is started without that mark. One switch only: Chromium takes the last --disable-blink-features it is given.
+ */
+const UNMARKED_FLAGS = ['--disable-blink-features=AutomationControlled']
+/** What every temporary profile's folder is named from. */
+const PROFILE_PREFIX = 'sotto-host-browser-'
 /** The size a page starts at, as on the desktop, until a pane or the agent sets another. */
 export const HOST_PAGE_SIZE = { width: 1280, height: 800 } as const
 
@@ -54,18 +62,24 @@ export type HostPageInput = HostPageInputRequest
 export interface HostBrowserOptions {
   /** Where the browser is. Looked for in the usual places by default (`findBrowser`). */
   readonly find?: () => Promise<string | undefined>
-  /** Where the temporary profile goes. The system's temporary folder by default. */
+  /**
+   * A folder of the host's own for the temporary profile, swept of any a host that was stopped hard left behind. The
+   * system's temporary folder by default, which a full or over-quota `/tmp` can make unwritable (forge, November 30).
+   */
   readonly profileRoot?: string
   /** Starts the browser. A test can start a fake one; it must give the child pipes on fds 3 and 4. */
   readonly spawn?: (executable: string, args: readonly string[]) => ChildProcess
 }
 
 interface Running {
+  readonly executable: string
   readonly child: ChildProcess
   readonly pipe: DevToolsPipe
   readonly profile: string
   readonly contexts: Map<string, Promise<string>>
   readonly pages: Map<string, HostBrowserPage>
+  /** The user agent every page reports, read once a browser starts (`headedUserAgent`). */
+  userAgent: Promise<UserAgentOverride | null> | null
   ending: Promise<void> | null
 }
 
@@ -74,6 +88,8 @@ export class HostBrowser {
   /** The browser `running` resolves to, known from the moment it starts, so ending it never waits on its own start. */
   private live: Running | null = null
   private disposed = false
+  /** Whether `profileRoot` has been swept of profiles a host stopped hard left behind; once per host. */
+  private swept = false
   private readonly closeListeners = new Set<() => void>()
 
   constructor(private readonly options: HostBrowserOptions = {}) {}
@@ -99,11 +115,12 @@ export class HostBrowser {
     if (this.disposed) throw new Error('The host is stopping.')
     const running = await this.start()
     const contextId = await this.context(running, workspace)
+    running.userAgent ??= readUserAgent(running, contextId)
     const { targetId } = await running.pipe.send('Target.createTarget', { url: 'about:blank', browserContextId: contextId }) as { targetId: string }
     const { sessionId } = await running.pipe.send('Target.attachToTarget', { targetId, flatten: true }) as { sessionId: string }
     const page = new HostBrowserPage(running.pipe, targetId, sessionId, workspace, () => this.forget(running, page))
     running.pages.set(targetId, page)
-    await page.setUp(size)
+    await page.setUp(size, await running.userAgent)
     return page
   }
 
@@ -133,8 +150,8 @@ export class HostBrowser {
   private async launch(): Promise<Running> {
     const executable = await (this.options.find ?? (() => findBrowser()))()
     if (!executable) throw new HostBrowserMissing()
-    const profile = await mkdtemp(join(this.options.profileRoot ?? tmpdir(), 'sotto-host-browser-'))
-    const args = ['--headless=new', '--remote-debugging-pipe', `--user-data-dir=${profile}`, `--window-size=${HOST_PAGE_SIZE.width},${HOST_PAGE_SIZE.height}`, ...QUIET_FLAGS, 'about:blank']
+    const profile = await mkdtemp(join(await this.profileRoot(), PROFILE_PREFIX))
+    const args = ['--headless=new', '--remote-debugging-pipe', `--user-data-dir=${profile}`, `--window-size=${HOST_PAGE_SIZE.width},${HOST_PAGE_SIZE.height}`, ...QUIET_FLAGS, ...UNMARKED_FLAGS, 'about:blank']
     let child: ChildProcess
     try {
       child = (this.options.spawn ?? ((file, list) => spawn(file, [...list], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'], windowsHide: true })))(executable, args)
@@ -143,7 +160,7 @@ export class HostBrowser {
       throw error
     }
     const pipe = new DevToolsPipe(child.stdio[3] as Writable, child.stdio[4] as Readable)
-    const running: Running = { child, pipe, profile, contexts: new Map(), pages: new Map(), ending: null }
+    const running: Running = { executable, child, pipe, profile, contexts: new Map(), pages: new Map(), userAgent: null, ending: null }
     this.live = running
     child.once('error', () => pipe.close())
     child.once('exit', () => pipe.close())
@@ -167,6 +184,23 @@ export class HostBrowser {
       }
     })
     return running
+  }
+
+  /**
+   * Where the temporary profile goes. The host's own folder is made when missing and, the first time, cleared of profiles
+   * left by a host that stopped before it could delete them; nothing else in it is touched. The system's temporary
+   * folder is shared, so it is never swept.
+   */
+  private async profileRoot(): Promise<string> {
+    const root = this.options.profileRoot
+    if (!root) return tmpdir()
+    await mkdir(root, { recursive: true, mode: 0o700 })
+    if (!this.swept) {
+      this.swept = true
+      const left = await readdir(root).catch(() => [])
+      for (const name of left) if (name.startsWith(PROFILE_PREFIX)) await rm(join(root, name), { recursive: true, force: true }).catch(() => undefined)
+    }
+    return root
   }
 
   /** A new window a page opened is closed before it shows anything, and its opener says so (as on the desktop). */
@@ -248,6 +282,98 @@ export class HostBrowserMissing extends Error {
   constructor() { super(NO_HOST_BROWSER) }
 }
 
+/** What `Emulation.setUserAgentOverride` takes: the user agent, and the client hints that go with it. */
+export interface UserAgentOverride { readonly userAgent: string; readonly userAgentMetadata?: UserAgentMetadata }
+interface UserAgentBrand { readonly brand: string; readonly version: string }
+export interface UserAgentMetadata {
+  readonly brands: readonly UserAgentBrand[]; readonly fullVersionList: readonly UserAgentBrand[]
+  readonly platform: string; readonly platformVersion: string; readonly architecture: string; readonly model: string
+  readonly mobile: boolean; readonly bitness: string; readonly wow64: boolean
+}
+/** What a page's `navigator.userAgentData` says of the browser, as read before any override. */
+export type UserAgentData = Partial<UserAgentMetadata>
+
+/** The brand a browser names itself by in its client hints, from where it is installed; Chromium names only Chromium. */
+export function browserBrand(executable: string): string | null {
+  const path = executable.toLowerCase()
+  if (/msedge|microsoft[- ]edge/u.test(path)) return 'Microsoft Edge'
+  if (path.includes('google') && path.includes('chrome')) return 'Google Chrome'
+  return null
+}
+
+/**
+ * The user agent and client hints a host's page reports: the browser's own, with `HeadlessChrome` named as the browser
+ * it is, so sign-in pages that refuse a browser running without a window let the user sign in. Nothing else changes,
+ * and nothing is added that the browser would not send with a window.
+ */
+export function headedUserAgent(userAgent: string, data: UserAgentData | null, brand: string | null): UserAgentOverride {
+  const headed = userAgent.replace(/HeadlessChrome\//gu, 'Chrome/')
+  if (!data?.brands?.length) return { userAgent: headed }
+  const named = (list: readonly UserAgentBrand[]): UserAgentBrand[] => list.flatMap(item => item.brand !== 'HeadlessChrome' ? [item]
+    : brand && !list.some(other => other.brand === brand) ? [{ brand, version: item.version }] : [])
+  return { userAgent: headed, userAgentMetadata: {
+    brands: named(data.brands), fullVersionList: named(data.fullVersionList ?? []),
+    platform: data.platform ?? '', platformVersion: data.platformVersion ?? '', architecture: data.architecture ?? '', model: data.model ?? '',
+    mobile: data.mobile ?? false, bitness: data.bitness ?? '', wow64: data.wow64 ?? false,
+  } }
+}
+
+/**
+ * Where the browser's client hints are read. Only a secure page can read them and a blank one is not, so a throwaway page
+ * goes to this loopback address and Sotto answers the request itself over DevTools: nothing reaches the network.
+ */
+const USER_AGENT_PAGE = 'http://127.0.0.1/'
+/** Reads the browser's client hints in the throwaway page, or says it has not arrived there yet. */
+const READ_USER_AGENT_DATA = `(async () => {
+  if (location.href !== ${JSON.stringify(USER_AGENT_PAGE)}) return 'not-yet'
+  const data = navigator.userAgentData
+  if (!data) return null
+  const values = await data.getHighEntropyValues(['architecture', 'bitness', 'model', 'platformVersion', 'fullVersionList', 'wow64'])
+  return { ...values, brands: data.brands, mobile: data.mobile, platform: data.platform }
+})()`
+
+/**
+ * The user agent a host's pages report, read once a browser starts, or null when it does not call itself headless or
+ * can't be read; a page then keeps the browser's own.
+ */
+async function readUserAgent(running: Running, browserContextId: string): Promise<UserAgentOverride | null> {
+  try {
+    const { userAgent } = await running.pipe.send('Browser.getVersion') as { userAgent?: string }
+    if (!userAgent?.includes('HeadlessChrome/')) return null
+    const data = await readUserAgentData(running.pipe, browserContextId).catch(() => null)
+    return headedUserAgent(userAgent, data, browserBrand(running.executable))
+  } catch { return null }
+}
+
+/** The browser's own client hints, read in a throwaway page that is closed again (`USER_AGENT_PAGE`). */
+async function readUserAgentData(pipe: DevToolsPipe, browserContextId: string): Promise<UserAgentData | null> {
+  const { targetId } = await pipe.send('Target.createTarget', { url: 'about:blank', browserContextId }) as { targetId: string }
+  try {
+    const { sessionId } = await pipe.send('Target.attachToTarget', { targetId, flatten: true }) as { sessionId: string }
+    // Every request the page makes is answered here, empty, before it is sent.
+    const stop = pipe.on((method, params, session) => {
+      if (session !== sessionId || method !== 'Fetch.requestPaused') return
+      void pipe.send('Fetch.fulfillRequest', { requestId: params.requestId, responseCode: 200, responseHeaders: [{ name: 'Content-Type', value: 'text/html' }], body: '' }, sessionId).catch(() => undefined)
+    })
+    try {
+      await pipe.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] }, sessionId)
+      await pipe.send('Page.navigate', { url: USER_AGENT_PAGE }, sessionId)
+      for (let attempt = 0; attempt < 20; attempt++) {
+        const read = await pipe.send('Runtime.evaluate', { expression: READ_USER_AGENT_DATA, awaitPromise: true, returnByValue: true }, sessionId) as { result?: { value?: UserAgentData | 'not-yet' | null } }
+        const value = read.result?.value
+        if (value !== 'not-yet') return value ?? null
+        await new Promise(resolve => setTimeout(resolve, 50))
+      }
+      return null
+    } finally { stop() }
+  } finally {
+    await pipe.send('Target.closeTarget', { targetId }).catch(() => undefined)
+  }
+}
+
+/** Chromium's bits for the buttons held during a mouse event: left 1, right 2, middle 4. */
+const BUTTON_BITS = { none: 0, left: 1, right: 2, middle: 4 } as const
+
 type FrameSubscription = { readonly size: { readonly width: number; readonly height: number }; readonly deliver: (frame: HostPageFrame) => void }
 
 /**
@@ -262,6 +388,8 @@ export class HostBrowserPage {
   private readonly sessionListeners = new Set<PageEventListener>()
   private readonly subscriptions = new Set<FrameSubscription>()
   private screencast: { width: number; height: number } | null = null
+  /** The buttons the user holds on this page now (`BUTTON_BITS`), so a press, a drag and a release say so as a mouse would. */
+  private held = 0
   private mainFrame: string | null = null
   private ended = false
   /** Counts navigations, so a late answer about an earlier one can't mark this one failed. */
@@ -295,7 +423,9 @@ export class HostBrowserPage {
   }
 
   /** @internal Called once by the browser after the session is attached. */
-  async setUp(size: { width: number; height: number }): Promise<void> {
+  async setUp(size: { width: number; height: number }, userAgent: UserAgentOverride | null = null): Promise<void> {
+    // Before anything loads, so every request and script sees the same browser.
+    if (userAgent) await this.send('Emulation.setUserAgentOverride', { ...userAgent }).catch(() => undefined)
     await this.send('Page.enable')
     const tree = await this.send('Page.getFrameTree') as { frameTree?: { frame?: { id?: string } } }
     this.mainFrame = tree.frameTree?.frame?.id ?? null
@@ -365,7 +495,10 @@ export class HostBrowserPage {
     if (event.type === 'wheel') { await this.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: event.x, y: event.y, deltaX: event.deltaX, deltaY: event.deltaY, modifiers: event.modifiers }); return }
     if (event.type === 'mouse') {
       const type = event.action === 'move' ? 'mouseMoved' : event.action === 'down' ? 'mousePressed' : 'mouseReleased'
-      await this.send('Input.dispatchMouseEvent', { type, x: event.x, y: event.y, button: event.button, clickCount: event.clickCount, modifiers: event.modifiers })
+      // A press holds its button and a release lets it go; a move names the button it drags with, or none held.
+      const bit = BUTTON_BITS[event.button]
+      this.held = event.action === 'down' ? this.held | bit : event.action === 'up' ? this.held & ~bit : bit ? this.held | bit : 0
+      await this.send('Input.dispatchMouseEvent', { type, x: event.x, y: event.y, button: event.button, buttons: this.held, clickCount: event.clickCount, modifiers: event.modifiers })
       return
     }
     const type = event.action === 'up' ? 'keyUp' : event.text ? 'keyDown' : 'rawKeyDown'

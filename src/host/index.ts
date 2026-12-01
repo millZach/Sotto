@@ -279,6 +279,8 @@ async function startHostRuntime(options: HeadlessHostOptions) {
       ...(pluginElevenLabsSounds ? { pluginElevenLabsSounds } : {}),
       ...(plugins ? { pluginGitHubSignIn: plugins.gitHubSignIn } : {}),
       ...owlFeatures['paired-host-browser'] && owlFeatures['quiet-browser'] ? { browserTools: resolveBinding => (browser = hostBrowserTools({ resolveBinding, withoutAsking: startup.browserWithoutAsking,
+        // The browser's temporary profile lives in the host's own folder, not `/tmp`, which can be full or over quota.
+        profileRoot: join(directory, 'browser-profiles'),
         ...browserFiles ? { parity: true, browserFiles } : {},
         saveWithoutAsking: async value => { await repositories.settings.update({ browserWithoutAsking: value }) } })).tools } : {},
       keepsWorktree: keptWhileOff ?? ((threadId: string) => heldMoves === undefined || heldMoves !== null && heldMoves.keepsWorktree(threadId)),
