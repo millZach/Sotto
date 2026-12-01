@@ -320,18 +320,35 @@ function withKept(machine: string, items: readonly UpdateAllItem[], pass: Update
 }
 const clientMachine = (item: UpdateAllItem): string => item.machine.kind === 'host' ? item.machine.id : 'local'
 
+/** The `clientHosts` entry for a saved remote host, if any. */
+function hostClientEntry(host: HostStatus, sources: UpdateAllSources): AgentClientHost | undefined {
+  return host.hostId && host.hostId !== sources.localHostId
+    ? sources.clientHosts.find(item => item.hostId === host.hostId)
+    : undefined
+}
+/** Whether a saved host is transiently reconnecting while its threads stay held on screen. */
+function hostReconnecting(host: HostStatus, client: AgentClientHost | undefined): boolean {
+  return client?.reconnecting === true || host.phase === 'connecting' && host.reconnecting === true
+}
 /** A connected host's client updates, which reach the window on its `clientHosts` entry (#480). */
 function hostClientUpdates(host: HostStatus, sources: UpdateAllSources): readonly ProviderClientUpdate[] {
-  const client = host.hostId && host.hostId !== sources.localHostId ? sources.clientHosts.find(item => item.hostId === host.hostId) : undefined
+  const client = hostClientEntry(host, sources)
   return client?.connected ? client.clientUpdates ?? [] : []
 }
 function hostClients(host: HostStatus, sources: UpdateAllSources, pass: UpdateAllPass | null): UpdateAllItem[] {
   const machine = { kind: 'host', id: host.id, name: host.name } as const
-  const updates = hostClientUpdates(host, sources)
+  const client = hostClientEntry(host, sources)
+  const reachable = client?.connected === true
   // A step seen in the host's line that the host does not report now stays listed, so the press is not read as over.
   // While the host is out of reach it waits to hear from it. A connected host says everything it still has in its
   // first shell, so one that leaves the client out lost its line, as a restarted host without results or checks does.
-  const reachable = sources.clientHosts.some(item => item.hostId === host.hostId && item.connected)
+  // While a host is transiently reconnecting, non-seen client updates from its last shell stay listed so brief
+  // reconnects do not drop paired-host rows from the Updates card; seen steps still wait to hear from the host.
+  const updates = reachable
+    ? client.clientUpdates ?? []
+    : hostReconnecting(host, client)
+      ? (client?.clientUpdates ?? []).filter(update => !pass?.seen?.has(clientKey(host.id, update.id)))
+      : []
   const hostName = host.name
   const unheard = [...pass?.seen?.values() ?? []].filter(item => clientMachine(item) === host.id && !pass?.kept?.has(item.key) && !updates.some(update => clientKey(host.id, update.id) === item.key))
     .map(item => reachable

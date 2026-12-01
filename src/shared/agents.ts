@@ -997,7 +997,10 @@ export const clientUpdateRunSchema = z.object({ total: z.number().int().min(1).m
   line: z.array(providerIdSchema).max(8).optional() })
 export type ClientUpdateRun = z.infer<typeof clientUpdateRunSchema>
 /** One connected host's catalog, as the desktop keeps it apart from the others when it combines threads. */
-export const agentClientHostSchema = z.object({ hostId: z.uuid(), connected: z.boolean(), models: z.array(agentModelSchema),
+export const agentClientHostSchema = z.object({ hostId: z.uuid(), connected: z.boolean(),
+  /** True while the host's connection dropped and Sotto holds its threads on screen while reconnecting. */
+  reconnecting: z.literal(true).optional(),
+  models: z.array(agentModelSchema),
   capabilities: agentCapabilitiesSchema, providers: z.array(agentProviderStatusSchema).optional(),
   /** The host's client updates and its update line, sent only from a host that offers `client-updates` (ADR-0042). */
   clientUpdates: z.array(providerClientUpdateSchema).max(PROVIDER_COUNT).optional(), clientUpdateRun: clientUpdateRunSchema.optional(),

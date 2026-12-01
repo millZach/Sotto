@@ -1184,6 +1184,7 @@ export class DesktopHostRouter {
         // a copy here would put every model on the wire twice with each publish.
         clientHosts: entries.map(({ connection, original, state }) => ({ hostId: connection.hostId,
           connected: connection.available?.() !== false && original.host.connected,
+          ...(connection.available?.() === false && this.reconnecting.has(connection.hostId) ? { reconnecting: true as const } : {}),
           models: state.host.models, capabilities: original.host.capabilities,
           ...(original.host.providers ? { providers: this.namedProviders(connection, original.host.providers) } : {}),
           ...((connection.kind === 'local' || connection.offersClientUpdates?.()) && original.clientUpdates ? { clientUpdates: original.clientUpdates } : {}),

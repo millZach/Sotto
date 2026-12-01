@@ -35,6 +35,10 @@ export interface HostUpdateHosts {
   candidates(): readonly HostUpdateCandidate[]
   /** Whether a saved host ID is still saved. When absent, forgotten hosts are cleared through `forget()`. */
   saved?(id: string): boolean
+  /** Whether a saved host is actively reconnecting with its threads held on screen, so its update offer stays listed. */
+  reconnecting?(id: string): boolean
+  /** Waits briefly for a reconnecting host to finish reconnecting before starting its update. */
+  waitWhileReconnecting?(id: string): Promise<boolean>
   /** One operation of the update, over the host's SSH connection. */
   run(id: string, operation: SshHostUpdateOperation, options?: SshHostUpdateOptions): Promise<SshHostUpdateResult>
   /**
@@ -306,6 +310,9 @@ export class HostUpdates {
   }
 
   async command(id: string, action: HostUpdateAction): Promise<void> {
+    if (action === 'update' && this.options.hosts.reconnecting?.(id) && this.options.hosts.waitWhileReconnecting) {
+      await this.options.hosts.waitWhileReconnecting(id)
+    }
     const entry = this.entries.get(id)
     if (!entry) throw new Error(t`This host no longer needs an update. Nothing was changed.`)
     delete entry.error
@@ -707,10 +714,13 @@ export class HostUpdates {
       }
     }
     const isSaved = this.options.hosts.saved
+    const isReconnecting = this.options.hosts.reconnecting
     for (const [id, entry] of this.entries) {
       if (seen.has(id)) continue
       if (isSaved && !isSaved(id)) { this.dropEntry(id, entry); continue }
       if ((entry.phase === 'failed' || entry.phase === 'done') && upToDateHostIds.has(entry.hostId)) { this.dropEntry(id, entry); continue }
+      // A host transiently reconnecting keeps its threads on screen and keeps its offered/waiting update until it reconnects or drops out.
+      if (isReconnecting?.(id)) continue
       if (entry.phase === 'needs' || entry.phase === 'confirm' || entry.phase === 'waiting' || entry.held) { entry.run?.abort(); this.entries.delete(id) }
     }
     if (isSaved) {

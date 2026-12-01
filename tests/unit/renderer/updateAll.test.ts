@@ -421,3 +421,54 @@ describe('clients found behind while a press is under way (ADR-0077, October 21 
     expect(further.items[0]).toMatchObject({ key, state: 'done' })
   })
 })
+
+describe('a paired host briefly reconnecting', () => {
+  const antigravity = (patch: Partial<ProviderClientUpdate> = {}) =>
+    client({ id: 'antigravity', installed: '1.5.20', published: '1.5.21', behind: true, canInstall: true, state: 'idle', ...patch })
+  const reconnectingForge = { ...forge, phase: 'connecting', reconnecting: true } as unknown as HostStatus
+
+  it('keeps paired-host client and host update rows visible while the host is reconnecting, and hides them when genuinely disconnected', () => {
+    const app = status({ phase: 'available', version: '0.1.37-owl.20261013.1', problem: null })
+    const local = [antigravity()]
+    const forgeUpdate = hostUpdate({ working: 1 })
+    const reconnectingClient: AgentClientHost = { ...forgeClients([antigravity()]), connected: false, reconnecting: true }
+
+    const whileReconnecting = updateAllView(sources({
+      app, local, hosts: [reconnectingForge], clientHosts: [reconnectingClient], hostUpdates: [forgeUpdate],
+    }), null)
+    expect(whileReconnecting.items.map(item => [item.key, item.state])).toEqual([
+      ['sotto', 'offered'],
+      [clientKey('local', 'antigravity'), 'offered'],
+      [clientKey(FORGE, 'antigravity'), 'offered'],
+      [hostKey(FORGE), 'offered'],
+    ])
+    // Also holds when clientHost carries reconnecting: true before hostsState catches up, or vice versa.
+    const fromHostStatus = updateAllView(sources({
+      app, local, hosts: [reconnectingForge], clientHosts: [{ ...forgeClients([antigravity()]), connected: false }], hostUpdates: [forgeUpdate],
+    }), null)
+    expect(fromHostStatus.items.map(item => item.key)).toContain(clientKey(FORGE, 'antigravity'))
+
+    // Genuinely disconnected (neither connected nor reconnecting): paired-host client rows are omitted.
+    const disconnectedForge = { ...forge, phase: 'disconnected' } as unknown as HostStatus
+    const whileDisconnected = updateAllView(sources({
+      app, local, hosts: [disconnectedForge], clientHosts: [{ ...forgeClients([antigravity()]), connected: false }], hostUpdates: [],
+    }), null)
+    expect(whileDisconnected.items.map(item => item.key)).toEqual(['sotto', clientKey('local', 'antigravity')])
+  })
+
+  it('still treats a seen client update on a reconnecting host as waiting to hear from the host, and records the drop', () => {
+    const key = clientKey(FORGE, 'codex')
+    const codex = (patch: Partial<ProviderClientUpdate> = {}) => client({ id: 'codex', installed: '0.51.0', published: '0.52.1', ranAt: 'earlier', ...patch })
+    const seenStep = updateAllView(sources({ clientHosts: [forgeClients([codex({ state: 'updating' })])] }), pass([key], { ranBefore: new Map([[key, 'earlier']]) })).items[0]!
+    const seen = pass([key], { ranBefore: new Map([[key, 'earlier']]), seen: new Map([[key, seenStep]]) })
+    const reconnectingSources = sources({
+      hosts: [reconnectingForge],
+      clientHosts: [{ ...forgeClients([codex({ state: 'updating' }), antigravity()]), connected: false, reconnecting: true }],
+    })
+    const view = updateAllView(reconnectingSources, seen)
+    expect(view.items.find(item => item.key === key)).toMatchObject({ state: 'running', detail: 'Waiting to hear from forge…' })
+    expect(view.items.find(item => item.key === clientKey(FORGE, 'antigravity'))).toMatchObject({ state: 'offered' })
+    expect(newlyDropped(reconnectingSources, seen)).toEqual([key])
+    expect(newlyInLine(reconnectingSources, pass([key]))).toEqual([])
+  })
+})

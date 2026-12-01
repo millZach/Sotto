@@ -32,6 +32,8 @@ class Hosts implements HostUpdateHosts {
   /** The version the host answers with once it has restarted; null when this computer does not reconnect. */
   after: string | null = DESKTOP
   saved?: (id: string) => boolean
+  reconnecting?: (id: string) => boolean
+  waitWhileReconnecting?: (id: string) => Promise<boolean>
   candidates(): readonly HostUpdateCandidate[] { return this.list }
   async run(_id: string, operation: SshHostUpdateOperation, options: SshHostUpdateOptions = {}): Promise<SshHostUpdateResult> {
     this.operations.push(operation)
@@ -968,6 +970,47 @@ describe('forgetting a host and stale entries', () => {
     // Old saved ID disconnects, then the same physical hostId connects up-to-date under a new saved ID.
     const NEW_ID = '44444444-4444-4444-8444-444444444444'
     hosts.list = [forge({ id: NEW_ID, hostId: HOST_ID, version: DESKTOP })]; hosts.emit()
+    expect(updates.state()).toEqual([])
+    updates.dispose()
+  })
+
+  it('keeps offered and waiting host updates across a transient reconnect, waits on Update, and clears once permanently disconnected', async () => {
+    let reconnecting = false
+    const wait = deferred<boolean>()
+    const hosts = new Hosts(), threads = new Threads()
+    hosts.saved = () => true
+    hosts.reconnecting = (id: string) => id === ID && reconnecting
+    hosts.waitWhileReconnecting = async (id: string) => {
+      if (id !== ID || !reconnecting) return hosts.list.some(item => item.id === id)
+      return wait.promise
+    }
+    const updates = new HostUpdates({ hosts, threads, version: DESKTOP, releasesUrl: 'https://releases.example/download' })
+    threads.set(['thread-1'])
+    expect(updates.state()).toMatchObject([{ id: ID, phase: 'needs', working: 1 }])
+
+    // Connection drops transiently: candidates() empties, but reconnecting() is true so the offered row stays listed.
+    reconnecting = true
+    hosts.list = []; hosts.emit()
+    expect(updates.state()).toMatchObject([{ id: ID, phase: 'needs', working: 1 }])
+
+    // Pressing Update during the brief reconnect waits for the host to return and then proceeds instead of failing immediately.
+    const updatePress = updates.command(ID, 'update')
+    reconnecting = false
+    hosts.list = [forge()]; hosts.emit()
+    wait.resolve(true)
+    await updatePress
+    expect(updates.state()).toMatchObject([{ id: ID, phase: 'confirm', working: 1 }])
+
+    // Another transient drop while waiting for working threads preserves the waiting update until reconnect.
+    await updates.command(ID, 'when-idle')
+    expect(updates.state()).toMatchObject([{ id: ID, phase: 'waiting', working: 1 }])
+    reconnecting = true
+    hosts.list = []; hosts.emit()
+    expect(updates.state()).toMatchObject([{ id: ID, phase: 'waiting', working: 1 }])
+
+    // Permanent disconnect (no longer reconnecting) clears the waiting entry.
+    reconnecting = false
+    hosts.emit()
     expect(updates.state()).toEqual([])
     updates.dispose()
   })
