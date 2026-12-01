@@ -120,7 +120,7 @@ const TOO_LARGE: Record<Oversize, string> = {
   list: 'The thread list on this host is too large to send to this device. Nothing on the host was lost, and this device keeps the last list it received.',
 }
 /** A thread's tool reads (ADR-0025, October 5 amendment), whose answer too large to send gets the tool sentence. A file preview and a comparison also take the one-at-a-time guard below. */
-const TOOL_READS = new Set<HostRequest['op']>(['thread-files', 'thread-file-preview', 'thread-file-link', 'thread-linked-file', 'thread-changes', 'thread-changes-review', 'subagent-page', 'subagent-assignments'])
+const TOOL_READS = new Set<HostRequest['op']>(['thread-files', 'thread-file-preview', 'thread-file-link', 'thread-linked-file', 'thread-changes', 'thread-changes-review', 'subagent-page', 'subagent-assignments', 'antigravity-swarm-read', 'antigravity-swarm-image'])
 /** A refusal the client reads: its code, and a sentence, which is the code's own unless the refusal says more. */
 /** `reason` rides along on a pull request read's refusal only (#1290), so the client can say what to do next. */
 class Refusal extends Error { constructor(readonly code: HostErrorCode, message = errors[code], readonly reason?: GitPullRequestReadFailure) { super(message) } }
@@ -543,6 +543,8 @@ export async function startSocketServer(options: SocketServerOptions) {
     // Parent-to-parent coordination views & cross-machine relay (ADR-0216 Slice 3; Owl only, recorded desktops only).
     && (feature !== 'thread-coordination-views' || service.supportsCoordinationViews === true && service.coordinationViews !== undefined && desktopRecords)
     && (feature !== 'thread-coordination-relay' || options.coordinationRelay !== undefined && service.supportsCoordinationViews === true && desktopRecords)
+    // Antigravity native `/swarm` board reads (ADR-0223; Owl only, recorded desktops only).
+    && (feature !== 'antigravity-swarm-board' || service.supportsAntigravitySwarmBoard === true && service.antigravitySwarmRead !== undefined && desktopRecords)
     // Continuing agents and forking (#1028) only where the host's Owl answer turns them on.
     && (feature !== 'thread-starts' || service.supportsThreadStarts === true && service.startHandover !== undefined)
     // The message scrubber's prompts above a pane's window (ADR-0109) are for a desktop; the desktop's own phone listener serves none.
@@ -621,7 +623,7 @@ export async function startSocketServer(options: SocketServerOptions) {
     // The account a host's gh is signed in to is its owner's own detail: told only to a recorded desktop.
     .filter(feature => feature !== 'plugin-github-sign-in' || options.watcherDesktops?.has(peer.client.clientId) === true)
     // Desktop defaults come only from a client the launch script recorded as a desktop (#1310).
-    .filter(feature => feature !== 'host-delegation' && feature !== 'every-agent-picture' && feature !== 'delegation-views' && feature !== 'delegation-relay' && feature !== 'delegation-relay-send' && feature !== 'delegation-remote' && feature !== 'delegation-branch-starts' && feature !== 'check-queue-views' && feature !== 'detached-runs-elsewhere' && feature !== 'thread-coordination-views' && feature !== 'thread-coordination-relay'
+    .filter(feature => feature !== 'host-delegation' && feature !== 'every-agent-picture' && feature !== 'delegation-views' && feature !== 'delegation-relay' && feature !== 'delegation-relay-send' && feature !== 'delegation-remote' && feature !== 'delegation-branch-starts' && feature !== 'check-queue-views' && feature !== 'detached-runs-elsewhere' && feature !== 'thread-coordination-views' && feature !== 'thread-coordination-relay' && feature !== 'antigravity-swarm-board'
       || options.watcherDesktops?.has(peer.client.clientId) === true)
   const watcherScopes = new WeakMap<Peer, WatcherHostRead>()
   const watcherRevisions = new WeakMap<Peer, string>()
@@ -2292,6 +2294,14 @@ export async function startSocketServer(options: SocketServerOptions) {
       case 'subagent-assignments':
         if (!service.subagentAssignments) throw new Refusal('invalid_request')
         return toolRead(() => service.subagentAssignments!(request.request))
+      case 'antigravity-swarm-read':
+        if (!offers(peer, 'antigravity-swarm-board') || !service.antigravitySwarmRead) throw new Refusal('invalid_request')
+        if (hiddenThread(peer, request.request.threadId)) throw new Refusal('forbidden')
+        return toolRead(() => service.antigravitySwarmRead!(request.request))
+      case 'antigravity-swarm-image':
+        if (!offers(peer, 'antigravity-swarm-board') || !service.antigravitySwarmImage) throw new Refusal('invalid_request')
+        if (hiddenThread(peer, request.request.threadId)) throw new Refusal('forbidden')
+        return oneAtATime(peer, () => toolRead(() => service.antigravitySwarmImage!(request.request)))
       case 'start-handover':
         if (!offers(peer, 'thread-starts') || !service.startHandover) throw new Refusal('invalid_request')
         if (hiddenThread(peer, request.threadId)) throw new Refusal('forbidden')

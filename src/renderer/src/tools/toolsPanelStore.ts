@@ -8,6 +8,7 @@ import { FilesBrowserStore } from './filesBrowser'
 import type { LinkedFile } from './linkedFile'
 import { TerminalStore } from './terminalStore'
 import { SubagentsStore } from './subagentsStore'
+import { SwarmBoardStore } from './swarmBoardStore'
 
 /** Surfaces that actually work. Later tools append here; nothing is listed before it exists. */
 /** Pull request's word on the rail is T3's short one, the one its Git action says (Create PR, View PR); the tile is too narrow for two words. */
@@ -22,6 +23,8 @@ export const TOOL_SURFACES = [
   { id: 'changes', get label(): string { return t({ message: 'Changes', comment: 'The Tools surface that shows a thread\'s changed files.' }) } },
   { id: 'pull-request', get label(): string { return t({ message: 'PR', comment: 'Short for pull request: the Tools surface\'s word on the narrow rail.' }) } },
   { id: 'agents', get label(): string { return t({ message: 'Agents', comment: 'The subagents a provider reports for a thread.' }) } },
+  // Listed only for Antigravity threads while the antigravity-swarm-board Owl feature is on (ADR-0223).
+  { id: 'swarm', get label(): string { return t({ message: 'Swarm', comment: 'Short for Swarm board: the Tools surface showing an Antigravity thread\'s native /swarm.' }) } },
 ] as const
 export type ToolSurfaceId = typeof TOOL_SURFACES[number]['id']
 
@@ -61,6 +64,7 @@ export class ToolsPanelStore {
   readonly terminals = new TerminalStore()
   readonly browser = new BrowserStore()
   readonly subagents = new SubagentsStore()
+  readonly swarm = new SwarmBoardStore()
   private chrome: ToolsPanelChrome = { open: false, surface: 'files', pinnedThreadId: null, width: TOOLS_PANEL_DEFAULT_WIDTH, resized: false, expanded: false }
   private readonly listeners = new Set<() => void>()
   private focusReturnUntil = 0
@@ -164,6 +168,12 @@ export class ToolsPanelStore {
   showPhone(threadId: string): void {
     const pinned = this.chrome.pinnedThreadId
     this.update({ open: true, surface: 'iphone', ...(pinned !== null && pinned !== threadId ? { pinnedThreadId: threadId } : {}) })
+  }
+
+  /** Opens Tools › Swarm for an Antigravity thread (ADR-0223). */
+  showSwarm(threadId: string): void {
+    const pinned = this.chrome.pinnedThreadId
+    this.update({ open: true, surface: 'swarm', ...(pinned !== null && pinned !== threadId ? { pinnedThreadId: threadId } : {}) })
   }
 
   /**

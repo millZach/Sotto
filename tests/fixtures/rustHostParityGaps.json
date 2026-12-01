@@ -3,6 +3,7 @@
     "desktop": {
       "missing": [
         "agents-view",
+        "antigravity-swarm-board",
         "browser",
         "check-queue-views",
         "delegation-branch-starts",
@@ -55,6 +56,14 @@
   },
   "commands": {},
   "operations": {
+    "antigravity-swarm-image": {
+      "node": "ok",
+      "rust": "invalid_request"
+    },
+    "antigravity-swarm-read": {
+      "node": "ok",
+      "rust": "invalid_request"
+    },
     "coordination-reply": {
       "node": "ok",
       "rust": "invalid_request"

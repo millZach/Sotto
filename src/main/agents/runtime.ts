@@ -28,6 +28,8 @@ import { subagentRoleTable } from '../../shared/workerRoles'
 import { GrokAcpHost } from './grok'
 import { DevinAcpHost } from './devin'
 import { AntigravityAcpHost } from './antigravity'
+import { readAntigravitySwarmBoard, readAntigravitySwarmImage } from './antigravitySwarm'
+import { emptyAntigravitySwarmBoard } from '../../shared/antigravitySwarm'
 import { describeAntigravityProgress, managedAntigravityExecutable, removeDownloadedAntigravity } from './antigravityInstall'
 import { withAntigravityBinaryPath } from './antigravityLookup'
 import { antigravityUserMcpConfig } from './antigravityUserServers'
@@ -152,6 +154,8 @@ export interface AgentRuntimeOptions {
   delegationEnabled?: boolean
   /** The Owl list's answer for parent-to-parent thread coordination (ADR-0216), read once by the process owner. Absent fails closed. */
   parentCoordinationEnabled?: boolean
+  /** The Owl list's answer for Antigravity native `/swarm` board reads (ADR-0223), read once by the process owner. Absent fails closed. */
+  antigravitySwarmBoardEnabled?: boolean
   /** The Owl list's answer for worker roles (#1041), read once by the process owner. Absent fails closed. */
   workerRolesEnabled?: boolean
   workerSwarmsEnabled?: boolean
@@ -779,9 +783,38 @@ export async function createAgentRuntime(options: AgentRuntimeOptions) {
     ...merged && github ? { pullRequestMerged: (repositoryRoot: string, branch: string) => merged(repositoryRoot, branch, github) } : {},
     ...pullRequestState && github ? { pullRequestState: (url: string) => pullRequestState(url, github) } : {},
     ...openPullRequests && github ? { openPullRequestBranches: (repositoryRoot: string) => openPullRequests(repositoryRoot, github) } : {} })
+  // Antigravity native `/swarm` board reader (ADR-0223): read-only access to Sotto's own Antigravity app-data folder
+  // plus live ACP fallback, gated by `antigravity-swarm-board` and never running on the update path.
+  const antigravitySwarmSession = async (threadId: string) => {
+    const binding = threadRegistry?.byThread(threadId)
+    if (!binding || binding.provider !== 'antigravity') return undefined
+    const provider = providers.antigravity as { swarmSessionInfo?(id: string): Promise<{ readonly appData: string; readonly conversationId?: string | undefined } | undefined> } | undefined
+    return provider?.swarmSessionInfo ? provider.swarmSessionInfo(binding.sessionId) : undefined
+  }
+  const antigravitySwarm = options.antigravitySwarmBoardEnabled === true ? {
+    read: async (request: { threadId: string }) => {
+      const binding = threadRegistry?.byThread(request.threadId)
+      if (!binding || binding.provider !== 'antigravity') return emptyAntigravitySwarmBoard(request.threadId)
+      const session = await antigravitySwarmSession(request.threadId)
+      const detail = agentControl.threadDetail(request.threadId)
+      const threadStatus = agentControl.liveThread(request.threadId)?.status
+      return readAntigravitySwarmBoard({
+        threadId: request.threadId,
+        appData: session?.appData,
+        conversationId: session?.conversationId,
+        activities: detail?.activities,
+        threadStatus,
+      })
+    },
+    image: async (request: { threadId: string; screenshotId: string }) => {
+      const session = await antigravitySwarmSession(request.threadId)
+      if (!session?.appData || !session.conversationId) return null
+      return readAntigravitySwarmImage(session.appData, session.conversationId, request.screenshotId)
+    },
+  } : undefined
   // A paired client's Files, Changes and Agents for this host's threads (ADR-0025, October 5 amendment): reads only, over
   // the same working copies the desktop's own tools resolve. The headless host and the desktop's phone listener serve them.
-  const toolReads = threadToolReads({ resolveBinding: threadId => agentControl.filesBinding(threadId), subagents: agentHost })
+  const toolReads = threadToolReads({ resolveBinding: threadId => agentControl.filesBinding(threadId), subagents: agentHost, ...(antigravitySwarm ? { antigravitySwarm } : {}) })
   if (options.browserTools) agentHost.useBrowserTools(options.browserTools(threadId => agentControl.filesBinding(threadId)))
   // Babysitting (ADR-0061): the thread's host reads each babysat pull request every two minutes, whether or not a
   // window is in front, and hands each thread its news as a wake-up through the thread's own send path (decision 8).
@@ -983,7 +1016,7 @@ export async function createAgentRuntime(options: AgentRuntimeOptions) {
     throw error
   }
   const delegationRecord = delegation
-  const hostService = new LocalHostService({ control: agentControl, owlets: options.owletsEnabled === true, owletThreadIds: () => agentHost.owletThreadIds(), events: agentHost, tools: toolReads, babysitting: babysitter !== undefined, facts: machineFacts,
+  const hostService = new LocalHostService({ control: agentControl, owlets: options.owletsEnabled === true, owletThreadIds: () => agentHost.owletThreadIds(), events: agentHost, tools: toolReads, antigravitySwarmBoard: options.antigravitySwarmBoardEnabled === true, babysitting: babysitter !== undefined, facts: machineFacts,
     // A headless host reports the detached runs it finds that its desktops' threads may own (#2749).
     ...(detachedRuns && options.runsAs === 'headless-host' ? { detachedRuns } : {}),
     // A headless host pushes its threads' next prompts to the desktops that want them (ADR-0173).
@@ -1095,5 +1128,5 @@ export async function createAgentRuntime(options: AgentRuntimeOptions) {
   const useHostFactsAccelerator = (accelerator: Parameters<HostFactsSource['useAccelerator']>[0]): void => { facts.useAccelerator(accelerator) }
   const useToolReadsAccelerator = (accelerator: Parameters<typeof toolReads.useAccelerator>[0]): void => { toolReads.useAccelerator(accelerator) }
   const useUsageQueryAccelerator = (accelerator: Parameters<UsageService['useQueryAccelerator']>[0]): void => { usage?.useQueryAccelerator(accelerator) }
-  return { antigravityAccount, agentHost, agentControl, threadRegistry, turns, hostService, heldSessions, usage, shortTextWriter, nextPrompts, worktreeCleanup, babysitter, mainCheckout, watcher, watcherTools, delegation, threadCoordination, dynamicRecord, delegationRelay, delegationRemote, continuation, threadMoves, workerRoles, opencodeSignIn, ownServersOpenCode, ownServersDeepSeek, ownServersHermes, cursorSignIn, providerSignIn, hermesAccountChanged, connectedHermes, branchMoves, branchBundles, checks, workerAdmission, detachedRuns, useHostFactsAccelerator, useToolReadsAccelerator, useUsageQueryAccelerator, prepareForShutdown, close }
+  return { antigravityAccount, antigravitySwarm, agentHost, agentControl, threadRegistry, turns, hostService, heldSessions, usage, shortTextWriter, nextPrompts, worktreeCleanup, babysitter, mainCheckout, watcher, watcherTools, delegation, threadCoordination, dynamicRecord, delegationRelay, delegationRemote, continuation, threadMoves, workerRoles, opencodeSignIn, ownServersOpenCode, ownServersDeepSeek, ownServersHermes, cursorSignIn, providerSignIn, hermesAccountChanged, connectedHermes, branchMoves, branchBundles, checks, workerAdmission, detachedRuns, useHostFactsAccelerator, useToolReadsAccelerator, useUsageQueryAccelerator, prepareForShutdown, close }
 }

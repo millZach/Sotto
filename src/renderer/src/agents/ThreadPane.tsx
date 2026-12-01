@@ -54,6 +54,7 @@ import { WatchHeaderToggle, WatchToast } from '../watcher/WatchControls'
 import { prefersReducedMotion } from '../state/reducedMotion'
 import { DelegatedBy, DelegationComposerNote } from './DelegatedWork'
 import { PeerCoordinationHeaderBadge } from './PeerCoordination'
+import { SwarmHeaderBadge } from '../tools/SwarmHeaderBadge'
 import { useDelegationsEnabled } from './delegations'
 import { openDelegatedThread } from '../tools/delegatedRoster'
 import { delegatedThreadsBelow } from '../../../shared/delegation'
@@ -544,6 +545,8 @@ export function ThreadPane({ row, state, command, store, focused, promptId, erro
         {terminal && !thread.remoteHost ? <PaneCouncilToggle threadId={thread.id} /> : null}
         {/* Active/queued peer parent-thread coordination indicator (ADR-0216, Slices 2 & 3; Owl only). */}
         {tools && thread.delegatedBy === undefined && thread.owlet === undefined ? <PeerCoordinationHeaderBadge threadId={thread.id} /> : null}
+        {/* Antigravity native `/swarm` header badge (ADR-0223; Owl only). */}
+        {tools && thread.providerId === 'antigravity' ? <SwarmHeaderBadge thread={{ id: thread.id, providerId: thread.providerId, status: thread.status, lastTurn: thread.lastTurn, activityCount: thread.activities?.length ?? 0 }} /> : null}
         {tools ? <ToolsToggle threadId={thread.id} focused={focused} state={state} /> : null}
         {terminal ? <PaneTerminalToggle threadId={thread.id} /> : tools && thread.remoteHost ? <PaneTerminalOnHost host={threadMachineName(state, thread)} /> : null}
         {actions}

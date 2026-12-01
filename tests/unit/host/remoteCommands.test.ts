@@ -215,6 +215,9 @@ describe('remote command allow-list', () => {
       // A delegation on this host for a thread on another machine, asked by a recorded desktop on a listener that offers
       // delegation-remote (#1316 part 2): admitted by the host's own delegation under its own rules, never a grant.
       'delegation-remote-ask',
+      // Antigravity native `/swarm` board and safe timeline screenshots for a recorded desktop's window (ADR-0223;
+      // Owl only, antigravity-swarm-board): read-only, opaque screenshot IDs, never a path and never a grant.
+      'antigravity-swarm-read', 'antigravity-swarm-image',
       // Parent-to-parent coordination views and on-demand reply reads for a recorded desktop's window (ADR-0216 Slice 3;
       // Owl only, thread-coordination-views): read-only, never a grant.
       'coordination-views', 'coordination-reply',

@@ -440,6 +440,8 @@ export interface SottoBridge {
   readonly cursor?: import('./cursorSignIn').CursorSignInBridge
   /** Antigravity's Gemini Enterprise sign-in and Sign out on this computer (ADR-0212). */
   readonly antigravity?: import('./antigravityAccount').AntigravityAccountBridge
+  /** Antigravity native `/swarm` board reads (ADR-0223), present only while `antigravity-swarm-board` is on. */
+  readonly antigravitySwarm?: import('./antigravitySwarm').AntigravitySwarmBridge
   /** The user's own model servers (ADR-0124), present only while the `own-model-servers` Owl feature is on and OpenCode runs on this computer. */
   readonly ownServers?: import('./ownModelServers').OwnServersBridge
   /** Measuring the user's own server for AI cleanup (ADR-0136), present only while its Owl feature runs. */

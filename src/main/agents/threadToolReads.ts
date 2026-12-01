@@ -1,6 +1,7 @@
 import type { FileLinkPreview, FileLinkRequest, FileListing, FileListRequest, FilePreview, FileRequest, FilesResult, LinkedFile, LinkedFileRequest } from '../../shared/files'
 import type { GitChangeListing, GitReview, GitReviewRequest } from '../../shared/gitChanges'
 import type { SubagentAssignmentsPage, SubagentAssignmentsRequest, SubagentPage, SubagentPageRequest } from '../../shared/subagents'
+import { emptyAntigravitySwarmBoard, type AntigravitySwarmBoard, type AntigravitySwarmImage, type AntigravitySwarmImageRequest, type AntigravitySwarmReadRequest } from '../../shared/antigravitySwarm'
 import type { ToolListRequest, ToolsResult } from '../../shared/tools'
 import { FilesService, type FilesAccelerator, type FilesBinding } from '../files/service'
 import { GitChangesService, type GitChangesAccelerator } from '../tools/gitChanges'
@@ -28,6 +29,10 @@ export interface HostThreadToolReads {
   gitReview(request: GitReviewRequest): Promise<ToolsResult<GitReview>>
   subagentPage(request: SubagentPageRequest): Promise<SubagentPage>
   subagentAssignments(request: SubagentAssignmentsRequest): Promise<SubagentAssignmentsPage>
+  /** Antigravity native `/swarm` board read (ADR-0223). */
+  antigravitySwarmRead?(request: AntigravitySwarmReadRequest): Promise<AntigravitySwarmBoard>
+  /** Safe Antigravity swarm timeline screenshot read (ADR-0223). */
+  antigravitySwarmImage?(request: AntigravitySwarmImageRequest): Promise<AntigravitySwarmImage>
 }
 
 /** Copy path and reveal act on the machine the window is on, so a host's own reads never do either. */
@@ -37,7 +42,14 @@ const notHere = (): never => { throw new Error('This read does not copy or open 
  * The runtime's own Files and Changes services, bound to its threads' working copies through the same resolver the
  * desktop's use. They carry no checkpoints, no watch and no clipboard: those stay with the window on this computer.
  */
-export function threadToolReads(options: { resolveBinding(threadId: string): FilesBinding | null; subagents: Pick<WorkspaceHost, 'subagentPage' | 'subagentAssignments'> }): HostThreadToolReads & { useAccelerator(accelerator: ThreadToolReadsAccelerator | undefined): void; dispose(): void } {
+export function threadToolReads(options: {
+  resolveBinding(threadId: string): FilesBinding | null
+  subagents: Pick<WorkspaceHost, 'subagentPage' | 'subagentAssignments'>
+  antigravitySwarm?: {
+    read(request: AntigravitySwarmReadRequest): Promise<AntigravitySwarmBoard>
+    image(request: AntigravitySwarmImageRequest): Promise<AntigravitySwarmImage>
+  } | undefined
+}): HostThreadToolReads & { useAccelerator(accelerator: ThreadToolReadsAccelerator | undefined): void; dispose(): void } {
   const files = new FilesService({ resolveBinding: options.resolveBinding, copyPath: notHere, reveal: notHere })
   const git = new GitChangesService({ files, copyPath: notHere, reveal: notHere, emit: () => undefined })
   return {
@@ -49,6 +61,8 @@ export function threadToolReads(options: { resolveBinding(threadId: string): Fil
     gitReview: request => git.review(request),
     subagentPage: request => options.subagents.subagentPage(request),
     subagentAssignments: request => options.subagents.subagentAssignments(request),
+    antigravitySwarmRead: request => options.antigravitySwarm ? options.antigravitySwarm.read(request) : Promise.resolve(emptyAntigravitySwarmBoard(request.threadId)),
+    antigravitySwarmImage: request => options.antigravitySwarm ? options.antigravitySwarm.image(request) : Promise.resolve(null),
     useAccelerator: accelerator => {
       files.useAccelerator(accelerator?.files)
       git.useAccelerator(accelerator?.gitChanges)

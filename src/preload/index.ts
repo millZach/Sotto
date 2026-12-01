@@ -51,6 +51,8 @@ import {
 import { LOCAL_PROVIDER_SIGN_IN, localSignInRequestSchema, type LocalProviderSignInBridge } from '../shared/localProviderSignIn'
 import { ANTIGRAVITY_CANCEL_INSTALL, ANTIGRAVITY_ENTERPRISE_SIGN_IN, ANTIGRAVITY_INSTALL, ANTIGRAVITY_INSTALL_PROGRESS, ANTIGRAVITY_REMOVE_DOWNLOADED, ANTIGRAVITY_SIGN_OUT,
   antigravityAccountDoneSchema, antigravityInstallProgressSchema, type AntigravityAccountBridge } from '../shared/antigravityAccount'
+import { ANTIGRAVITY_SWARM_IMAGE, ANTIGRAVITY_SWARM_READ, ANTIGRAVITY_SWARM_RENDERER_ARGUMENT, antigravitySwarmBoardSchema, antigravitySwarmImageRequestSchema,
+  antigravitySwarmImageSchema, antigravitySwarmReadRequestSchema, type AntigravitySwarmBridge } from '../shared/antigravitySwarm'
 import { CURSOR_RENDERER_ARGUMENT, CURSOR_SIGN_IN_CANCEL, CURSOR_SIGN_IN_READ, CURSOR_SIGN_IN_REOPEN, CURSOR_SIGN_IN_START, CURSOR_SIGN_OUT, cursorSignInDoneSchema,
   cursorSignInRequestSchema, cursorSignInStartSchema, cursorSignInViewSchema, type CursorSignInBridge } from '../shared/cursorSignIn'
 import {
@@ -527,6 +529,8 @@ export function createSottoBridge(
   scheduledTasksEnabled = false,
   /** Secret requests' card (ADR-0219): only while the `secret-requests` Owl feature is on and this computer runs threads. */
   secretRequestsEnabled = false,
+  /** Antigravity native `/swarm` board (ADR-0223): only while the `antigravity-swarm-board` Owl feature is on. */
+  antigravitySwarmBoardEnabled = false,
 ): SottoBridge {
   const onDictationCommand = createBufferedSubscription(
     renderer,
@@ -605,6 +609,11 @@ export function createSottoBridge(
       read: async request => invokeParsed(renderer, COORDINATION_READ, coordinationReadSchema, coordinationReadRequestSchema.parse(request)),
       reply: async request => invokeParsed(renderer, COORDINATION_REPLY_READ, coordinationReplySchema, coordinationReplyRequestSchema.parse(request)),
       onChanged: listener => subscribe(renderer, COORDINATION_CHANGED, coordinationChangedSchema, listener),
+    }) } : {}),
+    // Antigravity native `/swarm` board (ADR-0223): only while its Owl feature is on, so stable's window has no bridge.
+    ...(antigravitySwarmBoardEnabled ? { antigravitySwarm: Object.freeze<AntigravitySwarmBridge>({
+      read: async request => invokeParsed(renderer, ANTIGRAVITY_SWARM_READ, antigravitySwarmBoardSchema, antigravitySwarmReadRequestSchema.parse(request)),
+      image: async request => invokeParsed(renderer, ANTIGRAVITY_SWARM_IMAGE, antigravitySwarmImageSchema, antigravitySwarmImageRequestSchema.parse(request)),
     }) } : {}),
     // A secret request's values go to main once, on their own channel, and nothing returned carries one (ADR-0219).
     ...(secretRequestsEnabled ? { secretRequests: Object.freeze<SecretRequestsBridge>({
@@ -1103,7 +1112,8 @@ export function exposeRendererBridge(
       parseGlassWindowArguments(arguments_), arguments_.includes(COUNCIL_RENDERER_ARGUMENT), arguments_.includes(POPUP_RENDERER_ARGUMENT), arguments_.includes(DICTATION_TIMING_ARGUMENT),
       arguments_.includes(DYNAMIC_THREADS_RENDERER_ARGUMENT), arguments_.includes(COORDINATION_RENDERER_ARGUMENT), arguments_.includes(MODS_RENDERER_ARGUMENT),
       arguments_.includes(SCHEDULED_TASKS_RENDERER_ARGUMENT),
-      arguments_.includes(SECRET_REQUESTS_RENDERER_ARGUMENT)))
+      arguments_.includes(SECRET_REQUESTS_RENDERER_ARGUMENT),
+      arguments_.includes(ANTIGRAVITY_SWARM_RENDERER_ARGUMENT)))
     return true
   }
   if (rendererRole === 'popup') {
