@@ -15856,6 +15856,10 @@ mod tests {
     async fn a_thread_that_shows_another_mode_than_its_session_runs_in_takes_that_one_alone() {
         let dir = tempdir().unwrap();
         let mut coord = full_access_codex_thread(dir.path()).await;
+        for (mode, taken) in [("full-access", true), ("approval-required", false)] {
+            let shell = codex_command(&coord, true, json!({ "type": "configure-thread", "threadId": CODEX_THREAD, "runtimeMode": mode, "reasoningEffort": "high" })).await;
+            assert_eq!((shell["error"].is_null(), &shell["host"]["threads"][0]["runtimeMode"]), (taken, &json!("full-access")), "{mode}: {}", shell["error"]);
+        }
         for (record, shown) in [("approval-required", "full-access"), ("full-access", "approval-required")] {
             coord.shutdown().await;
             let path = dir.path().join("codex-threads.json");

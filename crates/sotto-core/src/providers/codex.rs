@@ -1460,11 +1460,12 @@ impl ProviderAdapter for CodexAdapter {
 
     fn session_mode(&self, thread_id: &str, started: bool, saved: Option<&str>) -> SessionMode {
         let records = self.shared.records.lock().unwrap();
-        let record = records.get(thread_id);
-        if !started && record.is_none() {
-            return SessionMode::NoSession;
+        match records.get(thread_id) {
+            Some(record) => SessionMode::Keeps { runs_in: Some(resumed_mode(record, saved)), instead: MODE_IN_A_NEW_THREAD },
+            // A thread that started and whose record is gone gets a new session at its next send, in the thread's mode.
+            None if started => SessionMode::Follows,
+            None => SessionMode::NoSession,
         }
-        SessionMode::Keeps { runs_in: record.map(|record| resumed_mode(record, saved)), instead: MODE_IN_A_NEW_THREAD }
     }
 
     fn create_thread(

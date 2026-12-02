@@ -1336,7 +1336,7 @@ impl ProviderAdapter for AcpAdapter {
     }
 
     /// Only Grok Build is given a mode, as its session is made or loaded: the thread's, or Ask for approval where it has
-    /// none, as Node's is (`grok_policy_meta`).
+    /// none or one Grok has not, as a thread begun under another provider may (`grok_policy_meta`).
     fn session_mode(&self, thread_id: &str, started: bool, saved: Option<&str>) -> SessionMode {
         if !started && !self.shared.records.lock().unwrap().contains_key(thread_id) {
             return SessionMode::NoSession;
@@ -1344,7 +1344,8 @@ impl ProviderAdapter for AcpAdapter {
         if self.config.flavor != AcpFlavor::Grok {
             return SessionMode::Keeps { runs_in: None, instead: MODE_ON_NODE };
         }
-        SessionMode::Keeps { runs_in: Some(saved.unwrap_or("approval-required").into()), instead: MODE_IN_A_NEW_THREAD }
+        let runs_in = saved.filter(|mode| matches!(*mode, "auto" | "full-access")).unwrap_or("approval-required");
+        SessionMode::Keeps { runs_in: Some(runs_in.into()), instead: MODE_IN_A_NEW_THREAD }
     }
 
     fn create_thread(
