@@ -2228,14 +2228,16 @@ impl ProviderAdapter for MuseAdapter {
     fn disconnect(&self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
             self.shared.generation.fetch_add(1, Ordering::SeqCst);
-            let procs: Vec<_> = self.thread_procs.lock().await.drain().collect();
-            let mut stopped = HashSet::new();
-            for (thread_id, p) in procs {
-                p.shutdown().await;
-                stopped.insert(thread_id);
+            let mut procs = self.thread_procs.lock().await;
+            let stopped: HashMap<_, _> = procs.drain().collect();
+            // As Node's `finishDisconnect`: the next host shows what Muse still asks. Each is gone first, so none shows another card, and
+            // no thread's next host starts until theirs are down, so none of its own goes with them.
+            stopped.values().for_each(|host| host.gone.store(true, Ordering::SeqCst));
+            self.shared.end_requests(|_, up| stopped.contains_key(&up.thread_id));
+            drop(procs);
+            for host in stopped.values() {
+                host.shutdown().await;
             }
-            // As Node's `finishDisconnect`: the next host shows what Muse still asks.
-            self.shared.end_requests(|_, up| stopped.contains(&up.thread_id));
             let mut status = self.shared.status.lock().unwrap().clone();
             status.connection = "disconnected".into();
             *self.shared.status.lock().unwrap() = status.clone();
@@ -3366,6 +3368,32 @@ mod tests {
         let (stopped, seen) = tokio::join!(adapter.disconnect(), seen);
         stopped.unwrap();
         assert!(seen.is_subset(&HashSet::from([3, 0])), "{seen:?}");
+    }
+
+    /// A thread's next host can start while the last ones are still being stopped, and what it shows stays up. None of the last shows
+    /// anything more, however long it takes to stop them all.
+    #[tokio::test]
+    async fn a_disconnect_leaves_the_next_hosts_card_up() {
+        let (dir, adapter) = fake(json!({}));
+        adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+        act(dir.path(), &adapter, "t", json!({ "type": "permission", "text": "make deploy" })).await;
+        let host = adapter.thread_procs.lock().await["t"].clone();
+        host.call("session/list", json!({}), 10_000).await.unwrap();
+        adapter.send_message(send("other", "m-2", dir.path())).await.unwrap();
+        let (last, next) = (held_approval(&adapter), unknown_approval(&adapter, 0));
+        let hosts: Vec<_> = adapter.thread_procs.lock().await.values().cloned().collect();
+        let next_host = async {
+            while !hosts.iter().any(|host| host.over()) {
+                tokio::task::yield_now().await;
+            }
+            assert!(hosts.iter().all(|host| host.over()));
+            assert!(adapter.thread_procs.try_lock().is_ok_and(|hosts| hosts.is_empty()), "the next host can start");
+            let started = MuseHost { gone: Arc::default(), ..host.host.clone() };
+            adapter.shared.show("t", MuseAsk::Approval(next.clone()), &started, None);
+        };
+        tokio::join!(adapter.disconnect(), next_host).0.unwrap();
+        let up: Vec<_> = adapter.shared.requests.lock().unwrap().cards.values().map(|request| request.ask.key()).collect();
+        assert_eq!(up, [next["approvalId"].as_str().unwrap()], "{last}");
     }
 
     /// What Muse asks while its session is opened goes with a host that is then stopped for want of the list, as one left up
