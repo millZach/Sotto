@@ -245,11 +245,12 @@ function check() {
     const approval = session.pendingApprovals?.[0]
     if (!approval) return
     advanceApproval(approval); save()
-    if (!action.silent) notify('approval/updated', approvalUpdate(approval))
+    // `omit` leaves one field out of what Muse says, here and in a repeat.
+    if (!action.silent) notify('approval/updated', { ...approvalUpdate(approval), ...(action.omit ? { [action.omit]: undefined } : {}) })
   } else if (action.type === 'repeat-permission') {
     // Muse asks again for the first approval it holds, as a race can, with nothing about it changed.
     const approval = session.pendingApprovals?.[0]
-    if (approval) notify('approval/requested', approval)
+    if (approval) notify('approval/requested', { ...approval, ...(action.omit ? { [action.omit]: undefined } : {}) })
   } else if (action.type === 'permission-read-release') {
     pendingListReply?.(); pendingListReply = undefined
   } else if (action.type === 'permission') {
