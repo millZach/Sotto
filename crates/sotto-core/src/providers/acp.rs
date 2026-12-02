@@ -855,7 +855,7 @@ pub struct AcpAdapter {
     shared: Arc<AcpSharedState>,
     thread_procs: tokio::sync::Mutex<HashMap<String, Arc<AcpProcess>>>,
     /// The host's scoped tool servers, handed over once before any thread starts.
-    thread_tools: Mutex<Option<ThreadTools>>,
+    thread_tools: Mutex<ThreadTools>,
 }
 
 impl AcpAdapter {
@@ -871,7 +871,7 @@ impl AcpAdapter {
             config,
             shared,
             thread_procs: tokio::sync::Mutex::new(HashMap::new()),
-            thread_tools: Mutex::new(None),
+            thread_tools: Mutex::new(ThreadTools::default()),
         }
     }
 
@@ -883,7 +883,6 @@ impl AcpAdapter {
             return Ok(Vec::new());
         }
         let tools = self.thread_tools.lock().unwrap().clone();
-        let Some(tools) = tools else { return Ok(Vec::new()) };
         Ok(tools.scoped_servers(thread_id).await?.iter().map(|entry| entry.server.to_json()).collect())
     }
 
@@ -1075,7 +1074,7 @@ impl AcpAdapter {
 
 impl ProviderAdapter for AcpAdapter {
     fn use_thread_tools(&self, tools: ThreadTools) {
-        *self.thread_tools.lock().unwrap() = Some(tools);
+        *self.thread_tools.lock().unwrap() = tools;
     }
 
     /// Lets go of a deleted thread's alias record (ADR-0140 decision 4), as Node's adapter `forgetThread` removes it:

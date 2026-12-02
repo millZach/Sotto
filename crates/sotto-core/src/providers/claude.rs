@@ -886,7 +886,7 @@ pub struct ClaudeAdapter {
     sessions: tokio::sync::Mutex<HashMap<String, Arc<ClaudeSessionProcess>>>,
     client_revision: std::sync::atomic::AtomicU64,
     /// The host's scoped tool servers, handed over once before any thread starts.
-    thread_tools: Mutex<Option<ThreadTools>>,
+    thread_tools: Mutex<ThreadTools>,
 }
 
 impl ClaudeAdapter {
@@ -897,7 +897,7 @@ impl ClaudeAdapter {
             shared,
             sessions: tokio::sync::Mutex::new(HashMap::new()),
             client_revision: std::sync::atomic::AtomicU64::new(0),
-            thread_tools: Mutex::new(None),
+            thread_tools: Mutex::new(ThreadTools::default()),
         }
     }
 
@@ -1006,10 +1006,7 @@ impl ClaudeAdapter {
         // Each of Sotto's scoped servers that answers for this thread, written for this launch alone, as Node's
         // `scopedThreadServers` gives them; one that cannot answer fails the launch.
         let tools = self.thread_tools.lock().unwrap().clone();
-        let scoped = match tools {
-            Some(tools) => tools.scoped_servers(&req.thread_id).await?,
-            None => Vec::new(),
-        };
+        let scoped = tools.scoped_servers(&req.thread_id).await?;
         let mcp = ClaudeMcpConfig::write(&self.config.data_directory, &scoped)?;
         let proc = ClaudeSessionProcess::spawn(
             &self.config,
@@ -1051,7 +1048,7 @@ impl ClaudeAdapter {
 
 impl ProviderAdapter for ClaudeAdapter {
     fn use_thread_tools(&self, tools: ThreadTools) {
-        *self.thread_tools.lock().unwrap() = Some(tools);
+        *self.thread_tools.lock().unwrap() = tools;
     }
 
     fn thread_instructions_changed(&self, thread_id: String) -> BoxFuture<'_, ()> {

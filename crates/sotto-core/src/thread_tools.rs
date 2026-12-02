@@ -478,7 +478,8 @@ enum BodyRead {
 
 async fn read_body(stream: &mut TcpStream, buffer: &mut Vec<u8>, head: &RequestHead, max: usize) -> BodyRead {
     let chunked = match head.joined("transfer-encoding") {
-        Some(encoding) if encoding.to_ascii_lowercase().trim().ends_with("chunked") => true,
+        // Only a plain `chunked` is read; any other coding (`gzip, chunked`) is refused, as Node's parser does.
+        Some(encoding) if encoding.trim().eq_ignore_ascii_case("chunked") => true,
         Some(_) => return BodyRead::Malformed,
         None => false,
     };
@@ -488,11 +489,13 @@ async fn read_body(stream: &mut TcpStream, buffer: &mut Vec<u8>, head: &RequestH
         }
         return read_chunked(stream, buffer, max).await;
     }
-    let length = match head.first("content-length") {
+    // Every `Content-Length` must say the same length; two that disagree are refused, as Node's parser does.
+    let mut lengths = head.headers.iter().filter(|(key, _)| key == "content-length").map(|(_, value)| value.trim());
+    let length = match lengths.next() {
         None => 0,
         Some(raw) => match raw.parse::<usize>() {
-            Ok(length) => length,
-            Err(_) => return BodyRead::Malformed,
+            Ok(length) if lengths.all(|other| other == raw) => length,
+            _ => return BodyRead::Malformed,
         },
     };
     if length > max {
@@ -549,7 +552,7 @@ async fn read_chunked(stream: &mut TcpStream, buffer: &mut Vec<u8>, max: usize) 
                 }
             }
         }
-        if body.len() + size > max {
+        if body.len().checked_add(size).is_none_or(|total| total > max) {
             return BodyRead::TooLarge;
         }
         if fill(stream, buffer, size + 2).await.is_err() {
@@ -820,7 +823,13 @@ async fn serve_request(
                             client_gone = true;
                             gone_tx.send_replace(true);
                         }
-                        Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+                        // What a client sends while its call waits is kept for the next request, up to one
+                        // request's worth: a client that sends more is refused, since a call may wait an hour.
+                        Ok(n) if buffer.len() + n <= MAX_HEAD_BYTES + max => buffer.extend_from_slice(&chunk[..n]),
+                        Ok(_) => {
+                            client_gone = true;
+                            gone_tx.send_replace(true);
+                        }
                     },
                 }
             };
@@ -1204,6 +1213,26 @@ mod tests {
         let (status, _, body) = read_answer(&mut stream).await;
         assert_eq!(status, 200);
         assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["id"], 3);
+    }
+
+    #[tokio::test]
+    async fn framing_node_refuses_is_refused_and_an_overflowing_chunk_size_is_too_large() {
+        let server = server(Arc::default());
+        let given = server.mcp_server("thread-a").await.unwrap();
+        let (port, auth) = (port_of(&given), bearer(&given));
+        let start = format!("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: {auth}\r\nContent-Type: application/json\r\n");
+        let frame = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }).to_string();
+        let cases = [
+            (format!("{start}Content-Length: {}\r\nContent-Length: 2\r\n\r\n{frame}", frame.len()), 400),
+            (format!("{start}Transfer-Encoding: gzip, chunked\r\n\r\n{:x}\r\n{frame}\r\n0\r\n\r\n", frame.len()), 400),
+            (format!("{start}Transfer-Encoding: chunked\r\n\r\n1\r\n{{\r\n{:x}\r\n", usize::MAX), 413),
+        ];
+        for (request, expected) in cases {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            stream.write_all(request.as_bytes()).await.unwrap();
+            assert_eq!(read_answer(&mut stream).await.0, expected, "{request:?}");
+        }
+        assert_eq!(rpc(port, &auth, json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" })).await.0, 200);
     }
 
     struct Scoped {

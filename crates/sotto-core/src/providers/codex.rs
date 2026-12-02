@@ -1004,7 +1004,7 @@ pub struct CodexAdapter {
     thread_procs: tokio::sync::Mutex<HashMap<String, Arc<RpcProcess>>>,
     client_revision: std::sync::atomic::AtomicU64,
     /// The host's scoped tool servers, handed over once before any thread starts.
-    thread_tools: Mutex<Option<ThreadTools>>,
+    thread_tools: Mutex<ThreadTools>,
 }
 
 impl CodexAdapter {
@@ -1016,7 +1016,7 @@ impl CodexAdapter {
             control_proc: tokio::sync::Mutex::new(None),
             thread_procs: tokio::sync::Mutex::new(HashMap::new()),
             client_revision: std::sync::atomic::AtomicU64::new(0),
-            thread_tools: Mutex::new(None),
+            thread_tools: Mutex::new(ThreadTools::default()),
         }
     }
 
@@ -1024,10 +1024,7 @@ impl CodexAdapter {
     /// for every start, resume and fork; one that cannot answer fails the launch.
     async fn scoped_servers(&self, thread_id: &str) -> Result<Vec<ScopedServer>, String> {
         let tools = self.thread_tools.lock().unwrap().clone();
-        match tools {
-            Some(tools) => tools.scoped_servers(thread_id).await,
-            None => Ok(Vec::new()),
-        }
+        tools.scoped_servers(thread_id).await
     }
 
     fn thread_is_busy(&self, sotto_thread_id: &str) -> bool {
@@ -1099,7 +1096,7 @@ impl CodexAdapter {
 
 impl ProviderAdapter for CodexAdapter {
     fn use_thread_tools(&self, tools: ThreadTools) {
-        *self.thread_tools.lock().unwrap() = Some(tools);
+        *self.thread_tools.lock().unwrap() = tools;
     }
 
     /// Lets go of a deleted thread's alias record (ADR-0140 decision 4), as Node's adapter `forgetThread` removes it:
