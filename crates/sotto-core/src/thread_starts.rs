@@ -628,11 +628,10 @@ pub fn build_thread_handover(
     tool_records: usize,
     history_kept: bool,
 ) -> BuiltHandover {
-    let slice = messages;
-    let total = slice.len();
+    let total = messages.len();
     let mut visual_ordinals = HashSet::new();
     let mut written: Vec<(usize, &StoredMessage)> = Vec::new();
-    for (ordinal, msg) in slice.iter().enumerate() {
+    for (ordinal, msg) in messages.iter().enumerate() {
         if is_visual_message(msg) {
             visual_ordinals.insert(ordinal);
         } else {

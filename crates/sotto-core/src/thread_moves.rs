@@ -1114,6 +1114,18 @@ impl SourcesState {
     }
 }
 
+/// Whether `thread_id` is settled now, read after a `settle-thread` that answered with an error: a settle that
+/// raced another one still counts once the thread shows `workspaceSettledAt`.
+async fn thread_settled(coordinator: &CoordinatorHandle, thread_id: &str) -> Result<bool, String> {
+    let snapshot = coordinator.move_snapshot().await.map_err(|e| e.message)?;
+    Ok(snapshot
+        .threads
+        .iter()
+        .find(|t| t.id == thread_id)
+        .and_then(|t| t.workspace_settled_at.as_ref())
+        .is_some())
+}
+
 /// This machine's own threads as a move's source (`HostThreadMoveSources`).
 pub struct HostThreadMoveSources {
     path: PathBuf,
@@ -1439,21 +1451,8 @@ impl HostThreadMoveSources {
                     .get("error")
                     .and_then(Value::as_str)
                     .is_some_and(|e| !e.is_empty());
-                if settle_err {
-                    let snap = self
-                        .coordinator
-                        .move_snapshot()
-                        .await
-                        .map_err(|e| e.message)?;
-                    let settled_now = snap
-                        .threads
-                        .iter()
-                        .find(|t| t.id == rec.thread_id)
-                        .and_then(|t| t.workspace_settled_at.as_ref())
-                        .is_some();
-                    if !settled_now {
-                        return Err("The thread did not settle.".into());
-                    }
+                if settle_err && !thread_settled(&self.coordinator, &rec.thread_id).await? {
+                    return Err("The thread did not settle.".into());
                 }
                 self.finish(&rec, "settled").await?;
                 Ok(json!({ "type": "done", "moveId": move_id }))
@@ -1893,21 +1892,8 @@ impl HostThreadMoves {
                 .get("error")
                 .and_then(Value::as_str)
                 .is_some_and(|e| !e.is_empty());
-            if settle_err {
-                let after = self
-                    .coordinator
-                    .move_snapshot()
-                    .await
-                    .map_err(|e| e.message)?;
-                let settled_now = after
-                    .threads
-                    .iter()
-                    .find(|t| t.id == thread.id)
-                    .and_then(|t| t.workspace_settled_at.as_ref())
-                    .is_some();
-                if !settled_now {
-                    return Err("The thread made for this move did not settle yet.".into());
-                }
+            if settle_err && !thread_settled(&self.coordinator, &thread.id).await? {
+                return Err("The thread made for this move did not settle yet.".into());
             }
         }
         Ok(json!({ "type": "kept", "moveId": move_id, "made": true }))
