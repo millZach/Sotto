@@ -959,6 +959,25 @@ pub(crate) mod test_support {
     pub(crate) fn one_thread(thread_id: &'static str) -> ThreadTools {
         ThreadTools::new(vec![Arc::new(OneThread(thread_id))])
     }
+
+    /// A server that cannot answer for any thread, so every launch that asks it fails.
+    pub(crate) struct Failing;
+
+    impl ScopedThreadTools for Failing {
+        fn name(&self) -> &str {
+            "sotto_failing"
+        }
+        fn definitions(&self) -> Vec<ThreadToolDefinition> {
+            Vec::new()
+        }
+        fn mcp_server<'a>(&'a self, _thread_id: &'a str) -> BoxFuture<'a, Result<Option<ThreadMcpServer>, String>> {
+            Box::pin(async { Err("The tool server could not start.".to_string()) })
+        }
+    }
+
+    pub(crate) fn failing() -> ThreadTools {
+        ThreadTools::new(vec![Arc::new(Failing)])
+    }
 }
 
 #[cfg(test)]

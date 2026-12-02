@@ -1028,6 +1028,15 @@ impl CodexAdapter {
         crate::providers::launch_servers(&tools, thread_id, record.map(|record| &record.extra)).await
     }
 
+    /// Lets this thread's own app-server go, as Node's `stopSession` does when a new thread's setup fails (#1133), rather
+    /// than leave it for the reaper.
+    async fn stop_thread_process(&self, sotto_thread_id: &str) {
+        let stopped = self.thread_procs.lock().await.remove(sotto_thread_id);
+        if let Some(proc) = stopped {
+            proc.shutdown().await;
+        }
+    }
+
     fn thread_is_busy(&self, sotto_thread_id: &str) -> bool {
         self.shared
             .active_turns
@@ -1488,7 +1497,17 @@ impl ProviderAdapter for CodexAdapter {
                 .unwrap()
                 .get(&req.thread_id)
                 .cloned();
-            let scoped = self.scoped_servers(&req.thread_id, existing_record.as_ref()).await?;
+            let scoped = match self.scoped_servers(&req.thread_id, existing_record.as_ref()).await {
+                Ok(scoped) => scoped,
+                Err(err) => {
+                    // A start whose setup fails lets the app-server it started go at once, as Node's `newThreadSetup`
+                    // does; a resume keeps it, as Node's `resume` keeps it for anything but Codex's own refusal.
+                    if existing_record.is_none() {
+                        self.stop_thread_process(&req.thread_id).await;
+                    }
+                    return Err(err);
+                }
+            };
             let codex_thread_id = match existing_record {
                 None => {
                     let params = build_codex_thread_start_params(
@@ -2032,7 +2051,14 @@ impl ProviderAdapter for CodexAdapter {
             params.insert("serviceTier".into(), Value::Null);
             // The fork is the new thread, so it is given the new thread's servers; a judge's thread is never forked.
             let own_record = self.shared.records.lock().unwrap().get(&req.thread_id).cloned();
-            let scoped = self.scoped_servers(&req.thread_id, own_record.as_ref()).await?;
+            let scoped = match self.scoped_servers(&req.thread_id, own_record.as_ref()).await {
+                Ok(scoped) => scoped,
+                Err(err) => {
+                    // As a start's: the fork's own app-server goes at once, as Node's `newThreadSetup` lets it go.
+                    self.stop_thread_process(&req.thread_id).await;
+                    return Err(err);
+                }
+            };
             params.insert("config".into(), build_codex_thread_config(&self.shared.data_directory, &cwd, &effort, &scoped));
             params.insert("ephemeral".into(), json!(false));
             params.insert("excludeTurns".into(), json!(true));
@@ -2953,9 +2979,11 @@ mod tests {
         assert_eq!(adapter.scoped_servers("t", None).await.unwrap().len(), 1);
     }
 
-    /// A native fork's `thread/fork` carries the new thread's servers on the fake Codex, as Node's fork is given them.
+    /// A native fork's `thread/fork` carries the new thread's servers on the fake Codex, as Node's fork is given them. A
+    /// start or fork whose servers cannot answer lets the app-server it started go at once, as Node's `newThreadSetup`
+    /// does, and asks Codex nothing.
     #[tokio::test]
-    async fn a_fork_carries_its_tool_servers() {
+    async fn a_fork_carries_its_tool_servers_and_a_failed_setup_lets_its_app_server_go() {
         const FAKE_CODEX: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/fakeCodexAppServer.mjs");
         let data = tempfile::tempdir().unwrap();
         let work = tempfile::tempdir().unwrap();
@@ -2999,11 +3027,24 @@ mod tests {
                 .collect()
         };
 
+        // A start whose server cannot answer starts no thread and keeps no app-server for it.
+        adapter.use_thread_tools(crate::thread_tools::test_support::failing());
+        assert_eq!(adapter.send_message(send("broken")).await.unwrap_err(), "The tool server could not start.");
+        assert!(!adapter.thread_procs.lock().await.contains_key("broken"));
+        assert!(requests("thread/start").is_empty());
+
         // The source starts with none of the fork's servers.
         adapter.use_thread_tools(crate::thread_tools::test_support::one_thread("fork"));
         adapter.send_message(send("source")).await.unwrap();
         assert!(requests("thread/start")[0]["params"]["config"].get("mcp_servers").is_none());
 
+        // A fork whose server cannot answer is not asked of Codex, and its app-server goes.
+        adapter.use_thread_tools(crate::thread_tools::test_support::failing());
+        assert_eq!(adapter.fork_thread(fork("fork")).await.unwrap_err(), "The tool server could not start.");
+        assert!(!adapter.thread_procs.lock().await.contains_key("fork"));
+        assert!(requests("thread/fork").is_empty());
+
+        adapter.use_thread_tools(crate::thread_tools::test_support::one_thread("fork"));
         assert!(adapter.fork_thread(fork("fork")).await.unwrap().accepted);
         let forked = requests("thread/fork");
         assert_eq!(forked.len(), 1);
