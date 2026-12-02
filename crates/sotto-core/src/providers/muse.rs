@@ -116,6 +116,9 @@ pub(crate) struct MuseThreadRecord {
     /// record whole (ADR-0214).
     #[serde(default, flatten)]
     extra: Map<String, Value>,
+    /// The IDs in its `answeredRequestIds`, which grow with the thread, so one is looked up under the cards' lock and never read for.
+    #[serde(skip)]
+    answered_ids: HashSet<String>,
 }
 
 /// The record's field for a permission mode the thread wants and Muse has not confirmed, as Node's record has it. Beside it
@@ -139,18 +142,24 @@ impl MuseThreadRecord {
             model_id: self.model_id.clone(),
             runtime_mode: self.runtime_mode.clone(),
             extra: self.extra.iter().filter(|(_, value)| !value.is_array() && !value.is_object()).map(|(key, value)| (key.clone(), value.clone())).collect(),
+            answered_ids: HashSet::new(),
         }
     }
 
     /// Whether Muse may have an answer to a card, so its ID is in Node's `answeredRequestIds`.
     fn answered(&self, card_id: &str) -> bool {
-        self.extra.get("answeredRequestIds").and_then(Value::as_array).is_some_and(|ids| ids.iter().any(|id| id == card_id))
+        self.answered_ids.contains(card_id)
     }
 
     /// Puts a card's ID in `answeredRequestIds`, or takes it out, and leaves every other ID there as it was.
     fn set_answered(&mut self, card_id: &str, answered: bool) {
         if answered == self.answered(card_id) {
             return;
+        }
+        if answered {
+            self.answered_ids.insert(card_id.to_string());
+        } else {
+            self.answered_ids.remove(card_id);
         }
         let ids = self.extra.entry("answeredRequestIds").or_insert_with(|| json!([]));
         match ids.as_array_mut() {
@@ -860,14 +869,13 @@ impl MuseSharedState {
             approval["currentRequirementId"]["sourceIndex"] = json!(requirement_stage(&approval["currentRequirementId"]));
         }
         let (card_id, key) = (ask.card_id(), ask.key());
-        // One that was answered is asked about again only once Muse is read, since it may have taken that answer. The IDs grow with
-        // the thread, so they are read only for a card that is not up, and not under the cards' lock. One taken down between the
-        // two looks is taken as answered.
-        let up = self.requests.lock().unwrap().cards.contains_key(&card_id);
-        let answered = up || self.records.lock().unwrap().get(thread_id).is_some_and(|record| record.answered(&card_id));
+        // Held from the first look until the card is up, so a send never finds the thread clear of one Muse has asked.
         let mut requests = self.requests.lock().unwrap();
         // Read under that lock, so a thread being forgotten, whose record goes before its cards, is left with none.
-        if !self.records.lock().unwrap().contains_key(thread_id) || host.over() || since.is_some_and(|since| !requests.unchanged(thread_id, &key, since)) {
+        let Some(answered) = self.records.lock().unwrap().get(thread_id).map(|record| record.answered(&card_id)) else {
+            return;
+        };
+        if host.over() || since.is_some_and(|since| !requests.unchanged(thread_id, &key, since)) {
             return;
         }
         if let MuseAsk::Approval(approval) = &ask {
@@ -892,6 +900,7 @@ impl MuseSharedState {
             }
         } else {
             self.emit(ProviderEvent::RequestOpened { thread_id: thread_id.to_string(), request: ask.card() });
+            // One that was answered is asked about again only once Muse is read, since it may have taken that answer.
             let answer = if answered { CardAnswer::Unknown } else { CardAnswer::Open };
             requests.cards.insert(card_id, PendingMuseRequest { thread_id: thread_id.to_string(), shown_by: Arc::clone(&host.gone), ask, answer });
         }
@@ -1782,6 +1791,7 @@ impl MuseAdapter {
                         model_id: Some(raw_model.clone()),
                         runtime_mode: req.runtime_mode.as_deref().map(|mode| muse_node_runtime_mode(mode).to_string()),
                         extra: Map::new(),
+                        answered_ids: HashSet::new(),
                     },
                     fields,
                 );
@@ -2374,7 +2384,12 @@ fn muse_id(kind: &str, key: &str) -> String {
 }
 
 fn load_muse_records(data_directory: &Path) -> HashMap<String, MuseThreadRecord> {
-    crate::providers::load_thread_records(&data_directory.join(MUSE_THREADS_FILE), crate::providers::parse_serde_record)
+    let mut records: HashMap<String, MuseThreadRecord> = crate::providers::load_thread_records(&data_directory.join(MUSE_THREADS_FILE), crate::providers::parse_serde_record);
+    for record in records.values_mut() {
+        let answered = record.extra.get("answeredRequestIds").and_then(Value::as_array).into_iter().flatten();
+        record.answered_ids = answered.filter_map(Value::as_str).map(str::to_string).collect();
+    }
+    records
 }
 
 #[cfg(test)]
@@ -3462,22 +3477,38 @@ mod tests {
         }
     }
 
-    /// The IDs a thread has answered grow with it, so they are not read under the lock every thread's cards share.
+    /// A card goes up under the one hold of the cards' lock it is looked for under, so no send goes between the two. The IDs a
+    /// thread has answered grow with it, so they are looked up there and not read through.
     #[tokio::test]
-    async fn answered_ids_are_read_clear_of_the_cards() {
+    async fn no_send_goes_between_hearing_of_an_approval_and_its_card() {
         let (dir, adapter) = fake(json!({}));
         adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
         let (host, approval) = (adapter.thread_procs.lock().await["t"].clone(), unknown_approval(&adapter, 0));
         let records = adapter.shared.records.lock().unwrap();
         let shared = Arc::clone(&adapter.shared);
         let showing = std::thread::spawn(move || shared.show("t", MuseAsk::Approval(approval), &host, None));
-        // It waits for the records meanwhile.
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(adapter.shared.requests.try_lock().is_ok());
+        // The card has been looked for once the lock is held, and it is still held while `show` waits here for the records. A hold seen
+        // twice, apart, is that one and not a look that is already over.
+        let held = || {
+            std::thread::sleep(Duration::from_millis(1));
+            adapter.shared.requests.try_lock().is_err()
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !(held() && held()) {
+            assert!(Instant::now() < deadline, "the cards are let go of before this one is up");
+        }
         drop(records);
         showing.join().unwrap();
         assert!(adapter.shared.requests.lock().unwrap().any_of("t"));
         let _ = adapter.disconnect().await;
+        // What an earlier run saved is known without the list.
+        let mut saved: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join(MUSE_THREADS_FILE)).unwrap()).unwrap();
+        saved["t"]["answeredRequestIds"] = json!(["r-1", "r-2"]);
+        std::fs::write(dir.path().join(MUSE_THREADS_FILE), saved.to_string()).unwrap();
+        let mut record = load_muse_records(dir.path()).remove("t").unwrap();
+        record.set_answered("r-2", false);
+        assert_eq!(record.extra.remove("answeredRequestIds"), Some(json!(["r-1"])));
+        assert!(record.answered("r-1") && !record.answered("r-2"));
     }
 
     /// An ask for an earlier stage never takes the place of a later one's card.
