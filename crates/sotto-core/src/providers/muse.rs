@@ -1201,12 +1201,14 @@ impl MuseHost {
 }
 
 impl MspProcess {
-    /// The session Muse starts, resumes or forks. A reply Node's schema refuses, or one to a resume that names another session, is no
-    /// answer.
+    /// The session Muse starts, resumes or forks. A reply Node's schema refuses is no answer, and nor is one to a resume that names
+    /// another session, or one to a start or a fork that names a session a thread has, the one it would leave included.
     async fn session(&self, method: &str, params: Value, timeout_ms: u64) -> Result<Value, MspRejection> {
         let asked = params["sessionId"].clone();
         let served = self.request(method, params, timeout_ms).await?;
-        if reads_as_session(method, &served) && (method != "session/resume" || served["session"]["sessionId"] == asked) {
+        let named = &served["session"]["sessionId"];
+        let its = if method == "session/resume" { *named == asked } else { !self.shared.records.lock().unwrap().values().any(|record| *named == record.muse_session_id) };
+        if reads_as_session(method, &served) && its {
             Ok(served)
         } else {
             Err(MspRejection::plain("Muse did not name the session it was asked for."))
@@ -4005,17 +4007,20 @@ mod tests {
         for (method, result) in [
             ("session/start", json!({ "session": described("") })),
             ("session/start", json!({ "session": described("new"), "viewCursor": null })),
+            ("session/start", json!({ "session": described("other's") })),
             ("session/resume", json!({ "session": described("another"), "history": { "mode": "none" } })),
             ("session/resume", json!({ "session": described("t's"), "history": null })),
         ] {
             let (dir, adapter) = fake(json!({}));
+            adapter.send_message(send("other", "m-0", dir.path())).await.unwrap();
             if method == "session/resume" {
                 adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
                 turn_over(dir.path(), &adapter).await;
                 adapter.disconnect().await.unwrap();
             }
             let own = adapter.shared.session_of("t");
-            let result: Value = serde_json::from_str(&result.to_string().replace("t's", own.as_deref().unwrap_or_default())).unwrap();
+            let result = result.to_string().replace("other's", &adapter.shared.session_of("other").unwrap());
+            let result: Value = serde_json::from_str(&result.replace("t's", own.as_deref().unwrap_or_default())).unwrap();
             script(dir.path(), answer(method, &result));
             assert_eq!(adapter.send_message(send("t", "m-2", dir.path())).await.unwrap_err(), MUSE_NOT_OPENED, "{method} {result}");
             let host = adapter.thread_procs.lock().await["t"].clone();
@@ -4023,7 +4028,7 @@ mod tests {
             assert_eq!(adapter.shared.session_of("t"), own);
             script(dir.path(), json!({}));
             adapter.send_message(send("t", "m-3", dir.path())).await.unwrap();
-            assert_eq!(frames(dir.path(), method).len(), 2, "{method} {result}");
+            assert_eq!(frames(dir.path(), method).len(), 2 + usize::from(method == "session/start"), "{method} {result}");
             let _ = adapter.disconnect().await;
         }
     }
@@ -4387,18 +4392,28 @@ mod tests {
         let _ = adapter.disconnect().await;
     }
 
-    /// When Muse will not copy the conversation, or its copy does not read, the failed turn says so and the thread stays on its session.
+    /// When Muse will not copy the conversation, or its copy does not read or is a session a thread has, its own or another's, the
+    /// failed turn says so and the thread stays on its session.
     #[tokio::test]
     async fn a_compacted_thread_muse_will_not_copy_stays_on_its_session() {
-        let unread = r#"{ "jsonrpc": "2.0", "id": $id, "result": { "session": { "sessionId": "copy" }, "history": { "items": [] } } }"#;
-        for scripted in [json!({ "compactedToolsBug": true, "rejectFork": true }), json!({ "compactedToolsBug": true, "answers": { "session/fork": unread } })] {
+        for copy in [None, Some(("copy", "")), Some(("other's", "inline")), Some(("own", "inline"))] {
             let (dir, adapter, mut events, before) = left_by_an_earlier_run(true).await;
-            script(dir.path(), scripted);
+            let mut other = adapter.shared.records.lock().unwrap()["t"].clone();
+            other.muse_session_id = "other's".into();
+            adapter.shared.records.lock().unwrap().insert("other".into(), other);
+            script(dir.path(), match copy {
+                None => json!({ "compactedToolsBug": true, "rejectFork": true }),
+                Some((named, mode)) => {
+                    let history = if mode.is_empty() { json!({ "items": [] }) } else { json!({ "mode": mode, "items": [] }) };
+                    let served = json!({ "session": { "sessionId": if named == "own" { &before } else { named } }, "history": history });
+                    json!({ "compactedToolsBug": true, "answers": { "session/fork": format!(r#"{{ "jsonrpc": "2.0", "id": $id, "result": {served} }}"#) } })
+                }
+            });
             adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
             assert_eq!(failed_turn(&mut events).await, Some(json!(MUSE_TURN_FAILED)));
             move_ended(&adapter).await;
-            assert_eq!(said_since(&mut events), [json!(MUSE_COPYING_CONVERSATION), json!(MUSE_COPY_FAILED)]);
-            assert_eq!(adapter.shared.records.lock().unwrap()["t"].muse_session_id, before);
+            assert_eq!(said_since(&mut events), [json!(MUSE_COPYING_CONVERSATION), json!(MUSE_COPY_FAILED)], "{copy:?}");
+            assert_eq!(adapter.shared.records.lock().unwrap()["t"].muse_session_id, before, "{copy:?}");
             let _ = adapter.disconnect().await;
         }
     }
