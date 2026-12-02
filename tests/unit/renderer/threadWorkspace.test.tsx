@@ -431,13 +431,29 @@ describe('Threads manual composer', () => {
 
   it('keeps the draft while the thread\'s host restarts for an update, and says that is why it cannot send (ADR-0040)', () => {
     const state = manualState()
-    state.host.threads = state.host.threads.map(thread => ({ ...thread, clientConnected: false, clientReconnecting: true }))
+    state.host.threads = state.host.threads.map(thread => ({ ...thread, clientConnected: false, clientReconnecting: true, clientRestartingForUpdate: true }))
     const { prompt } = mount(state)
     setPromptText(prompt(), 'After the update')
     expect(prompt()).toBeEnabled()
     expect(promptText(prompt())).toBe('After the update')
     expect(screen.getByRole('button', { name: 'Send prompt' })).toBeDisabled()
     expect(screen.getByText('Its host is restarting after an update. Your draft stays here.')).toBeVisible()
+    expect(screen.getByText('Reconnecting')).toBeVisible()
+    expect(screen.queryByText('Claude disconnected')).not.toBeInTheDocument()
+  })
+
+  it('says Reconnecting to its host instead of restarting after an update on a transient host drop', () => {
+    const state = manualState()
+    state.host.threads = state.host.threads.map(thread => ({ ...thread, clientConnected: false, clientReconnecting: true }))
+    const { prompt } = mount(state)
+    setPromptText(prompt(), 'After the drop')
+    expect(prompt()).toBeEnabled()
+    expect(promptText(prompt())).toBe('After the drop')
+    expect(screen.getByRole('button', { name: 'Send prompt' })).toBeDisabled()
+    expect(screen.getByText('Reconnecting to its host. Your draft stays here.')).toBeVisible()
+    expect(screen.getByText('Reconnecting')).toBeVisible()
+    expect(screen.queryByText('Claude disconnected')).not.toBeInTheDocument()
+    expect(screen.queryByText(/restarting after an update/i)).not.toBeInTheDocument()
   })
 })
 

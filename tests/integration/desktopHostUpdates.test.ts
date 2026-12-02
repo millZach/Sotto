@@ -50,7 +50,7 @@ describe('updating a host from the Threads page (ADR-0040)', () => {
       expect(operation).toEqual({ op: 'update-restart', version: packageVersion })
       // The old host stops, which drops this computer's socket; its thread stays, and says why it cannot send.
       await fixture.host.close()
-      await vi.waitFor(() => expect(row(thread)).toMatchObject({ clientConnected: false, clientReconnecting: true }))
+      await vi.waitFor(() => expect(row(thread)).toMatchObject({ clientConnected: false, clientReconnecting: true, clientRestartingForUpdate: true }))
       expect(fixture.router.shell().activeThreadId).toBe(thread)
       fixture.host = await startHeadlessHost({ dataDirectory: join(fixture.root, 'remote'), port: 0, providers: providers(), reasoner: e2eAgentReasoner })
       return { type: 'ready', v: 1, status: 'ready', hostId: fixture.reportedHostId, pid: process.pid, port: fixture.host.descriptor!.port, owned: true }
@@ -59,6 +59,7 @@ describe('updating a host from the Threads page (ADR-0040)', () => {
     expect(fixture.manager.get().hosts[0]).toMatchObject({ phase: 'connected', version: packageVersion })
     expect(row(thread)).toMatchObject({ id: thread })
     expect(row(thread)!.clientReconnecting).toBeUndefined()
+    expect(row(thread)!.clientRestartingForUpdate).toBeUndefined()
     // The same thread, still selected, on a fresh connection, with no retry left behind.
     expect(fixture.router.shell().activeThreadId).toBe(thread)
     const composed = await fixture.router.command({ type: 'compose', text: 'Draft after restart' }, desktopWindowClient('desktop-test'))

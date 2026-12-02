@@ -516,6 +516,7 @@ describe('a drop keeps the host’s threads on the page (ADR-0053)', () => {
     await liveSocket(remote.id).close()
     expect(fixture.manager.get().hosts[0]).toMatchObject({ phase: 'connecting', reconnecting: true })
     expect(row(thread)).toMatchObject({ clientReconnecting: true })
+    expect(row(thread)!.clientRestartingForUpdate).toBeUndefined()
     expect(fixture.router.shell().activeThreadId).toBe(thread)
     // The retry, pressed rather than waited for: the new connection takes the same place.
     await fixture.manager.command({ type: 'connect', id: remote.id })

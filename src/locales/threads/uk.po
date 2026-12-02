@@ -7726,8 +7726,13 @@ msgstr ""
 msgid "Reconnect to send. Your draft stays here."
 msgstr ""
 
+#: src/renderer/src/agents/ThreadPane.tsx
 #: src/renderer/src/agents/ThreadSidebar.tsx
 msgid "Reconnecting"
+msgstr ""
+
+#: src/renderer/src/agents/ThreadComposer.tsx
+msgid "Reconnecting to its host. Your draft stays here."
 msgstr ""
 
 #: src/renderer/src/agents/ProviderUpgradeNotice.tsx

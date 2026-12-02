@@ -45,8 +45,10 @@ export interface ThreadRow {
   readonly providerId: ProviderId | undefined
   /** Whether the thread's own provider is connected; history stays readable either way. */
   readonly connected: boolean
-  /** Set while the thread's host restarts for an update and this computer connects to it again (ADR-0040). */
+  /** Set while the thread's host connection is reconnecting and its threads stay on the page (ADR-0040, ADR-0053). */
   readonly reconnecting: boolean
+  /** True only when `reconnecting` is because the desktop asked the host to restart for an update (ADR-0040). */
+  readonly restartingForUpdate: boolean
   /** Why the row sits in Settled: its project, its own choice, or the provider closed it. Null when open. */
   readonly settledBy: 'project' | 'thread' | 'provider' | null
   readonly state: ThreadRowState
@@ -267,7 +269,7 @@ function describe(thread: AgentThread, inputs: RowInputs, now: number, continued
   return {
     thread, project, model, provider, providerKey: key, state: state_, stateLabel, waitingFor, request: decision, attention,
     providerId: thread.providerId ?? model?.providerId ?? (key === 'other' ? undefined : key),
-    connected: inputs.connected, reconnecting: thread.clientReconnecting === true, settledBy,
+    connected: inputs.connected, reconnecting: thread.clientReconnecting === true, restartingForUpdate: thread.clientRestartingForUpdate === true, settledBy,
     sentence, activityAt,
     when: state_ === 'working' ? workingLabel(workingSince, now) : clockLabel(activityAt), workingSince,
     lastMessage,

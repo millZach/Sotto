@@ -1554,3 +1554,63 @@ describe('a new version of Sotto has each host check its clients afresh (ADR-007
     expect(checks(refusing)).toBe(1)
   })
 })
+
+describe('reconnecting reason, linear hosted folder lookup, and listener isolation', () => {
+  it('marks clientRestartingForUpdate only when setReconnecting names an update restart, and clears both on replace or unset', () => {
+    const router = new DesktopHostRouter(emptyDesktopState), local = fixture(LOCAL, 'local'), remote = fixture(REMOTE, 'remote')
+    let available = true
+    router.add(local.connection); router.add({ ...remote.connection, available: () => available })
+    available = false
+    router.setReconnecting(REMOTE, true)
+    const transient = router.view().host.threads.find(thread => thread.hostId === REMOTE)!
+    expect(transient.clientReconnecting).toBe(true)
+    expect(transient.clientRestartingForUpdate).toBeUndefined()
+
+    router.setReconnecting(REMOTE, true, { restartingForUpdate: true })
+    const updating = router.view().host.threads.find(thread => thread.hostId === REMOTE)!
+    expect(updating.clientReconnecting).toBe(true)
+    expect(updating.clientRestartingForUpdate).toBe(true)
+
+    router.replace(fixture(REMOTE, 'remote').connection)
+    const replaced = router.view().host.threads.find(thread => thread.hostId === REMOTE)!
+    expect(replaced.clientReconnecting).toBeUndefined()
+    expect(replaced.clientRestartingForUpdate).toBeUndefined()
+    router.dispose()
+  })
+
+  it('returns only visible remote thread folders in one pass and omits local and hidden threads', () => {
+    const router = new DesktopHostRouter(emptyDesktopState, { watcherEnabled: false, owletsEnabled: false })
+    const local = fixture(LOCAL, 'local'), remote = fixture(REMOTE, 'remote')
+    remote.state.host.threads.push(
+      { id: 'watcher-thread', projectId: 'project', title: 'Watcher', modelId: '', kind: 'watcher', status: 'idle', messages: [], requests: [] },
+      { id: 'owlet-thread', projectId: 'project', title: 'Owlet', modelId: '', owlet: { name: 'Scout', role: 'Helper' }, status: 'idle', messages: [], requests: [] },
+    )
+    router.add(local.connection)
+    router.add({ ...remote.connection, service: { ...remote.connection.service, supportsOwlets: true } })
+    const all = router.allHostedThreadFolders()
+    expect([...all.keys()]).toEqual([hostEntityKey(REMOTE, 'thread')])
+    expect(all.get(hostEntityKey(REMOTE, 'thread'))).toEqual(router.hostedThreadFolders(hostEntityKey(REMOTE, 'thread')))
+    router.dispose()
+  })
+
+  it('isolates throwing state, change, and detail listeners so later listeners still run', () => {
+    const router = new DesktopHostRouter(emptyDesktopState), remote = fixture(REMOTE, 'remote')
+    let pushDetail: ((detail: AgentThreadDetailUpdate) => void) | undefined
+    const afterState = vi.fn(), afterChange = vi.fn(), afterDetail = vi.fn()
+    router.subscribe(() => { throw new Error('boom state') })
+    router.subscribe(afterState)
+    router.subscribeChanges(() => { throw new Error('boom change') })
+    router.subscribeChanges(afterChange)
+    router.subscribeThreadDetail(() => { throw new Error('boom detail') })
+    router.subscribeThreadDetail(afterDetail)
+    expect(() => router.add({
+      ...remote.connection,
+      subscribeDetail: listener => { pushDetail = listener; return () => undefined },
+    })).not.toThrow()
+    expect(afterState).toHaveBeenCalledTimes(1)
+    expect(afterChange).toHaveBeenCalledTimes(1)
+    expect(() => pushDetail?.({ threadId: 'thread', revision: 1, messages: [], activities: [] })).not.toThrow()
+    expect(afterDetail).toHaveBeenCalledTimes(1)
+    router.dispose()
+  })
+})
