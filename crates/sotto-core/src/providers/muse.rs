@@ -131,10 +131,11 @@ fn muse_node_runtime_mode(runtime_mode: Option<&str>) -> Option<String> {
     })
 }
 
+/// Muse's own mode for each of Sotto's, as Node's `MSP_MODE` has them (ADR-0079).
 fn muse_approval_mode(runtime_mode: Option<&str>) -> &'static str {
     match runtime_mode.unwrap_or("approval-required") {
         "full-access" => "allowAll",
-        "auto" => "allowEdits",
+        "auto" => "onRequest",
         _ => "promptUnmatched",
     }
 }
@@ -3956,6 +3957,25 @@ mod tests {
         let modes: Vec<Value> = frames(dir.path(), "session/setApprovalMode").iter().map(|set| set["params"]["mode"].clone()).collect();
         assert_eq!(modes, ["promptUnmatched"]);
         let _ = adapter.disconnect().await;
+    }
+
+    /// Each of Sotto's modes is the mode Node asks Muse for, at a session's start and on a live one, and the fake, as real
+    /// Muse is taken to, refuses one it does not have.
+    #[tokio::test]
+    async fn each_permission_mode_is_the_one_node_asks_for() {
+        for (mode, asked) in [("approval-required", "promptUnmatched"), ("auto", "onRequest"), ("full-access", "allowAll")] {
+            let (dir, adapter) = fake(json!({}));
+            adapter.send_message(SendMessageRequest { runtime_mode: Some(mode.into()), ..send("t", "m-1", dir.path()) }).await.unwrap();
+            assert_eq!(frames(dir.path(), "session/start")[0]["params"]["approvalMode"], asked);
+            for other in ["full-access", "approval-required", mode] {
+                adapter.configure_thread("t".into(), None, Some(other.into()), None).await.unwrap();
+            }
+            assert_eq!(adapter.shared.records.lock().unwrap()["t"].runtime_mode.as_deref(), Some(mode));
+            let session = adapter.shared.records.lock().unwrap()["t"].muse_session_id.clone();
+            let host = adapter.thread_procs.lock().await["t"].clone();
+            assert!(host.call("session/setApprovalMode", json!({ "commandId": muse_command_id(), "sessionId": session, "mode": "allowEdits" }), 10_000).await.is_err());
+            let _ = adapter.disconnect().await;
+        }
     }
 
     /// A mode Muse does not take for the copy fails the send, and so does the next, rather than run the turn in whatever mode

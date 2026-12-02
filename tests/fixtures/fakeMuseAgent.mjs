@@ -96,6 +96,8 @@ const view = (session, reopened = false) => ({
   ...(session.profileId && experimental && !read('script.json', {}).permissionStateHidden ? { permissionState: { profileId: session.profileId, reviewerAttached: false,
     reviewerAuthority: read('script.json', {}).reviewerAuthority ?? REVIEWERS[session.profileId] ?? 'autoReview' } } : {}),
 })
+// The approval modes a real Muse has been seen to name or take (docs/verification/muse-provider.md). Any other is refused.
+const APPROVAL_MODES = ['denyUnmatched', 'promptUnmatched', 'onRequest', 'allowAll']
 const notify = (method, params) => send({ method, params })
 function approvalUpdate(approval) {
   return { approvalId: approval.approvalId, sessionId: approval.sessionId, subject: approval.subject,
@@ -344,6 +346,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   else if (frame.method === 'model/list') result({ models: MODELS, defaultModelId: MODELS.find(model => model.isDefault)?.modelId ?? null, source: script.catalogSource ?? startup.catalogSource ?? (MODELS.length ? 'providerCatalog' : 'bundledCatalog') })
   else if (frame.method === 'session/start') {
     if (p.config?.mcpServers && !granted.includes('sessionMcp')) { capabilityRequired(frame.id); return }
+    if (p.approvalMode !== undefined && !APPROVAL_MODES.includes(p.approvalMode)) { fail('invalidParams', `Unknown approval mode ${p.approvalMode}`); return }
     if (script.ceiling && ['allowAll', 'onRequest'].includes(p.approvalMode)) { fail('commandRejected', 'Refused by the fixture ceiling', 'approval_mode_ceiling'); return }
     if (p.permissionProfile !== undefined && (script.permissionProfiles === false || ephemeral)) { fail('commandRejected', 'Unknown permission profile', ephemeral ? 'permission_profile_ephemeral_fixed' : 'permission_profile_unknown'); return }
     let sessionId = p.sessionId
@@ -430,6 +433,7 @@ createInterface({ input: process.stdin }).on('line', line => {
     result({ modelId: p.model.modelId, previousModelId })
   } else if (frame.method === 'session/setApprovalMode') {
     const session = hold(p.sessionId); if (!session) { fail('sessionNotFound', 'Unknown session'); return }
+    if (!APPROVAL_MODES.includes(p.mode)) { fail('invalidParams', `Unknown approval mode ${p.mode}`); return }
     if (script.ceiling && ['allowAll', 'onRequest'].includes(p.mode)) { fail('commandRejected', 'Refused by the fixture ceiling', 'approval_mode_ceiling'); return }
     const previousMode = session.mode; session.mode = p.mode; save()
     notify('session/approvalModeChanged', { sessionId: session.sessionId, mode: p.mode, source: 'wire' })
