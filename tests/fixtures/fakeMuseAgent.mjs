@@ -122,6 +122,8 @@ function requestApproval(session, action) {
   session.pendingApprovals = [...(session.pendingApprovals ?? []), approval]; save()
   if (!read('script.json', {}).suppressApproval) notify('approval/requested', approval)
 }
+const askedInputs = session => (session.pendingInputs ?? []).map(item => ({ userInputId: item.userInputId, sessionId: session.sessionId, turnId: session.activeTurnId ?? 'unknown',
+  toolName: 'request_user_input', questions: item.questions ?? [{ id: 'q1', header: 'Fixture', question: item.text, selection: { mode: 'single' }, options: [] }] }))
 function addItem(session, item, tell = true) {
   const at = session.items.findIndex(candidate => candidate.itemId === item.itemId)
   if (at >= 0) session.items[at] = item; else session.items.push(item)
@@ -381,6 +383,11 @@ createInterface({ input: process.stdin }).on('line', line => {
     const pendingRequests = [...(session.pendingApprovals ?? []).map(item => ({ kind: 'approval', approvalId: item.approvalId })),
       ...(session.pendingInputs ?? []).map(item => ({ kind: 'userInput', userInputId: item.userInputId }))]
     const snapshot = globalThis.structuredClone({ session: view(session, true), history: { mode: 'inline', items: p.excludeItems ? null : session.items, totalItemCount: session.items.length, nextCursor: null, snapshot: null }, pendingRequests, viewCursor: cursor(session) })
+    // `resumeAsksAgain` has Muse ask for everything it holds again before it answers the resume.
+    if (script.resumeAsksAgain) {
+      for (const approval of session.pendingApprovals ?? []) notify('approval/requested', approval)
+      for (const input of askedInputs(session)) notify('userInput/requested', input)
+    }
     if (script.moveDuringResume) {
       writeFileSync(path('script.json'), JSON.stringify({ ...script, moveDuringResume: undefined }))
       session.modelId = script.moveDuringResume; save()
@@ -506,7 +513,7 @@ createInterface({ input: process.stdin }).on('line', line => {
     if (script.rejectPendingList) { fail(script.rejectPendingList === true ? 'commandRejected' : script.rejectPendingList, 'Scripted list refusal'); return }
     if (script.pendingList !== undefined) { result(script.pendingList); return }
     const session = hold(p.sessionId); if (!session) { fail('sessionNotFound', 'Unknown session'); return }
-    const snapshot = globalThis.structuredClone({ approvals: session.pendingApprovals ?? [], userInputs: (session.pendingInputs ?? []).map(item => ({ userInputId: item.userInputId, sessionId: session.sessionId, turnId: session.activeTurnId ?? 'unknown', toolName: 'request_user_input', questions: item.questions ?? [{ id: 'q1', header: 'Fixture', question: item.text, selection: { mode: 'single' }, options: [] }] })) })
+    const snapshot = globalThis.structuredClone({ approvals: session.pendingApprovals ?? [], userInputs: askedInputs(session) })
     if (script.pendingListRace) {
       writeFileSync(path('script.json'), JSON.stringify({ ...script, pendingListRace: undefined, holdPendingList: undefined }))
       if (script.pendingListRace === 'request') requestApproval(session, { text: 'A new approval after the read' })
