@@ -1362,13 +1362,13 @@ impl ProviderAdapter for AcpAdapter {
                 .cloned();
             let session_id = match existing {
                 None => {
+                    // The record carries what Node's schema requires, so Node reads it after a rollback (ADR-0214).
+                    // The model is the one the thread asked for, or the one Node saved for it; Node confirms it again
+                    // when it next loads the session.
+                    let mut record = AcpThreadRecord::created(flavor, &self.shared.data_directory, &req, String::new());
                     let servers = self.tool_servers(&proc, &req.thread_id, false).await?;
-                    // Windows Hermes can stall when a new ChatGPT session creates and attaches its HTTP tool servers
-                    // together, so Node attaches them with a load straight after; so does this.
-                    let attach_after_create = cfg!(windows)
-                        && flavor == AcpFlavor::Hermes
-                        && !servers.is_empty()
-                        && req.model_id.as_deref().is_some_and(is_hermes_chatgpt_model);
+                    let saved_model = record.extra.get("modelId").and_then(Value::as_str);
+                    let attach_after_create = hermes_attaches_after_create(cfg!(windows), flavor, !servers.is_empty(), saved_model);
                     let mut params = json!({
                         "cwd": req.cwd,
                         "mcpServers": if attach_after_create { Vec::new() } else { servers.clone() },
@@ -1394,9 +1394,7 @@ impl ProviderAdapter for AcpAdapter {
                             .await?;
                         proc.record_session_config(&sid, &attached);
                     }
-                    // The record carries what Node's schema requires, so Node reads it after a rollback (ADR-0214).
-                    // The model is the one the thread asked for; Node confirms it again when it next loads the session.
-                    let record = AcpThreadRecord::created(flavor, &self.shared.data_directory, &req, sid.clone());
+                    record.session_id = sid.clone();
                     self.shared.records.lock().unwrap().insert(req.thread_id.clone(), record);
                     self.shared
                         .native_to_sotto
@@ -2312,6 +2310,13 @@ fn grok_tool_admission(params: &Value, servers: &[(String, Vec<String>)]) -> Opt
     ours.then(|| json!({ "outcome": { "outcome": "selected", "optionId": once["optionId"] } }))
 }
 
+/// Whether a new Hermes session is made with no tool servers and given them with a load straight after, as Node does:
+/// on Windows, where Hermes can stall when a new ChatGPT session creates and attaches its HTTP servers together, for a
+/// thread with servers to give whose saved model (Node's `alias.modelId`) is a ChatGPT one.
+fn hermes_attaches_after_create(windows: bool, flavor: AcpFlavor, has_servers: bool, saved_model: Option<&str>) -> bool {
+    windows && flavor == AcpFlavor::Hermes && has_servers && saved_model.is_some_and(is_hermes_chatgpt_model)
+}
+
 /// Node's `isHermesChatGptModel`: a model Hermes reaches through the ChatGPT sign-in.
 fn is_hermes_chatgpt_model(model_id: &str) -> bool {
     crate::workspace::parse_public_provider_entity_id(model_id)
@@ -2450,6 +2455,32 @@ mod tests {
             }
             let _ = adapter.disconnect().await;
         }
+    }
+
+    /// Windows Hermes is given its servers after the session is made by the thread's saved model, as Node checks
+    /// `alias.modelId`: a send that names no model still goes by the ChatGPT model Node saved for the thread.
+    #[test]
+    fn hermes_attaches_after_create_by_the_threads_saved_model() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("hermes-threads.json"),
+            json!({ "t": { "projectId": "project-1", "cwd": "/w", "title": "T", "createdAt": "2026-12-01T10:00:00.000Z", "modelId": "openai-codex/gpt-5.5", "origins": [] } }).to_string(),
+        )
+        .unwrap();
+        let saved = AcpThreadRecord::created(AcpFlavor::Hermes, dir.path(), &send("t", "m-1", dir.path()), String::new());
+        let saved_model = saved.extra.get("modelId").and_then(Value::as_str);
+        assert_eq!(saved_model, Some("openai-codex/gpt-5.5"), "a send with no model keeps the saved one");
+        assert!(hermes_attaches_after_create(true, AcpFlavor::Hermes, true, saved_model));
+        assert!(!hermes_attaches_after_create(false, AcpFlavor::Hermes, true, saved_model), "only on Windows");
+        assert!(!hermes_attaches_after_create(true, AcpFlavor::Hermes, false, saved_model), "only with servers to give");
+        assert!(!hermes_attaches_after_create(true, AcpFlavor::Grok, true, saved_model));
+
+        let mut asked = send("u", "m-2", dir.path());
+        asked.model_id = Some("native:hermes:model:openai-codex/gpt-5.5".into());
+        let requested = AcpThreadRecord::created(AcpFlavor::Hermes, dir.path(), &asked, String::new());
+        assert!(hermes_attaches_after_create(true, AcpFlavor::Hermes, true, requested.extra.get("modelId").and_then(Value::as_str)));
+        let other = AcpThreadRecord::created(AcpFlavor::Hermes, dir.path(), &send("v", "m-3", dir.path()), String::new());
+        assert!(!hermes_attaches_after_create(true, AcpFlavor::Hermes, true, other.extra.get("modelId").and_then(Value::as_str)));
     }
 
     #[test]
