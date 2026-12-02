@@ -29,6 +29,8 @@ use crate::workspace::{
 pub const MUSE_THREADS_FILE: &str = "muse-threads.json";
 /// What a turn says when its host exits under it, as Node's `THREAD_PROCESS_LOST`.
 const THREAD_PROCESS_LOST: &str = "Muse stopped before this reply finished, so it may be cut short. Send a message to carry on.";
+/// What it says when Sotto stopped the host over a gap in its stream (`view/gap`).
+const MUSE_STREAM_GAP: &str = "Muse dropped some messages, so Sotto stopped it and this reply may be cut short. The conversation is kept. Send a message to carry on.";
 /// What a turn Muse 1.4.12 failed for a compacted session's servers says while the thread moves onto a copy, and what it
 /// says when the copy could not be made, as Node's `MUSE_COPYING_CONVERSATION` and `MUSE_COPY_FAILED`.
 const MUSE_COPYING_CONVERSATION: &str = "Muse could not give this thread its tools after its conversation was compacted, so Sotto is moving the thread onto a copy of the conversation. Nothing was lost. Send your message again.";
@@ -376,8 +378,6 @@ enum Uncompacted {
 enum HostMode {
     #[default]
     Unknown,
-    /// Its stream dropped what Muse may have said of this or asked, so nothing is asked or sent until the session is read again.
-    Behind,
     /// Muse was asked to open the session, and its answer says which it is in unless Muse has said it changed since.
     Opening,
     /// Muse was asked for it and has not said it took it.
@@ -396,8 +396,8 @@ struct MuseHost {
     /// Set once this host exited by itself, before its thread's cards go, which is before it is marked `gone`.
     lost: Arc<AtomicBool>,
     mode: Arc<Mutex<HostMode>>,
-    /// Muse has said something of a turn here since the session was last asked to open. Until then what `active_turns` has for the
-    /// thread can be left from a host before this one (#2968), and no turn is known to run.
+    /// Muse has said something of a turn here. Until then what `active_turns` has for the thread can be left from a host before this
+    /// one (#2968), and no turn is known to run.
     turn_heard: Arc<AtomicBool>,
 }
 
@@ -422,8 +422,6 @@ struct MspProcess {
     /// Held while a settings change is made here, and by a send from before it sets its mode until Muse has answered its
     /// message, so no other mode is set between the two, or under the turn before this host knows of it.
     settings: Arc<tokio::sync::Mutex<()>>,
-    /// A gap in the stream is being caught up with (`catch_up`), or is about to be. Changed under `mode`.
-    catching_up: AtomicBool,
 }
 
 impl std::ops::Deref for MspProcess {
@@ -517,13 +515,13 @@ impl MspProcess {
             session_mcp: AtomicBool::new(false),
             opening: tokio::sync::Mutex::default(),
             settings: Arc::default(),
-            catching_up: AtomicBool::new(false),
         });
         // Weak, so the reader never keeps its host from being dropped and killed.
         let reader_host = Arc::downgrade(&proc);
 
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
+            let mut lost = THREAD_PROCESS_LOST;
             while let Ok(Some(line)) = lines.next_line().await {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
@@ -556,6 +554,12 @@ impl MspProcess {
                     if owner.is_some() && !reads_as_notification(method, &params) {
                         break;
                     }
+                    // Node reads the session again on the same host. This one keeps no history to read it into, so the host ends and the
+                    // thread's next send opens the session afresh (ADR-0079).
+                    if owner.is_some() && method == "view/gap" {
+                        lost = MUSE_STREAM_GAP;
+                        break;
+                    }
                     if matches!(method, "approval/requested" | "approval/updated" | "approval/resolved" | "userInput/requested" | "userInput/settled") {
                         if let Some(owner) = &owner {
                             reader.shared.hear_request(method, &params, owner, &reader);
@@ -580,16 +584,6 @@ impl MspProcess {
                         }
                     } else if method == "item/completed" && is_compaction(&params["item"]) {
                         *reader.tools.uncompacted.lock().unwrap() = Uncompacted::Unknown;
-                    } else if method == "view/gap" {
-                        let thread_id = owner.clone().filter(|thread_id| reader.shared.session_of(thread_id).is_some());
-                        if let (Some(thread_id), Some(host)) = (thread_id, reader_host.upgrade()) {
-                            let mut mode = reader.mode.lock().unwrap();
-                            *mode = HostMode::Behind;
-                            // This reader delivers the answers it waits for, so it runs on its own, and one at a time.
-                            if !host.catching_up.swap(true, Ordering::SeqCst) {
-                                tokio::spawn(Arc::clone(&host).catch_up(thread_id, timeout_ms));
-                            }
-                        }
                     }
                     reader.shared.handle_notification(method, params);
                 }
@@ -603,7 +597,7 @@ impl MspProcess {
             if !reader.gone.load(Ordering::SeqCst) {
                 if let Some(thread_id) = &owner {
                     reader.lost.store(true, Ordering::SeqCst);
-                    reader.shared.host_lost(thread_id);
+                    reader.shared.host_lost(thread_id, lost);
                 }
             }
             // Marked before the waiting requests hear it, so none of them takes this host for its thread's.
@@ -931,11 +925,11 @@ impl MuseSharedState {
         requests.note(thread_id, &key);
     }
 
-    /// Node's `processLost`: a thread's host exited by itself, so its cards go, and its running turn ends as failed and
-    /// says why. The thread's next send starts a new host.
-    fn host_lost(&self, thread_id: &str) {
+    /// Node's `processLost`: a thread's host exited by itself, or said what ends it, so its cards go, and its running turn ends as
+    /// failed and says why. The thread's next send starts a new host.
+    fn host_lost(&self, thread_id: &str, said: &str) {
         self.clear_cards(thread_id);
-        self.end_running_turn(thread_id, THREAD_PROCESS_LOST);
+        self.end_running_turn(thread_id, said);
     }
 
     /// Ends the turn a thread's host was running when it went, as failed, saying why.
@@ -1221,7 +1215,6 @@ impl MuseHost {
         }
         let mut mode = self.mode.lock().unwrap();
         let stands = match *mode {
-            HostMode::Behind => true,
             HostMode::Asked(known) | HostMode::Confirmed(known) => said["mode"] == known,
             HostMode::Opening | HostMode::Unknown => false,
         };
@@ -1234,11 +1227,9 @@ impl MuseHost {
 impl MspProcess {
     /// Asks Muse to open the session here, by a start or a resume, and takes the turn and the mode its answer describes the session
     /// with as its own word, as Node's `open` does, where its stream has said nothing of them since. A mode that is not there, or
-    /// is none Sotto sets, says nothing. Nor does that of a turn this host finds running as it first opens the session, which can have
-    /// begun in another.
+    /// is none Sotto sets, says nothing. Nor does that of a turn this host finds running, which can have begun in another.
     async fn open_session(&self, thread_id: &str, method: &str, params: Value, timeout_ms: u64) -> Result<Value, MspRejection> {
         *self.mode.lock().unwrap() = HostMode::Opening;
-        self.turn_heard.store(false, Ordering::SeqCst);
         let opened = self.request(method, params, timeout_ms).await?;
         let session = &opened["session"];
         if session["status"] == "running" || session["activeTurnId"].is_string() {
@@ -1248,7 +1239,7 @@ impl MspProcess {
                 *turn = session["activeTurnId"].as_str().unwrap_or(turn).to_string();
             }
         }
-        let found_running = !self.tools.built.load(Ordering::SeqCst) && self.running(thread_id);
+        let found_running = self.running(thread_id);
         let mut mode = self.mode.lock().unwrap();
         if *mode == HostMode::Opening {
             let named = ["allowAll", "onRequest", "promptUnmatched"].into_iter().find(|mode| session["approvalMode"]["mode"] == *mode);
@@ -1256,30 +1247,6 @@ impl MspProcess {
         }
         drop(mode);
         Ok(opened)
-    }
-
-    /// Node's `resync`, after a gap in the stream: resumes the session here again, for its mode and its turn, and reads what Muse still
-    /// asks. Sends and settings changes wait meanwhile. A gap heard during one starts no other, as in Node, and leaves the mode
-    /// unknown. A host that cannot be read is ended, as Node's `processLost` ends it, and one that has yet to open the session is read
-    /// as it does. This host keeps no history, so a reply or a turn's end the gap took is not read.
-    async fn catch_up(self: Arc<Self>, thread_id: String, timeout_ms: u64) {
-        let _settings = self.settings.lock().await;
-        let mut read = true;
-        if let Some(session_id) = self.shared.session_of(&thread_id).filter(|_| self.tools.built.load(Ordering::SeqCst)) {
-            let params = json!({ "commandId": muse_command_id(), "sessionId": session_id, "excludeItems": true });
-            read = match self.open_session(&thread_id, "session/resume", params, timeout_ms).await {
-                Ok(resumed) => self.show_open_requests(&thread_id, &session_id, &resumed, timeout_ms).await.is_ok(),
-                Err(_) => false,
-            };
-        }
-        if let Some(child) = self.child.lock().unwrap().as_mut().filter(|_| !read) {
-            let _ = child.start_kill();
-        }
-        let mut mode = self.mode.lock().unwrap();
-        self.catching_up.store(false, Ordering::SeqCst);
-        if *mode == HostMode::Behind {
-            *mode = HostMode::Unknown;
-        }
     }
 
     /// Shows what Muse still asks once its session is resumed, as Node's open shows it, or answers what a send says when it cannot be read.
@@ -1873,18 +1840,8 @@ impl MuseAdapter {
             let mut before = Default::default();
             self.shared.save_change(thread_id, |record| before = record.want_mode(Some(json!(recorded)), Some(json!(false)))).map_err(|_| None)?;
             let params = json!({ "commandId": muse_command_id(), "sessionId": session_id, "mode": mode });
-            let sent = {
-                let mut known = proc.mode.lock().unwrap();
-                if *known == HostMode::Behind {
-                    return Err(Some(MspRejection::plain("Muse’s session is being read again.")));
-                }
-                *known = HostMode::Asked(mode);
-                proc.send("session/setApprovalMode", params)
-            };
-            let set = match sent {
-                Ok(sent) => proc.reply(sent, self.config.request_timeout_ms).await,
-                Err(rejection) => Err(rejection),
-            };
+            *proc.mode.lock().unwrap() = HostMode::Asked(mode);
+            let set = proc.request("session/setApprovalMode", params, self.config.request_timeout_ms).await;
             let answer = set.inspect_err(|rejection| {
                 if rejection.refused {
                     let [pending, confirmed] = before;
@@ -3053,7 +3010,7 @@ mod tests {
             while !on_its_way(&adapter, &card) && Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            adapter.shared.host_lost("t");
+            adapter.shared.host_lost("t", THREAD_PROCESS_LOST);
             host.gone.store(true, Ordering::SeqCst);
             drop(held);
         };
@@ -4452,129 +4409,88 @@ mod tests {
         let _ = adapter.disconnect().await;
     }
 
-    /// After a gap in its stream the session is resumed and what Muse asks is read again on the same host, as in Node, so an approval
-    /// the gap took is shown while its turn runs. A send waits for that, and goes by the mode and the turn Muse then describes. A
-    /// host that cannot read it ends, with its turn.
+    /// A gap in its stream ends a host as one that exited, unlike in Node: its turn says why, its cards go and nothing starts by
+    /// itself. The thread's next send opens the session on a new host, which shows an approval the gap took and confirms the mode.
+    /// With no turn running nothing is said.
     #[tokio::test]
-    async fn a_gap_in_the_stream_is_read_again() {
-        let running = |described: Value| json!({ "answers": { "session/resume": format!(r#"{{ "jsonrpc": "2.0", "id": $id, "result": {} }}"#, json!({ "session": described })) } });
-        for (case, scripted) in [
-            ("asked", json!({ "suppressApproval": true })),
-            ("steered", json!({})),
-            ("no mode", json!({ "approvalMode": null })),
-            ("a turn it took", running(json!({ "activeTurnId": "turn-2" }))),
-            ("not resumed", json!({ "rejectResume": true })),
-            ("not listed", json!({ "rejectPendingList": true })),
-        ] {
+    async fn a_gap_in_the_stream_ends_its_host() {
+        for (running, asks) in [(true, true), (true, false), (false, false)] {
             let (dir, adapter) = fake(json!({}));
             let (tx, mut events) = mpsc::unbounded_channel();
             *adapter.shared.events_tx.lock().unwrap() = Some(tx);
             adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
-            if matches!(case, "no mode" | "a turn it took") {
+            act(dir.path(), &adapter, "t", json!({ "type": "question", "text": "Which port?" })).await;
+            next_card(&mut events).await.unwrap();
+            if !running {
                 turn_over(dir.path(), &adapter).await;
             }
-            script(dir.path(), scripted);
-            if case == "asked" {
+            script(dir.path(), json!({ "suppressApproval": true, "approvalMode": null }));
+            if asks {
                 act(dir.path(), &adapter, "t", json!({ "type": "permission", "text": "make deploy" })).await;
-            }
-            while events.try_recv().is_ok() {}
-            let host = adapter.thread_procs.lock().await["t"].clone();
-            act(dir.path(), &adapter, "t", json!({ "type": "gap" })).await;
-            // Its answer comes after the gap, so the host has heard that.
-            let _ = host.call("session/list", json!({}), 10_000).await;
-            if case.starts_with("not") {
-                let seen = events_until(&mut events, |event| matches!(event, ProviderEvent::TurnCompleted { .. })).await;
-                assert!(seen.iter().any(|event| matches!(event, ProviderEvent::ActivityUpserted { activity, .. } if activity["error"] == THREAD_PROCESS_LOST)), "{case}: {seen:?}");
-                host_gone(&adapter).await;
-                continue;
-            }
-            let sent = adapter.send_message(send("t", "m-2", dir.path())).await;
-            let (words, expected): (_, &[&str]) = match case {
-                "asked" => (Some(MUSE_REQUESTS_OPEN), &["turn"]),
-                "steered" => (None, &["turn", "steer"]),
-                "no mode" => (None, &["turn", "promptUnmatched", "turn"]),
-                _ => (Some(MUSE_TURN_MODE_UNKNOWN), &["turn"]),
-            };
-            assert_eq!((sent.err().as_deref(), asked(dir.path())), (words, expected.iter().map(|asked| asked.to_string()).collect()), "{case}");
-            assert_eq!((frames(dir.path(), "session/resume").len(), frames(dir.path(), "approval/listPending").len(), frames(dir.path(), "initialize").len()), (1, 1, 1), "{case}");
-            if case == "asked" {
-                assert_eq!(next_card(&mut events).await.unwrap()["text"], "make deploy");
-            }
-            act(dir.path(), &adapter, "t", json!({ "type": "gap" })).await;
-            assert_eq!(frames_soon(dir.path(), "session/resume", 2).await.len(), 2, "{case}: and so is the next");
-            let _ = adapter.disconnect().await;
-        }
-    }
-
-    /// A gap heard as a new host opens the session is covered by that, or by the next send's where Muse refuses it: it is never resumed
-    /// without its servers. One heard each time a session is read again starts no reading of its own.
-    #[tokio::test]
-    async fn a_gap_heard_while_the_session_is_read_starts_no_other_reading() {
-        let gap = json!({ "jsonrpc": "2.0", "method": "view/gap", "params": {} }).to_string();
-        for refused in [false, true] {
-            let (dir, adapter) = fake(json!({}));
-            adapter.use_thread_tools(one_thread("t"));
-            adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
-            turn_over(dir.path(), &adapter).await;
-            let answer = if refused { json!({ "error": { "code": 1, "message": "No" } }) } else { json!({ "result": { "session": { "approvalMode": { "mode": "promptUnmatched" } } } }) };
-            let answer = answer.to_string();
-            script(dir.path(), json!({ "answers": { "session/resume": format!(r#"{gap}{}{{ "jsonrpc": "2.0", "id": $id, {}"#, '\n', &answer[1..]) } }));
-            if refused {
-                adapter.disconnect().await.unwrap();
-                assert_eq!(adapter.send_message(send("t", "m-2", dir.path())).await.unwrap_err(), "No");
-                script(dir.path(), json!({}));
             } else {
-                act(dir.path(), &adapter, "t", json!({ "type": "gap" })).await;
+                script(dir.path(), json!({ "approvalMode": null, "pendingList": {} }));
             }
-            adapter.thread_procs.lock().await["t"].call("session/list", json!({}), 10_000).await.unwrap();
-            adapter.send_message(send("t", "m-3", dir.path())).await.unwrap();
-            assert_eq!(asked(dir.path()), if refused { vec!["turn", "turn"] } else { vec!["turn", "promptUnmatched", "turn"] }, "refused: {refused}");
-            let resumes = frames(dir.path(), "session/resume");
-            assert_eq!(resumes.iter().map(|resume| servers(resume).is_some()).collect::<Vec<_>>(), if refused { vec![true, true] } else { vec![false] }, "refused: {refused}");
+            let pid = adapter.thread_procs.lock().await["t"].child.lock().unwrap().as_ref().unwrap().id().unwrap();
+            while events.try_recv().is_ok() {}
+            act(dir.path(), &adapter, "t", json!({ "type": "gap" })).await;
+            host_gone(&adapter).await;
+            process_ended(pid).await;
+            let said: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+            if running {
+                assert!(matches!(&said[0], ProviderEvent::RequestCleared { .. }), "{said:?}");
+                assert!(matches!(&said[1], ProviderEvent::ActivityUpserted { activity, .. } if activity["status"] == "failed" && activity["error"] == MUSE_STREAM_GAP), "{said:?}");
+                assert!(matches!(&said[2], ProviderEvent::TurnCompleted { status, .. } if status == "failed"), "{said:?}");
+            }
+            assert_eq!(said.len(), if running { 3 } else { 0 }, "{said:?}");
+            assert_eq!((frames(dir.path(), "initialize").len(), frames(dir.path(), "session/resume").len()), (1, 0), "nothing starts by itself");
+            let sent = adapter.send_message(send("t", "m-2", dir.path())).await;
+            assert_eq!(sent.err().as_deref(), asks.then_some(MUSE_REQUESTS_OPEN));
+            if asks {
+                assert!(matches!(next_card(&mut events).await, Some(card) if card["kind"] == "permission" && card["text"] == "make deploy"));
+            }
+            let expected: &[&str] = if asks { &["turn"] } else { &["turn", "promptUnmatched", "turn"] };
+            assert_eq!(asked(dir.path()), expected);
+            assert_eq!((frames(dir.path(), "initialize").len(), frames(dir.path(), "session/resume").len(), frames(dir.path(), "approval/listPending").len()), (2, 1, 1));
             let _ = adapter.disconnect().await;
         }
     }
 
-    /// A send that had its turn to go before the gap was heard asks for no mode and starts no turn, whether it had yet to ask for its
-    /// mode or only its model was left, so nothing goes before what the gap took is read.
+    /// One heard while the session is opened, or while a message or an answer is on its way, says what a host that exits then does.
     #[tokio::test]
-    async fn no_send_goes_between_a_gap_and_its_reading() {
-        for asking in ["mode", "model"] {
+    async fn a_gap_heard_while_muse_is_asked_something_loses_it() {
+        for (method, words) in [("session/start", MUSE_NOT_OPENED), ("session/resume", MUSE_NOT_OPENED), ("session/setApprovalMode", MUSE_MODE_NOT_SET), ("turn/start", MUSE_SEND_LOST), ("approval/decide", MUSE_ANSWER_UNKNOWN)] {
+            let gap = json!({ "answers": { method: r#"{ "jsonrpc": "2.0", "method": "view/gap", "params": {} }"# } });
             let (dir, adapter) = fake(json!({}));
-            adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
-            turn_over(dir.path(), &adapter).await;
-            script(dir.path(), json!({ "parkSetModel": "another-model", "suppressApproval": true }));
-            let full = |model: &str| SendMessageRequest { model_id: Some(model.into()), runtime_mode: Some("full-access".into()), ..send("t", "m-2", dir.path()) };
-            // What Muse says of its mode after the gap does not stand for what it took.
-            let said = json!({ "jsonrpc": "2.0", "method": "session/approvalModeChanged", "params": { "sessionId": adapter.shared.session_of("t"), "mode": "onRequest" } });
-            // The change holds the host's settings, and the send waits for them.
-            let change = async {
-                if asking == "mode" {
-                    adapter.configure_thread("t".into(), Some("another-model".into()), None, None).await.unwrap();
-                }
-            };
-            let going = async {
-                if asking == "mode" {
-                    assert_eq!(frames_soon(dir.path(), "session/setModel", 1).await.len(), 1);
-                }
-                adapter.send_message(full("another-model")).await
-            };
-            let gap = async {
-                assert_eq!(frames_soon(dir.path(), "session/setModel", 1).await.len(), 1);
-                for _ in 0..10 {
-                    tokio::task::yield_now().await;
-                }
+            let (tx, mut events) = mpsc::unbounded_channel();
+            *adapter.shared.events_tx.lock().unwrap() = Some(tx);
+            if method != "session/start" {
+                adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+            }
+            let lost = if method == "approval/decide" {
                 act(dir.path(), &adapter, "t", json!({ "type": "permission", "text": "make deploy" })).await;
-                act(dir.path(), &adapter, "t", json!({ "type": "gap" })).await;
-                act(dir.path(), &adapter, "t", json!({ "type": "line", "line": said.to_string() })).await;
-                act(dir.path(), &adapter, "t", json!({ "type": "release-set-model" })).await;
+                let card = next_card(&mut events).await.unwrap();
+                script(dir.path(), gap);
+                let lost = adapter.answer_request(approve(&card)).await;
+                assert_eq!((stands(&adapter, &card), answered_ids(dir.path())), (None, vec![card["id"].clone()]));
+                script(dir.path(), json!({ "pendingList": {} }));
+                lost
+            } else {
+                if method != "session/start" {
+                    turn_over(dir.path(), &adapter).await;
+                }
+                if method == "session/resume" {
+                    adapter.disconnect().await.unwrap();
+                }
+                script(dir.path(), gap);
+                let lost = adapter.send_message(SendMessageRequest { runtime_mode: Some("auto".into()), ..send("t", "m-2", dir.path()) }).await.map(|_| ());
+                script(dir.path(), json!({}));
+                lost
             };
-            let ((), sent, ()) = tokio::join!(change, going, gap);
-            assert_eq!(sent.unwrap_err(), MUSE_MODE_NOT_SET, "{asking}");
-            let before: &[&str] = if asking == "mode" { &["turn", "model"] } else { &["turn", "allowAll", "model"] };
-            assert_eq!(asked(dir.path()), before, "{asking}");
-            assert_eq!(adapter.send_message(full("another-model")).await.unwrap_err(), MUSE_REQUESTS_OPEN, "{asking}");
-            assert_eq!(asked(dir.path()), before, "{asking}");
+            assert_eq!(lost.unwrap_err(), words, "{method}");
+            host_gone(&adapter).await;
+            let hosts = frames(dir.path(), "initialize").len();
+            adapter.send_message(send("t", "m-3", dir.path())).await.unwrap();
+            assert_eq!(frames(dir.path(), "initialize").len(), hosts + 1, "{method}: a new host");
             let _ = adapter.disconnect().await;
         }
     }
