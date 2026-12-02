@@ -123,6 +123,9 @@ pub fn advertised_features() -> Vec<String> {
         "project-setup".into(),
         "project-git-init".into(),
         "branch-moves".into(),
+        "thread-move".into(),
+        "thread-move-keep".into(),
+        "thread-move-source".into(),
         // Host plugin copy and GitHub sign-in features (`plugin-account-copies`, `plugin-mail-copies`,
         // `plugin-meshy-copies`, `plugin-elevenlabs-copies`, `plugin-github-sign-in`) stay unadvertised
         // until Rust threads run the `sotto_plugins` MCP server, so desktops never ship secrets the host
@@ -507,6 +510,9 @@ fn features_for_client(features: &[String], is_desktop: bool, desktop_on_listene
             let is_recorded_desktop_only = matches!(
                 s,
                 "branch-moves"
+                    | "thread-move"
+                    | "thread-move-keep"
+                    | "thread-move-source"
                     | "plugin-account-copies"
                     | "plugin-mail-copies"
                     | "plugin-meshy-copies"
@@ -533,7 +539,7 @@ pub struct HostState {
     pub started_by: Option<String>,
     pub pairing: Arc<Mutex<PairedClients>>,
     pub desktops: Arc<Mutex<DesktopClients>>,
-    pub memory: Mutex<MemoryStore>,
+    pub memory: Arc<Mutex<MemoryStore>>,
     pub subagents: Mutex<SubagentStore>,
     pub credentials: Arc<Mutex<HostCredentials>>,
     pub coordinator: CoordinatorHandle,
@@ -557,6 +563,9 @@ pub struct HostState {
     pub sign_ins: Arc<sotto_core::provider_sign_in::ProviderSignIns>,
     /// Branch bundle transfers (`branch-moves`, ADR-0105 decision 8), shared by both listeners.
     pub branch_moves: Arc<sotto_core::branch_moves::HostBranchMoves>,
+    /// Thread moves (`thread-move`, `thread-move-keep`, `thread-move-source`, ADR-0105 decision 7),
+    /// shared by both listeners.
+    pub thread_moves: Arc<sotto_core::thread_moves::HostThreadMoves>,
     /// Host plugins: account copies, shared spending, 3D model/sound views, and GitHub sign-in (ADR-0205).
     pub plugins: Arc<sotto_core::host_plugins::HostPlugins>,
 }
@@ -1115,6 +1124,30 @@ impl RunningServer {
             .await;
         }
 
+        let memory = Arc::new(Mutex::new(memory));
+        let thread_move_sources = Arc::new(sotto_core::thread_moves::HostThreadMoveSources::new(
+            &abs_data_directory,
+            coordinator.clone(),
+            // No open-delegations check until this host owns delegations (`host-delegation` is
+            // still a parity gap). The delegation slice passes `delegations.hasOpen` here, as
+            // `threadMovesHost.ts` does, so a parent with open but idle workers is never moved.
+            None,
+        ));
+        let may_answer_memory = Arc::clone(&memory);
+        let thread_moves = Arc::new(sotto_core::thread_moves::HostThreadMoves::new(
+            &abs_data_directory,
+            coordinator.clone(),
+            Arc::new(move |cid| {
+                may_answer_memory
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.may_grant_remote(cid).ok())
+                    .unwrap_or(false)
+            }),
+            Some(thread_move_sources),
+        ));
+        thread_moves.start().await;
+
         let state = Arc::new(HostState {
             data_directory: config.data_directory.clone(),
             host_id: config.host_id,
@@ -1125,7 +1158,7 @@ impl RunningServer {
             started_by: config.started_by,
             pairing,
             desktops,
-            memory: Mutex::new(memory),
+            memory,
             subagents: Mutex::new(subagents),
             credentials,
             coordinator,
@@ -1144,6 +1177,7 @@ impl RunningServer {
             project_copies: sotto_core::project_setup::ProjectCopies::new(),
             sign_ins,
             branch_moves,
+            thread_moves,
             plugins,
         });
 
@@ -1293,6 +1327,8 @@ impl RunningServer {
         self.state.project_copies.close().await;
         // Stop any active provider CLI sign-ins on shutdown (ADR-0037).
         self.state.sign_ins.close();
+        // Stop accepting new thread-move steps on shutdown (ADR-0105 decision 7).
+        self.state.thread_moves.close();
         // Drop any staged branch move transfers on shutdown (ADR-0105 decision 8).
         self.state.branch_moves.close().await;
         let _ = self.descriptor_stop_tx.send(true);
@@ -2516,7 +2552,13 @@ impl<'a> CommandReceipt<'a> {
             selected_thread_id,
         );
         let receipts = Arc::clone(&state.receipts);
-        let plugins_on_delete = deleted_thread_id.map(|tid| (Arc::clone(&state.plugins), tid));
+        let cleanup_on_delete = deleted_thread_id.map(|tid| {
+            (
+                Arc::clone(&state.plugins),
+                Arc::clone(&state.thread_moves),
+                tid,
+            )
+        });
         let (client_key, request_key) = (client_id.to_string(), request_id.clone());
         let (ended_tx, ended_rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
@@ -2525,10 +2567,10 @@ impl<'a> CommandReceipt<'a> {
                 Err(err) => Err(err),
             };
             receipts.lock().unwrap().settle(&client_key, &request_key, ended_receipt(is_answer, &outcome));
-            if let (Some((plugins, tid)), Ok(raw_shell)) = (plugins_on_delete, &outcome) {
+            if let (Some((plugins, thread_moves, tid)), Ok(raw_shell)) = (cleanup_on_delete, &outcome) {
                 // `delete-thread` does not clear a stale `coordinator.error` left by an earlier refused
-                // command, so forget plugin records whenever the thread is no longer present in the shell
-                // (matching Node's `onThreadsDeleted` in `src/host/index.ts:350`).
+                // command, so forget plugin and thread-move records whenever the thread is no longer present
+                // in the shell (matching Node's `onThreadsDeleted` in `src/host/index.ts:350`).
                 let still_present = raw_shell
                     .get("host")
                     .and_then(|h| h.get("threads"))
@@ -2539,6 +2581,8 @@ impl<'a> CommandReceipt<'a> {
                             .any(|t| t.get("id").and_then(Value::as_str) == Some(tid.as_str()))
                     });
                 if !still_present {
+                    let tid_for_moves = tid.clone();
+                    thread_moves.forget_threads(&[tid_for_moves]).await;
                     tokio::task::spawn_blocking(move || {
                         plugins.forget_threads(&[tid]);
                     });
@@ -2799,6 +2843,70 @@ async fn dispatch_ws_request(
                 ),
             };
             if let Ok(encoded) = encode_ws_reply(&reply, "branch-move") {
+                let _ = task_out_tx.send(OutboundFrame::Text(encoded));
+            }
+        });
+        return None;
+    }
+    if req.op == "thread-move" {
+        let parsed = req
+            .fields
+            .keys()
+            .all(|k| k == "request")
+            .then(|| sotto_core::thread_moves::HostThreadMoveRequest::parse(req.fields.get("request")))
+            .flatten();
+        let Some(parsed) = parsed else {
+            return Some(HostResponseEnvelope::err(
+                req.id,
+                HostErrorCode::InvalidRequest,
+                HostErrorCode::InvalidRequest.default_message(),
+            ));
+        };
+        // Node checks hidden-thread authorization before feature checks (`socketServer.ts:1996`).
+        if let Some(thread_id) = parsed.thread_id() {
+            if hides_thread(state, wire, thread_id).await {
+                return Some(HostResponseEnvelope::err(
+                    req.id,
+                    HostErrorCode::Forbidden,
+                    HostErrorCode::Forbidden.default_message(),
+                ));
+            }
+        }
+        // Match Node `socketServer.ts:2590`: refresh recorded desktops on every `thread-move`.
+        {
+            let mut desktops = state.desktops.lock().unwrap();
+            desktops.refresh();
+        }
+        let offered = offered_features(state, mode, client_id);
+        let offers = |feat: &str| offered.iter().any(|f| f == feat);
+        let feature_ok = wire.hello_done
+            && offers("thread-move")
+            && match parsed.action() {
+                "start" => true,
+                "keep" => offers("thread-move-keep"),
+                _ => state.thread_moves.holds_sources() && offers("thread-move-source"),
+            };
+        if !feature_ok {
+            return Some(HostResponseEnvelope::err(
+                req.id,
+                HostErrorCode::InvalidRequest,
+                HostErrorCode::InvalidRequest.default_message(),
+            ));
+        }
+        let task_state = Arc::clone(state);
+        let task_out_tx = out_tx.clone();
+        let req_id = req.id;
+        let cid = client_id.to_string();
+        tokio::spawn(async move {
+            let reply = match task_state.thread_moves.handle(parsed, &cid).await {
+                Ok(result) => HostResponseEnvelope::ok(req_id, result),
+                Err(_) => HostResponseEnvelope::err(
+                    req_id,
+                    HostErrorCode::Unavailable,
+                    HostErrorCode::Unavailable.default_message(),
+                ),
+            };
+            if let Ok(encoded) = encode_ws_reply(&reply, "thread-move") {
                 let _ = task_out_tx.send(OutboundFrame::Text(encoded));
             }
         });
@@ -8156,6 +8264,410 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(forgotten, "delete-thread must forget plugin records even with a stale shell error");
+
+        host.server.close().await;
+    }
+
+    #[tokio::test]
+    async fn thread_moves_gated_and_exercises_start_keep_and_source_lifecycle_over_ws() {
+        let all = advertised_features();
+        let recorded_desktop = features_for_client(&all, true, true);
+        let unrecorded_loopback = features_for_client(&all, false, true);
+        let tailnet_phone = features_for_client(&all, false, false);
+        for feat in ["thread-move", "thread-move-keep", "thread-move-source"] {
+            assert!(
+                recorded_desktop.iter().any(|f| f == feat),
+                "expected {feat} for recorded desktop"
+            );
+            assert!(
+                !unrecorded_loopback.iter().any(|f| f == feat),
+                "unexpected {feat} for unrecorded loopback"
+            );
+            assert!(
+                !tailnet_phone.iter().any(|f| f == feat),
+                "unexpected {feat} for tailnet phone"
+            );
+        }
+
+        // Create a real Git repo in a temp dir for moved-branch worktree creation.
+        let repo_dir = tempfile::tempdir().unwrap();
+        let git_run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo_dir.path())
+                .output()
+                .expect("git invocation");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git_run(&["init"]);
+        git_run(&["config", "user.email", "test@sotto.local"]);
+        git_run(&["config", "user.name", "Sotto Test"]);
+        std::fs::write(repo_dir.path().join("README.md"), "hello\n").unwrap();
+        git_run(&["add", "README.md"]);
+        git_run(&["commit", "-m", "Initial commit"]);
+        let head_sha = git_run(&["rev-parse", "HEAD"]);
+
+        let move_start_id = "11111111-1111-4111-8111-111111111111";
+        let move_keep_id = "22222222-2222-4222-8222-222222222222";
+        let move_src_settle_id = "33333333-3333-4333-8333-333333333333";
+        let move_src_release_id = "44444444-4444-4444-8444-444444444444";
+        let src_host_id = "55555555-5555-4555-8555-555555555555";
+        let incoming_ref = format!("refs/sotto/incoming/{move_start_id}/feat/moved-work");
+        git_run(&["update-ref", &incoming_ref, &head_sha]);
+
+        let host = AskingHost::start().await;
+
+        // Before `desktop-clients.json` records this client, `thread-move` is refused as `invalid_request`.
+        let mut peer = host.connect(&["thread-move", "thread-move-keep", "thread-move-source"]).await;
+        let refused_unrecorded = host
+            .ask(
+                &mut peer,
+                json!({ "v": 1, "id": "tm-0", "op": "thread-move", "request": { "action": "keep", "moveId": move_keep_id } }),
+            )
+            .await;
+        assert_eq!(refused_unrecorded["error"]["code"], "invalid_request");
+
+        // Record this client in `desktop-clients.json`.
+        std::fs::write(
+            host.server.state.data_directory.join("desktop-clients.json"),
+            serde_json::to_string(&vec![host.client_id.clone()]).unwrap(),
+        )
+        .unwrap();
+
+        // Add the Git repo as a project on the host.
+        let add_proj = host
+            .ask(
+                &mut peer,
+                json!({
+                    "v": 1,
+                    "id": "tm-proj",
+                    "op": "command",
+                    "command": {
+                        "type": "create-project",
+                        "title": "Move Repo",
+                        "path": repo_dir.path().to_string_lossy(),
+                        "useExisting": true
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(add_proj["ok"], true, "{add_proj}");
+        let project_id = add_proj["result"]["host"]["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["title"] == "Move Repo")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // `keep` on a never-started move fences it so a later `start` is refused with `kept`.
+        let kept_unstarted = host
+            .ask(
+                &mut peer,
+                json!({ "v": 1, "id": "tm-keep-0", "op": "thread-move", "request": { "action": "keep", "moveId": move_keep_id } }),
+            )
+            .await;
+        assert_eq!(kept_unstarted["ok"], true, "{kept_unstarted}");
+        assert_eq!(kept_unstarted["result"], json!({ "type": "kept", "moveId": move_keep_id, "made": false }));
+
+        let handover_prefix = format!(
+            "{} Context.\n\n[End of the handover. Sotto’s facts about the move follow.]\n\n",
+            sotto_core::thread_starts::HANDOVER_LEAD
+        );
+        let (prefix_len, prefix_digest) =
+            sotto_core::thread_moves::handover_prefix_proof(&handover_prefix);
+        let full_prompt = format!("{handover_prefix}Pick up the work.");
+        let handover_obj = json!({
+            "prefixLength": prefix_len,
+            "prefixDigest": prefix_digest,
+            "counts": {
+                "total": 2, "carried": 2, "tooLong": 0, "notCarried": 0,
+                "images": 0, "files": 0, "visuals": 0, "toolRecords": 0,
+                "historyKept": true, "answered": true
+            }
+        });
+
+        let start_after_keep = host
+            .ask(
+                &mut peer,
+                json!({
+                    "v": 1,
+                    "id": "tm-start-kept",
+                    "op": "thread-move",
+                    "request": {
+                        "action": "start",
+                        "moveId": move_keep_id,
+                        "projectId": project_id,
+                        "title": "Kept move",
+                        "modelId": "native:codex:model:fixture-model",
+                        "from": { "threadId": "src-0", "provider": "codex", "hostId": src_host_id },
+                        "prompt": full_prompt,
+                        "handover": handover_obj
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(start_after_keep["ok"], true, "{start_after_keep}");
+        assert_eq!(start_after_keep["result"]["type"], "refused");
+        assert_eq!(start_after_keep["result"]["reason"], "kept");
+
+        // `start` without `may_answer` caps `full-access` down to `approval-required`, makes an
+        // independent worktree from the incoming ref, links `continuedFrom`, and sends the prompt.
+        let start_req = json!({
+            "action": "start",
+            "moveId": move_start_id,
+            "projectId": project_id,
+            "title": "Moved work",
+            "titleSource": "user",
+            "modelId": "native:codex:model:fixture-model",
+            "runtimeMode": "full-access",
+            "from": { "threadId": "src-remote-1", "provider": "codex", "hostId": src_host_id },
+            "prompt": full_prompt,
+            "handover": handover_obj
+        });
+        let started = host
+            .ask(&mut peer, json!({ "v": 1, "id": "tm-start-1", "op": "thread-move", "request": start_req }))
+            .await;
+        assert_eq!(started["ok"], true, "{started}");
+        assert_eq!(started["result"]["type"], "started", "{started}");
+        assert_eq!(started["result"]["moveId"], move_start_id);
+        assert_eq!(started["result"]["sent"], true);
+        let moved_thread_id = started["result"]["threadId"].as_str().unwrap().to_string();
+
+        // Retry with same `moveId` and identical identity answers the SAME threadId.
+        let started_again = host
+            .ask(&mut peer, json!({ "v": 1, "id": "tm-start-2", "op": "thread-move", "request": start_req }))
+            .await;
+        assert_eq!(started_again["result"]["threadId"], moved_thread_id);
+
+        // Retry with same `moveId` and a different source thread returns `move-differs`.
+        let mut differs_req = start_req.clone();
+        differs_req["from"]["threadId"] = json!("src-remote-other");
+        let differs = host
+            .ask(&mut peer, json!({ "v": 1, "id": "tm-start-diff", "op": "thread-move", "request": differs_req }))
+            .await;
+        assert_eq!(differs["result"]["type"], "refused");
+        assert_eq!(differs["result"]["reason"], "move-differs");
+
+        // Verify the created thread has `continuedFrom`, independent worktree on `feat/moved-work`,
+        // and splits the handover prefix off its echoed user message in detail!
+        let shell_after = host
+            .ask(&mut peer, json!({ "v": 1, "id": "tm-shell", "op": "shell" }))
+            .await;
+        let moved_thread = shell_after["result"]["host"]["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == moved_thread_id)
+            .expect("moved thread in shell");
+        assert_eq!(moved_thread["continuedFrom"]["threadId"], "src-remote-1");
+        assert_eq!(moved_thread["continuedFrom"]["host"], src_host_id);
+        assert_eq!(moved_thread["worktree"]["mode"], "independent");
+        assert_eq!(moved_thread["worktree"]["branch"], "feat/moved-work");
+        assert_eq!(moved_thread["worktree"]["incomingRef"], incoming_ref);
+
+        let detail = host
+            .ask(&mut peer, json!({ "v": 1, "id": "tm-detail", "op": "detail", "threadId": moved_thread_id }))
+            .await;
+        let first_user = detail["result"]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "user")
+            .expect("user message in moved thread");
+        assert_eq!(first_user["text"], "Pick up the work.");
+        assert!(first_user["handover"]["text"].as_str().is_some());
+
+        // While the first turn is still running, `hold` refuses with the exact running-turn words.
+        let held_running = host
+            .ask(
+                &mut peer,
+                json!({
+                    "v": 1,
+                    "id": "tm-hold-running",
+                    "op": "thread-move",
+                    "request": { "action": "hold", "moveId": move_src_release_id, "threadId": moved_thread_id, "machine": "forge" }
+                }),
+            )
+            .await;
+        assert_eq!(held_running["result"]["type"], "refused");
+        assert_eq!(held_running["result"]["reason"], "not-movable");
+        assert_eq!(
+            held_running["result"]["message"],
+            sotto_core::thread_moves::WORD_RUNNING
+        );
+
+        // Stop the running turn, then run the full `hold` -> `handover` -> `release` lifecycle.
+        let stopped_turn = host
+            .ask(
+                &mut peer,
+                json!({
+                    "v": 1,
+                    "id": "tm-interrupt",
+                    "op": "command",
+                    "command": { "type": "interrupt", "threadId": moved_thread_id }
+                }),
+            )
+            .await;
+        assert_eq!(stopped_turn["ok"], true, "{stopped_turn}");
+
+        let held = host
+            .ask(
+                &mut peer,
+                json!({
+                    "v": 1,
+                    "id": "tm-hold-1",
+                    "op": "thread-move",
+                    "request": { "action": "hold", "moveId": move_src_release_id, "threadId": moved_thread_id, "machine": "forge" }
+                }),
+            )
+            .await;
+        assert_eq!(held["ok"], true, "{held}");
+        assert_eq!(held["result"], json!({ "type": "held", "moveId": move_src_release_id }));
+
+        // While fenced, `manual-send` to `moved_thread_id` is refused with the fence's exact sentence!
+        let fenced_send = host
+            .ask(
+                &mut peer,
+                json!({
+                    "v": 1,
+                    "id": "tm-fenced-send",
+                    "op": "command",
+                    "command": { "type": "manual-send", "threadId": moved_thread_id, "text": "hello while moving" }
+                }),
+            )
+            .await;
+        assert_eq!(
+            fenced_send["result"]["error"],
+            "This thread is moving to forge. It takes no sends here while it moves."
+        );
+
+        // `handover` returns the thread's handover, stripping the prior `continuedFrom` handover prefix!
+        let ho = host
+            .ask(
+                &mut peer,
+                json!({
+                    "v": 1,
+                    "id": "tm-ho-1",
+                    "op": "thread-move",
+                    "request": { "action": "handover", "moveId": move_src_release_id }
+                }),
+            )
+            .await;
+        assert_eq!(ho["ok"], true, "{ho}");
+        assert_eq!(ho["result"]["type"], "handover", "{ho}");
+        assert!(ho["result"]["text"].as_str().unwrap().contains("Pick up the work."));
+        assert!(!ho["result"]["text"].as_str().unwrap().contains("Sotto’s facts about the move follow"));
+
+        // `release` lifts the fence and releases `keeps_worktree`.
+        let released = host
+            .ask(
+                &mut peer,
+                json!({
+                    "v": 1,
+                    "id": "tm-rel-1",
+                    "op": "thread-move",
+                    "request": { "action": "release", "moveId": move_src_release_id }
+                }),
+            )
+            .await;
+        assert_eq!(released["result"], json!({ "type": "done", "moveId": move_src_release_id }));
+        assert!(!host.server.state.thread_moves.sources().unwrap().keeps_worktree(&moved_thread_id));
+
+        // Now `hold` -> `settle` links `continuedIn`, settles the source, lifts the fence, and keeps its worktree!
+        let held2 = host
+            .ask(
+                &mut peer,
+                json!({
+                    "v": 1,
+                    "id": "tm-hold-2",
+                    "op": "thread-move",
+                    "request": { "action": "hold", "moveId": move_src_settle_id, "threadId": moved_thread_id, "machine": "forge" }
+                }),
+            )
+            .await;
+        assert_eq!(held2["result"], json!({ "type": "held", "moveId": move_src_settle_id }));
+
+        let settled = host
+            .ask(
+                &mut peer,
+                json!({
+                    "v": 1,
+                    "id": "tm-settle-2",
+                    "op": "thread-move",
+                    "request": {
+                        "action": "settle",
+                        "moveId": move_src_settle_id,
+                        "link": {
+                            "threadId": "dst-thread-9",
+                            "provider": "codex",
+                            "hostId": src_host_id,
+                            "at": "2026-11-28T12:00:00.000Z"
+                        }
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(settled["result"], json!({ "type": "done", "moveId": move_src_settle_id }));
+        assert!(host.server.state.thread_moves.sources().unwrap().keeps_worktree(&moved_thread_id));
+
+        let shell_settled = host
+            .ask(&mut peer, json!({ "v": 1, "id": "tm-shell-settled", "op": "shell" }))
+            .await;
+        let settled_thread = shell_settled["result"]["host"]["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == moved_thread_id)
+            .unwrap();
+        assert!(settled_thread["workspaceSettledAt"].as_str().is_some());
+        assert_eq!(settled_thread["continuedIn"][0]["threadId"], "dst-thread-9");
+        assert_eq!(settled_thread["continuedIn"][0]["host"], src_host_id);
+
+        // `keep` on the already-started move returns `made: true`.
+        let kept_made = host
+            .ask(
+                &mut peer,
+                json!({ "v": 1, "id": "tm-keep-made", "op": "thread-move", "request": { "action": "keep", "moveId": move_start_id } }),
+            )
+            .await;
+        assert_eq!(kept_made["result"], json!({ "type": "kept", "moveId": move_start_id, "made": true }));
+
+        // Unsupported `reasoningEffort` fails `create-thread` validation and cleans up the move record.
+        let bad_effort_id = "66666666-6666-4666-8666-666666666666";
+        let bad_effort_ref = format!("refs/sotto/incoming/{bad_effort_id}/feat/bad-effort");
+        git_run(&["update-ref", &bad_effort_ref, &head_sha]);
+        let mut bad_effort_req = start_req.clone();
+        bad_effort_req["moveId"] = json!(bad_effort_id);
+        bad_effort_req["reasoningEffort"] = json!("nonexistent-effort");
+        let bad_effort = host
+            .ask(&mut peer, json!({ "v": 1, "id": "tm-bad-effort", "op": "thread-move", "request": bad_effort_req }))
+            .await;
+        assert_eq!(bad_effort["result"]["type"], "refused");
+        assert_eq!(bad_effort["result"]["reason"], "failed");
+
+        // Uppercase UUID accepted on `keep` (matching `branchMoveIdSchema = z.uuid()`).
+        let upper_keep = host
+            .ask(
+                &mut peer,
+                json!({
+                    "v": 1,
+                    "id": "tm-upper-keep",
+                    "op": "thread-move",
+                    "request": { "action": "keep", "moveId": "77777777-7777-4777-8777-77777777777A" }
+                }),
+            )
+            .await;
+        assert_eq!(upper_keep["ok"], true, "{upper_keep}");
+        assert_eq!(upper_keep["result"]["type"], "kept");
 
         host.server.close().await;
     }

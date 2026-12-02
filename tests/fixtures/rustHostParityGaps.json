@@ -23,9 +23,6 @@
         "settle-worktree-cleanup",
         "thread-coordination-relay",
         "thread-coordination-views",
-        "thread-move",
-        "thread-move-keep",
-        "thread-move-source",
         "watcher-ready",
         "watcher-tell",
         "worker-swarms"
@@ -101,10 +98,6 @@
       "rust": "invalid_request"
     },
     "thread-delegations": {
-      "node": "ok",
-      "rust": "invalid_request"
-    },
-    "thread-move": {
       "node": "ok",
       "rust": "invalid_request"
     }

@@ -306,6 +306,71 @@ pub fn apply_start_handover_split(
     }));
 }
 
+/// Splits a continued or moved thread's handover prefix off a user message when its recorded
+/// length and SHA-256 digest match (`continuedMessagesShown` / `splitHandover` in
+/// `src/main/agents/continueThread.ts` & `watcherHandover.ts`).
+pub fn apply_continued_handover_split(message: &mut StoredMessage, continued_from: &Value) {
+    if message.role != "user"
+        || message.handover.is_some()
+        || !message.text.starts_with(HANDOVER_LEAD)
+    {
+        return;
+    }
+    let Some(from_provider) = continued_from.get("provider").and_then(Value::as_str) else {
+        return;
+    };
+    if from_provider.is_empty() {
+        return;
+    }
+    let Some(handover) = continued_from.get("handover") else {
+        return;
+    };
+    let Some(counts) = handover.get("counts") else {
+        return;
+    };
+    let Some(prefix_len) = handover
+        .get("prefixLength")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+    else {
+        return;
+    };
+    let Some(expected_digest) = handover.get("prefixDigest").and_then(Value::as_str) else {
+        return;
+    };
+    if prefix_len == 0 {
+        return;
+    }
+    let Some((prefix, rest)) = split_at_utf16(&message.text, prefix_len) else {
+        return;
+    };
+    if sha256_hex(prefix) != expected_digest {
+        return;
+    }
+    let handover_text = prefix.trim_end().to_string();
+    message.text = rest.to_string();
+    message.handover = Some(json!({
+        "text": handover_text,
+        "provider": from_provider,
+        "counts": counts,
+    }));
+}
+
+/// One message of a continued or moved thread as a handover of that thread carries it:
+/// the user's words alone, without repeating an older handover (`continuedWordsOnly` in
+/// `src/main/agents/continueThread.ts`).
+pub fn continued_words_only(
+    message: &StoredMessage,
+    continued_from: Option<&Value>,
+) -> StoredMessage {
+    let mut copy = message.clone();
+    if let Some(from) = continued_from {
+        apply_continued_handover_split(&mut copy, from);
+        copy.handover = None;
+    }
+    copy
+}
+
 fn format_en_us_number(n: usize) -> String {
     let s = n.to_string();
     let bytes = s.as_bytes();
@@ -541,11 +606,32 @@ pub fn build_reply_handover(
     if messages[end].role != "assistant" {
         return None;
     }
-    let slice = &messages[..=end];
-    let total = slice.len();
+    Some(build_thread_handover(
+        source_thread_id,
+        source_title,
+        source_provider,
+        &messages[..=end],
+        wake_ups,
+        tool_records,
+        history_kept,
+    ))
+}
+
+/// Pure thread handover builder matching `buildHandover` (`src/main/agents/handover.ts`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_thread_handover(
+    source_thread_id: &str,
+    source_title: Option<&str>,
+    source_provider: &str,
+    messages: &[StoredMessage],
+    wake_ups: &HashSet<String>,
+    tool_records: usize,
+    history_kept: bool,
+) -> BuiltHandover {
+    let total = messages.len();
     let mut visual_ordinals = HashSet::new();
     let mut written: Vec<(usize, &StoredMessage)> = Vec::new();
-    for (ordinal, msg) in slice.iter().enumerate() {
+    for (ordinal, msg) in messages.iter().enumerate() {
         if is_visual_message(msg) {
             visual_ordinals.insert(ordinal);
         } else {
@@ -677,10 +763,10 @@ pub fn build_reply_handover(
     let frame = build_frame(&counts, source_thread_id, source_title, source_provider);
     let mut parts = vec![frame];
     parts.extend(body);
-    Some(BuiltHandover {
+    BuiltHandover {
         text: parts.join(SEPARATOR),
         counts,
-    })
+    }
 }
 
 fn build_frame(
