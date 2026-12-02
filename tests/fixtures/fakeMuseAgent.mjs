@@ -21,8 +21,9 @@ import { join } from 'node:path'
 // `session/start` takes a `permissionProfile` (Muse's `:ask-me` and `:auto-review`), refused when script.json says
 // `permissionProfiles: false`; a session started with one reports its reviewer in `permissionState`, or the one
 // script.json's `reviewerAuthority` names, to a connection that asked for the experimental API and unless script.json
-// says `permissionStateHidden`. `session/read` serves a stored session without attaching it; `rejectRead` refuses it as a
-// memory-only host does, and `holdRead` never answers it.
+// says `permissionStateHidden`. `session/read` serves a stored session without attaching it; `rejectRead` refuses it,
+// `noSessionRead` answers as a host with no such method, as a memory-only one does, or by the JSON-RPC code alone when it
+// is `code`, `pageRead` serves only that many of its items, naming a next page, and `holdRead` never answers it.
 // `parkSetModel` holds one session/setModel for the model it names until a `release-set-model` action answers it,
 // saying nothing.
 // `parkInterruptEnd` answers one turn/interrupt, says `session/contextUsage` of `parkInterruptEnd` tokens, and holds the
@@ -400,10 +401,12 @@ createInterface({ input: process.stdin }).on('line', line => {
     } else result(snapshot)
   } else if (frame.method === 'session/read') {
     if (script.holdRead) return
-    if (script.rejectRead) { fail('methodNotFound', 'method not found'); return }
+    if (script.noSessionRead === 'code') { send({ id: frame.id, error: { code: -32601, message: 'method not found' } }); return }
+    if (script.noSessionRead) { fail('methodNotFound', 'method not found'); return }
+    if (script.rejectRead) { fail('commandRejected', 'Scripted read refusal'); return }
     const session = sessions[p.sessionId] ?? (ephemeral ? undefined : current().sessions[p.sessionId])
     if (!session) { fail('sessionNotFound', 'Unknown session'); return }
-    result({ session: view(session, true), history: { mode: 'inline', items: p.excludeItems === false ? session.items : null, totalItemCount: session.items.length, nextCursor: null, snapshot: null }, pendingRequests: [], viewCursor: cursor(session) })
+    result({ session: view(session, true), history: { mode: 'inline', items: p.excludeItems === false ? session.items.slice(0, script.pageRead) : null, totalItemCount: session.items.length, nextCursor: script.pageRead < session.items.length ? 'page-2' : null, snapshot: null }, pendingRequests: [], viewCursor: cursor(session) })
   } else if (frame.method === 'session/list') result({ sessions: Object.values(ephemeral ? sessions : current().sessions).map(view) })
   else if (frame.method === 'session/setModel') {
     const session = hold(p.sessionId); if (!session) { fail('sessionNotFound', 'Unknown session'); return }

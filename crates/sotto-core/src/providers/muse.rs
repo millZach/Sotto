@@ -431,7 +431,8 @@ impl MspProcess {
                                     .and_then(Value::as_str)
                                     .unwrap_or("Muse rejected the request.")
                                     .to_string();
-                                let kind = err.get("data").and_then(|data| data.get("kind")).and_then(Value::as_str).map(str::to_string);
+                                let missing = err.get("code").and_then(Value::as_i64) == Some(-32601);
+                                let kind = err.get("data").and_then(|data| data.get("kind")).and_then(Value::as_str).or_else(|| missing.then_some(METHOD_NOT_FOUND)).map(str::to_string);
                                 let _ = tx.send(Err(MspRejection { message, refused: true, kind }));
                             } else {
                                 let _ = tx.send(Ok(val.get("result").cloned().unwrap_or(Value::Null)));
@@ -1217,6 +1218,10 @@ fn muse_history_items(served: &Value) -> Option<&Vec<Value>> {
     history.get("items").and_then(Value::as_array).or_else(|| history.get("snapshot")?.get("state")?.get("items")?.as_array())
 }
 
+fn is_compaction(item: &Value) -> bool {
+    item["kind"] == "compaction"
+}
+
 /// A thread's move onto a copy of its session, from the read that decides it, which its sends wait for; letting go of it
 /// ends the move. Node makes the move the thread's open, so a send waits for it rather than reaching the session it leaves.
 struct MoveGate {
@@ -1270,13 +1275,14 @@ impl Drop for MoveGate {
 /// turn says so and the thread stays where it was.
 ///
 /// Node finds the compaction in the history it keeps. This host keeps none, and a compaction can be older than this run,
-/// so the history is read here, only after such a failure. One with no compaction, or a read Muse refuses, moves nothing,
-/// and the turn says what any failed one does.
+/// so the history is read here, only after such a failure. One with no compaction moves nothing. A read Muse
+/// refuses, or one that serves a page with no compaction on it, decides nothing: Node has no call for a further page to
+/// follow. Either way the turn says what any failed one does.
 async fn move_to_copy(host: Arc<MspProcess>, failed: Option<Value>, mut gate: MoveGate, timeout_ms: u64) {
-    let Ok(read) = host.call("session/read", json!({ "sessionId": gate.from, "excludeItems": false }), timeout_ms).await else {
+    let Ok(read) = read_history(&host, &gate.from, timeout_ms).await else {
         return;
     };
-    let compacted = muse_history_items(&read).is_some_and(|items| items.iter().any(|item| item.get("kind").and_then(Value::as_str) == Some("compaction")));
+    let compacted = muse_history_items(&read).is_some_and(|items| items.iter().any(is_compaction));
     if !compacted || !gate.stands() {
         return;
     }
@@ -1285,6 +1291,17 @@ async fn move_to_copy(host: Arc<MspProcess>, failed: Option<Value>, mut gate: Mo
     // A disconnect or a forgotten thread stopped the move rather than Muse refusing it, so `say` then says nothing.
     if !gate.moved {
         gate.say(&failed, MUSE_COPY_FAILED);
+    }
+}
+
+/// A session's history, from the host that has it open. A host with no `session/read` serves it to a second
+/// `session/resume`, as Node's `resync` reads it, which builds nothing on a host that already has.
+async fn read_history(host: &MspProcess, session_id: &str, timeout_ms: u64) -> Result<Value, MspRejection> {
+    match host.writer.request("session/read", json!({ "sessionId": session_id, "excludeItems": false }), timeout_ms).await {
+        Err(rejection) if rejection.is(METHOD_NOT_FOUND) => {
+            host.writer.request("session/resume", json!({ "commandId": muse_command_id(), "sessionId": session_id, "excludeItems": false }), timeout_ms).await
+        }
+        read => read,
     }
 }
 
@@ -1367,6 +1384,8 @@ fn approval_decided(ack: &Value) -> Option<bool> {
 /// What Muse says of an answer to an approval that ended, and of one to a stage that did.
 const APPROVAL_RESOLVED: &str = "approvalAlreadyResolved";
 const APPROVAL_STALE: &str = "approvalRequirementStale";
+/// What Muse says of a method it does not have, beside JSON-RPC's own code for it.
+const METHOD_NOT_FOUND: &str = "methodNotFound";
 
 /// The capability a host grants before it takes tool servers on `session/start` and `session/resume` (ADR-0079).
 const SESSION_MCP: &str = "sessionMcp";
@@ -3191,6 +3210,49 @@ mod tests {
         assert_eq!(said_since(&mut events), [json!(MUSE_COPYING_CONVERSATION)]);
         assert_ne!(adapter.shared.records.lock().unwrap()["t"].muse_session_id, before, "the thread is on the copy");
         let _ = adapter.disconnect().await;
+    }
+
+    /// A host with no `session/read` serves the history to a resume of the session it already has open.
+    #[tokio::test]
+    async fn a_host_that_cannot_read_a_session_serves_its_history_to_a_resume() {
+        for missing in [json!(true), json!("code")] {
+            let (dir, adapter, mut events, before) = left_by_an_earlier_run(true).await;
+            script(dir.path(), json!({ "compactedToolsBug": true, "noSessionRead": missing }));
+            adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
+            assert!(failed_turn(&mut events).await.is_some());
+            move_ended(&adapter).await;
+            assert_eq!(said_since(&mut events), [json!(MUSE_COPYING_CONVERSATION)], "{missing}");
+            assert_ne!(adapter.shared.records.lock().unwrap()["t"].muse_session_id, before, "the thread is on the copy");
+            let resumes = frames(dir.path(), "session/resume");
+            let read = &resumes.last().unwrap()["params"];
+            assert_eq!((resumes.len(), read["sessionId"].as_str(), &read["excludeItems"]), (2, Some(before.as_str()), &json!(false)));
+            assert!(read.get("config").is_none(), "the runtime is built already");
+            let _ = adapter.disconnect().await;
+        }
+    }
+
+    /// A page of the history with no compaction on it decides nothing, so nothing moves and the next failure reads again.
+    /// One that shows a compaction is enough.
+    #[tokio::test]
+    async fn a_page_of_history_proves_a_compaction_but_never_the_lack_of_one() {
+        for (page, moves) in [(1, false), (3, true)] {
+            let (dir, adapter, mut events, before) = left_by_an_earlier_run(true).await;
+            let path = dir.path().join("native-sessions.json");
+            let mut stored: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let items = stored["sessions"][&before]["items"].as_array_mut().unwrap();
+            assert_eq!(items.iter().position(is_compaction), Some(2));
+            items.push(json!({ "itemId": "last", "kind": "agentMessage", "status": "completed", "revision": 1, "turnId": null, "text": "Later" }));
+            std::fs::write(&path, stored.to_string()).unwrap();
+            script(dir.path(), json!({ "compactedToolsBug": true, "pageRead": page }));
+            for message in if moves { vec!["m-2"] } else { vec!["m-2", "m-3"] } {
+                adapter.send_message(send("t", message, dir.path())).await.unwrap();
+                assert_eq!(failed_turn(&mut events).await, Some(json!(MUSE_TURN_FAILED)));
+                move_ended(&adapter).await;
+            }
+            assert_eq!(frames(dir.path(), "session/read").len(), if moves { 1 } else { 2 });
+            assert_eq!(adapter.shared.records.lock().unwrap()["t"].muse_session_id != before, moves);
+            let _ = adapter.disconnect().await;
+        }
     }
 
     /// Disconnecting, or forgetting the thread, while its history is being read ends the move and says nothing. Until then
