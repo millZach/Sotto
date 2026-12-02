@@ -507,6 +507,8 @@ createInterface({ input: process.stdin }).on('line', line => {
     if (p.requirementId?.approvalId !== approval.currentRequirementId.approvalId
       || p.requirementId?.sourceIndex !== approval.currentRequirementId.sourceIndex) { fail('approvalRequirementStale', 'The requirement changed'); return }
     if (script.rejectApprovalChoice || !approval.availableChoices.some(choice => choice.choiceId === p.choiceId)) { fail('approvalChoiceInvalid', 'This choice was rejected'); return }
+    // `exitOnApprovalDecide` ends this host on the next decision, before it is answered, as a host that goes away does.
+    if (script.exitOnApprovalDecide) { writeFileSync(path('script.json'), JSON.stringify({ ...script, exitOnApprovalDecide: undefined })); process.exit(0) }
     // `repeatApprovalOnDecide` asks for the same approval once more, as a race can, before taking the decision that answers it.
     if (script.repeatApprovalOnDecide) { writeFileSync(path('script.json'), JSON.stringify({ ...script, repeatApprovalOnDecide: undefined })); notify('approval/requested', approval) }
     const terminal = p.choiceId !== 'yes' || approval.currentRequirementId.sourceIndex + 1 >= approval.fixtureStages

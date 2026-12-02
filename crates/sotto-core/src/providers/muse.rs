@@ -186,6 +186,9 @@ struct MspProcess {
     /// Whether this host granted `sessionMcp` at `initialize`, so its sessions may be given Sotto's tool servers.
     session_mcp: AtomicBool,
     tools: Arc<MspSessionTools>,
+    /// Set once this host is stopped or has exited, so it is no longer its thread's. A thread's next host is only ever
+    /// started after its last one was stopped, so a host that has not gone is still its thread's.
+    gone: Arc<AtomicBool>,
 }
 
 impl MspProcess {
@@ -260,6 +263,8 @@ impl MspProcess {
             next_id: Arc::new(AtomicI64::new(1)),
         };
         let tools = Arc::new(MspSessionTools::default());
+        let gone = Arc::new(AtomicBool::new(false));
+        let reader_gone = Arc::clone(&gone);
         let reader_pending = Arc::clone(&writer.pending);
         let reader_shared = Arc::clone(&shared);
         let reader_writer = writer.clone();
@@ -300,7 +305,8 @@ impl MspProcess {
                     let params = val.get("params").cloned().unwrap_or(Value::Null);
                     if method == "approval/requested" {
                         if let Some(admission) = reader_shared.tool_admission(&params, &reader_tools) {
-                            tokio::spawn(admit(admission, reader_writer.clone(), Arc::clone(&reader_shared), Arc::clone(&reader_tools), params, timeout_ms));
+                            let host = AdmittingHost { writer: reader_writer.clone(), tools: Arc::clone(&reader_tools), gone: Arc::clone(&reader_gone) };
+                            tokio::spawn(admit(admission, host, Arc::clone(&reader_shared), params, timeout_ms));
                             continue;
                         }
                     } else if method == "approval/resolved" {
@@ -313,6 +319,8 @@ impl MspProcess {
                     reader_shared.handle_notification(method, params);
                 }
             }
+            // Marked before the waiting requests hear it, so none of them takes this host for its thread's.
+            reader_gone.store(true, Ordering::SeqCst);
             let drained: Vec<_> = reader_pending.lock().unwrap().drain().collect();
             for (_, tx) in drained {
                 let _ = tx.send(Err(MspRejection::plain("Muse exited before answering.")));
@@ -324,6 +332,7 @@ impl MspProcess {
             child: Mutex::new(Some(child)),
             session_mcp: AtomicBool::new(false),
             tools,
+            gone,
         }))
     }
 
@@ -367,6 +376,7 @@ impl MspProcess {
     }
 
     async fn shutdown(&self) {
+        self.gone.store(true, Ordering::SeqCst);
         let child = self.child.lock().unwrap().take();
         if let Some(mut c) = child {
             let _ = c.kill().await;
@@ -791,18 +801,20 @@ impl MuseSharedState {
     }
 }
 
-/// Answers an admitted prompt, as Node's `admit` does, beside whatever the reader reads next. When Muse refuses the answer
-/// the prompt is the user's after all, unless Muse says it was already resolved or it was resolved meanwhile. An answer
-/// whose acknowledgement does not read as one counts as refused.
-async fn admit(
-    admission: MuseAdmission,
+/// The host an admission was made on, as its answer needs it.
+struct AdmittingHost {
     writer: MspWriter,
-    shared: Arc<MuseSharedState>,
     tools: Arc<MspSessionTools>,
-    params: Value,
-    timeout_ms: u64,
-) {
-    let decided = writer
+    gone: Arc<AtomicBool>,
+}
+
+/// Answers an admitted prompt, as Node's `admit` does, beside whatever the reader reads next. When Muse refuses the answer
+/// the prompt is the user's after all, unless Muse says it was already resolved, it was resolved meanwhile, or its host
+/// is no longer the thread's, as when it exited before answering. An answer whose acknowledgement does not read as one
+/// counts as refused.
+async fn admit(admission: MuseAdmission, host: AdmittingHost, shared: Arc<MuseSharedState>, params: Value, timeout_ms: u64) {
+    let decided = host
+        .writer
         .request(
             "approval/decide",
             json!({
@@ -820,7 +832,9 @@ async fn admit(
         Err(rejection) if rejection.kind.as_deref() == Some("approvalAlreadyResolved") => return,
         _ => {}
     }
-    if tools.admitted.lock().unwrap().remove(&admission.approval_id) {
+    // Held while the card goes up, so whoever sees the admission gone sees what it left.
+    let mut admitted = host.tools.admitted.lock().unwrap();
+    if admitted.remove(&admission.approval_id) && !host.gone.load(Ordering::SeqCst) {
         shared.handle_notification("approval/requested", params);
     }
 }
@@ -1888,6 +1902,30 @@ mod tests {
         assert_eq!(next_card(&mut events).await.unwrap()["text"], json!(tool), "Muse's second ask is the user's");
         let choices: Vec<Value> = frames(dir.path(), "approval/decide").iter().map(|frame| frame["params"]["choiceId"].clone()).collect();
         assert_eq!(choices, [json!("yes"), json!("no")], "Sotto's refused allow, then the user's no, and nothing after it");
+        let _ = adapter.disconnect().await;
+    }
+
+    /// A host that exits before answering Sotto's allow is no longer the thread's, so nothing is shown for its prompt.
+    #[tokio::test]
+    async fn an_admission_on_a_host_that_went_away_shows_nothing() {
+        let (dir, adapter) = fake(json!({}));
+        let (tx, mut events) = mpsc::unbounded_channel();
+        *adapter.shared.events_tx.lock().unwrap() = Some(tx);
+        adapter.use_thread_tools(one_thread("t"));
+        adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+        let server = servers(&frames(dir.path(), "session/start")[0]).unwrap().keys().next().unwrap().clone();
+        std::fs::write(dir.path().join("script.json"), json!({ "exitOnApprovalDecide": true }).to_string()).unwrap();
+        act(dir.path(), &adapter, "t", json!({ "type": "tool-permission", "toolName": muse_tool_name(&server, "tell_watcher") })).await;
+        assert_eq!(frames_soon(dir.path(), "approval/decide", 1).await.len(), 1);
+        let proc = adapter.thread_procs.lock().await["t"].clone();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !proc.tools.admitted.lock().unwrap().is_empty() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(proc.tools.admitted.lock().unwrap().is_empty(), "the admission was settled");
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(event, ProviderEvent::RequestOpened { .. }), "no card for a host that is gone");
+        }
         let _ = adapter.disconnect().await;
     }
 
