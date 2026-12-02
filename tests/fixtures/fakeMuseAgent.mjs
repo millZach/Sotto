@@ -89,9 +89,11 @@ const cursor = session => `cursor-${session.items.length}-${session.items.reduce
 const REVIEWERS = { ':ask-me': 'human', ':read-only': 'human', ':auto-review': 'autoReview', ':unrestricted': 'none' }
 // `reopenedAsDefault` describes a resumed or read session by the catalog's default model, as Muse 1.4.10 does, though
 // the session runs the model it was started on or last set to, as its start reply and session/modelChanged say.
+// `approvalMode` describes every session with it, whatever mode it is in, and null leaves it out.
+const described = session => { const { approvalMode } = read('script.json', {}); return approvalMode === undefined ? { mode: session.mode, source: 'wire' } : approvalMode ?? undefined }
 const view = (session, reopened = false) => ({
   sessionId: session.sessionId, path: `fixture:///${session.sessionId}`, status: session.activeTurnId ? 'running' : 'idle', ephemeral,
-  modelId: reopened && read('script.json', {}).reopenedAsDefault ? MODELS.find(model => model.isDefault)?.modelId ?? session.modelId : session.modelId, providerId: 'meta', workspaceRoot: session.cwd, cwd: session.cwd, approvalMode: { mode: session.mode, source: 'wire' },
+  modelId: reopened && read('script.json', {}).reopenedAsDefault ? MODELS.find(model => model.isDefault)?.modelId ?? session.modelId : session.modelId, providerId: 'meta', workspaceRoot: session.cwd, cwd: session.cwd, approvalMode: described(session),
   activeTurnId: session.activeTurnId ?? null, turnCount: session.turns ?? 0, createdAt: session.createdAt, updatedAt: session.createdAt,
   ...(session.profileId && experimental && !read('script.json', {}).permissionStateHidden ? { permissionState: { profileId: session.profileId, reviewerAttached: false,
     reviewerAuthority: read('script.json', {}).reviewerAuthority ?? REVIEWERS[session.profileId] ?? 'autoReview' } } : {}),
