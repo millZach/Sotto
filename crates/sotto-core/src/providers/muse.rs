@@ -528,9 +528,10 @@ impl MspProcess {
                     if let Some(tx) = waiting {
                         let _ = tx.send(match val.get("error") {
                             Some(error) => {
+                                // JSON-RPC's own code for a method Muse does not have says so whatever kind is beside it, as in Node.
                                 let missing = whole(&error["code"]) == Some(-32601);
-                                let kind = error["data"]["kind"].as_str().or(missing.then_some(METHOD_NOT_FOUND)).map(str::to_string);
-                                Err(MspRejection { message: error["message"].as_str().unwrap_or_default().to_string(), refused: true, kind })
+                                let kind = if missing { Some(METHOD_NOT_FOUND) } else { error["data"]["kind"].as_str() };
+                                Err(MspRejection { message: error["message"].as_str().unwrap_or_default().to_string(), refused: true, kind: kind.map(str::to_string) })
                             }
                             None => Ok(val.get("result").cloned().unwrap_or(Value::Null)),
                         });
@@ -3390,7 +3391,9 @@ mod tests {
     /// send is refused in plain words when it names one, until it can be listed.
     #[tokio::test]
     async fn a_muse_with_no_list_of_its_requests_goes_by_its_resume() {
-        let (dir, adapter) = fake(json!({ "rejectPendingList": "methodNotFound" }));
+        // One with a kind of its own beside the code says the same.
+        let unsupported = r#"{ "jsonrpc": "2.0", "id": $id, "error": { "code": -32601, "message": "No", "data": { "kind": "unsupported" } } }"#;
+        let (dir, adapter) = fake(json!({ "answers": { "approval/listPending": unsupported } }));
         adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
         adapter.disconnect().await.unwrap();
         adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
@@ -3873,6 +3876,7 @@ mod tests {
         };
         assert_eq!(answered(r#"{ "jsonrpc": "2.0", "id": $id.0, "result": 1 }"#).await.unwrap(), 1);
         assert!(answered(r#"{ "jsonrpc": "2.0", "id": $id.0, "error": { "code": -32601.0, "message": "No" } }"#).await.unwrap_err().is(METHOD_NOT_FOUND));
+        assert!(answered(r#"{ "jsonrpc": "2.0", "id": $id, "error": { "code": -32601, "message": "No", "data": { "kind": "unsupported" } } }"#).await.unwrap_err().is(METHOD_NOT_FOUND));
         assert!(!answered(r#"{ "jsonrpc": "2.0", "id": "$id", "result": 1 }"#).await.unwrap_err().refused, "the string answers nothing");
         assert!(!host.over());
         let _ = adapter.disconnect().await;
