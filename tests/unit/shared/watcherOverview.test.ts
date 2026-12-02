@@ -31,10 +31,26 @@ describe('Overview projection', () => {
     expect(project({ status: 'running' }).group).toBe('Working')
     expect(project({}).group).toBe('Idle')
   })
-  it('shows a failed native turn until a later turn or recovery replaces it', () => {
-    expect(project({ lastTurn: { id: 't', status: 'failed' } }).group).toBe('Needs you')
+  it('shows a failed native turn while its thread stands in error, until a later turn or recovery replaces it', () => {
+    expect(project({ status: 'error', lastTurn: { id: 't', status: 'failed' } }).group).toBe('Needs you')
+    // At rest again, the failure has ended on its host and the sidebar reads Done: nothing is left to clear (ADR-0092,
+    // December 1, 2026). Its row still carries the failed ring.
+    expect(project({ status: 'idle', lastTurn: { id: 't', status: 'failed' } }).group).toBe('Idle')
     expect(project({ lastTurn: { id: 't2', status: 'completed' } }).group).toBe('Idle')
     expect(project({ lastTurn: { id: 't2', status: 'running' }, status: 'running' }).group).toBe('Working')
+  })
+  it('leaves a failure a client has shown or the user dismissed out of Needs you, wherever its host is (ADR-0092, December 1, 2026)', () => {
+    const failure = { failureId: 'f-1' }
+    expect(project({ status: 'error', ...failure }).group).toBe('Needs you')
+    expect(project({ status: 'error', ...failure, failureSeen: true }).group).toBe('Idle')
+    expect(project({ status: 'error', lastTurn: { id: 't', status: 'failed' }, ...failure, failureSeen: true }).group).toBe('Idle')
+    // A paired host's thread, as forge's, reads the same mark its host published.
+    expect(project({ status: 'error', hostId: 'forge', remoteHost: true, ...failure, failureSeen: true }).group).toBe('Idle')
+    // It goes back to the group it would stand in without the failure.
+    expect(project({ status: 'error', ...failure, failureSeen: true, pullRequests: [openPr] }).group).toBe('Ready for review')
+    // A request is still the user's to answer, seen or not (ADR-0004).
+    expect(project({ status: 'error', ...failure, failureSeen: true, requests: [{ id: 'q', kind: 'question', text: 'Question', options: [] }] }).group).toBe('Needs you')
+    expect(project({ status: 'error', ...failure, failureSeen: true, requests: [{ id: 'p', kind: 'permission', text: 'Permission', options: [] }] }).group).toBe('Needs you')
   })
   it('uses confirmed live background work and monitoring, never assistant prose', () => {
     expect(project({ backgroundWork: [{ id: centerHostId, type: 'workflow', label: 'Task' }] }).group).toBe('Working')
@@ -55,7 +71,7 @@ describe('Overview projection', () => {
     const row = project({ status: 'running', clientConnected: false }, { connectedAt: old, lastProgressAt: old })
     expect(row).toMatchObject({ group: 'Working', available: false, freshness: 'stale', observedAt: centerTime })
     expect(project({ clientConnected: false, pullRequests: [openPr] }).group).toBe('Ready for review')
-    expect(project({ clientConnected: false, lastTurn: { id: 't', status: 'failed' } }).group).toBe('Needs you')
+    expect(project({ clientConnected: false, status: 'error', lastTurn: { id: 't', status: 'failed' } }).group).toBe('Needs you')
   })
   it('does not treat stale, future or unavailable landing evidence as current', () => {
     for (const observation of [{ fresh: false, landing: { source: 'github' as const, observedAt: centerTime, fresh: true } },
@@ -84,7 +100,7 @@ describe('Overview projection', () => {
     // Nor does it move to another group that settling already leaves.
     expect(project({ ...reported, pullRequests: [openPr] }, { landing: { source: 'github', observedAt: centerTime, fresh: true } }).group).toBe('Idle')
     expect(project({ ...reported, workspaceSettledAt: undefined }).group).toBe('Needs you')
-    expect(project({ delegatedBy: 'delegator', lastTurn: { id: 't', status: 'failed' } }).group).toBe('Needs you')
+    expect(project({ delegatedBy: 'delegator', status: 'error', lastTurn: { id: 't', status: 'failed' } }).group).toBe('Needs you')
     // A settled project settles its threads, on the project's own host only.
     const settledProject = { ...EMPTY_AGENT_HOST, connected: true, threads: [thread({ status: 'error' })],
       projects: [{ id: 'project', hostId: centerHostId, title: 'Project', path: '/project', workspaceSettledAt: centerTime }] }

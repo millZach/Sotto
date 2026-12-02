@@ -36,6 +36,11 @@ msgstr "{0, plural, one {# placed here, starting} other {# placed here, starting
 msgid "{0, plural, one {and # more} other {and # more}}"
 msgstr "{0, plural, one {and # more} other {and # more}}"
 
+#. placeholder {0}: failures.length
+#: src/renderer/src/watcher/WatcherGlance.tsx
+msgid "{0, plural, one {Dismiss the failed turn in {threads} thread} other {Dismiss the failed turns in {threads} threads}}"
+msgstr "{0, plural, one {Dismiss the failed turn in {threads} thread} other {Dismiss the failed turns in {threads} threads}}"
+
 #. placeholder {0}: carried.moved
 #: src/renderer/src/watcher/WatcherNew.tsx
 msgid "{0, plural, one {It is in the queue below, paused.} other {They are in the queue below, paused.}}"
@@ -2542,8 +2547,14 @@ msgstr "Disconnected"
 #: src/renderer/src/features/updates/UpdateAllCard.tsx
 #: src/renderer/src/popup/PopupApp.tsx
 #: src/renderer/src/watcher/WatchControls.tsx
+#: src/renderer/src/watcher/WatcherGlance.tsx
 msgid "Dismiss"
 msgstr "Dismiss"
+
+#. {failedCount} is how many threads whose last turn failed, in Watcher's needs-you list.
+#: src/renderer/src/watcher/WatcherGlance.tsx
+msgid "Dismiss {failedCount} failed"
+msgstr "Dismiss {failedCount} failed"
 
 #: src/renderer/src/App.tsx
 msgid "Dismiss dictionary save notice"
@@ -2552,6 +2563,11 @@ msgstr "Dismiss dictionary save notice"
 #: src/renderer/src/features/dictate/DictateRoom.tsx
 msgid "Dismiss text"
 msgstr "Dismiss text"
+
+#. placeholder {0}: thread.title
+#: src/renderer/src/watcher/WatcherGlance.tsx
+msgid "Dismiss the failed turn in {0}"
+msgstr "Dismiss the failed turn in {0}"
 
 #: src/renderer/src/features/updates/UpdateAllCard.tsx
 msgid "Dismiss the results of Update all"
