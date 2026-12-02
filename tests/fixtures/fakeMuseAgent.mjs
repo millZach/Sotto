@@ -498,9 +498,9 @@ createInterface({ input: process.stdin }).on('line', line => {
     }
     endTurn(session, 'cancelled')
   } else if (frame.method === 'approval/listPending') {
-    // `rejectPendingList` refuses every read of the open requests while it is set, and `pendingList` is served in place of
-    // them.
-    if (script.rejectPendingList) { fail('commandRejected', 'Scripted list refusal'); return }
+    // `rejectPendingList` refuses every read of the open requests while it is set, as the kind it names when it names one,
+    // and `pendingList` is served in place of them.
+    if (script.rejectPendingList) { fail(script.rejectPendingList === true ? 'commandRejected' : script.rejectPendingList, 'Scripted list refusal'); return }
     if (script.pendingList !== undefined) { result(script.pendingList); return }
     const session = hold(p.sessionId); if (!session) { fail('sessionNotFound', 'Unknown session'); return }
     const snapshot = globalThis.structuredClone({ approvals: session.pendingApprovals ?? [], userInputs: (session.pendingInputs ?? []).map(item => ({ userInputId: item.userInputId, sessionId: session.sessionId, turnId: session.activeTurnId ?? 'unknown', toolName: 'request_user_input', questions: item.questions ?? [{ id: 'q1', header: 'Fixture', question: item.text, selection: { mode: 'single' }, options: [] }] })) })

@@ -38,6 +38,8 @@ const MUSE_TURN_FAILED: &str = "Muse could not finish this turn. Nothing else wa
 const MUSE_NOT_SIGNED_IN: &str = "Muse is not signed in on this machine. Run muse login, then send again.";
 /// What a send, or a press on a card whose last answer may have reached Muse, says when Muse's open requests cannot be read.
 const MUSE_REQUESTS_UNREAD: &str = "Sotto could not read what Muse is still asking. Nothing was sent. Try again.";
+/// What a send says when Muse has requests open and no way to list them.
+const MUSE_REQUESTS_UNLISTED: &str = "Muse is still asking something in this thread, and this version of Muse cannot tell Sotto what. Nothing was sent. Update Muse, then send again.";
 /// What a send says while the thread has a request up, in Node's words.
 const MUSE_REQUESTS_OPEN: &str = "Answer the pending Muse request before sending another prompt.";
 /// What a send says when the session cannot be put in the thread's permission mode, so no turn runs in another.
@@ -1624,16 +1626,22 @@ impl MuseAdapter {
                     tools.carry_in(&mut params);
                     // A refused resume fails the send with Muse's own words, as Node's open throws, rather than a turn
                     // that cannot start. Only one that went through built the runtime, so the next send asks again.
-                    proc.call("session/resume", params, self.config.request_timeout_ms).await?;
+                    let resumed = proc.call("session/resume", params, self.config.request_timeout_ms).await?;
                     if carried {
                         proc.tools.resumed_with_tools.store(true, Ordering::SeqCst);
                     }
                     proc.tools.built.store(true, Ordering::SeqCst);
                     // What Muse still holds is shown again, as Node's open shows it, and a card a lost connection left up
                     // for an approval it no longer holds goes. A host that cannot say is stopped, so the next send asks.
-                    if proc.reread_approvals(&req.thread_id, &rec.muse_session_id, self.config.request_timeout_ms).await.is_err() {
+                    let unread = match proc.reread_approvals(&req.thread_id, &rec.muse_session_id, self.config.request_timeout_ms).await {
+                        Ok(()) => None,
+                        // A Muse with no such list is asking nothing when its resume named nothing it asks.
+                        Err(rejection) if rejection.is(METHOD_NOT_FOUND) => resumed.get("pendingRequests").is_some_and(|asked| *asked != json!([])).then_some(MUSE_REQUESTS_UNLISTED),
+                        Err(_) => Some(MUSE_REQUESTS_UNREAD),
+                    };
+                    if let Some(words) = unread {
                         proc.shutdown().await;
-                        return Err(MUSE_REQUESTS_UNREAD.into());
+                        return Err(words.into());
                     }
                 }
                 // As Node's send refuses. The coordinator could not know of one the open has just brought back.
@@ -2874,6 +2882,31 @@ mod tests {
             assert!(stands(&adapter, &card).is_some(), "{list}");
         }
         assert!(choices(dir.path()).is_empty() && frames(dir.path(), "turn/start").len() == 1);
+        let _ = adapter.disconnect().await;
+    }
+
+    /// A Muse that has no list of its open requests takes a send that opens the session when its resume names none, and the
+    /// send is refused in plain words when it names one, until it can be listed.
+    #[tokio::test]
+    async fn a_muse_with_no_list_of_its_requests_goes_by_its_resume() {
+        let (dir, adapter) = fake(json!({ "rejectPendingList": "methodNotFound" }));
+        adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+        adapter.disconnect().await.unwrap();
+        adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
+        assert_eq!(frames(dir.path(), "approval/listPending").len(), 1);
+        // Muse holds one no card is up for.
+        script(dir.path(), json!({ "rejectPendingList": "methodNotFound", "suppressApproval": true }));
+        act(dir.path(), &adapter, "t", json!({ "type": "permission", "text": "make deploy" })).await;
+        act(dir.path(), &adapter, "t", json!({ "type": "exit" })).await;
+        host_gone(&adapter).await;
+        let sent = || frames(dir.path(), "turn/start").len() + frames(dir.path(), "turn/steer").len();
+        let before = sent();
+        for message in ["m-3", "m-4"] {
+            assert_eq!(adapter.send_message(send("t", message, dir.path())).await.unwrap_err(), MUSE_REQUESTS_UNLISTED);
+        }
+        script(dir.path(), json!({}));
+        assert_eq!(adapter.send_message(send("t", "m-5", dir.path())).await.unwrap_err(), MUSE_REQUESTS_OPEN);
+        assert_eq!(sent(), before);
         let _ = adapter.disconnect().await;
     }
 
