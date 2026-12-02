@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::provider::{
     AnswerRequestInput, BoxFuture, ProviderAdapter, ProviderEvent, SendMessageAck,
-    SendMessageRequest,
+    SendMessageRequest, SessionMode, MODE_IN_A_NEW_THREAD, MODE_ON_NODE,
 };
 use crate::stores::StoredMessage;
 use crate::thread_tools::ThreadTools;
@@ -1335,10 +1335,16 @@ impl ProviderAdapter for AcpAdapter {
         })
     }
 
-    /// Only Grok Build is given a mode, as its session is made (`grok_policy_meta`).
-    fn keeps_permission_mode(&self, thread_id: &str, started: bool) -> Option<&'static str> {
-        let instead = if self.config.flavor == AcpFlavor::Grok { crate::provider::MODE_IN_A_NEW_THREAD } else { crate::provider::MODE_ON_NODE };
-        (started || self.shared.records.lock().unwrap().contains_key(thread_id)).then_some(instead)
+    /// Only Grok Build is given a mode, as its session is made: Ask for approval where the thread has none, as Node's is
+    /// (`grok_policy_meta`).
+    fn session_mode(&self, thread_id: &str, started: bool) -> SessionMode {
+        if !started && !self.shared.records.lock().unwrap().contains_key(thread_id) {
+            return SessionMode::NoSession;
+        }
+        if self.config.flavor != AcpFlavor::Grok {
+            return SessionMode::Keeps { unset: None, instead: MODE_ON_NODE };
+        }
+        SessionMode::Keeps { unset: Some("approval-required".into()), instead: MODE_IN_A_NEW_THREAD }
     }
 
     fn create_thread(

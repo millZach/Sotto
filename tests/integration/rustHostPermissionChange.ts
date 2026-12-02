@@ -37,7 +37,7 @@ export async function expectStartedNarrows(thread: PermissionThread): Promise<vo
   }
   expect(error).toMatch(/’s permission mode can’t change on this host once a thread has started\. Nothing was changed\. /u)
   // A new thread is offered only where its first start uses the mode.
-  expect(error).toContain(['codex', 'grok'].includes(thread.provider) ? 'Start a new thread in the mode you want.' : 'To choose the mode, run the thread on a host set to Node.')
+  expect(error).toContain(['codex', 'grok'].includes(thread.provider) ? 'Start a new thread in the mode you want.' : 'A host set to Node follows the modes it offers.')
   expect(await thread.ask('desktop', 'approval-required')).toBe(error)
   await thread.shown('full-access')
   expect(await asked(thread)).toBe(before)

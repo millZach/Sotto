@@ -134,8 +134,21 @@ pub enum ProviderEvent {
 
 /// The end of a refused change of permission mode, where a new thread starts in the mode chosen for it.
 pub const MODE_IN_A_NEW_THREAD: &str = "Start a new thread in the mode you want.";
-/// The same where this host gives the provider no mode, not even a new thread's; the Host program control's word is Node.
-pub const MODE_ON_NODE: &str = "To choose the mode, run the thread on a host set to Node.";
+/// The same where this host gives the provider no mode, not even a new thread's. Node offers some of them fewer modes than
+/// this host does, so it promises no more than those; the Host program control's word is Node.
+pub const MODE_ON_NODE: &str = "A host set to Node follows the modes it offers.";
+
+/// What a thread's provider session makes of a newly chosen permission mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionMode {
+    /// The provider has no session for the thread.
+    NoSession,
+    /// The next turn runs in the chosen mode, or its send fails.
+    Follows,
+    /// The session keeps the mode it has. `unset` is that mode where the thread has none saved, if this host knows it, and
+    /// `instead` is what the user can do.
+    Keeps { unset: Option<String>, instead: &'static str },
+}
 
 /// Language-neutral provider adapter interface implemented by Codex, Claude Code, and held/mock
 /// providers in `sotto-core`.
@@ -185,13 +198,12 @@ pub trait ProviderAdapter: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
-    /// What the user can do instead where this thread's session keeps the permission mode it has whatever mode is chosen,
-    /// so a change of it is refused rather than reported and not followed (#2973). `started` is whether Sotto has seen the
-    /// session start; an adapter that answers by it counts a session its own record names too, as a first send that failed
-    /// leaves one. Answer `None` for a session only where the next turn runs in the chosen mode or its send fails, and
-    /// `MODE_IN_A_NEW_THREAD` only where a new thread's first start uses the mode.
-    fn keeps_permission_mode(&self, _thread_id: &str, started: bool) -> Option<&'static str> {
-        started.then_some(MODE_ON_NODE)
+    /// What this thread's session makes of a newly chosen permission mode, so a change it would not follow is refused rather
+    /// than reported (#2973). `started` is whether Sotto has seen the session start; an adapter counts one its own record
+    /// names too, as a first send that failed leaves one. Answer `MODE_IN_A_NEW_THREAD` only where a new thread's first start
+    /// uses the mode.
+    fn session_mode(&self, _thread_id: &str, started: bool) -> SessionMode {
+        if started { SessionMode::Keeps { unset: None, instead: MODE_ON_NODE } } else { SessionMode::NoSession }
     }
 
     /// Early-starts a thread's provider session when the user begins typing (`start-thread-session`),
@@ -354,6 +366,8 @@ pub struct MockProviderAdapter {
     hold_interrupts: Arc<Mutex<bool>>,
     /// The host's thread tool servers, as the host handed them over.
     thread_tools: Arc<Mutex<Option<crate::thread_tools::ThreadTools>>>,
+    /// What it answers of every thread's session, where a test said.
+    session_mode: Arc<Mutex<Option<SessionMode>>>,
 }
 
 type SentOwletInstructions = Arc<Mutex<Vec<(String, Option<String>)>>>;
@@ -391,7 +405,13 @@ impl MockProviderAdapter {
             side_calls: Arc::default(),
             hold_interrupts: Arc::default(),
             thread_tools: Arc::default(),
+            session_mode: Arc::default(),
         }
+    }
+
+    /// Answers this of every thread's session from here on.
+    pub fn answer_session_mode(&self, answer: SessionMode) {
+        *self.session_mode.lock().unwrap() = Some(answer);
     }
 
     /// The host's thread tool servers, once the host handed them to this adapter.
@@ -514,6 +534,11 @@ impl ProviderAdapter for MockProviderAdapter {
 
     fn forget_thread(&self, thread_id: &str) {
         self.forgotten.lock().unwrap().push(thread_id.to_string());
+    }
+
+    fn session_mode(&self, _thread_id: &str, started: bool) -> SessionMode {
+        let kept = started.then_some(SessionMode::Keeps { unset: None, instead: MODE_ON_NODE });
+        self.session_mode.lock().unwrap().clone().or(kept).unwrap_or(SessionMode::NoSession)
     }
 
     fn thread_instructions_changed(&self, thread_id: String) -> BoxFuture<'_, ()> {

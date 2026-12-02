@@ -435,7 +435,7 @@ mod tests {
     /// new thread is offered only on the two whose first start uses the mode.
     #[test]
     fn each_provider_says_whether_a_session_keeps_its_permission_mode() {
-        use crate::provider::{ProviderAdapter, MODE_IN_A_NEW_THREAD, MODE_ON_NODE};
+        use crate::provider::{ProviderAdapter, SessionMode::{Follows, Keeps, NoSession}, MODE_IN_A_NEW_THREAD, MODE_ON_NODE};
         use acp::AcpFlavor::{Antigravity, Cursor, Devin, Grok, Hermes};
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().to_path_buf();
@@ -451,12 +451,20 @@ mod tests {
             keeping.push(Box::new(acp::AcpAdapter::new(acp::AcpAdapterConfig::native(flavor, data.clone()))));
         }
         for adapter in keeping {
-            let keeps = |thread: &str, started| adapter.keeps_permission_mode(thread, started);
-            let instead = Some(if ["codex", "grok"].contains(&adapter.id()) { MODE_IN_A_NEW_THREAD } else { MODE_ON_NODE });
-            assert_eq!((keeps("new", false), keeps("begun", false), keeps("new", true)), (None, instead, instead), "{}", adapter.id());
+            // A session made in no chosen mode runs in what its adapter asks for then; the rest are never given one.
+            let (unset, instead) = match adapter.id() {
+                "codex" | "grok" => (Some("approval-required".to_string()), MODE_IN_A_NEW_THREAD),
+                _ => (None, MODE_ON_NODE),
+            };
+            let kept = Keeps { unset, instead };
+            assert_eq!((adapter.session_mode("new", false), adapter.session_mode("begun", false)), (NoSession, kept), "{}", adapter.id());
+            assert!(matches!(adapter.session_mode("new", true), Keeps { .. }), "{}", adapter.id());
         }
-        assert_eq!(claude::ClaudeAdapter::new(claude::ClaudeAdapterConfig::native(data.clone())).keeps_permission_mode("begun", true), None);
-        assert_eq!(muse::MuseAdapter::new(muse::MuseAdapterConfig::native(data.clone())).keeps_permission_mode("begun", true), None);
+        let claude = claude::ClaudeAdapter::new(claude::ClaudeAdapterConfig::native(data.clone()));
+        let muse = muse::MuseAdapter::new(muse::MuseAdapterConfig::native(data.clone()));
+        for adapter in [&claude as &dyn ProviderAdapter, &muse] {
+            assert_eq!((adapter.session_mode("new", false), adapter.session_mode("new", true)), (NoSession, Follows), "{}", adapter.id());
+        }
     }
 
     /// Node keys a provider store by the adapter's own ID for each thread, which `threads.json` binds to the Sotto thread.

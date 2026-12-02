@@ -17,7 +17,7 @@ use crate::ops::ThreadWorkspace;
 use crate::protocol::HostErrorCode;
 use crate::provider::{
     AnswerRequestInput, HeldProviderAdapter, ProviderAdapter, ProviderEvent, SendMessageAck,
-    SendMessageRequest, ThreadForkRequest, ThreadForkResult, ThreadRecordSeed, ThreadRequestsRead,
+    SendMessageRequest, SessionMode, ThreadForkRequest, ThreadForkResult, ThreadRecordSeed, ThreadRequestsRead,
 };
 use crate::attachment_files::SentAttachment;
 use crate::attachment_store::AGENT_MAX_ATTACHMENTS;
@@ -6522,7 +6522,9 @@ impl CoordinatorActor {
         }
         let model_id = given("modelId").and_then(Value::as_str);
         let model = resolve_model(&self.models, model_id.unwrap_or(&thread.model_id));
-        if started && model_id.is_some() && !thread.provider_id.is_empty() && model.is_none_or(|m| m.provider_id != thread.provider_id) {
+        // A session Sotto never saw start, as a first send that failed leaves, cannot move either.
+        let has_session = started || self.providers.get(&thread.provider_id).is_some_and(|a| a.session_mode(thread_id, false) != SessionMode::NoSession);
+        if has_session && model_id.is_some() && !thread.provider_id.is_empty() && model.is_none_or(|m| m.provider_id != thread.provider_id) {
             return Err("Choose a model from this thread provider. Existing sessions cannot move between providers.".into());
         }
         let Some(model) = model.filter(|m| m.ready) else {
@@ -6560,11 +6562,12 @@ impl CoordinatorActor {
         if grants && !client.may_answer {
             return Err(REMOTE_PERMISSION_DENIED.into());
         }
-        // A change of mode its session would not follow is refused whole, whatever else the command changes (#2973).
-        let changes = |wanted: Option<&str>, has: &Option<String>| wanted.is_some_and(|mode| has.as_deref() != Some(mode));
-        if changes(runtime_mode, &thread.runtime_mode) || changes(provider_mode, &thread.provider_mode) {
-            let kept = self.providers.get(&model.provider_id).and_then(|a| Some((a.name(), a.keeps_permission_mode(thread_id, started)?)));
-            if let Some((provider, instead)) = kept {
+        // A change of mode its session would not follow is refused whole, whatever else the command changes (#2973). The
+        // session is the chosen model's provider's: the thread's own has none by here where the two differ.
+        let changes = |wanted: Option<&str>, has: Option<&String>| wanted.is_some_and(|mode| has.is_none_or(|has| has != mode));
+        let session = self.providers.get(&model.provider_id).map(|a| (a.name(), a.session_mode(thread_id, started)));
+        if let Some((provider, SessionMode::Keeps { unset, instead })) = session {
+            if changes(runtime_mode, thread.runtime_mode.as_ref().or(unset.as_ref())) || changes(provider_mode, thread.provider_mode.as_ref()) {
                 return Err(format!("{provider}’s permission mode can’t change on this host once a thread has started. Nothing was changed. {instead}"));
             }
         }
@@ -15753,7 +15756,7 @@ mod tests {
 
         let effort = coord.shell(true).await.unwrap()["host"]["threads"][0]["reasoningEffort"].clone();
         let refused = configure(json!({ "runtimeMode": "approval-required", "reasoningEffort": "high" })).await.unwrap();
-        assert_eq!(refused["error"], "Codex’s permission mode can’t change on this host once a thread has started. Nothing was changed. To choose the mode, run the thread on a host set to Node.");
+        assert_eq!(refused["error"], "Codex’s permission mode can’t change on this host once a thread has started. Nothing was changed. A host set to Node follows the modes it offers.");
         let thread = &refused["host"]["threads"][0];
         assert_eq!((&thread["runtimeMode"], &thread["reasoningEffort"]), (&json!("full-access"), &effort));
         assert_ne!(effort, "high");
@@ -15765,6 +15768,53 @@ mod tests {
         // The mode it has, named beside an effort, is no change of mode.
         let changed = configure(json!({ "runtimeMode": "full-access", "reasoningEffort": "high" })).await.unwrap();
         assert_eq!((&changed["error"], &changed["host"]["threads"][0]["reasoningEffort"]), (&Value::Null, &json!("high")));
+        coord.shutdown().await;
+    }
+
+    /// A change of mode is measured from what the thread runs in, which where it has no saved mode is its session's own.
+    #[tokio::test]
+    async fn choosing_the_mode_a_session_already_runs_in_is_no_change() {
+        let dir = tempdir().unwrap();
+        let (coord, mock, client, thread_id) = failing_workspace(dir.path()).await;
+        mock.answer_session_mode(SessionMode::Keeps { unset: Some("approval-required".into()), instead: crate::provider::MODE_IN_A_NEW_THREAD });
+        let choose = |mode: &str| coord.run_command(client.clone(), json!({ "type": "configure-thread", "threadId": thread_id, "runtimeMode": mode }).as_object().unwrap().clone());
+
+        let refused = choose("full-access").await.unwrap();
+        assert_eq!(refused["error"], "Codex’s permission mode can’t change on this host once a thread has started. Nothing was changed. Start a new thread in the mode you want.");
+        assert_eq!(refused["host"]["threads"][0]["runtimeMode"], Value::Null);
+        let chosen = choose("approval-required").await.unwrap();
+        assert_eq!((&chosen["error"], &chosen["host"]["threads"][0]["runtimeMode"]), (&Value::Null, &json!("approval-required")));
+        coord.shutdown().await;
+    }
+
+    /// A thread's session is its current provider's, whichever provider's model a change names, so a thread Sotto never saw
+    /// start still cannot leave the provider that made it one. The provider it goes to is asked of its own.
+    #[tokio::test]
+    async fn a_thread_cannot_leave_a_provider_that_made_it_a_session() {
+        let dir = tempdir().unwrap();
+        let (codex, grok) = (Arc::new(MockProviderAdapter::new("codex")), Arc::new(MockProviderAdapter::new("grok")));
+        let providers: BTreeMap<String, Arc<dyn ProviderAdapter>> = [("codex".to_string(), codex.clone() as Arc<dyn ProviderAdapter>), ("grok".into(), grok.clone())].into();
+        let coord = CoordinatorHandle::spawn(dir.path().to_path_buf(), "00000000-0000-4000-8000-000000000001".into(), false, providers).unwrap();
+        let client = ClientContext { client_id: "c1".into(), user: "Test Desktop".into(), may_answer: true };
+        let run = |command: Value| coord.run_command(client.clone(), command.as_object().unwrap().clone());
+        let shell = run(json!({ "type": "create-project", "provider": "codex", "title": "Moving", "path": dir.path().to_string_lossy(), "useExisting": true })).await.unwrap();
+        let thread_id = "00000000-0000-4000-8000-00000000000e";
+        run(json!({ "type": "create-thread", "threadId": thread_id, "projectId": shell["host"]["projects"][0]["id"], "title": "Moving",
+            "modelId": "native:codex:model:fixture-model", "workingCopy": "shared", "runtimeMode": "approval-required" })).await.unwrap();
+
+        let kept = || SessionMode::Keeps { unset: None, instead: crate::provider::MODE_IN_A_NEW_THREAD };
+        for (codexs, groks, error, provider, mode) in [
+            (kept(), SessionMode::NoSession, json!("Choose a model from this thread provider. Existing sessions cannot move between providers."), "codex", "approval-required"),
+            (SessionMode::Follows, SessionMode::NoSession, json!("Choose a model from this thread provider. Existing sessions cannot move between providers."), "codex", "approval-required"),
+            (SessionMode::NoSession, kept(), json!("Grok Build’s permission mode can’t change on this host once a thread has started. Nothing was changed. Start a new thread in the mode you want."), "codex", "approval-required"),
+            (SessionMode::NoSession, SessionMode::NoSession, Value::Null, "grok", "full-access"),
+        ] {
+            codex.answer_session_mode(codexs);
+            grok.answer_session_mode(groks);
+            let shell = run(json!({ "type": "configure-thread", "threadId": thread_id, "modelId": "native:grok:model:fixture-model", "runtimeMode": "full-access" })).await.unwrap();
+            let thread = &shell["host"]["threads"][0];
+            assert_eq!((&shell["error"], &thread["providerId"], &thread["runtimeMode"]), (&error, &json!(provider), &json!(mode)));
+        }
         coord.shutdown().await;
     }
 

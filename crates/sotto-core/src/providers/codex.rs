@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::provider::{
     AnswerRequestInput, BoxFuture, ProviderAdapter, ProviderEvent, SendMessageAck,
-    SendMessageRequest, ThreadForkRequest, ThreadForkResult,
+    SendMessageRequest, SessionMode, ThreadForkRequest, ThreadForkResult, MODE_IN_A_NEW_THREAD,
 };
 use crate::stores::StoredMessage;
 use crate::thread_tools::{ScopedServer, ThreadTools};
@@ -1458,8 +1458,13 @@ impl ProviderAdapter for CodexAdapter {
         })
     }
 
-    fn keeps_permission_mode(&self, thread_id: &str, started: bool) -> Option<&'static str> {
-        (started || self.shared.records.lock().unwrap().contains_key(thread_id)).then_some(crate::provider::MODE_IN_A_NEW_THREAD)
+    fn session_mode(&self, thread_id: &str, started: bool) -> SessionMode {
+        let records = self.shared.records.lock().unwrap();
+        let record = records.get(thread_id);
+        if !started && record.is_none() {
+            return SessionMode::NoSession;
+        }
+        SessionMode::Keeps { unset: record.map(|record| resumed_mode(record, None)), instead: MODE_IN_A_NEW_THREAD }
     }
 
     fn create_thread(

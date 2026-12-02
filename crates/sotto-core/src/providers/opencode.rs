@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use crate::provider::{
     AnswerRequestInput, BoxFuture, ProviderAdapter, ProviderEvent, SendMessageAck,
-    SendMessageRequest,
+    SendMessageRequest, SessionMode, MODE_ON_NODE,
 };
 use crate::stores::StoredMessage;
 use crate::thread_tools::{ScopedServer, ThreadTools};
@@ -1543,8 +1543,11 @@ impl ProviderAdapter for OpenCodeAdapter {
         })
     }
 
-    fn keeps_permission_mode(&self, thread_id: &str, started: bool) -> Option<&'static str> {
-        (started || self.shared.records.lock().unwrap().contains_key(thread_id)).then_some(crate::provider::MODE_ON_NODE)
+    fn session_mode(&self, thread_id: &str, started: bool) -> SessionMode {
+        if !started && !self.shared.records.lock().unwrap().contains_key(thread_id) {
+            return SessionMode::NoSession;
+        }
+        SessionMode::Keeps { unset: None, instead: MODE_ON_NODE }
     }
 
     fn create_thread(
