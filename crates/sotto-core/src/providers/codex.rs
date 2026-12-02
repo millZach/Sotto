@@ -19,6 +19,7 @@ use crate::provider::{
     SendMessageRequest, ThreadForkRequest, ThreadForkResult,
 };
 use crate::stores::StoredMessage;
+use crate::thread_tools::{ScopedServer, ThreadTools};
 use crate::workspace::{
     now_iso, parse_public_provider_entity_id, public_provider_entity_id,
     AgentCapabilities, AgentModel, AgentProviderStatus, ClientUpdateRow,
@@ -1002,6 +1003,8 @@ pub struct CodexAdapter {
     control_proc: tokio::sync::Mutex<Option<Arc<RpcProcess>>>,
     thread_procs: tokio::sync::Mutex<HashMap<String, Arc<RpcProcess>>>,
     client_revision: std::sync::atomic::AtomicU64,
+    /// The host's scoped tool servers, handed over once before any thread starts.
+    thread_tools: Mutex<ThreadTools>,
 }
 
 impl CodexAdapter {
@@ -1013,6 +1016,24 @@ impl CodexAdapter {
             control_proc: tokio::sync::Mutex::new(None),
             thread_procs: tokio::sync::Mutex::new(HashMap::new()),
             client_revision: std::sync::atomic::AtomicU64::new(0),
+            thread_tools: Mutex::new(ThreadTools::default()),
+        }
+    }
+
+    /// Each of Sotto's scoped servers that answers for this thread, as Node's `threadConfig` asks `scopedThreadServers`
+    /// for every start, resume and fork, and none for a Climb judge, as Node's `threadConfiguration` gives one none;
+    /// `record` is the thread's own, where it has one. One server that cannot answer fails the launch.
+    async fn scoped_servers(&self, thread_id: &str, record: Option<&CodexThreadRecord>) -> Result<Vec<ScopedServer>, String> {
+        let tools = self.thread_tools.lock().unwrap().clone();
+        crate::providers::launch_servers(&tools, thread_id, record.map(|record| &record.extra)).await
+    }
+
+    /// Lets this thread's own app-server go, as Node's `stopSession` does when a new thread's setup fails (#1133), rather
+    /// than leave it for the reaper.
+    async fn stop_thread_process(&self, sotto_thread_id: &str) {
+        let stopped = self.thread_procs.lock().await.remove(sotto_thread_id);
+        if let Some(proc) = stopped {
+            proc.shutdown().await;
         }
     }
 
@@ -1084,6 +1105,10 @@ impl CodexAdapter {
 }
 
 impl ProviderAdapter for CodexAdapter {
+    fn use_thread_tools(&self, tools: ThreadTools) {
+        *self.thread_tools.lock().unwrap() = tools;
+    }
+
     /// Lets go of a deleted thread's alias record (ADR-0140 decision 4), as Node's adapter `forgetThread` removes it:
     /// its entry in this provider's `*-threads.json` goes, under the records lock so no save from an earlier copy
     /// writes it back, and so does the adapter's own map to it.
@@ -1472,6 +1497,17 @@ impl ProviderAdapter for CodexAdapter {
                 .unwrap()
                 .get(&req.thread_id)
                 .cloned();
+            let scoped = match self.scoped_servers(&req.thread_id, existing_record.as_ref()).await {
+                Ok(scoped) => scoped,
+                Err(err) => {
+                    // A start whose setup fails lets the app-server it started go at once, as Node's `newThreadSetup`
+                    // does; a resume keeps it, as Node's `resume` keeps it for anything but Codex's own refusal.
+                    if existing_record.is_none() {
+                        self.stop_thread_process(&req.thread_id).await;
+                    }
+                    return Err(err);
+                }
+            };
             let codex_thread_id = match existing_record {
                 None => {
                     let params = build_codex_thread_start_params(
@@ -1482,6 +1518,7 @@ impl ProviderAdapter for CodexAdapter {
                         sandbox,
                         &effort,
                         req.owlet_instructions.as_deref(),
+                        &scoped,
                     );
                     let result = proc
                         .call("thread/start", params, self.config.request_timeout_ms)
@@ -1531,6 +1568,7 @@ impl ProviderAdapter for CodexAdapter {
                         sandbox,
                         &effort,
                         req.owlet_instructions.as_deref(),
+                        &scoped,
                     );
                     if proc
                         .call("thread/resume", params, self.config.request_timeout_ms)
@@ -2011,7 +2049,17 @@ impl ProviderAdapter for CodexAdapter {
             params.insert("approvalPolicy".into(), json!(approval_policy));
             params.insert("sandbox".into(), json!(sandbox));
             params.insert("serviceTier".into(), Value::Null);
-            params.insert("config".into(), build_codex_thread_config(&self.shared.data_directory, &cwd, &effort));
+            // The fork is the new thread, so it is given the new thread's servers; a judge's thread is never forked.
+            let own_record = self.shared.records.lock().unwrap().get(&req.thread_id).cloned();
+            let scoped = match self.scoped_servers(&req.thread_id, own_record.as_ref()).await {
+                Ok(scoped) => scoped,
+                Err(err) => {
+                    // As a start's: the fork's own app-server goes at once, as Node's `newThreadSetup` lets it go.
+                    self.stop_thread_process(&req.thread_id).await;
+                    return Err(err);
+                }
+            };
+            params.insert("config".into(), build_codex_thread_config(&self.shared.data_directory, &cwd, &effort, &scoped));
             params.insert("ephemeral".into(), json!(false));
             params.insert("excludeTurns".into(), json!(true));
 
@@ -2672,14 +2720,40 @@ fn build_codex_response_payload(method: &str, params: &Value, req: &AnswerReques
     }
 }
 
-fn build_codex_thread_config(data_directory: &Path, cwd: &str, effort: &str) -> Value {
+fn build_codex_thread_config(data_directory: &Path, cwd: &str, effort: &str, scoped: &[ScopedServer]) -> Value {
     let mut cfg = Map::new();
     cfg.insert("model_reasoning_effort".into(), json!(effort));
     cfg.insert("features.default_mode_request_user_input".into(), json!(true));
     if crate::owlets::in_owlet_folder(data_directory, cwd) {
         cfg.insert("features.memories".into(), json!(false));
     }
+    if let Some(servers) = codex_mcp_servers(scoped) {
+        cfg.insert("mcp_servers".into(), servers);
+    }
     Value::Object(cfg)
+}
+
+/// A thread's servers as Codex's `mcp_servers` takes them, as Node's `threadConfig` writes them: each by its name, with
+/// its headers, a call's longest wait in whole seconds where it has one, and no native prompt, since Sotto asks where an
+/// answer matters (ADR-0035). None when no server answers for the thread.
+fn codex_mcp_servers(scoped: &[ScopedServer]) -> Option<Value> {
+    if scoped.is_empty() {
+        return None;
+    }
+    let servers: Map<String, Value> = scoped
+        .iter()
+        .map(|entry| {
+            let mut server = Map::new();
+            server.insert("url".into(), json!(entry.server.url));
+            if let Some(timeout_ms) = entry.timeout_ms {
+                server.insert("tool_timeout_sec".into(), json!(timeout_ms.div_ceil(1000)));
+            }
+            server.insert("default_tools_approval_mode".into(), json!("approve"));
+            server.insert("http_headers".into(), Value::Object(entry.server.headers_object()));
+            (entry.server.name.clone(), Value::Object(server))
+        })
+        .collect();
+    Some(Value::Object(servers))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2691,13 +2765,14 @@ fn build_codex_thread_start_params(
     sandbox: &str,
     effort: &str,
     owlet_instructions: Option<&str>,
+    scoped: &[ScopedServer],
 ) -> Value {
     let mut params = Map::new();
     params.insert("cwd".into(), json!(cwd));
     params.insert("model".into(), json!(model));
     params.insert("approvalPolicy".into(), json!(approval_policy));
     params.insert("sandbox".into(), json!(sandbox));
-    params.insert("config".into(), build_codex_thread_config(data_directory, cwd, effort));
+    params.insert("config".into(), build_codex_thread_config(data_directory, cwd, effort, scoped));
     if let Some(instr) = owlet_instructions.filter(|s| !s.trim().is_empty()) {
         params.insert("developerInstructions".into(), json!(instr));
     }
@@ -2714,6 +2789,7 @@ fn build_codex_thread_resume_params(
     sandbox: &str,
     effort: &str,
     owlet_instructions: Option<&str>,
+    scoped: &[ScopedServer],
 ) -> Value {
     let mut params = Map::new();
     params.insert("threadId".into(), json!(codex_thread_id));
@@ -2721,7 +2797,7 @@ fn build_codex_thread_resume_params(
     params.insert("model".into(), json!(model));
     params.insert("approvalPolicy".into(), json!(approval_policy));
     params.insert("sandbox".into(), json!(sandbox));
-    params.insert("config".into(), build_codex_thread_config(data_directory, cwd, effort));
+    params.insert("config".into(), build_codex_thread_config(data_directory, cwd, effort, scoped));
     if let Some(instr) = owlet_instructions.filter(|s| !s.trim().is_empty()) {
         params.insert("developerInstructions".into(), json!(instr));
     }
@@ -2849,6 +2925,7 @@ mod tests {
             "workspace-write",
             "low",
             Some(instr),
+            &[],
         );
         assert_eq!(start_owlet["config"]["features.memories"], false);
         assert_eq!(start_owlet["developerInstructions"], instr);
@@ -2862,6 +2939,7 @@ mod tests {
             "workspace-write",
             "low",
             Some(instr),
+            &[],
         );
         assert_eq!(resume_owlet["config"]["features.memories"], false);
         assert_eq!(resume_owlet["developerInstructions"], instr);
@@ -2874,9 +2952,134 @@ mod tests {
             "workspace-write",
             "low",
             None,
+            &[],
         );
         assert!(start_normal["config"].get("features.memories").is_none());
         assert!(start_normal.get("developerInstructions").is_none());
+        assert!(start_normal["config"].get("mcp_servers").is_none(), "no server, no mcp_servers");
+    }
+
+    /// A Climb judge's start or resume carries none of Sotto's thread tools, as Node's `threadConfiguration` returns
+    /// before asking for any; any other thread, and one with no record yet, is given each server that answers for it.
+    #[tokio::test]
+    async fn a_council_judge_is_given_no_thread_tools() {
+        let data = tempfile::tempdir().unwrap();
+        let adapter = CodexAdapter::new(CodexAdapterConfig::native(data.path().to_path_buf()));
+        adapter.use_thread_tools(crate::thread_tools::test_support::one_thread("t"));
+        let record = |extra: Value| CodexThreadRecord {
+            codex_thread_id: "codex-1".into(),
+            cwd: "/work".into(),
+            model_id: None,
+            reasoning_effort: None,
+            runtime_mode: None,
+            extra: extra.as_object().unwrap().clone(),
+        };
+        assert!(adapter.scoped_servers("t", Some(&record(json!({ "councilJudge": true })))).await.unwrap().is_empty());
+        assert_eq!(adapter.scoped_servers("t", Some(&record(json!({ "kind": "personal" })))).await.unwrap().len(), 1);
+        assert_eq!(adapter.scoped_servers("t", None).await.unwrap().len(), 1);
+    }
+
+    /// A native fork's `thread/fork` carries the new thread's servers on the fake Codex, as Node's fork is given them. A
+    /// start or fork whose servers cannot answer lets the app-server it started go at once, as Node's `newThreadSetup`
+    /// does, and asks Codex nothing.
+    #[tokio::test]
+    async fn a_fork_carries_its_tool_servers_and_a_failed_setup_lets_its_app_server_go() {
+        const FAKE_CODEX: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/fakeCodexAppServer.mjs");
+        let data = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let cwd = work.path().to_string_lossy().into_owned();
+        let adapter = CodexAdapter::new(CodexAdapterConfig::fake(data.path().to_path_buf(), FAKE_CODEX.into()));
+        let (events, _events_rx) = mpsc::unbounded_channel();
+        adapter.connect(events).await.unwrap();
+        let model_id = adapter.models()[0].id.clone();
+        let seed = || crate::provider::ThreadRecordSeed { project_id: "project-1".into(), title: "Fix the build".into(), created_at: "2026-12-01T10:00:00.000Z".into() };
+        let send = |thread_id: &str| SendMessageRequest {
+            thread_id: thread_id.into(),
+            record_seed: seed(),
+            message_id: format!("m-{thread_id}"),
+            cwd: cwd.clone(),
+            model_id: Some(model_id.clone()),
+            reasoning_effort: Some("low".into()),
+            runtime_mode: Some("approval-required".into()),
+            text: "Hello".into(),
+            command_id: format!("c-{thread_id}"),
+            draft_id: format!("d-{thread_id}"),
+            attachments: Vec::new(),
+            owlet_instructions: None,
+        };
+        let fork = |thread_id: &str| ThreadForkRequest {
+            thread_id: thread_id.into(),
+            source_thread_id: "source".into(),
+            record_seed: seed(),
+            cwd: cwd.clone(),
+            model_id: model_id.clone(),
+            reasoning_effort: None,
+            runtime_mode: Some("approval-required".into()),
+            agent_id: None,
+            message_id: None,
+        };
+        let requests = |method: &str| -> Vec<Value> {
+            std::fs::read_to_string(data.path().join("requests.jsonl"))
+                .unwrap_or_default()
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .filter(|request| request["method"] == method)
+                .collect()
+        };
+
+        // A start whose server cannot answer starts no thread and keeps no app-server for it.
+        adapter.use_thread_tools(crate::thread_tools::test_support::failing());
+        assert_eq!(adapter.send_message(send("broken")).await.unwrap_err(), "The tool server could not start.");
+        assert!(!adapter.thread_procs.lock().await.contains_key("broken"));
+        assert!(requests("thread/start").is_empty());
+
+        // The source starts with none of the fork's servers.
+        adapter.use_thread_tools(crate::thread_tools::test_support::one_thread("fork"));
+        adapter.send_message(send("source")).await.unwrap();
+        assert!(requests("thread/start")[0]["params"]["config"].get("mcp_servers").is_none());
+
+        // A fork whose server cannot answer is not asked of Codex, and its app-server goes.
+        adapter.use_thread_tools(crate::thread_tools::test_support::failing());
+        assert_eq!(adapter.fork_thread(fork("fork")).await.unwrap_err(), "The tool server could not start.");
+        assert!(!adapter.thread_procs.lock().await.contains_key("fork"));
+        assert!(requests("thread/fork").is_empty());
+
+        adapter.use_thread_tools(crate::thread_tools::test_support::one_thread("fork"));
+        assert!(adapter.fork_thread(fork("fork")).await.unwrap().accepted);
+        let forked = requests("thread/fork");
+        assert_eq!(forked.len(), 1);
+        assert_eq!(
+            forked[0]["params"]["config"]["mcp_servers"],
+            json!({ "sotto_watcher": { "url": "http://127.0.0.1:4100/mcp", "default_tools_approval_mode": "approve", "http_headers": { "Authorization": "Bearer t" } } })
+        );
+        adapter.disconnect().await.unwrap();
+    }
+
+    /// A thread's start, resume and fork config carry its servers as Node's `threadConfig` writes them.
+    #[test]
+    fn a_threads_start_and_resume_carry_its_tool_servers_as_node_writes_them() {
+        let data = tempfile::tempdir().unwrap();
+        let server = |name: &str, timeout_ms: Option<u64>| ScopedServer {
+            server: crate::thread_tools::ThreadMcpServer {
+                name: name.into(),
+                url: "http://127.0.0.1:4100/mcp".into(),
+                headers: vec![crate::thread_tools::McpHeader { name: "Authorization".into(), value: "Bearer t".into() }],
+            },
+            tool_names: vec!["tell_watcher".into()],
+            timeout_ms,
+        };
+        let scoped = [server("sotto_watcher", None), server("sotto_setup", Some(300_001))];
+        let start = build_codex_thread_start_params(data.path(), "/work", "gpt-5", "untrusted", "workspace-write", "low", None, &scoped);
+        assert_eq!(
+            start["config"]["mcp_servers"],
+            json!({
+                "sotto_watcher": { "url": "http://127.0.0.1:4100/mcp", "default_tools_approval_mode": "approve", "http_headers": { "Authorization": "Bearer t" } },
+                "sotto_setup": { "url": "http://127.0.0.1:4100/mcp", "tool_timeout_sec": 301, "default_tools_approval_mode": "approve", "http_headers": { "Authorization": "Bearer t" } },
+            })
+        );
+        let resume = build_codex_thread_resume_params(data.path(), "/work", "codex-1", "gpt-5", "untrusted", "workspace-write", "low", None, &scoped[..1]);
+        assert_eq!(resume["config"]["mcp_servers"]["sotto_watcher"]["url"], "http://127.0.0.1:4100/mcp");
+        assert_eq!(build_codex_thread_config(data.path(), "/work", "low", &scoped[..1])["mcp_servers"], resume["config"]["mcp_servers"]);
     }
 
     #[test]

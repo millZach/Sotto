@@ -23,8 +23,6 @@
         "settle-worktree-cleanup",
         "thread-coordination-relay",
         "thread-coordination-views",
-        "watcher-ready",
-        "watcher-tell",
         "worker-swarms"
       ],
       "extra": []

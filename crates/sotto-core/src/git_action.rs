@@ -22,6 +22,7 @@ use serde_json::{Map, Value};
 
 use crate::git_local::{is_repository, js_trim, last_lines, last_two_lines, refused_with, safe_remote, Exclusive};
 use crate::ops::{parse_porcelain_v2_changed, run_action_git as git, run_action_git_with, ActionGitExtras, LineSink};
+use crate::protocol_fields::zod_uuid;
 use crate::workspace::clip_utf16;
 
 /// What Node's runner gives a Git command that names no deadline of its own.
@@ -205,21 +206,6 @@ impl GitActionCommand {
             allow_default_branch: switch("allowDefaultBranch")?,
         })
     }
-}
-
-/// Zod 4's `z.uuid()`: versions 1 to 8 with the RFC variant, or the nil and max UUIDs written in lower case.
-fn zod_uuid(text: &str) -> bool {
-    if text == "00000000-0000-0000-0000-000000000000" || text == "ffffffff-ffff-ffff-ffff-ffffffffffff" {
-        return true;
-    }
-    let bytes = text.as_bytes();
-    bytes.len() == 36
-        && bytes.iter().enumerate().all(|(at, byte)| match at {
-            8 | 13 | 18 | 23 => *byte == b'-',
-            14 => (b'1'..=b'8').contains(byte),
-            19 => b"89abAB".contains(byte),
-            _ => byte.is_ascii_hexdigit(),
-        })
 }
 
 /// What an action tells its watcher as it runs, in T3's shape: Node's `GitActionEvent`.

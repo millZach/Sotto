@@ -1150,6 +1150,15 @@ impl WatcherHostService {
         self.record_store.lock().unwrap().view().clone()
     }
 
+    /// Whether Watcher sent this message to one of this host's threads, by its record's operations, so it is Watcher's
+    /// words and not the user's, as Node's `sentToThread` reads it. Read in place, without copying the record.
+    pub fn sent_to_thread(&self, thread_id: &str, message_id: &str) -> bool {
+        let Ok(store) = self.record_store.lock() else { return false };
+        store.view().operations.iter().any(|operation| {
+            operation.target.host_id == self.host_id && operation.target.thread_id == thread_id && operation.message_id.as_deref() == Some(message_id)
+        })
+    }
+
     /// The threads on this host Watcher watches, as Node's `watchedThreadIds` reads them from its record: under a
     /// standing watch, or taking part in an active request a remote desktop began. Node also counts the threads its own
     /// wake-ups watch, which this host keeps none of.

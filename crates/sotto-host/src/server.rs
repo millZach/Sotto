@@ -34,6 +34,8 @@ use sotto_core::remote_commands::validate_remote_command;
 use sotto_core::protocol_fields::protocol_id;
 use sotto_core::workspace::sha256_hex;
 use sotto_core::thread_media::MediaRequest;
+use sotto_core::tell_watcher::{HostTellWatcher, HostTellWatcherRelay, TellWatcherDesktop, TellWatcherToolServer};
+use sotto_core::thread_tools::{ScopedThreadTools, ThreadTools};
 use sotto_core::{
     parse_watcher_host_read, watcher_progress_change, watcher_record_digest, BoxFuture,
     ClientContext, CoordinatorBroadcast, CoordinatorHandle, DesktopClients, HostCredentials,
@@ -158,6 +160,10 @@ pub fn advertised_features() -> Vec<String> {
         "watcher-muse".into(),
         "watcher-cursor".into(),
         "watcher-antigravity".into(),
+        // A thread here sends the desktop's Watcher a message, and its READY TO MERGE (#2229), through the desktop that
+        // runs Watcher (`sotto_watcher`), as Node's host offers them wherever it keeps a Watcher, which this host always does.
+        "watcher-tell".into(),
+        "watcher-ready".into(),
         // A command's receipt, with whether its answer was taken, and a held answer's question checked again, as Node
         // offers them to every client.
         "answer-receipts".into(),
@@ -568,6 +574,12 @@ pub struct HostState {
     pub thread_moves: Arc<sotto_core::thread_moves::HostThreadMoves>,
     /// Host plugins: account copies, shared spending, 3D model/sound views, and GitHub sign-in (ADR-0205).
     pub plugins: Arc<sotto_core::host_plugins::HostPlugins>,
+    /// The scoped thread tool servers every provider hands its threads (`sotto_watcher`), as Node's `toolServers`.
+    pub thread_tools: ThreadTools,
+    /// `sotto_watcher`: a thread's message for Watcher, and its READY TO MERGE (`watcher-tell`, `watcher-ready`).
+    pub tell_watcher: Arc<TellWatcherToolServer>,
+    /// The desktops that take this host's threads' messages for their Watcher, newest first (`watcher-tell`).
+    pub tell_watcher_relay: Arc<HostTellWatcherRelay>,
 }
 
 impl HostState {
@@ -1028,6 +1040,11 @@ impl RunningServer {
         let subagents = SubagentStore::open(&config.data_directory.join("subagents.sqlite"))
             .map_err(|err| std::io::Error::other(err.to_string()))?;
         let credentials_secure = config.credentials.is_secure();
+        // Every provider holds the host's tool server list from the start; it is filled once the servers exist, below.
+        let thread_tools = ThreadTools::default();
+        for provider in config.providers.values() {
+            provider.use_thread_tools(thread_tools.clone());
+        }
         let coordinator = CoordinatorHandle::spawn(
             config.data_directory.clone(),
             config.host_id.clone(),
@@ -1051,6 +1068,15 @@ impl RunningServer {
         // Watcher hooks. The coordinator holds the service weakly, so neither keeps the other alive.
         let watching = Arc::downgrade(&watcher);
         coordinator.set_watched_threads(Arc::new(move || watching.upgrade().map(|watcher| watcher.watched_local_thread_ids()).unwrap_or_default()));
+        // A thread here reaches the Watcher on a connected desktop (`watcher-tell`), as Node's host gives its threads
+        // `tellWatcherTools` beside a `HostTellWatcherRelay`.
+        let tell_watcher_relay = Arc::new(HostTellWatcherRelay::default());
+        let tell_watcher = Arc::new(TellWatcherToolServer::new(Arc::new(HostTellWatcher::new(
+            coordinator.clone(),
+            Arc::clone(&watcher),
+            Arc::clone(&tell_watcher_relay),
+        ))));
+        thread_tools.set(vec![Arc::clone(&tell_watcher) as Arc<dyn ScopedThreadTools>]);
 
         let listener = TcpListener::bind(("127.0.0.1", config.port)).await?;
         let bound_port = listener.local_addr()?.port();
@@ -1179,6 +1205,9 @@ impl RunningServer {
             branch_moves,
             thread_moves,
             plugins,
+            thread_tools,
+            tell_watcher,
+            tell_watcher_relay,
         });
 
         let initial_descriptor = state.descriptor();
@@ -1335,6 +1364,11 @@ impl RunningServer {
         let _ = self.descriptor_task.await;
         let _ = self.shutdown_tx.send(true);
         let _ = self.task.await;
+        // No thread reaches Watcher once the host stops: its tool server's listener closes and every waiting ask ends.
+        // Emptying the list lets go of the server the providers hold.
+        self.state.tell_watcher.close();
+        self.state.tell_watcher_relay.close();
+        self.state.thread_tools.set(Vec::new());
         self.state.coordinator.shutdown().await;
         cleanup_descriptor(&self.state.data_directory, &self.state.admin_token);
     }
@@ -2382,6 +2416,10 @@ async fn handle_websocket_upgrade(
 
     // Mark the connection gone immediately so in-flight transfers abort before writer drain.
     wire.conn_gone.store(true, Ordering::SeqCst);
+    // An ask still waiting on this desktop has no answer now, and may have been taken.
+    if let Some(desktop) = wire.tell_watcher.take() {
+        state.tell_watcher_relay.desktop_gone(&desktop);
+    }
     reader_task.abort();
     drop(out_tx);
     let _ = writer_task.await;
@@ -2390,6 +2428,25 @@ async fn handle_websocket_upgrade(
     // Discard any branch move transfers staged by this connection (ADR-0105 decision 8).
     state.branch_moves.drop_connection(wire.conn_id).await;
     Ok(())
+}
+
+/// This connection as a desktop the relay pushes a thread's message for Watcher to, as Node's `peer.tellWatcher`: only
+/// while its session still stands and its socket is open. It holds the socket weakly, so it never keeps it open.
+fn tell_watcher_desktop(
+    state: &HostState,
+    client_id: &str,
+    session: &str,
+    out_tx: &mpsc::UnboundedSender<OutboundFrame>,
+) -> Arc<TellWatcherDesktop> {
+    let socket = out_tx.downgrade();
+    let pairing = Arc::clone(&state.pairing);
+    let (session, owner) = (session.to_string(), client_id.to_string());
+    TellWatcherDesktop::new(client_id, move |ask_id: &str, ask: &Value| {
+        let authenticated = pairing.lock().ok().and_then(|mut pairing| pairing.verify_session(&session)).as_deref() == Some(owner.as_str());
+        let Some(socket) = socket.upgrade().filter(|_| authenticated) else { return false };
+        let frame = json!({ "v": HOST_PROTOCOL_VERSION, "event": "watcher-tell-ask", "askId": ask_id, "ask": ask });
+        serde_json::to_string(&frame).is_ok_and(|text| socket.send(OutboundFrame::Text(text)).is_ok())
+    })
 }
 
 /// Sends one connection what the coordinator published: its shell, a thread's update, or the whole shell again after
@@ -3841,6 +3898,13 @@ async fn handle_ws_request(
                 && wire.is_phone_peer;
             wire.apply_hello(accepts);
             watcher_peer.reset();
+            // A desktop that takes this host's threads' messages for its Watcher, as Node registers one: kept from its
+            // first such hello, even past a narrower one, and the newest asked first from each hello on.
+            if wire.has("watcher-tell") {
+                let desktop = Arc::clone(wire.tell_watcher.get_or_insert_with(|| tell_watcher_desktop(state, client_id, upgrade_session, out_tx)));
+                desktop.set_ready(wire.has("watcher-ready"));
+                state.tell_watcher_relay.desktop_connected(&desktop);
+            }
             // Clear a previously selected thread and prune observed threads if a narrower re-hello now hides them
             // (`socketServer.ts:2129-2130`). Memoize `hides_thread` per page so each thread takes at most one lookup.
             let mut hidden_cache: HashMap<String, bool> = HashMap::new();
@@ -5849,6 +5913,22 @@ async fn handle_ws_request(
                 }
             }
         }
+        "watcher-tell-answer" => {
+            // The desktop's answer to a thread's message for Watcher. An answer nobody waits for is dropped.
+            let answer = req
+                .fields
+                .keys()
+                .all(|k| k == "askId" || k == "answer")
+                .then(|| req.fields.get("askId").and_then(Value::as_str).filter(|id| sotto_core::protocol_fields::zod_uuid(id)))
+                .flatten()
+                .zip(req.fields.get("answer").filter(|answer| sotto_core::tell_watcher::TellWatcherAnswer::parse(answer).is_some()));
+            match (answer, wire.tell_watcher.as_ref()) {
+                (Some((ask_id, answer)), Some(_)) => {
+                    HostResponseEnvelope::ok(req.id, json!({ "taken": state.tell_watcher_relay.answered(client_id, ask_id, answer) }))
+                }
+                _ => HostResponseEnvelope::err(req.id, HostErrorCode::InvalidRequest, HostErrorCode::InvalidRequest.default_message()),
+            }
+        }
         "sign-in-cancel" => {
             if req.fields.keys().any(|k| k != "signInId") {
                 return HostResponseEnvelope::err(
@@ -6349,6 +6429,111 @@ mod tests {
         }
     }
 
+    /// One MCP request to a thread's tool server, as its client sends it, and the JSON it answers.
+    async fn thread_tool_request(server: &sotto_core::thread_tools::ThreadMcpServer, frame: Value) -> Value {
+        let address = server.url.strip_prefix("http://").and_then(|rest| rest.strip_suffix("/mcp")).unwrap().to_string();
+        let body = frame.to_string();
+        let headers: String = server.headers.iter().map(|header| format!("{}: {}\r\n", header.name, header.value)).collect();
+        let request = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {address}\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let mut stream = TcpStream::connect(&address).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let raw = String::from_utf8(raw).unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        serde_json::from_str(body).unwrap()
+    }
+
+    /// The next `watcher-tell-ask` pushed on this connection: its ask ID and the ask. The deadline is a failure bound, not
+    /// a latency check. A READY TO MERGE first asks GitHub to link its pull request, for up to `READY_LINK_WAIT` (10 s),
+    /// through the machine's own `gh`; the bound sits well past that, so a slow or signed-out `gh` cannot fail the test.
+    async fn next_tell_ask(connection: &mut Connection, what: &str) -> (String, Value) {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let Some(OutboundFrame::Text(raw)) = connection.out_rx.recv().await else { continue };
+                let frame: Value = serde_json::from_str(&raw).unwrap();
+                if frame["event"] == "watcher-tell-ask" {
+                    assert_eq!(frame["v"], 1);
+                    return (frame["askId"].as_str().unwrap().to_string(), frame["ask"].clone());
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no watcher-tell-ask was pushed for the {what}"))
+    }
+
+    /// The ask `call` makes, pushed to `connection`. A call that answers before any ask arrives never went through the
+    /// relay, so it fails at once with its answer rather than waiting out the deadline.
+    async fn ask_made_by(connection: &mut Connection, call: &mut tokio::task::JoinHandle<Value>, what: &str) -> (String, Value) {
+        tokio::select! {
+            biased;
+            asked = next_tell_ask(connection, what) => asked,
+            answered = call => panic!("the {what} answered before any ask reached the desktop: {answered:?}"),
+        }
+    }
+
+    /// A thread's `tell_watcher` call goes from its own tool server, through the relay, to the recorded desktop that
+    /// accepted `watcher-tell`, and the desktop's `watcher-tell-answer` comes back to the thread as its tool's answer, as
+    /// Node's host carries it (`tellWatcherRelay.ts`). A READY TO MERGE goes the same way; a connection that never said
+    /// it takes asks cannot answer one.
+    #[tokio::test]
+    async fn a_threads_message_for_watcher_reaches_the_desktop_and_its_answer_comes_back() {
+        let host = AskingHost::start().await;
+        std::fs::write(host.server.state.data_directory.join("desktop-clients.json"), serde_json::to_string(&vec![host.client_id.clone()]).unwrap()).unwrap();
+        let mut stranger = host.connect(&[]).await;
+        let mut desktop = host.connect(&["watcher-tell", "watcher-ready"]).await;
+
+        let tools = host.mock.thread_tools().expect("the host hands its providers its thread tools");
+        let scoped = tools.scoped_servers(ASKING_THREAD).await.unwrap();
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].server.name, "sotto_watcher");
+        assert_eq!(scoped[0].tool_names, ["tell_watcher", "ready_to_merge"]);
+        assert!(tools.scoped_servers("no-such-thread").await.unwrap().is_empty(), "a thread the host does not hold gets none");
+        let server = scoped[0].server.clone();
+
+        let call = |arguments: Value| {
+            let server = server.clone();
+            tokio::spawn(async move {
+                thread_tool_request(&server, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": arguments["name"], "arguments": arguments["arguments"] } })).await
+            })
+        };
+        let mut told = call(json!({ "name": "tell_watcher", "arguments": { "message": "Start slice 7" } }));
+        let (ask_id, ask) = ask_made_by(&mut desktop, &mut told, "tell").await;
+        assert_eq!(ask["threadId"], ASKING_THREAD);
+        assert_eq!(ask["words"], "Start slice 7");
+        assert_eq!(ask["userMessage"]["words"], "Go", "the user's own newest message rides along: {ask}");
+        assert_eq!(ask["userMessage"]["named"], false);
+
+        let answer = json!({ "status": "told", "requestOpened": false });
+        let refused = host.ask(&mut stranger, json!({ "v": 1, "id": "a-0", "op": "watcher-tell-answer", "askId": ask_id, "answer": answer })).await;
+        assert_eq!(refused["error"]["code"], "invalid_request", "{refused}");
+        let malformed = host.ask(&mut desktop, json!({ "v": 1, "id": "a-1", "op": "watcher-tell-answer", "askId": ask_id, "answer": { "status": "told" } })).await;
+        assert_eq!(malformed["error"]["code"], "invalid_request", "{malformed}");
+        let taken = host.ask(&mut desktop, json!({ "v": 1, "id": "a-2", "op": "watcher-tell-answer", "askId": ask_id, "answer": answer })).await;
+        assert_eq!(taken["result"], json!({ "taken": true }), "{taken}");
+        let again = host.ask(&mut desktop, json!({ "v": 1, "id": "a-3", "op": "watcher-tell-answer", "askId": ask_id, "answer": answer })).await;
+        assert_eq!(again["result"], json!({ "taken": false }), "an answer is taken once: {again}");
+
+        let reply = told.await.unwrap();
+        assert!(reply["result"].get("isError").is_none(), "an answer that went says no error, as Node leaves it out: {reply}");
+        assert!(reply["result"]["content"][0]["text"].as_str().unwrap().starts_with("Delivered to Watcher"), "{reply}");
+
+        let head = "0123456789abcdef0123456789abcdef01234567";
+        let mut ready = call(json!({ "name": "ready_to_merge", "arguments": { "pullRequest": "https://github.com/o/r/pull/12", "head": head } }));
+        let (ask_id, ask) = ask_made_by(&mut desktop, &mut ready, "READY TO MERGE").await;
+        assert_eq!(ask, json!({ "threadId": ASKING_THREAD, "ready": { "pullRequest": "https://github.com/o/r/pull/12", "head": head } }));
+        let refusal = json!({ "status": "refused", "reason": "no-watcher" });
+        let taken = host.ask(&mut desktop, json!({ "v": 1, "id": "a-4", "op": "watcher-tell-answer", "askId": ask_id, "answer": refusal })).await;
+        assert_eq!(taken["result"], json!({ "taken": true }));
+        let reply = ready.await.unwrap();
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert!(reply["result"]["content"][0]["text"].as_str().unwrap().starts_with("Watcher has not started"), "{reply}");
+    }
+
     /// The session is checked again once the coordinator's answer check returns, as Node checks `authenticated(peer)`:
     /// a client revoked while its provider read the thread is unauthenticated, before whether it may answer.
     #[tokio::test]
@@ -6588,6 +6773,8 @@ mod tests {
             "watcher-muse",
             "watcher-cursor",
             "watcher-antigravity",
+            "watcher-tell",
+            "watcher-ready",
             "project-origins",
             "project-setup",
             "project-git-init",
@@ -6605,8 +6792,6 @@ mod tests {
         }
         // Never advertise unimplemented host-side MCP, swarm, or unused secret-copy features.
         for unimplemented in [
-            "watcher-tell",
-            "watcher-ready",
             "worker-swarms",
             "plugin-account-copies",
             "plugin-mail-copies",

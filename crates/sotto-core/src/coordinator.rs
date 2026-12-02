@@ -1265,6 +1265,21 @@ enum AsyncCommandOutcome {
     },
 }
 
+/// What Sotto's tool servers ask of a thread before giving it one, as Node's `admitsTellWatcher` and its kin read the
+/// thread: its provider, its kind (`watcher` and `watcher-history` are Watcher's own) and whether it is an owlet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadToolFacts {
+    pub provider_id: String,
+    pub kind: Option<String>,
+    pub owlet: bool,
+}
+
+/// The facts a native fork's thread will carry once made, as its `ThreadStarted` record writes them: the chosen model's
+/// provider, an ordinary project thread, never an owlet.
+fn fork_tool_facts(model: &AgentModel) -> ThreadToolFacts {
+    ThreadToolFacts { provider_id: model.provider_id.clone(), kind: Some("project".into()), owlet: false }
+}
+
 struct PullRequestReadPlan {
     folder: String,
     reference: String,
@@ -1296,6 +1311,22 @@ enum ActorMessage {
     GetThreadIsOwlet {
         thread_id: String,
         reply: oneshot::Sender<bool>,
+    },
+    /// What a thread's Sotto tool servers ask of it before giving it one (`ThreadToolFacts`).
+    GetThreadToolFacts {
+        thread_id: String,
+        reply: oneshot::Sender<Option<ThreadToolFacts>>,
+    },
+    /// The thread's newest message, when it is the user's own: its ID and words, for `tell_watcher`.
+    GetToldUserMessage {
+        thread_id: String,
+        reply: oneshot::Sender<Option<(String, String)>>,
+    },
+    /// Links the pull request a thread's READY TO MERGE named, once GitHub has said what it is (#2430).
+    LinkReadyPullRequest {
+        thread_id: String,
+        view: Box<crate::pull_requests::PullRequestView>,
+        reply: oneshot::Sender<()>,
     },
     GetStartHandover {
         thread_id: String,
@@ -1784,6 +1815,49 @@ impl CoordinatorHandle {
         reply_rx
             .await
             .map_err(|_| CoordinatorError::unavailable("Host coordinator stopped."))
+    }
+
+    /// What Sotto's tool servers ask of a thread this host holds before giving it one: its provider, its kind and whether
+    /// it is an owlet. `None` when the host holds no such thread and is not making it as a native fork.
+    pub async fn thread_tool_facts(&self, thread_id: String) -> Result<Option<ThreadToolFacts>, CoordinatorError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(ActorMessage::GetThreadToolFacts { thread_id, reply: reply_tx })
+            .map_err(|_| CoordinatorError::unavailable("Host coordinator stopped."))?;
+        reply_rx
+            .await
+            .map_err(|_| CoordinatorError::unavailable("Host coordinator stopped."))
+    }
+
+    /// The user's own newest message in a thread this host holds, as its ID and words, for a message the thread sends
+    /// Watcher, as Node's `toldUserMessage` reads it from Sotto's record and never from the worker: only the thread's
+    /// newest message counts, and only if it is the user's, not a wake-up or a handover from another thread. Whether
+    /// Watcher sent it is the Watcher record's to say.
+    pub async fn told_user_message(&self, thread_id: String) -> Result<Option<(String, String)>, CoordinatorError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(ActorMessage::GetToldUserMessage { thread_id, reply: reply_tx })
+            .map_err(|_| CoordinatorError::unavailable("Host coordinator stopped."))?;
+        reply_rx
+            .await
+            .map_err(|_| CoordinatorError::unavailable("Host coordinator stopped."))
+    }
+
+    /// The pull request a thread's READY TO MERGE names (`ready_to_merge`, #2430), linked to it once GitHub says it is
+    /// open, as Node's `linkReadyPullRequest`: one already linked is brought up to what GitHub says and keeps how it was
+    /// first made; one not linked is added as `linked`. Never fails: when GitHub cannot be asked, nothing is linked.
+    pub async fn link_ready_pull_request(&self, thread_id: String, url: String) {
+        let (plan_tx, plan_rx) = oneshot::channel();
+        let asked = ActorMessage::PreparePullRequestRead { thread_id: thread_id.clone(), reference: Some(url), reply: plan_tx };
+        if self.tx.send(asked).is_err() {
+            return;
+        }
+        let Ok(Ok(Some(PullRequestReadPlan { folder, reference, service }))) = plan_rx.await else { return };
+        let Ok(Ok(view)) = tokio::task::spawn_blocking(move || service.view(&folder, &reference)).await else { return };
+        let (linked_tx, linked_rx) = oneshot::channel();
+        if self.tx.send(ActorMessage::LinkReadyPullRequest { thread_id, view: Box::new(view), reply: linked_tx }).is_ok() {
+            let _ = linked_rx.await;
+        }
     }
 
     /// The handover text a started thread will carry on its first message (`start-handover`, #1028),
@@ -2610,6 +2684,10 @@ struct CoordinatorActor {
     busy_thread_ids: HashSet<String>,
     thread_queues: HashMap<String, VecDeque<PendingCommand>>,
     in_flight_sends: HashMap<String, InFlightSend>,
+    /// The threads a native fork is making, by their new ID, with the facts their record will carry: Node makes the
+    /// record before it asks the provider for the copy, so the copy's launch is given the thread's tool servers. Each goes
+    /// when its fork's outcome comes back.
+    fork_facts_pending: HashMap<String, ThreadToolFacts>,
     /// The worktree folders being removed (ADR-0041): no Git status read starts in one, as Node's `gitStatus.hold` keeps
     /// one from starting.
     held_worktree_folders: FolderHolds,
@@ -2834,6 +2912,7 @@ impl CoordinatorActor {
             busy_thread_ids: HashSet::new(),
             thread_queues: HashMap::new(),
             in_flight_sends: HashMap::new(),
+            fork_facts_pending: HashMap::new(),
             held_worktree_folders: FolderHolds::default(),
             git_probes_running: HashMap::new(),
             folder_idle_waiters: HashMap::new(),
@@ -3110,6 +3189,26 @@ impl CoordinatorActor {
                     .find(|t| t.id == thread_id)
                     .is_some_and(|t| crate::owlets::is_owlet_thread(&t.extra));
                 let _ = reply.send(is_owlet);
+            }
+            ActorMessage::GetThreadToolFacts { thread_id, reply } => {
+                let facts = self
+                    .threads
+                    .iter()
+                    .find(|t| t.id == thread_id)
+                    .map(|thread| ThreadToolFacts {
+                        provider_id: thread.provider_id.clone(),
+                        kind: thread.kind.clone(),
+                        owlet: crate::owlets::is_owlet_thread(&thread.extra),
+                    })
+                    .or_else(|| self.fork_facts_pending.get(&thread_id).cloned());
+                let _ = reply.send(facts);
+            }
+            ActorMessage::GetToldUserMessage { thread_id, reply } => {
+                let _ = reply.send(self.told_user_candidate(&thread_id));
+            }
+            ActorMessage::LinkReadyPullRequest { thread_id, view, reply } => {
+                self.link_ready_pull_request(&thread_id, &view);
+                let _ = reply.send(());
             }
             ActorMessage::GetStartHandover { thread_id, reply } => {
                 let Some(ctx) = self.start_handover_context(&thread_id) else {
@@ -5898,6 +5997,7 @@ impl CoordinatorActor {
                 held_folder,
                 result,
             } => {
+                self.fork_facts_pending.remove(&new_thread_id);
                 if let Some(folder) = held_folder {
                     self.held_worktree_folders.release(&folder);
                 }
@@ -7949,6 +8049,78 @@ impl CoordinatorActor {
         dirty
     }
 
+    /// The thread's newest user message, by Node's `toldUserMessage` rules: the newest in the thread's window, or read
+    /// from the store; none when the adapter's native head names another message, or when it is a wake-up or the
+    /// handover a started thread sent.
+    fn told_user_candidate(&self, thread_id: &str) -> Option<(String, String)> {
+        let thread = self.threads.iter().find(|t| t.id == thread_id)?;
+        let head = thread.last_user_message_id.clone().or_else(|| thread.summary.last_user.as_ref().map(|user| user.id.clone()));
+        let newest_shown = self
+            .details
+            .get(thread_id)
+            .and_then(|detail| detail.messages.iter().rev().find(|message| message.role == "user").cloned());
+        let message = match (head.as_deref(), newest_shown) {
+            (Some(head), Some(message)) => (message.id == head).then_some(message)?,
+            (Some(head), None) => self.thread_store.read_message_by_id(thread_id, head).ok().flatten().filter(|message| message.role == "user")?,
+            (None, Some(message)) => message,
+            (None, None) => self.thread_store.read_messages(thread_id).ok()?.into_iter().rev().find(|message| message.role == "user")?,
+        };
+        let listed_wake_up = thread
+            .extra
+            .get("wakeUpMessageIds")
+            .and_then(Value::as_array)
+            .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(message.id.as_str())));
+        let handover = thread
+            .extra
+            .get("startedFrom")
+            .and_then(|started| started.get("handover"))
+            .and_then(|handover| handover.get("sent"))
+            .and_then(|sent| sent.get("messageId"))
+            .and_then(Value::as_str);
+        if listed_wake_up
+            || handover == Some(message.id.as_str())
+            || self.thread_store.read_wake_ups(thread_id).is_ok_and(|wake_ups| wake_ups.contains(&message.id))
+        {
+            return None;
+        }
+        Some((message.id, message.text))
+    }
+
+    /// Links a READY TO MERGE's pull request to its thread, as Node's `linkReadyPullRequest` does once GitHub answered:
+    /// one not linked yet only while it is open, and every thread's link to it brought up to date either way.
+    /// Notes the facts a native fork's thread will carry until its `ThreadStarted` comes back, so the copy's launch is
+    /// admitted to the thread's tool servers as Node's, made from a record that already exists.
+    fn note_fork_facts(&mut self, new_thread_id: &str, model: &AgentModel) {
+        self.fork_facts_pending.insert(new_thread_id.to_string(), fork_tool_facts(model));
+    }
+
+    fn link_ready_pull_request(&mut self, thread_id: &str, view: &crate::pull_requests::PullRequestView) {
+        let key = crate::pull_requests::pull_request_key(&view.url);
+        let mut linked = false;
+        if let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            let source = key.as_deref().and_then(|key| {
+                thread
+                    .extra
+                    .get("pullRequests")
+                    .and_then(Value::as_array)?
+                    .iter()
+                    .find(|item| item.get("url").and_then(Value::as_str).and_then(crate::pull_requests::pull_request_key).as_deref() == Some(key))
+                    .map(|item| item.get("source").and_then(Value::as_str).unwrap_or("linked").to_string())
+            });
+            if source.is_some() || view.state == "open" {
+                link_pull_request_record_with_state(thread, view.number, &view.url, &view.title, &view.state, view.draft, source.as_deref().unwrap_or("linked"));
+                linked = true;
+            }
+        }
+        if linked {
+            clear_unlinked_pull_request(&mut self.file_extra, thread_id, &view.url);
+        }
+        if self.observe_pull_request(view) || linked {
+            self.save_workspace();
+            self.shell_dirty = true;
+        }
+    }
+
     fn prepare_pull_request_read(
         &self,
         thread_id: &str,
@@ -9905,6 +10077,9 @@ impl CoordinatorActor {
         let start_from_origin = parsed.start_from_origin;
         let new_thread_id = parsed.new_thread_id;
         let agent_id = parsed.agent_id;
+        if adapter.is_some() {
+            self.note_fork_facts(&new_thread_id, &model);
+        }
 
         tokio::spawn(async move {
             let prep = tokio::task::spawn_blocking({
@@ -10162,6 +10337,9 @@ impl CoordinatorActor {
         let new_thread_id = parsed.new_thread_id;
         let message_id = parsed.message_id;
         let title = crate::thread_starts::take_utf16(&format!("Fork of {}", source.title), 240);
+        if adapter.is_some() {
+            self.note_fork_facts(&new_thread_id, &model);
+        }
 
         tokio::spawn(async move {
             let prep = tokio::task::spawn_blocking({
@@ -18057,9 +18235,14 @@ mod tests {
 
     #[tokio::test]
     async fn fork_thread_native_provider_populates_history_and_rolls_back_on_refusal() {
+        /// What each fork saw: its own thread's facts, then an unknown thread's.
+        type FactsSeen = Arc<std::sync::Mutex<Vec<(Option<ThreadToolFacts>, Option<ThreadToolFacts>)>>>;
         struct ForkingCodexAdapter {
             model_id: String,
             should_fail: Arc<std::sync::atomic::AtomicBool>,
+            /// The coordinator, so the fork can ask what Sotto's tool servers would ask of the thread it is making.
+            coord: Arc<std::sync::OnceLock<CoordinatorHandle>>,
+            facts_seen: FactsSeen,
         }
         impl ProviderAdapter for ForkingCodexAdapter {
             fn id(&self) -> &str { "codex" }
@@ -18108,9 +18291,13 @@ mod tests {
             fn answer_request(&self, _: AnswerRequestInput) -> BoxFuture<'_, Result<(), String>> { Box::pin(async { Ok(()) }) }
             fn interrupt(&self, _: String) -> BoxFuture<'_, Result<(), String>> { Box::pin(async { Ok(()) }) }
             fn compact(&self, _: String) -> BoxFuture<'_, Result<(), String>> { Box::pin(async { Ok(()) }) }
-            fn fork_thread(&self, _req: crate::provider::ThreadForkRequest) -> BoxFuture<'_, Result<crate::provider::ThreadForkResult, String>> {
+            fn fork_thread(&self, req: crate::provider::ThreadForkRequest) -> BoxFuture<'_, Result<crate::provider::ThreadForkResult, String>> {
                 let fail = self.should_fail.load(std::sync::atomic::Ordering::SeqCst);
                 Box::pin(async move {
+                    let coord = self.coord.get().expect("coordinator handle").clone();
+                    let own = coord.thread_tool_facts(req.thread_id.clone()).await.unwrap();
+                    let unknown = coord.thread_tool_facts("33333333-3333-4333-8333-333333333333".into()).await.unwrap();
+                    self.facts_seen.lock().unwrap().push((own, unknown));
                     if fail {
                         return Err(crate::thread_starts::FORK_SOURCE_MISSING.into());
                     }
@@ -18155,13 +18342,21 @@ mod tests {
         std::fs::create_dir_all(&proj_dir).unwrap();
         let model_id = public_provider_entity_id("codex", "model", "gpt-5-codex");
         let should_fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let coord_cell = Arc::new(std::sync::OnceLock::new());
+        let facts_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut providers: BTreeMap<String, Arc<dyn ProviderAdapter>> = BTreeMap::new();
         providers.insert(
             "codex".into(),
-            Arc::new(ForkingCodexAdapter { model_id: model_id.clone(), should_fail: Arc::clone(&should_fail) }),
+            Arc::new(ForkingCodexAdapter {
+                model_id: model_id.clone(),
+                should_fail: Arc::clone(&should_fail),
+                coord: Arc::clone(&coord_cell),
+                facts_seen: Arc::clone(&facts_seen),
+            }),
         );
 
         let coord = CoordinatorHandle::spawn(dir.path().to_path_buf(), "host-fork".into(), true, providers).unwrap();
+        let _ = coord_cell.set(coord.clone());
         let client = ClientContext { client_id: "desktop-1".into(), user: "Zach".into(), may_answer: true };
         let obj = |v: Value| v.as_object().unwrap().clone();
 
@@ -18208,6 +18403,11 @@ mod tests {
         let detail = coord.detail(ok_tid.into()).await.unwrap().expect("forked detail");
         assert_eq!(detail.messages.len(), 2);
         assert_eq!(detail.messages[1].text, "Copied reply");
+        // While the provider made the copy, its thread already had the facts its record now carries, as Node's record
+        // exists before its fork, so its launch is given Sotto's tool servers; a thread nobody is making still had none.
+        let made = ThreadToolFacts { provider_id: "codex".into(), kind: Some("project".into()), owlet: false };
+        assert_eq!(facts_seen.lock().unwrap().as_slice(), &[(Some(made.clone()), None)]);
+        assert_eq!(coord.thread_tool_facts(ok_tid.into()).await.unwrap(), Some(made.clone()));
 
         // Refused native fork leaves zero trace of `newThreadId`.
         should_fail.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -18218,6 +18418,9 @@ mod tests {
             .unwrap();
         assert_eq!(fail_shell["error"].as_str(), Some(crate::thread_starts::FORK_SOURCE_MISSING));
         assert!(fail_shell["host"]["threads"].as_array().unwrap().iter().all(|t| t["id"] != fail_tid));
+        // The refused fork's thread had its facts while it was being made, and has none once refused.
+        assert_eq!(facts_seen.lock().unwrap()[1], (Some(made), None));
+        assert_eq!(coord.thread_tool_facts(fail_tid.into()).await.unwrap(), None);
         // L7: refused async fork keeps global shell error clean for other clients.
         assert_eq!(coord.shell(true).await.unwrap()["error"], Value::Null);
 

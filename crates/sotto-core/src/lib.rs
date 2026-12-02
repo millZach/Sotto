@@ -48,6 +48,7 @@ pub mod remote_commands;
 pub mod side_writing;
 pub mod step_window;
 pub mod stores;
+pub mod tell_watcher;
 pub mod thread_clearing;
 pub mod thread_lifecycle;
 pub mod thread_drafts;
@@ -55,6 +56,7 @@ pub mod thread_media;
 pub mod thread_moves;
 pub mod thread_snoozes;
 pub mod thread_starts;
+pub mod thread_tools;
 #[cfg(test)]
 pub(crate) mod store_trip;
 pub mod watcher;
@@ -72,7 +74,9 @@ pub use cli_lookup::{
     augment_current_process_path, build_augmented_path, find_cli, resolve_provider_cli,
     resolve_tool_cli, CliLookupOptions, CliSpec, ResolvedCli, NATIVE_PROVIDER_IDS,
 };
-pub use coordinator::{ClientContext, CoordinatorBroadcast, CoordinatorError, CoordinatorHandle, Observer};
+pub use coordinator::{
+    ClientContext, CoordinatorBroadcast, CoordinatorError, CoordinatorHandle, Observer, ThreadToolFacts,
+};
 pub use council::{
     active_panelists, add_round, advance_round, answered_letters, council_counts, counts_for_round,
     criteria_of, crux_runners, current_round, current_turn, draft_verdict, fairness_done,

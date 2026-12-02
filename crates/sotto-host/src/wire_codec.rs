@@ -92,6 +92,8 @@ pub struct ClientWireState {
     pub meshy_phone: bool,
     pub elevenlabs_sounds_asked: bool,
     pub elevenlabs_sounds: bool,
+    /// This desktop as the relay knows it once a hello accepted `watcher-tell`, as Node's `peer.tellWatcher`.
+    pub tell_watcher: Option<Arc<sotto_core::tell_watcher::TellWatcherDesktop>>,
 }
 
 impl Default for ClientWireState {
@@ -131,6 +133,7 @@ impl Default for ClientWireState {
             meshy_phone: false,
             elevenlabs_sounds_asked: false,
             elevenlabs_sounds: false,
+            tell_watcher: None,
         }
     }
 }

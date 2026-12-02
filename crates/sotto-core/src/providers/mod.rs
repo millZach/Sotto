@@ -190,6 +190,20 @@ pub(crate) fn forget_thread_record(path: &std::path::Path, sotto_id: &str) {
     }
 }
 
+/// The servers a thread's launch is given, as Node's adapters ask `scopedThreadServers`: none for a Climb judge, whose
+/// record says `councilJudge` and which Node starts with none of Sotto's thread tools, and otherwise each of the host's
+/// scoped servers that answers for the thread.
+pub(crate) async fn launch_servers(
+    tools: &crate::thread_tools::ThreadTools,
+    thread_id: &str,
+    record: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Result<Vec<crate::thread_tools::ScopedServer>, String> {
+    if record.is_some_and(|extra| extra.get("councilJudge") == Some(&serde_json::Value::Bool(true))) {
+        return Ok(Vec::new());
+    }
+    tools.scoped_servers(thread_id).await
+}
+
 /// The fields a record this host creates for `thread_id` starts from, so Node reads it after a rollback (ADR-0214). An
 /// entry already on disk for the thread is kept whole: a Node record with no session yet, which this host cannot read.
 /// What Node's schema requires and the entry lacks comes from the thread (`projectId`, `title`, `createdAt`, no
