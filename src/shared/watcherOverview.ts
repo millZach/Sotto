@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import { hostForThread, isThreadProviderConnected, type AgentState, type AgentThread } from './agents'
 import { isThreadClosed, isWorkspaceThreadSettled } from './threadActivity'
+import { failureUnseen } from './threadFailures'
 
 export const WATCHER_GROUPS = ['Needs you', 'Ready for review', 'Working', 'Landing', 'Quiet', 'Idle'] as const
 export const watcherGroupSchema = z.enum(WATCHER_GROUPS)
@@ -57,9 +58,11 @@ export function watcherOverview(state: Pick<AgentState, 'host'>, now: number,
     const project = state.host.projects.find(project => project.id === thread.projectId && project.hostId === thread.hostId)
     if (!isThreadClosed(thread)) {
       // A settled thread was put aside: only a question or permission still waits on the user there, not an error. A
-      // prototype is never Needs you on its own (ADR-0108, November 6, 2026): the question card that links it asks the user.
+      // failure waits on the user by the sidebar's own rule (ADR-0092, December 1, 2026): while the thread stands in error
+      // and no client has shown it nor the user dismissed it; one that rests again has ended. A prototype is never Needs you
+      // on its own (ADR-0108, November 6, 2026): the question card that links it asks.
       const settled = isWorkspaceThreadSettled(thread, project)
-      if (thread.requests.length || !settled && (thread.status === 'error' || thread.lastTurn?.status === 'failed')) group = 'Needs you'
+      if (thread.requests.length || !settled && failureUnseen(thread)) group = 'Needs you'
       else if (!settled) {
         const landingAt = Date.parse(observation?.landing?.observedAt ?? '')
         const landing = available && observation?.fresh && observation.landing?.fresh && Number.isFinite(landingAt) && landingAt <= now

@@ -14,6 +14,7 @@ import type { AgentMessage } from '../../src/shared/agents'
 import type { AgentActivity } from '../../src/shared/agentActivity'
 import { withSotto } from '../fixtures/designCaptureProfile'
 import { evidenceDirectory } from '../fixtures/evidence'
+import { agentState } from './support/agentAccess'
 import { pageBoundProblems } from './support/designCapture'
 import { onReleaseTrack } from './support/releaseTrack'
 import { captureWindow } from './support/sottoCapture'
@@ -57,6 +58,7 @@ const scrubberEvidence = evidenceDirectory('artifacts/message-scrubber')
 const movesEvidence = evidenceDirectory('artifacts/move-threads-window')
 /** The band while Watcher's own provider is limited or failing (#2234, pick A): captures for its note. */
 const holdEvidence = evidenceDirectory('artifacts/watcher-hold')
+const dismissEvidence = evidenceDirectory('artifacts/watcher-failed-dismiss')
 /** A reader's place as news moves main's history window on (November 13, 2026): captures for its note. */
 const readerPlaceEvidence = evidenceDirectory('artifacts/watcher-reader-place-window')
 /** Watcher's own question (#2228, Zach's pick A): its card where it asked, its row in Needs you and its answered line. */
@@ -432,7 +434,7 @@ async function contrastHolds(page: Page, key: string): Promise<void> {
 test.describe("Watcher's room on the built app", () => {
   test.describe.configure({ mode: 'serial', timeout: 5 * 60_000 })
   test.beforeAll(async () => {
-    for (const folder of [evidenceRoot, permissionEvidence, handoverEvidence, polishEvidence, newsEvidence, answerEvidence, macEvidence, newWatcherEvidence, machinesEvidence, checksEvidence, scrubberEvidence, movesEvidence, questionEvidence, holdEvidence, readerPlaceEvidence]) await mkdir(folder, { recursive: true })
+    for (const folder of [evidenceRoot, permissionEvidence, handoverEvidence, polishEvidence, newsEvidence, answerEvidence, macEvidence, newWatcherEvidence, machinesEvidence, checksEvidence, scrubberEvidence, movesEvidence, questionEvidence, holdEvidence, readerPlaceEvidence, dismissEvidence]) await mkdir(folder, { recursive: true })
   })
   test.afterAll(async () => {
     // Each folder gets its own readings, and a run that took none for a folder leaves that folder's file as it was.
@@ -696,6 +698,57 @@ test.describe("Watcher's room on the built app", () => {
       await expect(page.getByRole('complementary', { name: 'Thread sidebar' })).toBeVisible()
       await expect.poll(() => page.evaluate(async () => (await window.sotto!.agents!.get()).activeThreadId)).toMatch(/footer-links$/)
       await expect(page.getByRole('region', { name: 'Footer links' })).toBeVisible()
+    }))
+  })
+
+  test('a failed turn is dismissed from the needs-you list without opening it, and its host marks it seen (ADR-0092, December 1, 2026)', async () => {
+    await onReleaseTrack('owl', () => withSotto(launchOptions('t3-code', 'dark'), async (launched) => {
+      const { page } = launched
+      await openThreads(page)
+      await seedRoom(page, { current: true })
+      await resizeContentWindow(launched, 1280, 800)
+      await openRoom(page)
+      const line = await openNeedsYou(page)
+      // A permission is answered, never dismissed: only the failed turn has Dismiss.
+      await expect(line.getByRole('button', { name: /^Dismiss/ })).toHaveCount(1)
+      const dismiss = line.getByRole('button', { name: 'Dismiss the failed turn in Streaming WAV stall' })
+      await expect(dismiss).toHaveText('Dismiss')
+      await line.evaluate(element => Promise.all(element.getAnimations({ subtree: true }).map(animation => animation.finished)))
+      await page.screenshot({ path: join(dismissEvidence, 'needs-you-dismiss.png') })
+      await page.evaluate(async () => { await window.sotto!.updateSettings({ appearance: 'light' }) })
+      await expect(page.locator('html')).toHaveAttribute('data-theme', 'light')
+      await page.screenshot({ path: join(dismissEvidence, 'needs-you-dismiss-light.png') })
+      await page.evaluate(async () => { await window.sotto!.updateSettings({ appearance: 'dark' }) })
+      await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
+      // At the smallest window the row's name gives way and Dismiss stays whole inside the list.
+      await resizeContentWindow(launched, 820, 560)
+      const [panel, press] = await Promise.all([box(line), box(dismiss)])
+      expect(press.x + press.width).toBeLessThanOrEqual(panel.x + panel.width)
+      expect(press.x).toBeGreaterThanOrEqual(panel.x)
+      await page.screenshot({ path: join(dismissEvidence, 'needs-you-dismiss-820x560.png') })
+      await resizeContentWindow(launched, 1280, 800)
+      await line.getByRole('button', { name: 'Open Visual gate flake to answer its permission' }).focus()
+      // Focus opens on the first row; the failed row's name comes next and its Dismiss after it, as the eye reads them.
+      await expect(line.getByRole('button', { name: 'Open Visual gate flake to answer its permission' })).toBeFocused()
+      await page.keyboard.press('Tab')
+      await expect(line.getByRole('button', { name: 'Open Streaming WAV stall at its failed turn' })).toBeFocused()
+      await page.keyboard.press('Tab')
+      await expect(dismiss).toBeFocused()
+      await page.keyboard.press('Enter')
+      // The coordinator marks it seen: the count drops, the list keeps the permission and the focus stays in the list.
+      await expect(page.locator('.watcher-glance__lead')).toHaveText('1 needs you')
+      await expect(line.getByRole('button', { name: 'Open Visual gate flake to answer its permission' })).toBeFocused()
+      await page.screenshot({ path: join(dismissEvidence, 'needs-you-after-dismiss.png') })
+      // It is not retried or settled: All threads lists it outside Needs you, still with its failed ring.
+      await page.keyboard.press('Escape')
+      await allThreads(page).click()
+      const row = threadsList(page).getByRole('button', { name: 'Open Streaming WAV stall beside Watcher' }).locator('xpath=ancestor::li[1]')
+      await expect(row.locator('xpath=ancestor::section[1]')).not.toHaveAccessibleName(/^Needs you/)
+      await expect(row.locator('.watcher-row__ring')).toHaveAttribute('data-tone', 'failed')
+      await page.screenshot({ path: join(dismissEvidence, 'all-threads-after-dismiss.png') })
+      const thread = (await agentState(page)).host.threads.find(item => item.title === 'Streaming WAV stall')
+      expect(thread).toMatchObject({ status: 'error', failureSeen: true })
+      expect(thread?.settledAt ?? thread?.workspaceSettledAt ?? null).toBeNull()
     }))
   })
 

@@ -6,6 +6,7 @@
 import { describe, expect, it } from 'vitest'
 import { FAILURES_SEEN_MAX, FailuresSeen } from '../../../src/main/agents/failuresSeen'
 import { EMPTY_AGENT_HOST, type AgentHostSnapshot, type AgentThread } from '../../../src/shared/agents'
+import { watcherOverview } from '../../../src/shared/watcherOverview'
 
 type Shape = Partial<Pick<AgentThread, 'status' | 'requests' | 'lastTurn' | 'clientConnected' | 'settledAt' | 'workspaceSettledAt' | 'projectId'>>
 
@@ -24,6 +25,22 @@ function rows(seen: FailuresSeen, threads: AgentThread[], ...ids: string[]): { t
 }
 
 describe('a failed thread a client has seen', () => {
+  it('keeps a failure seen before a restart out of Watcher\'s Needs you after it, as a paired host publishes it (ADR-0092, December 1, 2026)', () => {
+    const before = new FailuresSeen([], undefined, () => 'f1')
+    const threads = [failed('parked', 't1', { status: 'error' })]
+    before.track(snapshot(threads))
+    before.dismiss([{ threadId: 'parked', failure: 'f1' }], threads)
+    // The host restarts: the saved marks come back, and the thread is still in error on the same failed turn.
+    const after = new FailuresSeen(before.saved())
+    after.track(snapshot(threads))
+    const published = after.publish(threads[0]!)
+    expect(published).toMatchObject({ failureId: 'f1', failureSeen: true })
+    const group = (thread: AgentThread) => watcherOverview({ host: snapshot([{ ...thread, hostId: 'forge', remoteHost: true }]) }, Date.now())[0]!.group
+    expect(group(published)).toBe('Idle')
+    // An unseen failure on the same host still waits on the user.
+    expect(group(new FailuresSeen([], undefined, () => 'f2').publish(threads[0]!))).toBe('Needs you')
+  })
+
   it('is seen when a client shows it, and only then', () => {
     const seen = new FailuresSeen()
     const threads = [failed('a'), failed('b'), thread('c')]
