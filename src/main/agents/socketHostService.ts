@@ -32,6 +32,7 @@ import { immutableModels } from './activitySnapshots'
 import { antigravityCatalogGeminiModel } from './antigravityModels'
 import { CONNECT_FAILURES, WordedError, type FailureWords } from '../hosts/hostFailureWords'
 import { createThreadReassembly, type ThreadReassembly } from '../../shared/threadReassembly'
+import { noteThreadsReplaced } from '../../shared/threadListPatches'
 import { withKeptPartsPutBack, type HeldParts } from '../../shared/keptParts'
 import { commandFromProtocolV1, protocolAgentCommandSchema, protocolAgentStateSchema, managementCommandRefusal, LEGACY_MANAGEMENT_ALLOWED_COMMANDS, LEGACY_MANAGEMENT_UPDATE, hostAttachmentContentSchema, hostIsNewer, hostIsOlder, hostHealthFeatures, hostPairingSchema, hostSessionSchema, hostHelloSchema, hostEventPageSchema, hostResponseSchema, hostPushSchema, hostReceiptSchema, hostStartHandoverSchema, hostActivityBodySchema, hostThreadPromptsSchema, hostThreadWordsSchema, PROVIDER_HOST_FEATURES, HOST_FILE_PART_BYTES } from '../../shared/hostProtocol'
 import { detachedRunElsewhereStopSchema, type DetachedRunElsewhere, type RunMark } from '../../shared/agentMonitoring'
@@ -581,6 +582,8 @@ export class SocketHostService implements HostService {
             // every record.
             if (threads === undefined) { void this.readShell().catch(() => this.frames?.close()); return }
             state.host.threads = threads
+            const replaced = this.pushedThreads.lastReplaced()
+            if (replaced !== undefined && this.cached) noteThreadsReplaced(state.host, this.cached.host, replaced)
           }
           // Its parts, whole, go with the thread records it applied: a later push's kept parts are put back from them.
           this.pushedParts = message.threads !== undefined && pushed ? { revision: message.threads.revision, top: pushed, host: pushed.host as Record<string, unknown> } : null

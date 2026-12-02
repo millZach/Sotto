@@ -2133,10 +2133,10 @@ export class WatcherService implements WatcherControlHooks {
     const descendants = this.settlesWith(thread)
     const heads = [thread, ...descendants].map(item => ({ hostId: item.hostId ?? ownHost, id: item.id, title: item.title, head: nativeHead(item) }))
     const blocking = descendants.filter(item => this.settleBlockingField(item))
-    if (blocking.some(child => (child.hostId ?? ownHost) !== ownHost) && !master) refuse('NOT_CURRENT_WATCHER', 'Open Watcher before settling a thread.')
     const refreshedRemoteHosts = new Set<string>()
     const unavailable = await Promise.all(blocking.map(async child => {
       const childHost = child.hostId ?? ownHost
+      if (childHost !== ownHost && !master) return child
       const input = { target: { hostId: childHost, threadId: child.id }, limit: 1, includeActivities: false, requireFresh: true as const }
       try {
         if (childHost !== ownHost) refreshedRemoteHosts.add(childHost)
