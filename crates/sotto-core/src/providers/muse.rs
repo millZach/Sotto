@@ -564,9 +564,10 @@ impl MspProcess {
                     let method = val["method"].as_str().unwrap_or("");
                     let params = val.get("params").cloned().unwrap_or(Value::Null);
                     // As Node's `sessionOf`: what another session says, such as the copy a move is making, changes nothing, whether it reads
-                    // or not.
+                    // or not. An empty ID names none, so it is one that does not read.
                     let session = reader.shared.session_of(thread_id);
-                    if session.as_deref().zip(params["sessionId"].as_str()).is_some_and(|(own, said)| own != said) {
+                    let named = params["sessionId"].as_str().filter(|said| !said.is_empty());
+                    if session.as_deref().zip(named).is_some_and(|(own, said)| own != said) {
                         continue;
                     }
                     // As in Node, one Sotto cannot read ends a thread's host too, rather than half of what it says being taken.
@@ -2127,6 +2128,7 @@ impl ProviderAdapter for MuseAdapter {
         self.shared.clear_cards(thread_id);
         self.shared.copied.lock().unwrap().retain(|_, thread| thread != thread_id);
         self.shared.moves.lock().unwrap().remove(thread_id);
+        self.shared.ended_turns.lock().unwrap().remove(thread_id);
     }
 
     fn id(&self) -> &str {
@@ -2501,23 +2503,18 @@ fn muse_question_key(user_input_id: &Value) -> String {
     muse_id("input", user_input_id.as_str().unwrap_or_default())
 }
 
-/// What an approval asks, by its subject's kind: Node's words for a file and for a host, and otherwise what the subject names. A card
-/// that left the file or the host out would have the user allow what it does not show.
+/// What an approval asks, as Node's `approvalText` says it: the file, the host or the command Muse names, and only the tool for any
+/// other kind, whose fields could say anything. Nothing is cut, and a command stands alone, since this card shows nothing else of it.
 fn muse_approval_text(approval: &Value) -> String {
     let subject = &approval["subject"];
     let said = |field: &str| subject[field].as_str().filter(|said| !said.is_empty());
-    match (subject["kind"].as_str(), said("path"), said("host")) {
-        (Some("fileAccess"), Some(path), _) => {
-            let access = match said("access") {
-                Some("read") => "Read",
-                Some("write") => "Write to",
-                _ => "Use",
-            };
-            format!("{access} {path}")
-        }
-        (Some("network"), _, Some(host)) => format!("Connect to {host}{}", whole(&subject["port"]).map_or(String::new(), |port| format!(":{port}"))),
-        _ => ["command", "toolName", "target", "path", "host"].into_iter().find_map(said).map_or_else(|| format!("Use {}", approval["toolName"].as_str().unwrap_or("Muse")), str::to_string),
-    }
+    let asked = match subject["kind"].as_str() {
+        Some("shell") => said("command").map(str::to_string),
+        Some("fileAccess") => said("path").map(|path| format!("{} {path}", if said("access") == Some("write") { "Write to" } else { "Read" })),
+        Some("network") => said("host").map(|host| format!("Connect to {host}{}", whole(&subject["port"]).filter(|port| *port != 0).map_or(String::new(), |port| format!(":{port}")))),
+        _ => None,
+    };
+    asked.unwrap_or_else(|| format!("Use {}", approval["toolName"].as_str().unwrap_or("Muse")))
 }
 
 /// An approval as the thread's card for its current stage.
@@ -2966,7 +2963,7 @@ mod tests {
         first.send_message(send("t", "m-1", dir.path())).await.unwrap();
         act(dir.path(), &first, "t", json!({ "type": "tool-permission", "toolName": own_tool(dir.path()), "stages": 4 })).await;
         let mut card = next_card(&mut events).await.unwrap();
-        assert_eq!(card["text"], json!(own_tool(dir.path())));
+        assert_eq!(card["text"], json!(format!("Use {}", own_tool(dir.path()))));
         let next = MuseAdapter::new(MuseAdapterConfig::fake(dir.path().to_path_buf(), FAKE_MUSE.into()));
         for (opens, adapter) in [(None, &first), (Some("m-2"), &first), (Some("m-3"), &next)] {
             if let Some(message) = opens {
@@ -3854,20 +3851,20 @@ mod tests {
         assert!(record.answered("r-1") && !record.answered("r-2"));
     }
 
-    /// A card names what the approval is for, whatever kind MSP says it is, and never only that something is asked.
+    /// A card names the command, the file or the host a kind Sotto knows asks for, and the tool for any other, whatever else it says.
     #[test]
     fn a_card_says_what_is_asked() {
         for (subject, text) in [
             (json!({ "kind": "shell", "command": "make deploy" }), "make deploy"),
-            (json!({ "kind": "tool", "toolName": "mcp__server__tool" }), "mcp__server__tool"),
+            (json!({ "kind": "tool", "toolName": "mcp__server__tool" }), "Use bash"),
             (json!({ "kind": "fileAccess", "access": "write", "path": "/etc/hosts", "toolName": "edit" }), "Write to /etc/hosts"),
             (json!({ "kind": "fileAccess", "access": "read", "path": "/etc/hosts" }), "Read /etc/hosts"),
-            (json!({ "kind": "fileAccess", "path": "/etc/hosts" }), "Use /etc/hosts"),
+            (json!({ "kind": "fileAccess", "path": "/etc/hosts" }), "Read /etc/hosts"),
             (json!({ "kind": "network", "host": "example.com", "port": 443 }), "Connect to example.com:443"),
             (json!({ "kind": "network", "host": "example.com" }), "Connect to example.com"),
-            (json!({ "kind": "unixSocket", "path": "/run/a.sock" }), "/run/a.sock"),
-            (json!({ "kind": "process", "target": "make" }), "make"),
-            (json!({ "kind": "newer" }), "Use bash"),
+            (json!({ "kind": "unixSocket", "path": "/run/a.sock" }), "Use bash"),
+            (json!({ "kind": "process", "target": "make" }), "Use bash"),
+            (json!({ "kind": "newer", "target": "Check status", "command": "true", "path": "/a", "host": "a" }), "Use bash"),
         ] {
             let card = muse_approval_card("c-1", &json!({ "toolName": "bash", "subject": subject }));
             assert_eq!((card["text"].as_str(), card["context"]["summary"].as_str()), (Some(text), Some(text)), "{subject}");
@@ -3918,6 +3915,7 @@ mod tests {
         let host = hosts["t"].clone();
         adapter.shared.copied.lock().unwrap().insert("moved-off".into(), "t".into());
         adapter.shared.moves.lock().unwrap().insert("t".into(), watch::channel(false).1);
+        adapter.shared.ended_turns.lock().unwrap().insert("t".into(), "turn-1".into());
         let approval = unknown_approval(&adapter, 0);
         adapter.shared.show("t", MuseAsk::Approval(approval.clone()), &host, None);
         adapter.forget_thread("t");
@@ -3934,6 +3932,7 @@ mod tests {
         adapter.shared.show("t", MuseAsk::Question(json!({ "userInputId": "input-1", "questions": [{ "question": "Which?" }] })), &reading, None);
         assert!(!adapter.server_suffixes.lock().unwrap().contains_key("t"), "its servers' name is let go");
         assert!(adapter.shared.copied.lock().unwrap().is_empty() && adapter.shared.moves.lock().unwrap().is_empty(), "and its moves");
+        assert!(adapter.shared.ended_turns.lock().unwrap().is_empty(), "and its last turn");
         assert!(adapter.shared.requests.lock().unwrap().cards.is_empty(), "and its cards");
         let deadline = Instant::now() + Duration::from_secs(10);
         while adapter.thread_procs.lock().await.contains_key("t") && Instant::now() < deadline {
@@ -3961,6 +3960,8 @@ mod tests {
             ("userInput/settled", "userInputId"),
             ("userInput/settled", "sessionId"),
             ("session/approvalModeChanged", "mode"),
+            // An empty session ID names no other session, so a wider mode said under one is not passed over.
+            ("session/approvalModeChanged", ""),
             ("turn/completed", "terminal"),
         ] {
             let (dir, adapter) = fake(json!({}));
@@ -3975,6 +3976,9 @@ mod tests {
             let pid = host.child.lock().unwrap().as_ref().unwrap().id().unwrap();
             let action = if said.contains('/') {
                 let mut params = json!({ "sessionId": adapter.shared.session_of("t"), "approvalId": "approval-1", "userInputId": "input-1", "turnId": "turn-1" });
+                if omit.is_empty() {
+                    (params["sessionId"], params["mode"]) = (json!(""), json!("allowAll"));
+                }
                 params.as_object_mut().unwrap().remove(omit);
                 json!({ "type": "line", "line": json!({ "jsonrpc": "2.0", "method": said, "params": params }).to_string() })
             } else {
@@ -4855,8 +4859,12 @@ mod tests {
             script(dir.path(), json!({ "answers": { "turn/start": lines.join("\n") } }));
             let sent = adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
             assert_eq!((sent.status.as_str(), sent.turn_id.as_str()), ("accepted", "turn-1"));
+            // The end can be read after the answer its sender was given, so it is waited for.
+            let mut seen = Vec::new();
+            while !matches!(seen.last(), Some(ProviderEvent::TurnCompleted { .. })) {
+                seen.push(tokio::time::timeout(Duration::from_secs(10), events.recv()).await.expect("the turn ends").unwrap());
+            }
             assert!(!adapter.shared.active_turns.lock().unwrap().contains_key("t"), "{after:?}");
-            let seen: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
             let of_turn = |kind: fn(&ProviderEvent) -> bool| seen.iter().filter(|event| kind(event)).count();
             assert_eq!((of_turn(|event| matches!(event, ProviderEvent::TurnStarted { .. })), of_turn(|event| matches!(event, ProviderEvent::TurnCompleted { .. }))), (1, 1), "{seen:?}");
             assert!(matches!(seen.last(), Some(ProviderEvent::TurnCompleted { status: ended, .. }) if ended == status), "{seen:?}");
