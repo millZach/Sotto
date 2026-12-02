@@ -133,6 +133,18 @@ impl MuseThreadRecord {
         self.extra.insert("settingsConfirmed".into(), json!(false));
     }
 
+    /// The record as a send reads it, without the lists Node's store keeps in it, such as `answeredRequestIds`. They grow with
+    /// the thread, and a send needs none of them.
+    fn for_send(&self) -> Self {
+        Self {
+            muse_session_id: self.muse_session_id.clone(),
+            cwd: self.cwd.clone(),
+            model_id: self.model_id.clone(),
+            runtime_mode: self.runtime_mode.clone(),
+            extra: self.extra.iter().filter(|(_, value)| !value.is_array() && !value.is_object()).map(|(key, value)| (key.clone(), value.clone())).collect(),
+        }
+    }
+
     /// Whether Muse may have an answer to a card, so its ID is in Node's `answeredRequestIds`.
     fn answered(&self, card_id: &str) -> bool {
         self.extra.get("answeredRequestIds").and_then(Value::as_array).is_some_and(|ids| ids.iter().any(|id| id == card_id))
@@ -1695,7 +1707,7 @@ impl MuseAdapter {
             .lock()
             .unwrap()
             .get(&req.thread_id)
-            .cloned();
+            .map(MuseThreadRecord::for_send);
         let mut tools = self.session_tools(&req.thread_id, &proc, existing.as_ref().map(|record| &record.extra)).await?;
         let muse_sid = match existing {
             None => {
@@ -1789,13 +1801,17 @@ impl MuseAdapter {
                 let _settings = proc.settings.lock().await;
                 // Read again: a mode the user chose since this send began is newer than the one it carries, and so is one Muse
                 // has not confirmed, which Node can have left here with the thread still showing the mode before it.
-                let now = self.shared.records.lock().unwrap().get(&req.thread_id).cloned().ok_or("The thread was forgotten.")?;
                 let carried = muse_node_runtime_mode(req.runtime_mode.as_deref());
-                let newer = carried.as_deref().filter(|mode| now.wanted_mode() == rec.wanted_mode() && now.runtime_mode.as_deref() != Some(mode));
-                if let Some(mode) = now.pending_mode().or(newer) {
+                let mode = {
+                    let records = self.shared.records.lock().unwrap();
+                    let now = records.get(&req.thread_id).ok_or("The thread was forgotten.")?;
+                    let newer = carried.as_deref().filter(|mode| now.wanted_mode() == rec.wanted_mode() && now.runtime_mode.as_deref() != Some(mode));
+                    now.pending_mode().or(newer).map(str::to_string)
+                };
+                if let Some(mode) = mode {
                     // While sends still carry another mode, the pending one stays so and wins over each.
-                    let settled = carried.as_deref().is_none_or(|carried| carried == mode);
-                    self.set_mode(&proc, &req.thread_id, &rec.muse_session_id, mode, settled).await.map_err(|_| MUSE_MODE_NOT_SET)?;
+                    let settled = carried.as_ref().is_none_or(|carried| *carried == mode);
+                    self.set_mode(&proc, &req.thread_id, &rec.muse_session_id, &mode, settled).await.map_err(|_| MUSE_MODE_NOT_SET)?;
                 }
                 rec.muse_session_id
             }
@@ -3640,6 +3656,18 @@ mod tests {
     fn saves_again(root: &Path) {
         std::fs::remove_dir(root.join(MUSE_THREADS_FILE)).unwrap();
         std::fs::rename(root.join("set-aside.json"), root.join(MUSE_THREADS_FILE)).unwrap();
+    }
+
+    /// A send reads its thread's record with what it decides by, and without the lists that grow with the thread.
+    #[test]
+    fn a_send_reads_its_record_without_the_lists_in_it() {
+        let record: MuseThreadRecord = serde_json::from_value(json!({ "museSessionId": "s", "cwd": "/", "modelId": "m", "runtimeMode": "auto", "pendingRuntimeMode": "full-access",
+            "kind": "personal", "councilJudge": true, "answeredRequestIds": ["r-1"], "origins": [{ "messageId": "m-1" }], "forkedMessages": ["u-1"] }))
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(record.for_send()).unwrap(),
+            json!({ "museSessionId": "s", "cwd": "/", "modelId": "m", "runtimeMode": "auto", "pendingRuntimeMode": "full-access", "kind": "personal", "councilJudge": true })
+        );
     }
 
     /// A copy whose command cannot be saved is not asked for, and one Muse made that cannot be saved is not gone on to: the
