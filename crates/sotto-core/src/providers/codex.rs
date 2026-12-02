@@ -2052,7 +2052,8 @@ impl ProviderAdapter for CodexAdapter {
                 .await
                 .map_err(|_| "The thread’s folder could not be checked, so nothing was made.".to_string())??;
             let proc = self.ensure_thread_process(&req.thread_id).await?;
-            let mode = req.runtime_mode.unwrap_or_else(|| resumed_mode(&source, None));
+            // The fork's own choice, never its source's, which is what the client was allowed and what the fork shows.
+            let mode = req.runtime_mode.unwrap_or_else(|| DEFAULT_RUNTIME_MODE.into());
             let effort = req.reasoning_effort.clone().unwrap_or_else(|| "low".into());
 
             let mut params = Map::new();
@@ -3145,7 +3146,8 @@ mod tests {
             assert_eq!(told("turn/start"), json!([policy[0], policy[1], null]), "{made_in:?} {chosen:?}");
         }
 
-        for (thread_id, mode, policy) in [("fork", None, ASK), ("wider", Some("auto"), AUTO)] {
+        adapter.shared.records.lock().unwrap().get_mut("none").unwrap().runtime_mode = Some("full-access".into());
+        for (thread_id, mode, policy) in [("fork", None, ASK), ("chosen", Some("auto"), AUTO)] {
             let fork = ThreadForkRequest {
                 thread_id: thread_id.into(),
                 source_thread_id: "none".into(),

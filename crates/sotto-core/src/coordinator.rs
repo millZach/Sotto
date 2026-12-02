@@ -15792,6 +15792,67 @@ mod tests {
         coord.shutdown().await;
     }
 
+    const CODEX_THREAD: &str = "00000000-0000-4000-8000-000000000010";
+
+    /// A host on the fake Codex, whose data folder is the host's own.
+    fn codex_host(dir: &Path) -> CoordinatorHandle {
+        use crate::providers::codex::{CodexAdapter, CodexAdapterConfig};
+        std::fs::write(dir.join("script.json"), json!({ "reply": "Done" }).to_string()).unwrap();
+        let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/fakeCodexAppServer.mjs");
+        let codex = Arc::new(CodexAdapter::new(CodexAdapterConfig::fake(dir.to_path_buf(), fake.into())));
+        let providers: BTreeMap<String, Arc<dyn ProviderAdapter>> = [("codex".to_string(), codex as Arc<dyn ProviderAdapter>)].into();
+        CoordinatorHandle::spawn(dir.to_path_buf(), "00000000-0000-4000-8000-000000000001".into(), true, providers).unwrap()
+    }
+
+    async fn codex_command(coord: &CoordinatorHandle, may_answer: bool, command: Value) -> Value {
+        let client = ClientContext { client_id: "c1".into(), user: "Test Desktop".into(), may_answer };
+        coord.run_command(client, command.as_object().unwrap().clone()).await.unwrap()
+    }
+
+    /// Connects the host's Codex, and gives a thread in full access there, once it has had its first turn.
+    async fn full_access_codex_thread(dir: &Path) -> CoordinatorHandle {
+        let coord = codex_host(dir);
+        codex_command(&coord, true, json!({ "type": "connect", "provider": "codex" })).await;
+        let shell = codex_command(&coord, true, json!({ "type": "create-project", "title": "Repo", "path": dir.to_string_lossy(), "useExisting": true })).await;
+        codex_command(&coord, true, json!({ "type": "create-thread", "threadId": CODEX_THREAD, "projectId": shell["host"]["projects"][0]["id"], "title": "Source",
+            "modelId": shell["host"]["models"][0]["id"], "workingCopy": "shared", "runtimeMode": "full-access" })).await;
+        codex_turn(&coord).await;
+        coord
+    }
+
+    async fn codex_turn(coord: &CoordinatorHandle) {
+        let sent = codex_command(coord, true, json!({ "type": "manual-send", "threadId": CODEX_THREAD, "text": "Hello" })).await;
+        assert_eq!(sent["error"], Value::Null);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while coord.shell(true).await.unwrap()["host"]["threads"][0]["status"] != "idle" {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("the turn never ended");
+    }
+
+    /// The approval policy and sandbox Codex was last told by this method.
+    fn codex_told(dir: &Path, method: &str) -> Value {
+        let requests = std::fs::read_to_string(dir.join("requests.jsonl")).unwrap();
+        let last = requests.lines().rev().map(|line| serde_json::from_str::<Value>(line).unwrap()).find(|request| request["method"] == method).unwrap();
+        json!([last["params"]["approvalPolicy"], last["params"]["sandbox"]])
+    }
+
+    /// A fork runs in its own choice, which is the one its client was allowed: one that names none, from a client that may
+    /// not answer, asks for approval though its source runs in full access.
+    #[tokio::test]
+    async fn a_fork_that_names_no_mode_asks_for_approval_whatever_its_source_runs_in() {
+        let dir = tempdir().unwrap();
+        let coord = full_access_codex_thread(dir.path()).await;
+        assert_eq!(codex_told(dir.path(), "thread/start"), json!(["never", "danger-full-access"]));
+        let reply = coord.detail(CODEX_THREAD.into()).await.unwrap().unwrap().messages.last().unwrap().id.clone();
+        let fork = "00000000-0000-4000-8000-000000000011";
+        let shell = codex_command(&coord, false, json!({ "type": "fork-thread", "threadId": CODEX_THREAD, "messageId": reply, "newThreadId": fork })).await;
+        let forked = shell["host"]["threads"].as_array().unwrap().iter().find(|t| t["id"] == fork).unwrap_or_else(|| panic!("{}", shell["error"]));
+        assert_eq!((&forked["startedFrom"]["route"], &forked["runtimeMode"]), (&json!("fork"), &Value::Null));
+        assert_eq!(codex_told(dir.path(), "thread/fork"), json!(["untrusted", "read-only"]));
+        coord.shutdown().await;
+    }
+
     /// A thread's session is its current provider's, whichever provider's model a change names, so a thread Sotto never saw
     /// start still cannot leave the provider that made it one. The provider it goes to is asked of its own.
     #[tokio::test]
