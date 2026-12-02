@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::provider::{
     AnswerRequestInput, BoxFuture, ProviderAdapter, ProviderEvent, SendMessageAck,
-    SendMessageRequest,
+    SendMessageRequest, SessionMode, MODE_IN_A_NEW_THREAD, MODE_ON_NODE,
 };
 use crate::stores::StoredMessage;
 use crate::thread_tools::ThreadTools;
@@ -1333,6 +1333,19 @@ impl ProviderAdapter for AcpAdapter {
             });
             Ok(())
         })
+    }
+
+    /// Only Grok Build is given a mode, as its session is made or loaded: the thread's, or Ask for approval where it has
+    /// none or one Grok has not, as a thread begun under another provider may (`grok_policy_meta`).
+    fn session_mode(&self, thread_id: &str, started: bool, saved: Option<&str>) -> SessionMode {
+        if !started && !self.shared.records.lock().unwrap().contains_key(thread_id) {
+            return SessionMode::NoSession;
+        }
+        if self.config.flavor != AcpFlavor::Grok {
+            return SessionMode::Keeps { runs_in: None, instead: MODE_ON_NODE };
+        }
+        let runs_in = saved.filter(|mode| matches!(*mode, "auto" | "full-access")).unwrap_or("approval-required");
+        SessionMode::Keeps { runs_in: Some(runs_in.into()), instead: MODE_IN_A_NEW_THREAD }
     }
 
     fn create_thread(

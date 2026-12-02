@@ -16,10 +16,11 @@ use uuid::Uuid;
 
 use crate::provider::{
     AnswerRequestInput, BoxFuture, ProviderAdapter, ProviderEvent, SendMessageAck,
-    SendMessageRequest, ThreadForkRequest, ThreadForkResult,
+    SendMessageRequest, SessionMode, ThreadForkRequest, ThreadForkResult, MODE_IN_A_NEW_THREAD,
 };
 use crate::stores::StoredMessage;
 use crate::thread_tools::{ScopedServer, ThreadTools};
+use crate::watcher_host::runtime_mode_rank;
 use crate::workspace::{
     now_iso, parse_public_provider_entity_id, public_provider_entity_id,
     AgentCapabilities, AgentModel, AgentProviderStatus, ClientUpdateRow,
@@ -1457,6 +1458,16 @@ impl ProviderAdapter for CodexAdapter {
         })
     }
 
+    fn session_mode(&self, thread_id: &str, started: bool, saved: Option<&str>) -> SessionMode {
+        let records = self.shared.records.lock().unwrap();
+        match records.get(thread_id) {
+            Some(record) => SessionMode::Keeps { runs_in: Some(resumed_mode(record, saved)), instead: MODE_IN_A_NEW_THREAD },
+            // A thread that started and whose record is gone gets a new session at its next send, in the thread's mode.
+            None if started => SessionMode::Follows,
+            None => SessionMode::NoSession,
+        }
+    }
+
     fn create_thread(
         &self,
         _thread_id: String,
@@ -1486,7 +1497,6 @@ impl ProviderAdapter for CodexAdapter {
                         .map(|m| raw_codex_model(&m.id))
                 })
                 .unwrap_or_else(|| "fixture-model".to_string());
-            let (approval_policy, sandbox) = map_codex_runtime_mode(req.runtime_mode.as_deref());
             let effort = req.reasoning_effort.clone().unwrap_or_else(|| "low".into());
 
             // Start or resume the native Codex thread on this thread's app-server.
@@ -1497,6 +1507,15 @@ impl ProviderAdapter for CodexAdapter {
                 .unwrap()
                 .get(&req.thread_id)
                 .cloned();
+            let mode = match &existing_record {
+                None => req.runtime_mode.clone().unwrap_or_else(|| DEFAULT_RUNTIME_MODE.into()),
+                // Its session could ask for nothing, and Node resumes none.
+                Some(record) if record.extra.get("councilJudge") == Some(&Value::Bool(true)) => {
+                    self.stop_thread_process(&req.thread_id).await;
+                    return Err("A stopped Climb judge cannot resume. Start a fresh assessment.".into());
+                }
+                Some(record) => resumed_mode(record, req.runtime_mode.as_deref()),
+            };
             let scoped = match self.scoped_servers(&req.thread_id, existing_record.as_ref()).await {
                 Ok(scoped) => scoped,
                 Err(err) => {
@@ -1514,8 +1533,7 @@ impl ProviderAdapter for CodexAdapter {
                         &self.shared.data_directory,
                         &req.cwd,
                         &raw_model,
-                        approval_policy,
-                        sandbox,
+                        &mode,
                         &effort,
                         req.owlet_instructions.as_deref(),
                         &scoped,
@@ -1542,7 +1560,7 @@ impl ProviderAdapter for CodexAdapter {
                             cwd: req.cwd.clone(),
                             model_id: Some(raw_model),
                             reasoning_effort: Some(effort),
-                            runtime_mode: req.runtime_mode.clone(),
+                            runtime_mode: Some(mode.clone()),
                             extra: Map::new(),
                         },
                         fields,
@@ -1564,8 +1582,7 @@ impl ProviderAdapter for CodexAdapter {
                         effective_cwd,
                         &rec.codex_thread_id,
                         &raw_model,
-                        approval_policy,
-                        sandbox,
+                        &mode,
                         &effort,
                         req.owlet_instructions.as_deref(),
                         &scoped,
@@ -1585,11 +1602,9 @@ impl ProviderAdapter for CodexAdapter {
                                 stored.reasoning_effort = Some(effort);
                                 changed = true;
                             }
-                            if let Some(mode) = req.runtime_mode.as_ref() {
-                                if stored.runtime_mode.as_deref() != Some(mode.as_str()) {
-                                    stored.runtime_mode = Some(mode.clone());
-                                    changed = true;
-                                }
+                            if stored.runtime_mode.as_ref() != Some(&mode) {
+                                stored.runtime_mode = Some(mode.clone());
+                                changed = true;
                             }
                         }
                         if changed {
@@ -1643,6 +1658,7 @@ impl ProviderAdapter for CodexAdapter {
                 )
                 .await
             } else {
+                let [approval_policy, approvals_reviewer, _] = runtime_policy(&mode);
                 proc.call(
                     "turn/start",
                     json!({
@@ -1650,6 +1666,8 @@ impl ProviderAdapter for CodexAdapter {
                         "cwd": req.cwd,
                         "clientUserMessageId": message_id,
                         "input": input,
+                        "approvalPolicy": approval_policy.1,
+                        "approvalsReviewer": approvals_reviewer.1,
                     }),
                     self.config.request_timeout_ms,
                 )
@@ -2035,7 +2053,8 @@ impl ProviderAdapter for CodexAdapter {
                 .await
                 .map_err(|_| "The thread’s folder could not be checked, so nothing was made.".to_string())??;
             let proc = self.ensure_thread_process(&req.thread_id).await?;
-            let (approval_policy, sandbox) = map_codex_runtime_mode(req.runtime_mode.as_deref());
+            // The fork's own choice, never its source's, which is what the client was allowed and what the fork shows.
+            let mode = req.runtime_mode.unwrap_or_else(|| DEFAULT_RUNTIME_MODE.into());
             let effort = req.reasoning_effort.clone().unwrap_or_else(|| "low".into());
 
             let mut params = Map::new();
@@ -2046,8 +2065,7 @@ impl ProviderAdapter for CodexAdapter {
             params.insert("cwd".into(), json!(cwd));
             params.insert("model".into(), json!(raw_model));
             params.insert("modelProvider".into(), json!("openai"));
-            params.insert("approvalPolicy".into(), json!(approval_policy));
-            params.insert("sandbox".into(), json!(sandbox));
+            insert_policy(&mut params, &mode);
             params.insert("serviceTier".into(), Value::Null);
             // The fork is the new thread, so it is given the new thread's servers; a judge's thread is never forked.
             let own_record = self.shared.records.lock().unwrap().get(&req.thread_id).cloned();
@@ -2124,7 +2142,7 @@ impl ProviderAdapter for CodexAdapter {
                     cwd,
                     model_id: Some(raw_model),
                     reasoning_effort: req.reasoning_effort.or(Some(effort)),
-                    runtime_mode: req.runtime_mode,
+                    runtime_mode: Some(mode),
                     extra: Map::new(),
                 },
                 fields,
@@ -2446,13 +2464,31 @@ fn raw_codex_model(model_id: &str) -> String {
         .unwrap_or_else(|| model_id.to_string())
 }
 
-fn map_codex_runtime_mode(mode: Option<&str>) -> (&'static str, &'static str) {
-    match mode.unwrap_or("approval-required") {
-        "full-access" => ("never", "danger-full-access"),
-        "auto" => ("on-request", "workspace-write"),
-        "auto-accept-edits" => ("on-request", "workspace-write"),
-        _ => ("untrusted", "workspace-write"),
-    }
+/// The mode of a new thread that names none. Node's is Allow edits, which its thread then shows; this host's shows none, so it
+/// is given the narrowest.
+const DEFAULT_RUNTIME_MODE: &str = "approval-required";
+
+/// What Codex is told of a permission mode, as Node's `runtimePolicy` tells it.
+fn runtime_policy(mode: &str) -> [(&'static str, &'static str); 3] {
+    let (approval, reviewer, sandbox) = match mode {
+        "full-access" => ("never", "user", "danger-full-access"),
+        "auto" => ("on-request", "auto_review", "workspace-write"),
+        "auto-accept-edits" => ("on-request", "user", "workspace-write"),
+        _ => ("untrusted", "user", "read-only"),
+    };
+    [("approvalPolicy", approval), ("approvalsReviewer", reviewer), ("sandbox", sandbox)]
+}
+
+fn insert_policy(params: &mut Map<String, Value>, mode: &str) {
+    params.extend(runtime_policy(mode).map(|(key, value)| (key.to_string(), json!(value))));
+}
+
+/// The mode a session Codex already has goes on in: the one its record names, or the thread's where that is narrower, and
+/// never a wider one. Either of them missing counts as Ask for approval.
+fn resumed_mode(record: &CodexThreadRecord, chosen: Option<&str>) -> String {
+    let kept = record.runtime_mode.as_deref().unwrap_or(DEFAULT_RUNTIME_MODE);
+    let chosen = chosen.unwrap_or(DEFAULT_RUNTIME_MODE);
+    if runtime_mode_rank(chosen) < runtime_mode_rank(kept) { chosen } else { kept }.to_string()
 }
 
 fn codex_activity_id(native_thread_id: &str, key: &str) -> String {
@@ -2761,8 +2797,7 @@ fn build_codex_thread_start_params(
     data_directory: &Path,
     cwd: &str,
     model: &str,
-    approval_policy: &str,
-    sandbox: &str,
+    mode: &str,
     effort: &str,
     owlet_instructions: Option<&str>,
     scoped: &[ScopedServer],
@@ -2770,8 +2805,7 @@ fn build_codex_thread_start_params(
     let mut params = Map::new();
     params.insert("cwd".into(), json!(cwd));
     params.insert("model".into(), json!(model));
-    params.insert("approvalPolicy".into(), json!(approval_policy));
-    params.insert("sandbox".into(), json!(sandbox));
+    insert_policy(&mut params, mode);
     params.insert("config".into(), build_codex_thread_config(data_directory, cwd, effort, scoped));
     if let Some(instr) = owlet_instructions.filter(|s| !s.trim().is_empty()) {
         params.insert("developerInstructions".into(), json!(instr));
@@ -2785,8 +2819,7 @@ fn build_codex_thread_resume_params(
     cwd: &str,
     codex_thread_id: &str,
     model: &str,
-    approval_policy: &str,
-    sandbox: &str,
+    mode: &str,
     effort: &str,
     owlet_instructions: Option<&str>,
     scoped: &[ScopedServer],
@@ -2795,8 +2828,7 @@ fn build_codex_thread_resume_params(
     params.insert("threadId".into(), json!(codex_thread_id));
     params.insert("excludeTurns".into(), json!(true));
     params.insert("model".into(), json!(model));
-    params.insert("approvalPolicy".into(), json!(approval_policy));
-    params.insert("sandbox".into(), json!(sandbox));
+    insert_policy(&mut params, mode);
     params.insert("config".into(), build_codex_thread_config(data_directory, cwd, effort, scoped));
     if let Some(instr) = owlet_instructions.filter(|s| !s.trim().is_empty()) {
         params.insert("developerInstructions".into(), json!(instr));
@@ -2921,8 +2953,7 @@ mod tests {
             &data,
             &owlet_cwd,
             "gpt-5",
-            "untrusted",
-            "workspace-write",
+            "approval-required",
             "low",
             Some(instr),
             &[],
@@ -2935,8 +2966,7 @@ mod tests {
             &owlet_cwd,
             "codex-1",
             "gpt-5",
-            "untrusted",
-            "workspace-write",
+            "approval-required",
             "low",
             Some(instr),
             &[],
@@ -2948,8 +2978,7 @@ mod tests {
             &data,
             &normal_cwd,
             "gpt-5",
-            "untrusted",
-            "workspace-write",
+            "approval-required",
             "low",
             None,
             &[],
@@ -3055,6 +3084,94 @@ mod tests {
         adapter.disconnect().await.unwrap();
     }
 
+    /// Codex is told Node's policy for a thread's mode wherever it is told one: at its start, its resume, its turns and its
+    /// fork. A session goes on in the narrower of the mode it was made in and its thread's, and a Climb judge's in none.
+    #[tokio::test]
+    async fn codex_is_told_nodes_policy_and_never_a_wider_one_on_a_resume() {
+        const FAKE_CODEX: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/fakeCodexAppServer.mjs");
+        const ASK: [&str; 3] = ["untrusted", "user", "read-only"];
+        const EDITS: [&str; 3] = ["on-request", "user", "workspace-write"];
+        const AUTO: [&str; 3] = ["on-request", "auto_review", "workspace-write"];
+        const FULL: [&str; 3] = ["never", "user", "danger-full-access"];
+        let (data, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let cwd = work.path().to_string_lossy().into_owned();
+        let adapter = CodexAdapter::new(CodexAdapterConfig::fake(data.path().to_path_buf(), FAKE_CODEX.into()));
+        let (events, _events_rx) = mpsc::unbounded_channel();
+        adapter.connect(events).await.unwrap();
+        let model_id = adapter.models()[0].id.clone();
+        let seed = || crate::provider::ThreadRecordSeed { project_id: "project-1".into(), title: "Fix the build".into(), created_at: "2026-12-01T10:00:00.000Z".into() };
+        let send = |thread_id: &str, mode: Option<&str>| {
+            adapter.shared.active_turns.lock().unwrap().clear();
+            adapter.send_message(SendMessageRequest {
+                thread_id: thread_id.into(),
+                record_seed: seed(),
+                message_id: Uuid::new_v4().to_string(),
+                cwd: cwd.clone(),
+                model_id: Some(model_id.clone()),
+                reasoning_effort: Some("low".into()),
+                runtime_mode: mode.map(str::to_string),
+                text: "Hello".into(),
+                command_id: Uuid::new_v4().to_string(),
+                draft_id: Uuid::new_v4().to_string(),
+                attachments: Vec::new(),
+                owlet_instructions: None,
+            })
+        };
+        // The policy of the last request of this method, in `runtimePolicy`'s order.
+        let told = |method: &str| -> Value {
+            let requests = std::fs::read_to_string(data.path().join("requests.jsonl")).unwrap();
+            let last = requests.lines().rev().map(|line| serde_json::from_str::<Value>(line).unwrap()).find(|request| request["method"] == method);
+            let params = last.unwrap_or_else(|| panic!("no {method}"))["params"].clone();
+            json!([params["approvalPolicy"], params["approvalsReviewer"], params["sandbox"]])
+        };
+
+        for (mode, policy) in [(Some("approval-required"), ASK), (Some("auto-accept-edits"), EDITS), (Some("auto"), AUTO), (Some("full-access"), FULL), (None, ASK)] {
+            send(mode.unwrap_or("none"), mode).await.unwrap();
+            assert_eq!(told("thread/start"), json!(policy), "{mode:?}");
+            assert_eq!(told("turn/start"), json!([policy[0], policy[1], null]), "{mode:?}");
+        }
+
+        for (made_in, chosen, policy) in [
+            (Some("full-access"), Some("full-access"), FULL),
+            (Some("full-access"), None, ASK),
+            (Some("full-access"), Some("approval-required"), ASK),
+            (Some("auto"), Some("auto-accept-edits"), EDITS),
+            (Some("approval-required"), Some("full-access"), ASK),
+            (Some("approval-required"), None, ASK),
+            (None, Some("full-access"), ASK),
+            (None, None, ASK),
+        ] {
+            adapter.stop_thread_process("none").await;
+            adapter.shared.records.lock().unwrap().get_mut("none").unwrap().runtime_mode = made_in.map(str::to_string);
+            send("none", chosen).await.unwrap();
+            assert_eq!(told("thread/resume"), json!(policy), "{made_in:?} {chosen:?}");
+            assert_eq!(told("turn/start"), json!([policy[0], policy[1], null]), "{made_in:?} {chosen:?}");
+        }
+
+        adapter.shared.records.lock().unwrap().get_mut("none").unwrap().runtime_mode = Some("full-access".into());
+        for (thread_id, mode, policy) in [("fork", None, ASK), ("chosen", Some("auto"), AUTO)] {
+            let fork = ThreadForkRequest {
+                thread_id: thread_id.into(),
+                source_thread_id: "none".into(),
+                record_seed: seed(),
+                cwd: cwd.clone(),
+                model_id: model_id.clone(),
+                reasoning_effort: None,
+                runtime_mode: mode.map(str::to_string),
+                agent_id: None,
+                message_id: None,
+            };
+            assert!(adapter.fork_thread(fork).await.unwrap().accepted);
+            assert_eq!(told("thread/fork"), json!(policy), "{mode:?}");
+        }
+
+        let before = std::fs::read_to_string(data.path().join("requests.jsonl")).unwrap().matches("thread/resume").count();
+        adapter.shared.records.lock().unwrap().get_mut("none").unwrap().extra.insert("councilJudge".into(), Value::Bool(true));
+        assert_eq!(send("none", None).await.unwrap_err(), "A stopped Climb judge cannot resume. Start a fresh assessment.");
+        assert_eq!(std::fs::read_to_string(data.path().join("requests.jsonl")).unwrap().matches("thread/resume").count(), before);
+        adapter.disconnect().await.unwrap();
+    }
+
     /// A thread's start, resume and fork config carry its servers as Node's `threadConfig` writes them.
     #[test]
     fn a_threads_start_and_resume_carry_its_tool_servers_as_node_writes_them() {
@@ -3069,7 +3186,7 @@ mod tests {
             timeout_ms,
         };
         let scoped = [server("sotto_watcher", None), server("sotto_setup", Some(300_001))];
-        let start = build_codex_thread_start_params(data.path(), "/work", "gpt-5", "untrusted", "workspace-write", "low", None, &scoped);
+        let start = build_codex_thread_start_params(data.path(), "/work", "gpt-5", "approval-required", "low", None, &scoped);
         assert_eq!(
             start["config"]["mcp_servers"],
             json!({
@@ -3077,7 +3194,7 @@ mod tests {
                 "sotto_setup": { "url": "http://127.0.0.1:4100/mcp", "tool_timeout_sec": 301, "default_tools_approval_mode": "approve", "http_headers": { "Authorization": "Bearer t" } },
             })
         );
-        let resume = build_codex_thread_resume_params(data.path(), "/work", "codex-1", "gpt-5", "untrusted", "workspace-write", "low", None, &scoped[..1]);
+        let resume = build_codex_thread_resume_params(data.path(), "/work", "codex-1", "gpt-5", "approval-required", "low", None, &scoped[..1]);
         assert_eq!(resume["config"]["mcp_servers"]["sotto_watcher"]["url"], "http://127.0.0.1:4100/mcp");
         assert_eq!(build_codex_thread_config(data.path(), "/work", "low", &scoped[..1])["mcp_servers"], resume["config"]["mcp_servers"]);
     }

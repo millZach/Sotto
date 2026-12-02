@@ -870,6 +870,12 @@ impl ProviderAdapter for MuseAdapter {
         })
     }
 
+    /// `session/setApprovalMode` gives it the chosen mode, now or before the next turn, or the send fails.
+    fn session_mode(&self, thread_id: &str, started: bool, _saved: Option<&str>) -> crate::provider::SessionMode {
+        use crate::provider::SessionMode::{Follows, NoSession};
+        if started || self.shared.records.lock().unwrap().contains_key(thread_id) { Follows } else { NoSession }
+    }
+
     fn create_thread(
         &self,
         _thread_id: String,

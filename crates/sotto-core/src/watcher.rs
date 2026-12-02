@@ -4243,10 +4243,13 @@ impl WatcherMaster {
             cmd.insert("type".into(), json!("configure-thread"));
             cmd.insert("threadId".into(), json!(cur.target.thread_id));
             cmd.insert("runtimeMode".into(), json!(runtime_mode));
-            if coordinator
+            // The thread in the command's own answer says whether the change was taken. The `error` beside it is the host's,
+            // which another thread's command can set.
+            let taken = |shell: Value| shell["host"]["threads"].as_array().is_some_and(|all| all.iter().any(|t| t["id"] == cur.target.thread_id.as_str() && t["runtimeMode"] == runtime_mode));
+            if !coordinator
                 .run_command(local_desktop_client(), cmd)
                 .await
-                .is_err()
+                .is_ok_and(taken)
             {
                 let _ = self.records.update(|rec| {
                     rec.last_runtime_mode = previous;
