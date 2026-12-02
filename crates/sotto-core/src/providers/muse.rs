@@ -43,7 +43,7 @@ const MUSE_REQUESTS_OPEN: &str = "Answer the pending Muse request before sending
 /// What an answer to a request says when the request has moved on, as Node's words are.
 const MUSE_REQUEST_CHANGED: &str = "This request changed. Review it and answer again.";
 const MUSE_REQUEST_OVER: &str = "That Muse request is no longer pending.";
-/// What an answer says when its mark could not be saved, so it was not sent (Node's `answer` persists before it sends).
+/// What an answer says when it could not be saved, so it was not sent (Node's `answer` persists before it sends).
 const MUSE_ANSWER_UNSAVED: &str = "Sotto could not save your answer, so it was not sent. Check that the disk has room, then answer again.";
 const MUSE_NOT_RUNNING: &str = "Muse is not running for this thread, so your answer was not sent.";
 const MUSE_ANSWER_ON_ITS_WAY: &str = "Muse has not said yet whether it took your answer. Wait a moment, then try again.";
@@ -105,10 +105,6 @@ pub(crate) struct MuseThreadRecord {
 /// The record's field for a permission mode the thread wants and Muse has not confirmed, as Node's record has it
 /// (`MuseThreadRecord::want_mode`). Node holds its sends on it after a rollback too.
 const PENDING_MODE: &str = "pendingRuntimeMode";
-/// How many marks a thread's record keeps beyond those of the approvals Muse still holds, as Node's Cursor and Hermes
-/// adapters keep (`ANSWERED_KEPT`).
-const ANSWERED_KEPT: usize = 128;
-
 impl MuseThreadRecord {
     /// The permission mode the thread is to have: one Muse has not confirmed, or the one it runs in.
     fn wanted_mode(&self) -> Option<&str> {
@@ -123,10 +119,22 @@ impl MuseThreadRecord {
         self.extra.insert("settingsConfirmed".into(), json!(false));
     }
 
-    /// Node's `answeredRequestIds`: an ID for each whole approval that is the user's (`muse_id`), which Node keeps and
-    /// matches to nothing, and a card's ID for each stage Muse may have an answer to, the user's or Sotto's.
-    fn marks(&self) -> Vec<String> {
-        self.extra.get("answeredRequestIds").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
+    /// Whether Muse may have an answer to a card, so its ID is in Node's `answeredRequestIds`.
+    fn answered(&self, card_id: &str) -> bool {
+        self.extra.get("answeredRequestIds").and_then(Value::as_array).is_some_and(|ids| ids.iter().any(|id| id == card_id))
+    }
+
+    /// Puts a card's ID in `answeredRequestIds`, or takes it out, and leaves every other ID there as it was.
+    fn set_answered(&mut self, card_id: &str, answered: bool) {
+        if answered == self.answered(card_id) {
+            return;
+        }
+        let ids = self.extra.entry("answeredRequestIds").or_insert_with(|| json!([]));
+        match ids.as_array_mut() {
+            Some(ids) if answered => ids.push(json!(card_id)),
+            Some(ids) => ids.retain(|id| id != card_id),
+            None => *ids = json!([card_id]),
+        }
     }
 }
 
@@ -151,8 +159,7 @@ fn muse_approval_mode(runtime_mode: Option<&str>) -> &'static str {
 #[derive(Debug, Clone)]
 enum PendingMuseRequest {
     /// One stage of an approval, with the approval as Muse last told it. It stays from its card going up until Muse says it
-    /// ended, a later stage takes its place or its host goes, an answer on its way included, so the approval is never
-    /// without it while it could be taken for one Sotto may answer.
+    /// ended, a later stage takes its place or its host goes, an answer on its way included.
     Approval {
         sotto_thread_id: String,
         approval: Value,
@@ -625,55 +632,28 @@ impl MuseSharedState {
         self.native_to_sotto.lock().unwrap().get(native_sid).cloned()
     }
 
-    fn marks(&self, thread_id: &str) -> Vec<String> {
-        self.records.lock().unwrap().get(thread_id).map(MuseThreadRecord::marks).unwrap_or_default()
-    }
-
-    /// Marks an approval as the user's, so Sotto never sends its own allow for it again (`MuseHost::allow`), and the card of
-    /// its stage when Muse may have an answer to that. No mark is ever taken back, and the marks are saved with the thread, so
-    /// this holds after a refusal, a lost answer, a host that went and a restart. Node takes a refused answer's mark back and
-    /// looks only at the stage asked about; this is stricter on purpose. One that could not be written still stands for
-    /// this run, and the next write has it.
-    fn mark_users(&self, thread_id: &str, approval_id: &str, stage: Option<&str>) -> std::io::Result<()> {
+    /// Saves that Muse may have the user's answer to a card, as Node does before it sends one, so a card for a request Muse
+    /// still holds afterwards says so and is checked first (`answered`). What could not be saved is not kept either.
+    fn save_answered(&self, thread_id: &str, card_id: &str) -> std::io::Result<()> {
         let mut records = self.records.lock().unwrap();
         let record = records.get_mut(thread_id).ok_or(std::io::ErrorKind::NotFound)?;
-        let mut marks = record.marks();
-        let made: Vec<String> = [Some(muse_id("approval", approval_id)), stage.map(str::to_string)].into_iter().flatten().filter(|mark| !marks.contains(mark)).collect();
-        // A stage is saved every time, since an earlier write of its mark can have failed.
-        if made.is_empty() && stage.is_none() {
-            return Ok(());
+        let before = record.answered(card_id);
+        record.set_answered(card_id, true);
+        let saved = self.write_records(&records);
+        if let (Err(_), Some(record)) = (&saved, records.get_mut(thread_id)) {
+            record.set_answered(card_id, before);
         }
-        marks.extend(made);
-        record.extra.insert("answeredRequestIds".into(), json!(marks));
-        self.write_records(&records)
+        saved
     }
 
-    /// Lets go of a thread's oldest marks past `ANSWERED_KEPT`, but of none for an approval Muse `held` when it was just read
-    /// or whose card is up.
-    fn prune_marks(&self, thread_id: &str, held: &[Value]) {
-        let asked: Vec<Value> = {
-            let requests = self.requests.lock().unwrap();
-            let up = requests.cards.values().filter_map(|request| match request {
-                PendingMuseRequest::Approval { sotto_thread_id, approval, .. } if sotto_thread_id == thread_id => Some(approval),
-                _ => None,
-            });
-            up.chain(held).cloned().collect()
-        };
+    /// Takes that back once Muse refused the answer, as Node does, so either host program shows the request as one nobody
+    /// answered.
+    fn take_back_answered(&self, thread_id: &str, card_id: &str) {
         let mut records = self.records.lock().unwrap();
-        let Some(record) = records.get_mut(thread_id) else {
-            return;
-        };
-        let mut marks = record.marks();
-        let old = marks.len().saturating_sub(ANSWERED_KEPT);
-        if old == 0 {
-            return;
+        if let Some(record) = records.get_mut(thread_id) {
+            record.set_answered(card_id, false);
+            let _ = self.write_records(&records);
         }
-        let kept: HashSet<String> = asked.iter().flat_map(approval_marks).collect();
-        let newest = marks.split_off(old);
-        marks.retain(|mark| kept.contains(mark));
-        marks.extend(newest);
-        record.extra.insert("answeredRequestIds".into(), json!(marks));
-        let _ = self.write_records(&records);
     }
 
     /// Takes a card for the answer the user gave it, and answers the approval and where its last answer stood. One whose
@@ -735,8 +715,7 @@ impl MuseSharedState {
     /// `museApprovalPending`), so an answer meant for one never lands on another: a later stage's takes the place of an
     /// earlier one's, and an earlier one's never that of a later. One Muse asks for again while it is up is told afresh,
     /// and stays as answered as it was. Nothing is shown for a `host` that is over, or from a read of Muse's list when its
-    /// stream has said something of the approval since the read began. The only place a card goes up, and the approval is
-    /// marked as the user's before it does.
+    /// stream has said something of the approval since the read began. The only place an approval's card goes up.
     fn show_approval(&self, approval: &Value, host: &MuseHost, since: Option<u64>) {
         let Some(thread_id) = approval.get("sessionId").and_then(Value::as_str).and_then(|session_id| self.resolve_sotto(session_id)) else {
             return;
@@ -744,14 +723,10 @@ impl MuseSharedState {
         let Some(approval_id) = approval.get("approvalId").and_then(Value::as_str).filter(|id| !id.is_empty()) else {
             return;
         };
-        // Looked at again below, with the cards held. One that is not shown is not marked.
-        if host.over() {
-            return;
-        }
-        let _ = self.mark_users(&thread_id, approval_id, None);
         let card_id = muse_approval_card_id(approval_id, &approval_requirement(approval));
         // One that was answered is asked about again only once Muse is read, since it may have taken that answer.
-        let answer = if self.marks(&thread_id).contains(&card_id) { ApprovalAnswer::Unknown } else { ApprovalAnswer::Open };
+        let answered = self.records.lock().unwrap().get(&thread_id).is_some_and(|record| record.answered(&card_id));
+        let answer = if answered { ApprovalAnswer::Unknown } else { ApprovalAnswer::Open };
         let mut requests = self.requests.lock().unwrap();
         if host.over() || since.is_some_and(|since| !requests.unchanged(&thread_id, approval_id, since)) {
             return;
@@ -1146,7 +1121,6 @@ impl MspProcess {
         let approvals = listed.get("approvals").and_then(Value::as_array).cloned().unwrap_or_default();
         let held: HashSet<&str> = approvals.iter().filter_map(|approval| approval.get("approvalId").and_then(Value::as_str)).collect();
         self.shared.end_approvals(thread_id, |requests, up| !held.contains(up) && requests.unchanged(thread_id, up, read.since));
-        self.shared.prune_marks(thread_id, &approvals);
         for approval in &approvals {
             self.shared.show_approval(approval, self, Some(read.since));
         }
@@ -1671,9 +1645,9 @@ impl MuseAdapter {
         Ok((proc, muse_sid))
     }
 
-    /// The user's answer to one stage of an approval, as Node's `answer` gives it. Its mark is saved before the card is
-    /// taken for it, and stays whatever becomes of it (`mark_users`). One that cannot be saved is not sent. The card's entry
-    /// stays until Muse says what became of the answer.
+    /// The user's answer to one stage of an approval, as Node's `answer` gives it, and the only thing that sends Muse a
+    /// decision. The card's ID is saved before the answer goes (`save_answered`), and one that cannot be saved is not sent. The
+    /// card's entry stays until Muse says what became of the answer.
     ///
     /// A refusal leaves the card as it was, to be answered again. A stale one reads the stage Muse now has, and so does an
     /// answer that settled one stage of several. An answer Muse may have taken keeps its card, and the next press
@@ -1692,12 +1666,15 @@ impl MuseAdapter {
                 return Err(if requests.card_of(thread_id, approval_id).is_some() { MUSE_REQUEST_CHANGED } else { MUSE_REQUEST_OVER }.into());
             }
         }
-        shared.mark_users(thread_id, approval_id, Some(card_id)).map_err(|_| MUSE_ANSWER_UNSAVED)?;
         let (approval, stood) = shared.begin_answer(card_id, unsettled)?;
         let Some(proc) = self.live_thread_process(thread_id).await else {
             shared.set_answer(card_id, stood);
             return Err(MUSE_NOT_RUNNING.into());
         };
+        if shared.save_answered(thread_id, card_id).is_err() {
+            shared.set_answer(card_id, stood);
+            return Err(MUSE_ANSWER_UNSAVED.into());
+        }
         let decided = proc
             .request(
                 "approval/decide",
@@ -1731,12 +1708,15 @@ impl MuseAdapter {
                 shared.end_approvals(thread_id, |_, up| up == approval_id);
                 Ok(())
             }
+            // Taken back before the card may be answered again, so it is never a later answer's that goes.
             Err(rejection) if rejection.is(APPROVAL_STALE) => {
+                shared.take_back_answered(thread_id, card_id);
                 shared.set_answer(card_id, ApprovalAnswer::Open);
                 let _ = proc.reread_approvals(thread_id, session_id, self.config.request_timeout_ms).await;
                 Err(MUSE_REQUEST_CHANGED.into())
             }
             Err(rejection) if rejection.refused => {
+                shared.take_back_answered(thread_id, card_id);
                 shared.set_answer(card_id, ApprovalAnswer::Open);
                 Err(rejection.message)
             }
@@ -1772,7 +1752,7 @@ impl ProviderAdapter for MuseAdapter {
                 }
             });
         }
-        // Before the record and its marks, so nothing Muse still asks is taken for a thread with none.
+        // First, so nothing Muse still asks is shown for it.
         self.shared.native_to_sotto.lock().unwrap().retain(|_, sotto| sotto != thread_id);
         let mut records = self.shared.records.lock().unwrap();
         records.remove(thread_id);
@@ -2176,15 +2156,6 @@ fn muse_approval_card_id(approval_id: &str, requirement_id: &Value) -> String {
     format!("muse-approval-{}", crate::providers::hex_encode(&Sha256::digest(stage.to_string().as_bytes())))
 }
 
-/// Every mark that says an approval is the user's: this host's own, and the card's ID of each stage it can have, since Node
-/// saves only the stage that was answered.
-fn approval_marks(approval: &Value) -> Vec<String> {
-    let approval_id = approval["approvalId"].as_str().unwrap_or_default();
-    let of = approval_requirement(approval)["approvalId"].clone();
-    let stages = (0..128).map(|stage| muse_approval_card_id(approval_id, &json!({ "approvalId": of, "sourceIndex": stage })));
-    stages.chain([muse_id("approval", approval_id)]).collect()
-}
-
 /// The requirement an approval asks about, its first when it names none.
 fn approval_requirement(approval: &Value) -> Value {
     approval.get("currentRequirementId").cloned().unwrap_or_else(|| json!({ "approvalId": approval["approvalId"], "sourceIndex": 0 }))
@@ -2519,6 +2490,12 @@ mod tests {
         adapter.shared.show_approval(approval, &host, None);
     }
 
+    /// Node's `answeredRequestIds` as the thread's saved record has it.
+    fn answered_ids(root: &Path) -> Vec<Value> {
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(root.join(MUSE_THREADS_FILE)).unwrap()).unwrap();
+        saved["t"]["answeredRequestIds"].as_array().cloned().unwrap_or_default()
+    }
+
     /// What each decision Muse was sent chose, in order.
     fn choices(root: &Path) -> Vec<String> {
         frames(root, "approval/decide").iter().map(|frame| frame["params"]["choiceId"].as_str().unwrap_or_default().to_string()).collect()
@@ -2640,11 +2617,9 @@ mod tests {
         let (tx, mut events) = mpsc::unbounded_channel();
         *adapter.shared.events_tx.lock().unwrap() = Some(tx);
         let card = own_tool_card(dir.path(), &adapter, &mut events).await;
-        let card_id = card["id"].as_str().unwrap();
         script(dir.path(), json!({ "rejectApprovalChoice": true }));
         assert_eq!(adapter.answer_request(deny(&card)).await.unwrap_err(), "This choice was rejected");
         assert_eq!(stands(&adapter, &card), Some(ApprovalAnswer::Open));
-        assert!(adapter.shared.marks("t").contains(&card_id.to_string()), "a refusal takes no mark back");
         script(dir.path(), json!({}));
         act(dir.path(), &adapter, "t", json!({ "type": "repeat-permission" })).await;
         act(dir.path(), &adapter, "t", json!({ "type": "permission", "text": "rm -rf build" })).await;
@@ -2663,10 +2638,9 @@ mod tests {
         let _ = adapter.disconnect().await;
     }
 
-    /// A host that goes while the answer waits takes the card with it, and the answer's mark then keeps the request the
-    /// user's when the next host asks for it again.
+    /// A host that goes while the answer waits takes the card with it, and nothing is saved of an answer that never went.
     #[tokio::test]
-    async fn an_answer_whose_host_went_keeps_the_request_the_users() {
+    async fn an_answer_whose_host_went_is_not_saved() {
         let (dir, adapter) = fake(json!({}));
         let (tx, mut events) = mpsc::unbounded_channel();
         *adapter.shared.events_tx.lock().unwrap() = Some(tx);
@@ -2686,7 +2660,7 @@ mod tests {
         let (answered, ()) = tokio::join!(answering, going);
         assert_eq!(answered.unwrap_err(), MUSE_NOT_RUNNING);
         assert_eq!(stands(&adapter, &card), None, "the card is not put back for a host that went");
-        assert!(adapter.shared.marks("t").contains(&card["id"].as_str().unwrap().to_string()));
+        assert!(!answered_ids(dir.path()).contains(&card["id"]));
         let _ = adapter.disconnect().await;
     }
 
@@ -2731,10 +2705,56 @@ mod tests {
         assert!(host.gone.load(Ordering::SeqCst));
     }
 
-    /// An answer whose mark cannot be written is not sent, as Node sends none, and its card is the user's to answer again. A
-    /// card goes up all the same when its mark cannot be written, and the approval is the user's for the rest of the run.
+    /// A card's ID is saved while Muse may have the user's answer to it, as Node saves it, and taken back once Muse refused the
+    /// answer, so the next run, of either host program, shows what Muse still holds as a card the user can answer: one Muse
+    /// may have an answer to is checked first, and the rest are as nobody answered them. Every other ID saved stays.
     #[tokio::test]
-    async fn an_answer_whose_mark_cannot_be_saved_is_not_sent() {
+    async fn a_cards_id_is_saved_only_while_muse_may_have_its_answer() {
+        for (case, kept) in [("only shown", false), ("refused", false), ("moved on", false), ("lost", true), ("exited", true)] {
+            let (dir, adapter) = fake(json!({}));
+            let (tx, mut events) = mpsc::unbounded_channel();
+            *adapter.shared.events_tx.lock().unwrap() = Some(tx.clone());
+            adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+            let node = [json!("muse-approval-of-nodes"), json!("r-1")];
+            adapter.shared.records.lock().unwrap().get_mut("t").unwrap().extra.insert("answeredRequestIds".into(), json!(node));
+            adapter.shared.save_records();
+            act(dir.path(), &adapter, "t", json!({ "type": "permission", "text": "make deploy", "stages": 2 })).await;
+            let card = next_card(&mut events).await.unwrap();
+            let said = match case {
+                "refused" => Some((json!({ "rejectApprovalChoice": true }), "This choice was rejected")),
+                "moved on" => Some((json!({ "rejectPendingList": true }), MUSE_REQUEST_CHANGED)),
+                "lost" => Some((json!({ "loseApprovalDecide": true }), MUSE_ANSWER_UNKNOWN)),
+                "exited" => Some((json!({ "exitOnApprovalDecide": true }), MUSE_ANSWER_UNKNOWN)),
+                _ => None,
+            };
+            if case == "moved on" {
+                act(dir.path(), &adapter, "t", json!({ "type": "permission-update", "silent": true })).await;
+            }
+            if let Some((scripted, said)) = said {
+                script(dir.path(), scripted);
+                assert_eq!(adapter.answer_request(approve(&card)).await.unwrap_err(), said, "{case}");
+            }
+            let saved = [&node[..], if kept { std::slice::from_ref(&card["id"]) } else { &[] }].concat();
+            assert_eq!(answered_ids(dir.path()), saved, "{case}");
+            adapter.disconnect().await.unwrap();
+            script(dir.path(), json!({}));
+            let next = MuseAdapter::new(MuseAdapterConfig::fake(dir.path().to_path_buf(), FAKE_MUSE.into()));
+            *next.shared.events_tx.lock().unwrap() = Some(tx);
+            assert_eq!(next.send_message(send("t", "m-2", dir.path())).await.unwrap_err(), MUSE_REQUESTS_OPEN);
+            let shown = next_card(&mut events).await.unwrap();
+            assert_eq!(shown["id"] == card["id"], case != "moved on");
+            assert_eq!(stands(&next, &shown), Some(if kept { ApprovalAnswer::Unknown } else { ApprovalAnswer::Open }), "{case}");
+            let (reads, sent) = (frames(dir.path(), "approval/listPending").len(), choices(dir.path()).len());
+            next.answer_request(deny(&shown)).await.unwrap();
+            assert_eq!((frames(dir.path(), "approval/listPending").len(), choices(dir.path()).len()), (reads + usize::from(kept), sent + 1), "{case}");
+            assert_eq!(answered_ids(dir.path()), [&node[..], std::slice::from_ref(&shown["id"])].concat(), "one Muse took stays, as Node's does: {case}");
+            let _ = next.disconnect().await;
+        }
+    }
+
+    /// An answer that cannot be saved is not sent, as Node sends none, and its card is the user's to answer again.
+    #[tokio::test]
+    async fn an_answer_that_cannot_be_saved_is_not_sent() {
         let (dir, adapter) = fake(json!({}));
         let (tx, mut events) = mpsc::unbounded_channel();
         *adapter.shared.events_tx.lock().unwrap() = Some(tx);
@@ -2747,10 +2767,11 @@ mod tests {
         let card = next_card(&mut events).await.unwrap();
         assert_eq!(adapter.answer_request(deny(&card)).await.unwrap_err(), MUSE_ANSWER_UNSAVED);
         assert_eq!((stands(&adapter, &card), choices(dir.path())), (Some(ApprovalAnswer::Open), vec![]));
+        assert!(!adapter.shared.records.lock().unwrap()["t"].answered(card["id"].as_str().unwrap()), "nor kept for a later write");
         std::fs::remove_dir(&records).unwrap();
         adapter.answer_request(deny(&card)).await.unwrap();
         assert_eq!(choices(dir.path()), ["no"]);
-        assert!(std::fs::read_to_string(&records).unwrap().contains(card["id"].as_str().unwrap()), "its mark is saved now");
+        assert!(answered_ids(dir.path()).contains(&card["id"]), "and is saved now");
         let _ = adapter.disconnect().await;
     }
 
