@@ -1851,9 +1851,8 @@ impl MuseAdapter {
     }
 
     /// The user's answer to one stage of an approval or to a question, as Node's `answer` gives it, and the only thing that sends
-    /// Muse one. The card's ID is saved before the answer goes
-    /// (`save_answered`), and one that cannot be saved is not sent. The card's entry stays until Muse says what became of the
-    /// answer.
+    /// Muse one. The card's ID is saved before the answer goes (`save_answered`), and one that cannot be saved is not sent. The
+    /// card's entry stays until Muse says what became of the answer.
     ///
     /// A refusal leaves the card as it was, to be answered again. A stale one reads the stage Muse now has, and so does an
     /// answer that settled one stage of several. An answer Muse may have taken keeps its card, and the next press
@@ -4017,6 +4016,19 @@ mod tests {
             assert_eq!(asked(dir.path()), ["promptUnmatched", "turn", "onRequest", "promptUnmatched", "turn"]);
             let _ = adapter.disconnect().await;
         }
+    }
+
+    /// A mode Muse took with a model it refused leaves the thread showing the mode before, as the whole change was turned down, so
+    /// the next send asks for that one.
+    #[tokio::test]
+    async fn a_mode_taken_with_a_refused_model_is_not_the_threads() {
+        let (dir, adapter) = fake(json!({ "rejectSetModel": ["refused-model"] }));
+        adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+        turn_over(dir.path(), &adapter).await;
+        assert_eq!(adapter.configure_thread("t".into(), Some("refused-model".into()), Some("full-access".into()), None).await.unwrap_err(), "Refused by the fixture");
+        adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
+        assert_eq!(asked(dir.path()), ["promptUnmatched", "turn", "allowAll", "model", "promptUnmatched", "turn"]);
+        let _ = adapter.disconnect().await;
     }
 
     /// Muse saying its session is in another mode, or in one that cannot be read, leaves the host knowing none. Nothing is sent to
