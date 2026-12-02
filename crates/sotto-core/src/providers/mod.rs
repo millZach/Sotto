@@ -159,6 +159,16 @@ pub(crate) fn save_thread_records<T>(
     parse: impl Fn(&serde_json::Value) -> Option<T>,
     encode: impl Fn(&T) -> serde_json::Value,
 ) {
+    let _ = write_thread_records(path, records, parse, encode);
+}
+
+/// `save_thread_records`, for a caller that must know whether the file was written.
+pub(crate) fn write_thread_records<T>(
+    path: &std::path::Path,
+    records: &std::collections::HashMap<String, T>,
+    parse: impl Fn(&serde_json::Value) -> Option<T>,
+    encode: impl Fn(&T) -> serde_json::Value,
+) -> std::io::Result<()> {
     let keys = StoreKeys::of(path);
     let mut out = serde_json::Map::new();
     if let Ok(raw) = std::fs::read_to_string(path) {
@@ -175,7 +185,7 @@ pub(crate) fn save_thread_records<T>(
     for (sotto_id, record) in records {
         out.insert(keys.disk(sotto_id).to_string(), encode(record));
     }
-    let _ = crate::workspace::write_atomic_json(path, &serde_json::Value::Object(out));
+    crate::workspace::write_atomic_json(path, &serde_json::Value::Object(out))
 }
 
 /// Takes one thread's record out of a provider's `*-threads.json`, as Node's adapters' `forgetThread` delete its alias
