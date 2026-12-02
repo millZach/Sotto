@@ -895,6 +895,13 @@ impl ThreadTools {
         }
     }
 
+    /// Each server on the list by its name, with the names of the tools it serves, whichever threads it answers for, as
+    /// Node's adapters walk `threadTools` to know Sotto's own tools when a client asks about one.
+    pub fn tool_names(&self) -> Vec<(String, Vec<String>)> {
+        let servers: Vec<Arc<dyn ScopedThreadTools>> = self.servers.read().map(|servers| servers.clone()).unwrap_or_default();
+        servers.iter().map(|server| (server.name().to_string(), server.definitions().into_iter().map(|tool| tool.name).collect())).collect()
+    }
+
     /// The servers this thread is given, in list order, as Node's `scopedThreadServers`: one that cannot answer fails the
     /// whole list, so the launch that asked fails rather than starting without it.
     pub async fn scoped_servers(&self, thread_id: &str) -> Result<Vec<ScopedServer>, String> {
@@ -910,6 +917,47 @@ impl ThreadTools {
             }
         }
         Ok(scoped)
+    }
+}
+
+/// A stand-in server the providers' tests hand their adapters.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// `sotto_watcher` serving `tell_watcher` and `ready_to_merge`, answering for the one thread it names.
+    pub(crate) struct OneThread(pub &'static str);
+
+    impl ScopedThreadTools for OneThread {
+        fn name(&self) -> &str {
+            "sotto_watcher"
+        }
+        fn definitions(&self) -> Vec<ThreadToolDefinition> {
+            ["tell_watcher", "ready_to_merge"]
+                .into_iter()
+                .map(|name| ThreadToolDefinition {
+                    name: name.into(),
+                    description: String::new(),
+                    input_schema: json!({ "type": "object" }),
+                    output_schema: None,
+                    annotations: None,
+                    meta: None,
+                })
+                .collect()
+        }
+        fn mcp_server<'a>(&'a self, thread_id: &'a str) -> BoxFuture<'a, Result<Option<ThreadMcpServer>, String>> {
+            Box::pin(async move {
+                Ok((thread_id == self.0).then(|| ThreadMcpServer {
+                    name: "sotto_watcher".into(),
+                    url: "http://127.0.0.1:4100/mcp".into(),
+                    headers: vec![McpHeader { name: "Authorization".into(), value: "Bearer t".into() }],
+                }))
+            })
+        }
+    }
+
+    pub(crate) fn one_thread(thread_id: &'static str) -> ThreadTools {
+        ThreadTools::new(vec![Arc::new(OneThread(thread_id))])
     }
 }
 

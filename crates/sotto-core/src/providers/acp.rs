@@ -211,7 +211,7 @@ struct AcpProcess {
     /// on this process instance, so a model switch saved while idle is still applied when a fresh process loads it.
     session_state: Mutex<HashMap<String, AcpSessionState>>,
     /// Whether this client said at `initialize` that it takes HTTP MCP servers (`acp_takes_http_servers`).
-    http_tool_servers: AtomicBool,
+    http_tool_servers: Arc<AtomicBool>,
 }
 
 impl AcpProcess {
@@ -292,6 +292,8 @@ impl AcpProcess {
         let reader_pending = Arc::clone(&pending_outbound);
         let reader_shared = Arc::clone(&shared);
         let reader_stdin = stdin_tx.clone();
+        let http_tool_servers = Arc::new(AtomicBool::new(false));
+        let reader_http = Arc::clone(&http_tool_servers);
 
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
@@ -325,7 +327,8 @@ impl AcpProcess {
                     let method = val["method"].as_str().unwrap_or("");
                     let raw_id = val["id"].clone();
                     let params = val.get("params").cloned().unwrap_or(Value::Null);
-                    reader_shared.handle_server_request(raw_id, method, params, reader_stdin.clone());
+                    let http = reader_http.load(Ordering::SeqCst);
+                    reader_shared.handle_server_request(raw_id, method, params, reader_stdin.clone(), http);
                 } else if has_method {
                     let method = val["method"].as_str().unwrap_or("");
                     let params = val.get("params").cloned().unwrap_or(Value::Null);
@@ -345,7 +348,7 @@ impl AcpProcess {
             next_id: AtomicI64::new(1),
             child: Mutex::new(Some(child)),
             session_state: Mutex::new(HashMap::new()),
-            http_tool_servers: AtomicBool::new(false),
+            http_tool_servers,
         }))
     }
 
@@ -575,6 +578,8 @@ struct AcpSharedState {
     commands: Mutex<Option<Vec<Value>>>,
     /// Per-thread skill/command list emitted via `available_commands_update`.
     thread_commands: Mutex<HashMap<String, Vec<Value>>>,
+    /// The host's scoped tool servers, handed over once before any thread starts.
+    thread_tools: Mutex<ThreadTools>,
 }
 
 impl AcpSharedState {
@@ -606,6 +611,7 @@ impl AcpSharedState {
             pending_requests: Mutex::new(HashMap::new()),
             commands: Mutex::new(None),
             thread_commands: Mutex::new(HashMap::new()),
+            thread_tools: Mutex::new(ThreadTools::default()),
         }
     }
 
@@ -634,6 +640,11 @@ impl AcpSharedState {
             return map.values().next().cloned();
         }
         None
+    }
+
+    /// Whether the thread is a personal chat, by its record, as Node's alias `kind` says.
+    fn is_personal(&self, sotto_tid: &str) -> bool {
+        self.records.lock().unwrap().get(sotto_tid).is_some_and(|record| record.extra.get("kind").and_then(Value::as_str) == Some("personal"))
     }
 
     fn finish_turn(&self, sotto_tid: &str, stop_reason: &str) {
@@ -805,6 +816,7 @@ impl AcpSharedState {
         method: &str,
         params: Value,
         stdin_tx: mpsc::UnboundedSender<String>,
+        http_tool_servers: bool,
     ) {
         // Immediate acks for Cursor informational extension requests.
         if matches!(
@@ -826,6 +838,19 @@ impl AcpSharedState {
         let Some(sotto_tid) = self.resolve_sotto_thread(native_sid) else {
             return;
         };
+
+        // Grok asks before every call to one of Sotto's own tools, and the answer that matters is Sotto's (ADR-0020,
+        // ADR-0035), so a request for exactly one of them is answered with Grok's own one-time allow, as Node's
+        // `ordinaryToolAdmission` does; anything else stays the user's card.
+        if self.flavor == AcpFlavor::Grok && method == "session/request_permission" && http_tool_servers && !self.is_personal(&sotto_tid) {
+            let servers = self.thread_tools.lock().unwrap().tool_names();
+            if let Some(answer) = grok_tool_admission(&params, &servers) {
+                let reply = json!({ "jsonrpc": "2.0", "id": raw_id, "result": answer });
+                if serde_json::to_string(&reply).is_ok_and(|encoded| stdin_tx.send(encoded).is_ok()) {
+                    return;
+                }
+            }
+        }
 
         let req_id = format!(
             "{}-request-{}",
@@ -854,8 +879,6 @@ pub struct AcpAdapter {
     config: AcpAdapterConfig,
     shared: Arc<AcpSharedState>,
     thread_procs: tokio::sync::Mutex<HashMap<String, Arc<AcpProcess>>>,
-    /// The host's scoped tool servers, handed over once before any thread starts.
-    thread_tools: Mutex<ThreadTools>,
 }
 
 impl AcpAdapter {
@@ -871,7 +894,6 @@ impl AcpAdapter {
             config,
             shared,
             thread_procs: tokio::sync::Mutex::new(HashMap::new()),
-            thread_tools: Mutex::new(ThreadTools::default()),
         }
     }
 
@@ -882,7 +904,7 @@ impl AcpAdapter {
         if !proc.http_tool_servers.load(Ordering::SeqCst) || (personal && self.config.flavor == AcpFlavor::Grok) {
             return Ok(Vec::new());
         }
-        let tools = self.thread_tools.lock().unwrap().clone();
+        let tools = self.shared.thread_tools.lock().unwrap().clone();
         Ok(tools.scoped_servers(thread_id).await?.iter().map(|entry| entry.server.to_json()).collect())
     }
 
@@ -1074,7 +1096,7 @@ impl AcpAdapter {
 
 impl ProviderAdapter for AcpAdapter {
     fn use_thread_tools(&self, tools: ThreadTools) {
-        *self.thread_tools.lock().unwrap() = tools;
+        *self.shared.thread_tools.lock().unwrap() = tools;
     }
 
     /// Lets go of a deleted thread's alias record (ADR-0140 decision 4), as Node's adapter `forgetThread` removes it:
@@ -2269,6 +2291,27 @@ fn acp_takes_http_servers(flavor: AcpFlavor, init: &Value) -> bool {
     }
 }
 
+/// Node's `grokToolAdmission` (`grokRequests.ts`): a permission request, read as Node's `permissionSchema` reads one,
+/// whose `use_tool` names exactly `<server>__<tool>` for one of `servers`' tools, answered with the request's own
+/// one-time allow. None for any other request, or one with no one-time allow, which stays the user's card.
+fn grok_tool_admission(params: &Value, servers: &[(String, Vec<String>)]) -> Option<Value> {
+    let tool_call = params.get("toolCall")?;
+    let title_ok = tool_call.get("title").is_none_or(Value::is_string);
+    let options = params.get("options")?.as_array()?;
+    let options_ok = options.iter().all(|option| {
+        option.get("optionId").is_some_and(Value::is_string)
+            && option.get("name").is_some_and(Value::is_string)
+            && matches!(option.get("kind").and_then(Value::as_str), Some("allow_once" | "allow_always" | "reject_once" | "reject_always"))
+    });
+    if !params.get("sessionId").is_some_and(Value::is_string) || !tool_call.get("toolCallId").is_some_and(Value::is_string) || !title_ok || !options_ok {
+        return None;
+    }
+    let tool_name = tool_call.get("rawInput")?.as_object()?.get("tool_name")?.as_str()?;
+    let ours = servers.iter().any(|(server, tools)| tools.iter().any(|tool| tool_name == format!("{server}__{tool}")));
+    let once = options.iter().find(|option| option.get("kind").and_then(Value::as_str) == Some("allow_once"))?;
+    ours.then(|| json!({ "outcome": { "outcome": "selected", "optionId": once["optionId"] } }))
+}
+
 /// Node's `isHermesChatGptModel`: a model Hermes reaches through the ChatGPT sign-in.
 fn is_hermes_chatgpt_model(model_id: &str) -> bool {
     crate::workspace::parse_public_provider_entity_id(model_id)
@@ -2280,30 +2323,9 @@ fn is_hermes_chatgpt_model(model_id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::thread_tools::{McpHeader, ScopedThreadTools, ThreadMcpServer, ThreadToolDefinition};
+    use crate::thread_tools::test_support::one_thread;
 
     const FAKE_GROK: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/fakeGrokThreadAgent.mjs");
-
-    /// A server that answers for `t` alone.
-    struct OneThread;
-
-    impl ScopedThreadTools for OneThread {
-        fn name(&self) -> &str {
-            "sotto_watcher"
-        }
-        fn definitions(&self) -> Vec<ThreadToolDefinition> {
-            Vec::new()
-        }
-        fn mcp_server<'a>(&'a self, thread_id: &'a str) -> BoxFuture<'a, Result<Option<ThreadMcpServer>, String>> {
-            Box::pin(async move {
-                Ok((thread_id == "t").then(|| ThreadMcpServer {
-                    name: "sotto_watcher".into(),
-                    url: "http://127.0.0.1:4100/mcp".into(),
-                    headers: vec![McpHeader { name: "Authorization".into(), value: "Bearer t".into() }],
-                }))
-            })
-        }
-    }
 
     fn send(thread_id: &str, message_id: &str, cwd: &Path) -> SendMessageRequest {
         SendMessageRequest {
@@ -2343,7 +2365,7 @@ mod tests {
             fs::create_dir_all(&data).unwrap();
             fs::write(data.join("script.json"), json!({ "browserHttp": http }).to_string()).unwrap();
             let adapter = AcpAdapter::new(AcpAdapterConfig::fake(AcpFlavor::Grok, data.clone(), FAKE_GROK.into()));
-            adapter.use_thread_tools(ThreadTools::new(vec![Arc::new(OneThread)]));
+            adapter.use_thread_tools(one_thread("t"));
             adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
             adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
             adapter.send_message(send("other", "m-3", dir.path())).await.unwrap();
@@ -2360,6 +2382,93 @@ mod tests {
             );
             let _ = adapter.disconnect().await;
         }
+    }
+
+    /// Waits up to ten seconds for `ready`.
+    async fn eventually(mut ready: impl FnMut() -> bool, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready() {
+            assert!(Instant::now() < deadline, "{what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// The fake's answers from Sotto to its requests: each `result` it was sent for an ID it asked under.
+    fn replies(data: &Path) -> Vec<Value> {
+        fs::read_to_string(data.join("requests.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|frame| frame.get("method").is_none() && frame.get("result").is_some())
+            .map(|frame| frame["result"].clone())
+            .collect()
+    }
+
+    /// Grok's prompt before a call to exactly one of Sotto's own tools is answered with its own one-time allow, as Node's
+    /// `ordinaryToolAdmission` answers it; any other tool, a prompt with no one-time allow, or a client that did not say
+    /// it takes HTTP servers, stays the user's card.
+    #[tokio::test]
+    async fn grok_is_answered_for_sottos_own_tools_and_asks_the_user_about_the_rest() {
+        for http in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("data");
+            fs::create_dir_all(&data).unwrap();
+            fs::write(data.join("script.json"), json!({ "browserHttp": http }).to_string()).unwrap();
+            let adapter = AcpAdapter::new(AcpAdapterConfig::fake(AcpFlavor::Grok, data.clone(), FAKE_GROK.into()));
+            adapter.use_thread_tools(one_thread("t"));
+            adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+            let session = adapter.shared.records.lock().unwrap()["t"].session_id.clone();
+            let ask = |id: &str, tool: &str, options: Option<Value>| {
+                let mut command = json!({ "id": id, "type": "permission", "sessionId": session, "text": "use_tool",
+                    "rawInput": { "tool_name": tool, "tool_input": { "message": "Hi" } } });
+                if let Some(options) = options {
+                    command["options"] = options;
+                }
+                fs::write(data.join("control.json"), command.to_string()).unwrap();
+            };
+            let cards = || adapter.shared.pending_requests.lock().unwrap().len();
+
+            ask("own", "sotto_watcher__tell_watcher", None);
+            if http {
+                eventually(|| !replies(&data).is_empty(), "Sotto's own tool was not answered").await;
+                assert_eq!(replies(&data), [json!({ "outcome": { "outcome": "selected", "optionId": "yes" } })]);
+                assert_eq!(cards(), 0);
+                let mut expected = 0;
+                for (id, tool, options) in [
+                    ("other-tool", "sotto_watcher__make_3d_model", None),
+                    ("other-server", "sotto_browser__tell_watcher", None),
+                    ("no-allow", "sotto_watcher__ready_to_merge", Some(json!([{ "optionId": "always", "name": "Always", "kind": "allow_always" }, { "optionId": "no", "name": "Deny", "kind": "reject_once" }]))),
+                ] {
+                    ask(id, tool, options);
+                    expected += 1;
+                    eventually(|| cards() == expected, id).await;
+                }
+                assert_eq!(replies(&data).len(), 1, "nothing else was answered for the user");
+            } else {
+                eventually(|| cards() == 1, "the prompt was not shown").await;
+                assert!(replies(&data).is_empty(), "a client without HTTP servers is never answered for the user");
+            }
+            let _ = adapter.disconnect().await;
+        }
+    }
+
+    #[test]
+    fn grok_admission_reads_the_prompt_as_nodes_schema_does() {
+        let servers = vec![("sotto_watcher".to_string(), vec!["tell_watcher".to_string()])];
+        let prompt = |tool_call: Value, options: Value| json!({ "sessionId": "s", "toolCall": tool_call, "options": options });
+        let once = json!([{ "optionId": "yes", "name": "Allow once", "kind": "allow_once" }]);
+        let call = json!({ "toolCallId": "1", "title": "use_tool", "rawInput": { "tool_name": "sotto_watcher__tell_watcher" } });
+        assert_eq!(grok_tool_admission(&prompt(call.clone(), once.clone()), &servers), Some(json!({ "outcome": { "outcome": "selected", "optionId": "yes" } })));
+        let mut no_title = call.clone();
+        no_title.as_object_mut().unwrap().remove("title");
+        assert!(grok_tool_admission(&prompt(no_title, once.clone()), &servers).is_some(), "a title is optional");
+        let mut null_title = call.clone();
+        null_title["title"] = Value::Null;
+        assert!(grok_tool_admission(&prompt(null_title, once.clone()), &servers).is_none());
+        let odd_option = json!([{ "optionId": "yes", "name": "Allow once", "kind": "allow_once" }, { "optionId": "x", "name": "X", "kind": "maybe" }]);
+        assert!(grok_tool_admission(&prompt(call.clone(), odd_option), &servers).is_none(), "a prompt Node cannot read is not answered");
+        assert!(grok_tool_admission(&prompt(json!({ "toolCallId": "1", "rawInput": "sotto_watcher__tell_watcher" }), once.clone()), &servers).is_none());
+        assert!(grok_tool_admission(&json!({ "toolCall": call, "options": once }), &servers).is_none(), "no session, no answer");
     }
 
     #[test]
