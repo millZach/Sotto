@@ -2899,6 +2899,11 @@ mod tests {
         eventually(starting, "x's server is starting").await;
         adapter.forget_thread("x");
         let _ = sending.await.unwrap();
+        // The start ran to its end: a process other than the connect check's started and opened its event stream.
+        let probe = fake.of("server.info")[0]["process"].as_u64().unwrap();
+        let started: Vec<u64> = fake.of("fixture/process").iter().filter_map(|record| record["process"].as_u64()).filter(|pid| *pid != probe).collect();
+        assert_eq!(started.len(), 1, "one server was started for x");
+        assert!(fake.of("event.subscribe").iter().any(|record| record["process"].as_u64() == Some(started[0])), "its event stream opened");
         eventually(|| port_of(&adapter, "x").is_none(), "the forgotten thread's server was stopped").await;
         adapter.disconnect().await.unwrap();
     }
