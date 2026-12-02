@@ -801,7 +801,7 @@ pub(crate) fn queue_hold<'a>(queued: impl Iterator<Item = &'a str>) -> Option<Wa
     (!held.is_empty()).then(|| refuse("THREAD_BUSY", words))
 }
 
-fn runtime_mode_rank(mode: &str) -> Option<usize> {
+pub(crate) fn runtime_mode_rank(mode: &str) -> Option<usize> {
     RUNTIME_MODE_ORDER.iter().position(|&m| m == mode)
 }
 
