@@ -2687,7 +2687,7 @@ struct CoordinatorActor {
     /// The threads a native fork is making, by their new ID, with the facts their record will carry: Node makes the
     /// record before it asks the provider for the copy, so the copy's launch is given the thread's tool servers. Each goes
     /// when its fork's outcome comes back.
-    forks_starting: HashMap<String, ThreadToolFacts>,
+    fork_facts_pending: HashMap<String, ThreadToolFacts>,
     /// The worktree folders being removed (ADR-0041): no Git status read starts in one, as Node's `gitStatus.hold` keeps
     /// one from starting.
     held_worktree_folders: FolderHolds,
@@ -2912,7 +2912,7 @@ impl CoordinatorActor {
             busy_thread_ids: HashSet::new(),
             thread_queues: HashMap::new(),
             in_flight_sends: HashMap::new(),
-            forks_starting: HashMap::new(),
+            fork_facts_pending: HashMap::new(),
             held_worktree_folders: FolderHolds::default(),
             git_probes_running: HashMap::new(),
             folder_idle_waiters: HashMap::new(),
@@ -3200,7 +3200,7 @@ impl CoordinatorActor {
                         kind: thread.kind.clone(),
                         owlet: crate::owlets::is_owlet_thread(&thread.extra),
                     })
-                    .or_else(|| self.forks_starting.get(&thread_id).cloned());
+                    .or_else(|| self.fork_facts_pending.get(&thread_id).cloned());
                 let _ = reply.send(facts);
             }
             ActorMessage::GetToldUserMessage { thread_id, reply } => {
@@ -5997,7 +5997,7 @@ impl CoordinatorActor {
                 held_folder,
                 result,
             } => {
-                self.forks_starting.remove(&new_thread_id);
+                self.fork_facts_pending.remove(&new_thread_id);
                 if let Some(folder) = held_folder {
                     self.held_worktree_folders.release(&folder);
                 }
@@ -8088,6 +8088,12 @@ impl CoordinatorActor {
 
     /// Links a READY TO MERGE's pull request to its thread, as Node's `linkReadyPullRequest` does once GitHub answered:
     /// one not linked yet only while it is open, and every thread's link to it brought up to date either way.
+    /// Notes the facts a native fork's thread will carry until its `ThreadStarted` comes back, so the copy's launch is
+    /// admitted to the thread's tool servers as Node's, made from a record that already exists.
+    fn note_fork_facts(&mut self, new_thread_id: &str, model: &AgentModel) {
+        self.fork_facts_pending.insert(new_thread_id.to_string(), fork_tool_facts(model));
+    }
+
     fn link_ready_pull_request(&mut self, thread_id: &str, view: &crate::pull_requests::PullRequestView) {
         let key = crate::pull_requests::pull_request_key(&view.url);
         let mut linked = false;
@@ -10072,7 +10078,7 @@ impl CoordinatorActor {
         let new_thread_id = parsed.new_thread_id;
         let agent_id = parsed.agent_id;
         if adapter.is_some() {
-            self.forks_starting.insert(new_thread_id.clone(), fork_tool_facts(&model));
+            self.note_fork_facts(&new_thread_id, &model);
         }
 
         tokio::spawn(async move {
@@ -10332,7 +10338,7 @@ impl CoordinatorActor {
         let message_id = parsed.message_id;
         let title = crate::thread_starts::take_utf16(&format!("Fork of {}", source.title), 240);
         if adapter.is_some() {
-            self.forks_starting.insert(new_thread_id.clone(), fork_tool_facts(&model));
+            self.note_fork_facts(&new_thread_id, &model);
         }
 
         tokio::spawn(async move {
