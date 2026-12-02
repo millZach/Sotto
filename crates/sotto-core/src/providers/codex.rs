@@ -1021,10 +1021,11 @@ impl CodexAdapter {
     }
 
     /// Each of Sotto's scoped servers that answers for this thread, as Node's `threadConfig` asks `scopedThreadServers`
-    /// for every start, resume and fork; one that cannot answer fails the launch.
-    async fn scoped_servers(&self, thread_id: &str) -> Result<Vec<ScopedServer>, String> {
+    /// for every start, resume and fork, and none for a Climb judge, as Node's `threadConfiguration` gives one none;
+    /// `record` is the thread's own, where it has one. One server that cannot answer fails the launch.
+    async fn scoped_servers(&self, thread_id: &str, record: Option<&CodexThreadRecord>) -> Result<Vec<ScopedServer>, String> {
         let tools = self.thread_tools.lock().unwrap().clone();
-        tools.scoped_servers(thread_id).await
+        crate::providers::launch_servers(&tools, thread_id, record.map(|record| &record.extra)).await
     }
 
     fn thread_is_busy(&self, sotto_thread_id: &str) -> bool {
@@ -1487,7 +1488,7 @@ impl ProviderAdapter for CodexAdapter {
                 .unwrap()
                 .get(&req.thread_id)
                 .cloned();
-            let scoped = self.scoped_servers(&req.thread_id).await?;
+            let scoped = self.scoped_servers(&req.thread_id, existing_record.as_ref()).await?;
             let codex_thread_id = match existing_record {
                 None => {
                     let params = build_codex_thread_start_params(
@@ -2029,8 +2030,9 @@ impl ProviderAdapter for CodexAdapter {
             params.insert("approvalPolicy".into(), json!(approval_policy));
             params.insert("sandbox".into(), json!(sandbox));
             params.insert("serviceTier".into(), Value::Null);
-            // The fork is the new thread, so it is given the new thread's servers.
-            let scoped = self.scoped_servers(&req.thread_id).await?;
+            // The fork is the new thread, so it is given the new thread's servers; a judge's thread is never forked.
+            let own_record = self.shared.records.lock().unwrap().get(&req.thread_id).cloned();
+            let scoped = self.scoped_servers(&req.thread_id, own_record.as_ref()).await?;
             params.insert("config".into(), build_codex_thread_config(&self.shared.data_directory, &cwd, &effort, &scoped));
             params.insert("ephemeral".into(), json!(false));
             params.insert("excludeTurns".into(), json!(true));
@@ -2929,6 +2931,26 @@ mod tests {
         assert!(start_normal["config"].get("features.memories").is_none());
         assert!(start_normal.get("developerInstructions").is_none());
         assert!(start_normal["config"].get("mcp_servers").is_none(), "no server, no mcp_servers");
+    }
+
+    /// A Climb judge's start or resume carries none of Sotto's thread tools, as Node's `threadConfiguration` returns
+    /// before asking for any; any other thread, and one with no record yet, is given each server that answers for it.
+    #[tokio::test]
+    async fn a_council_judge_is_given_no_thread_tools() {
+        let data = tempfile::tempdir().unwrap();
+        let adapter = CodexAdapter::new(CodexAdapterConfig::native(data.path().to_path_buf()));
+        adapter.use_thread_tools(crate::thread_tools::test_support::one_thread("t"));
+        let record = |extra: Value| CodexThreadRecord {
+            codex_thread_id: "codex-1".into(),
+            cwd: "/work".into(),
+            model_id: None,
+            reasoning_effort: None,
+            runtime_mode: None,
+            extra: extra.as_object().unwrap().clone(),
+        };
+        assert!(adapter.scoped_servers("t", Some(&record(json!({ "councilJudge": true })))).await.unwrap().is_empty());
+        assert_eq!(adapter.scoped_servers("t", Some(&record(json!({ "kind": "personal" })))).await.unwrap().len(), 1);
+        assert_eq!(adapter.scoped_servers("t", None).await.unwrap().len(), 1);
     }
 
     /// A thread's start, resume and fork config carry its servers as Node's `threadConfig` writes them.

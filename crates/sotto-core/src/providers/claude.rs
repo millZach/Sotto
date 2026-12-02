@@ -938,6 +938,14 @@ impl ClaudeAdapter {
         }
     }
 
+    /// Each of Sotto's scoped servers that answers for this thread, written for this launch alone, as Node's
+    /// `scopedThreadServers` gives them, and none for a Climb judge (`extra` is its record's); one that cannot answer
+    /// fails the launch.
+    async fn launch_servers(&self, thread_id: &str, extra: &Map<String, Value>) -> Result<Vec<ScopedServer>, String> {
+        let tools = self.thread_tools.lock().unwrap().clone();
+        crate::providers::launch_servers(&tools, thread_id, Some(extra)).await
+    }
+
     async fn ensure_thread_session(
         &self,
         req: &SendMessageRequest,
@@ -1003,10 +1011,7 @@ impl ClaudeAdapter {
             ),
         };
 
-        // Each of Sotto's scoped servers that answers for this thread, written for this launch alone, as Node's
-        // `scopedThreadServers` gives them; one that cannot answer fails the launch.
-        let tools = self.thread_tools.lock().unwrap().clone();
-        let scoped = tools.scoped_servers(&req.thread_id).await?;
+        let scoped = self.launch_servers(&req.thread_id, &extra).await?;
         let mcp = ClaudeMcpConfig::write(&self.config.data_directory, &scoped)?;
         let proc = ClaudeSessionProcess::spawn(
             &self.config,
@@ -2494,6 +2499,21 @@ mod tests {
         assert!(!kept.exists(), "the file goes with its launch");
         let longest = ClaudeMcpConfig::write(data.path(), &[watcher_server(Some(300_000)), watcher_server(Some(360_000))]).unwrap().unwrap();
         assert_eq!(longest.timeout_ms, Some(360_000));
+    }
+
+    /// A Climb judge starts with none of Sotto's thread tools, as Node's `alias.councilJudge ? []` gives it; any other
+    /// thread is given each server that answers for it.
+    #[tokio::test]
+    async fn a_council_judge_is_given_no_thread_tools() {
+        let data = tempfile::tempdir().unwrap();
+        let adapter = ClaudeAdapter::new(ClaudeAdapterConfig::native(data.path().to_path_buf()));
+        adapter.use_thread_tools(crate::thread_tools::test_support::one_thread("t"));
+        let record = |value: Value| value.as_object().unwrap().clone();
+        assert!(adapter.launch_servers("t", &record(json!({ "councilJudge": true }))).await.unwrap().is_empty());
+        for worker in [json!({}), json!({ "councilJudge": false })] {
+            let given = adapter.launch_servers("t", &record(worker.clone())).await.unwrap();
+            assert_eq!(given.iter().map(|entry| entry.server.name.as_str()).collect::<Vec<_>>(), ["sotto_watcher"], "{worker}");
+        }
     }
 
     #[test]
