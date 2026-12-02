@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -96,6 +97,9 @@ pub(crate) struct MuseThreadRecord {
     extra: Map<String, Value>,
 }
 
+/// The record's field for a permission mode the thread wants and Muse has not confirmed, as Node's record has it. A thread
+/// moved onto a copy has one until the copy has been put in the thread's mode, so Node holds its sends after a rollback too.
+const PENDING_MODE: &str = "pendingRuntimeMode";
 /// How many marks a thread's record keeps, as Node's Cursor and Hermes adapters keep (`ANSWERED_KEPT`).
 const ANSWERED_KEPT: usize = 128;
 
@@ -843,6 +847,14 @@ impl MuseSharedState {
         session.is_some_and(|session| self.records.lock().unwrap().get(thread_id).is_some_and(|record| record.muse_session_id != session))
     }
 
+    /// Records a setting Muse took for a session, unless a move has taken the thread off that session since.
+    fn took(&self, thread_id: &str, session_id: &str, set: impl FnOnce(&mut MuseThreadRecord)) {
+        if let Some(record) = self.records.lock().unwrap().get_mut(thread_id).filter(|record| record.muse_session_id == session_id) {
+            set(record);
+        }
+        self.save_records();
+    }
+
     fn has_cards(&self, thread_id: &str) -> bool {
         self.requests.lock().unwrap().cards.values().any(|request| {
             let (PendingMuseRequest::Approval { sotto_thread_id, .. } | PendingMuseRequest::UserInput { sotto_thread_id, .. }) = request;
@@ -1407,6 +1419,10 @@ async fn copy_session(shared: &MuseSharedState, host: &MspProcess, thread_id: &s
         let record = records.get_mut(thread_id).ok_or("The thread was forgotten.")?;
         record.muse_session_id = session_id.to_string();
         record.extra.insert("forkedMessages".into(), Value::Array(rebuilt));
+        // Muse copied the settings the session had when it made the fork, and one can have changed since.
+        let mode = record.runtime_mode.clone().unwrap_or_else(|| "approval-required".into());
+        record.extra.insert(PENDING_MODE.into(), json!(mode));
+        record.extra.insert("settingsConfirmed".into(), json!(false));
         record.extra.remove("forkCommandId");
         record.extra.remove("endedTurn");
         // Steers still unsettled stay so, as Node's `moveToCopy` leaves them: the copy's history can say nothing of them.
@@ -1641,6 +1657,40 @@ impl MuseAdapter {
 }
 
 impl MuseAdapter {
+    /// Does work on a thread's session clear of any move onto a copy, so it reaches the copy rather than the session the move
+    /// leaves: once a move under way has ended, and over again when one began meanwhile, which leaves behind whatever the
+    /// work did or was refused.
+    async fn clear_of_moves<T, W: Future<Output = Result<T, String>>>(&self, thread_id: &str, work: impl Fn() -> W) -> Result<T, String> {
+        loop {
+            let moving = self.shared.moves.lock().unwrap().get(thread_id).cloned();
+            if let Some(mut moving) = moving {
+                let _ = moving.wait_for(|moved| *moved).await;
+            }
+            let session = self.shared.records.lock().unwrap().get(thread_id).map(|record| record.muse_session_id.clone());
+            let done = work().await;
+            if !self.shared.left(thread_id, session.as_deref()) {
+                return done;
+            }
+        }
+    }
+
+    /// Puts a session on a model, and says so on its thread's record.
+    async fn set_model(&self, proc: &MspProcess, thread_id: &str, session_id: &str, model: &str) -> Result<(), String> {
+        proc.call("session/setModel", json!({ "commandId": muse_command_id(), "sessionId": session_id, "model": { "modelId": model } }), self.config.request_timeout_ms).await?;
+        self.shared.took(thread_id, session_id, |record| record.model_id = Some(model.to_string()));
+        Ok(())
+    }
+
+    /// Puts a session in a permission mode, and says so on its thread's record.
+    async fn set_mode(&self, proc: &MspProcess, thread_id: &str, session_id: &str, mode: &str) -> Result<(), String> {
+        proc.call("session/setApprovalMode", json!({ "commandId": muse_command_id(), "sessionId": session_id, "mode": muse_approval_mode(Some(mode)) }), self.config.request_timeout_ms).await?;
+        self.shared.took(thread_id, session_id, |record| {
+            record.runtime_mode = Some(mode.to_string());
+            record.extra.remove(PENDING_MODE);
+        });
+        Ok(())
+    }
+
     /// The thread's host, and its session open on it as the send asks for it: started, or resumed where the host has not yet,
     /// on the send's model and permission mode.
     async fn open_for_send(&self, req: &SendMessageRequest) -> Result<(Arc<MspProcess>, String), String> {
@@ -1733,38 +1783,15 @@ impl MuseAdapter {
                         return Err(MUSE_REQUESTS_UNREAD.into());
                     }
                 }
-                if rec.model_id.as_deref() != Some(raw_model.as_str()) {
-                    proc.call(
-                        "session/setModel",
-                        json!({
-                            "commandId": muse_command_id(),
-                            "sessionId": rec.muse_session_id,
-                            "model": { "modelId": raw_model },
-                        }),
-                        self.config.request_timeout_ms,
-                    )
-                    .await?;
-                    if let Some(entry) = self.shared.records.lock().unwrap().get_mut(&req.thread_id) {
-                        entry.model_id = Some(raw_model.clone());
-                    }
-                    self.shared.save_records();
+                // A copy has not been put on the thread's settings: both are set before its first turn, the mode last, since
+                // Muse taking it is what ends that (`set_mode`). One Muse does not take fails the send.
+                let unset = rec.extra.get(PENDING_MODE).and_then(Value::as_str);
+                if unset.is_some() || rec.model_id.as_deref() != Some(raw_model.as_str()) {
+                    self.set_model(&proc, &req.thread_id, &rec.muse_session_id, &raw_model).await?;
                 }
-                let requested_mode = muse_node_runtime_mode(req.runtime_mode.as_deref());
-                if requested_mode.is_some() && rec.runtime_mode != requested_mode {
-                    proc.call(
-                        "session/setApprovalMode",
-                        json!({
-                            "commandId": muse_command_id(),
-                            "sessionId": rec.muse_session_id,
-                            "mode": muse_approval_mode(req.runtime_mode.as_deref()),
-                        }),
-                        self.config.request_timeout_ms,
-                    )
-                    .await?;
-                    if let Some(entry) = self.shared.records.lock().unwrap().get_mut(&req.thread_id) {
-                        entry.runtime_mode = requested_mode;
-                    }
-                    self.shared.save_records();
+                let asked = muse_node_runtime_mode(req.runtime_mode.as_deref());
+                if let Some(mode) = asked.as_deref().or(unset).filter(|mode| unset.is_some() || rec.runtime_mode.as_deref() != Some(mode)) {
+                    self.set_mode(&proc, &req.thread_id, &rec.muse_session_id, mode).await?;
                 }
                 rec.muse_session_id
             }
@@ -2047,19 +2074,7 @@ impl ProviderAdapter for MuseAdapter {
     fn send_message(&self, req: SendMessageRequest) -> BoxFuture<'_, Result<SendMessageAck, String>> {
         Box::pin(async move {
             let started = Instant::now();
-            // A move onto a copy ends first, so the send reaches the copy rather than the session the move leaves. One can
-            // begin while the session is being opened, and leaves what was opened, or refused, behind.
-            let (proc, muse_sid) = loop {
-                let moving = self.shared.moves.lock().unwrap().get(&req.thread_id).cloned();
-                if let Some(mut moving) = moving {
-                    let _ = moving.wait_for(|moved| *moved).await;
-                }
-                let session = self.shared.records.lock().unwrap().get(&req.thread_id).map(|record| record.muse_session_id.clone());
-                let opened = self.open_for_send(&req).await;
-                if !self.shared.left(&req.thread_id, session.as_deref()) {
-                    break opened?;
-                }
-            };
+            let (proc, muse_sid) = self.clear_of_moves(&req.thread_id, || self.open_for_send(&req)).await?;
 
             let message_id = req.message_id.clone();
             self.shared
@@ -2238,56 +2253,21 @@ impl ProviderAdapter for MuseAdapter {
         _reasoning_effort: Option<String>,
     ) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
-            let rec = self
-                .shared
-                .records
-                .lock()
-                .unwrap()
-                .get(&thread_id)
-                .cloned();
-            let proc = self.live_thread_process(&thread_id).await;
-            if let (Some(proc), Some(rec)) = (proc, rec) {
-                if let Some(m) = model_id {
-                    let raw = parse_public_provider_entity_id(&m)
-                        .map(|(_, _, r)| r.to_string())
-                        .unwrap_or(m);
-                    if rec.model_id.as_deref() != Some(raw.as_str()) {
-                        proc.call(
-                            "session/setModel",
-                            json!({
-                                "commandId": muse_command_id(),
-                                "sessionId": rec.muse_session_id,
-                                "model": { "modelId": raw },
-                            }),
-                            self.config.request_timeout_ms,
-                        )
-                        .await?;
-                        if let Some(entry) = self.shared.records.lock().unwrap().get_mut(&thread_id) {
-                            entry.model_id = Some(raw);
-                        }
-                        self.shared.save_records();
-                    }
+            self.clear_of_moves(&thread_id, || async {
+                let rec = self.shared.records.lock().unwrap().get(&thread_id).cloned();
+                let (Some(proc), Some(rec)) = (self.live_thread_process(&thread_id).await, rec) else {
+                    return Ok(());
+                };
+                let model = model_id.as_deref().map(|model| parse_public_provider_entity_id(model).map_or(model.to_string(), |(_, _, raw)| raw.to_string()));
+                if let Some(model) = model.filter(|model| rec.model_id.as_ref() != Some(model)) {
+                    self.set_model(&proc, &thread_id, &rec.muse_session_id, &model).await?;
                 }
-                if let Some(mode) = muse_node_runtime_mode(runtime_mode.as_deref()) {
-                    if rec.runtime_mode.as_deref() != Some(mode.as_str()) {
-                        proc.call(
-                            "session/setApprovalMode",
-                            json!({
-                                "commandId": muse_command_id(),
-                                "sessionId": rec.muse_session_id,
-                                "mode": muse_approval_mode(Some(&mode)),
-                            }),
-                            self.config.request_timeout_ms,
-                        )
-                        .await?;
-                        if let Some(entry) = self.shared.records.lock().unwrap().get_mut(&thread_id) {
-                            entry.runtime_mode = Some(mode);
-                        }
-                        self.shared.save_records();
-                    }
+                if let Some(mode) = muse_node_runtime_mode(runtime_mode.as_deref()).filter(|mode| rec.runtime_mode.as_ref() != Some(mode)) {
+                    self.set_mode(&proc, &thread_id, &rec.muse_session_id, &mode).await?;
                 }
-            }
-            Ok(())
+                Ok(())
+            })
+            .await
         })
     }
 }
@@ -3669,6 +3649,86 @@ mod tests {
             assert!(frames(dir.path(), "turn/steer").is_empty());
             let _ = adapter.disconnect().await;
         }
+    }
+
+    /// A permission or model change made while the thread moves reaches the copy: it waits for the move, and the copy's first
+    /// open puts it in the thread's mode and on its model before any turn, though the record already names both.
+    #[tokio::test]
+    async fn a_change_made_during_a_move_reaches_the_copy() {
+        let (dir, adapter, _events, before) = left_by_an_earlier_run(true).await;
+        script(dir.path(), json!({}));
+        let sent = |message: &str, mode: &str| SendMessageRequest { runtime_mode: Some(mode.into()), ..send("t", message, dir.path()) };
+        adapter.send_message(sent("m-2", "full-access")).await.unwrap();
+        let host = adapter.thread_procs.lock().await["t"].clone();
+        let gate = MoveGate::begin(&adapter.shared, "t", &before);
+        let (configured, ()) = tokio::join!(
+            adapter.configure_thread("t".into(), None, Some("approval-required".into()), None),
+            move_to_copy(host, None, gate, 10_000)
+        );
+        configured.unwrap();
+        let record = || adapter.shared.records.lock().unwrap()["t"].clone();
+        let copy = record().muse_session_id;
+        assert_ne!(copy, before);
+        assert!(!frames(dir.path(), "session/setApprovalMode").iter().any(|set| set["params"]["mode"] == "promptUnmatched"), "the change waited for the move");
+        assert_eq!((record().runtime_mode.as_deref(), record().extra[PENDING_MODE].as_str()), (Some("full-access"), Some("full-access")));
+        // As when the change went to the session the move left, and only its record says so.
+        adapter.shared.records.lock().unwrap().get_mut("t").unwrap().runtime_mode = Some("approval-required".into());
+        adapter.send_message(sent("m-3", "approval-required")).await.unwrap();
+        let of_copy: Vec<(String, Value)> = std::fs::read_to_string(dir.path().join("requests.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|frame| frame["params"]["sessionId"] == json!(copy) && !frame["method"].as_str().unwrap().starts_with("fixture/"))
+            .map(|frame| (frame["method"].as_str().unwrap().to_string(), frame["params"]["mode"].clone()))
+            .collect();
+        let expected = [("session/resume", json!(null)), ("session/setModel", json!(null)), ("session/setApprovalMode", json!("promptUnmatched")), ("turn/start", json!(null))];
+        assert_eq!(of_copy, expected.map(|(method, mode)| (method.to_string(), mode)));
+        assert!(record().extra.get(PENDING_MODE).is_none());
+        let sets = frames(dir.path(), "session/setApprovalMode").len();
+        adapter.send_message(sent("m-4", "approval-required")).await.unwrap();
+        assert_eq!(frames(dir.path(), "session/setApprovalMode").len(), sets, "once");
+        let _ = adapter.disconnect().await;
+    }
+
+    /// A mode Muse does not take for the copy fails the send, and so does the next, rather than run the turn in whatever mode
+    /// the copy has.
+    #[tokio::test]
+    async fn a_copy_that_does_not_take_the_threads_mode_runs_no_turn() {
+        let (dir, adapter, _events, before) = left_by_an_earlier_run(true).await;
+        script(dir.path(), json!({}));
+        let sent = |message: &str| SendMessageRequest { runtime_mode: Some("full-access".into()), ..send("t", message, dir.path()) };
+        adapter.send_message(sent("m-2")).await.unwrap();
+        let host = adapter.thread_procs.lock().await["t"].clone();
+        move_to_copy(host, None, MoveGate::begin(&adapter.shared, "t", &before), 10_000).await;
+        script(dir.path(), json!({ "ceiling": true }));
+        for message in ["m-3", "m-4"] {
+            assert_eq!(adapter.send_message(sent(message)).await.unwrap_err(), "Refused by the fixture ceiling");
+        }
+        assert_eq!(frames(dir.path(), "turn/start").len(), 2, "both before the move");
+        script(dir.path(), json!({}));
+        adapter.send_message(sent("m-5")).await.unwrap();
+        assert_eq!(frames(dir.path(), "turn/start").len(), 3);
+        let _ = adapter.disconnect().await;
+    }
+
+    /// Muse taking a mode for the session a move leaves says nothing of the copy.
+    #[tokio::test]
+    async fn a_mode_taken_by_the_session_a_move_left_is_not_the_copys() {
+        let (dir, adapter) = fake(json!({}));
+        adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+        let host = adapter.thread_procs.lock().await["t"].clone();
+        let session = adapter.shared.records.lock().unwrap()["t"].muse_session_id.clone();
+        let moved = async {
+            let mut records = adapter.shared.records.lock().unwrap();
+            let record = records.get_mut("t").unwrap();
+            record.muse_session_id = "copy".into();
+            record.extra.insert(PENDING_MODE.into(), json!("approval-required"));
+        };
+        let (set, ()) = tokio::join!(adapter.set_mode(&host, "t", &session, "full-access"), moved);
+        set.unwrap();
+        let record = adapter.shared.records.lock().unwrap()["t"].clone();
+        assert_eq!((record.runtime_mode.as_deref(), record.extra[PENDING_MODE].as_str()), (Some("approval-required"), Some("approval-required")));
+        let _ = adapter.disconnect().await;
     }
 
     /// A turn still running on the host a move stops ends with it, and says to send again.
