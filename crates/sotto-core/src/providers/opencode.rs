@@ -254,6 +254,10 @@ struct ServerEvents {
     session_rules: SessionRules,
 }
 
+/// Each reply still streaming, by its thread and OpenCode's message ID: the Sotto message ID, its text so far and whether
+/// it was added yet.
+type StreamingReplies = HashMap<(String, String), (String, String, bool)>;
+
 /// The rule set a thread's provider session holds, as its server made, read or changed it last; `None` until then.
 type SessionRules = Arc<Mutex<Option<Vec<Value>>>>;
 
@@ -535,11 +539,11 @@ struct OpenCodeSharedState {
     native_to_sotto: Mutex<HashMap<String, String>>,
     active_turns: Mutex<HashMap<String, (String, Value)>>,
     last_user_msg: Mutex<HashMap<String, String>>,
-    streaming_msgs: Mutex<HashMap<String, (String, String, bool)>>,
+    streaming_msgs: Mutex<StreamingReplies>,
     pending_requests: Mutex<HashMap<String, PendingOpenCodeRequest>>,
     /// Each thread's own server, by Sotto thread ID. Other locks are taken while it is held: the sweep and
     /// `stop_outdated` call `busy` under it, which takes `holds`, `active_turns`, `background`, `pending_requests` and
-    /// `awaiting_turn`, they call `let_go`, which takes `starting` too, the sweep takes `activity`, and `thread_server`
+    /// `awaiting_turn`, they call `let_go`, which takes `streaming_msgs` and `starting` too, the sweep takes `activity`, and `thread_server`
     /// takes `status` and its new server's own `child`. So none of those is ever held while taking it; a thread's start gate may be.
     servers: Mutex<HashMap<String, Arc<ThreadServer>>>,
     /// One start at a time for each thread, so a thread never gets two servers.
@@ -653,11 +657,14 @@ impl OpenCodeSharedState {
         }
     }
 
-    /// Lets go of what was kept for a thread whose server has stopped: its unseen prompt, its background work, and its
-    /// start gate unless a start holds or waits on it, so none of these grows with every thread that ever ran.
+    /// Lets go of what was kept for a thread whose server has stopped: its unseen prompt, its background work, its
+    /// replies still streaming, and its start gate unless a start holds or waits on it, so none of these grows with every
+    /// thread that ever ran.
     fn let_go(&self, thread_id: &str) {
         self.awaiting_turn.lock().unwrap().remove(thread_id);
         self.background.lock().unwrap().remove(thread_id);
+        // A reply that was still streaming ends with its server (Node's `log.release`).
+        self.streaming_msgs.lock().unwrap().retain(|(thread, _), _| thread != thread_id);
         let mut starting = self.starting.lock().unwrap();
         // Only this map holds it: nothing can take it again, since every copy is taken under this lock.
         if starting.get(thread_id).is_some_and(|gate| Arc::strong_count(gate) == 1) {
@@ -896,7 +903,7 @@ impl OpenCodeSharedState {
                 }
                 let mut map = self.streaming_msgs.lock().unwrap();
                 let entry = map
-                    .entry(msg_key.to_string())
+                    .entry((sotto_tid.clone(), msg_key.to_string()))
                     .or_insert_with(|| (Uuid::new_v4().to_string(), String::new(), false));
                 entry.1.push_str(delta);
                 let msg_id = entry.0.clone();
@@ -938,7 +945,7 @@ impl OpenCodeSharedState {
                 if msg_key.is_empty() {
                     return;
                 }
-                let prev = self.streaming_msgs.lock().unwrap().remove(msg_key);
+                let prev = self.streaming_msgs.lock().unwrap().remove(&(sotto_tid.clone(), msg_key.to_string()));
                 let (msg_id, was_added) = match prev {
                     Some((id, _, added)) => (id, added),
                     None => (Uuid::new_v4().to_string(), false),
@@ -2836,8 +2843,8 @@ mod tests {
         adapter.disconnect().await.unwrap();
     }
 
-    /// A thread's server that ends mid-turn, with a permission waiting, ends that turn as interrupted with Node's words and
-    /// withdraws the permission as soon as its event stream closes, so the thread is idle and its next server, started
+    /// A thread's server that ends mid-turn, with a permission waiting and a reply streaming, ends that turn as interrupted
+    /// with Node's words, withdraws the permission and lets the reply go as soon as its event stream closes, so the thread is idle and its next server, started
     /// for a model change, is retired at once by an update.
     #[tokio::test]
     async fn a_server_lost_mid_turn_ends_its_turn_and_requests() {
@@ -2851,6 +2858,8 @@ mod tests {
         fake.drive_taken(&session, json!({ "type": "permission", "text": "Run build?" })).await;
         eventually(|| !adapter.shared.pending_requests.lock().unwrap().is_empty(), "the permission was shown").await;
         let port = port_of(&adapter, "a").unwrap();
+        // A reply is still streaming, as one cut off mid-sentence is.
+        adapter.shared.streaming_msgs.lock().unwrap().insert(("a".into(), "msg_1".into()), ("m-a".into(), "Half".into(), true));
 
         fake.drive(&session, json!({ "type": "exit" }));
         let (mut cleared, mut interrupted, mut said) = (false, false, None);
@@ -2872,6 +2881,7 @@ mod tests {
         assert!(cleared, "its permission was withdrawn");
         assert_eq!(said.as_deref(), Some(SERVER_LOST));
         assert!(adapter.shared.pending_requests.lock().unwrap().is_empty());
+        assert!(adapter.shared.streaming_msgs.lock().unwrap().is_empty(), "its reply still streaming was let go");
         assert!(!adapter.shared.busy("a"), "nothing of the lost server holds the thread");
         assert_eq!(port_of(&adapter, "a"), None);
 
