@@ -267,7 +267,7 @@ fn inside(root: &Path, other: &Path) -> bool {
 }
 
 /// `relative(root, path)` for a path inside `root`, with `/` between its parts; `None` for one outside.
-fn relative_inside(root: &Path, path: &Path) -> Option<String> {
+pub(crate) fn relative_inside(root: &Path, path: &Path) -> Option<String> {
     let (root, path) = (resolve(root), resolve(path));
     if !inside(&root, &path) {
         return None;
