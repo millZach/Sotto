@@ -199,7 +199,6 @@ enum PendingMuseRequest {
     UserInput {
         sotto_thread_id: String,
         shown_by: ShownBy,
-        native_session_id: String,
         user_input_id: String,
         questions: Vec<Value>,
     },
@@ -719,6 +718,11 @@ impl MuseSharedState {
         self.native_to_sotto.lock().unwrap().get(native_sid).cloned()
     }
 
+    /// The session a thread is on, which its requests are answered in as in Node, whichever one they name.
+    fn session_of(&self, thread_id: &str) -> Option<String> {
+        self.records.lock().unwrap().get(thread_id).map(|record| record.muse_session_id.clone())
+    }
+
     /// Saves that Muse may have the user's answer to a card, as Node does before it sends one, so a card for a request Muse
     /// still holds afterwards says so and is checked first (`answered`). What could not be saved is not kept either.
     fn save_answered(&self, thread_id: &str, card_id: &str) -> std::io::Result<()> {
@@ -795,13 +799,13 @@ impl MuseSharedState {
             return reads;
         }
         if method == "userInput/requested" {
-            self.show_question(said, host, None);
+            self.show_question(owner, said, host, None);
         } else if method == "approval/requested" {
-            self.show_approval(said, host, None);
+            self.show_approval(owner, said, host, None);
         } else {
             let up = self.requests.lock().unwrap().card_of(owner, said["approvalId"].as_str().unwrap_or_default()).map(|(_, approval)| refreshed_approval(approval, said));
             if let Some(refreshed) = up {
-                self.show_approval(&refreshed, host, None);
+                self.show_approval(owner, &refreshed, host, None);
             }
         }
         true
@@ -813,68 +817,63 @@ impl MuseSharedState {
     /// and stays as answered as it was. Nothing is shown for a `host` that is over, or from a read of Muse's list when its
     /// stream has said something of the approval since the read began. The only place an approval's card goes up, and only
     /// for one that reads as an approval (`reads_as_approval`).
-    fn show_approval(&self, approval: &Value, host: &MuseHost, since: Option<u64>) {
-        let Some(thread_id) = approval.get("sessionId").and_then(Value::as_str).and_then(|session_id| self.resolve_sotto(session_id)) else {
-            return;
-        };
-        let Some(approval_id) = approval.get("approvalId").and_then(Value::as_str).filter(|id| !id.is_empty()) else {
-            return;
-        };
+    fn show_approval(&self, thread_id: &str, approval: &Value, host: &MuseHost, since: Option<u64>) {
+        let approval_id = approval["approvalId"].as_str().unwrap_or_default();
         let card_id = muse_approval_card_id(approval_id, &approval["currentRequirementId"]);
-        // One that was answered is asked about again only once Muse is read, since it may have taken that answer.
-        let answered = self.records.lock().unwrap().get(&thread_id).is_some_and(|record| record.answered(&card_id));
-        let answer = if answered { ApprovalAnswer::Unknown } else { ApprovalAnswer::Open };
         let mut requests = self.requests.lock().unwrap();
-        if host.over() || since.is_some_and(|since| !requests.unchanged(&thread_id, approval_id, since)) {
+        // Read under that lock, so a thread being forgotten, whose record goes before its cards, is left with none.
+        let Some(answered) = self.records.lock().unwrap().get(thread_id).map(|record| record.answered(&card_id)) else {
+            return;
+        };
+        // One that was answered is asked about again only once Muse is read, since it may have taken that answer.
+        let answer = if answered { ApprovalAnswer::Unknown } else { ApprovalAnswer::Open };
+        if host.over() || since.is_some_and(|since| !requests.unchanged(thread_id, approval_id, since)) {
             return;
         }
-        let up = requests.card_of(&thread_id, approval_id).map(|(id, up)| (id.clone(), requirement_stage(&up["currentRequirementId"])));
+        let up = requests.card_of(thread_id, approval_id).map(|(id, up)| (id.clone(), requirement_stage(&up["currentRequirementId"])));
         if let Some((up, stage)) = up {
             if stage > requirement_stage(&approval["currentRequirementId"]) {
                 return;
             }
-            requests.note(&thread_id, approval_id);
+            requests.note(thread_id, approval_id);
             if up == card_id {
                 if let Some(PendingMuseRequest::Approval { approval: held, shown_by, .. }) = requests.cards.get_mut(&up) {
                     *shown_by = Arc::clone(&host.gone);
                     if held != approval {
                         *held = approval.clone();
-                        self.emit(ProviderEvent::RequestOpened { thread_id, request: muse_approval_card(&card_id, approval) });
+                        self.emit(ProviderEvent::RequestOpened { thread_id: thread_id.to_string(), request: muse_approval_card(&card_id, approval) });
                     }
                 }
                 return;
             }
             requests.cards.remove(&up);
-            self.emit(ProviderEvent::RequestCleared { thread_id: thread_id.clone(), request_id: up });
+            self.emit(ProviderEvent::RequestCleared { thread_id: thread_id.to_string(), request_id: up });
         }
-        requests.note(&thread_id, approval_id);
-        requests.cards.insert(card_id.clone(), PendingMuseRequest::Approval { sotto_thread_id: thread_id.clone(), shown_by: Arc::clone(&host.gone), approval: approval.clone(), answer });
-        self.emit(ProviderEvent::RequestOpened { thread_id, request: muse_approval_card(&card_id, approval) });
+        requests.note(thread_id, approval_id);
+        requests.cards.insert(card_id.clone(), PendingMuseRequest::Approval { sotto_thread_id: thread_id.to_string(), shown_by: Arc::clone(&host.gone), approval: approval.clone(), answer });
+        self.emit(ProviderEvent::RequestOpened { thread_id: thread_id.to_string(), request: muse_approval_card(&card_id, approval) });
     }
 
     /// Shows a question Muse waits on as the user's card, unless it is up. Nothing is shown for a `host` that is over, or from
     /// a read of Muse's list when its stream has said something of the question since the read began.
-    fn show_question(&self, input: &Value, host: &MuseHost, since: Option<u64>) {
-        let session_id = input["sessionId"].as_str().unwrap_or_default();
+    fn show_question(&self, thread_id: &str, input: &Value, host: &MuseHost, since: Option<u64>) {
         let user_input_id = input["userInputId"].as_str().unwrap_or_default();
-        let Some(thread_id) = self.resolve_sotto(session_id).filter(|_| !user_input_id.is_empty()) else {
-            return;
-        };
         let card_id = muse_id("input", user_input_id);
         let questions = input["questions"].as_array().cloned().unwrap_or_default();
         let text = input["questions"][0]["question"].clone();
         let mut requests = self.requests.lock().unwrap();
-        if host.over() || since.is_some_and(|since| !requests.unchanged(&thread_id, &card_id, since)) {
+        let known = self.records.lock().unwrap().contains_key(thread_id);
+        if !known || host.over() || since.is_some_and(|since| !requests.unchanged(thread_id, &card_id, since)) {
             return;
         }
-        requests.note(&thread_id, &card_id);
+        requests.note(thread_id, &card_id);
         if let Some(PendingMuseRequest::UserInput { shown_by, .. }) = requests.cards.get_mut(&card_id) {
             *shown_by = Arc::clone(&host.gone);
             return;
         }
         requests.cards.insert(
             card_id.clone(),
-            PendingMuseRequest::UserInput { sotto_thread_id: thread_id.clone(), shown_by: Arc::clone(&host.gone), native_session_id: session_id.to_string(), user_input_id: user_input_id.to_string(), questions },
+            PendingMuseRequest::UserInput { sotto_thread_id: thread_id.to_string(), shown_by: Arc::clone(&host.gone), user_input_id: user_input_id.to_string(), questions },
         );
         let request = json!({
             "id": card_id,
@@ -884,7 +883,7 @@ impl MuseSharedState {
             "options": [],
             "context": { "toolName": "request_user_input" },
         });
-        self.emit(ProviderEvent::RequestOpened { thread_id, request });
+        self.emit(ProviderEvent::RequestOpened { thread_id: thread_id.to_string(), request });
     }
 
     /// A question that is over, by its card: Muse settled it, or took the user's answer.
@@ -1183,8 +1182,8 @@ impl MuseHost {
 
 impl MspProcess {
     /// Reads what Muse still asks in a thread, as Node's `resync` does: a card for an approval or a question it no longer holds
-    /// goes, and the stage it holds of each other approval, and each other question, is shown. What its stream said of one
-    /// since the read began is newer, and stands.
+    /// goes, and the stage it holds of each other approval, and each other question, is shown. All are this thread's, whatever
+    /// session one names, as in Node. What its stream said of one since the read began is newer, and stands.
     async fn reread_requests(&self, thread_id: &str, session_id: &str, timeout_ms: u64) -> Result<(), MspRejection> {
         let read = RequestsRead::begin(&self.shared, thread_id);
         let listed = self.request("approval/listPending", json!({ "sessionId": session_id }), timeout_ms).await?;
@@ -1196,10 +1195,10 @@ impl MspProcess {
         }
         self.shared.end_requests(thread_id, |requests, key, _| !held.contains(key) && requests.unchanged(thread_id, key, read.since));
         for approval in approvals {
-            self.shared.show_approval(approval, self, Some(read.since));
+            self.shared.show_approval(thread_id, approval, self, Some(read.since));
         }
         for question in questions {
-            self.shared.show_question(question, self, Some(read.since));
+            self.shared.show_question(thread_id, question, self, Some(read.since));
         }
         Ok(())
     }
@@ -1650,7 +1649,7 @@ impl MuseAdapter {
             if let Some(mut moving) = moving {
                 let _ = moving.wait_for(|moved| *moved).await;
             }
-            let session = self.shared.records.lock().unwrap().get(thread_id).map(|record| record.muse_session_id.clone());
+            let session = self.shared.session_of(thread_id);
             let done = work().await;
             if !self.shared.left(thread_id, session.as_deref()) {
                 return done;
@@ -1817,7 +1816,7 @@ impl MuseAdapter {
     async fn answer_approval(&self, req: &AnswerRequestInput, thread_id: &str, approval: &Value) -> Result<(), String> {
         let shared = &self.shared;
         let card_id = req.request_id.as_str();
-        let session_id = approval["sessionId"].as_str().unwrap_or_default();
+        let session_id = &shared.session_of(thread_id).ok_or(MUSE_REQUEST_OVER)?;
         let approval_id = approval["approvalId"].as_str().unwrap_or_default();
         let unsettled = matches!(shared.requests.lock().unwrap().cards.get(card_id), Some(PendingMuseRequest::Approval { answer: ApprovalAnswer::Unknown, .. }));
         if unsettled {
@@ -1917,7 +1916,6 @@ impl ProviderAdapter for MuseAdapter {
                 }
             });
         }
-        // First, so nothing Muse still asks is shown for it.
         self.shared.native_to_sotto.lock().unwrap().retain(|_, sotto| sotto != thread_id);
         let mut records = self.shared.records.lock().unwrap();
         records.remove(thread_id);
@@ -2192,11 +2190,12 @@ impl ProviderAdapter for MuseAdapter {
                 }
                 pending
             };
-            let (sotto_thread_id, native_session_id, user_input_id, questions) = match pending {
+            let (sotto_thread_id, user_input_id, questions) = match pending {
                 Some(PendingMuseRequest::Approval { sotto_thread_id, approval, .. }) => return self.answer_approval(&req, &sotto_thread_id, &approval).await,
-                Some(PendingMuseRequest::UserInput { sotto_thread_id, native_session_id, user_input_id, questions, .. }) => (sotto_thread_id, native_session_id, user_input_id, questions),
+                Some(PendingMuseRequest::UserInput { sotto_thread_id, user_input_id, questions, .. }) => (sotto_thread_id, user_input_id, questions),
                 None => return Err("No pending Muse request matches that ID.".into()),
             };
+            let session_id = self.shared.session_of(&sotto_thread_id).ok_or(MUSE_REQUEST_OVER)?;
             let proc = self.live_thread_process(&sotto_thread_id).await.ok_or(MUSE_NOT_RUNNING)?;
             let answers: Vec<Value> = questions
                 .iter()
@@ -2209,7 +2208,7 @@ impl ProviderAdapter for MuseAdapter {
                 "userInput/answer",
                 json!({
                     "commandId": muse_command_id(),
-                    "sessionId": native_session_id,
+                    "sessionId": session_id,
                     "userInputId": user_input_id,
                     "answers": answers,
                 }),
@@ -2657,7 +2656,7 @@ mod tests {
     /// An approval as the thread's host hears Muse ask for it.
     async fn ask(adapter: &MuseAdapter, approval: &Value) {
         let host = adapter.thread_procs.lock().await["t"].clone();
-        adapter.shared.show_approval(approval, &host, None);
+        adapter.shared.show_approval("t", approval, &host, None);
     }
 
     /// Node's `answeredRequestIds` as the thread's saved record has it.
@@ -3036,16 +3035,16 @@ mod tests {
         let host = adapter.thread_procs.lock().await["t"].clone();
         let session = adapter.shared.records.lock().unwrap()["t"].muse_session_id.clone();
         let asked = |id: &str| json!({ "sessionId": session, "userInputId": id, "questions": [{ "question": "Which?" }] });
-        adapter.shared.show_question(&asked("input-1"), &host, None);
+        adapter.shared.show_question("t", &asked("input-1"), &host, None);
         let read = RequestsRead::begin(&adapter.shared, "t");
         adapter.shared.end_question("t", &muse_id("input", "input-1"));
-        adapter.shared.show_question(&asked("input-1"), &host, Some(read.since));
+        adapter.shared.show_question("t", &asked("input-1"), &host, Some(read.since));
         assert!(up().is_empty());
-        adapter.shared.show_question(&asked("input-2"), &host, None);
+        adapter.shared.show_question("t", &asked("input-2"), &host, None);
         adapter.shared.end_requests("t", |requests, key, _| requests.unchanged("t", key, read.since));
         assert_eq!(up(), [muse_id("input", "input-2")]);
         host.lost.store(true, Ordering::SeqCst);
-        adapter.shared.show_question(&asked("input-3"), &host, None);
+        adapter.shared.show_question("t", &asked("input-3"), &host, None);
         assert_eq!(up().len(), 1, "nothing is shown for a host that is over");
         drop(read);
         let _ = adapter.disconnect().await;
@@ -3382,8 +3381,13 @@ mod tests {
         let host = adapter.thread_procs.lock().await["t"].clone();
         adapter.shared.copied.lock().unwrap().insert("moved-off".into(), "t".into());
         adapter.shared.moves.lock().unwrap().insert("t".into(), watch::channel(false).1);
-        ask(&adapter, &unknown_approval(&adapter, 0)).await;
+        let approval = unknown_approval(&adapter, 0);
+        ask(&adapter, &approval).await;
         adapter.forget_thread("t");
+        // Nor does a list still being read bring one back.
+        let reading = MuseHost { shared: Arc::clone(&adapter.shared), tools: Arc::default(), gone: Arc::default(), lost: Arc::default() };
+        adapter.shared.show_approval("t", &approval, &reading, None);
+        adapter.shared.show_question("t", &json!({ "userInputId": "input-1", "questions": [{ "question": "Which?" }] }), &reading, None);
         assert!(!adapter.server_suffixes.lock().unwrap().contains_key("t"), "its servers' name is let go");
         assert!(adapter.shared.copied.lock().unwrap().is_empty() && adapter.shared.moves.lock().unwrap().is_empty(), "and its moves");
         assert!(adapter.shared.requests.lock().unwrap().cards.is_empty(), "and its cards");
@@ -3483,6 +3487,36 @@ mod tests {
     async fn a_message_its_host_went_with_is_said_plainly() {
         let (dir, adapter) = fake(json!({ "exitOnTurn": true }));
         assert_eq!(adapter.send_message(send("t", "m-1", dir.path())).await.unwrap_err(), MUSE_SEND_LOST);
+        let _ = adapter.disconnect().await;
+    }
+
+    /// As in Node, what a thread's list holds is that thread's, whatever session it names: shown there and answered in its own
+    /// session, with no card on the thread whose session it names.
+    #[tokio::test]
+    async fn what_a_threads_list_holds_is_that_threads() {
+        let (dir, earlier) = fake(json!({}));
+        earlier.send_message(send("t", "m-1", dir.path())).await.unwrap();
+        earlier.send_message(send("other", "m-2", dir.path())).await.unwrap();
+        act(dir.path(), &earlier, "other", json!({ "type": "permission", "text": "make deploy" })).await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !earlier.shared.has_cards("other") && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let approval = held_approval(&earlier);
+        let question = json!({ "userInputId": "input-1", "sessionId": approval["sessionId"], "turnId": "turn-1", "toolName": "request_user_input", "questions": [{ "id": "q1", "question": "Which?", "selection": { "mode": "single" } }] });
+        let session = earlier.shared.session_of("t");
+        let _ = earlier.disconnect().await;
+        script(dir.path(), json!({ "pendingList": { "approvals": [approval], "userInputs": [question] } }));
+        let adapter = MuseAdapter::new(MuseAdapterConfig::fake(dir.path().to_path_buf(), FAKE_MUSE.into()));
+        assert_eq!(adapter.send_message(send("t", "m-3", dir.path())).await.unwrap_err(), MUSE_REQUESTS_OPEN);
+        let up: Vec<(String, String)> = adapter.shared.requests.lock().unwrap().cards.iter().map(|(card, request)| (card.clone(), request.thread_id().to_string())).collect();
+        assert!(up.len() == 2 && up.iter().all(|(_, thread)| thread == "t"), "{up:?}");
+        for (card, _) in &up {
+            let _ = adapter.answer_request(approve(&json!({ "id": card }))).await;
+        }
+        for method in ["approval/decide", "userInput/answer"] {
+            assert_eq!(frames(dir.path(), method)[0]["params"]["sessionId"].as_str(), session.as_deref(), "{method}");
+        }
         let _ = adapter.disconnect().await;
     }
 
