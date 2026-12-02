@@ -272,6 +272,20 @@ struct MspSessionTools {
     admitting: Mutex<HashSet<String>>,
     /// This host resumed the session with Sotto's servers rather than starting it (Node's `resumedWithTools`).
     resumed_with_tools: AtomicBool,
+    /// Whether the session's history is known to hold no compaction, so a failure one would explain reads it only once.
+    uncompacted: Mutex<Uncompacted>,
+}
+
+/// What this host knows of its session holding no compaction.
+#[derive(Debug, Default, PartialEq)]
+enum Uncompacted {
+    /// Nothing: no whole history was read since a compaction completed, if one did.
+    #[default]
+    Unknown,
+    /// A read is under way and no compaction has completed since it began.
+    Reading,
+    /// The whole history was read and held none.
+    Known,
 }
 
 /// One stage of one approval, as `admitting` keys it: Muse asks again under the same approval for each later stage, and
@@ -465,6 +479,8 @@ impl MspProcess {
                             tokio::spawn(move_to_copy(host, failed, gate, timeout_ms));
                             continue;
                         }
+                    } else if method == "item/completed" && is_compaction(&params["item"]) {
+                        *reader.tools.uncompacted.lock().unwrap() = Uncompacted::Unknown;
                     } else if method == "approval/resolved" {
                         let approval_id = params.get("approvalId").and_then(Value::as_str).unwrap_or("");
                         reader.tools.admitted.lock().unwrap().remove(approval_id);
@@ -815,8 +831,9 @@ impl MuseSharedState {
     }
 
     /// The part of Node's `toolsLostToCompaction` a failed turn shows by itself: Muse failed it for the session's servers,
-    /// on a host that resumed the session with them, and this run is not moving or has not moved the thread off that
-    /// session. `move_to_copy` reads whether the history holds a compaction. Names the thread and its session.
+    /// on a host that resumed the session with them and has not read that its history holds no compaction, and this run is
+    /// not moving or has not moved the thread off that session. `move_to_copy` reads whether the history holds one. Names
+    /// the thread and its session.
     fn tools_audit_failed(&self, params: &Value, tools: &MspSessionTools) -> Option<(String, String)> {
         if muse_turn_status(params.get("terminal").and_then(Value::as_str).unwrap_or("completed")) != "failed" {
             return None;
@@ -825,7 +842,7 @@ impl MuseSharedState {
         if error.get("kind").and_then(Value::as_str) != Some("configError") || !error.get("message").and_then(Value::as_str).is_some_and(|message| message.contains(MUSE_TOOL_AUDIT_FAILED)) {
             return None;
         }
-        if !tools.resumed_with_tools.load(Ordering::SeqCst) {
+        if !tools.resumed_with_tools.load(Ordering::SeqCst) || *tools.uncompacted.lock().unwrap() == Uncompacted::Known {
             return None;
         }
         let session_id = params.get("sessionId").and_then(Value::as_str)?;
@@ -1218,6 +1235,13 @@ fn muse_history_items(served: &Value) -> Option<&Vec<Value>> {
     history.get("items").and_then(Value::as_array).or_else(|| history.get("snapshot")?.get("state")?.get("items")?.as_array())
 }
 
+/// Node's `wholeHistory`: whether a read served the session's whole history, not a page of it.
+fn whole_history(served: &Value, items: &[Value]) -> bool {
+    let history = &served["history"];
+    let another_page = history["nextCursor"].as_str().is_some_and(|cursor| !cursor.is_empty());
+    !another_page && history["totalItemCount"].as_f64().is_none_or(|total| total <= items.len() as f64)
+}
+
 fn is_compaction(item: &Value) -> bool {
     item["kind"] == "compaction"
 }
@@ -1275,15 +1299,26 @@ impl Drop for MoveGate {
 /// turn says so and the thread stays where it was.
 ///
 /// Node finds the compaction in the history it keeps. This host keeps none, and a compaction can be older than this run,
-/// so the history is read here, only after such a failure. One with no compaction moves nothing. A read Muse
-/// refuses, or one that serves a page with no compaction on it, decides nothing: Node has no call for a further page to
-/// follow. Either way the turn says what any failed one does.
+/// so the history is read here, only after such a failure. One with no compaction moves nothing, and the
+/// host remembers it until a compaction completes. A read Muse refuses, or one that serves a page with no compaction on
+/// it, decides nothing and is not remembered: Node has no call for a further page to follow. Either way the turn says what
+/// any failed one does.
 async fn move_to_copy(host: Arc<MspProcess>, failed: Option<Value>, mut gate: MoveGate, timeout_ms: u64) {
+    *host.tools.uncompacted.lock().unwrap() = Uncompacted::Reading;
     let Ok(read) = read_history(&host, &gate.from, timeout_ms).await else {
         return;
     };
-    let compacted = muse_history_items(&read).is_some_and(|items| items.iter().any(is_compaction));
-    if !compacted || !gate.stands() {
+    let Some(items) = muse_history_items(&read) else {
+        return;
+    };
+    if !items.iter().any(is_compaction) {
+        let mut uncompacted = host.tools.uncompacted.lock().unwrap();
+        if *uncompacted == Uncompacted::Reading && whole_history(&read, items) {
+            *uncompacted = Uncompacted::Known;
+        }
+        return;
+    }
+    if !gate.stands() {
         return;
     }
     gate.say(&failed, MUSE_COPYING_CONVERSATION);
@@ -3231,6 +3266,21 @@ mod tests {
         }
     }
 
+    /// A further page's cursor, or a count of more items than were served, each say a history is not whole.
+    #[test]
+    fn a_history_is_whole_only_with_no_page_or_item_left() {
+        let items = [json!({ "kind": "userMessage" })];
+        for (history, whole) in [
+            (json!({}), true),
+            (json!({ "nextCursor": null, "totalItemCount": 1 }), true),
+            (json!({ "nextCursor": "" }), true),
+            (json!({ "nextCursor": "page-2" }), false),
+            (json!({ "nextCursor": null, "totalItemCount": 2 }), false),
+        ] {
+            assert_eq!(whole_history(&json!({ "history": history }), &items), whole, "{history}");
+        }
+    }
+
     /// A page of the history with no compaction on it decides nothing, so nothing moves and the next failure reads again.
     /// One that shows a compaction is enough.
     #[tokio::test]
@@ -3253,6 +3303,49 @@ mod tests {
             assert_eq!(adapter.shared.records.lock().unwrap()["t"].muse_session_id != before, moves);
             let _ = adapter.disconnect().await;
         }
+    }
+
+    /// A whole history with no compaction is read once on a host. A compaction that completes there since, even while the
+    /// history is being read, has the next failure read it again.
+    #[tokio::test]
+    async fn a_history_without_a_compaction_is_read_once_until_one_completes() {
+        let (dir, adapter, mut events, before) = left_by_an_earlier_run(false).await;
+        let reads = || frames(dir.path(), "session/read").len();
+        for (message, count) in [("m-2", 1), ("m-3", 1)] {
+            adapter.send_message(send("t", message, dir.path())).await.unwrap();
+            assert_eq!(failed_turn(&mut events).await, Some(json!(MUSE_TURN_FAILED)));
+            move_ended(&adapter).await;
+            assert_eq!(reads(), count, "{message}");
+        }
+        let host = adapter.thread_procs.lock().await["t"].clone();
+        adapter.compact("t".into()).await.unwrap();
+        assert_eq!(*host.tools.uncompacted.lock().unwrap(), Uncompacted::Unknown);
+        adapter.send_message(send("t", "m-4", dir.path())).await.unwrap();
+        assert!(failed_turn(&mut events).await.is_some());
+        move_ended(&adapter).await;
+        assert_eq!(reads(), 2);
+        assert_ne!(adapter.shared.records.lock().unwrap()["t"].muse_session_id, before, "the thread is on the copy");
+        let _ = adapter.disconnect().await;
+    }
+
+    /// A compaction that completes while a history without it is on its way leaves nothing known.
+    #[tokio::test]
+    async fn a_compaction_made_while_the_history_is_read_is_not_forgotten() {
+        let (dir, adapter, _events, before) = left_by_an_earlier_run(false).await;
+        script(dir.path(), json!({}));
+        adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
+        let host = adapter.thread_procs.lock().await["t"].clone();
+        for (compacted, known) in [(true, Uncompacted::Unknown), (false, Uncompacted::Known)] {
+            let reading = move_to_copy(host.clone(), None, MoveGate::begin(&adapter.shared, "t", &before), 10_000);
+            let compacting = async {
+                if compacted {
+                    *host.tools.uncompacted.lock().unwrap() = Uncompacted::Unknown;
+                }
+            };
+            tokio::join!(reading, compacting);
+            assert_eq!(*host.tools.uncompacted.lock().unwrap(), known);
+        }
+        let _ = adapter.disconnect().await;
     }
 
     /// Disconnecting, or forgetting the thread, while its history is being read ends the move and says nothing. Until then
