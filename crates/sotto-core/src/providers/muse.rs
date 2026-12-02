@@ -1124,16 +1124,15 @@ impl MspProcess {
     async fn reread_approvals(&self, thread_id: &str, session_id: &str, timeout_ms: u64) -> Result<(), MspRejection> {
         let read = ApprovalRead::begin(&self.shared, thread_id);
         let listed = self.request("approval/listPending", json!({ "sessionId": session_id }), timeout_ms).await?;
-        if !listed.is_object() {
-            return Err(MspRejection::plain("Muse did not list its open requests."));
-        }
+        // One with no list of approvals, or an approval that names no ID, says nothing of the cards that are up.
+        let unlisted = || MspRejection::plain("Muse did not list its open requests.");
+        let approvals = listed["approvals"].as_array().ok_or_else(unlisted)?;
+        let held: HashSet<&str> = approvals.iter().map(|approval| approval["approvalId"].as_str().filter(|id| !id.is_empty())).collect::<Option<_>>().ok_or_else(unlisted)?;
         if self.over() {
             return Err(MspRejection::plain("Muse stopped before its open requests could be shown."));
         }
-        let approvals = listed.get("approvals").and_then(Value::as_array).cloned().unwrap_or_default();
-        let held: HashSet<&str> = approvals.iter().filter_map(|approval| approval.get("approvalId").and_then(Value::as_str)).collect();
         self.shared.end_approvals(thread_id, |requests, up| !held.contains(up) && requests.unchanged(thread_id, up, read.since));
-        for approval in &approvals {
+        for approval in approvals {
             self.shared.show_approval(approval, self, Some(read.since));
         }
         Ok(())
@@ -2848,6 +2847,33 @@ mod tests {
         adapter.disconnect().await.unwrap();
         adapter.send_message(send("t", "m-6", dir.path())).await.unwrap();
         assert_eq!(counts().0, 4, "with nothing held or up it is read all the same");
+        let _ = adapter.disconnect().await;
+    }
+
+    /// A list with no approvals in it, or one that cannot be read, is a failed read and never an empty list: no card goes, and
+    /// neither a press on a card that may have an answer nor a send that opens the session goes on.
+    #[tokio::test]
+    async fn a_list_that_cannot_be_read_takes_no_card_down() {
+        let (dir, adapter) = fake(json!({}));
+        let (tx, mut events) = mpsc::unbounded_channel();
+        *adapter.shared.events_tx.lock().unwrap() = Some(tx);
+        adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+        act(dir.path(), &adapter, "t", json!({ "type": "permission", "text": "make deploy" })).await;
+        let card = next_card(&mut events).await.unwrap();
+        adapter.shared.set_answer(card["id"].as_str().unwrap(), ApprovalAnswer::Unknown);
+        let lists = [json!({}), json!({ "approvals": null }), json!({ "approvals": {} }), json!({ "approvals": [{}] }), json!(null)];
+        for list in &lists {
+            script(dir.path(), json!({ "pendingList": list }));
+            assert_eq!(adapter.answer_request(deny(&card)).await.unwrap_err(), MUSE_REQUESTS_UNREAD, "{list}");
+            assert_eq!(stands(&adapter, &card), Some(ApprovalAnswer::Unknown), "{list}");
+        }
+        adapter.disconnect().await.unwrap();
+        for list in &lists {
+            script(dir.path(), json!({ "pendingList": list }));
+            assert_eq!(adapter.send_message(send("t", "m-2", dir.path())).await.unwrap_err(), MUSE_REQUESTS_UNREAD, "{list}");
+            assert!(stands(&adapter, &card).is_some(), "{list}");
+        }
+        assert!(choices(dir.path()).is_empty() && frames(dir.path(), "turn/start").len() == 1);
         let _ = adapter.disconnect().await;
     }
 
