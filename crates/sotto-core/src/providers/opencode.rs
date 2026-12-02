@@ -45,6 +45,8 @@ const STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long a thread's event stream may say nothing before its server is taken as gone: OpenCode writes a heartbeat every
 /// 15 seconds (Node's `STREAM_SILENCE_MS`).
 const STREAM_SILENCE: Duration = Duration::from_secs(45);
+/// The most background work one thread's server is tracked for, as Node's `MAX_BACKGROUND_WORK`.
+const MAX_BACKGROUND_WORK: usize = 64;
 /// What a turn whose server stopped under it says, as Node's `SERVER_LOST`.
 const SERVER_LOST: &str = "OpenCode stopped before this reply finished, so it may be cut short. Send a message to carry on.";
 /// How long OpenCode may take to connect one of Sotto's tool servers, from its add to its listing as connected: it may
@@ -181,9 +183,6 @@ impl PendingOpenCodeRequest {
     }
 }
 
-/// The most background work one thread's server is tracked for, as Node's `MAX_BACKGROUND_WORK`.
-const MAX_BACKGROUND_WORK: usize = 64;
-
 /// One thread's background work on its own server, as OpenCode 2.3.0 reports it (Node's `OpenCodeBackgroundWork`,
 /// #2635). A subagent's `task` call, or a shell call moved to the background, succeeds at once with `status: running`
 /// in its metadata, naming the child session (`sessionID`) or the shell (`shellID`); the child's own run ending, or
@@ -192,10 +191,18 @@ const MAX_BACKGROUND_WORK: usize = 64;
 /// server starts with none.
 #[derive(Default)]
 struct BackgroundWork {
-    /// By what ends it, `session:<child session>` or `shell:<shell ID>`: whether it has ended and is being reported.
-    work: HashMap<String, bool>,
+    /// By what ends it, `session:<child session>` or `shell:<shell ID>`.
+    work: HashMap<String, Work>,
     /// Endings that came before their call's success, as a quick shell's can: that call left nothing running.
     ended_early: VecDeque<String>,
+}
+
+/// Where one piece of background work is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Work {
+    Running,
+    /// Ended, and OpenCode is waking the thread's session to report it.
+    Reporting,
 }
 
 impl BackgroundWork {
@@ -223,14 +230,14 @@ impl BackgroundWork {
             self.ended_early.remove(early);
             return false;
         }
-        self.work.insert(key, false);
+        self.work.insert(key, Work::Running);
         true
     }
 
     /// A child session's run, or a shell, ended.
     fn ended(&mut self, key: String) {
         match self.work.get_mut(&key) {
-            Some(reporting) => *reporting = true,
+            Some(work) => *work = Work::Reporting,
             None => {
                 self.ended_early.push_back(key);
                 if self.ended_early.len() > MAX_BACKGROUND_WORK {
@@ -242,7 +249,7 @@ impl BackgroundWork {
 
     /// The thread's session finished a run: what it was woken to report has been reported.
     fn reported(&mut self) {
-        self.work.retain(|_, reporting| !*reporting);
+        self.work.retain(|_, work| *work == Work::Running);
     }
 }
 
@@ -462,6 +469,8 @@ impl OpenCodeServerHandle {
         }
         if let Some(mut child) = self.child.lock().unwrap().take() {
             let _ = child.start_kill();
+            // Dropped unwaited, the killed child is reaped by tokio in the background, as it reaps any child dropped
+            // that way; it was started with `kill_on_drop` besides.
         }
     }
 
@@ -2812,8 +2821,9 @@ mod tests {
     async fn a_threads_server_stays_while_its_background_work_runs() {
         let fake = Fake::new(json!({ "migrationMs": 1 }));
         let mut config = fake.config();
-        config.session_idle = Duration::from_millis(300);
-        config.reaper_sweep = Duration::from_millis(50);
+        // Any server not busy is idle at once, and the sweep runs only when the test calls it.
+        config.session_idle = Duration::ZERO;
+        config.reaper_sweep = Duration::from_secs(3_600);
         let adapter = OpenCodeAdapter::new(config);
         let (events, _received) = mpsc::unbounded_channel();
         adapter.connect(events).await.unwrap();
@@ -2826,7 +2836,7 @@ mod tests {
         eventually(|| !adapter.shared.active_turns.lock().unwrap().contains_key("a"), "the turn ended").await;
         let port = port_of(&adapter, "a").unwrap();
 
-        tokio::time::sleep(Duration::from_millis(700)).await;
+        adapter.shared.sweep().await;
         assert_eq!(port_of(&adapter, "a"), Some(port), "the idle sweep keeps a server with work running on it");
         adapter.client_updated().await.unwrap();
         assert_eq!(port_of(&adapter, "a"), Some(port), "an update keeps an outdated server with work running on it");
@@ -2834,7 +2844,7 @@ mod tests {
         fake.drive_taken(&session, json!({ "type": "background-end" })).await;
         let left = || adapter.shared.background.lock().unwrap().get("a").map(|work| work.work.len());
         eventually(|| left() == Some(1), "the subagent's end was reported").await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        adapter.shared.sweep().await;
         assert_eq!(port_of(&adapter, "a"), Some(port), "the shell still runs");
 
         fake.drive_taken(&session, json!({ "type": "background-end" })).await;
@@ -2844,8 +2854,8 @@ mod tests {
     }
 
     /// A thread's server that ends mid-turn, with a permission waiting and a reply streaming, ends that turn as interrupted
-    /// with Node's words, withdraws the permission and lets the reply go as soon as its event stream closes, so the thread is idle and its next server, started
-    /// for a model change, is retired at once by an update.
+    /// with Node's words, withdraws the permission and lets the reply go as soon as its event stream closes, so the
+    /// thread is idle and its next server, started for a model change, is retired at once by an update.
     #[tokio::test]
     async fn a_server_lost_mid_turn_ends_its_turn_and_requests() {
         let fake = Fake::new(json!({ "migrationMs": 1 }));
