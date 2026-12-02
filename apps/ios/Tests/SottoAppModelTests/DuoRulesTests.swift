@@ -67,13 +67,27 @@ import SwiftUI
         XCTAssertFalse(DuoWords.names("Anything", title: ""))
     }
 
-    func testABareTableValueKeepsItsColumnsName() {
-        XCTAssertFalse(DuoWords.namesItself("No"))
-        XCTAssertFalse(DuoWords.namesItself(" yes "))
-        XCTAssertFalse(DuoWords.namesItself("42"))
-        XCTAssertFalse(DuoWords.namesItself("✓"))
-        XCTAssertTrue(DuoWords.namesItself("Terminal mode"))
-        XCTAssertTrue(DuoWords.namesItself("Not fixed"))
+    func testAFoldedTableCardsQuietLineTakesWholeColumnsThatFitNamed() {
+        let header = ["Surface", "Nov 25 Baseline", "Remaining (once PR #2960 lands)", "Progress"]
+        let rows = [
+            ["Remote commands", "53 of 67 missing", "0 missing", "100%"],
+            ["Remote operations", "39 missing (+ 2 unseen)", "12 missing (+ 2 unseen)", "69%"],
+        ]
+        // One line holds 45 characters of "Name: value".
+        let fits = { (column: Int, row: Int) in header[column].count + 2 + rows[row][column].count <= 45 }
+        XCTAssertEqual(DuoWords.quietColumns(header: header, rows: rows, fits: fits), [1],
+                       "the baseline fits named in every row; one remaining value doesn't, so its whole column goes full width")
+        XCTAssertEqual(DuoWords.quietColumns(header: header, rows: rows, fits: { _, _ in true }), [1, 2], "never the first or last column")
+        XCTAssertEqual(DuoWords.quietColumns(header: ["Step", "After"], rows: [["Open", "0.3 s"]], fits: { _, _ in true }), [],
+                       "two columns have no middle")
+        XCTAssertEqual(DuoWords.quietColumns(header: ["A", "B", "C", "D"], rows: [["a", "", "c", "d"], ["a", "", "two\nlines", "d"]],
+                                             fits: { _, _ in true }), [],
+                       "an empty column and a column with a line break both stay off the quiet line")
+        XCTAssertEqual(DuoWords.quietColumns(header: ["A", "B", "C"], rows: [["a", "", "c"], ["a", "b", "c"]], fits: { _, _ in true }), [1],
+                       "an empty cell doesn't keep its column off; three columns have one middle")
+        XCTAssertEqual(DuoWords.quietColumns(header: ["A", "B", "C", "D", "E"], rows: [["a", "b", "c", "d", "e"]],
+                                             fits: { column, _ in column != 2 }), [1, 3],
+                       "five columns: each middle column is judged on its own, the last never")
     }
 
     func testTheWorkingLineGoesOnlyOnTheDuo() {

@@ -139,3 +139,7 @@ Each surface is checked at 1600×1000, 1280×800 and 820×560, in light and dark
 ## Amendment: a team link is not a paired client (November 3, 2026)
 
 [ADR-0186](0186-a-team-link-joins-two-owners-computers-over-a-closed-list.md) admits another owner's computer by a code on a listener of its own. Its token never opens a host session, and this record's client kinds do not cover it.
+
+## Amendment: composer and pane header wording while reconnecting (December 1, 2026)
+
+When a dropped host keeps its threads on the Threads page reading Reconnecting, the composer keeps the draft and says "Reconnecting to its host. Your draft stays here.", and the thread pane's header tag reads "Reconnecting" rather than "<Provider> disconnected". "Its host is restarting after an update. Your draft stays here." (ADR-0040) is shown only when the desktop asked the host to restart for an update.

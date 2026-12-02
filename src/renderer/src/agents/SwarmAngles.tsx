@@ -15,8 +15,8 @@ type AngleState = NonNullable<Swarm['state']>
 
 /**
  * Each swarm lead's angles, in angle order, from the snapshot alone (ADR-0162; Owl `worker-swarms`). An angle goes under
- * its lead only where the sidebar lists it there (`listedAs`, the organization's answer): one still open under a settled
- * lead has a row of its own instead, and is never listed twice. A lead whose angles have no threads yet, as while they
+ * its lead where the sidebar lists it there (`listedAs`, the organization's answer), including when the lead is settled so
+ * settled swarm angles never leak into top-level Open or Recent. A lead whose angles have no threads yet, as while they
  * wait their turn, has an empty list, so its row still says how the swarm stands. Reads the list once, in place.
  */
 export function swarmAnglesByLead(threads: readonly AgentThread[], listedAs: ReadonlyMap<string, string> | undefined): ReadonlyMap<string, readonly AgentThread[]> {

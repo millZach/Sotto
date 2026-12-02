@@ -12,6 +12,7 @@ import { ClientFold, FOLDED_PUSHES } from '../referee/fold'
 import { drive, nativeSession, type RefereeProvider } from '../referee/providers'
 import { CLIENTS, PROFILES, THREAD, type ClientName } from '../referee/scenario'
 import { expectNodeReadsRustRecord } from './rustHostNodeStores'
+import { expectNextTurnFollows, expectStartedNarrows, expectUnstartedTakesMode, type PermissionThread } from './rustHostPermissionChange'
 import { openSocket, pairClient, startHost, type Socket } from '../referee/wire'
 
 const RUN_RUST_HOST = process.env.SOTTO_TEST_RUST_HOST === '1'
@@ -204,8 +205,19 @@ describe.skipIf(!RUN_RUST_HOST)('Rust sotto-host Phase 3.4a all remaining provid
 
         const threadOf = (c: TestClient) =>
           (((c.fold.held.shell?.host as { threads?: Record<string, unknown>[] } | undefined)?.threads) ?? [])
-            .find(t => t.id === THREAD) as { status?: string; requests?: { id: string; kind: string }[] } | undefined
+            .find(t => t.id === THREAD) as { status?: string; runtimeMode?: string; requests?: { id: string; kind: string }[] } | undefined
         const messagesText = (c: TestClient) => JSON.stringify(c.fold.held.details[THREAD]?.messages ?? [])
+
+        const permission: PermissionThread = {
+          provider,
+          dataDir,
+          ask: async (name, runtimeMode) => {
+            const answer = await sendReq(clients.find(c => c.name === name)!, { op: 'command', command: { type: 'configure-thread', threadId: THREAD, runtimeMode } })
+            return (answer.result as { error?: unknown } | undefined)?.error
+          },
+          shown: runtimeMode => waitFor(clients, () => clients.every(c => threadOf(c)?.runtimeMode === runtimeMode), `every client shows ${runtimeMode}`),
+        }
+        await expectUnstartedTakesMode(permission)
 
         // 1. Send prompt one + completion.
         expect((await sendReq(desktop, {
@@ -218,6 +230,7 @@ describe.skipIf(!RUN_RUST_HOST)('Rust sotto-host Phase 3.4a all remaining provid
         }
         await driveProvider(dataDir, provider, { type: 'complete', text: 'Reply one' })
         await waitFor(clients, () => clients.every(c => threadOf(c)?.status === 'idle' && messagesText(c).includes('Reply one')), 'reply one completed')
+        await expectStartedNarrows(permission)
 
         // 2. Question raised + answered.
         expect((await sendReq(iphone, {
@@ -225,6 +238,7 @@ describe.skipIf(!RUN_RUST_HOST)('Rust sotto-host Phase 3.4a all remaining provid
           command: { type: 'manual-send', threadId: THREAD, text: 'Prompt two' },
         })).ok).toBe(true)
         await waitFor(clients, () => clients.every(c => threadOf(c)?.status === 'running'), 'turn two running')
+        await expectNextTurnFollows(permission)
         await driveProvider(dataDir, provider, { type: 'question', text: 'Which colour?' })
         await waitFor(clients, () => clients.every(c => (threadOf(c)?.requests?.length ?? 0) === 1), 'question visible')
         const qId = threadOf(iphone)!.requests![0]!.id

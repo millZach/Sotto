@@ -98,7 +98,7 @@ it('lists a swarm lead’s angles under its row only with worker swarms on, neve
   expect(command).toHaveBeenCalledWith({ type: 'interrupt', threadId: 'angle-privacy' })
 })
 
-it('lists an angle still open under a settled lead once, on a row of its own', () => {
+it('keeps an angle still open under a settled lead folded under that lead rather than promoting it to Open (#1726)', () => {
   owl.swarms = true
   const state = swarmState()
   const settledAt = '2026-10-29T12:00:00.000Z'
@@ -106,8 +106,9 @@ it('lists an angle still open under a settled lead once, on a row of its own', (
   mount({ ...state, host: { ...state.host, threads } })
   fireEvent.click(screen.getByRole('button', { name: /^Settled/ }))
   for (const toggle of screen.getAllByRole('button', { expanded: false, name: /^workshop \d+ threads?$/ })) fireEvent.click(toggle)
-  expect(screen.getAllByRole('button', { name: 'Privacy' })).toHaveLength(1)
-  expect(screen.getByRole('button', { name: 'Privacy' })).toHaveClass('thread-nav__item')
+  // Privacy is not promoted to a top-level thread row; it remains inside Angles of Visual gate flake.
+  expect(screen.queryByRole('button', { name: 'Privacy' })).toBeNull()
   fireEvent.click(screen.getByRole('button', { name: 'Angles of Visual gate flake' }))
-  expect(within(screen.getByRole('group', { name: 'Angles of Visual gate flake' })).getAllByRole('listitem').map(item => item.textContent)).toEqual(['CostAnswered'])
+  expect(within(screen.getByRole('group', { name: 'Angles of Visual gate flake' })).getAllByRole('button', { name: /^(Cost|Privacy|Operations)$/u }).map(button => button.textContent))
+    .toEqual(['CostAnswered', 'PrivacyWorking', 'OperationsNeeds your answer'])
 })

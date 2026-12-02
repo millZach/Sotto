@@ -71,6 +71,7 @@ import type { HostBrowserTools } from './browser/hostBrowserTools'
 import { HOST_BROWSER_FRAME_MAX, type HostBrowserFrame } from '../shared/hostBrowser'
 import type { BrowserEvent } from '../shared/browser'
 import type { PhoneSends } from './phoneSends'
+import type { SocketDisconnectEvent } from './socketDisconnects'
 
 /** Watcher's box on a phone (October 31, 2026): each of its operations and the change it asks of the phone service. */
 const COMPOSER_OPS = { 'watcher-phone-open': 'open', 'watcher-phone-new': 'new', 'watcher-phone-stop-turn': 'stop-turn',
@@ -277,6 +278,8 @@ export interface SocketServerOptions {
   observationKey?: string
   /** Notes what each phone is sent (`phone-send-diagnostics.jsonl`, #2755); set only while its diagnostics switch is on. */
   phoneSends?: PhoneSends | undefined
+  /** Notes why each WebSocket closed (`socket-disconnect-diagnostics.jsonl`), privacy-safe stable reason codes only. */
+  onDisconnect?: ((event: SocketDisconnectEvent) => void) | undefined
   /**
    * Set on a listener whose pairing store sits beside the phones' over one service, as the local apps' does (ADR-0180).
    * Whether a client it never paired may still give Watcher instructions is then left to the listener that paired it.
@@ -1072,7 +1075,7 @@ export async function startSocketServer(options: SocketServerOptions) {
     peer.frames.send('event' in value ? { v: 1, event: 'error', ...(thread ? { threadId: value.threadId } : {}), error } : { v: 1, id: value.id, ok: false, error })
     return false
   }
-  const push = (peer: Peer, value: HostPush): boolean => { if (!authenticated(peer)) { peer.frames.close(); return false } return deliver(peer, value, value.event === 'detail' || value.event === 'detail-delta' ? 'thread' : 'list') }
+  const push = (peer: Peer, value: HostPush): boolean => { if (!authenticated(peer)) { peer.frames.close('unauthenticated'); return false } return deliver(peer, value, value.event === 'detail' || value.event === 'detail-delta' ? 'thread' : 'list') }
   const events = (peer: Peer, afterSeq: number, threadId?: string) => {
     const all = service.events(afterSeq, threadId, HOST_EVENT_PAGE_SIZE + 1), page = all.slice(0, HOST_EVENT_PAGE_SIZE)
     const shown = page.filter(row => !hiddenThread(peer, row.threadId) && (peer.messageAliases || row.event.kind !== 'message-aliased'))
@@ -1222,7 +1225,7 @@ export async function startSocketServer(options: SocketServerOptions) {
   // wait on their own (`holdFor` below); responses are never held.
   const owedShell = new WeakSet<Peer>()
   const sendShell = (peer: Peer, read?: () => AgentState): void => {
-    if (!authenticated(peer)) { peer.frames.close(); return }
+    if (!authenticated(peer)) { peer.frames.close('unauthenticated'); return }
     if (peer.frames.backlogged) {
       if (owedShell.has(peer)) return
       owedShell.add(peer)
@@ -1302,7 +1305,7 @@ export async function startSocketServer(options: SocketServerOptions) {
   const shellPublisher = coalesceAgentStatePublishes(() => {
     const read = sharedRead()
     for (const peer of peers) {
-      if (!authenticated(peer)) { peer.frames.close(); continue }
+      if (!authenticated(peer)) { peer.frames.close('unauthenticated'); continue }
       if (peer.ready) sendShell(peer, read)
     }
   })
@@ -2722,7 +2725,7 @@ export async function startSocketServer(options: SocketServerOptions) {
   }
   const onMessage = (peer: Peer, text: string): void => {
     let raw: unknown
-    try { raw = JSON.parse(text) } catch { peer.frames.close(); return }
+    try { raw = JSON.parse(text) } catch { peer.frames.close('json-parse-failed'); return }
     const now = Date.now()
     // The message budget is spent before the request is checked against the protocol, so a client sending more than its
     // budget is closed without the host checking what it sent (#2273). An unreadable request still spends it, so a client
@@ -2730,15 +2733,15 @@ export async function startSocketServer(options: SocketServerOptions) {
     // checked before it spends anything.
     const spendMessage = (): boolean => {
       if (now - peer.window > 1000) { peer.window = now; peer.count = 0 }
-      if (++peer.count > MESSAGES_PER_SECOND) { peer.frames.close(); return false }
+      if (++peer.count > MESSAGES_PER_SECOND) { peer.frames.close('rate-limit'); return false }
       return true
     }
     const eventPage = text.length <= EVENT_PAGE_REQUEST_MAX && typeof raw === 'object' && raw !== null && (raw as { op?: unknown }).op === 'events'
     if (!eventPage && !spendMessage()) return
-    if (peer.inFlight >= 32) { peer.frames.close(); return }
+    if (peer.inFlight >= 32) { peer.frames.close('in-flight-limit'); return }
     const parsed = hostRequestSchema.safeParse(raw)
     const envelope = parsed.success ? parsed.data : hostRequestEnvelopeSchema.safeParse(raw).data
-    if (!envelope) { peer.frames.close(); return }
+    if (!envelope) { peer.frames.close('invalid-envelope'); return }
     let wait = 0
     if (eventPage && parsed.success) {
       if (now >= peer.pageWindow + 1000) { peer.pageWindow = now; peer.pages = 0 }
@@ -2749,7 +2752,7 @@ export async function startSocketServer(options: SocketServerOptions) {
     // sending an operation or field this one does not know, is refused by its id rather than by closing
     // the socket: the client can then say what happened instead of reconnecting into the same refusal.
     if (!parsed.success) {
-      if (envelope.session !== peer.session || !authenticated(peer)) { peer.frames.close(); return }
+      if (envelope.session !== peer.session || !authenticated(peer)) { peer.frames.close(envelope.session !== peer.session ? 'session-mismatch' : 'unauthenticated'); return }
       peer.frames.send({ v: 1, id: envelope.id, ok: false, error: { code: 'invalid_request', message: errors.invalid_request } }); return
     }
     const request = parsed.data
@@ -2786,7 +2789,7 @@ export async function startSocketServer(options: SocketServerOptions) {
       const answeredPage = carried?.state.watcher?.observedAt ?? (request.op.startsWith('watcher-phone-') && 'result' in response ? pageTimeOf(response.result) : undefined)
       if (answeredPage !== undefined) peer.pageNewest = laterTime(peer.pageNewest, answeredPage)
       // A revocation while an operation was pending also denies its response.
-      if (!authenticated(peer)) { peer.frames.send({ v: 1, id: request.id, ok: false, error: { code: 'unauthenticated', message: errors.unauthenticated } }); peer.frames.close() }
+      if (!authenticated(peer)) { peer.frames.send({ v: 1, id: request.id, ok: false, error: { code: 'unauthenticated', message: errors.unauthenticated } }); peer.frames.close('unauthenticated') }
       else if (deliver(peer, response, request.op === 'detail' ? 'thread' : request.op === 'activity-body' ? 'body' : request.op === 'preview' || request.op === 'thread-media' || request.op === 'thread-media-part' || request.op === 'plugin-meshy-model-bytes' || request.op === 'plugin-elevenlabs-sound-bytes' || request.op === 'attachment-content' || request.op === 'attachment-file' ? 'preview' : TOOL_READS.has(request.op) ? 'tool' : 'list', request.op)) {
         if (carried) recordCatalog(peer, carried)
         seeded?.commit()
@@ -2834,7 +2837,7 @@ export async function startSocketServer(options: SocketServerOptions) {
   }
   /** Revoking a client here closes its sockets at once, then tells the host. */
   const revoked = (clientId: string): void => {
-    for (const peer of peers) if (!authenticated(peer)) peer.frames.close()
+    for (const peer of peers) if (!authenticated(peer)) peer.frames.close('unauthenticated')
     options.onRevoked?.(clientId)
   }
   const server = createServer((request, response) => {
@@ -2938,7 +2941,13 @@ export async function startSocketServer(options: SocketServerOptions) {
     const peer: Peer = { unknownProviders: providersUnknownTo(undefined), hostUpdate: false, delegationViews: false, coordinationViews: false, retiredTerminals: false, gone: new AbortController(), usageHistory: false, usageMuseOpenCode: false, usageAntigravity: false, watcherPhone: false, watcherPhoneStop: false, watcherPhoneManage: false, watcherPhoneSteer: false, watcherPhoneMachines: false, watcherPhoneMachinesRead: false, watcherPhoneComposer: false, watcherPhoneParts: false, watcherPhoneReceiptDeltas: false, watcherReads: false, desktop: isDesktop(clientId), frames, client: identity(clientId), session, observed: new Set(), shown: true, held: new Map(), readHeld: false, readAhead: new Map(), opening: new Set(), sentAhead: new WeakSet<AgentThreadDetail>(), inFlight: 0, window: Date.now(), count: 0, pageWindow: 0, pages: 0, preview: false, ready: false, afterSeq: Number.MAX_SAFE_INTEGER, selectedThreadId: null, selectedProjectId: null, editingThreadId: null, messageAliases: false, deltas: false, clientUpdates: false, clientUpdateNotListed: false, activitySummaries: false, activityBodies: false, catalogRevisions: false, catalogSent: null, shellSent: null, answerReceipts: false, answerWatches: new Map(), threadRecords: undefined }
     peers.add(peer)
     frames.startHeartbeat()
-    frames.onClose(() => { options.phoneSends?.ended(peer); peer.gone.abort(); peer.answerWatches.clear(); endWatches(peer); peers.delete(peer); followRunsElsewhere(); writingHeld.delete(peer); if (peer.delegationRelay) options.delegationRelay?.desktopGone(peer.delegationRelay); if (peer.tellWatcher) options.tellWatcher?.desktopGone(peer.tellWatcher); if (peer.delegationRemote) options.delegationRemote?.desktopGone(peer.delegationRemote); if (peer.coordinationRelay) options.coordinationRelay?.desktopGone(peer.coordinationRelay); if (!connected(peer.client.clientId)) uploads.leave(peer.client.clientId); if (!closing) { track(observe().catch(() => undefined)); options.onPeersChanged?.() } })
+    frames.onClose(() => {
+      const info = frames.lastClose
+      const inFlight = peer.inFlight, count = peer.count
+      options.phoneSends?.ended(peer); peer.gone.abort(); peer.answerWatches.clear(); endWatches(peer); peers.delete(peer); followRunsElsewhere(); writingHeld.delete(peer); if (peer.delegationRelay) options.delegationRelay?.desktopGone(peer.delegationRelay); if (peer.tellWatcher) options.tellWatcher?.desktopGone(peer.tellWatcher); if (peer.delegationRemote) options.delegationRemote?.desktopGone(peer.delegationRemote); if (peer.coordinationRelay) options.coordinationRelay?.desktopGone(peer.coordinationRelay); if (!connected(peer.client.clientId)) uploads.leave(peer.client.clientId)
+      if (info) { try { options.onDisconnect?.({ side: 'host', route: tailnet ? 'tailnet' : 'loopback', peerKind: isPhonePeer(peer) ? 'phone' : 'desktop', inFlight, count, ...info }) } catch { /* A listener's failure is its own. */ } }
+      if (!closing) { track(observe().catch(() => undefined)); options.onPeersChanged?.() }
+    })
     frames.feed(head)
     options.onPeersChanged?.()
   }
@@ -2968,7 +2977,7 @@ export async function startSocketServer(options: SocketServerOptions) {
     ? service.watcherPhone?.useAdmission(clientId => options.ownClientsOnly && !pairing.isPaired(clientId) ? undefined : pairing.isPaired(clientId) && admits(clientId))
     : undefined
   /** Closes every socket whose session ended, and every phone's while phones are not admitted. */
-  const dropRefused = (): void => { for (const peer of peers) if (!authenticated(peer) || !admits(peer.client.clientId)) peer.frames.close() }
+  const dropRefused = (): void => { for (const peer of peers) if (!authenticated(peer)) peer.frames.close('unauthenticated'); else if (!admits(peer.client.clientId)) peer.frames.close('refused') }
   const expiry = setInterval(dropRefused, 1000)
   expiry.unref()
   const stopServing = (): void => {
@@ -2984,7 +2993,7 @@ export async function startSocketServer(options: SocketServerOptions) {
     // A closing peer no longer clears its threads from this listener's observations, so they are cleared here, or the
     // host would keep them loaded and shown with nobody watching (ADR-0046).
     const observing = [...peers].some(peer => peer.observed.size > 0)
-    for (const peer of peers) peer.frames.close()
+    for (const peer of peers) peer.frames.close('server-stop')
     server.closeAllConnections()
     if (observing) track(service.command({ type: 'observe-threads', threadIds: [] }, { clientId: observationKey, user: '', transport: 'socket' }).catch(() => undefined))
   }

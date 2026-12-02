@@ -1084,19 +1084,8 @@ export async function createDesktopEngine(options: DesktopEngineOptions, shellBr
     if (delta) shellBridge.onFilesBindingsDelta(delta)
   }
   const pushHostedBindings = (): void => {
-    const localId = agentControl.hostId()
-    const remoteThreadIds: string[] = []
-    for (const thread of hostRouter.view().host.threads) {
-      const parsed = parseHostEntityKey(thread.id)
-      if (parsed && parsed.hostId !== localId) remoteThreadIds.push(thread.id)
-    }
-    const terminalHostPairs: (readonly [string, import('../hosts/sshTerminal').SshTerminalHost])[] = []
-    for (const host of desktopHosts.get().hosts) {
-      if (!host.hostId) continue
-      const terminalHost = desktopHosts.terminalHost(host.hostId)
-      if (terminalHost) terminalHostPairs.push([host.hostId, terminalHost])
-    }
-    const delta = filesBindingsTracker.syncHosted(remoteThreadIds, id => hostRouter.hostedThreadFolders(id), terminalHostPairs)
+    const folders = hostRouter.allHostedThreadFolders()
+    const delta = filesBindingsTracker.syncHosted([...folders.keys()], id => folders.get(id), desktopHosts.terminalHosts())
     if (delta) shellBridge.onFilesBindingsDelta(delta)
   }
   pushLocalBindings()

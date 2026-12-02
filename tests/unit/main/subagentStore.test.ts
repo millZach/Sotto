@@ -3,7 +3,7 @@ import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { SubagentStore } from '../../../src/main/agents/subagentStore'
+import { SubagentStore, subagentActivityClassification } from '../../../src/main/agents/subagentStore'
 import type { AgentActivity, ObservedAgent } from '../../../src/shared/agentActivity'
 import { subagentAssignmentsPageSchema, subagentChangeSchema, subagentPageSchema } from '../../../src/shared/subagents'
 
@@ -234,6 +234,14 @@ describe('retained subagent roster', () => {
     expect(store.work).toEqual({ indexedReads: 0, rowWrites: 0, assignmentWrites: 0, classificationWrites: 0, pageRowsRead: 0 })
     expect(store.activity('thread', original.id, 'epoch')).toEqual({
       id: original.id, turnId: 'turn', sequence: 0, kind: 'subagent', status: 'completed', title: 'Subagent', parentId: 'parent',
+      agents: [{ id: 'agent', assignmentId: 'first', status: 'running' }],
+    })
+    // Placement and timing metadata are structural (word-free) and survive classification (ADR-0016).
+    expect(subagentActivityClassification({
+      ...original, afterMessageId: 'msg-1', startedAt: at(0), completedAt: at(5), timingSource: 'observed', durationMs: 5_000,
+    })).toEqual({
+      id: original.id, turnId: 'turn', sequence: 0, kind: 'subagent', status: 'completed', title: 'Subagent',
+      afterMessageId: 'msg-1', parentId: 'parent', startedAt: at(0), completedAt: at(5), timingSource: 'observed', durationMs: 5_000,
       agents: [{ id: 'agent', assignmentId: 'first', status: 'running' }],
     })
     expect(store.work.indexedReads).toBe(2)

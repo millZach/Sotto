@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto'
 import type { Duplex } from 'node:stream'
 import { constants as zlib, deflateRaw, deflateRawSync, inflateRawSync } from 'node:zlib'
 import { HOST_MAX_FRAME_BYTES } from '../shared/hostProtocol'
+import type { SocketCloseInfo, SocketCloseReason } from './socketDisconnects'
 
 /**
  * RFC 7692 `permessage-deflate` with neither side keeping a compression context between messages, so a connection
@@ -88,8 +89,10 @@ export class SocketFrames {
   private awaitingPong: Buffer | undefined
   private silentRounds = 0
   private wroteSincePing = false
-  private lastProgress = Date.now()
+  private readonly openedAt = Date.now()
+  private lastProgress = this.openedAt
   private clientLiveness = false
+  private closeInfo: SocketCloseInfo | undefined
   /**
    * Text messages from one still being compressed off the loop on, in the order they were sent, so the wire keeps that
    * order: one being compressed, one compressed and waiting behind an earlier one, and a plain one queued behind a
@@ -100,15 +103,20 @@ export class SocketFrames {
   private queuedBytes = 0
   private readonly flushedListeners = new Set<() => void>()
   get isClosed(): boolean { return this.ended }
+  /** Framing-layer facts captured when this socket closed, or undefined while open. */
+  get lastClose(): SocketCloseInfo | undefined { return this.closeInfo }
   /** Whether this connection negotiated `permessage-deflate`. */
   readonly deflate: boolean
   private readonly closedListeners = new Set<() => void>()
   constructor(private readonly stream: Duplex, private readonly client: boolean, private readonly message: (text: string) => void, options: { deflate?: boolean } = {}) {
     this.deflate = options.deflate === true
     stream.on('data', (data: Buffer) => this.receive(data))
-    stream.on('error', () => this.close())
-    stream.on('close', () => this.closed())
-    stream.on('end', () => this.close())
+    stream.on('error', (error: unknown) => {
+      const code = error !== null && typeof error === 'object' && 'code' in error && typeof error.code === 'string' ? error.code : undefined
+      this.close('stream-error', undefined, code)
+    })
+    stream.on('close', () => this.closed('stream-close'))
+    stream.on('end', () => this.close('stream-end'))
   }
   /** Only peers opting in through hello take responsibility for their own pings. */
   setClientLiveness(enabled: boolean): void { this.clientLiveness = enabled; this.awaitingPong = undefined; this.silentRounds = 0 }
@@ -117,14 +125,14 @@ export class SocketFrames {
     this.heartbeat = setInterval(() => {
       if (this.stream.writableLength > 0 || this.queue.length > 0) { this.silentRounds = 0; return }
       if (!this.client && this.clientLiveness) {
-        if (Date.now() - this.lastProgress >= 75_000) this.close()
+        if (Date.now() - this.lastProgress >= 75_000) this.close('client-liveness-timeout')
         return
       }
       // A tunnel can drain Node's buffer while still delivering our frames to the peer.
       // Our own keep-alive pings must not count as progress for a dead connection.
       if (this.awaitingPong && !this.wroteSincePing) this.silentRounds++
       else this.silentRounds = 0
-      if (this.silentRounds >= 2) { this.close(); return }
+      if (this.silentRounds >= 2) { this.close('heartbeat-timeout'); return }
       this.wroteSincePing = false
       this.awaitingPong = randomBytes(8)
       this.write(9, this.awaitingPong)
@@ -162,7 +170,7 @@ export class SocketFrames {
   sendText(text: string): boolean {
     if (this.ended) return false
     const data = Buffer.from(text)
-    if (this.overCap(data.length)) { this.close(); return false }
+    if (this.overCap(data.length)) { this.close('send-over-cap'); return false }
     if (!this.deflate || data.length < DEFLATE_MIN_BYTES) return this.ordered(data, false)
     if (this.queue.length === 0 && data.length <= DEFLATE_SYNC_MAX_BYTES) {
       const packed = compressed(deflateRawSync(data, DEFLATE_OPTIONS), data)
@@ -177,9 +185,28 @@ export class SocketFrames {
     })
     return true
   }
-  close(): void { if (!this.ended) { this.stream.destroy(); this.closed() } }
-  private closed(): void {
+  close(reason: SocketCloseReason = 'unknown', detail?: string, streamErrorCode?: string): void {
+    if (!this.ended) {
+      this.closeInfo ??= this.snapshotClose(reason, detail, streamErrorCode)
+      this.stream.destroy()
+      this.closed()
+    }
+  }
+  private snapshotClose(reason: SocketCloseReason, detail?: string, streamErrorCode?: string): SocketCloseInfo {
+    const now = Date.now()
+    return {
+      reason,
+      ageMs: now - this.openedAt,
+      lastProgressMs: now - this.lastProgress,
+      queuedBytes: this.queuedBytes,
+      writableLength: this.stream.writableLength,
+      ...(streamErrorCode !== undefined ? { streamErrorCode } : {}),
+      ...(detail !== undefined ? { detail } : {}),
+    }
+  }
+  private closed(fallbackReason: SocketCloseReason = 'unknown', fallbackDetail?: string): void {
     if (this.ended) return
+    this.closeInfo ??= this.snapshotClose(fallbackReason, fallbackDetail)
     this.ended = true
     clearInterval(this.heartbeat); this.heartbeat = undefined; this.awaitingPong = undefined
     this.chunks = []; this.bufferedBytes = 0; this.fragments = []; this.fragmentCompressed = false
@@ -219,7 +246,7 @@ export class SocketFrames {
     if (this.ended) return false
     // What is queued counts here too, so a pong or a close reply, which skip the queue, cannot take what is held past the
     // cap while messages wait to be compressed (#2602). `flush` takes a message's size and its header's room off the queue before writing it.
-    if (this.overCap(data.length)) { this.close(); return false }
+    if (this.overCap(data.length)) { this.close('frame-over-cap'); return false }
     const extended = data.length < 126 ? 0 : data.length <= 65535 ? 2 : 8
     const header = Buffer.alloc(2 + extended + (this.client ? 4 : 0))
     header[0] = 0x80 | (compressed ? 0x40 : 0) | opcode
@@ -243,38 +270,42 @@ export class SocketFrames {
       const first = header[0]!, second = header[1]!, opcode = first & 15
       const final = (first & 128) !== 0, masked = (second & 128) !== 0, compressed = (first & 64) !== 0
       // RSV1 marks a compressed message's first frame, only on a connection that negotiated it; RSV2 and RSV3 mean nothing here.
-      if ((first & 48) !== 0 || (compressed && (!this.deflate || opcode !== 1)) || masked === this.client || ![0, 1, 8, 9, 10].includes(opcode)) { this.close(); return }
+      if ((first & 48) !== 0 || (compressed && (!this.deflate || opcode !== 1)) || masked === this.client || ![0, 1, 8, 9, 10].includes(opcode)) { this.close('invalid-frame-header'); return }
       let size = second & 127, offset = 2
       if (size === 126) { if (this.bufferedBytes < 4) return; size = header.readUInt16BE(2); offset = 4 }
       else if (size === 127) {
         if (this.bufferedBytes < 10) return
         const big = header.readBigUInt64BE(2)
-        if (big > BigInt(HOST_MAX_FRAME_BYTES)) { this.close(); return }
+        if (big > BigInt(HOST_MAX_FRAME_BYTES)) { this.close('frame-size-over-cap'); return }
         size = Number(big); offset = 10
       }
-      if (size > HOST_MAX_FRAME_BYTES || (opcode >= 8 && (!final || size > 125))) { this.close(); return }
+      if (size > HOST_MAX_FRAME_BYTES || (opcode >= 8 && (!final || size > 125))) { this.close('frame-size-over-cap'); return }
       const maskOffset = offset
       if (masked) offset += 4
       if (this.bufferedBytes < offset + size) return
       const frame = this.take(offset + size)
       const payload = Buffer.from(frame.subarray(offset))
       if (masked) for (let index = 0; index < size; index++) payload[index] = payload[index]! ^ header[maskOffset + index % 4]!
-      if (opcode === 8) { if (this.write(8, payload)) { this.stream.end(); this.closed() } return }
+      if (opcode === 8) {
+        const closeCode = payload.length >= 2 ? String(payload.readUInt16BE(0)) : undefined
+        if (this.write(8, payload)) { this.stream.end(); this.closed('close-frame', closeCode) }
+        return
+      }
       if (opcode === 9) { this.write(10, payload); continue }
       if (opcode === 10) { if (this.awaitingPong?.equals(payload)) this.awaitingPong = undefined; continue }
-      if ((opcode === 0 && this.fragments.length === 0) || (opcode === 1 && this.fragments.length > 0)) { this.close(); return }
+      if ((opcode === 0 && this.fragments.length === 0) || (opcode === 1 && this.fragments.length > 0)) { this.close('invalid-fragment'); return }
       if (opcode === 1) this.fragmentCompressed = compressed
       this.fragmentedBytes += payload.length
-      if (this.fragmentedBytes > HOST_MAX_FRAME_BYTES) { this.close(); return }
+      if (this.fragmentedBytes > HOST_MAX_FRAME_BYTES) { this.close('fragment-over-cap'); return }
       this.fragments.push(payload)
       if (final) {
         let bytes = this.fragments.length === 1 ? this.fragments[0]! : Buffer.concat(this.fragments)
         if (this.fragmentCompressed) {
           // A message that inflates past the frame cap closes the connection, as one sent that large would.
-          try { bytes = this.inflate(bytes) } catch { this.close(); return }
+          try { bytes = this.inflate(bytes) } catch { this.close('inflate-failed'); return }
         }
         let text: string
-        try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes) } catch { this.close(); return }
+        try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes) } catch { this.close('utf8-decode-failed'); return }
         this.fragments = []; this.fragmentedBytes = 0; this.fragmentCompressed = false
         this.message(text)
       }

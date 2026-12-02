@@ -99,7 +99,9 @@ function queuesByDefault(row: ThreadRow, state: AgentState, localAdmissions: boo
 function blockedReason(row: ThreadRow, state: AgentState, answering: boolean, inFlight: boolean): string | null {
   const provider = row.provider
   if (row.thread.archivedAt) return t`This thread is archived.`
-  if (!row.connected) return row.reconnecting ? t`Its host is restarting after an update. Your draft stays here.` : t`Reconnect to send. Your draft stays here.`
+  if (!row.connected) return row.reconnecting
+    ? row.restartingForUpdate ? t`Its host is restarting after an update. Your draft stays here.` : t`Reconnecting to its host. Your draft stays here.`
+    : t`Reconnect to send. Your draft stays here.`
   if (!capabilitiesForThread(state.host, row.thread).submit) return t`${provider} cannot take prompts from Sotto.`
   // The notice above the composer says why setup stopped and offers the one recovery; this only says when sending returns.
   // A pending checkout runs in the background after the thread opens; a prompt sent meanwhile waits for it.

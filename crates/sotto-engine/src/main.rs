@@ -1585,6 +1585,15 @@ async fn handle_rpc(
                     })
                     .unwrap_or_default()
             };
+            let parent_settled_at = obj
+                .get("parentSettledAt")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let settled_stamps = obj.get("settledStamps").and_then(Value::as_object).map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect::<std::collections::BTreeMap<String, String>>()
+            });
             let mut guard = desktop_hosts.lock().await;
             guard
                 .settles
@@ -1593,6 +1602,8 @@ async fn handle_rpc(
                     read_list("settled"),
                     read_list("left"),
                     read_list("uncertain"),
+                    parent_settled_at,
+                    settled_stamps,
                 )
                 .map_err(|e| SerializedEngineError::new(e, Some("unavailable")))?;
             Ok(json!({ "ok": true }))

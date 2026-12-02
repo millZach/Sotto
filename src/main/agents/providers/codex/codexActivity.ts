@@ -93,10 +93,12 @@ const childTurnNotificationSchema = z.object({ turn: z.object({ id: z.string().o
 type ChildStepBucket = { assignmentId?: string | undefined; steps: SubagentStep[]; total: number; summaries: Map<string, Map<number, string>>; lastDeltaPublishMs?: number | undefined }
 const CHILD_DELTA_PUBLISH_MS = 500
 /** One agent as a conversation observed it: where it was last reported, and its compact identity. */
-type Child = { thread: ActivityConversation; turnId: string; activityId: string; agent: ObservedAgent; path?: string }
-type Context = { turnId: string; afterMessageId?: string | undefined; phase: 'started' | 'completed' | 'history'; startedAtMs?: number | undefined; completedAtMs?: number | undefined; terminal?: boolean | undefined }
+type Child = { thread: ActivityConversation; turnId: string; activityId: string; agent: ObservedAgent; path?: string; nested?: true }
+type NestedContext = { readonly nativeTurnId: string; readonly parentId: string }
+type Context = { turnId: string; nested?: NestedContext | undefined; afterMessageId?: string | undefined; phase: 'started' | 'completed' | 'history'; startedAtMs?: number | undefined; completedAtMs?: number | undefined; terminal?: boolean | undefined }
 const opaque = (...parts: string[]): string => createHash('sha256').update(JSON.stringify(parts)).digest('hex')
 const codexActivityId = (turnId: string, itemId: string): string => `codex-activity-${opaque(turnId, itemId)}`
+const contextActivityId = (context: Context, itemId: string): string => codexActivityId(context.nested?.nativeTurnId ?? context.turnId, itemId)
 const agentId = (id: string): string => `codex-agent-${opaque(id)}`
 /** How many of one agent's assignments a conversation remembers having opened, so a reread recognises them. */
 const OPENED_KEPT = 200
@@ -329,7 +331,7 @@ export class CodexActivityProjection {
     }
     const kind = kinds[item.type]
     if (!kind) return
-    const id = codexActivityId(context.turnId, item.id)
+    const id = contextActivityId(context, item.id)
     if (context.phase === 'completed') { this.commandsLeft.get(thread)?.delete(id); this.openCommands.get(thread)?.delete(id) }
     if (context.phase === 'started' && item.type === 'commandExecution' && !this.terminalTurns.get(thread)?.has(context.turnId)) {
       const open = this.openCommands.get(thread) ?? new Map<string, { turnId: string; work: AgentBackgroundWork }>(); this.openCommands.set(thread, open)
@@ -350,10 +352,14 @@ export class CodexActivityProjection {
       return
     }
     const status = mappedStatus(item.status, context.phase === 'started' ? 'running' : context.phase === 'completed' || context.terminal ? 'completed' : 'unknown')
-    if (this.terminalTurns.get(thread)?.has(context.turnId) && status === 'running') return
+    // A nested child still working past its parent turn's end reports its own items under the parent turn.
+    if (!context.nested && this.terminalTurns.get(thread)?.has(context.turnId) && status === 'running') return
     if (previous && isTerminalActivity(previous.status) && !isTerminalActivity(status)) return
-    const activity: AgentActivity = { id, turnId: context.turnId, sequence: 0, kind: kind[0], title: kind[1], status,
-      ...(context.afterMessageId ? { afterMessageId: context.afterMessageId } : {}),
+    const turnId = context.nested && previous ? previous.turnId : context.turnId
+    const afterMessageId = context.nested && previous ? previous.afterMessageId : context.afterMessageId
+    const activity: AgentActivity = { id, turnId, sequence: 0, kind: kind[0], title: kind[1], status,
+      ...(afterMessageId ? { afterMessageId } : {}),
+      ...(!previous && context.nested ? { parentId: context.nested.parentId } : {}),
     }
     const startedAt = iso(context.startedAtMs) ?? (context.phase === 'started' ? iso(this.now()) : undefined)
     const completedAt = previous?.completedAt ?? iso(context.completedAtMs) ?? (context.phase === 'completed' ? iso(this.now()) : undefined)
@@ -400,9 +406,17 @@ export class CodexActivityProjection {
       if (item.prompt != null) activity.text = item.prompt
       const ids = [...new Set([...(item.receiverThreadIds ?? []), ...Object.keys(item.agentsStates ?? {})])]
       const assignment = item.tool === 'spawnAgent' || (item.tool === 'sendInput' && item.prompt != null)
-      activity.agents = ids.map(child => {
+      activity.agents = ids.flatMap(child => {
         const owner = this.child(thread, child)
-        const prior = previous?.agents?.find(agent => agent.id === agentId(child)) ?? owner?.agent
+        const staleTerminalWait = !assignment && !previous && owner !== undefined && owner.turnId !== context.turnId && this.terminalTurns.get(thread)?.has(context.turnId) === true
+        const turnPrior = staleTerminalWait
+          ? thread.activities?.findLast(record => record.turnId === context.turnId && record.kind === 'subagent' && record.agents?.some(entry => entry.id === agentId(child) && entry.assignmentId !== undefined))
+            ?.agents?.find(entry => entry.id === agentId(child))
+          : undefined
+        // An unseen wait from an already-ended turn whose original assignment was evicted must not emit an
+        // assignment-less observation that the roster would attach to the child's newer task.
+        if (staleTerminalWait && !turnPrior) return []
+        const prior = previous?.agents?.find(agent => agent.id === agentId(child)) ?? (staleTerminalWait ? turnPrior : owner?.agent)
         const assignmentId = assignment ? id : prior?.assignmentId
         const sameAssignment = prior?.assignmentId === assignmentId
         const childStatus = item.agentsStates?.[child]?.status ?? (assignment ? 'running' : prior?.status ?? 'unknown')
@@ -418,8 +432,19 @@ export class CodexActivityProjection {
           ...(item.agentsStates?.[child]?.message != null ? { message: item.agentsStates[child]!.message! } : {}),
           ...(isTerminalActivity(mappedStatus(childStatus, 'unknown')) && observedAt ? { completedAt: sameAssignment && prior?.completedAt ? prior.completedAt : observedAt } : {}),
         }
-        this.setChild(thread, child, { thread, turnId: context.turnId, activityId: id, agent: compactAgentIdentity(agent) }, context.phase !== 'history')
-        return agent
+        // A late or replayed completion of an older wait or assignment (or an unseen wait from an already-terminal
+        // turn other than the child's current turn) must not overwrite a newer assignment the child has already started.
+        const alreadySeen = previous !== undefined || this.seen.get(thread)?.has(id) === true
+        const staleObservation = staleTerminalWait
+          || (owner?.agent.assignmentId !== undefined && assignmentId !== undefined && owner.agent.assignmentId !== assignmentId && (!assignment || alreadySeen))
+        if (!staleObservation) {
+          const nested = this.childNested(owner, assignment, context)
+          const ownerEntry: Child = !assignment && sameAssignment && owner
+            ? { ...owner, ...(!context.nested ? { activityId: id } : {}), agent: compactAgentIdentity(agent), ...(nested ? { nested } : {}) }
+            : { thread, turnId: activity.turnId, activityId: id, agent: compactAgentIdentity(agent), ...(nested ? { nested } : {}) }
+          this.setChild(thread, child, ownerEntry, context.phase !== 'history')
+        }
+        return [agent]
       })
     }
     this.put(thread, activity)
@@ -455,7 +480,7 @@ export class CodexActivityProjection {
     const paths = this.paths.get(thread) ?? new Map<string, string>()
     paths.set(path, child); this.paths.set(thread, paths)
     const prior = this.child(thread, child)?.agent
-    const itemActivityId = codexActivityId(context.turnId, item.id)
+    const itemActivityId = contextActivityId(context, item.id)
     const priorFinished = !!prior && isTerminalActivity(mappedStatus(prior.status, 'unknown'))
     // The same item reported again, started and then completed, is the same assignment. Arriving after the agent
     // finished, it cannot make the agent working again, or the work handed to it next would not read as new.
@@ -514,9 +539,16 @@ export class CodexActivityProjection {
       ...(assignment && observedAt ? { startedAt: observedAt, timingSource: 'observed' as const } : {}),
       ...(isTerminalActivity(status) && observedAt ? { completedAt: !assignment && prior?.completedAt ? prior.completedAt : observedAt } : {}),
     }
-    this.setChild(thread, child, { thread, turnId: context.turnId, activityId: id, agent: compactAgentIdentity(agent), path }, context.phase !== 'history')
-    this.put(thread, { id, turnId: record?.turnId ?? context.turnId, sequence: 0, kind: 'subagent', title, status,
-      ...(context.afterMessageId ? { afterMessageId: context.afterMessageId } : {}),
+    const existingOwner = this.child(thread, child)
+    const nested = this.childNested(existingOwner, assignment, context)
+    const ownerTurnId = record?.turnId ?? (!assignment && existingOwner ? existingOwner.turnId : context.turnId)
+    const afterMessageId = record?.afterMessageId
+      ?? (!assignment && existingOwner ? this.ownerAnchor(existingOwner) : context.afterMessageId)
+    this.setChild(thread, child, { thread, turnId: ownerTurnId, activityId: id, agent: compactAgentIdentity(agent), path, ...(nested ? { nested } : {}) }, context.phase !== 'history')
+    this.put(thread, { id, turnId: ownerTurnId, sequence: 0, kind: 'subagent', title, status,
+      ...(afterMessageId ? { afterMessageId } : {}),
+      // Set parentId only when opening a new assignment so sibling messages never reparent an existing or evicted one.
+      ...(!record && (assignment || !existingOwner) && context.nested ? { parentId: context.nested.parentId } : {}),
       ...(observedAt && !record ? { startedAt: observedAt, timingSource: 'observed' as const } : {}),
       ...(isTerminalActivity(status) && observedAt ? { completedAt: observedAt } : {}),
       agents: [agent] })
@@ -571,12 +603,13 @@ export class CodexActivityProjection {
         if (live && status === 'completed') this.leaveCommand(thread, commandId, command.work)
       }
       const left = this.commandsLeft.get(thread)
+      const workingOwners = new Set((thread.activities ?? []).filter(record => record.kind === 'subagent' && record.agents?.some(agent => agentsWorking.has(agent.id))).map(record => record.id))
       for (const record of thread.activities ?? []) if (record.turnId === turn.id && record.status === 'running') {
         // A row whose work still runs keeps running until its own ending, through a reread of the same history too: an
-        // agent still working in its own thread, or a command left in the background. A stopped or failed turn's
-        // commands are closed as before; nothing shows they carry on.
+        // agent still working in its own thread, a nested action owned by one, or a command left in the background. A
+        // stopped or failed turn's commands are closed as before; nothing shows they carry on.
         if (record.kind === 'command' && left?.has(record.id)) continue
-        if (record.kind === 'subagent' && record.agents?.some(agent => agentsWorking.has(agent.id))) continue
+        if (record.kind === 'subagent' && (record.agents?.some(agent => agentsWorking.has(agent.id)) || record.parentId !== undefined && workingOwners.has(record.parentId))) continue
         // A completed turn does not prove an unacknowledged tool succeeded.
         this.put(thread, { ...record, status: status === 'completed' ? 'unknown' : status })
         this.summaries.delete(record.id)
@@ -631,7 +664,7 @@ export class CodexActivityProjection {
     const agents = [...working].flatMap(native => {
       const owner = this.owners.get(native)
       // A message in a later turn moves the agent's record to that turn; having outlived its own, it is still background.
-      if (!owner || owner.thread !== thread || !terminal?.has(owner.turnId) && !outlived.has(native)) return []
+      if (!owner || owner.thread !== thread || owner.nested || !terminal?.has(owner.turnId) && !outlived.has(native)) return []
       outlived.add(native)
       return [{ id: this.workId(thread, native), label: workLabel(owner.agent.title) ?? workLabel(owner.agent.description) ?? BACKGROUND_WORK_LABELS.subagent, type: 'subagent' as const,
         ...(owner.agent.startedAt ? { startedAt: owner.agent.startedAt } : {}) }]
@@ -723,6 +756,45 @@ export class CodexActivityProjection {
     }
   }
 
+  private childNested(existing: Child | undefined, isNewAssignment: boolean, context: Context): true | undefined {
+    if (isNewAssignment || !existing) return context.nested ? true : undefined
+    return existing.nested
+  }
+
+  private ownerAnchor(owner: Child): string | undefined {
+    const activities = owner.thread.activities
+    const assignmentId = owner.agent.assignmentId
+    const assignmentAnchor = assignmentId ? activities?.find(activity => activity.id === assignmentId)?.afterMessageId : undefined
+    if (assignmentAnchor) return assignmentAnchor
+    const turnAnchor = this.turnAnchors.get(owner.thread)?.get(owner.turnId)
+    if (turnAnchor) return turnAnchor
+    const observed = activities?.find(activity => activity.id === owner.activityId)
+    return observed?.turnId === owner.turnId ? observed.afterMessageId : undefined
+  }
+
+  private ownerParentId(owner: Child): string {
+    const assignmentId = owner.agent.assignmentId
+    const activities = owner.thread.activities
+    if (assignmentId && activities?.some(activity => activity.id === assignmentId)) return assignmentId
+    const observed = activities?.find(activity => activity.id === owner.activityId)
+    if (observed?.turnId === owner.turnId) return owner.activityId
+    return assignmentId ?? owner.activityId
+  }
+
+  private evictedChildState(owner: Child, child: string, agent: ObservedAgent): AgentActivity {
+    const afterMessageId = this.ownerAnchor(owner)
+    return {
+      id: `codex-child-state-${opaque(child, agent.assignmentId ?? '')}`,
+      turnId: owner.turnId,
+      sequence: 0,
+      kind: 'subagent',
+      title: 'Subagent',
+      status: 'unknown',
+      ...(afterMessageId ? { afterMessageId } : {}),
+      agents: [agent],
+    }
+  }
+
   private publishChildSteps(owner: Child, child: string, bucket: ChildStepBucket, restampObservedAt = true): void {
     const prior = owner.agent
     const observedAt = restampObservedAt ? iso(this.now()) : prior.observedAt
@@ -734,9 +806,7 @@ export class CodexActivityProjection {
     }
     const record = owner.thread.activities?.find(activity => activity.id === owner.activityId)
     const agents = record?.agents?.map(entry => entry.id === prior.id ? { ...entry, ...agent } : entry)
-    this.put(owner.thread, record
-      ? { ...record, agents }
-      : { id: `codex-child-state-${opaque(child, prior.assignmentId ?? '')}`, turnId: owner.turnId, sequence: 0, kind: 'subagent', title: 'Subagent', status: 'unknown', agents: [agent] })
+    this.put(owner.thread, record ? { ...record, agents } : this.evictedChildState(owner, child, agent))
   }
 
   childNotification(child: string, method: string, params: unknown): ActivityConversation | undefined {
@@ -746,8 +816,14 @@ export class CodexActivityProjection {
       const nested = childItemNotificationSchema.safeParse(params)
       if (!nested.success) return undefined
       if (nested.data.item.type === 'collabAgentToolCall' || nested.data.item.type === 'subAgentActivity') {
-        this.item(owner.thread, { ...nested.data.item, senderThreadId: child }, { turnId: nested.data.turnId,
-          phase: method === 'item/started' ? 'started' : 'completed', startedAtMs: nested.data.startedAtMs ?? undefined, completedAtMs: nested.data.completedAtMs ?? undefined }, owner.path)
+        const afterMessageId = this.ownerAnchor(owner)
+        // Nested child items belong to the parent turn that owns the child, not the child's own native turn ID,
+        // while keeping the child's turn ID in the activity ID hash so started/completed pairs stay unique.
+        this.item(owner.thread, { ...nested.data.item, senderThreadId: child }, {
+          turnId: owner.turnId, nested: { nativeTurnId: nested.data.turnId, parentId: this.ownerParentId(owner) },
+          ...(afterMessageId ? { afterMessageId } : {}),
+          phase: method === 'item/started' ? 'started' : 'completed', startedAtMs: nested.data.startedAtMs ?? undefined, completedAtMs: nested.data.completedAtMs ?? undefined,
+        }, owner.path)
         return owner.thread
       }
       const step = this.codexChildStep(nested.data.turnId, nested.data.item, method === 'item/started' ? 'started' : 'completed',
@@ -864,8 +940,9 @@ export class CodexActivityProjection {
     const agents = record?.agents?.map(entry => entry.id === prior.id ? agent : entry)
     // A row kept running past its turn for this agent reads the agent's outcome once none of its agents works (#2634).
     const settled = record?.status === 'running' && this.terminalTurns.get(owner.thread)?.has(record.turnId) && !agents?.some(entry => entry.status === 'running')
-    this.put(owner.thread, record ? { ...record, agents, ...(settled ? { status: mappedStatus(agent.status, 'unknown') } : {}) }
-      : { id: `codex-child-state-${opaque(child, prior.assignmentId ?? '')}`, turnId: owner.turnId, sequence: 0, kind: 'subagent', title: 'Subagent', status: 'unknown', agents: [agent] })
+    this.put(owner.thread, record
+      ? { ...record, agents, ...(settled ? { status: mappedStatus(agent.status, 'unknown') } : {}) }
+      : this.evictedChildState(owner, child, agent))
     return owner.thread
   }
 }

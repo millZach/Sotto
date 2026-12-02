@@ -23,6 +23,7 @@ import { drive, nativeSession, prepareFake, type RefereeProvider } from '../refe
 import { CLIENTS, PROFILES, THREAD, type ClientName } from '../referee/scenario'
 import { openSocket, pairClient, startHost, type Socket } from '../referee/wire'
 import { expectNodeReadsRustRecord } from './rustHostNodeStores'
+import { expectNextTurnFollows, expectStartedNarrows, expectUnstartedTakesMode, type PermissionThread } from './rustHostPermissionChange'
 
 const RUN_RUST_HOST = process.env.SOTTO_TEST_RUST_HOST === '1'
 const PIXEL_PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
@@ -201,8 +202,19 @@ describe.skipIf(!RUN_RUST_HOST)('Rust sotto-host native Codex and Claude Code ad
 
         const threadOf = (c: TestClient) =>
           (((c.fold.held.shell?.host as { threads?: Record<string, unknown>[] } | undefined)?.threads) ?? [])
-            .find(t => t.id === THREAD) as { status?: string; requests?: { id: string; kind: string }[] } | undefined
+            .find(t => t.id === THREAD) as { status?: string; runtimeMode?: string; requests?: { id: string; kind: string }[] } | undefined
         const messagesText = (c: TestClient) => JSON.stringify(c.fold.held.details[THREAD]?.messages ?? [])
+
+        const permission: PermissionThread = {
+          provider,
+          dataDir,
+          ask: async (name, runtimeMode) => {
+            const answer = await sendReq(clients.find(c => c.name === name)!, { op: 'command', command: { type: 'configure-thread', threadId: THREAD, runtimeMode } })
+            return (answer.result as { error?: unknown } | undefined)?.error
+          },
+          shown: runtimeMode => waitFor(clients, () => clients.every(c => threadOf(c)?.runtimeMode === runtimeMode), `every client shows ${runtimeMode}`),
+        }
+        await expectUnstartedTakesMode(permission)
 
         // 1. Standard send + streamed completion.
         const send1 = await sendReq(desktop, {
@@ -218,6 +230,7 @@ describe.skipIf(!RUN_RUST_HOST)('Rust sotto-host native Codex and Claude Code ad
 
         await drive(dataDir, provider, { type: 'complete', thread: THREAD, text: 'Referee reply one' })
         await waitFor(clients, () => clients.every(c => threadOf(c)?.status === 'idle' && messagesText(c).includes('Referee reply one')), 'reply one completed')
+        await expectStartedNarrows(permission)
 
         // 2. Question raised by fake, answered by iPhone.
         const send2 = await sendReq(iphone, {
@@ -226,6 +239,7 @@ describe.skipIf(!RUN_RUST_HOST)('Rust sotto-host native Codex and Claude Code ad
         })
         expect(send2.ok).toBe(true)
         await waitFor(clients, () => clients.every(c => threadOf(c)?.status === 'running'), 'prompt two running')
+        await expectNextTurnFollows(permission)
 
         await drive(dataDir, provider, { type: 'question', thread: THREAD, text: 'Which colour?' })
         await waitFor(clients, () => clients.every(c => (threadOf(c)?.requests?.length ?? 0) === 1), 'question visible')

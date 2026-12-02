@@ -17,7 +17,7 @@ use crate::ops::ThreadWorkspace;
 use crate::protocol::HostErrorCode;
 use crate::provider::{
     AnswerRequestInput, HeldProviderAdapter, ProviderAdapter, ProviderEvent, SendMessageAck,
-    SendMessageRequest, ThreadForkRequest, ThreadForkResult, ThreadRecordSeed, ThreadRequestsRead,
+    SendMessageRequest, SessionMode, ThreadForkRequest, ThreadForkResult, ThreadRecordSeed, ThreadRequestsRead,
 };
 use crate::attachment_files::SentAttachment;
 use crate::attachment_store::AGENT_MAX_ATTACHMENTS;
@@ -30,6 +30,7 @@ use crate::thread_drafts::{DraftFacts, DraftSave, DraftSaved, SeenRevision, Thre
 use crate::thread_lifecycle::{has_time, is_closed, SettledIn};
 use crate::thread_snoozes::{SnoozeUntil, ThreadSnoozes, SAVED_KEY as THREAD_SNOOZES_KEY};
 use crate::watcher::{FollowupStore, QueuedFollowup};
+use crate::watcher_host::{queue_hold, refuse, refuse_retryable, WatcherPermission, WatcherRefusal, RUNNING_TURN_HOLD};
 use crate::stores::{
     StoredMessage, StoredThreadEvent, SubagentStore, ThreadEvent, ThreadEventAttribution, ThreadStore,
     MAX_AGENT_ACTIVITIES,
@@ -477,6 +478,11 @@ const RECLAIM_STOPPED: &str = "The host stopped before it could remove this fold
 const BRANCH_RESTORED_NOTICE: &str = "Branch restored.";
 /// A send whose check of its folder stopped before it finished: this host's own failure, so nothing went and it may go again.
 const SEND_FOLDER_UNCHECKED: &str = "Sotto could not check this thread’s working folder, so nothing was sent and nothing in the folder changed. Send it again.";
+/// What a prompt meets while its thread takes a new permission mode or another prompt is on its way there, and a settings
+/// change while one is, in Node's words (`dispatchPending`).
+const EARLIER_ACTION_UNKNOWN: &str = "An earlier action has an unknown result. Reconnect and inspect the provider before retrying; Sotto will not send it twice.";
+/// What a steer meets while a prompt is on its way to its thread, in Node's words (`steer`).
+const EARLIER_STEER_UNKNOWN: &str = "An earlier action is uncertain. Refresh to reconcile it; it will not be replayed.";
 /// A Git command for a thread with no folder to work in, in Node's words (`threadRepositoryFolder`).
 const NO_GIT_FOLDER: &str = "This thread has no working folder to read Git from.";
 /// A command for a thread the coordinator does not show, in Node's words (`thread` in `src/main/agents/control.ts`).
@@ -862,27 +868,27 @@ async fn run_thread_start_task(
     });
 }
 
-/// The worktree folders held, each with how many holds it has, as Node's `gitStatus.hold` counts them: a folder two
-/// commands hold at once stays held until the last of them lets it go.
+/// The worktree folders or threads held, each with how many holds it has, as Node's `gitStatus.hold` and `busyThreads`
+/// count them: one that two commands hold at once stays held until the last of them lets it go.
 #[derive(Default)]
-struct FolderHolds(HashMap<String, usize>);
+struct Holds(HashMap<String, usize>);
 
-impl FolderHolds {
-    fn hold(&mut self, folder: &str) {
-        *self.0.entry(folder.to_string()).or_default() += 1;
+impl Holds {
+    fn hold(&mut self, key: &str) {
+        *self.0.entry(key.to_string()).or_default() += 1;
     }
 
-    fn release(&mut self, folder: &str) {
-        if let Some(holds) = self.0.get_mut(folder) {
+    fn release(&mut self, key: &str) {
+        if let Some(holds) = self.0.get_mut(key) {
             *holds -= 1;
             if *holds == 0 {
-                self.0.remove(folder);
+                self.0.remove(key);
             }
         }
     }
 
-    fn contains(&self, folder: &str) -> bool {
-        self.0.contains_key(folder)
+    fn contains(&self, key: &str) -> bool {
+        self.0.contains_key(key)
     }
 }
 
@@ -995,6 +1001,12 @@ fn event_thread_id(event: &ProviderEvent) -> Option<&str> {
     }
 }
 
+/// Whether a `configure-thread` sets a permission mode or a provider mode, which holds the thread's prompts until its result
+/// is known. One of only a model, an effort or speed holds none, as Node's `holdsNothingBack` has it (#1192).
+fn changes_permission(command: &Map<String, Value>) -> bool {
+    ["runtimeMode", "providerMode"].iter().any(|key| command.get(*key).and_then(Value::as_str).is_some())
+}
+
 /// What Settle and Restore act on, as Node's `setWorkspaceSettled` names it.
 #[derive(Debug, Clone, Copy)]
 enum SettledTarget {
@@ -1061,6 +1073,19 @@ struct PendingCommand {
     /// Internal move origin (`commandFromMove`, #1178): evaluated at lane dispatch right before running.
     move_guard: Option<MoveGuard>,
     reply: oneshot::Sender<Result<Value, CoordinatorError>>,
+}
+
+/// A prompt of Watcher's for a thread, with what its own check admitted it on that may have changed since.
+pub(crate) struct WatcherPrompt {
+    pub thread_id: String,
+    pub text: String,
+    pub draft_id: String,
+    pub message_id: String,
+    pub delivery: String,
+    /// For the first prompt of a thread it started, the permission that start was admitted with (ADR-0073).
+    pub admitted: Option<WatcherPermission>,
+    pub expected_turn_id: Option<String>,
+    pub expected_last_user_message_id: Option<String>,
 }
 
 struct InFlightSend {
@@ -1562,13 +1587,9 @@ enum ActorMessage {
         reply: oneshot::Sender<Result<(), CoordinatorError>>,
     },
     WatcherSendMessage {
-        thread_id: String,
-        text: String,
-        draft_id: String,
-        message_id: String,
-        delivery: String,
+        prompt: WatcherPrompt,
         client: ClientContext,
-        reply: oneshot::Sender<Result<(String, Option<String>), CoordinatorError>>,
+        reply: oneshot::Sender<Result<(String, Option<String>), WatcherRefusal>>,
     },
     WatcherCancelQueuedFollowups {
         draft_ids: HashSet<String>,
@@ -2255,30 +2276,12 @@ impl CoordinatorHandle {
             .map_err(|_| CoordinatorError::unavailable("Host coordinator stopped."))?
     }
 
-    pub async fn watcher_send_message(
-        &self,
-        thread_id: String,
-        text: String,
-        draft_id: String,
-        message_id: String,
-        delivery: String,
-        client: ClientContext,
-    ) -> Result<(String, Option<String>), CoordinatorError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(ActorMessage::WatcherSendMessage {
-                thread_id,
-                text,
-                draft_id,
-                message_id,
-                delivery,
-                client,
-                reply: reply_tx,
-            })
-            .map_err(|_| CoordinatorError::unavailable("Host coordinator stopped."))?;
-        reply_rx
-            .await
-            .map_err(|_| CoordinatorError::unavailable("Host coordinator stopped."))?
+    /// Where Watcher's prompt got to, or why the coordinator turned it down with nothing sent or kept.
+    pub(crate) async fn watcher_send_message(&self, prompt: WatcherPrompt, client: ClientContext) -> Result<(String, Option<String>), WatcherRefusal> {
+        let stopped = || refuse("PROVIDER_UNAVAILABLE", "Host coordinator stopped.");
+        let (reply, answer) = oneshot::channel();
+        self.tx.send(ActorMessage::WatcherSendMessage { prompt, client, reply }).map_err(|_| stopped())?;
+        answer.await.map_err(|_| stopped())?
     }
 
     pub async fn watcher_cancel_queued_followups(
@@ -2681,16 +2684,23 @@ struct CoordinatorActor {
     error: Option<String>,
     global_lane_busy: bool,
     global_queue: VecDeque<PendingCommand>,
-    busy_thread_ids: HashSet<String>,
+    /// The threads with commands of their own running, each with how many: one that did not wait on the thread's lane, as
+    /// Watcher's Stop, never ends the hold of the one that did.
+    busy_thread_ids: Holds,
     thread_queues: HashMap<String, VecDeque<PendingCommand>>,
+    /// The send on its way to each thread, one at a time: `spawn_cmd_manual_send` starts no second, so the thread's events
+    /// are its own and only its command ends it.
     in_flight_sends: HashMap<String, InFlightSend>,
+    /// The threads whose provider is taking a new permission mode. A send names the mode its thread had when it left, so
+    /// none leaves meanwhile (`permission_changing`), and no settings change starts while one is in `in_flight_sends`.
+    permission_changes: Holds,
     /// The threads a native fork is making, by their new ID, with the facts their record will carry: Node makes the
     /// record before it asks the provider for the copy, so the copy's launch is given the thread's tool servers. Each goes
     /// when its fork's outcome comes back.
     fork_facts_pending: HashMap<String, ThreadToolFacts>,
     /// The worktree folders being removed (ADR-0041): no Git status read starts in one, as Node's `gitStatus.hold` keeps
     /// one from starting.
-    held_worktree_folders: FolderHolds,
+    held_worktree_folders: Holds,
     /// The Git status reads running, by folder, and the removals waiting for a held folder's reads to finish.
     git_probes_running: HashMap<String, usize>,
     folder_idle_waiters: HashMap<String, Vec<FolderWaiter>>,
@@ -2909,11 +2919,12 @@ impl CoordinatorActor {
             error: None,
             global_lane_busy: false,
             global_queue: VecDeque::new(),
-            busy_thread_ids: HashSet::new(),
+            busy_thread_ids: Holds::default(),
             thread_queues: HashMap::new(),
             in_flight_sends: HashMap::new(),
+            permission_changes: Holds::default(),
             fork_facts_pending: HashMap::new(),
-            held_worktree_folders: FolderHolds::default(),
+            held_worktree_folders: Holds::default(),
             git_probes_running: HashMap::new(),
             folder_idle_waiters: HashMap::new(),
             checkout_holds: HashMap::new(),
@@ -3561,25 +3572,19 @@ impl CoordinatorActor {
                 let _ = reply.send(res);
             }
             ActorMessage::WatcherSendMessage {
-                thread_id,
-                text,
-                draft_id,
-                message_id,
-                delivery,
+                prompt,
                 client,
                 reply,
             } => {
-                if let Some(words) = self.move_fences.get(&thread_id) {
-                    let _ = reply.send(Err(CoordinatorError::invalid(words.clone())));
-                    return;
-                }
-                let Some(thread) = self.threads.iter().find(|t| t.id == thread_id) else {
-                    let _ = reply.send(Err(CoordinatorError::invalid("Unknown thread.")));
-                    return;
+                let queues = match self.watcher_prompt_queues(&prompt) {
+                    Ok(queues) => queues,
+                    Err(refused) => {
+                        let _ = reply.send(Err(refused));
+                        return;
+                    }
                 };
-                if delivery == "queue"
-                    && (thread.status == "running" || self.busy_thread_ids.contains(&thread_id))
-                {
+                let WatcherPrompt { thread_id, text, draft_id, message_id, .. } = prompt;
+                if queues {
                     let prompt = FollowupPrompt { thread_id, draft_id, text, ..FollowupPrompt::default() };
                     let answer = match self.followups.enqueue_prompt(prompt, &watcher_thread_ids(&self.threads)) {
                         Ok(Some(item_id)) => {
@@ -3587,7 +3592,7 @@ impl CoordinatorActor {
                             Ok(("queued".into(), Some(item_id)))
                         }
                         Ok(None) => Ok(("accepted".into(), None)),
-                        Err(words) => Err(CoordinatorError::invalid(words)),
+                        Err(words) => Err(refuse("PROVIDER_UNAVAILABLE", words)),
                     };
                     self.shell_dirty = true;
                     self.flush_dirty();
@@ -3600,7 +3605,7 @@ impl CoordinatorActor {
                 cmd.insert("text".into(), Value::String(text));
                 cmd.insert("draftId".into(), Value::String(draft_id.clone()));
                 let (inner_tx, inner_rx) = oneshot::channel();
-                self.busy_thread_ids.insert(thread_id.clone());
+                self.busy_thread_ids.hold(&thread_id);
                 self.spawn_cmd_manual_send(
                     Some(thread_id),
                     client,
@@ -3626,8 +3631,8 @@ impl CoordinatorActor {
                                 .to_string();
                             Ok((status, None))
                         }
-                        Ok(Err(err)) => Err(err),
-                        Err(_) => Err(CoordinatorError::unavailable("Host coordinator stopped.")),
+                        // What the send met on its way is a failed delivery.
+                        _ => Ok(("failed".into(), None)),
                     };
                     let _ = reply.send(mapped);
                 });
@@ -3649,7 +3654,7 @@ impl CoordinatorActor {
                 cmd.insert("type".into(), Value::String("interrupt".into()));
                 cmd.insert("threadId".into(), Value::String(thread_id.clone()));
                 let (inner_tx, inner_rx) = oneshot::channel();
-                self.busy_thread_ids.insert(thread_id.clone());
+                self.busy_thread_ids.hold(&thread_id);
                 self.spawn_cmd_interrupt(Some(thread_id), client, &cmd, None, inner_tx);
                 tokio::spawn(async move {
                     let mapped = match inner_rx.await {
@@ -3990,11 +3995,7 @@ impl CoordinatorActor {
             } => {
                 let quiet = matches!(*outcome, AsyncCommandOutcome::StartThreadSession);
                 let res = self.commit_async_command(&client, *outcome);
-                if let Some(ref tid) = lane {
-                    self.busy_thread_ids.remove(tid);
-                } else {
-                    self.global_lane_busy = false;
-                }
+                self.release_lane(&lane);
                 if !quiet {
                     self.shell_dirty = true;
                 }
@@ -4188,6 +4189,10 @@ impl CoordinatorActor {
 
     fn drain_lane(&mut self, lane: Option<String>) {
         if let Some(tid) = lane {
+            // The last of the thread's running commands to end drains it.
+            if self.busy_thread_ids.contains(&tid) {
+                return;
+            }
             if let Some(queue) = self.thread_queues.get_mut(&tid) {
                 if let Some(next) = queue.pop_front() {
                     if queue.is_empty() {
@@ -4250,7 +4255,7 @@ impl CoordinatorActor {
 
         // Mark lane busy before async or sync dispatch.
         if let Some(ref tid) = lane {
-            self.busy_thread_ids.insert(tid.clone());
+            self.busy_thread_ids.hold(tid);
         } else {
             self.global_lane_busy = true;
         }
@@ -4423,11 +4428,7 @@ impl CoordinatorActor {
     fn refuse_git_command(&mut self, lane: Option<String>, client: &ClientContext, refused: ChangeRefused, reply: oneshot::Sender<Result<Value, CoordinatorError>>) {
         let hold = refused.checkout_hold();
         self.error = Some(refused.words);
-        if let Some(ref tid) = lane {
-            self.busy_thread_ids.remove(tid);
-        } else {
-            self.global_lane_busy = false;
-        }
+        self.release_lane(&lane);
         if self.track_marks() {
             self.save_workspace();
         }
@@ -4466,11 +4467,7 @@ impl CoordinatorActor {
         outcome: Result<Option<String>, CoordinatorError>,
         reply: oneshot::Sender<Result<Value, CoordinatorError>>,
     ) {
-        if let Some(ref tid) = lane {
-            self.busy_thread_ids.remove(tid);
-        } else {
-            self.global_lane_busy = false;
-        }
+        self.release_lane(&lane);
         self.answer_with_shell(client, outcome, reply);
         self.drain_lane(lane);
     }
@@ -4688,6 +4685,9 @@ impl CoordinatorActor {
         let provider_mode = command.get("providerMode").and_then(Value::as_str).map(ToString::to_string);
         let adapter = self.providers.get(&thread.provider_id).cloned();
         let self_tx = self.self_tx.clone();
+        if changes_permission(command) {
+            self.permission_changes.hold(&tid);
+        }
 
         tokio::spawn(async move {
             let result = match adapter {
@@ -4747,6 +4747,9 @@ impl CoordinatorActor {
             self.finish_sync_command(lane, &client, Err(CoordinatorError::invalid("Unknown thread.")), reply);
             return;
         };
+        if self.in_flight_sends.contains_key(&tid) {
+            return self.finish_sync_command(lane, &client, Err(CoordinatorError::invalid(EARLIER_ACTION_UNKNOWN)), reply);
+        }
         let project_path = self
             .projects
             .iter()
@@ -5331,6 +5334,9 @@ impl CoordinatorActor {
                 provider_mode,
                 result,
             } => {
+                if runtime_mode.is_some() || provider_mode.is_some() {
+                    self.permission_changes.release(&thread_id);
+                }
                 // What the provider turns down is turned down in the host's state, as Node's dispatch turns it down.
                 if let Err(words) = result {
                     self.command_refused(words);
@@ -6516,7 +6522,9 @@ impl CoordinatorActor {
         }
         let model_id = given("modelId").and_then(Value::as_str);
         let model = resolve_model(&self.models, model_id.unwrap_or(&thread.model_id));
-        if started && model_id.is_some() && !thread.provider_id.is_empty() && model.is_none_or(|m| m.provider_id != thread.provider_id) {
+        // A session Sotto never saw start, as a first send that failed leaves, cannot move either.
+        let has_session = started || self.providers.get(&thread.provider_id).is_some_and(|a| a.session_mode(thread_id, false, None) != SessionMode::NoSession);
+        if has_session && model_id.is_some() && !thread.provider_id.is_empty() && model.is_none_or(|m| m.provider_id != thread.provider_id) {
             return Err("Choose a model from this thread provider. Existing sessions cannot move between providers.".into());
         }
         let Some(model) = model.filter(|m| m.ready) else {
@@ -6553,6 +6561,22 @@ impl CoordinatorActor {
             || provider_mode.is_some_and(|mode| mode_of(mode).and_then(|m| m.get("allows")).and_then(Value::as_str) != Some("nothing"));
         if grants && !client.may_answer {
             return Err(REMOTE_PERMISSION_DENIED.into());
+        }
+        // A change of mode its session would not follow is refused whole, whatever else the command changes (#2973). The
+        // session is the chosen model's provider's: the thread's own has none by here where the two differ.
+        // Where its adapter knows the mode it runs in, that one alone may be chosen, which puts right a thread that shows another.
+        let changes = |wanted: Option<&str>, has: Option<&str>| wanted.is_some_and(|mode| has != Some(mode));
+        let saved = thread.runtime_mode.as_deref();
+        let session = self.providers.get(&model.provider_id).map(|a| (a.name(), a.session_mode(thread_id, started, saved)));
+        if let Some((provider, SessionMode::Keeps { runs_in, instead })) = session {
+            if changes(runtime_mode, runs_in.as_deref().or(saved)) || changes(provider_mode, thread.provider_mode.as_deref()) {
+                return Err(format!("{provider}’s permission mode can’t change on this host once a thread has started. Nothing was changed. {instead}"));
+            }
+        }
+        // The composer's send is on another lane and names the settings the thread had when it left, so none change under
+        // it. Node's dispatch asks this last, of any settings.
+        if self.in_flight_sends.contains_key(thread_id) {
+            return Err(EARLIER_ACTION_UNKNOWN.into());
         }
         Ok(())
     }
@@ -6948,9 +6972,19 @@ impl CoordinatorActor {
         });
     }
 
+    /// Whether the user's last choice of this thread's permission mode has no result yet: its provider is taking it, or it
+    /// waits in the thread's lane. A prompt in the lane goes in its turn; the composer's, on the global lane, asks this.
+    fn permission_changing(&self, thread_id: &str) -> bool {
+        let waits = |pending: &PendingCommand| {
+            pending.command.get("type").and_then(Value::as_str) == Some("configure-thread") && changes_permission(&pending.command)
+        };
+        self.permission_changes.contains(thread_id) || self.thread_queues.get(thread_id).is_some_and(|queue| queue.iter().any(waits))
+    }
+
+    /// Ends a command's own hold on its lane; another command's on the same thread stays.
     fn release_lane(&mut self, lane: &Option<String>) {
         if let Some(tid) = lane {
-            self.busy_thread_ids.remove(tid);
+            self.busy_thread_ids.release(tid);
         } else {
             self.global_lane_busy = false;
         }
@@ -11204,6 +11238,11 @@ impl CoordinatorActor {
             );
         }
 
+        // The composer's send is on the global lane, not the thread's, so it would leave with the mode the user is changing.
+        if self.permission_changing(&thread_id) {
+            return finish_refusal(self, lane, EARLIER_ACTION_UNKNOWN.into(), reply);
+        }
+
         let mut send_cmd = Map::new();
         send_cmd.insert("type".into(), json!("manual-send"));
         send_cmd.insert("threadId".into(), json!(thread_id));
@@ -11468,8 +11507,54 @@ impl CoordinatorActor {
         self.spawn_cmd_manual_send(lane, client, command, None, false, reply);
     }
 
+    /// Whether Watcher's prompt joins the thread's queue, or goes now and holds the thread's lane as a client's does. One that
+    /// can do neither is turned down with nothing sent or kept: it never waits in a lane. What may have changed since Watcher's
+    /// own check is asked again here, with the codes of Node's `checkOperation`.
+    fn watcher_prompt_queues(&self, prompt: &WatcherPrompt) -> Result<bool, WatcherRefusal> {
+        let (thread_id, delivery) = (&prompt.thread_id, prompt.delivery.as_str());
+        if let Some(words) = self.move_fences.get(thread_id) {
+            return Err(refuse("PROVIDER_UNAVAILABLE", words.clone()));
+        }
+        let thread = self.threads.iter().find(|t| t.id == *thread_id).ok_or_else(|| refuse("UNKNOWN_TARGET", "That thread is unavailable. Read the thread list again."))?;
+        // A command waits in a lane only while another holds it; the composer's send, on the global lane, is in flight.
+        let busy = self.busy_thread_ids.contains(thread_id) || self.in_flight_sends.contains_key(thread_id);
+        if busy && delivery != "queue" {
+            return Err(refuse_retryable("THREAD_BUSY", "This thread is busy with another change. Nothing was sent. Try again shortly."));
+        }
+        if !thread.requests.is_empty() {
+            return Err(refuse("PENDING_USER_REQUEST", "This thread is waiting for a user answer. Nothing was sent."));
+        }
+        let as_admitted = match &prompt.admitted {
+            Some(WatcherPermission::Runtime { mode }) => thread.runtime_mode.as_ref() == Some(mode) && thread.provider_mode.is_none(),
+            Some(WatcherPermission::Provider { choice_id }) => thread.provider_mode.as_ref() == Some(choice_id),
+            None => true,
+        };
+        if !as_admitted {
+            return Err(refuse("TARGET_CHANGED", "This thread’s permission is no longer the one Watcher started it with. Nothing was sent."));
+        }
+        let head = thread.last_user_message_id.as_ref().or(thread.summary.last_user.as_ref().map(|user| &user.id));
+        if prompt.expected_last_user_message_id.is_some() && prompt.expected_last_user_message_id.as_ref() != head {
+            return Err(refuse("TARGET_CHANGED", "This thread received another instruction. Read it before sending. Nothing was sent."));
+        }
+        // The user's queued prompts go first, one queued since Watcher's check too.
+        let queued = self.followups.items().iter().filter(|i| i.thread_id == *thread_id && i.wake_up != Some(true));
+        match delivery {
+            "queue" => return Ok(busy || thread.status == "running" || self.followups.holds_prompts(thread_id)),
+            "steer" if thread.status != "running" || prompt.expected_turn_id.is_some() && prompt.expected_turn_id.as_ref() != thread.last_turn.as_ref().map(|turn| &turn.id) => {
+                return Err(refuse("TURN_CHANGED", "The running turn changed. Nothing was steered."));
+            }
+            "steer" => {}
+            _ if turn_running(thread) => return Err(refuse_retryable("THREAD_BUSY", RUNNING_TURN_HOLD)),
+            _ => queue_hold(queued.map(|i| i.status.as_str())).map_or(Ok(()), Err)?,
+        }
+        Ok(false)
+    }
+
     /// Why a steer may not go, in Node's words and order (`steer` in `control.ts`).
     fn steer_refusal(&self, thread_id: &str, command: &Map<String, Value>) -> Result<(), String> {
+        if self.in_flight_sends.contains_key(thread_id) {
+            return Err(EARLIER_STEER_UNKNOWN.into());
+        }
         let thread = self.can_act(thread_id, true)?;
         if !self.provider_offers(thread, |c| c.steer == Some(true)) {
             return Err("This provider does not support native steering. Queue a follow-up instead.".into());
@@ -11714,6 +11799,7 @@ impl CoordinatorActor {
             let head_id = head.id.clone();
             if let Ok(item) = self.followups.claim(&head_id, |i| i.wake_up == Some(true), &watchers) {
                 self.shell_dirty = true;
+                self.busy_thread_ids.hold(&thread_id);
                 self.send_followup(item, None);
             }
         }
@@ -11721,7 +11807,7 @@ impl CoordinatorActor {
     }
 
     /// Sends a follow-up the queue took, as the client that queued it, and settles it once the send is answered. A
-    /// steered one carries its command's reply, answered once it is settled.
+    /// steered one carries its command's reply, answered once it is settled. The caller holds the thread for the send.
     fn send_followup(&mut self, item: QueuedFollowup, answer: Option<FollowupAnswer>) {
         if let Some(answer) = answer {
             self.followup_answers.insert(item.id.clone(), answer);
@@ -11748,7 +11834,6 @@ impl CoordinatorActor {
             let _ = self_tx.send(ActorMessage::FollowupSent { item_id, draft_id, outcome });
         });
         let is_wake_up = item.wake_up == Some(true);
-        self.busy_thread_ids.insert(item.thread_id.clone());
         self.spawn_cmd_manual_send(Some(item.thread_id), client, &command, message_id, is_wake_up, reply);
     }
 
@@ -12391,7 +12476,7 @@ impl CoordinatorActor {
             .filter(|v| !v.is_empty())
             .unwrap_or(HOST_VERSION);
 
-        let busy_ids: Vec<&String> = self.busy_thread_ids.iter().collect();
+        let busy_ids: Vec<&String> = self.busy_thread_ids.0.keys().collect();
         let owlets_root = crate::owlets::owlets_root(&self.data_directory);
         let owlet_projects: HashSet<String> = self
             .threads
@@ -15642,6 +15727,194 @@ mod tests {
         coord.shutdown().await;
     }
 
+    /// A Watcher whose own thread is this one.
+    fn watcher_on(dir: &Path, thread_id: &str) -> crate::watcher::WatcherMaster {
+        let host_id = "00000000-0000-4000-8000-000000000001";
+        let mut watcher = crate::watcher::WatcherMaster::new(dir, host_id, false);
+        watcher.records.update(|record| {
+            record.current = Some(crate::watcher::WatcherIdentity {
+                target: crate::watcher::WatcherThreadTarget::new(host_id, thread_id),
+                project_id: "watcher".into(), provider: "codex".into(), creation_operation_id: Uuid::new_v4().to_string(), created_at: now_iso(),
+            });
+            Ok(())
+        }).unwrap();
+        watcher
+    }
+
+    /// A permission mode the session would not follow is refused whole (#2973): the thread keeps its mode and everything else
+    /// the command named, and Watcher's own thread is not reported changed either. A thread with no session takes any.
+    #[tokio::test]
+    async fn a_mode_the_session_would_not_follow_is_refused_whole() {
+        let dir = tempdir().unwrap();
+        let (coord, mock, client, thread_id) = failing_workspace(dir.path()).await;
+        let configure = |extra: Value| {
+            let mut command = json!({ "type": "configure-thread", "threadId": thread_id });
+            command.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            coord.run_command(client.clone(), command.as_object().unwrap().clone())
+        };
+        let widened = configure(json!({ "runtimeMode": "full-access" })).await.unwrap();
+        assert_eq!((&widened["error"], &widened["host"]["threads"][0]["runtimeMode"]), (&Value::Null, &json!("full-access")));
+        fail_a_turn(&coord, &mock, &client, &thread_id).await;
+
+        let effort = coord.shell(true).await.unwrap()["host"]["threads"][0]["reasoningEffort"].clone();
+        let refused = configure(json!({ "runtimeMode": "approval-required", "reasoningEffort": "high" })).await.unwrap();
+        assert_eq!(refused["error"], "Codex’s permission mode can’t change on this host once a thread has started. Nothing was changed. A host set to Node follows the modes it offers.");
+        let thread = &refused["host"]["threads"][0];
+        assert_eq!((&thread["runtimeMode"], &thread["reasoningEffort"]), (&json!("full-access"), &effort));
+        assert_ne!(effort, "high");
+
+        let mut watcher = watcher_on(dir.path(), &thread_id);
+        let told = watcher.set_permission(&json!({ "runtimeMode": "approval-required" }), &coord, None).await;
+        assert_eq!((&told["code"], &watcher.records.view().last_runtime_mode), (&json!("PROVIDER_UNAVAILABLE"), &None));
+
+        // The mode it has, named beside an effort, is no change of mode.
+        let changed = configure(json!({ "runtimeMode": "full-access", "reasoningEffort": "high" })).await.unwrap();
+        assert_eq!((&changed["error"], &changed["host"]["threads"][0]["reasoningEffort"]), (&Value::Null, &json!("high")));
+        coord.shutdown().await;
+    }
+
+    /// A change of mode is measured from what the thread runs in, which where it has no saved mode is its session's own.
+    #[tokio::test]
+    async fn choosing_the_mode_a_session_already_runs_in_is_no_change() {
+        let dir = tempdir().unwrap();
+        let (coord, mock, client, thread_id) = failing_workspace(dir.path()).await;
+        mock.answer_session_mode(SessionMode::Keeps { runs_in: Some("approval-required".into()), instead: crate::provider::MODE_IN_A_NEW_THREAD });
+        let choose = |mode: &str| coord.run_command(client.clone(), json!({ "type": "configure-thread", "threadId": thread_id, "runtimeMode": mode }).as_object().unwrap().clone());
+
+        let refused = choose("full-access").await.unwrap();
+        assert_eq!(refused["error"], "Codex’s permission mode can’t change on this host once a thread has started. Nothing was changed. Start a new thread in the mode you want.");
+        assert_eq!(refused["host"]["threads"][0]["runtimeMode"], Value::Null);
+        let chosen = choose("approval-required").await.unwrap();
+        assert_eq!((&chosen["error"], &chosen["host"]["threads"][0]["runtimeMode"]), (&Value::Null, &json!("approval-required")));
+        coord.shutdown().await;
+    }
+
+    const CODEX_THREAD: &str = "00000000-0000-4000-8000-000000000010";
+
+    /// A host on the fake Codex, whose data folder is the host's own.
+    fn codex_host(dir: &Path) -> CoordinatorHandle {
+        use crate::providers::codex::{CodexAdapter, CodexAdapterConfig};
+        std::fs::write(dir.join("script.json"), json!({ "reply": "Done" }).to_string()).unwrap();
+        let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/fakeCodexAppServer.mjs");
+        let codex = Arc::new(CodexAdapter::new(CodexAdapterConfig::fake(dir.to_path_buf(), fake.into())));
+        let providers: BTreeMap<String, Arc<dyn ProviderAdapter>> = [("codex".to_string(), codex as Arc<dyn ProviderAdapter>)].into();
+        CoordinatorHandle::spawn(dir.to_path_buf(), "00000000-0000-4000-8000-000000000001".into(), true, providers).unwrap()
+    }
+
+    async fn codex_command(coord: &CoordinatorHandle, may_answer: bool, command: Value) -> Value {
+        let client = ClientContext { client_id: "c1".into(), user: "Test Desktop".into(), may_answer };
+        coord.run_command(client, command.as_object().unwrap().clone()).await.unwrap()
+    }
+
+    /// Connects the host's Codex, and gives a thread in full access there, once it has had its first turn.
+    async fn full_access_codex_thread(dir: &Path) -> CoordinatorHandle {
+        let coord = codex_host(dir);
+        codex_command(&coord, true, json!({ "type": "connect", "provider": "codex" })).await;
+        let shell = codex_command(&coord, true, json!({ "type": "create-project", "title": "Repo", "path": dir.to_string_lossy(), "useExisting": true })).await;
+        codex_command(&coord, true, json!({ "type": "create-thread", "threadId": CODEX_THREAD, "projectId": shell["host"]["projects"][0]["id"], "title": "Source",
+            "modelId": shell["host"]["models"][0]["id"], "workingCopy": "shared", "runtimeMode": "full-access" })).await;
+        codex_turn(&coord).await;
+        coord
+    }
+
+    async fn codex_turn(coord: &CoordinatorHandle) {
+        let sent = codex_command(coord, true, json!({ "type": "manual-send", "threadId": CODEX_THREAD, "text": "Hello" })).await;
+        assert_eq!(sent["error"], Value::Null);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while coord.shell(true).await.unwrap()["host"]["threads"][0]["status"] != "idle" {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("the turn never ended");
+    }
+
+    /// The approval policy and sandbox Codex was last told by this method.
+    fn codex_told(dir: &Path, method: &str) -> Value {
+        let requests = std::fs::read_to_string(dir.join("requests.jsonl")).unwrap();
+        let last = requests.lines().rev().map(|line| serde_json::from_str::<Value>(line).unwrap()).find(|request| request["method"] == method).unwrap();
+        json!([last["params"]["approvalPolicy"], last["params"]["sandbox"]])
+    }
+
+    /// A fork runs in its own choice, which is the one its client was allowed: one that names none, from a client that may
+    /// not answer, asks for approval though its source runs in full access.
+    #[tokio::test]
+    async fn a_fork_that_names_no_mode_asks_for_approval_whatever_its_source_runs_in() {
+        let dir = tempdir().unwrap();
+        let coord = full_access_codex_thread(dir.path()).await;
+        assert_eq!(codex_told(dir.path(), "thread/start"), json!(["never", "danger-full-access"]));
+        let reply = coord.detail(CODEX_THREAD.into()).await.unwrap().unwrap().messages.last().unwrap().id.clone();
+        let fork = "00000000-0000-4000-8000-000000000011";
+        let shell = codex_command(&coord, false, json!({ "type": "fork-thread", "threadId": CODEX_THREAD, "messageId": reply, "newThreadId": fork })).await;
+        let forked = shell["host"]["threads"].as_array().unwrap().iter().find(|t| t["id"] == fork).unwrap_or_else(|| panic!("{}", shell["error"]));
+        assert_eq!((&forked["startedFrom"]["route"], &forked["runtimeMode"]), (&json!("fork"), &Value::Null));
+        assert_eq!(codex_told(dir.path(), "thread/fork"), json!(["untrusted", "read-only"]));
+        coord.shutdown().await;
+    }
+
+    /// The mode a Codex session goes on in is the one that may be chosen, and choosing it puts right a thread that shows
+    /// another. That is the narrower of its record's and its thread's, whichever of them it is.
+    #[tokio::test]
+    async fn a_thread_that_shows_another_mode_than_its_session_runs_in_takes_that_one_alone() {
+        let dir = tempdir().unwrap();
+        let mut coord = full_access_codex_thread(dir.path()).await;
+        let refusal = json!("Codex’s permission mode can’t change on this host once a thread has started. Nothing was changed. Start a new thread in the mode you want.");
+        for (mode, effort, error) in [("full-access", "high", Value::Null), ("approval-required", "low", refusal)] {
+            let shell = codex_command(&coord, true, json!({ "type": "configure-thread", "threadId": CODEX_THREAD, "runtimeMode": mode, "reasoningEffort": effort })).await;
+            let thread = &shell["host"]["threads"][0];
+            assert_eq!((&shell["error"], &thread["runtimeMode"], &thread["reasoningEffort"]), (&error, &json!("full-access"), &json!("high")), "{mode}");
+        }
+        for (record, shown) in [("approval-required", "full-access"), ("full-access", "approval-required")] {
+            coord.shutdown().await;
+            let path = dir.path().join("codex-threads.json");
+            let mut records: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            records.as_object_mut().unwrap().values_mut().for_each(|thread| thread["runtimeMode"] = json!(record));
+            std::fs::write(&path, records.to_string()).unwrap();
+            coord = codex_host(dir.path());
+            codex_command(&coord, true, json!({ "type": "connect", "provider": "codex" })).await;
+            let choose = |mode: &str| codex_command(&coord, true, json!({ "type": "configure-thread", "threadId": CODEX_THREAD, "runtimeMode": mode }));
+            for mode in ["full-access", "auto"] {
+                let refused = choose(mode).await;
+                assert_eq!(refused["error"], "Codex’s permission mode can’t change on this host once a thread has started. Nothing was changed. Start a new thread in the mode you want.", "{mode}");
+                assert_eq!(refused["host"]["threads"][0]["runtimeMode"], shown, "{mode}");
+            }
+            let chosen = choose("approval-required").await;
+            assert_eq!((&chosen["error"], &chosen["host"]["threads"][0]["runtimeMode"]), (&Value::Null, &json!("approval-required")));
+            codex_turn(&coord).await;
+            assert_eq!(codex_told(dir.path(), "thread/resume"), json!(["untrusted", "read-only"]), "{record}");
+        }
+        coord.shutdown().await;
+    }
+
+    /// A thread's session is its current provider's, whichever provider's model a change names, so a thread Sotto never saw
+    /// start still cannot leave the provider that made it one. The provider it goes to is asked of its own.
+    #[tokio::test]
+    async fn a_thread_cannot_leave_a_provider_that_made_it_a_session() {
+        let dir = tempdir().unwrap();
+        let (codex, grok) = (Arc::new(MockProviderAdapter::new("codex")), Arc::new(MockProviderAdapter::new("grok")));
+        let providers: BTreeMap<String, Arc<dyn ProviderAdapter>> = [("codex".to_string(), codex.clone() as Arc<dyn ProviderAdapter>), ("grok".into(), grok.clone())].into();
+        let coord = CoordinatorHandle::spawn(dir.path().to_path_buf(), "00000000-0000-4000-8000-000000000001".into(), false, providers).unwrap();
+        let client = ClientContext { client_id: "c1".into(), user: "Test Desktop".into(), may_answer: true };
+        let run = |command: Value| coord.run_command(client.clone(), command.as_object().unwrap().clone());
+        let shell = run(json!({ "type": "create-project", "provider": "codex", "title": "Moving", "path": dir.path().to_string_lossy(), "useExisting": true })).await.unwrap();
+        let thread_id = "00000000-0000-4000-8000-00000000000e";
+        run(json!({ "type": "create-thread", "threadId": thread_id, "projectId": shell["host"]["projects"][0]["id"], "title": "Moving",
+            "modelId": "native:codex:model:fixture-model", "workingCopy": "shared", "runtimeMode": "approval-required" })).await.unwrap();
+
+        let kept = || SessionMode::Keeps { runs_in: None, instead: crate::provider::MODE_IN_A_NEW_THREAD };
+        for (codexs, groks, error, provider, mode) in [
+            (kept(), SessionMode::NoSession, json!("Choose a model from this thread provider. Existing sessions cannot move between providers."), "codex", "approval-required"),
+            (SessionMode::Follows, SessionMode::NoSession, json!("Choose a model from this thread provider. Existing sessions cannot move between providers."), "codex", "approval-required"),
+            (SessionMode::NoSession, kept(), json!("Grok Build’s permission mode can’t change on this host once a thread has started. Nothing was changed. Start a new thread in the mode you want."), "codex", "approval-required"),
+            (SessionMode::NoSession, SessionMode::NoSession, Value::Null, "grok", "full-access"),
+        ] {
+            codex.answer_session_mode(codexs);
+            grok.answer_session_mode(groks);
+            let shell = run(json!({ "type": "configure-thread", "threadId": thread_id, "modelId": "native:grok:model:fixture-model", "runtimeMode": "full-access" })).await.unwrap();
+            let thread = &shell["host"]["threads"][0];
+            assert_eq!((&shell["error"], &thread["providerId"], &thread["runtimeMode"]), (&error, &json!(provider), &json!(mode)));
+        }
+        coord.shutdown().await;
+    }
+
     /// Thread drafts as Node keeps them: a socket client's save is kept in `agents.json` and shown to every client, a
     /// save refused is said in its own answer alone, a draft survives a restart, the draft goes once its revision is
     /// queued as a prompt, and there is never a recovered draft to use.
@@ -15825,6 +16098,369 @@ mod tests {
         let (sent, ()) = tokio::join!(send, snooze);
         sent.unwrap();
         coord.shutdown().await;
+    }
+
+    /// What a test has a held call end with.
+    enum Go {
+        Through,
+        Refused,
+    }
+
+    /// Hands a test each send and settings change as it reaches the provider, held until the test says how it ends.
+    struct HeldAdapter {
+        inner: MockProviderAdapter,
+        calls: mpsc::UnboundedSender<(String, oneshot::Sender<Go>)>,
+    }
+
+    impl HeldAdapter {
+        /// Waits until the test says how this call ends.
+        async fn held(&self, what: String) -> Result<(), String> {
+            let (go, told) = oneshot::channel();
+            self.calls.send((what, go)).unwrap();
+            match told.await.unwrap_or(Go::Through) {
+                Go::Through => Ok(()),
+                Go::Refused => Err("The provider said no.".into()),
+            }
+        }
+    }
+
+    impl ProviderAdapter for HeldAdapter {
+        fn id(&self) -> &str { self.inner.id() }
+        fn name(&self) -> &str { self.inner.name() }
+        fn status(&self) -> AgentProviderStatus { self.inner.status() }
+        fn models(&self) -> Vec<AgentModel> { self.inner.models() }
+        fn connect(&self, tx: mpsc::UnboundedSender<ProviderEvent>) -> BoxFuture<'_, Result<(), String>> { self.inner.connect(tx) }
+        fn disconnect(&self) -> BoxFuture<'_, Result<(), String>> { self.inner.disconnect() }
+        fn create_thread(&self, thread_id: String, cwd: String, model_id: Option<String>, runtime_mode: Option<String>, reasoning_effort: Option<String>) -> BoxFuture<'_, Result<(), String>> {
+            self.inner.create_thread(thread_id, cwd, model_id, runtime_mode, reasoning_effort)
+        }
+        fn send_message(&self, req: SendMessageRequest) -> BoxFuture<'_, Result<SendMessageAck, String>> {
+            Box::pin(async move {
+                self.held(format!("send {} in {}", req.text, req.runtime_mode.as_deref().unwrap_or("none"))).await?;
+                self.inner.send_message(req).await
+            })
+        }
+        fn configure_thread(&self, _thread_id: String, _model_id: Option<String>, runtime_mode: Option<String>, reasoning_effort: Option<String>) -> BoxFuture<'_, Result<(), String>> {
+            Box::pin(self.held(format!("set {}", runtime_mode.or(reasoning_effort).unwrap_or_default())))
+        }
+        fn answer_request(&self, input: AnswerRequestInput) -> BoxFuture<'_, Result<(), String>> { self.inner.answer_request(input) }
+        fn interrupt(&self, thread_id: String) -> BoxFuture<'_, Result<(), String>> { self.inner.interrupt(thread_id) }
+        fn compact(&self, thread_id: String) -> BoxFuture<'_, Result<(), String>> { self.inner.compact(thread_id) }
+    }
+
+    /// A host whose one thread, in full access, is on a `HeldAdapter`.
+    struct HeldHost {
+        coord: CoordinatorHandle,
+        calls: mpsc::UnboundedReceiver<(String, oneshot::Sender<Go>)>,
+        client: ClientContext,
+    }
+
+    impl HeldHost {
+        const THREAD: &'static str = "00000000-0000-4000-8000-00000000000c";
+
+        async fn start(dir: &Path) -> Self {
+            let project_dir = dir.join("project");
+            std::fs::create_dir_all(&project_dir).unwrap();
+            let (tx, calls) = mpsc::unbounded_channel();
+            let adapter = Arc::new(HeldAdapter { inner: MockProviderAdapter::new("codex"), calls: tx });
+            let providers: BTreeMap<String, Arc<dyn ProviderAdapter>> = [("codex".to_string(), adapter as Arc<dyn ProviderAdapter>)].into();
+            let coord = CoordinatorHandle::spawn(dir.to_path_buf(), "00000000-0000-4000-8000-000000000001".into(), false, providers).unwrap();
+            let host = Self { coord, calls, client: ClientContext { client_id: "c1".into(), user: "Test Desktop".into(), may_answer: true } };
+            let shell = host.run(json!({ "type": "create-project", "provider": "codex", "title": "Held", "path": project_dir.to_string_lossy(), "useExisting": true })).await.unwrap();
+            host.run(json!({ "type": "create-thread", "threadId": Self::THREAD, "projectId": shell["host"]["projects"][0]["id"], "title": "Held",
+                "modelId": "native:codex:model:fixture-model", "workingCopy": "shared", "runtimeMode": "full-access" })).await.unwrap();
+            host
+        }
+
+        /// Gives the host a command now, in this order with the others, and answers its reply.
+        fn start_command(&self, command: Value) -> impl std::future::Future<Output = Result<Value, CoordinatorError>> {
+            let answered = self.coord.enqueue_command_with_context(self.client.clone(), command.as_object().unwrap().clone(), None, None, Some(Self::THREAD.into())).unwrap();
+            async move { tokio::time::timeout(Duration::from_secs(10), answered).await.expect("the command was answered").expect("the host kept the command's reply") }
+        }
+
+        async fn run(&self, command: Value) -> Result<Value, CoordinatorError> {
+            self.start_command(command).await
+        }
+
+        fn set(&self, key: &str, value: &str) -> impl std::future::Future<Output = Result<Value, CoordinatorError>> {
+            self.start_command(json!({ "type": "configure-thread", "threadId": Self::THREAD, key: value }))
+        }
+
+        /// The composer's Send, which goes on the global lane.
+        fn send(&self, text: &str) -> impl std::future::Future<Output = Result<Value, CoordinatorError>> {
+            self.start_command(json!({ "type": "send", "draft": { "threadId": Self::THREAD, "draftId": Uuid::new_v4().to_string(), "text": text } }))
+        }
+
+        fn prompt(&self, delivery: &str, text: &str) -> WatcherPrompt {
+            let id = || Uuid::new_v4().to_string();
+            WatcherPrompt { thread_id: Self::THREAD.into(), text: text.into(), draft_id: id(), message_id: id(), delivery: delivery.into(), admitted: None,
+                expected_turn_id: None, expected_last_user_message_id: None }
+        }
+
+        /// Gives the host a prompt of Watcher's now, in this order with the commands. Answers its delivery or its refusal's code.
+        fn watcher(&self, prompt: WatcherPrompt) -> tokio::task::JoinHandle<Result<String, &'static str>> {
+            let (coord, client) = (self.coord.clone(), self.client.clone());
+            tokio::spawn(async move {
+                let sent = coord.watcher_send_message(prompt, client);
+                tokio::time::timeout(Duration::from_secs(10), sent).await.expect("Watcher was answered").map(|told| told.0).map_err(|refused| refused.code)
+            })
+        }
+
+        /// The next send or settings change to reach the provider, and how to end it.
+        async fn reached(&mut self, what: &str) -> oneshot::Sender<Go> {
+            let (reached, go) = tokio::time::timeout(Duration::from_secs(10), self.calls.recv()).await.unwrap_or_else(|_| panic!("“{what}” never reached the provider")).unwrap();
+            assert_eq!(reached, what);
+            go
+        }
+
+        async fn shell(&self) -> Value {
+            self.coord.shell(true).await.unwrap()
+        }
+    }
+
+    /// Watcher's Stop goes beside the thread's lane. Its end lets go of its own hold alone: what waits in the lane and in the
+    /// queue goes on waiting for the settings change that holds the thread.
+    #[tokio::test]
+    async fn a_stop_beside_a_thread_lane_never_ends_the_lanes_own_hold() {
+        let dir = tempdir().unwrap();
+        let mut host = HeldHost::start(dir.path()).await;
+        let setting = host.set("reasoningEffort", "high");
+        let set = host.reached("set high").await;
+        let renaming = host.start_command(json!({ "type": "rename-thread", "threadId": HeldHost::THREAD, "title": "Renamed" }));
+        host.run(json!({ "type": "queue-followup", "threadId": HeldHost::THREAD, "draftId": Uuid::new_v4().to_string(), "text": "Next" })).await.unwrap();
+
+        host.coord.watcher_interrupt(HeldHost::THREAD.into(), host.client.clone()).await.unwrap();
+        let shell = host.shell().await;
+        assert_eq!((&shell["host"]["threads"][0]["title"], &shell["followups"][0]["status"]), (&json!("Held"), &json!("queued")));
+        assert_eq!(shell["busyThreadIds"], json!([HeldHost::THREAD]));
+
+        let _ = set.send(Go::Through);
+        setting.await.unwrap();
+        assert_eq!(renaming.await.unwrap()["host"]["threads"][0]["title"], "Renamed");
+        host.coord.shutdown().await;
+    }
+
+    /// One send at a time is on its way to a thread, so what its provider says is about that one. While the composer's is,
+    /// Watcher's is turned down either way it goes, another waits in the queue, and the history gets the composer's alone.
+    #[tokio::test]
+    async fn a_thread_has_one_send_on_its_way() {
+        let dir = tempdir().unwrap();
+        let mut host = HeldHost::start(dir.path()).await;
+        let sending = host.send("Composed");
+        let composed = host.reached("send Composed in full-access").await;
+        for delivery in ["now", "steer"] {
+            assert_eq!(host.watcher(host.prompt(delivery, "Beside")).await.unwrap(), Err("THREAD_BUSY"), "{delivery}");
+        }
+        assert_eq!(host.run(json!({ "type": "steer", "threadId": HeldHost::THREAD, "text": "Beside" })).await.unwrap()["error"], EARLIER_STEER_UNKNOWN);
+        assert_eq!(host.watcher(host.prompt("queue", "Queued")).await.unwrap(), Ok("queued".into()));
+        let shell = host.run(json!({ "type": "manual-send", "threadId": HeldHost::THREAD, "text": "Third" })).await.unwrap();
+        assert_eq!((&shell["followups"][0]["text"], &shell["followups"][1]["text"]), (&json!("Queued"), &json!("Third")));
+
+        let _ = composed.send(Go::Through);
+        assert_eq!(sending.await.unwrap()["error"], Value::Null);
+        let detail = host.coord.detail(HeldHost::THREAD.into()).await.unwrap().unwrap();
+        assert_eq!(detail.messages.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["Composed"]);
+        host.coord.shutdown().await;
+    }
+
+    /// While the provider takes a permission mode, no prompt leaves with the one before it: the composer's send is turned
+    /// down with its words kept, and Watcher's with nothing kept. One of Watcher's after the change goes in the user's mode.
+    #[tokio::test]
+    async fn no_prompt_leaves_while_its_threads_permission_mode_changes() {
+        let dir = tempdir().unwrap();
+        let mut host = HeldHost::start(dir.path()).await;
+        let setting = host.set("runtimeMode", "approval-required");
+        let set = host.reached("set approval-required").await;
+        let refused = host.send("Composed").await.unwrap();
+        assert_eq!((&refused["error"], &refused["threadDrafts"][0]["text"]), (&json!(EARLIER_ACTION_UNKNOWN), &json!("Composed")));
+        for delivery in ["now", "steer"] {
+            assert_eq!(host.watcher(host.prompt(delivery, "Beside")).await.unwrap(), Err("THREAD_BUSY"), "{delivery}");
+        }
+        let shell = host.shell().await;
+        assert_eq!((&shell["followups"], shell["threadDrafts"].as_array().unwrap().len()), (&json!([]), 1));
+
+        let _ = set.send(Go::Through);
+        assert_eq!(setting.await.unwrap()["error"], Value::Null);
+        let after = host.watcher(host.prompt("now", "After"));
+        let _ = host.reached("send After in approval-required").await.send(Go::Through);
+        assert_eq!(after.await.unwrap(), Ok("accepted".into()));
+        let detail = host.coord.detail(HeldHost::THREAD.into()).await.unwrap().unwrap();
+        assert_eq!(detail.messages.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["After"]);
+        host.coord.shutdown().await;
+    }
+
+    /// A permission mode that waits its turn in the thread's lane is already the user's last choice, so the composer's send
+    /// waits for it too, and the prompts behind it in the lane go in their order once it is taken.
+    #[tokio::test]
+    async fn no_prompt_passes_a_permission_mode_that_waits_in_the_lane() {
+        let dir = tempdir().unwrap();
+        let mut host = HeldHost::start(dir.path()).await;
+        let effort = host.set("reasoningEffort", "high");
+        let first = host.reached("set high").await;
+        let mode = host.set("runtimeMode", "approval-required");
+        let after = host.start_command(json!({ "type": "manual-send", "threadId": HeldHost::THREAD, "text": "After" }));
+        assert_eq!(host.send("Composed").await.unwrap()["error"], EARLIER_ACTION_UNKNOWN);
+
+        let _ = first.send(Go::Through);
+        effort.await.unwrap();
+        let _ = host.reached("set approval-required").await.send(Go::Through);
+        mode.await.unwrap();
+        let _ = host.reached("send After in approval-required").await.send(Go::Through);
+        assert_eq!(after.await.unwrap()["error"], Value::Null);
+        host.coord.shutdown().await;
+    }
+
+    /// What may have changed since Watcher's own check is asked again as its prompt goes: the permission its start was admitted
+    /// with, the message and turn it names, and the thread's queue, whose prompts go first.
+    #[tokio::test]
+    async fn a_prompt_of_watchers_is_checked_again_as_it_goes() {
+        let dir = tempdir().unwrap();
+        let mut host = HeldHost::start(dir.path()).await;
+        let prompt = host.prompt("now", "Started");
+        let narrower = Some(WatcherPermission::Runtime { mode: "approval-required".into() });
+        assert_eq!(host.watcher(WatcherPrompt { admitted: narrower, ..prompt }).await.unwrap(), Err("TARGET_CHANGED"));
+        let admitted = Some(WatcherPermission::Runtime { mode: "full-access".into() });
+        let started = host.watcher(WatcherPrompt { admitted, ..host.prompt("now", "Started") });
+        let _ = host.reached("send Started in full-access").await.send(Go::Through);
+        assert_eq!(started.await.unwrap(), Ok("accepted".into()));
+
+        let thread = host.shell().await["host"]["threads"][0].clone();
+        let (turn, head) = (thread["lastTurn"]["id"].as_str().map(String::from), thread["lastUserMessageId"].as_str().map(String::from));
+        let steer = |turn: &Option<String>, head: &Option<String>| WatcherPrompt { expected_turn_id: turn.clone(), expected_last_user_message_id: head.clone(), ..host.prompt("steer", "Steered") };
+        assert_eq!(host.watcher(steer(&Some("gone".into()), &head)).await.unwrap(), Err("TURN_CHANGED"));
+        assert_eq!(host.watcher(steer(&turn, &Some("older".into()))).await.unwrap(), Err("TARGET_CHANGED"));
+        assert_eq!(host.watcher(host.prompt("now", "Beside")).await.unwrap(), Err("THREAD_BUSY"));
+        let steered = host.watcher(steer(&turn, &head));
+        let _ = host.reached("send Steered in full-access").await.send(Go::Through);
+        assert_eq!(steered.await.unwrap(), Ok("accepted".into()));
+        host.coord.shutdown().await;
+
+        let dir = tempdir().unwrap();
+        let mut host = HeldHost::start(dir.path()).await;
+        host.run(json!({ "type": "queue-followup", "threadId": HeldHost::THREAD, "draftId": Uuid::new_v4().to_string(), "text": "First" })).await.unwrap();
+        let _ = host.reached("send First in full-access").await.send(Go::Refused);
+        tokio::time::timeout(Duration::from_secs(10), async { while host.shell().await["followups"][0]["status"] != "failed" {} }).await.expect("the queued prompt failed");
+        assert_eq!(host.watcher(host.prompt("now", "Passing")).await.unwrap(), Err("THREAD_BUSY"));
+        assert_eq!(host.watcher(host.prompt("queue", "Behind")).await.unwrap(), Ok("queued".into()));
+        host.coord.shutdown().await;
+    }
+
+    /// The call whose prompt the coordinator turns down is told so in the refusal's own code and words, with its operation
+    /// ended and its prompt given back. A thread Watcher started is there all the same, and the answer says so.
+    #[tokio::test]
+    async fn watcher_is_told_the_coordinators_own_refusal() {
+        use crate::watcher_host::{WatcherControlCall, WatcherHostService};
+        let dir = tempdir().unwrap();
+        let mut host = HeldHost::start(dir.path()).await;
+        let host_id = "00000000-0000-4000-8000-000000000001";
+        let watcher = WatcherHostService::open(dir.path().into(), host_id.into(), host.coord.clone()).unwrap();
+        let first = host.shell().await;
+        watcher.observe_shell(&first);
+        let id = || Uuid::new_v4().to_string();
+        let (master, root, request_id, created_at) = (crate::watcher::WatcherThreadTarget::new(id(), id()), id(), id(), now_iso());
+        let identity = json!({ "target": master, "projectId": "watcher", "provider": "codex", "creationOperationId": id(), "createdAt": created_at });
+        let admit = |action: &str, thread_id: &str, mut input: Value| {
+            let target = json!({ "hostId": host_id, "threadId": thread_id });
+            input.as_object_mut().unwrap().extend([("requestId".into(), json!(request_id)), ("retryKey".into(), json!(id()))]);
+            let named = json!({ "name": if action == "start" { "start_thread" } else { "send_to_thread" }, "input": input });
+            let call: WatcherControlCall = serde_json::from_value(named.clone()).unwrap();
+            let mut operation = json!({ "id": id(), "requestId": request_id, "retryKey": input["retryKey"], "digest": call.digest(), "action": action, "target": target, "generation": 0,
+                "delivery": "now", "draftId": id(), "messageId": id(), "deliveryState": "queued", "createdAt": created_at, "updatedAt": created_at, "receiptId": id(), "cardId": id(), "anchorMessageId": root });
+            if action == "start" {
+                operation.as_object_mut().unwrap().extend([("creationReceiptId".into(), json!(id())), ("firstPromptReceiptId".into(), json!(id()))]);
+            }
+            let packet = json!({ "master": identity, "request": { "id": request_id, "watcher": master, "rootUserMessageId": root, "createdAt": created_at },
+                "ceiling": "full-access", "operation": operation, "call": named });
+            tokio::time::timeout(Duration::from_secs(10), watcher.admit_remote(packet, "c1", "Test Desktop", true))
+        };
+
+        let setting = host.set("runtimeMode", "approval-required");
+        let set = host.reached("set approval-required").await;
+        let sent = json!({ "target": { "hostId": host_id, "threadId": HeldHost::THREAD }, "text": "Beside", "delivery": "now" });
+        let refused = admit("send", HeldHost::THREAD, sent).await.unwrap();
+        assert_eq!((&refused["code"], &refused["message"], &refused["retryable"], &refused["receipt"]["deliveryState"]),
+            (&json!("THREAD_BUSY"), &json!("This thread is busy with another change. Nothing was sent. Try again shortly."), &json!(true), &json!("failed")));
+        let record = watcher.record_snapshot();
+        assert_eq!((record.operations[0].refusal_code.as_deref(), record.requests[0].participants[0].prompt_count), (Some("THREAD_BUSY"), 0));
+        let _ = set.send(Go::Through);
+        setting.await.unwrap();
+
+        // The start stands still once its thread is made, while the user narrows that thread's permission.
+        let started = id();
+        let start = json!({ "project": { "hostId": host_id, "projectId": first["host"]["projects"][0]["id"] }, "modelId": "native:codex:model:fixture-model", "title": "Worker", "firstPrompt": "Begin",
+            "permission": { "kind": "runtime", "mode": "full-access" }, "workingCopy": { "kind": "shared" } });
+        let mut starting = std::pin::pin!(admit("start", &started, start));
+        while !host.shell().await["host"]["threads"].as_array().unwrap().iter().any(|t| t["id"] == started.as_str()) {
+            tokio::select! { biased; told = &mut starting => panic!("{told:?}"), () = std::future::ready(()) => {} }
+        }
+        let narrowed = host.start_command(json!({ "type": "configure-thread", "threadId": started, "runtimeMode": "approval-required" }));
+        let _ = host.reached("set approval-required").await.send(Go::Through);
+        narrowed.await.unwrap();
+        let refused = starting.await.unwrap();
+        assert_eq!((&refused["code"], &refused["message"], &refused["receipt"]["target"]["threadId"]), (&json!("TARGET_CHANGED"),
+            &json!("The thread was started, but its first prompt was not sent. Send it to that thread rather than start another. This thread’s permission is no longer the one Watcher started it with. Nothing was sent."), &json!(started)));
+        assert!(host.coord.detail(started).await.unwrap().unwrap().messages.is_empty());
+        host.coord.shutdown().await;
+    }
+
+    /// Watcher's permission change is told by what its own thread came to, not by the host's error, which another thread's
+    /// command set while the provider took the change.
+    #[tokio::test]
+    async fn watchers_permission_change_is_told_by_its_own_outcome() {
+        let dir = tempdir().unwrap();
+        let mut host = HeldHost::start(dir.path()).await;
+        let mut watcher = watcher_on(dir.path(), HeldHost::THREAD);
+        let (coord, asked) = (host.coord.clone(), json!({ "runtimeMode": "approval-required" }));
+        let changing = tokio::spawn(async move { (watcher.set_permission(&asked, &coord, None).await, watcher.records.view().last_runtime_mode.clone()) });
+        let set = host.reached("set approval-required").await;
+        let refused = host.run(json!({ "type": "configure-thread", "threadId": "another", "reasoningEffort": "high" })).await.unwrap();
+        assert_eq!(refused["error"], NO_THREAD);
+        let _ = set.send(Go::Through);
+        let (told, kept) = changing.await.unwrap();
+        assert_eq!((&told["status"], kept.as_deref()), (&json!("ok"), Some("approval-required")), "{told}");
+        host.coord.shutdown().await;
+    }
+
+    /// No setting changes under a send on its way, which names the ones it left with. A change of only the effort holds
+    /// back no send, as Node's `holdsNothingBack` has it.
+    #[tokio::test]
+    async fn no_setting_changes_under_a_send_and_an_effort_holds_none_back() {
+        let dir = tempdir().unwrap();
+        let mut host = HeldHost::start(dir.path()).await;
+        let effort = host.set("reasoningEffort", "high");
+        let set = host.reached("set high").await;
+        let sending = host.send("Composed");
+        let sent = host.reached("send Composed in full-access").await;
+        let _ = set.send(Go::Through);
+        effort.await.unwrap();
+        for (key, value) in [("runtimeMode", "approval-required"), ("reasoningEffort", "low")] {
+            assert_eq!(host.set(key, value).await.unwrap()["error"], EARLIER_ACTION_UNKNOWN, "{key}");
+        }
+        let _ = sent.send(Go::Through);
+        let thread = &sending.await.unwrap()["host"]["threads"][0];
+        assert_eq!((&thread["runtimeMode"], &thread["reasoningEffort"]), (&json!("full-access"), &json!("high")));
+        host.coord.shutdown().await;
+    }
+
+    /// However a permission change ends, its hold ends with it: refused, or with the client that asked for it gone.
+    #[tokio::test]
+    async fn a_permission_change_that_ends_lets_prompts_go() {
+        let dir = tempdir().unwrap();
+        let mut host = HeldHost::start(dir.path()).await;
+        let setting = host.set("runtimeMode", "approval-required");
+        let _ = host.reached("set approval-required").await.send(Go::Refused);
+        assert_eq!(setting.await.unwrap()["error"], "The provider said no.");
+        let sending = host.send("Composed");
+        let _ = host.reached("send Composed in full-access").await.send(Go::Refused);
+        sending.await.unwrap_err();
+        drop(host.set("runtimeMode", "approval-required"));
+        let _ = host.reached("set approval-required").await.send(Go::Through);
+        let renamed = host.run(json!({ "type": "rename-thread", "threadId": HeldHost::THREAD, "title": "Renamed" })).await.unwrap();
+        assert_eq!(renamed["host"]["threads"][0]["runtimeMode"], "approval-required");
+        let sending = host.send("Composed");
+        let _ = host.reached("send Composed in approval-required").await.send(Go::Through);
+        assert_eq!(sending.await.unwrap()["error"], Value::Null);
+        host.coord.shutdown().await;
     }
 
     /// A snooze whose time has come ends without a command, and every client is told.

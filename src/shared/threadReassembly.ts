@@ -6,6 +6,8 @@ interface HeldThreads {
   readonly records: ReadonlyMap<string, AgentThread>
   readonly order: readonly string[]
   readonly list: readonly AgentThread[]
+  /** Indices whose thread record changed in place when order and length stayed the same; undefined on full/reordered snapshots. */
+  readonly replaced?: readonly number[]
 }
 
 /**
@@ -32,6 +34,8 @@ export interface ThreadReassembly {
   peek(wire: unknown): AgentThread[] | undefined
   /** The whole array last put back from a broadcast, or undefined before the first. */
   current(): AgentThread[] | undefined
+  /** Indices replaced in place on the last applied delta when order and length did not change; undefined otherwise. */
+  lastReplaced(): readonly number[] | undefined
   /**
    * `peek`, for a reply that may have overtaken the broadcast it was measured from. Main measures a reply from the last
    * broadcast it sent the window, and sends the two separately, so on a busy computer the reply can arrive first (#1939).
@@ -69,6 +73,7 @@ export function createThreadReassembly(): ThreadReassembly {
   return Object.assign(apply, {
     peek,
     current: (): AgentThread[] | undefined => held === null ? undefined : [...held.list],
+    lastReplaced: (): readonly number[] | undefined => held?.replaced,
     peekOnArrival,
   })
 }
@@ -94,16 +99,20 @@ function resolve(held: HeldThreads | null, wire: unknown): HeldThreads | undefin
   const ids = (order as string[] | undefined) ?? held.order
   const listed = new Set(ids)
   if (listed.size !== ids.length) return undefined
+  const replaced: number[] | undefined = order === undefined && gone.size === 0 ? [] : undefined
   const list: AgentThread[] = []
-  for (const id of ids) {
-    const record = updates.get(id) ?? (gone.has(id) ? undefined : held.records.get(id))
+  for (let index = 0; index < ids.length; index++) {
+    const id = ids[index]!
+    const updated = updates.get(id)
+    if (updated !== undefined && replaced !== undefined) replaced.push(index)
+    const record = updated ?? (gone.has(id) ? undefined : held.records.get(id))
     if (record === undefined) return undefined
     list.push(record)
   }
   // Every changed record has its place, and every held thread is either still listed or said to have gone.
   for (const id of updates.keys()) if (!listed.has(id)) return undefined
   for (const id of held.order) if (gone.has(id) === listed.has(id)) return undefined
-  return { revision, records: new Map(list.map(thread => [thread.id, thread] as const)), order: ids, list }
+  return { revision, records: new Map(list.map(thread => [thread.id, thread] as const)), order: ids, list, ...(replaced !== undefined ? { replaced } : {}) }
 }
 
 function isRecord(value: unknown): value is AgentThread {

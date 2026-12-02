@@ -531,7 +531,7 @@ export function ThreadPane({ row, state, command, store, focused, promptId, erro
         <span className="thread-workspace__where" ref={whereFit}>
         <span className="thread-workspace__crumb" data-has-working-copy={Boolean(workingCopy) || undefined}><span title={crumb}>{crumb}</span>{workingCopy}
           {row.settledBy === 'thread' || row.settledBy === 'project' ? <span className="thread-workspace__tag"><Trans>Settled</Trans></span> : null}
-          {!rowConnected ? <span className="thread-workspace__tag" data-tone="warning">{t({ message: `${provider} disconnected`, comment: '{provider} is the provider\'s name, such as Codex.' })}</span> : null}
+          {!rowConnected ? <span className="thread-workspace__tag" data-tone="warning">{row.reconnecting ? t`Reconnecting` : t({ message: `${provider} disconnected`, comment: '{provider} is the provider\'s name, such as Codex.' })}</span> : null}
         </span>
         <span className="thread-workspace__branches" ref={setBranchSlot} />
         </span>

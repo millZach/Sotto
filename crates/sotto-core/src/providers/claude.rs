@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::provider::{
     AnswerRequestInput, BoxFuture, ProviderAdapter, ProviderEvent, SendMessageAck,
-    SendMessageRequest, ThreadForkRequest, ThreadForkResult,
+    SendMessageRequest, SessionMode, ThreadForkRequest, ThreadForkResult,
 };
 use crate::stores::StoredMessage;
 use crate::thread_tools::{ScopedServer, ThreadTools};
@@ -1355,6 +1355,11 @@ impl ProviderAdapter for ClaudeAdapter {
             });
             Ok(())
         })
+    }
+
+    /// Its process is started again in the chosen mode (`ensure_thread_session`), or the send fails.
+    fn session_mode(&self, thread_id: &str, started: bool, _saved: Option<&str>) -> SessionMode {
+        if started || self.shared.records.lock().unwrap().contains_key(thread_id) { SessionMode::Follows } else { SessionMode::NoSession }
     }
 
     fn create_thread(

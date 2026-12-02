@@ -731,8 +731,10 @@ export const agentThreadSchema = z.object({
   /** Optional phone projection mark; absent unless the client accepts watcher-phone. */
   watchedByWatcher: z.boolean().optional(),
   hostLabel: z.string().max(80).optional(), remoteHost: z.boolean().optional(), clientConnected: z.boolean().optional(),
-  /** Set by the desktop while this thread's host restarts for an update and the desktop reconnects to it (ADR-0040). */
+  /** Set by the desktop while this thread's host connection is being re-established (ADR-0040, ADR-0053). */
   clientReconnecting: z.boolean().optional(),
+  /** Set alongside `clientReconnecting` only when the desktop asked the host to restart for an update (ADR-0040). */
+  clientRestartingForUpdate: z.boolean().optional(),
   hostId: z.uuid().optional(),
   id, providerId: providerIdSchema.optional(), projectId: providerEntityId, title: id, modelId: z.string(),
   kind: agentThreadKindSchema.optional(),

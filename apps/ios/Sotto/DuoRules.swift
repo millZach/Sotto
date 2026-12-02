@@ -63,13 +63,17 @@ enum DuoWords {
     }
     private static func wordy(_ character: Character?) -> Bool { character.map { $0.isLetter || $0.isNumber } ?? false }
 
-    private static let bareAnswers: Set<String> = ["yes", "no", "y", "n", "true", "false", "on", "off", "n/a", "na", "none"]
-
-    /// Whether a short table value says what it is without its column: words do; a bare answer, number or mark doesn't,
-    /// so a folded table card names its column before it ("Fixed: No").
-    static func namesItself(_ value: String) -> Bool {
-        let words = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        return words.contains(where: \.isLetter) && !bareAnswers.contains(words.lowercased())
+    /// The middle columns of a folded table card that go on its quiet line, each value after its column's name ("Nov 25
+    /// Baseline: 53 of 67 missing"). A column goes there when every value it has, named, fits on one line (`fits`, given
+    /// the column and the row), so every card of the table takes one shape; any other column keeps its small name over
+    /// its value at the card's full width. Words in a value never stand in for its column's name: "53 of 67 missing ·
+    /// 0 missing" didn't say which was the baseline and which was left.
+    static func quietColumns(header: [String], rows: [[String]], fits: (_ column: Int, _ row: Int) -> Bool) -> [Int] {
+        guard header.count > 2 else { return [] }
+        return (1..<(header.count - 1)).filter { column in
+            let filled = rows.indices.filter { column < rows[$0].count && !rows[$0][column].isEmpty }
+            return !filled.isEmpty && filled.allSatisfy { !rows[$0][column].contains("\n") && fits(column, $0) }
+        }
     }
 
     /// A working card's last line when this iPhone has no step to show. On the Duo nothing, since the state and the place
