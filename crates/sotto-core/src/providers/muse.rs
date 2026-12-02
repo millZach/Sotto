@@ -324,6 +324,11 @@ impl MspProcess {
         let reader_host = Arc::downgrade(&proc);
 
         tokio::spawn(async move {
+            // Answers a prompt this host's reader admitted, beside whatever it reads next.
+            let spawn_admit = |admission: MuseAdmission, approval: Value| {
+                let host = AdmittingHost { writer: reader_writer.clone(), tools: Arc::clone(&reader_tools), gone: Arc::clone(&reader_gone) };
+                tokio::spawn(admit(admission, host, Arc::clone(&reader_shared), approval, timeout_ms));
+            };
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 let trimmed = line.trim();
@@ -358,8 +363,7 @@ impl MspProcess {
                     if method == "approval/requested" {
                         match reader_shared.tool_admission(&params, &reader_tools) {
                             ToolAdmission::Admit(admission) => {
-                                let host = AdmittingHost { writer: reader_writer.clone(), tools: Arc::clone(&reader_tools), gone: Arc::clone(&reader_gone) };
-                                tokio::spawn(admit(admission, host, Arc::clone(&reader_shared), params, timeout_ms));
+                                spawn_admit(admission, params);
                                 continue;
                             }
                             ToolAdmission::Answering => continue,
@@ -372,10 +376,7 @@ impl MspProcess {
                         let admitted = reader_tools.admitted.lock().unwrap().get(&approval_id).map(|admitted| refreshed_approval(admitted, &params));
                         if let Some(refreshed) = admitted {
                             match reader_shared.tool_admission(&refreshed, &reader_tools) {
-                                ToolAdmission::Admit(admission) => {
-                                    let host = AdmittingHost { writer: reader_writer.clone(), tools: Arc::clone(&reader_tools), gone: Arc::clone(&reader_gone) };
-                                    tokio::spawn(admit(admission, host, Arc::clone(&reader_shared), refreshed, timeout_ms));
-                                }
+                                ToolAdmission::Admit(admission) => spawn_admit(admission, refreshed),
                                 ToolAdmission::Answering => {}
                                 ToolAdmission::Show => {
                                     // Held while the card goes up, as `admit` holds it, so an earlier stage's refused allow
@@ -475,6 +476,9 @@ impl MspProcess {
     }
 }
 
+/// What the adapter's threads share with every host's frame reader. Where locks nest, they are taken in this order and
+/// never the other way: a host's `admitted` (`MspSessionTools`), then `pending_requests`, then `answered_approvals`.
+/// `events_tx` is taken only to send an event, under any of them. Every other lock here is held alone.
 struct MuseSharedState {
     data_directory: PathBuf,
     events_tx: Mutex<Option<mpsc::UnboundedSender<ProviderEvent>>>,
@@ -676,19 +680,10 @@ impl MuseSharedState {
     /// says why. The thread's next send starts a new host.
     fn host_lost(&self, thread_id: &str) {
         self.clear_cards(thread_id);
-        let Some(turn_id) = self.active_turns.lock().unwrap().remove(thread_id) else {
-            return;
-        };
-        if let Some(mut activity) = self.turn_activities.lock().unwrap().remove(thread_id) {
-            if let Some(obj) = activity.as_object_mut() {
-                obj.insert("status".into(), json!("failed"));
-                obj.insert("title".into(), json!("Turn failed"));
-                obj.insert("completedAt".into(), Value::String(now_iso()));
-                obj.insert("error".into(), json!(THREAD_PROCESS_LOST));
-            }
-            self.emit(ProviderEvent::ActivityUpserted { thread_id: thread_id.to_string(), activity });
+        let running = self.active_turns.lock().unwrap().get(thread_id).cloned();
+        if let Some(turn_id) = running {
+            self.complete_turn(thread_id.to_string(), &json!({ "turnId": turn_id, "terminal": "failed" }), Some(THREAD_PROCESS_LOST));
         }
-        self.emit(ProviderEvent::TurnCompleted { thread_id: thread_id.to_string(), turn_id, status: "failed".into() });
     }
 
     /// Takes down every card the thread has up.
