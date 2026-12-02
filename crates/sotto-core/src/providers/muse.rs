@@ -807,10 +807,24 @@ impl MuseSharedState {
     /// says why. The thread's next send starts a new host.
     fn host_lost(&self, thread_id: &str) {
         self.clear_cards(thread_id);
+        self.end_running_turn(thread_id, THREAD_PROCESS_LOST);
+    }
+
+    /// Ends the turn a thread's host was running when it went, as failed, saying why.
+    fn end_running_turn(&self, thread_id: &str, said: &str) {
         let running = self.active_turns.lock().unwrap().get(thread_id).cloned();
         if let Some(turn_id) = running {
-            self.complete_turn(thread_id.to_string(), &json!({ "turnId": turn_id, "terminal": "failed" }), Some(THREAD_PROCESS_LOST));
+            self.complete_turn(thread_id.to_string(), &json!({ "turnId": turn_id, "terminal": "failed" }), Some(said));
         }
+    }
+
+    /// Whether a move onto a copy is under way for the thread, or has taken it off `session`.
+    fn left(&self, thread_id: &str, session: Option<&str>) -> bool {
+        // In this order: a move puts the thread on the copy before it ends.
+        if self.moves.lock().unwrap().contains_key(thread_id) {
+            return true;
+        }
+        session.is_some_and(|session| self.records.lock().unwrap().get(thread_id).is_some_and(|record| record.muse_session_id != session))
     }
 
     /// Takes down every card the thread has up.
@@ -1382,6 +1396,8 @@ async fn copy_session(shared: &MuseSharedState, host: &MspProcess, thread_id: &s
         native.insert(session_id.to_string(), thread_id.to_string());
     }
     shared.save_records();
+    // One sent as the move began can have been running on the host that stopped. Nothing more is heard of its session.
+    shared.end_running_turn(thread_id, MUSE_COPYING_CONVERSATION);
     Ok(())
 }
 
@@ -1599,6 +1615,130 @@ impl MuseAdapter {
 }
 
 impl MuseAdapter {
+    /// The thread's host, and its session open on it as the send asks for it: started, or resumed where the host has not yet,
+    /// on the send's model and permission mode.
+    async fn open_for_send(&self, req: &SendMessageRequest) -> Result<(Arc<MspProcess>, String), String> {
+        let proc = self.ensure_thread_process(&req.thread_id).await?;
+        let raw_model = req
+            .model_id
+            .as_deref()
+            .and_then(|m| parse_public_provider_entity_id(m).map(|(_, _, raw)| raw.to_string()))
+            .or(req.model_id.clone())
+            .unwrap_or_else(|| "fixture-model".into());
+
+        let existing = self
+            .shared
+            .records
+            .lock()
+            .unwrap()
+            .get(&req.thread_id)
+            .cloned();
+        let mut tools = self.session_tools(&req.thread_id, &proc, existing.as_ref().map(|record| &record.extra)).await?;
+        let muse_sid = match existing {
+            None => {
+                let mut params = json!({
+                    "commandId": muse_command_id(),
+                    "workspaceRoot": req.cwd,
+                    "modelId": raw_model,
+                    "approvalMode": muse_approval_mode(req.runtime_mode.as_deref()),
+                });
+                tools.carry_in(&mut params);
+                let res = proc
+                    .call("session/start", params, self.config.request_timeout_ms)
+                    .await?;
+                let sid = res
+                    .get("session")
+                    .and_then(|s| s.get("sessionId"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Muse session/start returned no sessionId.".to_string())?
+                    .to_string();
+                *proc.tools.built.lock().unwrap() = Some(tools.names);
+                // The record carries what Node's schema requires, so Node reads it after a rollback (ADR-0214).
+                // Node confirms the settings again when it next loads the session.
+                let fields = crate::providers::node_record_fields(
+                    &self.shared.data_directory.join(MUSE_THREADS_FILE),
+                    &req.thread_id,
+                    &req.record_seed,
+                    &[("settingsConfirmed", Value::Bool(false))],
+                );
+                let record = crate::providers::with_node_fields(
+                    MuseThreadRecord {
+                        muse_session_id: sid.clone(),
+                        cwd: req.cwd.clone(),
+                        model_id: Some(raw_model.clone()),
+                        runtime_mode: muse_node_runtime_mode(req.runtime_mode.as_deref()),
+                        extra: Map::new(),
+                    },
+                    fields,
+                );
+                self.shared.records.lock().unwrap().insert(req.thread_id.clone(), record);
+                self.shared
+                    .native_to_sotto
+                    .lock()
+                    .unwrap()
+                    .insert(sid.clone(), req.thread_id.clone());
+                self.shared.save_records();
+                sid
+            }
+            Some(rec) => {
+                // The session is opened once on each host, as Node's open resumes it once: a send or a steer on a host
+                // that already built its runtime goes straight to its turn.
+                let opened = proc.tools.built.lock().unwrap().is_some();
+                if !opened {
+                    let carried = tools.config.is_some();
+                    let mut params = json!({
+                        "commandId": muse_command_id(),
+                        "sessionId": rec.muse_session_id,
+                        "excludeItems": true,
+                    });
+                    tools.carry_in(&mut params);
+                    // A refused resume fails the send with Muse's own words, as Node's open throws, rather than a turn
+                    // that cannot start. Only one that went through built the runtime, so the next send asks again.
+                    proc.call("session/resume", params, self.config.request_timeout_ms).await?;
+                    if carried {
+                        proc.tools.resumed_with_tools.store(true, Ordering::SeqCst);
+                    }
+                    *proc.tools.built.lock().unwrap() = Some(tools.names);
+                }
+                if rec.model_id.as_deref() != Some(raw_model.as_str()) {
+                    proc.call(
+                        "session/setModel",
+                        json!({
+                            "commandId": muse_command_id(),
+                            "sessionId": rec.muse_session_id,
+                            "model": { "modelId": raw_model },
+                        }),
+                        self.config.request_timeout_ms,
+                    )
+                    .await?;
+                    if let Some(entry) = self.shared.records.lock().unwrap().get_mut(&req.thread_id) {
+                        entry.model_id = Some(raw_model.clone());
+                    }
+                    self.shared.save_records();
+                }
+                let requested_mode = muse_node_runtime_mode(req.runtime_mode.as_deref());
+                if requested_mode.is_some() && rec.runtime_mode != requested_mode {
+                    proc.call(
+                        "session/setApprovalMode",
+                        json!({
+                            "commandId": muse_command_id(),
+                            "sessionId": rec.muse_session_id,
+                            "mode": muse_approval_mode(req.runtime_mode.as_deref()),
+                        }),
+                        self.config.request_timeout_ms,
+                    )
+                    .await?;
+                    if let Some(entry) = self.shared.records.lock().unwrap().get_mut(&req.thread_id) {
+                        entry.runtime_mode = requested_mode;
+                    }
+                    self.shared.save_records();
+                }
+                rec.muse_session_id
+            }
+        };
+        Ok((proc, muse_sid))
+    }
+
     /// The user's answer to one stage of an approval, as Node's `answer` gives it. The card's entry stays until Muse says
     /// what became of it, and the answer is marked before anything is awaited, so no moment finds neither and lets Sotto
     /// answer over the user (`admission`).
@@ -1880,127 +2020,17 @@ impl ProviderAdapter for MuseAdapter {
     fn send_message(&self, req: SendMessageRequest) -> BoxFuture<'_, Result<SendMessageAck, String>> {
         Box::pin(async move {
             let started = Instant::now();
-            // A move onto a copy ends first, so the send reaches the copy rather than the session the move leaves.
-            let moving = self.shared.moves.lock().unwrap().get(&req.thread_id).cloned();
-            if let Some(mut moving) = moving {
-                let _ = moving.wait_for(|moved| *moved).await;
-            }
-            let proc = self.ensure_thread_process(&req.thread_id).await?;
-            let raw_model = req
-                .model_id
-                .as_deref()
-                .and_then(|m| parse_public_provider_entity_id(m).map(|(_, _, raw)| raw.to_string()))
-                .or(req.model_id.clone())
-                .unwrap_or_else(|| "fixture-model".into());
-
-            let existing = self
-                .shared
-                .records
-                .lock()
-                .unwrap()
-                .get(&req.thread_id)
-                .cloned();
-            let mut tools = self.session_tools(&req.thread_id, &proc, existing.as_ref().map(|record| &record.extra)).await?;
-            let muse_sid = match existing {
-                None => {
-                    let mut params = json!({
-                        "commandId": muse_command_id(),
-                        "workspaceRoot": req.cwd,
-                        "modelId": raw_model,
-                        "approvalMode": muse_approval_mode(req.runtime_mode.as_deref()),
-                    });
-                    tools.carry_in(&mut params);
-                    let res = proc
-                        .call("session/start", params, self.config.request_timeout_ms)
-                        .await?;
-                    let sid = res
-                        .get("session")
-                        .and_then(|s| s.get("sessionId"))
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| "Muse session/start returned no sessionId.".to_string())?
-                        .to_string();
-                    *proc.tools.built.lock().unwrap() = Some(tools.names);
-                    // The record carries what Node's schema requires, so Node reads it after a rollback (ADR-0214).
-                    // Node confirms the settings again when it next loads the session.
-                    let fields = crate::providers::node_record_fields(
-                        &self.shared.data_directory.join(MUSE_THREADS_FILE),
-                        &req.thread_id,
-                        &req.record_seed,
-                        &[("settingsConfirmed", Value::Bool(false))],
-                    );
-                    let record = crate::providers::with_node_fields(
-                        MuseThreadRecord {
-                            muse_session_id: sid.clone(),
-                            cwd: req.cwd.clone(),
-                            model_id: Some(raw_model.clone()),
-                            runtime_mode: muse_node_runtime_mode(req.runtime_mode.as_deref()),
-                            extra: Map::new(),
-                        },
-                        fields,
-                    );
-                    self.shared.records.lock().unwrap().insert(req.thread_id.clone(), record);
-                    self.shared
-                        .native_to_sotto
-                        .lock()
-                        .unwrap()
-                        .insert(sid.clone(), req.thread_id.clone());
-                    self.shared.save_records();
-                    sid
+            // A move onto a copy ends first, so the send reaches the copy rather than the session the move leaves. One can
+            // begin while the session is being opened, and leaves what was opened, or refused, behind.
+            let (proc, muse_sid) = loop {
+                let moving = self.shared.moves.lock().unwrap().get(&req.thread_id).cloned();
+                if let Some(mut moving) = moving {
+                    let _ = moving.wait_for(|moved| *moved).await;
                 }
-                Some(rec) => {
-                    // The session is opened once on each host, as Node's open resumes it once: a send or a steer on a host
-                    // that already built its runtime goes straight to its turn.
-                    let opened = proc.tools.built.lock().unwrap().is_some();
-                    if !opened {
-                        let carried = tools.config.is_some();
-                        let mut params = json!({
-                            "commandId": muse_command_id(),
-                            "sessionId": rec.muse_session_id,
-                            "excludeItems": true,
-                        });
-                        tools.carry_in(&mut params);
-                        // A refused resume fails the send with Muse's own words, as Node's open throws, rather than a turn
-                        // that cannot start. Only one that went through built the runtime, so the next send asks again.
-                        proc.call("session/resume", params, self.config.request_timeout_ms).await?;
-                        if carried {
-                            proc.tools.resumed_with_tools.store(true, Ordering::SeqCst);
-                        }
-                        *proc.tools.built.lock().unwrap() = Some(tools.names);
-                    }
-                    if rec.model_id.as_deref() != Some(raw_model.as_str()) {
-                        proc.call(
-                            "session/setModel",
-                            json!({
-                                "commandId": muse_command_id(),
-                                "sessionId": rec.muse_session_id,
-                                "model": { "modelId": raw_model },
-                            }),
-                            self.config.request_timeout_ms,
-                        )
-                        .await?;
-                        if let Some(entry) = self.shared.records.lock().unwrap().get_mut(&req.thread_id) {
-                            entry.model_id = Some(raw_model.clone());
-                        }
-                        self.shared.save_records();
-                    }
-                    let requested_mode = muse_node_runtime_mode(req.runtime_mode.as_deref());
-                    if requested_mode.is_some() && rec.runtime_mode != requested_mode {
-                        proc.call(
-                            "session/setApprovalMode",
-                            json!({
-                                "commandId": muse_command_id(),
-                                "sessionId": rec.muse_session_id,
-                                "mode": muse_approval_mode(req.runtime_mode.as_deref()),
-                            }),
-                            self.config.request_timeout_ms,
-                        )
-                        .await?;
-                        if let Some(entry) = self.shared.records.lock().unwrap().get_mut(&req.thread_id) {
-                            entry.runtime_mode = requested_mode;
-                        }
-                        self.shared.save_records();
-                    }
-                    rec.muse_session_id
+                let session = self.shared.records.lock().unwrap().get(&req.thread_id).map(|record| record.muse_session_id.clone());
+                let opened = self.open_for_send(&req).await;
+                if !self.shared.left(&req.thread_id, session.as_deref()) {
+                    break opened?;
                 }
             };
 
@@ -3345,6 +3375,66 @@ mod tests {
             tokio::join!(reading, compacting);
             assert_eq!(*host.tools.uncompacted.lock().unwrap(), known);
         }
+        let _ = adapter.disconnect().await;
+    }
+
+    /// A send that was opening the thread's session when a move began goes to the copy, not to the session the move leaves,
+    /// whether it was waiting for the thread's host or for the model it asked for. One meant for a turn that has ended since
+    /// starts the copy's next.
+    #[tokio::test]
+    async fn a_send_under_way_when_a_move_begins_goes_to_the_copy() {
+        for steer in [false, true] {
+            let (dir, adapter, mut events, before) = left_by_an_earlier_run(true).await;
+            script(dir.path(), json!({ "parkSetModel": "another-model" }));
+            adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
+            let host = adapter.thread_procs.lock().await["t"].clone();
+            let mut next = send("t", "m-3", dir.path());
+            if steer {
+                next.model_id = Some("another-model".into());
+            } else {
+                act(dir.path(), &adapter, "t", json!({ "type": "complete", "text": "Reply" })).await;
+                assert!(!events_until(&mut events, |event| matches!(event, ProviderEvent::TurnCompleted { .. })).await.is_empty());
+            }
+            let held = adapter.thread_procs.lock().await;
+            // The send is polled first, so it is past its first look for a move when this one begins.
+            let moving = async {
+                if steer {
+                    drop(held);
+                    assert_eq!(frames_soon(dir.path(), "session/setModel", 1).await.len(), 1);
+                    let gate = MoveGate::begin(&adapter.shared, "t", &before);
+                    adapter.shared.complete_turn("t".into(), &json!({ "terminal": "failed" }), None);
+                    move_to_copy(host.clone(), None, gate, 10_000).await;
+                } else {
+                    let gate = MoveGate::begin(&adapter.shared, "t", &before);
+                    drop(held);
+                    move_to_copy(host.clone(), None, gate, 10_000).await;
+                }
+            };
+            let (sent, ()) = tokio::join!(adapter.send_message(next), moving);
+            sent.unwrap();
+            let copy = adapter.shared.records.lock().unwrap()["t"].muse_session_id.clone();
+            assert_ne!(copy, before);
+            let turns: Vec<Value> = frames(dir.path(), "turn/start").iter().map(|start| start["params"]["sessionId"].clone()).collect();
+            assert_eq!(turns, [json!(before), json!(before), json!(copy)], "steer: {steer}");
+            assert!(frames(dir.path(), "turn/steer").is_empty());
+            let _ = adapter.disconnect().await;
+        }
+    }
+
+    /// A turn still running on the host a move stops ends with it, and says to send again.
+    #[tokio::test]
+    async fn a_turn_running_when_a_move_stops_its_host_ends() {
+        let (dir, adapter, mut events, before) = left_by_an_earlier_run(true).await;
+        script(dir.path(), json!({}));
+        let running = adapter.send_message(send("t", "m-2", dir.path())).await.unwrap().turn_id;
+        assert!(!events_until(&mut events, |event| matches!(event, ProviderEvent::TurnStarted { .. })).await.is_empty());
+        let host = adapter.thread_procs.lock().await["t"].clone();
+        move_to_copy(host, None, MoveGate::begin(&adapter.shared, "t", &before), 10_000).await;
+        assert_ne!(adapter.shared.records.lock().unwrap()["t"].muse_session_id, before, "the thread is on the copy");
+        assert!(adapter.shared.active_turns.lock().unwrap().is_empty());
+        let seen: Vec<ProviderEvent> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(seen.iter().any(|event| matches!(event, ProviderEvent::TurnCompleted { turn_id, status, .. } if *turn_id == running && status == "failed")), "{seen:?}");
+        assert!(seen.iter().any(|event| matches!(event, ProviderEvent::ActivityUpserted { activity, .. } if activity["error"] == MUSE_COPYING_CONVERSATION)), "{seen:?}");
         let _ = adapter.disconnect().await;
     }
 
