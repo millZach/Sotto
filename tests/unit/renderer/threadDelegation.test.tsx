@@ -207,35 +207,63 @@ describe('delegated threads in the sidebar', () => {
     expect(ids(state)).not.toContain(lead)
   })
 
-  it('keeps a delegated thread whose delegating thread is gone, and hides the one it delegated in turn', () => {
+  it('keeps orphaned and looped delegated threads out of top-level Open/Recent/Settled, surfacing them only in Needs you when waiting', () => {
     const state = delegatingState()
     state.host.threads = state.host.threads.filter(thread => thread.id !== PARENT)
-    expect(ids(state)).toContain(CHILD)
+    // Neither orphan child nor its grandchild leaks into top-level folders or Recent/Working now.
+    expect(ids(state)).not.toContain(CHILD)
     expect(ids(state)).not.toContain(GRANDCHILD)
     expect(folderOf(state).listedAs).toEqual(new Map([[GRANDCHILD, CHILD]]))
-    // A loop of links is no delegation: both threads stay reachable.
+    expect(folderOf(state).needsYou.entries.map(entry => entry.row.thread.id)).not.toContain(CHILD)
+    // An orphaned child that only failed (no pending approval/question) stays out of Needs you too (matching iPhone #2866).
+    state.host.threads.find(thread => thread.id === CHILD)!.status = 'error'
+    expect(folderOf(state).needsYou.entries.map(entry => entry.row.thread.id)).not.toContain(CHILD)
+    // When an orphaned child (or its grandchild) waits on the user, it surfaces in Needs you so no request is stranded.
+    state.host.threads.find(thread => thread.id === GRANDCHILD)!.requests = [{ id: 'orphan-ask', kind: 'question', text: 'Continue?', options: [] }]
+    const waitingOrphan = folderOf(state)
+    expect(ids(state)).not.toContain(CHILD)
+    expect(waitingOrphan.needsYou.entries.find(entry => entry.row.thread.id === CHILD)?.row)
+      .toMatchObject({ waitingFor: 'question', stateLabel: 'Needs your answer', waitingIn: 'Check the capture' })
+    // A loop of delegated links also stays out of top-level lists and surfaces in Needs you only when waiting.
     const looped = delegatingState()
     looped.host.threads.find(thread => thread.id === PARENT)!.delegatedBy = GRANDCHILD
-    expect(ids(looped)).toEqual(expect.arrayContaining([PARENT, CHILD, GRANDCHILD]))
+    expect(ids(looped)).not.toContain(CHILD)
+    expect(ids(looped)).not.toContain(GRANDCHILD)
+    expect(ids(looped)).not.toContain(PARENT)
+    looped.host.threads.find(thread => thread.id === CHILD)!.requests = [{ id: 'loop-ask', kind: 'permission', text: 'Run test', options: [] }]
+    expect(folderOf(looped).needsYou.entries.map(entry => entry.row.thread.id)).toContain(CHILD)
   })
 
-  it('lists an open delegated thread on its own in Open when the thread above it is settled, at either level', () => {
+  it('keeps open delegated threads folded under a settled parent at either level, rolling Needs you up without leaking into Open or Recent', () => {
     const state = delegatingState()
     const thread = (id: string): AgentThread => state.host.threads.find(item => item.id === id)!
     const open = (given: AgentState): string[] => folderOf(given).open.flatMap(folder => folder.rows.map(row => row.thread.id))
-    // The top is settled while the review it delegated still works: the review stands in Open, the check it
-    // delegated in turn under it.
+    // The top is settled while its delegated review and grandchild remain unsettled: neither leaks into Open/Recent,
+    // both stay folded under PARENT in listedAs, and the child's approval rolls up onto PARENT in Settled and Needs you.
     thread(PARENT).workspaceSettledAt = at(1)
+    thread(PARENT).requests = []; thread(PARENT).status = 'idle'
+    thread(CHILD).status = 'idle'; thread(CHILD).finishedUnread = true
     thread(CHILD).requests = [{ id: 'review-permission', kind: 'permission', text: 'Run gh pr merge', options: [] }]
-    expect(open(state)).toContain(CHILD)
+    const organized = folderOf(state)
+    expect(open(state)).not.toContain(CHILD)
     expect(open(state)).not.toContain(GRANDCHILD)
-    expect(folderOf(state).listedAs).toEqual(new Map([[GRANDCHILD, CHILD]]))
-    expect(folderOf(state).open.flatMap(folder => folder.rows).find(row => row.thread.id === CHILD)).toMatchObject({ waitingFor: 'approval', stateLabel: 'Needs your approval' })
-    // The first level is settled and the second is open: the second stands alone; the settled one stays with its top.
+    expect(organized.listedAs).toEqual(new Map([[CHILD, PARENT], [GRANDCHILD, PARENT]]))
+    expect(organized.settled.flatMap(folder => folder.rows).find(row => row.thread.id === PARENT))
+      .toMatchObject({ waitingFor: 'approval', stateLabel: 'Needs your approval', waitingIn: 'Review the gate fix' })
+    expect(organized.needsYou.entries.find(entry => entry.row.thread.id === PARENT)?.row)
+      .toMatchObject({ waitingFor: 'approval', waitingIn: 'Review the gate fix' })
+    // With no pending requests, unsettled Just finished children under a settled parent stay completely out of Open and Recent.
+    thread(CHILD).requests = []
+    thread(GRANDCHILD).status = 'idle'; thread(GRANDCHILD).finishedUnread = true
+    const quiet = folderOf(state)
+    expect(quiet.open.flatMap(folder => folder.rows).map(row => row.thread.id)).not.toContain(CHILD)
+    expect(quiet.open.flatMap(folder => folder.rows).map(row => row.thread.id)).not.toContain(GRANDCHILD)
+    expect(quiet.needsYou.entries.map(entry => entry.row.thread.id)).not.toContain(PARENT)
+    // The first level is settled and the second is open: both still fold under PARENT.
     const second = delegatingState()
     second.host.threads.find(item => item.id === CHILD)!.workspaceSettledAt = at(1)
-    expect(open(second)).toContain(GRANDCHILD)
-    expect(folderOf(second).listedAs).toEqual(new Map([[CHILD, PARENT]]))
+    expect(open(second)).not.toContain(GRANDCHILD)
+    expect(folderOf(second).listedAs).toEqual(new Map([[CHILD, PARENT], [GRANDCHILD, PARENT]]))
     // With the top open, nothing changes: both stay hidden under it.
     expect(open(delegatingState())).not.toContain(CHILD)
   })

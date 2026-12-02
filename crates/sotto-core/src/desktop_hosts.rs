@@ -27,6 +27,7 @@ pub const RETAINED_DRAFTS_FILE_MAX: usize = 1024;
 pub const RETAINED_DRAFTS_LIVE_MAX: usize = 512;
 pub const CASCADED_SETTLES_MAX: usize = 10_000;
 pub const CASCADED_SETTLE_KEY_MAX: usize = 600;
+pub const CASCADED_SETTLE_STAMP_MAX: usize = 64;
 pub const SETTLE_CASCADE_SKEW_MS: i64 = 2 * 60_000;
 
 pub const DEFAULT_HOST_INSTALL_PATH: &str = "~/.local/share/sotto-host";
@@ -621,6 +622,10 @@ pub struct CascadedSettleEntry {
     pub left: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub uncertain: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_settled_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settled_stamps: Option<std::collections::BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -687,8 +692,11 @@ impl CascadedSettlesStore {
         settled: Vec<String>,
         left: Vec<String>,
         uncertain: Vec<String>,
+        parent_settled_at: Option<String>,
+        settled_stamps: Option<std::collections::BTreeMap<String, String>>,
     ) -> Result<(), String> {
         let fits = |k: &String| !k.is_empty() && k.len() <= CASCADED_SETTLE_KEY_MAX;
+        let fits_stamp = |s: &String| !s.is_empty() && s.len() <= CASCADED_SETTLE_STAMP_MAX;
         self.entries.retain(|e| e.parent != parent);
         if parent.is_empty() || parent.len() > CASCADED_SETTLE_KEY_MAX {
             return self.persist();
@@ -696,6 +704,20 @@ impl CascadedSettlesStore {
         let settled: Vec<String> = settled.into_iter().filter(fits).collect();
         let left: Vec<String> = left.into_iter().filter(fits).collect();
         let uncertain_clean: Vec<String> = uncertain.into_iter().filter(fits).collect();
+        let parent_settled_at = parent_settled_at.filter(fits_stamp);
+        let settled_stamps = settled_stamps
+            .map(|stamps| {
+                stamps
+                    .into_iter()
+                    .filter(|(k, v)| {
+                        fits(k)
+                            && fits_stamp(v)
+                            && (settled.iter().any(|s| s == k)
+                                || uncertain_clean.iter().any(|u| u == k))
+                    })
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            })
+            .filter(|stamps| !stamps.is_empty());
         self.entries.push(CascadedSettleEntry {
             parent: parent.to_string(),
             settled,
@@ -705,6 +727,8 @@ impl CascadedSettlesStore {
             } else {
                 Some(uncertain_clean)
             },
+            parent_settled_at,
+            settled_stamps,
         });
         if self.entries.len() > CASCADED_SETTLES_MAX {
             self.entries.remove(0);
@@ -1263,12 +1287,17 @@ mod tests {
                 send_attempt: None,
             })
             .unwrap();
+        let child_key = format!("host:{remote_host_id}:child-1");
+        let mut stamps = std::collections::BTreeMap::new();
+        stamps.insert(child_key.clone(), "2026-11-23T10:00:05.000Z".into());
         mgr.settles
             .keep(
                 "host:local:parent-1",
-                vec![format!("host:{remote_host_id}:child-1")],
+                vec![child_key.clone()],
                 vec![],
                 vec![],
+                Some("2026-11-23T10:00:00.000Z".into()),
+                Some(stamps),
             )
             .unwrap();
 
@@ -1282,10 +1311,37 @@ mod tests {
         );
         let loaded_draft = mgr2.drafts.get(remote_host_id, "t-1").unwrap();
         assert!(loaded_draft.recovery);
+        let loaded_settle = mgr2.settles.of("host:local:parent-1").unwrap();
+        assert_eq!(loaded_settle.settled, vec![child_key.clone()]);
         assert_eq!(
-            mgr2.settles.of("host:local:parent-1").unwrap().settled,
-            vec![format!("host:{remote_host_id}:child-1")]
+            loaded_settle.parent_settled_at.as_deref(),
+            Some("2026-11-23T10:00:00.000Z")
         );
+        assert_eq!(
+            loaded_settle
+                .settled_stamps
+                .as_ref()
+                .and_then(|map| map.get(&child_key))
+                .map(String::as_str),
+            Some("2026-11-23T10:00:05.000Z")
+        );
+        // Replacing a record updates parent_settled_at and settled_stamps instead of keeping stale values.
+        mgr2.settles
+            .keep(
+                "host:local:parent-1",
+                vec![],
+                vec![],
+                vec![],
+                Some("2026-11-23T12:00:00.000Z".into()),
+                None,
+            )
+            .unwrap();
+        let replaced_settle = mgr2.settles.of("host:local:parent-1").unwrap();
+        assert_eq!(
+            replaced_settle.parent_settled_at.as_deref(),
+            Some("2026-11-23T12:00:00.000Z")
+        );
+        assert!(replaced_settle.settled_stamps.is_none());
         assert!(settled_with_parent(
             Some("2026-11-23T10:00:00.000Z"),
             Some("2026-11-23T10:01:30.000Z")
