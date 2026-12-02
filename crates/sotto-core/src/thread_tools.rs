@@ -228,6 +228,8 @@ struct ServerInner {
     started: OnceCell<Option<u16>>,
     running: AtomicUsize,
     shutdown: watch::Sender<bool>,
+    /// How long a request's head may take to arrive: Node's `headersTimeout`, shortened by a test.
+    headers_timeout: Duration,
 }
 
 impl ServerInner {
@@ -280,8 +282,16 @@ impl ThreadToolServer {
                 started: OnceCell::new(),
                 running: AtomicUsize::new(0),
                 shutdown,
+                headers_timeout: HEADERS_TIMEOUT,
             }),
         }
+    }
+
+    /// The same server with a shorter wait for a request's head, so a test need not sit through Node's.
+    #[cfg(test)]
+    fn with_headers_timeout(mut self, timeout: Duration) -> Self {
+        Arc::get_mut(&mut self.inner).expect("a server not yet shared").headers_timeout = timeout;
+        self
     }
 
     pub fn identity(&self) -> &ThreadToolServerIdentity {
@@ -670,14 +680,20 @@ enum Served {
 
 async fn serve_connection(inner: Arc<ServerInner>, mut stream: TcpStream, port: u16, mut shutdown: watch::Receiver<bool>) {
     let mut buffer = Vec::new();
+    let mut answered = false;
     loop {
         let read = tokio::select! {
             _ = shutdown.wait_for(|stopped| *stopped) => return,
-            read = tokio::time::timeout(HEADERS_TIMEOUT, read_head(&mut stream, &mut buffer)) => read,
+            read = tokio::time::timeout(inner.headers_timeout, read_head(&mut stream, &mut buffer)) => read,
         };
         let head = match read {
             Err(_) => {
-                let _ = respond(&mut stream, 408, None, &[], true).await;
+                // Node answers 408 only to a connection's first request whose head began and never finished. One that
+                // sent nothing, or was kept alive after an answer, it closes without a word, so a pooled client that
+                // reuses the socket just then never reads a 408 as its answer.
+                if !answered && !buffer.is_empty() {
+                    let _ = respond(&mut stream, 408, None, &[], true).await;
+                }
                 return;
             }
             Ok(HeadRead::Closed) => return,
@@ -697,7 +713,7 @@ async fn serve_connection(inner: Arc<ServerInner>, mut stream: TcpStream, port: 
             served = serve_request(&inner, &mut stream, &mut buffer, &head, port, deadline) => served,
         };
         match served {
-            Ok(Served::KeepAlive) if head.keeps_alive() => continue,
+            Ok(Served::KeepAlive) if head.keeps_alive() => answered = true,
             _ => return,
         }
     }
@@ -1300,6 +1316,40 @@ mod tests {
             assert_eq!(read_answer(&mut stream).await.0, expected, "{request:?}");
         }
         assert_eq!(rpc(port, &auth, json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" })).await.0, 200);
+    }
+
+    /// Node's server closes a connection that sent nothing, or was kept alive after an answer, without a word once it has
+    /// waited; only a first request whose head began and never finished is answered 408.
+    #[tokio::test]
+    async fn an_idle_connection_closes_without_a_word_and_only_an_unfinished_first_head_is_answered_408() {
+        // Long enough that a busy machine still writes each request's first bytes inside it; the four wait together.
+        let server = server(Arc::default()).with_headers_timeout(Duration::from_secs(2));
+        let given = server.mcp_server("thread-a").await.unwrap();
+        let (port, auth) = (port_of(&given), bearer(&given));
+        let ping = post(port, &auth, &json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }).to_string(), "");
+        let unfinished = format!("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n");
+        // Sends each part in turn, reading the answer after every whole request, then reads everything the server writes
+        // until it closes the connection.
+        let rest = async |parts: &[&str]| -> String {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            for part in parts {
+                stream.write_all(part.as_bytes()).await.unwrap();
+                if *part == ping.as_str() {
+                    assert_eq!(read_answer(&mut stream).await.0, 200);
+                }
+            }
+            let mut rest = Vec::new();
+            tokio::time::timeout(Duration::from_secs(60), stream.read_to_end(&mut rest)).await.expect("the server kept the connection").unwrap();
+            String::from_utf8(rest).unwrap()
+        };
+
+        let (ping, unfinished) = (ping.as_str(), unfinished.as_str());
+        let (kept, nothing, twice, once) = ([ping], [], [ping, unfinished], [unfinished]);
+        let (kept, silent, again, started) = tokio::join!(rest(&kept), rest(&nothing), rest(&twice), rest(&once));
+        assert_eq!(kept, "", "a kept-alive connection left idle");
+        assert_eq!(silent, "", "a connection that sent nothing");
+        assert_eq!(again, "", "a second head that never finished");
+        assert!(started.starts_with("HTTP/1.1 408 Request Timeout\r\n"), "{started:?}");
     }
 
     struct Scoped {
