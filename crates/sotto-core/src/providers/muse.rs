@@ -1170,13 +1170,7 @@ async fn copy_session(shared: &MuseSharedState, host: &MspProcess, thread_id: &s
     }
     // Requests the old host raised while it forked end with it; the copy's own come when it opens.
     shared.clear_cards(thread_id);
-    // Muse rebuilds the copy's history, reusing the old messages' items for other words. Node keeps those out of every
-    // later read of the copy, so they are saved for it; this host never reads them.
-    let rebuilt: Vec<Value> = items
-        .iter()
-        .filter(|item| matches!(item.get("kind").and_then(Value::as_str), Some("userMessage" | "agentMessage")))
-        .filter_map(|item| item.get("itemId").cloned())
-        .collect();
+    let rebuilt = muse_rebuilt_messages(items);
     {
         let mut records = shared.records.lock().unwrap();
         let record = records.get_mut(thread_id).ok_or("The thread was forgotten.")?;
@@ -1192,6 +1186,18 @@ async fn copy_session(shared: &MuseSharedState, host: &MspProcess, thread_id: &s
     }
     shared.save_records();
     Ok(())
+}
+
+/// The messages Muse rebuilt into a copy's history, reusing the old messages' items for other words, for the record's
+/// `forkedMessages`: Node keeps them out of every later read of the copy, and this host never reads them. Only string
+/// IDs, since Node's schema takes only strings and one of anything else would make Node drop the whole record.
+fn muse_rebuilt_messages(items: &[Value]) -> Vec<Value> {
+    items
+        .iter()
+        .filter(|item| matches!(item.get("kind").and_then(Value::as_str), Some("userMessage" | "agentMessage")))
+        .filter_map(|item| item.get("itemId").and_then(Value::as_str))
+        .map(|id| Value::String(id.to_string()))
+        .collect()
 }
 
 /// Node's `museApprovalRefreshed`: an approval as a later stage leaves it, with the subject, choices and requirement that
@@ -2173,6 +2179,17 @@ mod tests {
         assert!(suffixed(&format!("s_{suffix}"), "s") && suffix != muse_server_suffix());
         assert!(grants_session_mcp(&json!({ "grantedCapabilities": ["sessionMcp"] })));
         assert!(!grants_session_mcp(&json!({ "grantedCapabilities": [] })) && !grants_session_mcp(&json!({})));
+    }
+
+    #[test]
+    fn a_copys_rebuilt_messages_are_saved_only_by_string_ids() {
+        let items = json!([
+            { "itemId": "u-1", "kind": "userMessage" },
+            { "itemId": 7, "kind": "agentMessage" },
+            { "itemId": "a-1", "kind": "agentMessage" },
+            { "itemId": "c-1", "kind": "compaction" },
+        ]);
+        assert_eq!(muse_rebuilt_messages(items.as_array().unwrap()), [json!("u-1"), json!("a-1")]);
     }
 
     #[test]
