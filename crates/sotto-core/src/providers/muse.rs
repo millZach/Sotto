@@ -1562,24 +1562,29 @@ impl ProviderAdapter for MuseAdapter {
                     sid
                 }
                 Some(rec) => {
-                    // A resume that gives the servers reads the history as well, so a turn Muse 1.4.12 fails for a
-                    // compacted session's servers can be told from any other (`tools_lost_to_compaction`).
-                    let carried = tools.config.is_some();
-                    let mut params = json!({
-                        "sessionId": rec.muse_session_id,
-                        "excludeItems": !carried,
-                    });
-                    tools.carry_in(&mut params);
-                    // A refused resume fails the send with Muse's own words, as Node's open throws, rather than a turn that
-                    // cannot start. Only one that went through built the runtime, so after a refusal the next asks again.
-                    let resumed = proc.call("session/resume", params, self.config.request_timeout_ms).await?;
-                    if carried {
-                        proc.tools.resumed_with_tools.store(true, Ordering::SeqCst);
-                        if muse_history_items(&resumed).is_some_and(|items| items.iter().any(|item| item.get("kind").and_then(Value::as_str) == Some("compaction"))) {
-                            proc.tools.compacted.store(true, Ordering::SeqCst);
+                    // The session is opened once on each host, as Node's open resumes it once: a send or a steer on a host
+                    // that already built its runtime goes straight to its turn.
+                    let opened = proc.tools.built.lock().unwrap().is_some();
+                    if !opened {
+                        // A resume that gives the servers reads the history as well, so a turn Muse 1.4.12 fails for a
+                        // compacted session's servers can be told from any other (`tools_lost_to_compaction`).
+                        let carried = tools.config.is_some();
+                        let mut params = json!({
+                            "sessionId": rec.muse_session_id,
+                            "excludeItems": !carried,
+                        });
+                        tools.carry_in(&mut params);
+                        // A refused resume fails the send with Muse's own words, as Node's open throws, rather than a turn
+                        // that cannot start. Only one that went through built the runtime, so the next send asks again.
+                        let resumed = proc.call("session/resume", params, self.config.request_timeout_ms).await?;
+                        if carried {
+                            proc.tools.resumed_with_tools.store(true, Ordering::SeqCst);
+                            if muse_history_items(&resumed).is_some_and(|items| items.iter().any(|item| item.get("kind").and_then(Value::as_str) == Some("compaction"))) {
+                                proc.tools.compacted.store(true, Ordering::SeqCst);
+                            }
                         }
+                        *proc.tools.built.lock().unwrap() = Some(tools.names);
                     }
-                    *proc.tools.built.lock().unwrap() = Some(tools.names);
                     if rec.model_id.as_deref() != Some(raw_model.as_str()) {
                         proc.call(
                             "session/setModel",
@@ -2083,14 +2088,17 @@ mod tests {
     }
 
     /// A thread's first start carries its servers when the host granted `sessionMcp`, and never again on that host; a
-    /// thread no server answers for, and a host that did not grant it, get none.
+    /// thread no server answers for, and a host that did not grant it, get none. A host that opened the session never
+    /// resumes it, so a steer there goes through even when Muse would refuse a resume.
     #[tokio::test]
     async fn a_session_is_given_its_servers_once_where_the_host_takes_them() {
         for granted in [true, false] {
             let (dir, adapter) = fake(json!({ "sessionMcp": granted }));
             adapter.use_thread_tools(one_thread("t"));
             adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+            std::fs::write(dir.path().join("script.json"), json!({ "sessionMcp": granted, "rejectResume": true }).to_string()).unwrap();
             adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
+            assert_eq!(frames(dir.path(), "turn/steer").len(), 1, "m-2 steers m-1's turn");
             adapter.send_message(send("other", "m-3", dir.path())).await.unwrap();
             for init in frames(dir.path(), "initialize") {
                 assert_eq!(init["params"]["capabilities"]["requestedCapabilities"], json!(["sessionMcp"]));
@@ -2110,9 +2118,7 @@ mod tests {
                 assert_eq!(servers(&starts[0]), None, "a host that did not grant sessionMcp is given none");
             }
             assert_eq!(servers(&starts[1]), None, "no server answers for this thread");
-            let resumes = frames(dir.path(), "session/resume");
-            assert_eq!(resumes.len(), 1);
-            assert_eq!(servers(&resumes[0]), None, "a host gives its servers once");
+            assert!(frames(dir.path(), "session/resume").is_empty(), "a host that started the session never resumes it");
             let _ = adapter.disconnect().await;
         }
     }
@@ -2134,7 +2140,7 @@ mod tests {
         adapter.send_message(send("t", "m-3", dir.path())).await.unwrap();
         adapter.send_message(send("t", "m-4", dir.path())).await.unwrap();
         let resumes: Vec<Option<Map<String, Value>>> = frames(dir.path(), "session/resume").iter().map(|frame| servers(frame).cloned()).collect();
-        assert_eq!(resumes, [Some(first.clone()), Some(first), None], "a cold resume carries them until one goes through");
+        assert_eq!(resumes, [Some(first.clone()), Some(first)], "a cold resume carries them until one goes through, and the host it opened never resumes again");
         for (key, value) in [("councilJudge", json!(true)), ("kind", json!("personal"))] {
             adapter.disconnect().await.unwrap();
             {
