@@ -53,6 +53,7 @@ import { FilesService } from '../main/files/service'
 import { MODEL_VISUAL_KIND } from '../shared/models3d'
 import { SOUND_VISUAL_KIND } from '../shared/sounds'
 import { phoneSendsFor } from './phoneSends'
+import { socketDisconnects } from './socketDisconnects'
 
 export interface HeadlessHostOptions {
   dataDirectory: string
@@ -425,15 +426,16 @@ async function startHostRuntime(options: HeadlessHostOptions) {
         const listenerServices = { ...hostedBrowser ? { browser: hostedBrowser } : {}, ...tellWatcherRelay ? { tellWatcher: tellWatcherRelay } : {}, ...branchMoves ? { branchMoves } : {}, ...threadMoves ? { threadMoves } : {}, ...delegationRelay && runtime.delegation ? { delegationRelay } : {}, ...delegationRemote && runtime.delegation ? { delegationRemote } : {}, ...coordinationRelay && runtime.threadCoordination ? { coordinationRelay } : {}, ...pluginMeshyModels ? { phoneModels: pluginMeshyModels } : {} }
         // The host's own OpenCode signed in to model sources from a desktop (#1107), only where its OpenCode runs.
         const opencodeSignIn = runtime.opencodeSignIn ? { opencodeSignIn: runtime.opencodeSignIn } : {}
+        const onDisconnect = socketDisconnects(directory)
         phones = startHostPhoneAccess({ directory, service: runtime.hostService, pairing, policy, settings, startup,
           // A revoked desktop's account copies, and their secrets, are deleted with it (ADR-0205, amending ADR-0025).
           ...(pluginAccountCopies ? { onClientRevoked: (clientId: string) => { void pluginAccountCopies.forgetDesktop(clientId).catch(() => options.log?.('plugin-account-copies-not-forgotten')) } } : {}),
           desktops, listener: { signIns, ...opencodeSignIn, watcherDesktops: desktops, clientUpdates: true, receipts, pullRequestConfirmations, about, delegation, ...hostUpdate, ...listenerServices, ...(options.sottoVersion ? { sottoVersion: options.sottoVersion } : {}),
             // Phones reach only the tailnet listener; the one with the administrative routes counts every client a desktop.
-            ...(options.compressPhones === false ? { compressPhones: false } : {}), phoneSends: phoneSendsFor(directory) },
+            ...(options.compressPhones === false ? { compressPhones: false } : {}), phoneSends: phoneSendsFor(directory), onDisconnect },
           ...(options.tailscale ? { tailscale: options.tailscale } : {}), ...(options.log ? { log: options.log } : {}) })
         const tailnet = phones
-        listener = await startSocketServer({ service: runtime.hostService, pairing, port: options.port, signIns, ...opencodeSignIn, clientUpdates: true, phones: tailnet.administration,
+        listener = await startSocketServer({ service: runtime.hostService, pairing, port: options.port, signIns, ...opencodeSignIn, clientUpdates: true, phones: tailnet.administration, onDisconnect,
           heldSessions: runtime.heldSessions,
           watcherDesktops: desktops, delegation, ...hostUpdate, ...listenerServices,
           ...(options.origins ? { origins: options.origins } : {}), ...(options.sottoVersion ? { sottoVersion: options.sottoVersion } : {}),

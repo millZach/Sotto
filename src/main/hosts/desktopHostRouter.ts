@@ -220,6 +220,7 @@ interface BuiltThreads {
   readonly hostLabel: string | undefined
   readonly remoteHost: boolean
   readonly reconnecting: boolean
+  readonly restartingForUpdate: boolean
   /** The projected host the threads were made from, and what the window's connected mark read of the host's own (#925). */
   readonly fromHost?: AgentState['host']
   readonly available?: boolean
@@ -421,7 +422,7 @@ export class DesktopHostRouter {
       },
     }
   }
-  private watcherChanged(hostId?: string, force = true): void { for (const listener of this.watcherListeners) listener(hostId, force) }
+  private watcherChanged(hostId?: string, force = true): void { for (const listener of [...this.watcherListeners]) { try { listener(hostId, force) } catch { /* A listener's failure is its own. */ } } }
   /**
    * Each paired host's snapshot as Watcher was last handed it, with the host's push and the connection it was made from:
    * the same snapshot while neither moved, and let go of with the host.
@@ -499,6 +500,7 @@ export class DesktopHostRouter {
       readonly run: number
       readonly available: boolean
       readonly reconnecting: boolean
+      readonly restartingForUpdate: boolean
       readonly raw: AgentState
     }[]
   } | undefined
@@ -509,8 +511,10 @@ export class DesktopHostRouter {
    * thread list, in order: the next publication notes its list as made from this one's in place when it was (#925 step 6).
    */
   private windowList: { readonly host: AgentState['host']; readonly hosts: readonly { readonly hostId: string; readonly made: readonly AgentThread[] }[] } | undefined
-  /** Hosts whose threads read Reconnecting: kept on the page while their host restarts for an update (ADR-0040), mapped to when reconnecting began. */
+  /** Hosts whose threads read Reconnecting: kept on the page after a drop or restart (ADR-0040, ADR-0053), mapped to when reconnecting began. */
   private readonly reconnecting = new Map<string, number>()
+  /** Subset of `reconnecting` where the desktop asked the host to restart for an update (ADR-0040). */
+  private readonly restartingForUpdate = new Set<string>()
   /** Provider identity is immutable for a thread; classify its gated details when its shell arrives. */
   private readonly dormantProviderIds = new Map<string, Map<string, DormantProviderThread>>()
   /** The providers held to Owl on this run, read once at start (ADR-0072). */
@@ -823,7 +827,7 @@ export class DesktopHostRouter {
     if (connection.subscribeDetail) off.push(connection.subscribeDetail(detail => {
       if (!this.watcherAvailable(connection, detail.threadId)) return
       const scoped = this.toWindowRevisions(connection, this.hosts.get(connection.hostId)?.run, mapHostReferences(detail, id => hostEntityKey(connection.hostId, id)))
-      if (scoped) for (const listener of this.detailListeners) listener(scoped)
+      if (scoped) for (const listener of [...this.detailListeners]) { try { listener(scoped) } catch { /* A listener's failure is its own. */ } }
     }))
     return off
   }
@@ -832,6 +836,7 @@ export class DesktopHostRouter {
     const off = this.watch(connection)
     this.hosts.set(connection.hostId, { connection, off, run: ++this.runs })
     this.reconnecting.delete(connection.hostId)
+    this.restartingForUpdate.delete(connection.hostId)
     this.watcherSnapshots.delete(connection.hostId)
     this.watcherRoomInputs.delete(connection.hostId)
     this.watcherChanged(connection.hostId)
@@ -871,6 +876,7 @@ export class DesktopHostRouter {
     const off = this.watch(connection)
     this.hosts.set(connection.hostId, { connection, off, run: ++this.runs })
     this.reconnecting.delete(connection.hostId)
+    this.restartingForUpdate.delete(connection.hostId)
     this.watcherSnapshots.delete(connection.hostId)
     this.watcherRoomInputs.delete(connection.hostId)
     this.watcherChanged(connection.hostId)
@@ -884,15 +890,26 @@ export class DesktopHostRouter {
     if (connection.kind === 'remote') this.retellNextPrompts(connection)
   }
   /** Marks a connected host's threads as reconnecting, or no longer: while it is set they read Reconnecting, not Disconnected. */
-  setReconnecting(hostId: string, value: boolean): void {
-    if (value === this.reconnecting.has(hostId) || !this.hosts.has(hostId)) return
-    if (value) this.reconnecting.set(hostId, (this.options.now ?? Date.now)()); else this.reconnecting.delete(hostId)
+  setReconnecting(hostId: string, value: boolean, options?: { readonly restartingForUpdate?: boolean }): void {
+    if (!this.hosts.has(hostId)) return
+    const wasReconnecting = this.reconnecting.has(hostId)
+    const nextRestartingForUpdate = value && options?.restartingForUpdate === true
+    if (value === wasReconnecting && nextRestartingForUpdate === this.restartingForUpdate.has(hostId)) return
+    if (value) {
+      if (!wasReconnecting) this.reconnecting.set(hostId, (this.options.now ?? Date.now)())
+      if (nextRestartingForUpdate) this.restartingForUpdate.add(hostId); else this.restartingForUpdate.delete(hostId)
+    } else {
+      this.reconnecting.delete(hostId)
+      this.restartingForUpdate.delete(hostId)
+    }
     this.watcherChanged(hostId)
     this.emit()
-    if (value) { this.delegations.lostHost(hostId); this.coordination.lostHost(hostId) }
-    else {
-      this.delegations.taken(hostId); this.coordination.taken(hostId)
-      this.maybeScheduleReconcile(true)
+    if (value !== wasReconnecting) {
+      if (value) { this.delegations.lostHost(hostId); this.coordination.lostHost(hostId) }
+      else {
+        this.delegations.taken(hostId); this.coordination.taken(hostId)
+        this.maybeScheduleReconcile(true)
+      }
     }
   }
   remove(hostId: string): void {
@@ -906,6 +923,7 @@ export class DesktopHostRouter {
     this.observedOn.delete(hostId)
     this.owedClientChecks.delete(hostId)
     this.reconnecting.delete(hostId)
+    this.restartingForUpdate.delete(hostId)
     this.watcherChanged(hostId)
     if (this.selectedHostId === hostId) this.selectedHostId = this.hosts.keys().next().value
     if (this.selectedThreadId && parseHostEntityKey(this.selectedThreadId)?.hostId === hostId) this.selectedThreadId = null
@@ -1096,7 +1114,8 @@ export class DesktopHostRouter {
       const prev = meta.hosts[index++]!
       if (prev.hostId !== hostId || prev.connection !== entry.connection || prev.name !== entry.connection.name
         || prev.run !== entry.run || prev.available !== (entry.connection.available?.() !== false)
-        || prev.reconnecting !== this.reconnecting.has(hostId)) return false
+        || prev.reconnecting !== this.reconnecting.has(hostId)
+        || prev.restartingForUpdate !== this.restartingForUpdate.has(hostId)) return false
       const current = answers?.get(hostId) ?? commandView(entry.connection.service)
       if (!sameHostState(current, prev.raw)) return false
     }
@@ -1277,6 +1296,7 @@ export class DesktopHostRouter {
           run,
           available: connection.available?.() !== false,
           reconnecting: this.reconnecting.has(connection.hostId),
+          restartingForUpdate: this.restartingForUpdate.has(connection.hostId),
           raw,
         })),
       }
@@ -1315,10 +1335,11 @@ export class DesktopHostRouter {
   private windowThreads(connection: DesktopHostConnection, original: AgentState, state: AgentState, multiple: boolean, last: BuiltHost | undefined): BuiltThreads {
     const hostLabel = multiple ? connection.name : undefined, remoteHost = connection.kind === 'remote'
     const reconnecting = connection.available?.() === false && this.reconnecting.has(connection.hostId)
+    const restartingForUpdate = reconnecting && this.restartingForUpdate.has(connection.hostId)
     const before = last?.threads
-    const reusable = before !== undefined && before.hostLabel === hostLabel && before.remoteHost === remoteHost && before.reconnecting === reconnecting
+    const reusable = before !== undefined && before.hostLabel === hostLabel && before.remoteHost === remoteHost && before.reconnecting === reconnecting && before.restartingForUpdate === restartingForUpdate
     const available = connection.available?.() !== false, hostConnected = original.host.connected, providers = original.host.providers
-    const built = { hostLabel, remoteHost, reconnecting, fromHost: state.host, available, hostConnected, providers }
+    const built = { hostLabel, remoteHost, reconnecting, restartingForUpdate, fromHost: state.host, available, hostConnected, providers }
     // A host whose window connected marks read the same, and whose projected list is the last one's or was made from it
     // in place, makes again only the threads replaced (#925).
     const replaced = reusable && before.fromHost && before.available === available && before.hostConnected === hostConnected && before.providers === providers
@@ -1331,7 +1352,7 @@ export class DesktopHostRouter {
         const clientConnected = windowConnected(connection, original.host, original.host.threads[index]!)
         const prior = before.made[index]!
         const record = before.from[index] === thread && prior.clientConnected === clientConnected ? prior
-          : { ...thread, hostId: connection.hostId, hostLabel, remoteHost, clientConnected, ...(reconnecting ? { clientReconnecting: true } : {}) }
+          : { ...thread, hostId: connection.hostId, hostLabel, remoteHost, clientConnected, ...(reconnecting ? { clientReconnecting: true } : {}), ...(restartingForUpdate ? { clientRestartingForUpdate: true } : {}) }
         if (record !== prior) { (made ??= before.made.slice())[index] = record; remade.push(index) }
       }
       return { from: state.host.threads, made: made ?? before.made, remade, ...built }
@@ -1343,7 +1364,7 @@ export class DesktopHostRouter {
       const at = !reusable ? -1 : before.from[index] === thread ? index : (positions ??= new Map(before.from.map((item, position) => [item, position]))).get(thread) ?? -1
       const prior = reusable && at >= 0 ? before.made[at] : undefined
       if (prior && prior.clientConnected === clientConnected) return prior
-      return { ...thread, hostId: connection.hostId, hostLabel, remoteHost, clientConnected, ...(reconnecting ? { clientReconnecting: true } : {}) }
+      return { ...thread, hostId: connection.hostId, hostLabel, remoteHost, clientConnected, ...(reconnecting ? { clientReconnecting: true } : {}), ...(restartingForUpdate ? { clientRestartingForUpdate: true } : {}) }
     })
     return { from: state.host.threads, made, ...built }
   }
@@ -1721,6 +1742,32 @@ export class DesktopHostRouter {
     if (!thread) return undefined
     return { hostId: connection.hostId, projectId: hostEntityKey(connection.hostId, thread.projectId), workingDirectory: thread.workingDirectory,
       projectFolder: host.projects.find(project => project.id === thread.projectId)?.path }
+  }
+  /**
+   * Every visible remote thread's folder metadata in one linear pass, without copying state or scanning quadratically.
+   * Reads `view()` so held-provider, Watcher and owlet visibility filters match the threads the window sees.
+   */
+  allHostedThreadFolders(): Map<string, HostThreadFolders> {
+    const folders = new Map<string, HostThreadFolders>()
+    const remoteHostIds = new Set<string>()
+    for (const { connection } of this.hosts.values()) {
+      if (connection.kind === 'remote') remoteHostIds.add(connection.hostId)
+    }
+    if (remoteHostIds.size === 0) return folders
+    const { host } = this.view()
+    const projectFolders = new Map<string, string>()
+    for (const project of host.projects) projectFolders.set(project.id, project.path)
+    for (const thread of host.threads) {
+      const parsed = parseHostEntityKey(thread.id)
+      if (!parsed || !remoteHostIds.has(parsed.hostId)) continue
+      folders.set(thread.id, {
+        hostId: parsed.hostId,
+        projectId: thread.projectId,
+        workingDirectory: thread.workingDirectory,
+        projectFolder: projectFolders.get(thread.projectId),
+      })
+    }
+    return folders
   }
   /**
    * One of a host's browser requests for its thread (ADR-0198), by this window's key for the thread. The key's host-local ID
@@ -2834,7 +2881,7 @@ export class DesktopHostRouter {
       // Built from each host's state as it is, without a copy: what is published is read, never written into.
       const state = this.build(connection => connection.hostId === broadcast?.hostId ? broadcast.state : readView(connection.service), true)
       this.published = state
-      for (const listener of this.listeners) listener(state)
+      for (const listener of [...this.listeners]) { try { listener(state) } catch { /* A listener's failure is its own. */ } }
     } else {
       // Nothing was built for this change, so what was last published no longer answers for it.
       this.published = undefined
@@ -2842,7 +2889,7 @@ export class DesktopHostRouter {
       this.settleAnswerNotice()
     }
     this.publishedNotice = this.notice
-    for (const listener of this.changeListeners) listener()
+    for (const listener of [...this.changeListeners]) { try { listener() } catch { /* A listener's failure is its own. */ } }
   }
   dispose(): void {
     this.disposed = true

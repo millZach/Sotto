@@ -12,6 +12,7 @@ import { AtomicJsonStore } from '../storage/atomicJsonStore'
 import { RetainedDraftStore } from '../agents/retainedDraftStore'
 import type { AgentCredentials } from '../agents/credentials'
 import { HostConnectionError, HostUpdateMissed, SocketHostService, type HostUpdateMiss } from '../agents/socketHostService'
+import { socketDisconnects, type SocketDisconnectEvent } from '../../host/socketDisconnects'
 import { afterSocketMiss, missOf, restartFromOutcome, restartSettled, socketStepResult, updateCarrier } from './hostSelfUpdateRoute'
 import { HOST_UPDATE_RESTART_BUDGET_MS, type HostUpdateAnswer, type HostUpdateRequest, type HostUpdateRestartResult } from '../../shared/hostSelfUpdate'
 import { afterTailnetFailure, classifyTailnetFailure, connectOrder, TAILNET_HEALTH_MS, TAILNET_RETURN_MS, tryTailnetAfterSsh, type HostConnectionPreference, type HostVia, type TailnetFailure } from './hostConnectionPlan'
@@ -284,6 +285,7 @@ export class DesktopHosts {
   private writing: Promise<void> = Promise.resolve()
   /** The providers held to Owl on this run, read once at start; every host connection asks it. */
   private readonly heldProviders: HeldProviders
+  private readonly recordDisconnect: (event: SocketDisconnectEvent) => void
   constructor(private readonly options: {
     directory: string; credentials: AgentCredentials; router: DesktopHostRouter;
     /** The providers held to Owl on this run; absent holds every one. */
@@ -338,6 +340,7 @@ export class DesktopHosts {
     now?: () => number;
   }) {
     this.heldProviders = heldProvidersOption(options)
+    this.recordDisconnect = socketDisconnects(options.directory)
     this.retainedDrafts = options.retainedDrafts ?? new RetainedDraftStore({ watcherEnabled: options.watcherEnabled === true, heldProviders: this.heldProviders })
     this.store = new AtomicJsonStore(join(options.directory, 'remote-hosts.json'), z.array(savedHostSchema).max(20).parse, () => [])
     this.tailnet = new TailnetStore(options.directory)
@@ -358,7 +361,7 @@ export class DesktopHosts {
     for (const host of this.saved) if (host.enabled !== false) this.keepConnected(host, true)
   }
   get(): HostsState {
-    const state = this.options.router.shell(); const local = state.connections?.find(item => item.kind === 'local')
+    const state = this.options.router.view(); const local = state.connections?.find(item => item.kind === 'local')
     const adding = this.adding ? this.status.get(this.adding.id) : undefined
     const setup = this.setup?.state(), setupChoice = this.setup?.choice(), providerJob = this.providerJob?.state()
     const saved = (id: string): boolean => this.saved.some(host => host.id === id)
@@ -598,7 +601,7 @@ export class DesktopHosts {
       acknowledged = true
       return restarting()
     // The restart's own deadline bounds its first reconnect, even once the socket took its whole budget to drop.
-    }, result => !('restarting' in result), () => went ? { since: sentAt, tailnetOnlyMs: HOST_UPDATE_RESTART_BUDGET_MS } : { since: this.now() })
+    }, result => !('restarting' in result), () => went ? { since: sentAt, tailnetOnlyMs: HOST_UPDATE_RESTART_BUDGET_MS } : { since: this.now() }, { restartingForUpdate: true })
     if ('refused' in sent) return { went: false }
     if ('answer' in sent) return { went: true, result: sent.answer }
     // An acknowledged restart went even on an older host with no attempt IDs; an identical rollback can be fresh.
@@ -664,7 +667,7 @@ export class DesktopHosts {
   }
   private restartOver(host: SavedHost, connection: PressConnection, version: string, options?: SshHostUpdateOptions): Promise<SshHostUpdateResult> {
     return this.restartOnPurpose(host, () => connection.updateHost({ op: 'update-restart', version }, options),
-      result => result.type === 'error' && UNTOUCHED_RESTARTS.has(result.reason))
+      result => result.type === 'error' && UNTOUCHED_RESTARTS.has(result.reason), undefined, { restartingForUpdate: true })
   }
   /** Whether a saved host is still saved and switched on, so a start at boot change waiting for it carries on. */
   bootKeeps(id: string): boolean {
@@ -707,27 +710,45 @@ export class DesktopHosts {
    * connection carries on and the threads read as they did.
    */
   private async restartOnPurpose<T>(host: SavedHost, operation: () => Promise<T>, untouched: (result: T) => boolean,
-    reconnect: () => Pick<Retry, 'since' | 'tailnetOnlyMs' | 'edited'> = () => ({ since: this.now() })): Promise<T> {
+    reconnect: () => Pick<Retry, 'since' | 'tailnetOnlyMs' | 'edited'> = () => ({ since: this.now() }),
+    options?: { readonly restartingForUpdate?: boolean }): Promise<T> {
     const id = host.id
     // A move to the tailnet under way ends first, here or back on SSH, so the restart holds the threads of the connect that
     // has them on the page and its drop is the one restart it expects. The press itself stays on the SSH connection it began on.
     let active = this.live.get(id)
     while (active?.moving) { await active.moving.catch(() => false); active = this.live.get(id) }
     // Between reconnect attempts there is no connection to hold: the retries already under way connect to what it leaves.
-    if (!active && this.reconnecting(id)) return operation()
+    if (!active && this.reconnecting(id)) {
+      const held = this.held.get(id)
+      const markedForUpdate = held !== undefined && options?.restartingForUpdate === true
+      if (markedForUpdate) this.options.router.setReconnecting(held, true, { restartingForUpdate: true })
+      let result: { readonly value: T } | undefined
+      try { result = { value: await operation() }; return result.value }
+      finally {
+        const went = result !== undefined && !untouched(result.value)
+        if (markedForUpdate && !went && this.held.get(id) === held) {
+          this.options.router.setReconnecting(held, true)
+        }
+      }
+    }
     if (!active) throw new SshFailure('not-connected', t`${{ host: host.name }} is not connected. Nothing was changed.`)
     active.closing = true
     this.clearRetry(id)
-    const registered = active.registeredHostId
-    this.hold(id, active)
+    const registered = active.registeredHostId ?? this.held.get(id)
+    this.hold(id, active, options?.restartingForUpdate === true)
     let result: { readonly value: T } | undefined, unsent = false
     try { result = { value: await operation() }; return result.value }
     catch (error) { unsent = error instanceof SshFailure && (error.code === 'request-busy' || error.code === 'not-connected'); throw error }
     finally {
-      if ((unsent || (result !== undefined && untouched(result.value))) && this.live.get(id) === active && this.status.get(id)?.phase === 'connected' && active.up !== false) {
+      const didNotRestart = unsent || (result !== undefined && untouched(result.value))
+      if (didNotRestart && this.live.get(id) === active && this.status.get(id)?.phase === 'connected' && active.up !== false) {
         active.closing = false
         if (registered) { this.held.delete(id); active.registeredHostId = registered; this.options.router.setReconnecting(registered, false) }
       } else if (!this.closed && this.saved.includes(host) && host.enabled !== false) {
+        // The socket dropped while an unsent or untouched restart ran, so clear the update-restart flag before retrying.
+        if (didNotRestart && registered && this.held.get(id) === registered) {
+          this.options.router.setReconnecting(registered, true)
+        }
         // A reconnect, with the backoff behind it: the row reads Reconnecting…, as it does after a drop. Its first minute tries
         // the tailnet alone, as after a drop (ADR-0053, step 6); after a restart sent over the tailnet, its whole budget does.
         const window = reconnect()
@@ -742,12 +763,12 @@ export class DesktopHosts {
    * Keeps a host's threads on the Threads page, reading Reconnecting with their drafts kept, while its connection is
    * replaced: after a drop, or through an update's restart. The next connection to the same host takes their place.
    */
-  private hold(id: string, active: LiveHost): void {
-    const registered = active.registeredHostId
+  private hold(id: string, active: LiveHost, restartingForUpdate = false): void {
+    const registered = active.registeredHostId ?? this.held.get(id)
     if (!registered) return
     delete active.registeredHostId
     this.held.set(id, registered)
-    this.options.router.setReconnecting(registered, true)
+    this.options.router.setReconnecting(registered, true, restartingForUpdate ? { restartingForUpdate: true } : undefined)
   }
   /** Takes a held host's threads off the Threads page, once no connection will take its place. */
   private releaseHeld(id: string): void {
@@ -774,6 +795,15 @@ export class DesktopHosts {
     const host = this.saved.find(item => item.hostId === hostId)
     return host && { target: host.target, identityFile: host.identityFile, sshPort: host.sshPort }
   }
+  /** Every saved host with a known host ID as a shell over SSH needs it, read without building full `HostsState`. */
+  terminalHosts(): readonly (readonly [string, SshTerminalHost])[] {
+    const pairs: (readonly [string, SshTerminalHost])[] = []
+    for (const host of this.saved) {
+      if (!host.hostId) continue
+      pairs.push([host.hostId, { target: host.target, identityFile: host.identityFile, sshPort: host.sshPort }])
+    }
+    return pairs
+  }
   /** A saved host as a provider job needs it. */
   jobHost(id: string): ProviderJobHost | undefined {
     const host = this.saved.find(item => item.id === id)
@@ -783,7 +813,7 @@ export class DesktopHosts {
   providerStatus(id: string, provider: ProviderId): AgentProviderStatus | undefined {
     const hostId = this.status.get(id)?.phase === 'connected' ? this.status.get(id)?.hostId : undefined
     if (!hostId) return undefined
-    return this.options.router.shell().host.clientHosts?.find(item => item.hostId === hostId)?.providers?.find(item => item.id === provider)
+    return this.options.router.view().host.clientHosts?.find(item => item.hostId === hostId)?.providers?.find(item => item.id === provider)
   }
   /** Check again for a provider job: the host's refresh for one provider, and the status the host answered with. */
   async refreshProvider(id: string, provider: ProviderId): Promise<{ status?: AgentProviderStatus; error?: string }> {
@@ -1688,13 +1718,15 @@ export class DesktopHosts {
     // does not keep saying so after it fits again.
     const socket = new SocketHostService({ ...(this.options.clientVersion ? { clientVersion: this.options.clientVersion } : {}),
       ...(this.options.waitingClientVersion ? { waitingVersion: this.options.waitingClientVersion } : {}), watcherEnabled: this.options.watcherEnabled === true, crossMachineEnabled: this.options.crossMachineEnabled === true, parentCoordinationEnabled: this.options.parentCoordinationEnabled === true, antigravitySwarmBoardEnabled: this.options.antigravitySwarmBoardEnabled === true, pairedHostBrowser: this.options.pairedHostBrowser === true, meshyModels: this.options.meshyModels === true, elevenLabsSounds: this.options.elevenLabsSounds === true, ...(this.options.nextPromptsWanted ? { nextPromptsWanted: this.options.nextPromptsWanted } : {}), relaysDelegation: this.options.relaysDelegation === true, heldProviders: this.heldProviders, streamingPublishCost: this.options.streamingPublishCost === true, retainedDrafts: this.retainedDrafts, retainedRegistrationId: host.id, getSelectedThreadId: () => {
-      const selected = this.options.router.shell().activeThreadId
+      const selected = this.options.router.view().activeThreadId
       const picked = selected ? parseHostEntityKey(selected) : null
       return picked?.hostId === target.expectedHostId ? picked.id : null
     }, onConnectionChange: value => { connected = value; active.up = value; if (!value && this.live.get(host.id) === active && !active.from) this.dropped(host, active) },
       onPushError: message => { if (this.live.get(host.id) === active) { pushError = message; this.update(host.id, { error: message }) } },
       onPushErrorCleared: () => { if (this.live.get(host.id) === active && pushError !== undefined && this.status.get(host.id)?.error === pushError) this.update(host.id, { error: undefined }); pushError = undefined }, url: target.url, token: this.options.credentials.get(`remote-host:${host.id}`), expectedHostId: target.expectedHostId, owned: active.ssh?.owned === true,
       ...(target.healthTimeoutMs ? { healthTimeoutMs: target.healthTimeoutMs } : {}),
+      route: active.ssh ? 'ssh' : 'tailnet',
+      onDisconnect: this.recordDisconnect,
       // Nothing on the desktop reads a host's event log, so a connect asks for none of it.
       catchUpEvents: false })
     active.socket = socket

@@ -13,6 +13,7 @@ import { watcherHostProjectionSchema, withWatcherProgress, type WatcherHostContr
 import { watcherRoomInputs } from './watcherRoomInput'
 import { type WatcherIdentity, watcherResultFromHostV1, watcherToolSchemas } from '../../shared/watcher'
 import { DEFLATE_OFFER, deflateAccepted, SocketFrames } from '../../host/socketFrames'
+import type { SocketDisconnectEvent } from '../../host/socketDisconnects'
 import { AGENT_MAX_VIDEO_BYTES, FILE_UPLOAD_MISMATCH, HOST_CANNOT_STAGE_FILES, HOST_CANNOT_STAGE_VIDEOS, isImageAttachment, VIDEO_TOO_LARGE, type AgentAttachmentFileUpload, PROVIDER_CONNECTION_NOTICES, PROVIDER_LABELS, providerConnectionNotice, agentAttachmentHandleSchema, agentThreadDetailResultSchema, agentAttachmentPreviewResultSchema, agentThreadMediaResultSchema, agentThreadMediaPartSchema, type AgentThreadMediaRequest, type AgentThreadMediaResult, type AgentThreadMediaPartRequest, type AgentThreadMediaPart, type AgentAttachmentContent, type AgentAttachmentHandle, type AgentAttachmentUpload, type AgentCommand, type AgentState, type AgentThreadDetail, type AgentThreadDetailDelta, type AgentThreadDetailUpdate, type AgentAttachmentPreviewRequest, type AgentAttachmentPreviewResult } from '../../shared/agents'
 import { applyAgentThreadDetailDelta } from '../../shared/agentThreadDetail'
 import type { StoredThreadEvent } from '../../shared/threadEvents'
@@ -197,6 +198,10 @@ export interface SocketHostServiceOptions {
    * in full on every open, which is what a reconnect needs (ADR-0025). Defaults to true.
    */
   catchUpEvents?: boolean
+  /** Whether this socket runs over the host's tailnet or an SSH forward, for disconnect diagnostics. */
+  route?: 'tailnet' | 'ssh'
+  /** Notes why this WebSocket closed (`socket-disconnect-diagnostics.jsonl`), privacy-safe stable reason codes only. */
+  onDisconnect?: (event: SocketDisconnectEvent) => void
 }
 /** The names of this computer, where a forward listens and plain HTTP may go. */
 const LOOPBACK: ReadonlySet<string> = new Set(['127.0.0.1', '[::1]', 'localhost'])
@@ -214,9 +219,19 @@ const field = (value: unknown, key: string): unknown => value !== null && typeof
 const refusal = (status: number, otherwise: string | FailureWords, code: HostErrorCode, pairingRequired = false): HostConnectionError =>
   status === 429 ? new HostConnectionError(CONNECT_FAILURES.busy(), 'busy') : status === 403 ? new HostConnectionError(CONNECT_FAILURES.refusedDevice(), 'forbidden')
     : new HostConnectionError(otherwise, code, undefined, pairingRequired)
+/** Known `HostPush['event']` names and error names, so disconnect diagnostics log only a bounded, stable vocabulary. */
+const KNOWN_ERROR_NAMES: ReadonlySet<string> = new Set(['Error', 'TypeError', 'RangeError', 'SyntaxError', 'HostConnectionError', 'ZodError'])
+const KNOWN_HOST_PUSH_EVENTS: ReadonlySet<string> = new Set<HostPush['event']>([
+  'watcher-state', 'watcher-progress', 'shell', 'detail', 'detail-delta', 'answer-receipt', 'error', 'host-update-step',
+  'delegations-changed', 'delegation-relay-ask', 'watcher-tell-ask', 'check-queue', 'next-prompts', 'next-prompt',
+  'browser', 'browser-frame', 'plugin-meshy-spending', 'plugin-elevenlabs-spending', 'plugin-meshy-models',
+  'plugin-elevenlabs-sounds', 'detached-runs-elsewhere', 'delegation-remote-news', 'coordination-changed',
+  'coordination-relay-ask', 'coordination-remote-news',
+])
 /** A transport cache, not a second coordinator. Losing a socket never replays a command. */
 export class SocketHostService implements HostService {
   private frames: SocketFrames | undefined
+  private listenerErrors = 0
   private session?: HostSession
   private cached?: AgentState
   /** Desktop-only feedback: old v1 hosts must receive their original strict connect packet. */
@@ -412,7 +427,8 @@ export class SocketHostService implements HostService {
     const generation = ++this.generation
     this.opening?.abort()
     const opening = new AbortController(); this.opening = opening
-    this.frames?.close()
+    this.frames?.close('generation-replaced')
+    this.listenerErrors = 0
     // The host says what it speaks before anything is sent to it, so a host of another version is named
     // as one instead of answering a request it cannot read with a refusal or a closed socket.
     const healthResponse = await fetch(this.endpoint('/v1/health'), { signal: AbortSignal.any([opening.signal, AbortSignal.timeout(this.options.healthTimeoutMs ?? 15000)]), redirect: 'error' })
@@ -464,7 +480,7 @@ export class SocketHostService implements HostService {
     const opened = offered === 'refused' ? await upgrade(false) : offered
     if (opened === 'refused') throw new HostConnectionError(CONNECT_FAILURES.protocol(), 'invalid_request')
     this.frames = opened
-    if (generation !== this.generation) { this.frames.close(); throw new HostConnectionError(CONNECT_FAILURES.connectionClosed(), 'disconnected') }
+    if (generation !== this.generation) { this.frames.close('generation-replaced'); throw new HostConnectionError(CONNECT_FAILURES.connectionClosed(), 'disconnected') }
     try {
       // This desktop knows every provider Sotto has, OpenCode among them, so it accepts each one's feature (#1107); a provider
       // held on this run is hidden here as on this computer, by the held gate.
@@ -494,7 +510,7 @@ export class SocketHostService implements HostService {
       this.options.onConnectionChange?.(true)
       this.recoverDrafts()
       return hello
-    } catch (error) { this.frames?.close(); throw error }
+    } catch (error) { this.frames?.close('connect-failed'); throw error }
   }
   private disconnected(frames: SocketFrames): void {
     // Only the waiters on this connection: a late close of an earlier one says nothing about the one open now.
@@ -503,6 +519,9 @@ export class SocketHostService implements HostService {
     for (const resolve of waiters ?? []) resolve()
     this.cachedWatcher = undefined
     if (this.frames !== frames) return
+    const info = frames.lastClose
+    const pending = this.pending.size
+    const listenerErrors = this.listenerErrors
     this.frames = undefined
     this.resetComposeQueue()
     for (const [id, item] of this.pending) {
@@ -513,6 +532,17 @@ export class SocketHostService implements HostService {
     this.heldTells.length = 0
     this.heldCoordinationAsks.length = 0
     this.pending.clear(); this.lateDetails.clear(); this.behind.clear(); this.confirmedObserved = new Set()
+    if (info) {
+      try {
+        this.options.onDisconnect?.({
+          side: 'client',
+          ...(this.options.route ? { route: this.options.route } : {}),
+          pending,
+          ...(listenerErrors > 0 ? { listenerErrors } : {}),
+          ...info,
+        })
+      } catch { /* A listener's failure is its own. */ }
+    }
     if (this.cached) this.publish({ ...this.cached, stale: true })
     this.options.onConnectionChange?.(false)
     if (this.options.crossMachineEnabled === true) this.delegationsChanged({ connected: false })
@@ -541,7 +571,7 @@ export class SocketHostService implements HostService {
   }
   private receive(text: string): void {
     let raw: unknown
-    try { raw = JSON.parse(text) } catch { this.frames?.close(); return }
+    try { raw = JSON.parse(text) } catch { this.frames?.close('json-parse-failed'); return }
     // A shell push's kept parts go back first, from the push this connection applied last, so every reading below meets the
     // whole shell. One measured from another push, or naming a part that push did not have, should not happen: the shell is
     // read whole, and the host's next push keeps nothing (ADR-0028, November 10 amendment).
@@ -554,7 +584,7 @@ export class SocketHostService implements HostService {
       // The push is not parsed on this path, so the page is read with its own schema.
       const page = this.catchesUp ? hostEventPageSchema.safeParse(field(raw, 'eventPage')) : undefined
       if (page?.success) this.pushedEvents(page.data)
-      void this.readShell().catch(() => this.frames?.close()); return
+      void this.readShell().catch(() => this.frames?.close('shell-resync-failed', 'kept-parts')); return
     }
     // Before any reading, so a catalog carried whole by an answer that arrives too late is still remembered.
     // A shell naming a catalog this connection does not hold cannot be shown, so the connection starts again, and its
@@ -562,7 +592,7 @@ export class SocketHostService implements HostService {
     const result = field(raw, 'result')
     const restored = field(raw, 'event') === 'shell' ? this.restoreCatalog(field(raw, 'state'))
       : this.restoreCatalog(result) && this.restoreCatalog(field(result, 'shell'))
-    if (!restored) { this.frames?.close(); return }
+    if (!restored) { this.frames?.close('catalog-missing'); return }
     const parsed = raw !== null && typeof raw === 'object' && 'event' in raw ? hostPushSchema.safeParse(raw) : hostResponseSchema.safeParse(raw)
     if (!parsed.success) { this.unreadable(raw); return }
     const message: HostResponse | HostPush = parsed.data
@@ -580,7 +610,7 @@ export class SocketHostService implements HostService {
             const threads = this.pushedThreads(message.threads)
             // Measured from records this connection does not hold: the shell is read whole, and the host's next push lists
             // every record.
-            if (threads === undefined) { void this.readShell().catch(() => this.frames?.close()); return }
+            if (threads === undefined) { void this.readShell().catch(() => this.frames?.close('shell-resync-failed', 'threads')); return }
             state.host.threads = threads
             const replaced = this.pushedThreads.lastReplaced()
             if (replaced !== undefined && this.cached) noteThreadsReplaced(state.host, this.cached.host, replaced)
@@ -593,7 +623,7 @@ export class SocketHostService implements HostService {
         else if (message.event === 'watcher-state') {
           if (this.options.watcherEnabled === true && this.supportsWatcherReads && this.cached) {
             this.cachedWatcher = message.projection
-            for (const listener of this.watcherListeners) listener(message.projection)
+            for (const listener of [...this.watcherListeners]) { try { listener(message.projection) } catch { this.listenerErrors += 1 } }
             this.notifyState()
           }
         }
@@ -604,14 +634,14 @@ export class SocketHostService implements HostService {
             const held = this.cachedWatcher
             const projection = held?.revision === message.progress.baseRevision ? withWatcherProgress(held, message.progress) : undefined
             this.cachedWatcher = projection
-            for (const listener of this.watcherListeners) listener(projection)
+            for (const listener of [...this.watcherListeners]) { try { listener(projection) } catch { this.listenerErrors += 1 } }
             this.notifyState()
           }
         }
         else if (message.event === 'detail') this.cacheDetail(message.threadId, message.detail)
         else if (message.event === 'detail-delta') this.applyDelta(message.threadId, message.delta)
         // Sent only to a client whose hello accepts `host-update` (ADR-0088), for the update step it asked for.
-        else if (message.event === 'host-update-step') { for (const listener of this.updateSteps) listener(message.step) }
+        else if (message.event === 'host-update-step') { for (const listener of [...this.updateSteps]) { try { listener(message.step) } catch { this.listenerErrors += 1 } } }
         else if (message.event === 'delegations-changed') { if (this.supportsDelegationViews) this.delegationsChanged({ threadIds: message.threadIds }) }
         // Pushed only to a desktop whose hello accepted `check-queue-views` (#1312), so only where Work across machines is on.
         // Pushed only to a desktop whose hello accepted `plugin-meshy-spending`: what the host's own threads spent of its copies.
@@ -693,7 +723,10 @@ export class SocketHostService implements HostService {
         else if (message.error.code === 'invalid_request' && this.skewed()) pending.reject(new HostConnectionError(this.mismatchWords(), 'version_mismatch', pending.command ? message.id : undefined))
         else pending.reject(new HostConnectionError(message.error.message, message.error.code, pending.command ? message.id : undefined))
       }
-    } catch { this.frames?.close() }
+    } catch (error) {
+      const detail = error instanceof Error ? (KNOWN_ERROR_NAMES.has(error.name) ? error.name : 'Error') : undefined
+      this.frames?.close('receive-error', detail)
+    }
   }
   /**
    * A message this client cannot read. From a host of the same version it is a broken stream, and the
@@ -701,7 +734,10 @@ export class SocketHostService implements HostService {
    * version sentence, or the sentence is reported the way a push error is, and the connection stays up.
    */
   private unreadable(raw: unknown): void {
-    if (!this.skewed()) { this.frames?.close(); return }
+    const kind = field(raw, 'event')
+    const detail = typeof kind === 'string' ? (KNOWN_HOST_PUSH_EVENTS.has(kind) ? kind : 'unknown-event')
+      : field(raw, 'id') !== undefined ? 'response' : undefined
+    if (!this.skewed()) { this.frames?.close('unreadable-message', detail); return }
     const id = raw !== null && typeof raw === 'object' && 'id' in raw && typeof raw.id === 'string' ? raw.id : undefined
     const pending = id === undefined ? undefined : this.pending.get(id)
     // The sentence names no thread and no shell, so no arrival clears it; only a new connection does.
@@ -827,7 +863,7 @@ export class SocketHostService implements HostService {
     if (reading) { void reading.then(() => { this.applyDelta(threadId, delta) }, () => { this.behind.add(threadId); this.resync(threadId) }); return }
     if (applied === null) { this.behind.add(threadId); this.resync(threadId); return }
     this.details.set(threadId, applied)
-    for (const listener of this.detailListeners) listener(structuredClone(delta))
+    for (const listener of [...this.detailListeners]) { try { listener(structuredClone(delta)) } catch { this.listenerErrors += 1 } }
     if (this.pushErrorThread === threadId) this.clearPushError()
   }
   /**
@@ -949,7 +985,7 @@ export class SocketHostService implements HostService {
   private notifyState(): void {
     if (!this.listeners.size) return
     const view = this.view()
-    for (const listener of this.listeners) listener(view)
+    for (const listener of [...this.listeners]) { try { listener(view) } catch { this.listenerErrors += 1 } }
   }
   private clearPushError(): void { this.pushErrorThread = undefined; this.options.onPushErrorCleared?.() }
   private cacheDetail(threadId: string, detail: AgentThreadDetail | null): void {
@@ -958,7 +994,7 @@ export class SocketHostService implements HostService {
     const current = this.details.get(threadId)
     if (detail && current && detail.revision < current.revision) return
     this.details.set(threadId, detail); this.tooLarge.delete(threadId); this.behind.delete(threadId)
-    if (detail) for (const listener of this.detailListeners) listener(detail)
+    if (detail) for (const listener of [...this.detailListeners]) { try { listener(detail) } catch { this.listenerErrors += 1 } }
     if (this.pushErrorThread === threadId) this.clearPushError()
   }
   private sameGeneration(generation: number): void { if (generation !== this.generation) throw new HostConnectionError(CONNECT_FAILURES.earlierConnection(), 'disconnected') }
@@ -1154,7 +1190,7 @@ export class SocketHostService implements HostService {
     // this connection did not hold tells Watcher here, as that push would have: a receipt, an ownership change or new
     // evidence in it must not wait for the next push.
     if (moved && this.options.watcherEnabled === true && this.cached) {
-      for (const listener of this.watcherListeners) listener(read.data)
+      for (const listener of [...this.watcherListeners]) { try { listener(read.data) } catch { this.listenerErrors += 1 } }
       this.notifyState()
     }
     return new KeptProjection(read.data)
@@ -2213,7 +2249,7 @@ export class SocketHostService implements HostService {
     // So must one the host answers with nothing cancelled, since it may have overtaken the download it was for on the host.
     // Keep this connection, so a late cancel failure can never close a replacement connection.
     const cancel = (): void => { void this.call({ op: 'host-update', action: 'cancel' }, randomUUID(), undefined, HOST_UPDATE_ANSWER_DEADLINES_MS.cancel)
-      .then(answer => { const parsed = hostUpdateAnswerSchema.safeParse(answer); if (!parsed.success || parsed.data.type !== 'update-cancelled' || !parsed.data.cancelled) frames?.close() }, () => frames?.close()) }
+      .then(answer => { const parsed = hostUpdateAnswerSchema.safeParse(answer); if (!parsed.success || parsed.data.type !== 'update-cancelled' || !parsed.data.cancelled) frames?.close('update-cancel-failed') }, () => frames?.close('update-cancel-failed')) }
     signal?.addEventListener('abort', cancel, { once: true })
     try {
       const operation = { op: 'host-update', action: request.action, ...(request.version ? { version: request.version } : {}),
@@ -2224,7 +2260,7 @@ export class SocketHostService implements HostService {
       catch (error) {
         if (error instanceof HostRequestUnanswered) {
           // The SSH fallback must not leave a timed-out socket download holding the host's update lock.
-          if (request.action === 'fetch' && error.stage === 'timeout') frames?.close()
+          if (request.action === 'fetch' && error.stage === 'timeout') frames?.close('update-fetch-timeout')
           throw new HostUpdateMissed(error.stage)
         }
         const code = error instanceof HostConnectionError ? error.code : undefined
@@ -2297,5 +2333,5 @@ export class SocketHostService implements HostService {
     if (!response.ok) throw refusal(response.status, t`The host could not forget this device. Connect again and retry.`, 'unavailable')
     await this.close()
   }
-  async close(): Promise<void> { this.cachedWatcher = undefined; this.watcherListeners.clear(); this.resetComposeQueue(); this.generation++; this.opening?.abort(); this.frames?.close() }
+  async close(): Promise<void> { this.cachedWatcher = undefined; this.watcherListeners.clear(); this.resetComposeQueue(); this.generation++; this.opening?.abort(); this.frames?.close('client-close') }
 }

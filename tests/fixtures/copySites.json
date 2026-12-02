@@ -140,8 +140,7 @@
     "shell()": 10
   },
   "src/main/hosts/desktopHosts.ts": {
-    "structuredClone(": 1,
-    "shell()": 3
+    "structuredClone(": 1
   },
   "src/main/hosts/hostSetupThreads.ts": {
     "shell()": 2

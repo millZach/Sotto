@@ -428,6 +428,7 @@ describe('a tailnet connection (ADR-0053)', () => {
       expect(first().via).toBe('tailnet')
       await host.close()
       await vi.waitFor(() => expect(row(thread)).toMatchObject({ clientConnected: false, clientReconnecting: true }))
+      expect(row(thread)?.clientRestartingForUpdate).toBeUndefined()
       host = await startHost('launch-script')
       return { type: 'boot-installed', installed: true, stopped: true, pid: process.pid, bootStart: bootOn }
     }
