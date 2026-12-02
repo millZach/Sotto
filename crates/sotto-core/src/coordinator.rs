@@ -480,8 +480,6 @@ const SEND_FOLDER_UNCHECKED: &str = "Sotto could not check this thread’s worki
 /// What a prompt meets while its thread takes a new permission mode, and a settings change while a prompt is on its way, in
 /// Node's words (`dispatchPending`).
 const EARLIER_ACTION_UNKNOWN: &str = "An earlier action has an unknown result. Reconnect and inspect the provider before retrying; Sotto will not send it twice.";
-/// A provider adapter that panicked rather than answer, so nothing says whether the provider took the action.
-const ADAPTER_STOPPED: &str = "Sotto’s connection to this provider stopped before it answered, so this may or may not have gone through. Anything you wrote is kept. Check the thread before you try again.";
 /// A Git command for a thread with no folder to work in, in Node's words (`threadRepositoryFolder`).
 const NO_GIT_FOLDER: &str = "This thread has no working folder to read Git from.";
 /// A command for a thread the coordinator does not show, in Node's words (`thread` in `src/main/agents/control.ts`).
@@ -865,12 +863,6 @@ async fn run_thread_start_task(
         }),
         reply,
     });
-}
-
-/// Runs an adapter's call for a command as a task of its own, so a panic inside it is a failure the command ends with, which
-/// lets go of what it holds, rather than the end of the command's own task.
-async fn adapter_call<T: Send + 'static>(call: impl std::future::Future<Output = Result<T, String>> + Send + 'static) -> Result<T, String> {
-    tokio::spawn(call).await.unwrap_or_else(|_| Err(ADAPTER_STOPPED.into()))
 }
 
 /// The worktree folders or threads held, each with how many holds it has, as Node's `gitStatus.hold` and `busyThreads`
@@ -4722,8 +4714,13 @@ impl CoordinatorActor {
         tokio::spawn(async move {
             let result = match adapter {
                 Some(a) if !a.is_held() => {
-                    let (thread_id, model, mode, effort) = (tid.clone(), model_id.clone(), runtime_mode.clone(), reasoning_effort.clone());
-                    adapter_call(async move { a.configure_thread(thread_id, model, mode, effort).await }).await
+                    a.configure_thread(
+                        tid.clone(),
+                        model_id.clone(),
+                        runtime_mode.clone(),
+                        reasoning_effort.clone(),
+                    )
+                    .await
                 }
                 _ => Ok(()),
             };
@@ -5042,25 +5039,26 @@ impl CoordinatorActor {
 
             let owlet_instructions = crate::owlets::AgentOwlet::from_thread_extra(&thread.extra)
                 .map(|o| crate::owlets::owlet_instructions(&o));
-            let request = SendMessageRequest {
-                thread_id: tid.clone(),
-                record_seed: ThreadRecordSeed {
-                    project_id: thread.project_id.clone(),
-                    title: thread.title.clone(),
-                    created_at: thread.created_at.clone(),
-                },
-                message_id,
-                cwd,
-                model_id: model_opt,
-                reasoning_effort: thread.reasoning_effort.clone(),
-                runtime_mode: thread.runtime_mode.clone(),
-                text: text.clone(),
-                command_id: command_id.clone(),
-                draft_id: draft_id.clone(),
-                attachments: attachments.clone(),
-                owlet_instructions,
-            };
-            let result = adapter_call(async move { adapter.send_message(request).await }).await;
+            let result = adapter
+                .send_message(SendMessageRequest {
+                    thread_id: tid.clone(),
+                    record_seed: ThreadRecordSeed {
+                        project_id: thread.project_id.clone(),
+                        title: thread.title.clone(),
+                        created_at: thread.created_at.clone(),
+                    },
+                    message_id,
+                    cwd,
+                    model_id: model_opt,
+                    reasoning_effort: thread.reasoning_effort.clone(),
+                    runtime_mode: thread.runtime_mode.clone(),
+                    text: text.clone(),
+                    command_id: command_id.clone(),
+                    draft_id: draft_id.clone(),
+                    attachments: attachments.clone(),
+                    owlet_instructions,
+                })
+                .await;
 
             let _ = self_tx.send(ActorMessage::AsyncCommandDone {
                 lane,
@@ -5150,16 +5148,17 @@ impl CoordinatorActor {
         let self_tx = self.self_tx.clone();
         let answer_client = client.clone();
         tokio::spawn(async move {
-            let input = AnswerRequestInput {
-                thread_id: tid.clone(),
-                request_id: request_id.clone(),
-                answer,
-                approved,
-                permission_choice: permission_choice.clone(),
-                question_answers,
-                skipped,
-            };
-            let result = adapter_call(async move { adapter.answer_request(input).await }).await;
+            let result = adapter
+                .answer_request(AnswerRequestInput {
+                    thread_id: tid.clone(),
+                    request_id: request_id.clone(),
+                    answer,
+                    approved,
+                    permission_choice: permission_choice.clone(),
+                    question_answers,
+                    skipped,
+                })
+                .await;
             let _ = self_tx.send(ActorMessage::AsyncCommandDone {
                 lane,
                 client: answer_client.clone(),
@@ -5207,10 +5206,7 @@ impl CoordinatorActor {
         let self_tx = self.self_tx.clone();
         tokio::spawn(async move {
             let result = match adapter {
-                Some(a) => {
-                    let thread_id = tid.clone();
-                    adapter_call(async move { a.interrupt(thread_id).await }).await
-                }
+                Some(a) => a.interrupt(tid.clone()).await,
                 None => Ok(()),
             };
             let _ = self_tx.send(ActorMessage::AsyncCommandDone {
@@ -5250,7 +5246,7 @@ impl CoordinatorActor {
         let self_tx = self.self_tx.clone();
         tokio::spawn(async move {
             let result = match adapter {
-                Some(a) => adapter_call(async move { a.compact(tid).await }).await,
+                Some(a) => a.compact(tid).await,
                 None => Ok(()),
             };
             let _ = self_tx.send(ActorMessage::AsyncCommandDone {
@@ -15886,7 +15882,6 @@ mod tests {
     enum Go {
         Through,
         Refused,
-        Panic,
     }
 
     /// Hands a test each send and settings change as it reaches the provider, held until the test says how it ends.
@@ -15903,7 +15898,6 @@ mod tests {
             match told.await.unwrap_or(Go::Through) {
                 Go::Through => Ok(()),
                 Go::Refused => Err("The provider said no.".into()),
-                Go::Panic => panic!("a scripted adapter panic"),
             }
         }
     }
@@ -16044,26 +16038,6 @@ mod tests {
         host.coord.shutdown().await;
     }
 
-    /// An adapter that panics ends its command with words that say so, and lets go of the thread: the next command goes.
-    #[tokio::test]
-    async fn an_adapter_that_panics_lets_go_of_its_thread() {
-        let dir = tempdir().unwrap();
-        let mut host = HeldHost::start(dir.path()).await;
-        let setting = host.set("reasoningEffort", "high");
-        let _ = host.reached("set high").await.send(Go::Panic);
-        assert_eq!(setting.await.unwrap()["error"], ADAPTER_STOPPED);
-
-        let sending = host.start_command(json!({ "type": "manual-send", "threadId": HeldHost::THREAD, "text": "Hello" }));
-        let _ = host.reached("send Hello in full-access").await.send(Go::Panic);
-        assert_eq!(sending.await.unwrap_err().message, ADAPTER_STOPPED);
-
-        let setting = host.set("reasoningEffort", "high");
-        let _ = host.reached("set high").await.send(Go::Through);
-        assert_eq!(setting.await.unwrap()["error"], Value::Null);
-        assert_eq!(host.shell().await["busyThreadIds"], json!([]));
-        host.coord.shutdown().await;
-    }
-
     /// While the provider takes a permission mode, no prompt leaves with the one before it: the composer's send is turned
     /// down with its words kept, and Watcher's waits in the queue and goes in the mode the user chose.
     #[tokio::test]
@@ -16126,20 +16100,17 @@ mod tests {
         host.coord.shutdown().await;
     }
 
-    /// However a permission change ends, its hold ends with it: refused, with its adapter panicking, or with the client that
-    /// asked for it gone.
+    /// However a permission change ends, its hold ends with it: refused, or with the client that asked for it gone.
     #[tokio::test]
     async fn a_permission_change_that_ends_lets_prompts_go() {
         let dir = tempdir().unwrap();
         let mut host = HeldHost::start(dir.path()).await;
-        for (end, words) in [(Go::Refused, "The provider said no."), (Go::Panic, ADAPTER_STOPPED)] {
-            let setting = host.set("runtimeMode", "approval-required");
-            let _ = host.reached("set approval-required").await.send(end);
-            assert_eq!(setting.await.unwrap()["error"], words);
-            let sending = host.send("Composed");
-            let _ = host.reached("send Composed in full-access").await.send(Go::Refused);
-            sending.await.unwrap_err();
-        }
+        let setting = host.set("runtimeMode", "approval-required");
+        let _ = host.reached("set approval-required").await.send(Go::Refused);
+        assert_eq!(setting.await.unwrap()["error"], "The provider said no.");
+        let sending = host.send("Composed");
+        let _ = host.reached("send Composed in full-access").await.send(Go::Refused);
+        sending.await.unwrap_err();
         drop(host.set("runtimeMode", "approval-required"));
         let _ = host.reached("set approval-required").await.send(Go::Through);
         let renamed = host.run(json!({ "type": "rename-thread", "threadId": HeldHost::THREAD, "title": "Renamed" })).await.unwrap();
