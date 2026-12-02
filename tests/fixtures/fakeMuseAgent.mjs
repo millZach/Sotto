@@ -342,6 +342,8 @@ createInterface({ input: process.stdin }).on('line', line => {
   const p = frame.params ?? {}; const script = read('script.json', {})
   const result = value => send({ id: frame.id, result: value })
   const fail = (kind, message, reason) => send({ id: frame.id, error: { code: -32602, message, data: { kind, ...(reason ? { reason } : {}) } } })
+  // `exitOn` ends this host on the method it names, before that is answered.
+  if (script.exitOn === frame.method) process.exit(0)
   if (Object.hasOwn(COMMAND_ID_REFUSED, frame.method) && !UUID_V7.test(p.commandId)) { fail('invalidParams', COMMAND_ID_REFUSED[frame.method]); return }
   if (frame.method === 'initialize') {
     granted = script.sessionMcp !== false && startup.sessionMcp !== false && (p.capabilities?.requestedCapabilities ?? []).includes('sessionMcp') ? ['sessionMcp'] : []
@@ -457,8 +459,6 @@ createInterface({ input: process.stdin }).on('line', line => {
   } else if (frame.method === 'turn/start' || frame.method === 'turn/steer') {
     const session = hold(p.sessionId); if (!session) { fail('sessionNotFound', 'Unknown session'); return }
     const steer = frame.method === 'turn/steer'
-    // `exitOnTurn` ends this host with a message on its way, before it is answered.
-    if (script.exitOnTurn) process.exit(0)
     // `dropSteer` admits one steer and never delivers it, as Muse does when the turn ends first (#1408): `end-turn` ends the
     // turn just after acknowledging, `end-turn-first` just before, and `hold` leaves the turn running for a later end.
     // `gap` takes the steer but the stream drops its user message, says so with a gap, and ends the turn before the read.

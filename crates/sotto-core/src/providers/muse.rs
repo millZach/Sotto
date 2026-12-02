@@ -52,6 +52,8 @@ const MUSE_REQUESTS_OPEN: &str = "Answer the pending Muse request before sending
 const MUSE_MODE_NOT_SET: &str = "Sotto could not set this thread’s permission mode in Muse, so your message was not sent. Try again, or choose another permission mode.";
 /// What a change of permission mode says when no host is there to take it and it could not be saved for the next one.
 const MUSE_MODE_UNSAVED: &str = "Sotto could not save this thread’s permission mode, so it was not changed. Check that the disk has room, then choose it again.";
+/// What a live change of permission mode says when Muse never answered it.
+const MUSE_MODE_UNKNOWN: &str = "Muse did not say whether it took that permission mode. Sotto sets it before this thread’s next message, unless you choose another.";
 /// What an answer to a request says when the request has moved on, as Node's words are.
 const MUSE_REQUEST_CHANGED: &str = "This request changed. Review it and answer again.";
 const MUSE_REQUEST_OVER: &str = "That Muse request is no longer pending.";
@@ -133,8 +135,21 @@ impl MuseThreadRecord {
     /// session is in this one. So Node stops rather than running the thread in a wider mode than the user chose.
     fn want_mode(&mut self, mode: &str) {
         self.runtime_mode = Some(mode.to_string());
+        self.ask_mode(mode);
+    }
+
+    /// Records a mode Muse is about to be asked for, as Node does first, so one whose answer is lost is still wanted.
+    fn ask_mode(&mut self, mode: &str) {
         self.extra.insert(PENDING_MODE.into(), json!(mode));
         self.extra.insert("settingsConfirmed".into(), json!(false));
+    }
+
+    /// Puts back what `ask_mode` changed, as it `was`, once Muse refused the mode.
+    fn unask_mode(&mut self, was: &Self) {
+        for key in [PENDING_MODE, "settingsConfirmed"] {
+            self.extra.remove(key);
+            self.extra.extend(was.extra.get_key_value(key).map(|(key, value)| (key.clone(), value.clone())));
+        }
     }
 
     /// The record as a send reads it, without the lists Node's store keeps in it, such as `answeredRequestIds`. They grow with
@@ -1674,8 +1689,8 @@ impl MuseAdapter {
 
     /// Puts a session in a permission mode, and says so on its thread's record, where a pending mode goes only when this
     /// `settled` it. Under the host's `settings`.
-    async fn set_mode(&self, proc: &MspProcess, thread_id: &str, session_id: &str, mode: &str, settled: bool) -> Result<(), String> {
-        proc.call("session/setApprovalMode", json!({ "commandId": muse_command_id(), "sessionId": session_id, "mode": muse_approval_mode(Some(mode)) }), self.config.request_timeout_ms).await?;
+    async fn set_mode(&self, proc: &MspProcess, thread_id: &str, session_id: &str, mode: &str, settled: bool) -> Result<(), MspRejection> {
+        proc.request("session/setApprovalMode", json!({ "commandId": muse_command_id(), "sessionId": session_id, "mode": muse_approval_mode(Some(mode)) }), self.config.request_timeout_ms).await?;
         self.shared.took(thread_id, session_id, |record| {
             record.runtime_mode = Some(mode.to_string());
             if settled {
@@ -1799,7 +1814,7 @@ impl MuseAdapter {
                 let mode = {
                     let records = self.shared.records.lock().unwrap();
                     let now = records.get(&req.thread_id).ok_or("The thread was forgotten.")?;
-                    let newer = carried.as_deref().filter(|mode| now.wanted_mode() == rec.wanted_mode() && now.runtime_mode.as_deref() != Some(mode));
+                    let newer = carried.as_deref().filter(|mode| (&now.runtime_mode, now.pending_mode()) == (&rec.runtime_mode, rec.pending_mode()) && now.runtime_mode.as_deref() != Some(mode));
                     now.pending_mode().or(newer).map(str::to_string)
                 };
                 if let Some(mode) = mode {
@@ -2291,22 +2306,28 @@ impl ProviderAdapter for MuseAdapter {
                     return Ok(());
                 };
                 let mode = muse_node_runtime_mode(runtime_mode.as_deref()).filter(|mode| rec.runtime_mode.as_ref() != Some(mode) || rec.extra.contains_key(PENDING_MODE));
+                // Nothing is changed on a thread a move has taken off that session since: the change is made over again.
+                let save = |change: &dyn Fn(&mut MuseThreadRecord)| self.shared.save_change(&thread_id, |record| if record.muse_session_id == rec.muse_session_id { change(record) });
                 // Without a host that has the session open there is none to tell, so the next open tells it. A model needs
                 // no record of its own: every send names it.
                 let Some(proc) = proc.as_ref().filter(|proc| proc.tools.built.load(Ordering::SeqCst)) else {
                     if let Some(mode) = mode {
-                        // One a move has taken off that session since is left as it is, and the change made over again.
-                        let change = |record: &mut MuseThreadRecord| if record.muse_session_id == rec.muse_session_id { record.want_mode(&mode) };
-                        self.shared.save_change(&thread_id, change).map_err(|_| MUSE_MODE_UNSAVED)?;
+                        save(&|record| record.want_mode(&mode)).map_err(|_| MUSE_MODE_UNSAVED)?;
                     }
                     return Ok(());
                 };
+                if let Some(mode) = mode {
+                    save(&|record| record.ask_mode(&mode)).map_err(|_| MUSE_MODE_UNSAVED)?;
+                    if let Err(rejection) = self.set_mode(proc, &thread_id, &rec.muse_session_id, &mode, true).await {
+                        if rejection.refused {
+                            let _ = save(&|record| record.unask_mode(&rec));
+                        }
+                        return Err(rejection.said(MUSE_MODE_UNKNOWN));
+                    }
+                }
                 let model = model_id.as_deref().map(|model| parse_public_provider_entity_id(model).map_or(model.to_string(), |(_, _, raw)| raw.to_string()));
                 if let Some(model) = model.filter(|model| rec.model_id.as_ref() != Some(model)) {
                     self.set_model(proc, &thread_id, &rec.muse_session_id, &model).await.map_err(|rejection| rejection.message)?;
-                }
-                if let Some(mode) = mode {
-                    self.set_mode(proc, &thread_id, &rec.muse_session_id, &mode, true).await?;
                 }
                 Ok(())
             })
@@ -3513,7 +3534,7 @@ mod tests {
     /// A message on its way to a host that goes is not said to be sent, nor to be lost.
     #[tokio::test]
     async fn a_message_its_host_went_with_is_said_plainly() {
-        let (dir, adapter) = fake(json!({ "exitOnTurn": true }));
+        let (dir, adapter) = fake(json!({ "exitOn": "turn/start" }));
         assert_eq!(adapter.send_message(send("t", "m-1", dir.path())).await.unwrap_err(), MUSE_SEND_LOST);
         let _ = adapter.disconnect().await;
     }
@@ -3750,20 +3771,70 @@ mod tests {
         }
     }
 
-    /// A permission mode chosen with no host to take it is refused when it cannot be saved, and the thread's stays as it was.
+    /// A permission mode that cannot be saved is refused, with a host to take it or without, and the thread's stays as it was.
+    /// Muse is sent nothing.
     #[tokio::test]
     async fn a_mode_that_cannot_be_saved_is_not_changed() {
+        for live in [false, true] {
+            let (dir, adapter) = fake(json!({}));
+            adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+            if !live {
+                adapter.disconnect().await.unwrap();
+            }
+            let record = || serde_json::to_value(&adapter.shared.records.lock().unwrap()["t"]).unwrap();
+            let before = record();
+            saves_fail(dir.path());
+            assert_eq!(adapter.configure_thread("t".into(), Some("another-model".into()), Some("full-access".into()), None).await.unwrap_err(), MUSE_MODE_UNSAVED);
+            assert_eq!(record(), before);
+            assert!(frames(dir.path(), "session/setApprovalMode").is_empty() && frames(dir.path(), "session/setModel").is_empty());
+            saves_again(dir.path());
+            adapter.configure_thread("t".into(), None, Some("full-access".into()), None).await.unwrap();
+            assert_eq!((&record()["runtimeMode"], record().get(PENDING_MODE).is_some()), (&json!("full-access"), !live));
+            let _ = adapter.disconnect().await;
+        }
+    }
+
+    /// A live change of mode is saved as pending before Muse is asked, as Node saves it: gone again if Muse refuses it, and if
+    /// Muse never answers it stays, and the next send puts the session in it before its turn.
+    #[tokio::test]
+    async fn a_live_mode_muse_does_not_take_is_kept_only_if_it_may_have() {
         let (dir, adapter) = fake(json!({}));
         adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
-        adapter.disconnect().await.unwrap();
-        let record = || serde_json::to_value(&adapter.shared.records.lock().unwrap()["t"]).unwrap();
-        let before = record();
-        saves_fail(dir.path());
-        assert_eq!(adapter.configure_thread("t".into(), None, Some("full-access".into()), None).await.unwrap_err(), MUSE_MODE_UNSAVED);
-        assert_eq!(record(), before);
-        saves_again(dir.path());
-        adapter.configure_thread("t".into(), None, Some("full-access".into()), None).await.unwrap();
-        assert_eq!(record()[PENDING_MODE], json!("full-access"));
+        let saved = || serde_json::from_str::<Value>(&std::fs::read_to_string(dir.path().join(MUSE_THREADS_FILE)).unwrap()).unwrap()["t"].clone();
+        adapter.shared.records.lock().unwrap().get_mut("t").unwrap().extra.insert("settingsConfirmed".into(), json!(true));
+        let before = serde_json::to_value(&adapter.shared.records.lock().unwrap()["t"]).unwrap();
+        script(dir.path(), json!({ "ceiling": true }));
+        assert_eq!(adapter.configure_thread("t".into(), None, Some("full-access".into()), None).await.unwrap_err(), "Refused by the fixture ceiling");
+        assert_eq!(saved(), before);
+        script(dir.path(), json!({ "exitOn": "session/setApprovalMode" }));
+        assert_eq!(adapter.configure_thread("t".into(), None, Some("full-access".into()), None).await.unwrap_err(), MUSE_MODE_UNKNOWN);
+        assert_eq!((&saved()["runtimeMode"], &saved()[PENDING_MODE], &saved()["settingsConfirmed"]), (&json!("approval-required"), &json!("full-access"), &json!(false)));
+        script(dir.path(), json!({}));
+        adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
+        assert_eq!(frames(dir.path(), "session/setApprovalMode").iter().map(|set| set["params"]["mode"].clone()).collect::<Vec<_>>(), ["allowAll"; 3]);
+        let _ = adapter.disconnect().await;
+    }
+
+    /// A send that began while Muse was being asked for a mode, and carries the one before, leaves the session in the mode Muse
+    /// took.
+    #[tokio::test]
+    async fn a_send_begun_during_a_mode_change_does_not_undo_it() {
+        let (dir, adapter) = fake(json!({}));
+        let sent = |message: &str, model: &str| SendMessageRequest { runtime_mode: Some("full-access".into()), model_id: Some(model.into()), ..send("t", message, dir.path()) };
+        adapter.send_message(sent("m-1", "fixture-model")).await.unwrap();
+        adapter.shared.records.lock().unwrap().get_mut("t").unwrap().ask_mode("approval-required");
+        script(dir.path(), json!({ "parkSetModel": "another-model" }));
+        let taken = async {
+            assert_eq!(frames_soon(dir.path(), "session/setModel", 1).await.len(), 1);
+            adapter.shared.took("t", &adapter.shared.session_of("t").unwrap(), |record| {
+                record.runtime_mode = Some("approval-required".into());
+                record.extra.remove(PENDING_MODE);
+            });
+            act(dir.path(), &adapter, "t", json!({ "type": "release-set-model" })).await;
+        };
+        let (done, ()) = tokio::join!(adapter.send_message(sent("m-2", "another-model")), taken);
+        done.unwrap();
+        assert!(frames(dir.path(), "session/setApprovalMode").is_empty());
         let _ = adapter.disconnect().await;
     }
 
