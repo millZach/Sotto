@@ -3,7 +3,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rand::RngCore;
@@ -399,8 +399,9 @@ struct MuseHost {
     /// Set once this host is stopped or has exited, so it is no longer its thread's. A thread's next host is only ever
     /// started after its last one has gone, so a host that has not gone is still its thread's.
     gone: Arc<AtomicBool>,
-    /// Set once this host exited by itself, or said what ends it, before its thread's cards go, which is before it is marked `gone`.
-    lost: Arc<AtomicBool>,
+    /// Why this host is no longer its thread's, set once it exited by itself, or said what ends it, before its thread's cards go, which
+    /// is before it is marked `gone`.
+    lost: Arc<OnceLock<&'static str>>,
     mode: Arc<Mutex<HostMode>>,
     /// Muse has said something of a turn here. Until then what `active_turns` has for the thread can be left from a host before this
     /// one (#2968), and no turn is known to run.
@@ -612,7 +613,7 @@ impl MspProcess {
             // happens before it is marked gone, so a send that finds it gone and starts the next host finds them cleared.
             if !reader.gone.load(Ordering::SeqCst) {
                 if let Some(thread_id) = &owner {
-                    reader.lost.store(true, Ordering::SeqCst);
+                    let _ = reader.lost.set(lost);
                     reader.shared.host_lost(thread_id, lost);
                 }
             }
@@ -704,8 +705,8 @@ impl MspProcess {
 }
 
 /// What the adapter's threads share with every host's frame reader. Each lock here is held alone, but for `events_tx`, which
-/// is taken to send an event under any of them, and `requests`, which a card goes up under and a send goes under: each takes
-/// others inside it, and nothing takes it inside another.
+/// is taken to send an event under any of them, `ended_turns`, which is taken under `active_turns`, and `requests`, which a card goes
+/// up under and a send goes under: each takes others inside it, and nothing takes it inside another.
 struct MuseSharedState {
     data_directory: PathBuf,
     events_tx: Mutex<Option<mpsc::UnboundedSender<ProviderEvent>>>,
@@ -714,6 +715,8 @@ struct MuseSharedState {
     client_update: Mutex<Option<ClientUpdateRow>>,
     records: Mutex<HashMap<String, MuseThreadRecord>>,
     active_turns: Mutex<HashMap<String, String>>,
+    /// The turn of each thread's that ended last, which is never put back as its active one.
+    ended_turns: Mutex<HashMap<String, String>>,
     last_user_msg: Mutex<HashMap<String, String>>,
     turn_activities: Mutex<HashMap<String, Value>>,
     streaming_items: Mutex<HashMap<String, (String, String, bool)>>,
@@ -745,6 +748,7 @@ impl MuseSharedState {
             client_update: Mutex::new(None),
             records: Mutex::new(records),
             active_turns: Mutex::new(HashMap::new()),
+            ended_turns: Mutex::new(HashMap::new()),
             last_user_msg: Mutex::new(HashMap::new()),
             turn_activities: Mutex::new(HashMap::new()),
             streaming_items: Mutex::new(HashMap::new()),
@@ -976,8 +980,24 @@ impl MuseSharedState {
         (!self.copied.lock().unwrap().contains_key(session_id)).then(|| session_id.to_string())
     }
 
+    /// Puts up the turn Muse took a message for as the thread's active one. Its host's reader can be ahead of the message's sender, so
+    /// one that has ended is left so, and one whose host went with it unknown ends here, as `host_lost` would have ended it.
+    fn turn_taken(&self, host: &MuseHost, thread_id: &str, turn_id: &str) {
+        let mut turns = self.active_turns.lock().unwrap();
+        if self.ended_turns.lock().unwrap().get(thread_id).is_some_and(|ended| ended == turn_id) {
+            return;
+        }
+        // A host is over before its thread's active turn is looked for under this lock, so either this sees that or that finds this one.
+        if !host.over() {
+            turns.insert(thread_id.to_string(), turn_id.to_string());
+            return;
+        }
+        drop(turns);
+        self.complete_turn(thread_id.to_string(), &json!({ "turnId": turn_id, "terminal": "failed" }), Some(host.lost.get().unwrap_or(&THREAD_PROCESS_LOST)));
+    }
+
     /// Ends the thread's turn as Muse says it ended, with `said` on its record when there is something to say, and
-    /// answers the record as it ended.
+    /// answers the record as it ended. A turn ends once.
     fn complete_turn(&self, sotto_tid: String, params: &Value, said: Option<&str>) -> Option<Value> {
         let turn_id = params
             .get("turnId")
@@ -991,7 +1011,13 @@ impl MuseSharedState {
             "failed" => "Turn failed",
             _ => "Turn completed",
         };
-        self.active_turns.lock().unwrap().remove(&sotto_tid);
+        let mut turns = self.active_turns.lock().unwrap();
+        let ended = self.ended_turns.lock().unwrap().insert(sotto_tid.clone(), turn_id.clone());
+        if ended.is_some_and(|ended| !ended.is_empty() && ended == turn_id) {
+            return None;
+        }
+        turns.remove(&sotto_tid);
+        drop(turns);
         // A turn's end takes what it was waiting on with it, as Node's `settleTurn` does, and what a list still being read has of it.
         self.requests.lock().unwrap().note(&sotto_tid, &muse_id("turn", &turn_id));
         self.clear_cards(&sotto_tid);
@@ -1178,7 +1204,7 @@ impl MuseSharedState {
 impl MuseHost {
     /// Whether this host is no longer its thread's, or is about to be: it exited, or Sotto stopped it.
     fn over(&self) -> bool {
-        self.lost.load(Ordering::SeqCst) || self.gone.load(Ordering::SeqCst)
+        self.lost.get().is_some() || self.gone.load(Ordering::SeqCst)
     }
 
     /// Whether this host's session is running a turn.
@@ -2331,11 +2357,7 @@ impl ProviderAdapter for MuseAdapter {
                         .map(ToString::to_string)
                         .unwrap_or_else(|| Uuid::new_v4().to_string());
                     proc.turn_heard.store(true, Ordering::SeqCst);
-                    self.shared
-                        .active_turns
-                        .lock()
-                        .unwrap()
-                        .insert(req.thread_id.clone(), turn_id.clone());
+                    self.shared.turn_taken(&proc, &req.thread_id, &turn_id);
                     Ok(SendMessageAck {
                         message_id,
                         turn_id,
@@ -3282,7 +3304,7 @@ mod tests {
         // One that is up stays as the user was shown it, as in Node.
         adapter.shared.show("t", MuseAsk::Question(json!({ "userInputId": "input-2", "questions": [] })), &host, None);
         assert!(adapter.shared.requests.lock().unwrap().cards.values().all(|request| request.ask == asked("input-2")));
-        host.lost.store(true, Ordering::SeqCst);
+        host.lost.set(THREAD_PROCESS_LOST).unwrap();
         adapter.shared.show("t", asked("input-3"), &host, None);
         assert_eq!(up().len(), 1, "nothing is shown for a host that is over");
         drop(read);
@@ -3650,7 +3672,7 @@ mod tests {
         let host = adapter.thread_procs.lock().await["t"].clone();
         let going = async {
             assert_eq!(frames_soon(dir.path(), "approval/listPending", 1).await.len(), 1);
-            host.lost.store(true, Ordering::SeqCst);
+            host.lost.set(THREAD_PROCESS_LOST).unwrap();
             act(dir.path(), &adapter, "t", json!({ "type": "permission-read-release" })).await;
         };
         let (answered, ()) = tokio::join!(adapter.answer_request(approve(&card)), going);
@@ -3829,7 +3851,7 @@ mod tests {
         *adapter.shared.events_tx.lock().unwrap() = Some(tx);
         adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
         let host = adapter.thread_procs.lock().await["t"].clone();
-        host.lost.store(true, Ordering::SeqCst);
+        host.lost.set(THREAD_PROCESS_LOST).unwrap();
         ask(&adapter, &unknown_approval(&adapter, 0)).await;
         assert!(adapter.shared.requests.lock().unwrap().cards.is_empty());
         assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(event, ProviderEvent::RequestOpened { .. })));
@@ -4758,6 +4780,49 @@ mod tests {
         }
     }
 
+    /// Muse's answer to a message can be read together with what came after it, before the message's sender has it. A turn that ended
+    /// meanwhile stays as it ended, one whose host went with it ends as failed and says why, each once, and neither is left running.
+    #[tokio::test]
+    async fn a_turn_that_is_over_before_its_sender_hears_of_it_is_not_left_running() {
+        let gap = ("view/gap", json!({}));
+        let started = ("turn/started", json!({ "turnId": "turn-1" }));
+        let completed = ("turn/completed", json!({ "turnId": "turn-1", "terminal": "completed" }));
+        for (after, status, said) in [
+            (vec![&gap], "failed", Some(MUSE_STREAM_GAP)),
+            (vec![&started, &gap], "failed", Some(MUSE_STREAM_GAP)),
+            (vec![&started, &completed, &gap], "completed", None),
+            (vec![&started, &completed], "completed", None),
+        ] {
+            let (dir, adapter) = fake(json!({}));
+            adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+            turn_over(dir.path(), &adapter).await;
+            let (tx, mut events) = mpsc::unbounded_channel();
+            *adapter.shared.events_tx.lock().unwrap() = Some(tx);
+            let mut lines = vec![r#"{ "jsonrpc": "2.0", "id": $id, "result": { "turnId": "turn-1" } }"#.to_string()];
+            for (method, params) in &after {
+                let mut params = params.clone();
+                params["sessionId"] = json!(adapter.shared.session_of("t"));
+                lines.push(json!({ "jsonrpc": "2.0", "method": method, "params": params }).to_string());
+            }
+            script(dir.path(), json!({ "answers": { "turn/start": lines.join("\n") } }));
+            let sent = adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
+            assert_eq!((sent.status.as_str(), sent.turn_id.as_str()), ("accepted", "turn-1"));
+            assert!(!adapter.shared.active_turns.lock().unwrap().contains_key("t"), "{after:?}");
+            let seen: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+            let of_turn = |kind: fn(&ProviderEvent) -> bool| seen.iter().filter(|event| kind(event)).count();
+            assert_eq!((of_turn(|event| matches!(event, ProviderEvent::TurnStarted { .. })), of_turn(|event| matches!(event, ProviderEvent::TurnCompleted { .. }))), (1, 1), "{seen:?}");
+            assert!(matches!(seen.last(), Some(ProviderEvent::TurnCompleted { status: ended, .. }) if ended == status), "{seen:?}");
+            assert!(seen.iter().any(|event| matches!(event, ProviderEvent::ActivityUpserted { activity, .. } if activity.get("error").and_then(Value::as_str) == said)), "{seen:?}");
+            // It ends no second time, as it could where its sender and its host's end come to it together.
+            adapter.shared.complete_turn("t".into(), &json!({ "turnId": "turn-1", "terminal": "failed" }), Some(THREAD_PROCESS_LOST));
+            assert!(events.try_recv().is_err());
+            script(dir.path(), json!({}));
+            adapter.send_message(send("t", "m-3", dir.path())).await.unwrap();
+            assert_eq!(asked(dir.path()), ["turn", "turn", "turn"], "{after:?}");
+            let _ = adapter.disconnect().await;
+        }
+    }
+
     /// A host that is no longer read knows no mode from before anything of it is ended, so a send that found its mode confirmed sends
     /// it nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5391,7 +5456,7 @@ mod tests {
             let ended = json!({ "sessionId": session, "turnId": turn, "terminal": terminal, "error": { "kind": kind, "message": "invalid run configuration" } });
             adapter.shared.handle_notification("t".into(), "turn/completed", ended);
             assert_eq!(failed_turn(&mut events).await, Some(json!(said)));
-            turn = "turn-2".into();
+            turn = format!("after-{turn}");
             adapter.shared.handle_notification("t".into(), "turn/started", json!({ "sessionId": session, "turnId": turn }));
         }
         let ended = json!({ "sessionId": session, "turnId": turn, "terminal": "completed" });
