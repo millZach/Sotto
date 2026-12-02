@@ -818,6 +818,9 @@ impl MuseSharedState {
     /// stream has said something of the approval since the read began. The only place an approval's card goes up, and only
     /// for one that reads as an approval (`reads_as_approval`).
     fn show_approval(&self, thread_id: &str, approval: &Value, host: &MuseHost, since: Option<u64>) {
+        // Muse may write a stage as 1.0, which Node reads as 1 and hashes and sends back so.
+        let mut approval = approval.clone();
+        approval["currentRequirementId"]["sourceIndex"] = json!(requirement_stage(&approval["currentRequirementId"]));
         let approval_id = approval["approvalId"].as_str().unwrap_or_default();
         let card_id = muse_approval_card_id(approval_id, &approval["currentRequirementId"]);
         let mut requests = self.requests.lock().unwrap();
@@ -839,9 +842,9 @@ impl MuseSharedState {
             if up == card_id {
                 if let Some(PendingMuseRequest::Approval { approval: held, shown_by, .. }) = requests.cards.get_mut(&up) {
                     *shown_by = Arc::clone(&host.gone);
-                    if held != approval {
-                        *held = approval.clone();
-                        self.emit(ProviderEvent::RequestOpened { thread_id: thread_id.to_string(), request: muse_approval_card(&card_id, approval) });
+                    if *held != approval {
+                        self.emit(ProviderEvent::RequestOpened { thread_id: thread_id.to_string(), request: muse_approval_card(&card_id, &approval) });
+                        *held = approval;
                     }
                 }
                 return;
@@ -850,8 +853,8 @@ impl MuseSharedState {
             self.emit(ProviderEvent::RequestCleared { thread_id: thread_id.to_string(), request_id: up });
         }
         requests.note(thread_id, approval_id);
-        requests.cards.insert(card_id.clone(), PendingMuseRequest::Approval { sotto_thread_id: thread_id.to_string(), shown_by: Arc::clone(&host.gone), approval: approval.clone(), answer });
-        self.emit(ProviderEvent::RequestOpened { thread_id: thread_id.to_string(), request: muse_approval_card(&card_id, approval) });
+        self.emit(ProviderEvent::RequestOpened { thread_id: thread_id.to_string(), request: muse_approval_card(&card_id, &approval) });
+        requests.cards.insert(card_id, PendingMuseRequest::Approval { sotto_thread_id: thread_id.to_string(), shown_by: Arc::clone(&host.gone), approval, answer });
     }
 
     /// Shows a question Muse waits on as the user's card, unless it is up. Nothing is shown for a `host` that is over, or from
@@ -1228,6 +1231,11 @@ fn or_absent(of: &Value, fields: &[&str], kind: fn(&Value) -> bool) -> bool {
     fields.iter().all(|field| of.get(*field).is_none_or(kind))
 }
 
+/// A whole number as Node's `z.number().int()` takes one: 1.0 is 1, and one past a safe integer is none.
+fn whole(number: &Value) -> Option<i64> {
+    number.as_f64().filter(|number| number.fract() == 0.0 && number.abs() <= 9_007_199_254_740_991.0).map(|number| number as i64)
+}
+
 /// Whether an approval reads as one by Node's `museApprovalSchema`.
 fn reads_as_approval(approval: &Value) -> bool {
     named(approval, &["approvalId", "sessionId", "turnId", "toolName", "toolCallId", "itemId"])
@@ -1250,7 +1258,7 @@ fn reads_as_stage(said: &Value) -> bool {
         && or_absent(subject, &["port"], Value::is_number)
         && said["availableChoices"].as_array().is_some_and(|choices| !choices.is_empty() && choices.iter().all(choice))
         && named(requirement, &["approvalId"])
-        && requirement["sourceIndex"].is_i64()
+        && whole(&requirement["sourceIndex"]).is_some()
 }
 
 /// Whether a question Muse waits on reads as one by Node's `museUserInputSchema`.
@@ -1265,7 +1273,7 @@ fn reads_as_question(input: &Value) -> bool {
         named(question, &["id", "question"])
             && or_absent(question, &["header"], Value::is_string)
             && (selection["mode"] == "single" || selection["mode"] == "multiple")
-            && or_absent(selection, &["minSelections", "maxSelections"], Value::is_i64)
+            && or_absent(selection, &["minSelections", "maxSelections"], |count| whole(count).is_some())
             && question.get("options").is_none_or(|options| options.as_array().is_some_and(|options| options.iter().all(option)))
     };
     named(input, &["userInputId", "sessionId", "turnId", "toolName"])
@@ -2356,7 +2364,7 @@ fn muse_approval_card(card_id: &str, approval: &Value) -> Value {
 
 /// Which stage of its approval a requirement is.
 fn requirement_stage(requirement_id: &Value) -> i64 {
-    requirement_id.get("sourceIndex").and_then(Value::as_i64).unwrap_or(0)
+    whole(&requirement_id["sourceIndex"]).unwrap_or(0)
 }
 
 fn muse_id(kind: &str, key: &str) -> String {
@@ -2636,6 +2644,20 @@ mod tests {
         adapter.answer_request(answer(&second)).await.unwrap();
         let stages: Vec<Value> = frames(dir.path(), "approval/decide").iter().map(|frame| frame["params"]["requirementId"]["sourceIndex"].clone()).collect();
         assert_eq!(stages, [json!(0), json!(1)]);
+        let _ = adapter.disconnect().await;
+    }
+
+    /// A stage Muse writes as 1.0 is the card Node has for 1, and is answered as 1.
+    #[tokio::test]
+    async fn a_stage_written_as_a_decimal_is_the_whole_one() {
+        let (dir, adapter) = fake(json!({}));
+        adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+        let mut approval = unknown_approval(&adapter, 1);
+        let whole = muse_approval_card_id("gone-1", &approval["currentRequirementId"]);
+        approval["currentRequirementId"]["sourceIndex"] = json!(1.0);
+        ask(&adapter, &approval).await;
+        assert!(adapter.shared.requests.lock().unwrap().cards.contains_key(&whole));
+        assert_eq!(held_approval(&adapter)["currentRequirementId"]["sourceIndex"], json!(1));
         let _ = adapter.disconnect().await;
     }
 
@@ -3122,6 +3144,9 @@ mod tests {
         held["availableChoices"][0]["acceptsFeedback"] = json!(true);
         held["availableChoices"][0]["rulePreview"] = json!("");
         assert!(listed_requests(&json!({ "approvals": [held] })).is_some());
+        let mut decimal = asked.clone();
+        decimal["questions"][0]["selection"] = json!({ "mode": "multiple", "minSelections": 1.0, "maxSelections": 2.0 });
+        assert!(listed_requests(&json!({ "approvals": [changed(&held, "/currentRequirementId/sourceIndex", json!(1.0))], "userInputs": [decimal] })).is_some());
         let mut unnamed = held.clone();
         unnamed.as_object_mut().unwrap().remove("approvalId");
         let lists = [
@@ -3152,6 +3177,8 @@ mod tests {
             ("/availableChoices/0/rulePreview", json!(null)),
             ("/currentRequirementId/approvalId", json!("")),
             ("/currentRequirementId/sourceIndex", json!("0")),
+            ("/currentRequirementId/sourceIndex", json!(1.5)),
+            ("/currentRequirementId/sourceIndex", json!(9_007_199_254_740_992_i64)),
             ("/subagentOrigin", json!({ "childRunId": "r", "childSessionId": "s" })),
         ] {
             assert_eq!(listed_requests(&json!({ "approvals": [changed(&held, pointer, value)] })), None, "{pointer}");
@@ -3169,6 +3196,7 @@ mod tests {
             ("/questions/0/selection", json!(null)),
             ("/questions/0/selection/mode", json!("many")),
             ("/questions/0/selection/minSelections", json!("0")),
+            ("/questions/0/selection/minSelections", json!(0.5)),
             ("/questions/0/options", json!(null)),
             ("/questions/0/options/0/label", json!("")),
             ("/questions/0/options/0/description", json!(null)),
