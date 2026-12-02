@@ -1437,13 +1437,21 @@ impl ProviderAdapter for MuseAdapter {
 
     fn answer_request(&self, req: AnswerRequestInput) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
-            let pending = self
-                .shared
-                .pending_requests
-                .lock()
-                .unwrap()
-                .remove(&req.request_id)
-                .ok_or_else(|| "No pending Muse request matches that ID.".to_string())?;
+            let pending = {
+                let mut pending_requests = self.shared.pending_requests.lock().unwrap();
+                let pending = pending_requests
+                    .get(&req.request_id)
+                    .cloned()
+                    .ok_or_else(|| "No pending Muse request matches that ID.".to_string())?;
+                // The user's from here on, whatever Muse makes of the answer, until Muse says it is resolved. Marked before
+                // the card leaves pending and before anything is awaited, so `tool_admission`, which looks in pending and
+                // then here, finds it in one or the other and never answers it over the user.
+                if let PendingMuseRequest::Approval { sotto_thread_id, approval_id, .. } = &pending {
+                    self.shared.answered_approvals.lock().unwrap().entry(sotto_thread_id.clone()).or_default().insert(approval_id.clone());
+                }
+                pending_requests.remove(&req.request_id);
+                pending
+            };
 
             let sotto_tid = match &pending {
                 PendingMuseRequest::Approval { sotto_thread_id, .. }
@@ -1459,8 +1467,6 @@ impl ProviderAdapter for MuseAdapter {
                     requirement_id,
                     ..
                 } => {
-                    // The user's from here on, whatever Muse makes of the answer, until Muse says it is resolved.
-                    self.shared.answered_approvals.lock().unwrap().entry(sotto_tid.clone()).or_default().insert(approval_id.clone());
                     let choice_id = if req.approved.unwrap_or(false) { "yes" } else { "no" };
                     proc.call(
                         "approval/decide",
