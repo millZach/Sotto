@@ -48,13 +48,14 @@ const MUSE_NOT_OPENED: &str = "Muse stopped or did not answer while this thread 
 const MUSE_SEND_LOST: &str = "Muse stopped before it confirmed your message, so it may not have been read. Look at the thread before you send it again.";
 /// What a send says while the thread has a request up, in Node's words.
 const MUSE_REQUESTS_OPEN: &str = "Answer the pending Muse request before sending another prompt.";
-/// What a send says when Muse has not confirmed the permission mode it carries, so no turn runs in another. It names another
-/// mode because a client sends nothing for a press on the one its thread already shows.
-const MUSE_MODE_NOT_SET: &str = "Muse has not confirmed the permission mode this message would run in, so it was not sent. Choose another mode, change back if you want the one shown, then send again.";
+/// What a send says when Muse did not take the permission mode it carries, so no turn runs in another.
+const MUSE_MODE_NOT_SET: &str = "Muse did not confirm this thread’s permission mode, so your message was not sent. Send it again, or choose another mode first.";
+/// What a message to a running turn says when the turn may run in another mode. No mode is set under a turn.
+const MUSE_TURN_MODE_UNKNOWN: &str = "Muse has not confirmed that this turn runs in the thread’s permission mode, so your message was not sent. Send it again when the turn ends.";
 /// What a change of permission mode says when it could not be saved, so Muse was not asked for it.
 const MUSE_MODE_UNSAVED: &str = "Sotto could not save this thread’s permission mode, so it was not changed. Check that the disk has room, then choose it again.";
 /// What a live change of permission mode says when Muse never answered it.
-const MUSE_MODE_UNKNOWN: &str = "Muse did not say whether it took that permission mode. Sotto sends nothing in this thread until Muse takes one. Choose it again, or another.";
+const MUSE_MODE_UNKNOWN: &str = "Muse did not say whether it took that permission mode, so this thread stays in the one it shows. Sotto asks Muse for that one before your next message goes.";
 /// What an answer to a request says when the request has moved on, as Node's words are.
 const MUSE_REQUEST_CHANGED: &str = "This request changed. Review it and answer again.";
 const MUSE_REQUEST_OVER: &str = "That Muse request is no longer pending.";
@@ -117,37 +118,16 @@ pub(crate) struct MuseThreadRecord {
     extra: Map<String, Value>,
 }
 
-/// The record's field for a permission mode the thread wants and Muse has not confirmed, as Node's record has it
-/// (`MuseThreadRecord::want_mode`). Node holds its sends on it after a rollback too.
+/// The record's field for a permission mode the thread wants and Muse has not confirmed, as Node's record has it. Beside it
+/// `runtimeMode` is the last one Muse took. Both are for Node after a rollback, which holds the thread's sends while a mode
+/// is pending: what a turn here runs in is only ever what its own host confirmed (`HostMode`).
 const PENDING_MODE: &str = "pendingRuntimeMode";
 impl MuseThreadRecord {
-    fn pending_mode(&self) -> Option<&str> {
-        self.extra.get(PENDING_MODE).and_then(Value::as_str)
-    }
-
-    /// The permission mode Muse last took for the session, when no other has been asked for since.
-    fn confirmed_mode(&self) -> Option<&str> {
-        self.pending_mode().is_none().then(|| muse_mode(self.runtime_mode.as_deref()))
-    }
-
-    /// Records a mode no host has been told of, in both fields and with the settings unconfirmed, so the next open puts the
-    /// session in it before any turn. After a rollback, Node refuses this thread's sends while the mode is pending, and
-    /// choosing that same mode there changes nothing. It carries on once the user chooses another mode, or Muse says the
-    /// session is in this one. So Node stops rather than running the thread in a wider mode than the user chose.
-    fn want_mode(&mut self, mode: &str) {
-        self.runtime_mode = Some(mode.to_string());
-        self.ask_mode(mode);
-    }
-
-    /// Records a mode Muse is about to be asked for, as Node does first, so one whose answer is lost is still wanted.
-    fn ask_mode(&mut self, mode: &str) {
-        self.extra.insert(PENDING_MODE.into(), json!(mode));
+    /// Records the mode the thread wants and Muse has not confirmed, if there is one.
+    fn want_mode(&mut self, mode: Option<Value>) {
+        self.extra.remove(PENDING_MODE);
+        self.extra.extend(mode.map(|mode| (PENDING_MODE.to_string(), mode)));
         self.extra.insert("settingsConfirmed".into(), json!(false));
-    }
-
-    /// Has the next send put the session in the thread's own mode, whichever one Muse has it in.
-    fn ask_own_mode(&mut self) {
-        self.ask_mode(muse_mode(self.runtime_mode.clone().as_deref()));
     }
 
     /// The record as a send reads it, without the lists Node's store keeps in it, such as `answeredRequestIds`. They grow with
@@ -183,13 +163,8 @@ impl MuseThreadRecord {
 
 /// The thread's permission mode as Node's `muse-threads.json` records it (ADR-0214). Node's store has three; any other
 /// runs as `promptUnmatched` (`muse_approval_mode`), which is approval-required, and is recorded as that.
-fn muse_node_runtime_mode(runtime_mode: Option<&str>) -> Option<String> {
-    runtime_mode.map(|mode| muse_mode(Some(mode)).to_string())
-}
-
-/// The mode of Node's three a thread is in, which is **Ask for approval** when none was chosen.
-fn muse_mode(runtime_mode: Option<&str>) -> &str {
-    runtime_mode.filter(|mode| matches!(*mode, "auto" | "full-access")).unwrap_or("approval-required")
+fn muse_node_runtime_mode(runtime_mode: &str) -> &str {
+    if matches!(runtime_mode, "auto" | "full-access") { runtime_mode } else { "approval-required" }
 }
 
 /// Muse's own mode for each of Sotto's, as Node's `MSP_MODE` has them (ADR-0079).
@@ -275,6 +250,10 @@ impl MuseRequests {
 
     fn unchanged(&self, thread_id: &str, key: &str, since: u64) -> bool {
         self.changes.get(thread_id).and_then(|changes| changes.get(key)).is_none_or(|revision| *revision <= since)
+    }
+
+    fn any_of(&self, thread_id: &str) -> bool {
+        self.cards.values().any(|request| request.thread_id() == thread_id)
     }
 
     /// The card up for an approval, which has at most one: each stage's takes the place of the one before.
@@ -364,6 +343,17 @@ enum Uncompacted {
     Known,
 }
 
+/// The permission mode of a host's session, in Muse's own words, by what Muse told that host. Each host begins knowing none,
+/// whatever the thread's record says, and a turn starts only in one it has `Confirmed`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+enum HostMode {
+    #[default]
+    Unknown,
+    /// Muse was asked for it and has not said it took it.
+    Asked(&'static str),
+    Confirmed(&'static str),
+}
+
 /// A host as its frame reader needs it, which keeps no host from being dropped and killed.
 #[derive(Clone)]
 struct MuseHost {
@@ -374,6 +364,14 @@ struct MuseHost {
     gone: Arc<AtomicBool>,
     /// Set once this host exited by itself, before its thread's cards go, which is before it is marked `gone`.
     lost: Arc<AtomicBool>,
+    mode: Arc<Mutex<HostMode>>,
+}
+
+/// A request on its way to Muse, and where its reply comes.
+struct SentRequest {
+    id: i64,
+    method: String,
+    reply: oneshot::Receiver<Result<Value, MspRejection>>,
 }
 
 struct MspProcess {
@@ -387,9 +385,9 @@ struct MspProcess {
     /// Held while a send opens the thread's session here, as Node opens it once for all that wait, so two first sends never
     /// start two sessions.
     opening: tokio::sync::Mutex<()>,
-    /// Held while a send or a settings change reads the thread's permission mode and sets it here, so neither sets one the
-    /// other has just replaced.
-    settings: tokio::sync::Mutex<()>,
+    /// Held while a settings change is made here, and by a send from before it sets its mode until Muse has answered its
+    /// message, so no other mode is set between the two, or under the turn before this host knows of it.
+    settings: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl std::ops::Deref for MspProcess {
@@ -472,7 +470,7 @@ impl MspProcess {
         let pending: PendingMspMap = Arc::default();
         let reader_pending = Arc::clone(&pending);
         let timeout_ms = config.request_timeout_ms;
-        let host = MuseHost { shared, tools: Arc::default(), gone: Arc::default(), lost: Arc::default() };
+        let host = MuseHost { shared, tools: Arc::default(), gone: Arc::default(), lost: Arc::default(), mode: Arc::default() };
         let reader = host.clone();
         let proc = Arc::new(Self {
             host,
@@ -482,7 +480,7 @@ impl MspProcess {
             child: Mutex::new(Some(child)),
             session_mcp: AtomicBool::new(false),
             opening: tokio::sync::Mutex::default(),
-            settings: tokio::sync::Mutex::default(),
+            settings: Arc::default(),
         });
         // Weak, so the reader never keeps its host from being dropped and killed.
         let reader_host = Arc::downgrade(&proc);
@@ -531,6 +529,9 @@ impl MspProcess {
                             let _ = child.start_kill();
                         }
                         break;
+                    } else if method == "session/approvalModeChanged" {
+                        reader.hear_mode(&params, owner.as_deref());
+                        continue;
                     } else if method == "turn/completed" {
                         if let (Some((thread_id, from)), Some(host)) = (reader.shared.tools_audit_failed(&params, &reader.tools), reader_host.upgrade()) {
                             // The gate closes before the turn shows failed, so a send that follows waits for the outcome. The
@@ -566,34 +567,33 @@ impl MspProcess {
         Ok(proc)
     }
 
-    async fn request(&self, method: &str, params: Value, timeout_ms: u64) -> Result<Value, MspRejection> {
+    /// Puts a request on its way to Muse. Nothing is awaited, so what its sender checked under a lock holds as it goes.
+    fn send(&self, method: &str, params: Value) -> Result<SentRequest, MspRejection> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
+        let (tx, reply) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, tx);
+        let frame = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         // A host marked gone before this has already let its waiting requests go.
-        if self.gone.load(Ordering::SeqCst) {
+        if self.gone.load(Ordering::SeqCst) || self.stdin_tx.send(frame.to_string()).is_err() {
             self.pending.lock().unwrap().remove(&id);
             return Err(MspRejection::plain("Muse process is not running."));
         }
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        });
-        let encoded = serde_json::to_string(&payload).map_err(|e| MspRejection::plain(e.to_string()))?;
-        if self.stdin_tx.send(encoded).is_err() {
-            self.pending.lock().unwrap().remove(&id);
-            return Err(MspRejection::plain("Muse process is not running."));
-        }
-        match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
+        Ok(SentRequest { id, method: method.to_string(), reply })
+    }
+
+    async fn reply(&self, sent: SentRequest, timeout_ms: u64) -> Result<Value, MspRejection> {
+        match tokio::time::timeout(Duration::from_millis(timeout_ms), sent.reply).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(MspRejection::plain("Muse closed before answering.")),
             Err(_) => {
-                self.pending.lock().unwrap().remove(&id);
-                Err(MspRejection::plain(format!("timeout:{method}")))
+                self.pending.lock().unwrap().remove(&sent.id);
+                Err(MspRejection::plain(format!("timeout:{}", sent.method)))
             }
         }
+    }
+
+    async fn request(&self, method: &str, params: Value, timeout_ms: u64) -> Result<Value, MspRejection> {
+        self.reply(self.send(method, params)?, timeout_ms).await
     }
 
     async fn call(&self, method: &str, params: Value, timeout_ms: u64) -> Result<Value, String> {
@@ -644,7 +644,8 @@ impl MspProcess {
 }
 
 /// What the adapter's threads share with every host's frame reader. Each lock here is held alone, but for `events_tx`, which
-/// is taken to send an event under any of them. A host's own locks nest with none.
+/// is taken to send an event under any of them, and `requests`, which a card goes up under and a send goes under: each takes
+/// others inside it, and nothing takes it inside another.
 struct MuseSharedState {
     data_directory: PathBuf,
     events_tx: Mutex<Option<mpsc::UnboundedSender<ProviderEvent>>>,
@@ -944,10 +945,6 @@ impl MuseSharedState {
         self.save_records();
     }
 
-    fn has_cards(&self, thread_id: &str) -> bool {
-        self.requests.lock().unwrap().cards.values().any(|request| request.thread_id() == thread_id)
-    }
-
     /// Takes down every card the thread has up.
     fn clear_cards(&self, thread_id: &str) {
         self.end_requests(thread_id, |_, _, _| true);
@@ -1196,6 +1193,19 @@ impl MuseHost {
     fn over(&self) -> bool {
         self.lost.load(Ordering::SeqCst) || self.gone.load(Ordering::SeqCst)
     }
+
+    /// Muse says its session's permission mode changed, as it also says of one Sotto set. Any mode but the one this host has
+    /// or asked for, and one that cannot be read, leaves it knowing none. It is never followed: the next send asks for the
+    /// thread's own.
+    fn hear_mode(&self, said: &Value, owner: Option<&str>) {
+        if said["sessionId"].as_str().is_some_and(|session| self.shared.resolve_sotto(session).as_deref() != owner) {
+            return;
+        }
+        let mut mode = self.mode.lock().unwrap();
+        if !matches!(*mode, HostMode::Asked(known) | HostMode::Confirmed(known) if said["mode"] == known) {
+            *mode = HostMode::Unknown;
+        }
+    }
 }
 
 impl MspProcess {
@@ -1438,6 +1448,7 @@ async fn read_history(host: &MspProcess, session_id: &str, timeout_ms: u64) -> R
 async fn copy_session(shared: &MuseSharedState, host: &MspProcess, thread_id: &str, from: &str, timeout_ms: u64) -> Result<(), &'static str> {
     // The fork's command is saved before it is asked for, so a lost answer is asked for again, not repeated.
     let mut command_id = String::new();
+    let mut settings = Default::default();
     shared
         .save_change(thread_id, |record| {
             // One Muse would refuse every time, as a record can hold from before this host named its commands as Node does, is
@@ -1445,6 +1456,7 @@ async fn copy_session(shared: &MuseSharedState, host: &MspProcess, thread_id: &s
             let saved = record.extra.get("forkCommandId").and_then(Value::as_str).filter(|id| is_muse_command_id(id)).map(ToString::to_string);
             command_id = saved.unwrap_or_else(muse_command_id);
             record.extra.insert("forkCommandId".into(), json!(command_id));
+            settings = (record.model_id.clone(), record.runtime_mode.clone());
         })
         .map_err(|_| MUSE_COPY_UNSAVED)?;
     let forked = host.call("session/fork", json!({ "commandId": command_id, "sessionId": from, "excludeItems": false }), timeout_ms).await.map_err(|_| MUSE_COPY_FAILED)?;
@@ -1455,11 +1467,8 @@ async fn copy_session(shared: &MuseSharedState, host: &MspProcess, thread_id: &s
         .save_change(thread_id, |record| {
             record.muse_session_id = session_id.to_string();
             record.extra.insert("forkedMessages".into(), Value::Array(rebuilt));
-            // Muse copied the settings the session had when it made the fork, and one can have changed since.
-            // A mode Muse never answered for stays so, as in Node, and holds the copy's sends.
-            if record.pending_mode().is_none() {
-                record.ask_own_mode();
-            }
+            // Those the session had when Muse was asked for the fork, which are the copy's. One changed since is set on it again.
+            (record.model_id, record.runtime_mode) = settings;
             record.extra.remove("forkCommandId");
             record.extra.remove("endedTurn");
             // Steers still unsettled stay so, as Node's `moveToCopy` leaves them: the copy's history can say nothing of them.
@@ -1512,6 +1521,12 @@ fn refreshed_approval(approval: &Value, update: &Value) -> Value {
 fn approval_decided(ack: &Value) -> Option<bool> {
     let named = |key: &str| ack.get(key).and_then(Value::as_str).is_some_and(|value| !value.is_empty());
     ack.get("terminal").and_then(Value::as_bool).filter(|_| named("approvalId") && named("commandId") && named("status"))
+}
+
+/// Whether an answer to `session/setApprovalMode` leaves the session in that mode. Node reads nothing of it; here one that
+/// names another mode, or is no answer at all, is not Muse's word that it took this one.
+fn took_mode(answer: &Value, mode: &str) -> bool {
+    answer.is_object() && ["mode", "effectiveMode"].iter().all(|said| answer[said].as_str().is_none_or(|said| said == mode))
 }
 
 /// What Muse says of an answer to an approval that ended, and of one to a stage that did.
@@ -1689,38 +1704,49 @@ impl MuseAdapter {
         Ok(())
     }
 
-    /// Puts a session in a permission mode, under the host's `settings`. The mode is saved as pending before Muse is asked, as
-    /// Node saves it, and is the thread's once Muse takes it. One Muse refuses is not: the thread stays in its own, and the
-    /// next send puts the session back in that if an earlier change may have moved it. One Muse never answers stays pending.
-    async fn set_mode(&self, proc: &MspProcess, thread_id: &str, session_id: &str, mode: &str) -> Result<(), String> {
-        let mut unsure = false;
-        let ask = |record: &mut MuseThreadRecord| {
-            if record.muse_session_id == session_id {
-                unsure = record.pending_mode().is_some();
-                record.ask_mode(mode);
+    /// Puts a session in a permission mode, under the host's `settings`, unless Muse has told this host it is in it. Only Muse
+    /// taking it says so: after a refusal, no answer or one that cannot be read, the host knows no mode and the next send asks.
+    async fn set_mode(&self, proc: &MspProcess, thread_id: &str, session_id: &str, runtime_mode: &str) -> Result<(), MspRejection> {
+        let mode = muse_approval_mode(Some(runtime_mode));
+        let params = json!({ "commandId": muse_command_id(), "sessionId": session_id, "mode": mode });
+        let sent = {
+            let mut known = proc.mode.lock().unwrap();
+            if *known == HostMode::Confirmed(mode) {
+                return Ok(());
             }
+            *known = HostMode::Asked(mode);
+            proc.send("session/setApprovalMode", params)
         };
-        self.shared.save_change(thread_id, ask).map_err(|_| MUSE_MODE_UNSAVED)?;
-        let set = proc.request("session/setApprovalMode", json!({ "commandId": muse_command_id(), "sessionId": session_id, "mode": muse_approval_mode(Some(mode)) }), self.config.request_timeout_ms).await;
-        if set.as_ref().is_err_and(|rejection| !rejection.refused) {
-            return Err(MUSE_MODE_UNKNOWN.into());
+        let set = match sent {
+            Ok(sent) => proc.reply(sent, self.config.request_timeout_ms).await,
+            Err(rejection) => Err(rejection),
+        };
+        let confirmed = {
+            let mut known = proc.mode.lock().unwrap();
+            let confirmed = *known == HostMode::Asked(mode) && set.as_ref().is_ok_and(|answer| took_mode(answer, mode));
+            if confirmed {
+                *known = HostMode::Confirmed(mode);
+            }
+            confirmed
+        };
+        set?;
+        if !confirmed {
+            return Err(MspRejection::plain("Muse named another permission mode."));
         }
         self.shared.took(thread_id, session_id, |record| {
+            record.runtime_mode = Some(muse_node_runtime_mode(runtime_mode).to_string());
             record.extra.remove(PENDING_MODE);
-            if set.is_ok() {
-                record.runtime_mode = Some(mode.to_string());
-            } else if unsure {
-                record.ask_own_mode();
-            }
         });
-        set.map(drop).map_err(|rejection| rejection.message)
+        Ok(())
     }
 
     /// The thread's host, and its session open on it as the send asks for it: started, or resumed where the host has not yet,
-    /// on the send's model and permission mode. `began` is the mode the thread's record had when the send began.
-    async fn open_for_send(&self, req: &SendMessageRequest, began: Option<&str>) -> Result<(Arc<MspProcess>, String), String> {
+    /// in the send's permission mode and on its model. The host's `settings` are held for the send, so they stay so.
+    async fn open_for_send(&self, req: &SendMessageRequest) -> Result<(Arc<MspProcess>, String, tokio::sync::OwnedMutexGuard<()>), String> {
         let proc = self.ensure_thread_process(&req.thread_id).await?;
         let opening = proc.opening.lock().await;
+        // A host that has yet to open the session has no turn running, whatever is left of one from the host before it.
+        let opened = proc.tools.built.load(Ordering::SeqCst);
         let raw_model = req
             .model_id
             .as_deref()
@@ -1766,7 +1792,7 @@ impl MuseAdapter {
                         muse_session_id: sid.clone(),
                         cwd: req.cwd.clone(),
                         model_id: Some(raw_model.clone()),
-                        runtime_mode: muse_node_runtime_mode(req.runtime_mode.as_deref()),
+                        runtime_mode: req.runtime_mode.as_deref().map(|mode| muse_node_runtime_mode(mode).to_string()),
                         extra: Map::new(),
                     },
                     fields,
@@ -1814,36 +1840,26 @@ impl MuseAdapter {
                         return Err(words.into());
                     }
                 }
-                // As Node's send refuses. The coordinator could not know of one the open has just brought back.
-                if self.shared.has_cards(&req.thread_id) {
-                    return Err(MUSE_REQUESTS_OPEN.into());
-                }
-                // As Node's send refuses, but for one the thread shows too: that was chosen with no host to ask, and is asked for.
-                let carried = muse_mode(req.runtime_mode.as_deref());
-                if rec.pending_mode().is_some_and(|mode| mode != carried) {
-                    return Err(MUSE_MODE_NOT_SET.into());
-                }
-                // A session Muse has not confirmed the settings of is put on both before its first turn, the mode last,
-                // since Muse taking it is what can end that (`set_mode`). One Muse does not take fails the send.
-                if rec.extra.contains_key(PENDING_MODE) || rec.model_id.as_deref() != Some(raw_model.as_str()) {
-                    self.set_model(&proc, &req.thread_id, &rec.muse_session_id, &raw_model).await.map_err(|rejection| rejection.said(MUSE_NOT_OPENED))?;
-                }
-                let _settings = proc.settings.lock().await;
-                // Read again. A mode changed since the send began is newer than the one it carries, so it is left, and the send's
-                // last look (`send_message`) refuses it.
-                let ask = {
-                    let records = self.shared.records.lock().unwrap();
-                    let now = records.get(&req.thread_id).ok_or("The thread was forgotten.")?;
-                    now.pending_mode().map_or(now.confirmed_mode() != Some(carried) && now.runtime_mode.as_deref() == began, |mode| mode == carried)
-                };
-                if ask {
-                    self.set_mode(&proc, &req.thread_id, &rec.muse_session_id, carried).await.map_err(|_| MUSE_MODE_NOT_SET)?;
-                }
                 rec.muse_session_id
             }
         };
         drop(opening);
-        Ok((proc, muse_sid))
+        let settings = Arc::clone(&proc.settings).lock_owned().await;
+        // As Node's send refuses. The coordinator could not know of one the open has just brought back.
+        if self.shared.requests.lock().unwrap().any_of(&req.thread_id) {
+            return Err(MUSE_REQUESTS_OPEN.into());
+        }
+        // No mode is set under a running turn, so a steer goes only if the turn's is the one it carries (`send_message`).
+        if !opened || !self.shared.active_turns.lock().unwrap().contains_key(&req.thread_id) {
+            let carried = req.runtime_mode.as_deref().unwrap_or_default();
+            self.set_mode(&proc, &req.thread_id, &muse_sid, carried).await.map_err(|_| MUSE_MODE_NOT_SET)?;
+        }
+        // Read once the `settings` are held, as one send can have waited for another to set it.
+        let on_model = self.shared.records.lock().unwrap().get(&req.thread_id).is_some_and(|record| record.model_id.as_ref() == Some(&raw_model));
+        if !on_model {
+            self.set_model(&proc, &req.thread_id, &muse_sid, &raw_model).await.map_err(|rejection| rejection.said(MUSE_NOT_OPENED))?;
+        }
+        Ok((proc, muse_sid, settings))
     }
 
     /// The user's answer to one stage of an approval, as Node's `answer` gives it, and the only thing that sends Muse a
@@ -2128,8 +2144,7 @@ impl ProviderAdapter for MuseAdapter {
     fn send_message(&self, req: SendMessageRequest) -> BoxFuture<'_, Result<SendMessageAck, String>> {
         Box::pin(async move {
             let started = Instant::now();
-            let began = self.shared.records.lock().unwrap().get(&req.thread_id).and_then(|record| record.runtime_mode.clone());
-            let (proc, muse_sid) = self.clear_of_moves(&req.thread_id, || self.open_for_send(&req, began.as_deref())).await?;
+            let (proc, muse_sid, _settings) = self.clear_of_moves(&req.thread_id, || self.open_for_send(&req)).await?;
 
             let mut input = vec![json!({ "type": "text", "text": req.text })];
             for att in &req.attachments {
@@ -2154,44 +2169,29 @@ impl ProviderAdapter for MuseAdapter {
                 .unwrap()
                 .get(&req.thread_id)
                 .cloned();
-            // Muse may have asked something since the open looked, while it took the model or the mode, and the mode can have
-            // changed. Nothing is awaited from here until the message is on its way.
-            if self.shared.has_cards(&req.thread_id) {
-                return Err(MUSE_REQUESTS_OPEN.into());
-            }
-            if self.shared.records.lock().unwrap().get(&req.thread_id).and_then(MuseThreadRecord::confirmed_mode) != Some(muse_mode(req.runtime_mode.as_deref())) {
-                return Err(MUSE_MODE_NOT_SET.into());
-            }
-            let message_id = req.message_id.clone();
-            self.shared
-                .last_user_msg
-                .lock()
-                .unwrap()
-                .insert(req.thread_id.clone(), message_id.clone());
-            let rpc = if let Some(expected_turn) = active {
-                proc.request(
-                    "turn/steer",
-                    json!({
-                        "sessionId": muse_sid,
-                        "expectedTurnId": expected_turn,
-                        "commandId": muse_command_id(),
-                        "input": input,
-                    }),
-                    self.config.request_timeout_ms,
-                )
-                .await
+            let mut params = json!({ "sessionId": muse_sid, "commandId": muse_command_id(), "input": input });
+            let method = if let Some(turn) = &active {
+                params["expectedTurnId"] = json!(turn);
+                "turn/steer"
             } else {
-                proc.request(
-                    "turn/start",
-                    json!({
-                        "sessionId": muse_sid,
-                        "commandId": muse_command_id(),
-                        "input": input,
-                    }),
-                    self.config.request_timeout_ms,
-                )
-                .await
+                "turn/start"
             };
+            let message_id = req.message_id.clone();
+            let sent = {
+                // Muse may have asked something since the open looked, or said its mode changed. A card goes up under the first
+                // of these and a mode is asked for under the second, so neither comes between this look and the message.
+                let requests = self.shared.requests.lock().unwrap();
+                let mode = proc.mode.lock().unwrap();
+                if requests.any_of(&req.thread_id) {
+                    return Err(MUSE_REQUESTS_OPEN.into());
+                }
+                if *mode != HostMode::Confirmed(muse_approval_mode(req.runtime_mode.as_deref())) {
+                    return Err(if active.is_some() { MUSE_TURN_MODE_UNKNOWN } else { MUSE_MODE_NOT_SET }.into());
+                }
+                self.shared.last_user_msg.lock().unwrap().insert(req.thread_id.clone(), message_id.clone());
+                proc.send(method, params).map_err(|rejection| rejection.said(MUSE_SEND_LOST))?
+            };
+            let rpc = proc.reply(sent, self.config.request_timeout_ms).await;
 
             let latency = started.elapsed().as_millis() as u64;
             match rpc {
@@ -2326,19 +2326,23 @@ impl ProviderAdapter for MuseAdapter {
                 let Some(rec) = self.shared.records.lock().unwrap().get(&thread_id).cloned() else {
                     return Ok(());
                 };
-                let mode = muse_node_runtime_mode(runtime_mode.as_deref()).filter(|mode| rec.runtime_mode.as_ref() != Some(mode) || rec.extra.contains_key(PENDING_MODE));
-                // Without a host that has the session open there is none to tell, so the next open tells it. A model needs
-                // no record of its own: every send names it.
+                let mode = runtime_mode.as_deref().map(muse_node_runtime_mode);
+                // Saved before Muse is asked, as Node saves it, so one whose answer is lost is still pending there.
+                let pending = rec.extra.get(PENDING_MODE).cloned();
+                if let Some(mode) = mode.filter(|mode| pending.is_some() || rec.runtime_mode.as_deref() != Some(*mode)) {
+                    self.shared.save_change(&thread_id, |record| record.want_mode(Some(json!(mode)))).map_err(|_| MUSE_MODE_UNSAVED)?;
+                }
+                // Without a host that has the session open there is none to tell, and the next send says both.
                 let Some(proc) = proc.as_ref().filter(|proc| proc.tools.built.load(Ordering::SeqCst)) else {
-                    if let Some(mode) = mode {
-                        // One a move has taken off that session since is left as it is, and the change made over again.
-                        let change = |record: &mut MuseThreadRecord| if record.muse_session_id == rec.muse_session_id { record.want_mode(&mode) };
-                        self.shared.save_change(&thread_id, change).map_err(|_| MUSE_MODE_UNSAVED)?;
-                    }
                     return Ok(());
                 };
                 if let Some(mode) = mode {
-                    self.set_mode(proc, &thread_id, &rec.muse_session_id, &mode).await?;
+                    if let Err(rejection) = self.set_mode(proc, &thread_id, &rec.muse_session_id, mode).await {
+                        if rejection.refused {
+                            self.shared.took(&thread_id, &rec.muse_session_id, |record| record.want_mode(pending));
+                        }
+                        return Err(rejection.said(MUSE_MODE_UNKNOWN));
+                    }
                 }
                 let model = model_id.as_deref().map(|model| parse_public_provider_entity_id(model).map_or(model.to_string(), |(_, _, raw)| raw.to_string()));
                 if let Some(model) = model.filter(|model| rec.model_id.as_ref() != Some(model)) {
@@ -2454,6 +2458,30 @@ mod tests {
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
             .filter(|frame| frame["method"].as_str() == Some(method))
             .collect()
+    }
+
+    /// Every turn, steer, model and permission mode the fake's thread hosts were asked for, in order, a mode by its name.
+    fn asked(root: &Path) -> Vec<String> {
+        let kept = |line: &str| {
+            let frame: Value = serde_json::from_str(line).unwrap();
+            match frame["method"].as_str()? {
+                "turn/start" => Some("turn".to_string()),
+                "turn/steer" => Some("steer".to_string()),
+                "session/setModel" => Some("model".to_string()),
+                "session/setApprovalMode" => frame["params"]["mode"].as_str().map(str::to_string),
+                _ => None,
+            }
+        };
+        std::fs::read_to_string(root.join("requests.jsonl")).unwrap_or_default().lines().filter_map(kept).collect()
+    }
+
+    /// Ends the thread's running turn, so its next message starts one.
+    async fn turn_over(root: &Path, adapter: &MuseAdapter) {
+        act(root, adapter, "t", json!({ "type": "complete", "text": "Reply" })).await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while adapter.shared.active_turns.lock().unwrap().contains_key("t") && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     async fn frames_soon(root: &Path, method: &str, count: usize) -> Vec<Value> {
@@ -3449,7 +3477,7 @@ mod tests {
         ask(&adapter, &approval).await;
         adapter.forget_thread("t");
         // Nor does a list still being read bring one back.
-        let reading = MuseHost { shared: Arc::clone(&adapter.shared), tools: Arc::default(), gone: Arc::default(), lost: Arc::default() };
+        let reading = MuseHost { shared: Arc::clone(&adapter.shared), tools: Arc::default(), gone: Arc::default(), lost: Arc::default(), mode: Arc::default() };
         adapter.shared.show_approval("t", &approval, &reading, None);
         adapter.shared.show_question("t", &json!({ "userInputId": "input-1", "questions": [{ "question": "Which?" }] }), &reading, None);
         assert!(!adapter.server_suffixes.lock().unwrap().contains_key("t"), "its servers' name is let go");
@@ -3563,7 +3591,7 @@ mod tests {
         earlier.send_message(send("other", "m-2", dir.path())).await.unwrap();
         act(dir.path(), &earlier, "other", json!({ "type": "permission", "text": "make deploy" })).await;
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !earlier.shared.has_cards("other") && Instant::now() < deadline {
+        while !earlier.shared.requests.lock().unwrap().any_of("other") && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let approval = held_approval(&earlier);
@@ -3802,91 +3830,86 @@ mod tests {
             saves_fail(dir.path());
             assert_eq!(adapter.configure_thread("t".into(), Some("another-model".into()), Some("full-access".into()), None).await.unwrap_err(), MUSE_MODE_UNSAVED);
             assert_eq!(record(), before);
-            assert!(frames(dir.path(), "session/setApprovalMode").is_empty() && frames(dir.path(), "session/setModel").is_empty());
+            assert_eq!(asked(dir.path()), ["promptUnmatched", "turn"]);
             saves_again(dir.path());
             adapter.configure_thread("t".into(), None, Some("full-access".into()), None).await.unwrap();
-            assert_eq!((&record()["runtimeMode"], record().get(PENDING_MODE).is_some()), (&json!("full-access"), !live));
+            assert_eq!((&record()["runtimeMode"], record().get(PENDING_MODE).is_some()), (&json!(if live { "full-access" } else { "approval-required" }), !live));
             let _ = adapter.disconnect().await;
         }
     }
 
-    /// A mode Muse never answered for holds the thread's sends, as Node holds them, whichever of the two is wider: nothing is
-    /// sent or set until the user chooses a mode Muse takes. Any will do, the one shown included, with a host running or not.
+    /// A live change Muse never answered for, answered with another mode or with nothing, or answered after naming another, does not take effect by itself: the
+    /// thread stays in the mode it shows, and the next send asks for that one, whichever of the two is wider. While Muse does
+    /// not take it either, nothing is sent, and pressing send again asks again. What was asked for stays pending for Node.
     #[tokio::test]
-    async fn a_mode_muse_never_answered_for_holds_the_threads_sends() {
-        for (shown, pending) in [("approval-required", "full-access"), ("full-access", "approval-required")] {
-            for (chosen, alive) in ["approval-required", "full-access", "auto"].into_iter().flat_map(|chosen| [(chosen, true), (chosen, false)]) {
+    async fn a_mode_muse_never_answered_for_is_not_the_threads() {
+        for (shown, chosen) in [("approval-required", "full-access"), ("full-access", "approval-required")] {
+            for lost in ["exit", r#"{ "mode": "onRequest" }"#, r#"{ "effectiveMode": "onRequest" }"#, "null", "{}"] {
                 let (dir, adapter) = fake(json!({}));
-                let sent = |mode: &str, model: &str| SendMessageRequest { runtime_mode: Some(mode.into()), model_id: Some(model.into()), ..send("t", "m", dir.path()) };
-                let counted = || ["turn/start", "turn/steer", "session/setModel"].map(|method| frames(dir.path(), method).len());
-                let choose = |mode: &str| adapter.configure_thread("t".into(), None, Some(mode.into()), None);
-                adapter.send_message(sent(shown, "fixture-model")).await.unwrap();
-                script(dir.path(), json!({ "exitOn": "session/setApprovalMode" }));
-                assert_eq!(choose(pending).await.unwrap_err(), MUSE_MODE_UNKNOWN);
-                let saved: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join(MUSE_THREADS_FILE)).unwrap()).unwrap();
-                assert_eq!((&saved["t"]["runtimeMode"], &saved["t"][PENDING_MODE], &saved["t"]["settingsConfirmed"]), (&json!(shown), &json!(pending), &json!(false)));
-                assert_eq!(adapter.send_message(sent(shown, "another-model")).await.unwrap_err(), MUSE_MODE_NOT_SET);
-                assert_eq!(counted(), [1, 0, 0]);
-                if alive {
-                    // A choice Muse does not answer either lets nothing go.
-                    assert_eq!(choose(chosen).await.unwrap_err(), MUSE_MODE_UNKNOWN);
-                    assert_eq!(adapter.send_message(sent(shown, "fixture-model")).await.unwrap_err(), MUSE_MODE_NOT_SET);
+                let sent = || SendMessageRequest { runtime_mode: Some(shown.into()), ..send("t", "m", dir.path()) };
+                let saved = || serde_json::from_str::<Value>(&std::fs::read_to_string(dir.path().join(MUSE_THREADS_FILE)).unwrap()).unwrap()["t"].clone();
+                adapter.send_message(sent()).await.unwrap();
+                turn_over(dir.path(), &adapter).await;
+                let mut answer = format!(r#"{{ "jsonrpc": "2.0", "id": $id, "result": {lost} }}"#);
+                if lost == "{}" {
+                    let named = json!({ "jsonrpc": "2.0", "method": "session/approvalModeChanged", "params": { "sessionId": adapter.shared.session_of("t"), "mode": "onRequest" } });
+                    answer = format!("{named}\n{answer}");
+                }
+                script(dir.path(), if lost == "exit" { json!({ "exitOn": "session/setApprovalMode" }) } else { json!({ "answers": { "session/setApprovalMode": answer } }) });
+                assert_eq!(adapter.configure_thread("t".into(), None, Some(chosen.into()), None).await.unwrap_err(), MUSE_MODE_UNKNOWN);
+                assert_eq!((&saved()["runtimeMode"], &saved()[PENDING_MODE], &saved()["settingsConfirmed"]), (&json!(shown), &json!(chosen), &json!(false)));
+                for _ in 0..2 {
+                    assert_eq!(adapter.send_message(sent()).await.unwrap_err(), MUSE_MODE_NOT_SET);
                 }
                 script(dir.path(), json!({}));
-                if alive {
-                    // A held send opens the session again, so this choice finds a host.
-                    let other = if chosen == "auto" { shown } else { "auto" };
-                    assert_eq!(adapter.send_message(sent(other, "fixture-model")).await.unwrap_err(), MUSE_MODE_NOT_SET);
-                } else {
-                    adapter.disconnect().await.unwrap();
-                }
-                choose(chosen).await.unwrap();
-                adapter.send_message(sent(chosen, "fixture-model")).await.unwrap();
-                let stored: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("native-sessions.json")).unwrap()).unwrap();
-                let session = &stored["sessions"][adapter.shared.session_of("t").unwrap()];
-                assert_eq!((counted()[0], session["mode"].as_str()), (2, Some(muse_approval_mode(Some(chosen)))), "{shown} {pending} {chosen} {alive}");
-                assert_eq!(adapter.shared.records.lock().unwrap()["t"].confirmed_mode(), Some(chosen));
+                adapter.send_message(sent()).await.unwrap();
+                let (own, other) = (muse_approval_mode(Some(shown)), muse_approval_mode(Some(chosen)));
+                assert_eq!(asked(dir.path()), [own, "turn", other, own, own, own, "turn"], "{shown} {lost}");
+                assert_eq!((&saved()["runtimeMode"], saved().get(PENDING_MODE)), (&json!(shown), None));
                 let _ = adapter.disconnect().await;
             }
         }
     }
 
-    /// A mode Muse refuses leaves the thread in its own. Where Muse never answered for another before it, the next send puts
-    /// the session back in the thread's own first, so a Muse that refuses every other mode does not hold the thread for good.
+    /// A mode Muse refuses leaves the thread's record as it was, with whatever was pending there, and the next send asks for the
+    /// thread's own.
     #[tokio::test]
     async fn a_mode_muse_refuses_leaves_the_thread_in_its_own() {
-        for unsure in [false, true] {
+        for pending in [None, Some(json!("full-access"))] {
             let (dir, adapter) = fake(json!({ "ceiling": true }));
             adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
-            if unsure {
-                adapter.shared.records.lock().unwrap().get_mut("t").unwrap().ask_mode("full-access");
-                assert_eq!(adapter.send_message(send("t", "m-2", dir.path())).await.unwrap_err(), MUSE_MODE_NOT_SET);
-            }
+            adapter.shared.records.lock().unwrap().get_mut("t").unwrap().want_mode(pending);
+            let record = || serde_json::to_value(&adapter.shared.records.lock().unwrap()["t"]).unwrap();
+            let before = record();
             assert_eq!(adapter.configure_thread("t".into(), None, Some("auto".into()), None).await.unwrap_err(), "Refused by the fixture ceiling");
-            adapter.send_message(send("t", "m-3", dir.path())).await.unwrap();
-            let modes: Vec<Value> = frames(dir.path(), "session/setApprovalMode").iter().map(|set| set["params"]["mode"].clone()).collect();
-            assert_eq!(modes, if unsure { vec!["onRequest", "promptUnmatched"] } else { vec!["onRequest"] });
-            assert_eq!(adapter.shared.records.lock().unwrap()["t"].confirmed_mode(), Some("approval-required"));
+            assert_eq!(record(), before);
+            turn_over(dir.path(), &adapter).await;
+            adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
+            assert_eq!(asked(dir.path()), ["promptUnmatched", "turn", "onRequest", "promptUnmatched", "turn"]);
             let _ = adapter.disconnect().await;
         }
     }
 
-    /// A move leaves a mode Muse never answered for as it is, as Node's does, so the copy's sends are held like the session's.
+    /// Muse saying its session is in another mode, or in one that cannot be read, leaves the host knowing none. Nothing is sent to
+    /// the turn running then, and no mode is set under it, and the next turn's is asked for first. Muse saying the mode it was
+    /// just asked for, and another session's mode, change nothing.
     #[tokio::test]
-    async fn a_move_keeps_the_hold_on_a_mode_muse_never_answered_for() {
-        let (dir, adapter, _events, before) = left_by_an_earlier_run(true).await;
-        script(dir.path(), json!({}));
-        adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
-        let host = adapter.thread_procs.lock().await["t"].clone();
-        adapter.shared.records.lock().unwrap().get_mut("t").unwrap().ask_mode("full-access");
-        move_to_copy(host, None, MoveGate::begin(&adapter.shared, "t", &before), 10_000).await;
-        let record = adapter.shared.records.lock().unwrap()["t"].clone();
-        assert!(record.muse_session_id != before && record.runtime_mode.as_deref() == Some("approval-required") && record.pending_mode() == Some("full-access"));
-        assert_eq!(adapter.send_message(send("t", "m-3", dir.path())).await.unwrap_err(), MUSE_MODE_NOT_SET);
-        assert!(frames(dir.path(), "session/setApprovalMode").is_empty());
-        adapter.configure_thread("t".into(), None, Some("approval-required".into()), None).await.unwrap();
-        adapter.send_message(send("t", "m-4", dir.path())).await.unwrap();
-        let _ = adapter.disconnect().await;
+    async fn a_mode_muse_changed_is_asked_for_before_the_next_turn() {
+        for (session, mode, known) in [("", json!("allowAll"), false), ("", json!(null), false), ("", json!("promptUnmatched"), true), ("another", json!("allowAll"), true)] {
+            let (dir, adapter) = fake(json!({}));
+            adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+            let session = if session.is_empty() { adapter.shared.session_of("t").unwrap() } else { session.to_string() };
+            let said = json!({ "jsonrpc": "2.0", "method": "session/approvalModeChanged", "params": { "sessionId": session, "mode": mode } });
+            act(dir.path(), &adapter, "t", json!({ "type": "line", "line": said.to_string() })).await;
+            // Its answer comes after what was said, so the host has read that.
+            adapter.thread_procs.lock().await["t"].call("session/list", json!({}), 10_000).await.unwrap();
+            let steered = adapter.send_message(send("t", "m-2", dir.path())).await;
+            assert_eq!(steered.err().as_deref(), (!known).then_some(MUSE_TURN_MODE_UNKNOWN), "{mode}");
+            turn_over(dir.path(), &adapter).await;
+            adapter.send_message(send("t", "m-3", dir.path())).await.unwrap();
+            assert_eq!(asked(dir.path()), if known { ["promptUnmatched", "turn", "steer", "turn"] } else { ["promptUnmatched", "turn", "promptUnmatched", "turn"] }, "{mode}");
+            let _ = adapter.disconnect().await;
+        }
     }
 
     /// The same failure with no compaction in the history is not one a copy clears, so the thread stays where it is and the
@@ -4087,8 +4110,8 @@ mod tests {
         let record = || adapter.shared.records.lock().unwrap()["t"].clone();
         let copy = record().muse_session_id;
         assert_ne!(copy, before);
-        assert!(!frames(dir.path(), "session/setApprovalMode").iter().any(|set| set["params"]["mode"] == "promptUnmatched"), "the change waited for the move");
-        assert_eq!((record().runtime_mode.as_deref(), record().extra[PENDING_MODE].as_str()), (Some("approval-required"), Some("approval-required")));
+        assert_eq!(asked(dir.path()), ["promptUnmatched", "turn", "allowAll", "turn"], "the change waited for the move");
+        assert_eq!((record().runtime_mode.as_deref(), record().extra[PENDING_MODE].as_str()), (Some("full-access"), Some("approval-required")));
         adapter.send_message(sent("m-3", "approval-required")).await.unwrap();
         let of_copy: Vec<(String, Value)> = std::fs::read_to_string(dir.path().join("requests.jsonl"))
             .unwrap()
@@ -4097,7 +4120,7 @@ mod tests {
             .filter(|frame| frame["params"]["sessionId"] == json!(copy) && !frame["method"].as_str().unwrap().starts_with("fixture/"))
             .map(|frame| (frame["method"].as_str().unwrap().to_string(), frame["params"]["mode"].clone()))
             .collect();
-        let expected = [("session/resume", json!(null)), ("approval/listPending", json!(null)), ("session/setModel", json!(null)), ("session/setApprovalMode", json!("promptUnmatched")), ("turn/start", json!(null))];
+        let expected = [("session/resume", json!(null)), ("approval/listPending", json!(null)), ("session/setApprovalMode", json!("promptUnmatched")), ("turn/start", json!(null))];
         assert_eq!(of_copy, expected.map(|(method, mode)| (method.to_string(), mode)));
         assert!(record().extra.get(PENDING_MODE).is_none());
         let sets = frames(dir.path(), "session/setApprovalMode").len();
@@ -4107,20 +4130,17 @@ mod tests {
     }
 
     /// A permission mode chosen while no host has the thread's session open, after a disconnect, an exit or a refused resume,
-    /// is saved in both Node's fields, and the next open puts the session in it before any turn. Choosing the mode it already
-    /// runs in saves nothing.
+    /// is saved as pending beside the one Muse last took, so Node holds the thread's sends after a rollback. The next send asks
+    /// for the mode it carries, whatever either field says. Choosing the mode the thread runs in saves nothing.
     #[tokio::test]
     async fn a_mode_chosen_with_no_host_is_set_before_the_next_turn() {
-        for case in ["disconnected", "exited", "not opened"] {
+        for (case, carried) in ["disconnected", "exited", "not opened"].into_iter().flat_map(|case| [(case, "approval-required"), (case, "full-access")]) {
             let (dir, adapter) = fake(json!({}));
-            let (tx, mut events) = mpsc::unbounded_channel();
-            *adapter.shared.events_tx.lock().unwrap() = Some(tx);
             let sent = |message: &str, mode: &str| SendMessageRequest { runtime_mode: Some(mode.into()), ..send("t", message, dir.path()) };
             adapter.configure_thread("t".into(), None, Some("auto".into()), None).await.unwrap();
             assert!(adapter.shared.records.lock().unwrap().is_empty(), "a thread with no session has nothing to save it on");
             adapter.send_message(sent("m-1", "full-access")).await.unwrap();
-            act(dir.path(), &adapter, "t", json!({ "type": "complete", "text": "Reply" })).await;
-            assert!(!events_until(&mut events, |event| matches!(event, ProviderEvent::TurnCompleted { .. })).await.is_empty());
+            turn_over(dir.path(), &adapter).await;
             if case == "exited" {
                 act(dir.path(), &adapter, "t", json!({ "type": "exit" })).await;
                 host_gone(&adapter).await;
@@ -4135,169 +4155,102 @@ mod tests {
             let saved = || serde_json::from_str::<Value>(&std::fs::read_to_string(dir.path().join(MUSE_THREADS_FILE)).unwrap()).unwrap()["t"].clone();
             adapter.configure_thread("t".into(), None, Some("full-access".into()), None).await.unwrap();
             assert!(saved().get(PENDING_MODE).is_none());
+            // As Node leaves it once Muse has taken them all.
+            adapter.shared.took("t", &adapter.shared.session_of("t").unwrap(), |record| drop(record.extra.insert("settingsConfirmed".into(), json!(true))));
             adapter.configure_thread("t".into(), None, Some("approval-required".into()), None).await.unwrap();
-            assert_eq!((&saved()["runtimeMode"], &saved()[PENDING_MODE], &saved()["settingsConfirmed"]), (&json!("approval-required"), &json!("approval-required"), &json!(false)));
-            assert!(frames(dir.path(), "session/setApprovalMode").is_empty());
-            // One whose thread still shows the mode before, as a workspace not saved before a crash does, is held.
-            assert_eq!(adapter.send_message(sent("m-1b", "full-access")).await.unwrap_err(), MUSE_MODE_NOT_SET);
-            adapter.send_message(sent("m-2", "approval-required")).await.unwrap();
-            let order: Vec<String> = std::fs::read_to_string(dir.path().join("requests.jsonl"))
-                .unwrap()
-                .lines()
-                .map(|line| serde_json::from_str::<Value>(line).unwrap())
-                .filter(|frame| frame["method"] == "turn/start" || frame["method"] == "session/setApprovalMode")
-                .map(|frame| frame["params"]["mode"].as_str().unwrap_or("turn").to_string())
-                .collect();
-            assert_eq!(order, ["turn", "promptUnmatched", "turn"], "{case}");
-            assert!(saved().get(PENDING_MODE).is_none());
+            assert_eq!((&saved()["runtimeMode"], &saved()[PENDING_MODE], &saved()["settingsConfirmed"]), (&json!("full-access"), &json!("approval-required"), &json!(false)));
+            adapter.send_message(sent("m-2", carried)).await.unwrap();
+            assert_eq!(asked(dir.path()), ["allowAll", "turn", muse_approval_mode(Some(carried)), "turn"], "{case}");
+            assert_eq!((&saved()["runtimeMode"], saved().get(PENDING_MODE)), (&json!(carried), None));
             let _ = adapter.disconnect().await;
         }
     }
 
-    /// A mode Node left pending holds the thread's sends here too, until the user chooses one.
+    /// Nothing is taken as confirmed from a thread's record: not the mode Node left it in, one Node left pending, or none. The
+    /// next send asks for the mode it carries, once on each host.
     #[tokio::test]
-    async fn a_mode_node_left_pending_holds_the_threads_sends() {
-        for (pending, before) in [("approval-required", "full-access"), ("full-access", "approval-required")] {
+    async fn a_new_host_is_asked_for_the_mode_whatever_the_record_says() {
+        for (left, pending) in [(Some("approval-required"), None), (Some("approval-required"), Some("full-access")), (None, None)] {
             let (dir, earlier) = fake(json!({}));
-            let sent = |message: &str| SendMessageRequest { runtime_mode: Some(before.into()), ..send("t", message, dir.path()) };
-            earlier.send_message(sent("m-1")).await.unwrap();
+            earlier.send_message(send("t", "m-1", dir.path())).await.unwrap();
             earlier.disconnect().await.unwrap();
-            let record = json!({ "projectId": "project-1", "title": "T", "cwd": "/", "modelId": "fixture-model", "nativeModelId": "fixture-model", "createdAt": "2026-12-01T10:00:00.000Z",
-                "origins": [], "answeredRequestIds": [], "runtimeMode": before, "pendingRuntimeMode": pending, "settingsConfirmed": false, "museSessionId": earlier.shared.session_of("t") });
+            let mut record = json!({ "projectId": "project-1", "title": "T", "cwd": "/", "modelId": "fixture-model", "nativeModelId": "fixture-model", "createdAt": "2026-12-01T10:00:00.000Z",
+                "origins": [], "answeredRequestIds": [], "settingsConfirmed": true, "museSessionId": earlier.shared.session_of("t") });
+            for (field, mode) in [("runtimeMode", left), (PENDING_MODE, pending)] {
+                record.as_object_mut().unwrap().extend(mode.map(|mode| (field.to_string(), json!(mode))));
+            }
             std::fs::write(dir.path().join(MUSE_THREADS_FILE), json!({ "t": record }).to_string()).unwrap();
             let adapter = MuseAdapter::new(MuseAdapterConfig::fake(dir.path().to_path_buf(), FAKE_MUSE.into()));
-            assert_eq!(adapter.send_message(sent("m-2")).await.unwrap_err(), MUSE_MODE_NOT_SET);
-            assert!(frames(dir.path(), "turn/start").len() == 1 && frames(dir.path(), "session/setApprovalMode").is_empty());
-            adapter.configure_thread("t".into(), None, Some(before.into()), None).await.unwrap();
-            adapter.send_message(sent("m-3")).await.unwrap();
-            assert_eq!(adapter.shared.records.lock().unwrap()["t"].confirmed_mode(), Some(before));
+            for message in ["m-2", "m-3"] {
+                adapter.send_message(send("t", message, dir.path())).await.unwrap();
+                turn_over(dir.path(), &adapter).await;
+            }
+            assert_eq!(asked(dir.path()), ["promptUnmatched", "turn", "promptUnmatched", "turn", "turn"], "{left:?} {pending:?}");
+            let record = adapter.shared.records.lock().unwrap()["t"].clone();
+            assert_eq!((record.runtime_mode.as_deref(), record.extra.get(PENDING_MODE)), (Some("approval-required"), None));
             let _ = adapter.disconnect().await;
         }
     }
 
-    /// A settings change and a send that would each set a permission mode do so one after the other, whichever comes first, so
-    /// the session ends in the one the user chose last. A send that finds the mode changed is held.
+    /// No mode is set between a send's own and Muse's answer to its message, by a settings change or by another send, so its turn
+    /// starts and is known of in the mode it carries. A second send that carries another mode then finds that turn and stops.
     #[tokio::test]
-    async fn a_mode_changed_while_a_send_would_set_one_is_the_sessions() {
-        for send_first in [true, false] {
+    async fn no_other_mode_is_set_as_a_send_goes() {
+        let full = |message: &str, dir: &Path| SendMessageRequest { runtime_mode: Some("full-access".into()), ..send("t", message, dir) };
+        for other in ["change", "send"] {
             let (dir, adapter) = fake(json!({}));
             adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
-            adapter.shared.records.lock().unwrap().get_mut("t").unwrap().want_mode("full-access");
-            let host = adapter.thread_procs.lock().await["t"].clone();
-            let held = host.settings.lock().await;
-            let next = SendMessageRequest { runtime_mode: Some("full-access".into()), model_id: Some("another-model".into()), ..send("t", "m-2", dir.path()) };
-            let sending = adapter.send_message(next);
-            let changing = adapter.configure_thread("t".into(), None, Some("approval-required".into()), None);
-            // The last step a send takes before it waits for what this test holds.
-            let sent_model = async {
-                let deadline = Instant::now() + Duration::from_secs(10);
-                while adapter.shared.records.lock().unwrap()["t"].model_id.as_deref() != Some("another-model") && Instant::now() < deadline {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+            turn_over(dir.path(), &adapter).await;
+            script(dir.path(), json!({ "parkSetModel": "another-model" }));
+            let going = adapter.send_message(SendMessageRequest { model_id: Some("another-model".into()), ..send("t", "m-2", dir.path()) });
+            let during = async {
+                assert_eq!(frames_soon(dir.path(), "session/setModel", 1).await.len(), 1);
+                let released = async {
+                    tokio::task::yield_now().await;
+                    act(dir.path(), &adapter, "t", json!({ "type": "release-set-model" })).await;
+                };
+                if other == "change" {
+                    tokio::join!(adapter.configure_thread("t".into(), None, Some("full-access".into()), None), released).0.unwrap();
+                } else {
+                    let next = SendMessageRequest { model_id: Some("another-model".into()), ..full("m-3", dir.path()) };
+                    assert_eq!(tokio::join!(adapter.send_message(next), released).0.unwrap_err(), MUSE_TURN_MODE_UNKNOWN);
                 }
             };
-            // A join polls its futures in turn, so the change waits too once this has yielded.
-            let (sent, changed) = if send_first {
-                let after = async {
-                    sent_model.await;
-                    tokio::join!(changing, async {
-                        tokio::task::yield_now().await;
-                        drop(held);
-                    })
-                    .0
-                };
-                tokio::join!(sending, after)
-            } else {
-                let after = async {
-                    tokio::task::yield_now().await;
-                    tokio::join!(sending, async {
-                        sent_model.await;
-                        drop(held);
-                    })
-                    .0
-                };
-                let (changed, sent) = tokio::join!(changing, after);
-                (sent, changed)
-            };
-            assert_eq!(sent.err().as_deref(), (!send_first).then_some(MUSE_MODE_NOT_SET));
-            changed.unwrap();
-            let modes: Vec<Value> = frames(dir.path(), "session/setApprovalMode").iter().map(|set| set["params"]["mode"].clone()).collect();
-            assert_eq!(modes, if send_first { vec!["allowAll", "promptUnmatched"] } else { vec!["promptUnmatched"] });
-            let record = adapter.shared.records.lock().unwrap()["t"].clone();
-            assert_eq!((record.runtime_mode.as_deref(), record.pending_mode()), (Some("approval-required"), None));
+            tokio::join!(going, during).0.unwrap();
+            let before = ["promptUnmatched", "turn", "model", "turn"];
+            assert_eq!(asked(dir.path()), if other == "change" { [&before[..], &["allowAll"]].concat() } else { before.to_vec() }, "{other}");
             let _ = adapter.disconnect().await;
         }
     }
 
-    /// A mode changed while a send was opening the session holds the send, whether Muse took it, has yet to answer, or took it
-    /// and refused the model chosen with it, which leaves the thread showing the mode before. The next send then puts that back
-    /// before its turn.
+    /// What Muse asks while a send waits for its model is the user's to answer first, so no turn starts over its card. Nor does
+    /// one start once Muse has said meanwhile that its mode changed, and the next send asks for the thread's again.
     #[tokio::test]
-    async fn a_mode_changed_while_a_send_opens_holds_it() {
-        for (shown, change) in [("full-access", "taken"), ("approval-required", "asked"), ("approval-required", "model refused")] {
+    async fn a_send_stops_for_what_muse_said_while_it_set_the_model() {
+        for changed in [false, true] {
             let (dir, adapter) = fake(json!({}));
-            let sent = |message: &str, model: &str| SendMessageRequest { runtime_mode: Some(shown.into()), model_id: Some(model.into()), ..send("t", message, dir.path()) };
-            adapter.send_message(sent("m-1", "fixture-model")).await.unwrap();
-            act(dir.path(), &adapter, "t", json!({ "type": "complete", "text": "Reply" })).await;
-            // The send waits for the model it names, which Muse takes only once the mode has changed.
-            script(dir.path(), json!({ "parkSetModel": "another-model", "rejectSetModel": ["refused-model"] }));
-            let changing = async {
+            adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+            turn_over(dir.path(), &adapter).await;
+            script(dir.path(), json!({ "parkSetModel": "another-model" }));
+            let said = json!({ "jsonrpc": "2.0", "method": "session/approvalModeChanged", "params": { "sessionId": adapter.shared.session_of("t"), "mode": "allowAll" } });
+            let saying = async {
                 assert_eq!(frames_soon(dir.path(), "session/setModel", 1).await.len(), 1);
-                match change {
-                    "taken" => adapter.configure_thread("t".into(), None, Some("approval-required".into()), None).await.unwrap(),
-                    "asked" => adapter.shared.records.lock().unwrap().get_mut("t").unwrap().ask_mode("full-access"),
-                    _ => assert_eq!(adapter.configure_thread("t".into(), Some("refused-model".into()), Some("full-access".into()), None).await.unwrap_err(), "Refused by the fixture"),
-                }
+                act(dir.path(), &adapter, "t", if changed { json!({ "type": "line", "line": said.to_string() }) } else { json!({ "type": "permission", "text": "make deploy" }) }).await;
                 act(dir.path(), &adapter, "t", json!({ "type": "release-set-model" })).await;
             };
-            let (done, ()) = tokio::join!(adapter.send_message(sent("m-2", "another-model")), changing);
-            assert_eq!(done.unwrap_err(), MUSE_MODE_NOT_SET, "{change}");
-            assert_eq!((frames(dir.path(), "turn/start").len(), frames(dir.path(), "turn/steer").len()), (1, 0), "{change}");
-            if change == "model refused" {
-                adapter.send_message(sent("m-3", "another-model")).await.unwrap();
-                let modes: Vec<Value> = frames(dir.path(), "session/setApprovalMode").iter().map(|set| set["params"]["mode"].clone()).collect();
-                assert_eq!(modes, ["allowAll", "promptUnmatched"]);
+            let on = |model: &str| SendMessageRequest { model_id: Some(model.into()), ..send("t", "m-2", dir.path()) };
+            let (sent, ()) = tokio::join!(adapter.send_message(on("another-model")), saying);
+            assert_eq!(sent.unwrap_err(), if changed { MUSE_MODE_NOT_SET } else { MUSE_REQUESTS_OPEN });
+            if changed {
+                adapter.send_message(on("another-model")).await.unwrap();
+                assert_eq!(asked(dir.path()), ["promptUnmatched", "turn", "model", "promptUnmatched", "turn"]);
+            } else {
+                // With its card up from the start, the model is left alone too.
+                assert_eq!(adapter.send_message(on("fixture-model")).await.unwrap_err(), MUSE_REQUESTS_OPEN);
+                assert_eq!(asked(dir.path()), ["promptUnmatched", "turn", "model"]);
             }
             let _ = adapter.disconnect().await;
         }
-    }
-
-    /// The same for one changed while the send still waited for the thread's host.
-    #[tokio::test]
-    async fn a_mode_changed_before_a_sends_host_is_there_holds_it() {
-        let (dir, adapter) = fake(json!({}));
-        let sent = |message: &str| SendMessageRequest { runtime_mode: Some("full-access".into()), ..send("t", message, dir.path()) };
-        adapter.send_message(sent("m-1")).await.unwrap();
-        let held = adapter.thread_procs.lock().await;
-        let changing = async {
-            adapter.shared.records.lock().unwrap().get_mut("t").unwrap().runtime_mode = Some("approval-required".into());
-            drop(held);
-        };
-        let (done, ()) = tokio::join!(adapter.send_message(sent("m-2")), changing);
-        assert_eq!(done.unwrap_err(), MUSE_MODE_NOT_SET);
-        assert!(frames(dir.path(), "session/setApprovalMode").is_empty());
-        let _ = adapter.disconnect().await;
-    }
-
-    /// What Muse asks while a send waits for its model is the user's to answer first, so no turn starts over its card.
-    #[tokio::test]
-    async fn a_send_stops_for_what_muse_asked_while_it_set_the_model() {
-        let (dir, adapter) = fake(json!({}));
-        adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
-        act(dir.path(), &adapter, "t", json!({ "type": "complete", "text": "Reply" })).await;
-        script(dir.path(), json!({ "parkSetModel": "another-model" }));
-        let asking = async {
-            assert_eq!(frames_soon(dir.path(), "session/setModel", 1).await.len(), 1);
-            act(dir.path(), &adapter, "t", json!({ "type": "permission", "text": "make deploy" })).await;
-            act(dir.path(), &adapter, "t", json!({ "type": "release-set-model" })).await;
-        };
-        let on = |model: &str| SendMessageRequest { model_id: Some(model.into()), ..send("t", "m-2", dir.path()) };
-        let (sent, ()) = tokio::join!(adapter.send_message(on("another-model")), asking);
-        assert_eq!(sent.unwrap_err(), MUSE_REQUESTS_OPEN);
-        // With its card up from the start, the model is left alone too.
-        assert_eq!(adapter.send_message(on("fixture-model")).await.unwrap_err(), MUSE_REQUESTS_OPEN);
-        assert_eq!(frames(dir.path(), "session/setModel").len(), 1);
-        assert_eq!((frames(dir.path(), "turn/start").len(), frames(dir.path(), "turn/steer").len()), (1, 0));
-        let _ = adapter.disconnect().await;
     }
 
     /// Each of Sotto's modes is the mode Node asks Muse for, at a session's start and on a live one, and the fake, as real
@@ -4340,23 +4293,30 @@ mod tests {
         let _ = adapter.disconnect().await;
     }
 
-    /// Muse taking a mode for the session a move leaves says nothing of the copy.
+    /// A mode or a model the session took after Muse was asked for the fork is not the copy's, so the thread's record goes back to
+    /// the ones it had then. The change is made over again on the copy, and the next send asks for both.
     #[tokio::test]
-    async fn a_mode_taken_by_the_session_a_move_left_is_not_the_copys() {
-        let (dir, adapter) = fake(json!({}));
-        adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+    async fn what_a_session_took_once_it_was_forked_is_not_the_copys() {
+        let (dir, adapter, _events, before) = left_by_an_earlier_run(true).await;
+        script(dir.path(), json!({ "holdFork": true }));
+        adapter.send_message(SendMessageRequest { runtime_mode: Some("full-access".into()), ..send("t", "m-2", dir.path()) }).await.unwrap();
         let host = adapter.thread_procs.lock().await["t"].clone();
-        let session = adapter.shared.records.lock().unwrap()["t"].muse_session_id.clone();
-        let moved = async {
-            let mut records = adapter.shared.records.lock().unwrap();
-            let record = records.get_mut("t").unwrap();
-            record.muse_session_id = "copy".into();
-            record.extra.insert(PENDING_MODE.into(), json!("approval-required"));
+        let changed = async {
+            assert_eq!(frames_soon(dir.path(), "session/fork", 1).await.len(), 1);
+            adapter.set_mode(&host, "t", &before, "approval-required").await.unwrap();
+            adapter.set_model(&host, "t", &before, "another-model").await.unwrap();
+            act(dir.path(), &adapter, "t", json!({ "type": "release-fork" })).await;
         };
-        let (set, ()) = tokio::join!(adapter.set_mode(&host, "t", &session, "full-access"), moved);
-        set.unwrap();
+        tokio::join!(move_to_copy(Arc::clone(&host), None, MoveGate::begin(&adapter.shared, "t", &before), 10_000), changed);
         let record = adapter.shared.records.lock().unwrap()["t"].clone();
-        assert_eq!((record.runtime_mode.as_deref(), record.extra[PENDING_MODE].as_str()), (Some("approval-required"), Some("approval-required")));
+        assert_ne!(record.muse_session_id, before);
+        assert_eq!((record.runtime_mode.as_deref(), record.model_id.as_deref()), (Some("full-access"), Some("fixture-model")));
+        // One the old session is asked for now says nothing of the copy either.
+        adapter.shared.took("t", &before, |record| record.runtime_mode = None);
+        assert!(adapter.shared.records.lock().unwrap()["t"].runtime_mode.is_some());
+        let asked_before = asked(dir.path()).len();
+        adapter.send_message(SendMessageRequest { model_id: Some("another-model".into()), ..send("t", "m-3", dir.path()) }).await.unwrap();
+        assert_eq!(asked(dir.path())[asked_before..], ["promptUnmatched", "model", "turn"]);
         let _ = adapter.disconnect().await;
     }
 
@@ -4462,7 +4422,7 @@ mod tests {
         adapter.compact("t".into()).await.unwrap();
         adapter.configure_thread("t".into(), Some("another-model".into()), Some("auto".into()), None).await.unwrap();
         adapter.disconnect().await.unwrap();
-        // A new host resumes the session, and the send puts its model and mode back.
+        // Each host is asked for the mode its first turn carries, and this one's send puts the model back.
         adapter.send_message(send("t", "m-3", dir.path())).await.unwrap();
         let mut seen = HashSet::new();
         for (method, count) in [
@@ -4473,7 +4433,7 @@ mod tests {
             ("turn/interrupt", 1),
             ("session/compact", 1),
             ("session/setModel", 2),
-            ("session/setApprovalMode", 2),
+            ("session/setApprovalMode", 3),
             ("approval/decide", 1),
             ("userInput/answer", 1),
         ] {

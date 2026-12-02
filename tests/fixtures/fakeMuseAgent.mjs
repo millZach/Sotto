@@ -226,6 +226,8 @@ function check() {
   else if (action.type === 'release-set-model') { const answer = parkedSetModel; parkedSetModel = undefined; answer?.() }
   else if (action.type === 'release-fork') { const answer = parkedFork; parkedFork = undefined; answer?.() }
   else if (action.type === 'release-interrupt-end') { const end = parkedInterruptEnd; parkedInterruptEnd = undefined; end?.() }
+  // `line` writes any one line, as it is.
+  else if (action.type === 'line') process.stdout.write(action.line + '\n')
   else if (action.type === 'malformed') notify('item/delta', { sessionId: session.sessionId, itemId: 1 })
   else if (action.type === 'usage') {
     // How full the context is, then token counts that arrive after it.
@@ -342,8 +344,10 @@ createInterface({ input: process.stdin }).on('line', line => {
   const p = frame.params ?? {}; const script = read('script.json', {})
   const result = value => send({ id: frame.id, result: value })
   const fail = (kind, message, reason) => send({ id: frame.id, error: { code: -32602, message, data: { kind, ...(reason ? { reason } : {}) } } })
-  // `exitOn` ends this host on the method it names, before that is answered.
+  // `exitOn` ends this host on the method it names, before that is answered. `answers` gives a method the line it is answered
+  // with instead, as it is written but for `$id`, so it need not be one Muse would write.
   if (script.exitOn === frame.method) process.exit(0)
+  if (script.answers?.[frame.method]) { process.stdout.write(script.answers[frame.method].replace('$id', frame.id) + '\n'); return }
   if (Object.hasOwn(COMMAND_ID_REFUSED, frame.method) && !UUID_V7.test(p.commandId)) { fail('invalidParams', COMMAND_ID_REFUSED[frame.method]); return }
   if (frame.method === 'initialize') {
     granted = script.sessionMcp !== false && startup.sessionMcp !== false && (p.capabilities?.requestedCapabilities ?? []).includes('sessionMcp') ? ['sessionMcp'] : []
