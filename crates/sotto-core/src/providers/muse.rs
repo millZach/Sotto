@@ -399,7 +399,7 @@ struct MuseHost {
     /// Set once this host is stopped or has exited, so it is no longer its thread's. A thread's next host is only ever
     /// started after its last one has gone, so a host that has not gone is still its thread's.
     gone: Arc<AtomicBool>,
-    /// Set once this host exited by itself, before its thread's cards go, which is before it is marked `gone`.
+    /// Set once this host exited by itself, or said what ends it, before its thread's cards go, which is before it is marked `gone`.
     lost: Arc<AtomicBool>,
     mode: Arc<Mutex<HostMode>>,
     /// Muse has said something of a turn here. Until then what `active_turns` has for the thread can be left from a host before this
@@ -2025,7 +2025,10 @@ impl MuseAdapter {
         let answered = proc.request(method, params, self.config.request_timeout_ms).await;
         // Muse taking an answer to a question ends it, whatever it says.
         let ended = |ack: Value| if matches!(ask, MuseAsk::Question(_)) { Some(true) } else { approval_decided(&ack) };
-        let end = || shared.end_requests(|_, up| up.thread_id == thread_id && up.ask.key() == key);
+        let end = || {
+            shared.end_requests(|_, up| up.thread_id == thread_id && up.ask.key() == key);
+            Ok(())
+        };
         match answered.map(ended) {
             Ok(Some(false)) => {
                 // This answer settled one stage. The next is read if its update has not come, and is the user's to answer.
@@ -2038,8 +2041,8 @@ impl MuseAdapter {
             }
             // Its card gone, the approval ended or went on to a later stage, whose card stays.
             Ok(None) => if set_answer(CardAnswer::Unknown) { Err(MUSE_ANSWER_UNKNOWN.into()) } else { Ok(()) },
-            Ok(Some(true)) => Ok(end()),
-            Err(rejection) if rejection.is(APPROVAL_RESOLVED) || rejection.is(INPUT_SETTLED) => Ok(end()),
+            Ok(Some(true)) => end(),
+            Err(rejection) if rejection.is(APPROVAL_RESOLVED) || rejection.is(INPUT_SETTLED) => end(),
             Err(rejection) if rejection.is(APPROVAL_STALE) => {
                 set_answer(CardAnswer::Open);
                 let _ = proc.reread_requests(thread_id, session_id, self.config.request_timeout_ms).await;
