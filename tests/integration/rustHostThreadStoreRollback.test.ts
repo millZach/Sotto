@@ -24,7 +24,7 @@ const STORES: readonly { file: string; parse: (value: unknown) => unknown; store
   { ...codex, store: {
     [THREAD]: { ...base, codexThreadId: 'codex-thread-1', reasoningEffort: 'high', runtimeMode: 'full-access' } } },
   { ...muse, store: {
-    [THREAD]: { ...base, museSessionId: SESSION, settingsConfirmed: true, origins: [], answeredRequestIds: ['r-1'] },
+    [THREAD]: { ...base, museSessionId: SESSION, settingsConfirmed: false, runtimeMode: 'approval-required', pendingRuntimeMode: 'approval-required', origins: [], answeredRequestIds: ['r-1'] },
     [WAITING]: { ...base, title: 'Not started yet', settingsConfirmed: false, origins: [] } } },
   { ...opencode, store: {
     [THREAD]: { ...base, sessionId: 'ses_1', createToken: 'token-1', sessionConfirmed: true, runtimeMode: 'full-access', origins: [] },
