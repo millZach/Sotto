@@ -2484,10 +2484,11 @@ fn insert_policy(params: &mut Map<String, Value>, mode: &str) {
 }
 
 /// The mode a session Codex already has goes on in: the one its record names, or the thread's where that is narrower, and
-/// never a wider one. A record with none is one this host made while that meant Ask for approval, or one of Node's first.
+/// never a wider one. Either of them missing counts as Ask for approval.
 fn resumed_mode(record: &CodexThreadRecord, chosen: Option<&str>) -> String {
     let kept = record.runtime_mode.as_deref().unwrap_or(DEFAULT_RUNTIME_MODE);
-    chosen.filter(|mode| runtime_mode_rank(mode) < runtime_mode_rank(kept)).unwrap_or(kept).to_string()
+    let chosen = chosen.unwrap_or(DEFAULT_RUNTIME_MODE);
+    if runtime_mode_rank(chosen) < runtime_mode_rank(kept) { chosen } else { kept }.to_string()
 }
 
 fn codex_activity_id(native_thread_id: &str, key: &str) -> String {
@@ -3132,7 +3133,7 @@ mod tests {
 
         for (made_in, chosen, policy) in [
             (Some("full-access"), Some("full-access"), FULL),
-            (Some("full-access"), None, FULL),
+            (Some("full-access"), None, ASK),
             (Some("full-access"), Some("approval-required"), ASK),
             (Some("auto"), Some("auto-accept-edits"), EDITS),
             (Some("approval-required"), Some("full-access"), ASK),
