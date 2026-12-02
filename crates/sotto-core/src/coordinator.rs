@@ -477,6 +477,8 @@ const RECLAIM_STOPPED: &str = "The host stopped before it could remove this fold
 const BRANCH_RESTORED_NOTICE: &str = "Branch restored.";
 /// A send whose check of its folder stopped before it finished: this host's own failure, so nothing went and it may go again.
 const SEND_FOLDER_UNCHECKED: &str = "Sotto could not check this thread’s working folder, so nothing was sent and nothing in the folder changed. Send it again.";
+/// A provider adapter that panicked rather than answer, so nothing says whether the provider took the action.
+const ADAPTER_STOPPED: &str = "Sotto’s connection to this provider stopped before it answered, so this may or may not have gone through. Anything you wrote is kept. Check the thread before you try again.";
 /// A Git command for a thread with no folder to work in, in Node's words (`threadRepositoryFolder`).
 const NO_GIT_FOLDER: &str = "This thread has no working folder to read Git from.";
 /// A command for a thread the coordinator does not show, in Node's words (`thread` in `src/main/agents/control.ts`).
@@ -862,27 +864,33 @@ async fn run_thread_start_task(
     });
 }
 
-/// The worktree folders held, each with how many holds it has, as Node's `gitStatus.hold` counts them: a folder two
-/// commands hold at once stays held until the last of them lets it go.
-#[derive(Default)]
-struct FolderHolds(HashMap<String, usize>);
+/// Runs an adapter's call for a command as a task of its own, so a panic inside it is a failure the command ends with, which
+/// lets go of what it holds, rather than the end of the command's own task.
+async fn adapter_call<T: Send + 'static>(call: impl std::future::Future<Output = Result<T, String>> + Send + 'static) -> Result<T, String> {
+    tokio::spawn(call).await.unwrap_or_else(|_| Err(ADAPTER_STOPPED.into()))
+}
 
-impl FolderHolds {
-    fn hold(&mut self, folder: &str) {
-        *self.0.entry(folder.to_string()).or_default() += 1;
+/// The worktree folders or threads held, each with how many holds it has, as Node's `gitStatus.hold` and `busyThreads`
+/// count them: one that two commands hold at once stays held until the last of them lets it go.
+#[derive(Default)]
+struct Holds(HashMap<String, usize>);
+
+impl Holds {
+    fn hold(&mut self, key: &str) {
+        *self.0.entry(key.to_string()).or_default() += 1;
     }
 
-    fn release(&mut self, folder: &str) {
-        if let Some(holds) = self.0.get_mut(folder) {
+    fn release(&mut self, key: &str) {
+        if let Some(holds) = self.0.get_mut(key) {
             *holds -= 1;
             if *holds == 0 {
-                self.0.remove(folder);
+                self.0.remove(key);
             }
         }
     }
 
-    fn contains(&self, folder: &str) -> bool {
-        self.0.contains_key(folder)
+    fn contains(&self, key: &str) -> bool {
+        self.0.contains_key(key)
     }
 }
 
@@ -1064,6 +1072,7 @@ struct PendingCommand {
 }
 
 struct InFlightSend {
+    thread_id: String,
     message_id: String,
     command_id: String,
     text: String,
@@ -1334,6 +1343,7 @@ enum ActorMessage {
     },
     RecordStartHandover {
         thread_id: String,
+        command_id: String,
         sent: Value,
         full_text: String,
         reply: oneshot::Sender<()>,
@@ -2681,16 +2691,19 @@ struct CoordinatorActor {
     error: Option<String>,
     global_lane_busy: bool,
     global_queue: VecDeque<PendingCommand>,
-    busy_thread_ids: HashSet<String>,
+    /// The threads with commands of their own running, each with how many: one that did not wait on the thread's lane, as
+    /// Watcher's send and Stop, never ends the hold of the one that did.
+    busy_thread_ids: Holds,
     thread_queues: HashMap<String, VecDeque<PendingCommand>>,
-    in_flight_sends: HashMap<String, InFlightSend>,
+    /// The sends on their way, oldest first, each ended by its own command: Watcher's can go beside the composer's.
+    in_flight_sends: Vec<InFlightSend>,
     /// The threads a native fork is making, by their new ID, with the facts their record will carry: Node makes the
     /// record before it asks the provider for the copy, so the copy's launch is given the thread's tool servers. Each goes
     /// when its fork's outcome comes back.
     fork_facts_pending: HashMap<String, ThreadToolFacts>,
     /// The worktree folders being removed (ADR-0041): no Git status read starts in one, as Node's `gitStatus.hold` keeps
     /// one from starting.
-    held_worktree_folders: FolderHolds,
+    held_worktree_folders: Holds,
     /// The Git status reads running, by folder, and the removals waiting for a held folder's reads to finish.
     git_probes_running: HashMap<String, usize>,
     folder_idle_waiters: HashMap<String, Vec<FolderWaiter>>,
@@ -2909,11 +2922,11 @@ impl CoordinatorActor {
             error: None,
             global_lane_busy: false,
             global_queue: VecDeque::new(),
-            busy_thread_ids: HashSet::new(),
+            busy_thread_ids: Holds::default(),
             thread_queues: HashMap::new(),
-            in_flight_sends: HashMap::new(),
+            in_flight_sends: Vec::new(),
             fork_facts_pending: HashMap::new(),
-            held_worktree_folders: FolderHolds::default(),
+            held_worktree_folders: Holds::default(),
             git_probes_running: HashMap::new(),
             folder_idle_waiters: HashMap::new(),
             checkout_holds: HashMap::new(),
@@ -3225,9 +3238,9 @@ impl CoordinatorActor {
                     let _ = reply.send(text);
                 });
             }
-            ActorMessage::RecordStartHandover { thread_id, sent, full_text, reply } => {
+            ActorMessage::RecordStartHandover { thread_id, command_id, sent, full_text, reply } => {
                 self.mark_start_handover_sent(&thread_id, Some(sent));
-                if let Some(in_flight) = self.in_flight_sends.get_mut(&thread_id) {
+                if let Some(in_flight) = self.in_flight_sends.iter_mut().find(|send| send.command_id == command_id) {
                     in_flight.text = full_text;
                 }
                 let _ = reply.send(());
@@ -3600,7 +3613,7 @@ impl CoordinatorActor {
                 cmd.insert("text".into(), Value::String(text));
                 cmd.insert("draftId".into(), Value::String(draft_id.clone()));
                 let (inner_tx, inner_rx) = oneshot::channel();
-                self.busy_thread_ids.insert(thread_id.clone());
+                self.busy_thread_ids.hold(&thread_id);
                 self.spawn_cmd_manual_send(
                     Some(thread_id),
                     client,
@@ -3649,7 +3662,7 @@ impl CoordinatorActor {
                 cmd.insert("type".into(), Value::String("interrupt".into()));
                 cmd.insert("threadId".into(), Value::String(thread_id.clone()));
                 let (inner_tx, inner_rx) = oneshot::channel();
-                self.busy_thread_ids.insert(thread_id.clone());
+                self.busy_thread_ids.hold(&thread_id);
                 self.spawn_cmd_interrupt(Some(thread_id), client, &cmd, None, inner_tx);
                 tokio::spawn(async move {
                     let mapped = match inner_rx.await {
@@ -3990,11 +4003,7 @@ impl CoordinatorActor {
             } => {
                 let quiet = matches!(*outcome, AsyncCommandOutcome::StartThreadSession);
                 let res = self.commit_async_command(&client, *outcome);
-                if let Some(ref tid) = lane {
-                    self.busy_thread_ids.remove(tid);
-                } else {
-                    self.global_lane_busy = false;
-                }
+                self.release_lane(&lane);
                 if !quiet {
                     self.shell_dirty = true;
                 }
@@ -4188,6 +4197,10 @@ impl CoordinatorActor {
 
     fn drain_lane(&mut self, lane: Option<String>) {
         if let Some(tid) = lane {
+            // The last of the thread's running commands to end drains it.
+            if self.busy_thread_ids.contains(&tid) {
+                return;
+            }
             if let Some(queue) = self.thread_queues.get_mut(&tid) {
                 if let Some(next) = queue.pop_front() {
                     if queue.is_empty() {
@@ -4250,7 +4263,7 @@ impl CoordinatorActor {
 
         // Mark lane busy before async or sync dispatch.
         if let Some(ref tid) = lane {
-            self.busy_thread_ids.insert(tid.clone());
+            self.busy_thread_ids.hold(tid);
         } else {
             self.global_lane_busy = true;
         }
@@ -4423,11 +4436,7 @@ impl CoordinatorActor {
     fn refuse_git_command(&mut self, lane: Option<String>, client: &ClientContext, refused: ChangeRefused, reply: oneshot::Sender<Result<Value, CoordinatorError>>) {
         let hold = refused.checkout_hold();
         self.error = Some(refused.words);
-        if let Some(ref tid) = lane {
-            self.busy_thread_ids.remove(tid);
-        } else {
-            self.global_lane_busy = false;
-        }
+        self.release_lane(&lane);
         if self.track_marks() {
             self.save_workspace();
         }
@@ -4466,11 +4475,7 @@ impl CoordinatorActor {
         outcome: Result<Option<String>, CoordinatorError>,
         reply: oneshot::Sender<Result<Value, CoordinatorError>>,
     ) {
-        if let Some(ref tid) = lane {
-            self.busy_thread_ids.remove(tid);
-        } else {
-            self.global_lane_busy = false;
-        }
+        self.release_lane(&lane);
         self.answer_with_shell(client, outcome, reply);
         self.drain_lane(lane);
     }
@@ -4692,13 +4697,8 @@ impl CoordinatorActor {
         tokio::spawn(async move {
             let result = match adapter {
                 Some(a) if !a.is_held() => {
-                    a.configure_thread(
-                        tid.clone(),
-                        model_id.clone(),
-                        runtime_mode.clone(),
-                        reasoning_effort.clone(),
-                    )
-                    .await
+                    let (thread_id, model, mode, effort) = (tid.clone(), model_id.clone(), runtime_mode.clone(), reasoning_effort.clone());
+                    adapter_call(async move { a.configure_thread(thread_id, model, mode, effort).await }).await
                 }
                 _ => Ok(()),
             };
@@ -4873,18 +4873,16 @@ impl CoordinatorActor {
         let pending_start_handover = self
             .start_handover_due(&thread, &message_id, is_wake_up)
             .then(|| self.start_handover_context(&tid));
-        self.in_flight_sends.insert(
-            tid.clone(),
-            InFlightSend {
-                message_id: message_id.clone(),
-                command_id: command_id.clone(),
-                text: text.clone(),
-                attachments: attachments.clone(),
-                created_at: now_iso(),
-                flushed: false,
-                turn_already_completed: None,
-            },
-        );
+        self.in_flight_sends.push(InFlightSend {
+            thread_id: tid.clone(),
+            message_id: message_id.clone(),
+            command_id: command_id.clone(),
+            text: text.clone(),
+            attachments: attachments.clone(),
+            created_at: now_iso(),
+            flushed: false,
+            turn_already_completed: None,
+        });
 
         tokio::spawn(async move {
             let started = Instant::now();
@@ -4906,6 +4904,7 @@ impl CoordinatorActor {
                         let (ack_tx, ack_rx) = oneshot::channel();
                         let _ = self_tx.send(ActorMessage::RecordStartHandover {
                             thread_id: tid.clone(),
+                            command_id: command_id.clone(),
                             sent: sent_proof,
                             full_text: text.clone(),
                             reply: ack_tx,
@@ -5018,26 +5017,25 @@ impl CoordinatorActor {
 
             let owlet_instructions = crate::owlets::AgentOwlet::from_thread_extra(&thread.extra)
                 .map(|o| crate::owlets::owlet_instructions(&o));
-            let result = adapter
-                .send_message(SendMessageRequest {
-                    thread_id: tid.clone(),
-                    record_seed: ThreadRecordSeed {
-                        project_id: thread.project_id.clone(),
-                        title: thread.title.clone(),
-                        created_at: thread.created_at.clone(),
-                    },
-                    message_id,
-                    cwd,
-                    model_id: model_opt,
-                    reasoning_effort: thread.reasoning_effort.clone(),
-                    runtime_mode: thread.runtime_mode.clone(),
-                    text: text.clone(),
-                    command_id: command_id.clone(),
-                    draft_id: draft_id.clone(),
-                    attachments: attachments.clone(),
-                    owlet_instructions,
-                })
-                .await;
+            let request = SendMessageRequest {
+                thread_id: tid.clone(),
+                record_seed: ThreadRecordSeed {
+                    project_id: thread.project_id.clone(),
+                    title: thread.title.clone(),
+                    created_at: thread.created_at.clone(),
+                },
+                message_id,
+                cwd,
+                model_id: model_opt,
+                reasoning_effort: thread.reasoning_effort.clone(),
+                runtime_mode: thread.runtime_mode.clone(),
+                text: text.clone(),
+                command_id: command_id.clone(),
+                draft_id: draft_id.clone(),
+                attachments: attachments.clone(),
+                owlet_instructions,
+            };
+            let result = adapter_call(async move { adapter.send_message(request).await }).await;
 
             let _ = self_tx.send(ActorMessage::AsyncCommandDone {
                 lane,
@@ -5127,17 +5125,16 @@ impl CoordinatorActor {
         let self_tx = self.self_tx.clone();
         let answer_client = client.clone();
         tokio::spawn(async move {
-            let result = adapter
-                .answer_request(AnswerRequestInput {
-                    thread_id: tid.clone(),
-                    request_id: request_id.clone(),
-                    answer,
-                    approved,
-                    permission_choice: permission_choice.clone(),
-                    question_answers,
-                    skipped,
-                })
-                .await;
+            let input = AnswerRequestInput {
+                thread_id: tid.clone(),
+                request_id: request_id.clone(),
+                answer,
+                approved,
+                permission_choice: permission_choice.clone(),
+                question_answers,
+                skipped,
+            };
+            let result = adapter_call(async move { adapter.answer_request(input).await }).await;
             let _ = self_tx.send(ActorMessage::AsyncCommandDone {
                 lane,
                 client: answer_client.clone(),
@@ -5185,7 +5182,10 @@ impl CoordinatorActor {
         let self_tx = self.self_tx.clone();
         tokio::spawn(async move {
             let result = match adapter {
-                Some(a) => a.interrupt(tid.clone()).await,
+                Some(a) => {
+                    let thread_id = tid.clone();
+                    adapter_call(async move { a.interrupt(thread_id).await }).await
+                }
                 None => Ok(()),
             };
             let _ = self_tx.send(ActorMessage::AsyncCommandDone {
@@ -5225,7 +5225,7 @@ impl CoordinatorActor {
         let self_tx = self.self_tx.clone();
         tokio::spawn(async move {
             let result = match adapter {
-                Some(a) => a.compact(tid).await,
+                Some(a) => adapter_call(async move { a.compact(tid).await }).await,
                 None => Ok(()),
             };
             let _ = self_tx.send(ActorMessage::AsyncCommandDone {
@@ -5380,7 +5380,7 @@ impl CoordinatorActor {
                 start_handover_sent,
                 result,
             } => {
-                let in_flight = self.in_flight_sends.remove(&thread_id);
+                let in_flight = self.end_in_flight_send(&command_id);
                 if let Some(folder) = held_folder {
                     self.held_worktree_folders.release(&folder);
                 }
@@ -5940,7 +5940,7 @@ impl CoordinatorActor {
                 if let Some(folder) = held_folder {
                     self.held_worktree_folders.release(&folder);
                 }
-                self.in_flight_sends.remove(&thread_id);
+                self.end_in_flight_send(&command_id);
                 if drop_start_handover {
                     self.drop_start_handover(&thread_id);
                 } else if start_handover_sent {
@@ -6872,7 +6872,7 @@ impl CoordinatorActor {
         };
         self.followups.holds_prompts(thread_id)
             || self.deliveries.iter().any(|d| d.thread_id == thread_id && matches!(d.status.as_str(), "uncertain" | "queued" | "submitting"))
-            || self.in_flight_sends.contains_key(thread_id)
+            || self.send_in_flight(thread_id)
             || node_list("outbox").iter().any(named)
             || node_list("deliveries").iter().any(|item| named(item) && node_delivery_pending(item))
     }
@@ -6948,9 +6948,20 @@ impl CoordinatorActor {
         });
     }
 
+    /// Whether a send to this thread is on its way to the provider.
+    fn send_in_flight(&self, thread_id: &str) -> bool {
+        self.in_flight_sends.iter().any(|send| send.thread_id == thread_id)
+    }
+
+    fn end_in_flight_send(&mut self, command_id: &str) -> Option<InFlightSend> {
+        let at = self.in_flight_sends.iter().position(|send| send.command_id == command_id)?;
+        Some(self.in_flight_sends.remove(at))
+    }
+
+    /// Ends a command's own hold on its lane; another command's on the same thread stays.
     fn release_lane(&mut self, lane: &Option<String>) {
         if let Some(tid) = lane {
-            self.busy_thread_ids.remove(tid);
+            self.busy_thread_ids.release(tid);
         } else {
             self.global_lane_busy = false;
         }
@@ -7047,7 +7058,7 @@ impl CoordinatorActor {
             self.notice = RECLAIMED_NOTICE.into();
             return self.finish_sync_command(lane, &client, Ok(()), reply);
         }
-        if thread.status == "running" || !thread.requests.is_empty() || self.in_flight_sends.contains_key(&thread_id) {
+        if thread.status == "running" || !thread.requests.is_empty() || self.send_in_flight(&thread_id) {
             let words = "This thread is still working. Wait for it to finish and answer its requests before removing its folder.";
             return self.refuse_sync_command(lane, &client, words.into(), reply);
         }
@@ -8703,7 +8714,7 @@ impl CoordinatorActor {
         if let Some((reading, read)) = self.checkout_reads.iter().find(|(_, read)| read.key == key) {
             return Err(CheckoutHolder::Preparation(read.title.clone()).refused(Some(reading)));
         }
-        if let Some(sending) = threads.iter().find(|id| self.in_flight_sends.contains_key(id.as_str())) {
+        if let Some(sending) = threads.iter().find(|id| self.send_in_flight(id.as_str())) {
             return Err(CheckoutHolder::Send(title(sending)).refused(Some(sending)));
         }
         for id in &threads {
@@ -8745,7 +8756,7 @@ impl CoordinatorActor {
         if let Some((reading, read)) = self.checkout_reads.iter().find(|(_, read)| read.key == key) {
             return Err(CheckoutHolder::Preparation(read.title.clone()).refused(Some(reading)));
         }
-        if let Some(sending) = threads.iter().find(|id| self.in_flight_sends.contains_key(id.as_str())) {
+        if let Some(sending) = threads.iter().find(|id| self.send_in_flight(id.as_str())) {
             return Err(CheckoutHolder::Send(title(sending)).refused(Some(sending)));
         }
         for id in &threads {
@@ -11195,7 +11206,7 @@ impl CoordinatorActor {
                 reply,
             );
         }
-        if self.threads[thread_idx].status == "running" || self.in_flight_sends.contains_key(&thread_id) {
+        if self.threads[thread_idx].status == "running" || self.send_in_flight(&thread_id) {
             return finish_refusal(
                 self,
                 lane,
@@ -11418,7 +11429,7 @@ impl CoordinatorActor {
         if is_closed(thread) || SettledIn::new(&self.projects).settled(thread) {
             return Err("Restore this thread and project before steering.".into());
         }
-        if self.in_flight_sends.contains_key(thread_id) {
+        if self.send_in_flight(thread_id) {
             return Err("Wait for the pending delivery before steering this message.".into());
         }
         self.followups.claim_to_steer(item_id, &watcher_thread_ids(&self.threads)).map(Some)
@@ -11449,7 +11460,7 @@ impl CoordinatorActor {
             let asks = !thread.requests.is_empty();
             let queues = asks
                 || kind == PromptKind::Send
-                    && (thread.status == "running" || self.in_flight_sends.contains_key(&thread_id) || self.followups.holds_prompts(&thread_id));
+                    && (thread.status == "running" || self.send_in_flight(&thread_id) || self.followups.holds_prompts(&thread_id));
             if queues {
                 let mut queued = command.clone();
                 queued.insert("type".into(), json!("queue-followup"));
@@ -11674,7 +11685,7 @@ impl CoordinatorActor {
         }
         for thread_id in thread_ids {
             if self.busy_thread_ids.contains(&thread_id)
-                || self.in_flight_sends.contains_key(&thread_id)
+                || self.send_in_flight(&thread_id)
                 || self.move_fences.contains_key(&thread_id)
             {
                 continue;
@@ -11714,6 +11725,7 @@ impl CoordinatorActor {
             let head_id = head.id.clone();
             if let Ok(item) = self.followups.claim(&head_id, |i| i.wake_up == Some(true), &watchers) {
                 self.shell_dirty = true;
+                self.busy_thread_ids.hold(&thread_id);
                 self.send_followup(item, None);
             }
         }
@@ -11721,7 +11733,7 @@ impl CoordinatorActor {
     }
 
     /// Sends a follow-up the queue took, as the client that queued it, and settles it once the send is answered. A
-    /// steered one carries its command's reply, answered once it is settled.
+    /// steered one carries its command's reply, answered once it is settled. The caller holds the thread for the send.
     fn send_followup(&mut self, item: QueuedFollowup, answer: Option<FollowupAnswer>) {
         if let Some(answer) = answer {
             self.followup_answers.insert(item.id.clone(), answer);
@@ -11748,7 +11760,6 @@ impl CoordinatorActor {
             let _ = self_tx.send(ActorMessage::FollowupSent { item_id, draft_id, outcome });
         });
         let is_wake_up = item.wake_up == Some(true);
-        self.busy_thread_ids.insert(item.thread_id.clone());
         self.spawn_cmd_manual_send(Some(item.thread_id), client, &command, message_id, is_wake_up, reply);
     }
 
@@ -12062,7 +12073,7 @@ impl CoordinatorActor {
                 status,
             } => {
                 self.flush_in_flight_user_message(&thread_id);
-                if let Some(in_flight) = self.in_flight_sends.get_mut(&thread_id) {
+                if let Some(in_flight) = self.in_flight_sends.iter_mut().find(|send| send.thread_id == thread_id) {
                     in_flight.turn_already_completed = Some(status.clone());
                 }
                 self.finish_turn(&thread_id, &status);
@@ -12116,7 +12127,7 @@ impl CoordinatorActor {
 
     fn flush_in_flight_user_message(&mut self, thread_id: &str) -> Option<String> {
         let (user_message, attachments) = {
-            let in_flight = self.in_flight_sends.get_mut(thread_id)?;
+            let in_flight = self.in_flight_sends.iter_mut().find(|send| send.thread_id == thread_id)?;
             if in_flight.flushed {
                 return Some(in_flight.message_id.clone());
             }
@@ -12391,7 +12402,7 @@ impl CoordinatorActor {
             .filter(|v| !v.is_empty())
             .unwrap_or(HOST_VERSION);
 
-        let busy_ids: Vec<&String> = self.busy_thread_ids.iter().collect();
+        let busy_ids: Vec<&String> = self.busy_thread_ids.0.keys().collect();
         let owlets_root = crate::owlets::owlets_root(&self.data_directory);
         let owlet_projects: HashSet<String> = self
             .threads
@@ -15825,6 +15836,187 @@ mod tests {
         let (sent, ()) = tokio::join!(send, snooze);
         sent.unwrap();
         coord.shutdown().await;
+    }
+
+    /// What a test has a held call end with.
+    enum Go {
+        Through,
+        Refused,
+        Panic,
+    }
+
+    /// Hands a test each send and settings change as it reaches the provider, held until the test says how it ends.
+    struct HeldAdapter {
+        inner: MockProviderAdapter,
+        calls: mpsc::UnboundedSender<(String, oneshot::Sender<Go>)>,
+    }
+
+    impl HeldAdapter {
+        /// Waits until the test says how this call ends.
+        async fn held(&self, what: String) -> Result<(), String> {
+            let (go, told) = oneshot::channel();
+            self.calls.send((what, go)).unwrap();
+            match told.await.unwrap_or(Go::Through) {
+                Go::Through => Ok(()),
+                Go::Refused => Err("The provider said no.".into()),
+                Go::Panic => panic!("a scripted adapter panic"),
+            }
+        }
+    }
+
+    impl ProviderAdapter for HeldAdapter {
+        fn id(&self) -> &str { self.inner.id() }
+        fn name(&self) -> &str { self.inner.name() }
+        fn status(&self) -> AgentProviderStatus { self.inner.status() }
+        fn models(&self) -> Vec<AgentModel> { self.inner.models() }
+        fn connect(&self, tx: mpsc::UnboundedSender<ProviderEvent>) -> BoxFuture<'_, Result<(), String>> { self.inner.connect(tx) }
+        fn disconnect(&self) -> BoxFuture<'_, Result<(), String>> { self.inner.disconnect() }
+        fn create_thread(&self, thread_id: String, cwd: String, model_id: Option<String>, runtime_mode: Option<String>, reasoning_effort: Option<String>) -> BoxFuture<'_, Result<(), String>> {
+            self.inner.create_thread(thread_id, cwd, model_id, runtime_mode, reasoning_effort)
+        }
+        fn send_message(&self, req: SendMessageRequest) -> BoxFuture<'_, Result<SendMessageAck, String>> {
+            Box::pin(async move {
+                self.held(format!("send {} in {}", req.text, req.runtime_mode.as_deref().unwrap_or("none"))).await?;
+                self.inner.send_message(req).await
+            })
+        }
+        fn configure_thread(&self, _thread_id: String, _model_id: Option<String>, runtime_mode: Option<String>, reasoning_effort: Option<String>) -> BoxFuture<'_, Result<(), String>> {
+            Box::pin(self.held(format!("set {}", runtime_mode.or(reasoning_effort).unwrap_or_default())))
+        }
+        fn answer_request(&self, input: AnswerRequestInput) -> BoxFuture<'_, Result<(), String>> { self.inner.answer_request(input) }
+        fn interrupt(&self, thread_id: String) -> BoxFuture<'_, Result<(), String>> { self.inner.interrupt(thread_id) }
+        fn compact(&self, thread_id: String) -> BoxFuture<'_, Result<(), String>> { self.inner.compact(thread_id) }
+    }
+
+    /// A host whose one thread, in full access, is on a `HeldAdapter`.
+    struct HeldHost {
+        coord: CoordinatorHandle,
+        calls: mpsc::UnboundedReceiver<(String, oneshot::Sender<Go>)>,
+        client: ClientContext,
+    }
+
+    impl HeldHost {
+        const THREAD: &'static str = "00000000-0000-4000-8000-00000000000c";
+
+        async fn start(dir: &Path) -> Self {
+            let project_dir = dir.join("project");
+            std::fs::create_dir_all(&project_dir).unwrap();
+            let (tx, calls) = mpsc::unbounded_channel();
+            let adapter = Arc::new(HeldAdapter { inner: MockProviderAdapter::new("codex"), calls: tx });
+            let providers: BTreeMap<String, Arc<dyn ProviderAdapter>> = [("codex".to_string(), adapter as Arc<dyn ProviderAdapter>)].into();
+            let coord = CoordinatorHandle::spawn(dir.to_path_buf(), "00000000-0000-4000-8000-000000000001".into(), false, providers).unwrap();
+            let host = Self { coord, calls, client: ClientContext { client_id: "c1".into(), user: "Test Desktop".into(), may_answer: true } };
+            let shell = host.run(json!({ "type": "create-project", "provider": "codex", "title": "Held", "path": project_dir.to_string_lossy(), "useExisting": true })).await.unwrap();
+            host.run(json!({ "type": "create-thread", "threadId": Self::THREAD, "projectId": shell["host"]["projects"][0]["id"], "title": "Held",
+                "modelId": "native:codex:model:fixture-model", "workingCopy": "shared", "runtimeMode": "full-access" })).await.unwrap();
+            host
+        }
+
+        /// Gives the host a command now, in this order with the others, and answers its reply.
+        fn start_command(&self, command: Value) -> impl std::future::Future<Output = Result<Value, CoordinatorError>> {
+            let answered = self.coord.enqueue_command_with_context(self.client.clone(), command.as_object().unwrap().clone(), None, None, Some(Self::THREAD.into())).unwrap();
+            async move { tokio::time::timeout(Duration::from_secs(10), answered).await.expect("the command was answered").expect("the host kept the command's reply") }
+        }
+
+        async fn run(&self, command: Value) -> Result<Value, CoordinatorError> {
+            self.start_command(command).await
+        }
+
+        fn set(&self, key: &str, value: &str) -> impl std::future::Future<Output = Result<Value, CoordinatorError>> {
+            self.start_command(json!({ "type": "configure-thread", "threadId": Self::THREAD, key: value }))
+        }
+
+        /// The composer's Send, which goes on the global lane.
+        fn send(&self, text: &str) -> impl std::future::Future<Output = Result<Value, CoordinatorError>> {
+            self.start_command(json!({ "type": "send", "draft": { "threadId": Self::THREAD, "draftId": Uuid::new_v4().to_string(), "text": text } }))
+        }
+
+        /// Watcher's send that goes now, which waits on no lane.
+        fn watcher_now(&self, text: &str) -> tokio::task::JoinHandle<Result<(String, Option<String>), CoordinatorError>> {
+            let (coord, client, text) = (self.coord.clone(), self.client.clone(), text.to_string());
+            tokio::spawn(async move {
+                coord.watcher_send_message(Self::THREAD.into(), text, Uuid::new_v4().to_string(), Uuid::new_v4().to_string(), "now".into(), client).await
+            })
+        }
+
+        /// The next send or settings change to reach the provider, and how to end it.
+        async fn reached(&mut self, what: &str) -> oneshot::Sender<Go> {
+            let (reached, go) = tokio::time::timeout(Duration::from_secs(10), self.calls.recv()).await.unwrap_or_else(|_| panic!("“{what}” never reached the provider")).unwrap();
+            assert_eq!(reached, what);
+            go
+        }
+
+        async fn shell(&self) -> Value {
+            self.coord.shell(true).await.unwrap()
+        }
+    }
+
+    /// Watcher's send goes beside the thread's lane. Its end, here a refusal, lets go of its own hold alone: what waits in
+    /// the lane and in the queue goes on waiting for the settings change that holds the thread.
+    #[tokio::test]
+    async fn a_send_beside_a_thread_lane_never_ends_the_lanes_own_hold() {
+        let dir = tempdir().unwrap();
+        let mut host = HeldHost::start(dir.path()).await;
+        let setting = host.set("reasoningEffort", "high");
+        let set = host.reached("set high").await;
+        let beside = host.watcher_now("Beside");
+        let sent = host.reached("send Beside in full-access").await;
+        let renaming = host.start_command(json!({ "type": "rename-thread", "threadId": HeldHost::THREAD, "title": "Renamed" }));
+        host.run(json!({ "type": "queue-followup", "threadId": HeldHost::THREAD, "draftId": Uuid::new_v4().to_string(), "text": "Next" })).await.unwrap();
+
+        let _ = sent.send(Go::Refused);
+        assert!(beside.await.unwrap().is_err());
+        let shell = host.shell().await;
+        assert_eq!((&shell["host"]["threads"][0]["title"], &shell["followups"][0]["status"]), (&json!("Held"), &json!("queued")));
+        assert_eq!(shell["busyThreadIds"], json!([HeldHost::THREAD]));
+
+        let _ = set.send(Go::Through);
+        setting.await.unwrap();
+        assert_eq!(renaming.await.unwrap()["host"]["threads"][0]["title"], "Renamed");
+        let _ = host.reached("send Next in full-access").await.send(Go::Through);
+        host.coord.shutdown().await;
+    }
+
+    /// Two sends on their way to one thread are two: Watcher's end leaves the composer's on its way, which still holds back
+    /// the next prompt and is the one the thread's history gets.
+    #[tokio::test]
+    async fn each_send_on_its_way_ends_on_its_own() {
+        let dir = tempdir().unwrap();
+        let mut host = HeldHost::start(dir.path()).await;
+        let sending = host.send("Composed");
+        let composed = host.reached("send Composed in full-access").await;
+        let beside = host.watcher_now("Beside");
+        let sent = host.reached("send Beside in full-access").await;
+        let _ = sent.send(Go::Refused);
+        assert!(beside.await.unwrap().is_err());
+
+        let shell = host.run(json!({ "type": "manual-send", "threadId": HeldHost::THREAD, "text": "Third" })).await.unwrap();
+        assert_eq!(shell["followups"][0]["text"], "Third", "the composer's send is still on its way");
+        let _ = composed.send(Go::Through);
+        assert_eq!(sending.await.unwrap()["error"], Value::Null);
+        let detail = host.coord.detail(HeldHost::THREAD.into()).await.unwrap().unwrap();
+        assert_eq!(detail.messages.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["Composed"]);
+        host.coord.shutdown().await;
+    }
+
+    /// An adapter that panics ends its command with words that say so, and lets go of the thread: the next command goes.
+    #[tokio::test]
+    async fn an_adapter_that_panics_lets_go_of_its_thread() {
+        let dir = tempdir().unwrap();
+        let mut host = HeldHost::start(dir.path()).await;
+        let setting = host.set("reasoningEffort", "high");
+        let _ = host.reached("set high").await.send(Go::Panic);
+        assert_eq!(setting.await.unwrap()["error"], ADAPTER_STOPPED);
+
+        let sending = host.start_command(json!({ "type": "manual-send", "threadId": HeldHost::THREAD, "text": "Hello" }));
+        let _ = host.reached("send Hello in full-access").await.send(Go::Panic);
+        assert_eq!(sending.await.unwrap_err().message, ADAPTER_STOPPED);
+
+        let setting = host.set("reasoningEffort", "high");
+        let _ = host.reached("set high").await.send(Go::Through);
+        assert_eq!(setting.await.unwrap()["error"], Value::Null);
+        assert_eq!(host.shell().await["busyThreadIds"], json!([]));
+        host.coord.shutdown().await;
     }
 
     /// A snooze whose time has come ends without a command, and every client is told.
