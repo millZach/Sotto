@@ -79,10 +79,20 @@ pub(crate) struct MuseThreadRecord {
     model_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     runtime_mode: Option<String>,
+    /// Muse made a compaction in this session's history, as a host of this run or an earlier one saw it, so a turn Muse
+    /// 1.4.12 fails for the session's servers can be told from any other (`tools_lost_to_compaction`). Node finds that in
+    /// the history it reads; this host keeps the history out of its resumes. Only this host writes it: Node's record
+    /// schema is a plain `z.object`, which drops a key it does not know rather than refusing the record (ADR-0214).
+    #[serde(default, skip_serializing_if = "is_false")]
+    history_compacted: bool,
     /// Every field Node's record has that this one does not model, kept as they were so a rollback to Node finds its
     /// record whole (ADR-0214).
     #[serde(default, flatten)]
     extra: Map<String, Value>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// The thread's permission mode as Node's `muse-threads.json` records it (ADR-0214). Node's store has three; any other
@@ -184,9 +194,6 @@ struct MspSessionTools {
     admitting: Mutex<HashSet<String>>,
     /// This host resumed the session with Sotto's servers rather than starting it (Node's `resumedWithTools`).
     resumed_with_tools: AtomicBool,
-    /// The session's history on this host holds a compaction: in what its resume with the servers served, or one Muse
-    /// made since (Node looks in the thread's fold).
-    compacted: AtomicBool,
 }
 
 /// One stage of one approval, as `admitting` keys it: Muse asks again under the same approval for each later stage, and
@@ -381,7 +388,7 @@ impl MspProcess {
                         }
                     } else if method == "item/completed" {
                         if params.get("item").and_then(|item| item.get("kind")).and_then(Value::as_str) == Some("compaction") {
-                            reader_tools.compacted.store(true, Ordering::SeqCst);
+                            reader_shared.note_compaction(&params);
                         }
                     } else if method == "turn/completed" {
                         if let (Some((thread_id, from)), Some(host)) = (reader_shared.tools_lost_to_compaction(&params, &reader_tools), reader_host.upgrade()) {
@@ -613,6 +620,17 @@ impl MuseSharedState {
         }
     }
 
+    /// Saves that Muse compacted the session a notification names, the first time it does.
+    fn note_compaction(&self, params: &Value) {
+        let Some(thread_id) = params.get("sessionId").and_then(Value::as_str).and_then(|session_id| self.resolve_sotto(session_id)) else {
+            return;
+        };
+        let noted = self.records.lock().unwrap().get_mut(&thread_id).is_some_and(|record| !std::mem::replace(&mut record.history_compacted, true));
+        if noted {
+            self.save_records();
+        }
+    }
+
     /// Node's `toolsLostToCompaction`: Muse 1.4.12 fails every turn of a compacted session whose runtime a new host built
     /// with Sotto's servers, and nothing on that session clears it. Only that failure, on a host that resumed the session
     /// with them and whose history holds a compaction, moves the thread, once per session in a run. Names the thread and
@@ -625,11 +643,14 @@ impl MuseSharedState {
         if error.get("kind").and_then(Value::as_str) != Some("configError") || !error.get("message").and_then(Value::as_str).is_some_and(|message| message.contains(MUSE_TOOL_AUDIT_FAILED)) {
             return None;
         }
-        if !tools.resumed_with_tools.load(Ordering::SeqCst) || !tools.compacted.load(Ordering::SeqCst) {
+        if !tools.resumed_with_tools.load(Ordering::SeqCst) {
             return None;
         }
         let session_id = params.get("sessionId").and_then(Value::as_str)?;
         let thread_id = self.resolve_sotto(session_id)?;
+        if !self.records.lock().unwrap().get(&thread_id).is_some_and(|record| record.history_compacted) {
+            return None;
+        }
         if self.copied.lock().unwrap().contains(session_id) {
             return None;
         }
@@ -1548,6 +1569,7 @@ impl ProviderAdapter for MuseAdapter {
                             cwd: req.cwd.clone(),
                             model_id: Some(raw_model.clone()),
                             runtime_mode: muse_node_runtime_mode(req.runtime_mode.as_deref()),
+                            history_compacted: false,
                             extra: Map::new(),
                         },
                         fields,
@@ -1566,22 +1588,17 @@ impl ProviderAdapter for MuseAdapter {
                     // that already built its runtime goes straight to its turn.
                     let opened = proc.tools.built.lock().unwrap().is_some();
                     if !opened {
-                        // A resume that gives the servers reads the history as well, so a turn Muse 1.4.12 fails for a
-                        // compacted session's servers can be told from any other (`tools_lost_to_compaction`).
                         let carried = tools.config.is_some();
                         let mut params = json!({
                             "sessionId": rec.muse_session_id,
-                            "excludeItems": !carried,
+                            "excludeItems": true,
                         });
                         tools.carry_in(&mut params);
                         // A refused resume fails the send with Muse's own words, as Node's open throws, rather than a turn
                         // that cannot start. Only one that went through built the runtime, so the next send asks again.
-                        let resumed = proc.call("session/resume", params, self.config.request_timeout_ms).await?;
+                        proc.call("session/resume", params, self.config.request_timeout_ms).await?;
                         if carried {
                             proc.tools.resumed_with_tools.store(true, Ordering::SeqCst);
-                            if muse_history_items(&resumed).is_some_and(|items| items.iter().any(|item| item.get("kind").and_then(Value::as_str) == Some("compaction"))) {
-                                proc.tools.compacted.store(true, Ordering::SeqCst);
-                            }
                         }
                         *proc.tools.built.lock().unwrap() = Some(tools.names);
                     }
@@ -2367,6 +2384,8 @@ mod tests {
         assert!(!events_until(events, |event| matches!(event, ProviderEvent::TurnCompleted { .. })).await.is_empty());
         adapter.compact("t".into()).await.unwrap();
         adapter.disconnect().await.unwrap();
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(MUSE_THREADS_FILE)).unwrap()).unwrap();
+        assert_eq!(saved["t"]["historyCompacted"], json!(true), "the compaction is saved for the next run's hosts");
         adapter.shared.records.lock().unwrap()["t"].muse_session_id.clone()
     }
 
@@ -2401,9 +2420,11 @@ mod tests {
         assert!(record.extra["forkedMessages"].as_array().is_some_and(|ids| !ids.is_empty()), "Node keeps the copy's rebuilt messages out of its log");
         let saved: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join(MUSE_THREADS_FILE)).unwrap()).unwrap();
         assert_eq!(saved["t"]["museSessionId"], json!(record.muse_session_id), "saved");
-        let resume = frames(dir.path(), "session/resume").pop().unwrap();
+        let resumes = frames(dir.path(), "session/resume");
+        assert!(resumes.iter().all(|resume| resume["params"]["excludeItems"] == json!(true)), "no resume reads the history");
+        let resume = resumes.last().unwrap();
         assert_eq!(resume["params"]["sessionId"], json!(record.muse_session_id));
-        assert!(servers(&resume).is_some(), "a new host opens the copy with the thread's servers");
+        assert!(servers(resume).is_some(), "a new host opens the copy with the thread's servers");
         act(dir.path(), &adapter, "t", json!({ "type": "complete", "text": "Second reply" })).await;
         let seen = events_until(&mut events, |event| matches!(event, ProviderEvent::TurnCompleted { .. })).await;
         assert!(matches!(seen.last(), Some(ProviderEvent::TurnCompleted { status, .. }) if status == "completed"), "{seen:?}");
