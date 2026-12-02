@@ -488,8 +488,6 @@ struct MuseSharedState {
     /// Sessions this run is deciding to move, is moving or has moved a thread off, so a failure the move did not clear is
     /// not moved again (Node's `copied`), each with the thread it was the session of.
     copied: Mutex<HashMap<String, String>>,
-    /// Each thread's last send, as the coordinator names it and as Muse was given it (Node's `origin.nativeCommandId`).
-    turn_commands: Mutex<HashMap<String, (String, String)>>,
     /// Threads moving onto a copy, each with word of when its move ends, which the thread's sends wait for.
     moves: Mutex<HashMap<String, watch::Receiver<bool>>>,
     /// Counts disconnects, so a move that fails because one stopped its host says nothing (Node's `generation`).
@@ -525,7 +523,6 @@ impl MuseSharedState {
             pending_requests: Mutex::new(HashMap::new()),
             answered_approvals: Mutex::new(HashMap::new()),
             copied: Mutex::new(HashMap::new()),
-            turn_commands: Mutex::new(HashMap::new()),
             moves: Mutex::new(HashMap::new()),
             generation: AtomicU64::new(0),
         }
@@ -714,18 +711,6 @@ impl MuseSharedState {
             return None;
         }
         Some((thread_id, session_id.to_string()))
-    }
-
-    /// What Muse is given for a send's command, which the coordinator names with an ID of its own that Muse would refuse.
-    /// The same send asked for again goes under the same one, so Muse can tell it is a repeat.
-    fn turn_command_id(&self, thread_id: &str, command_id: &str) -> String {
-        let mut commands = self.turn_commands.lock().unwrap();
-        if let Some((_, native)) = commands.get(thread_id).filter(|(command, _)| command == command_id) {
-            return native.clone();
-        }
-        let native = muse_command_id();
-        commands.insert(thread_id.to_string(), (command_id.to_string(), native.clone()));
-        native
     }
 
     /// Ends the thread's turn as Muse says it ended, with `said` on its record when there is something to say, and
@@ -1426,7 +1411,7 @@ impl ProviderAdapter for MuseAdapter {
     /// its entry in this provider's `*-threads.json` goes, under the records lock so no save from an earlier copy
     /// writes it back, and so does the adapter's own map to it. Its host stops, as Node's `forgetThread` stops its
     /// session, since it holds the bearer token of each of the thread's servers, and the name its servers went by goes,
-    /// with what was kept for its answers, its sends and its moves onto a copy.
+    /// with what was kept for its answers and its moves onto a copy.
     fn forget_thread(&self, thread_id: &str) {
         self.server_suffixes.lock().unwrap().remove(thread_id);
         // The host map's lock can be held while another thread's host starts, so a task waits for it. Without a runtime
@@ -1449,7 +1434,6 @@ impl ProviderAdapter for MuseAdapter {
         self.shared.answered_approvals.lock().unwrap().remove(thread_id);
         self.shared.copied.lock().unwrap().retain(|_, thread| thread != thread_id);
         self.shared.moves.lock().unwrap().remove(thread_id);
-        self.shared.turn_commands.lock().unwrap().remove(thread_id);
     }
 
     fn id(&self) -> &str {
@@ -1768,14 +1752,13 @@ impl ProviderAdapter for MuseAdapter {
                 .unwrap()
                 .get(&req.thread_id)
                 .cloned();
-            let turn_command = self.shared.turn_command_id(&req.thread_id, &req.command_id);
             let rpc = if let Some(expected_turn) = active {
                 proc.call(
                     "turn/steer",
                     json!({
                         "sessionId": muse_sid,
                         "expectedTurnId": expected_turn,
-                        "commandId": turn_command,
+                        "commandId": muse_command_id(),
                         "input": input,
                     }),
                     self.config.request_timeout_ms,
@@ -1786,7 +1769,7 @@ impl ProviderAdapter for MuseAdapter {
                     "turn/start",
                     json!({
                         "sessionId": muse_sid,
-                        "commandId": turn_command,
+                        "commandId": muse_command_id(),
                         "input": input,
                     }),
                     self.config.request_timeout_ms,
@@ -2841,27 +2824,6 @@ mod tests {
                 assert!(seen.insert(id), "{method} has an ID of its own");
             }
         }
-        let _ = adapter.disconnect().await;
-    }
-
-    /// The same send asked for again reaches Muse under the ID it had, whatever the coordinator calls it, and another send
-    /// under one of its own.
-    #[tokio::test]
-    async fn a_send_asked_for_again_keeps_its_command_id() {
-        let (dir, adapter) = fake(json!({}));
-        let (tx, mut events) = mpsc::unbounded_channel();
-        *adapter.shared.events_tx.lock().unwrap() = Some(tx);
-        for message in ["m-1", "m-1", "m-2"] {
-            adapter.send_message(send("t", message, dir.path())).await.unwrap();
-            act(dir.path(), &adapter, "t", json!({ "type": "complete", "text": "Reply" })).await;
-            assert!(!events_until(&mut events, |event| matches!(event, ProviderEvent::TurnCompleted { .. })).await.is_empty());
-        }
-        let ids: Vec<Value> = frames(dir.path(), "turn/start").iter().map(|frame| frame["params"]["commandId"].clone()).collect();
-        assert_eq!(ids.len(), 3);
-        assert_eq!(ids[0], ids[1], "the same send");
-        assert_ne!(ids[1], ids[2], "another one");
-        adapter.forget_thread("t");
-        assert!(adapter.shared.turn_commands.lock().unwrap().is_empty(), "let go with the thread");
         let _ = adapter.disconnect().await;
     }
 
