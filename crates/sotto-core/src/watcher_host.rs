@@ -932,13 +932,12 @@ fn classify_thread_group(
         .get("requests")
         .and_then(Value::as_array)
         .is_some_and(|a| !a.is_empty());
-    let status = thread.get("status").and_then(Value::as_str).unwrap_or("idle");
-    let turn_failed = thread
-        .get("lastTurn")
-        .and_then(|t| t.get("status"))
-        .and_then(Value::as_str)
-        == Some("failed");
-    if has_requests || (!settled && (status == "error" || turn_failed)) {
+    // A failure waits on the user by the sidebar's own rule, `failureUnseen` (ADR-0092, December 1, 2026): while the thread
+    // stands in error and no client has shown it nor the user dismissed it. One that rests again has ended. The rule's
+    // other halves, no request and not closed, are the checks around this one: requests first, archived and settled.
+    let error_unseen = thread.get("status").and_then(Value::as_str) == Some("error")
+        && thread.get("failureSeen").and_then(Value::as_bool) != Some(true);
+    if has_requests || (!settled && error_unseen) {
         return "Needs you";
     }
     if settled {
@@ -6054,6 +6053,29 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
     use tempfile::TempDir;
+
+    #[test]
+    fn classify_thread_group_reads_failures_by_the_sidebars_rule() {
+        // ADR-0092, December 1, 2026: a failure waits on the user while its thread stands in error and is not seen.
+        let group = |thread: Value| classify_thread_group(&thread, None, true, None, None, 0);
+        let failed = json!({ "id": "t", "status": "error", "requests": [], "lastTurn": { "id": "turn", "status": "failed" }, "failureId": "f1" });
+        assert_eq!(group(failed.clone()), "Needs you");
+        let mut seen = failed.clone();
+        seen["failureSeen"] = json!(true);
+        assert_eq!(group(seen.clone()), "Idle");
+        // A thread at rest again after a failed turn has ended its failure on its host.
+        assert_eq!(group(json!({ "id": "t", "status": "idle", "requests": [], "lastTurn": { "id": "turn", "status": "failed" } })), "Idle");
+        // A question or a permission waits on the user, seen or not.
+        for kind in ["question", "permission"] {
+            let mut asking = seen.clone();
+            asking["requests"] = json!([{ "id": "r", "kind": kind, "text": "?", "options": [] }]);
+            assert_eq!(group(asking), "Needs you");
+        }
+        // A seen failure falls to the group it would stand in without it.
+        let mut reviewing = seen;
+        reviewing["pullRequests"] = json!([{ "number": 1, "state": "open" }]);
+        assert_eq!(group(reviewing), "Ready for review");
+    }
 
     async fn setup_service() -> (
         TempDir,
