@@ -1928,11 +1928,12 @@ impl ProviderAdapter for MuseAdapter {
                 }
             });
         }
+        // Before the record and its marks, so nothing Muse still asks is taken for a thread with none.
+        self.shared.native_to_sotto.lock().unwrap().retain(|_, sotto| sotto != thread_id);
         let mut records = self.shared.records.lock().unwrap();
         records.remove(thread_id);
         crate::providers::forget_thread_record(&self.shared.data_directory.join(MUSE_THREADS_FILE), thread_id);
         drop(records);
-        self.shared.native_to_sotto.lock().unwrap().retain(|_, sotto| sotto != thread_id);
         self.shared.clear_cards(thread_id);
         self.shared.copied.lock().unwrap().retain(|_, thread| thread != thread_id);
         self.shared.moves.lock().unwrap().remove(thread_id);
@@ -3273,6 +3274,19 @@ mod tests {
         host.present(&shell, Some(read.since));
         assert_eq!(stage_up(&adapter.shared), None);
         assert_eq!(host.tools.admissions.lock().unwrap().admitted["a-1"], own_tool_stage(1));
+    }
+
+    /// A forgotten thread's session is no longer its own before its record and marks go.
+    #[tokio::test]
+    async fn a_forgotten_threads_marks_go_last() {
+        let (_dir, adapter, _host, _sent) = paper_thread();
+        std::thread::scope(|scope| {
+            let records = adapter.shared.records.lock().unwrap();
+            scope.spawn(|| adapter.forget_thread("t"));
+            until(|| adapter.shared.native_to_sotto.lock().unwrap().is_empty());
+            assert!(records.contains_key("t"));
+        });
+        assert!(adapter.shared.records.lock().unwrap().is_empty());
     }
 
     /// An answer whose mark cannot be written is not sent, as Node sends none, and its card is the user's to answer again. A
