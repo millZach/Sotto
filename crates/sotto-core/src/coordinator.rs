@@ -477,9 +477,11 @@ const RECLAIM_STOPPED: &str = "The host stopped before it could remove this fold
 const BRANCH_RESTORED_NOTICE: &str = "Branch restored.";
 /// A send whose check of its folder stopped before it finished: this host's own failure, so nothing went and it may go again.
 const SEND_FOLDER_UNCHECKED: &str = "Sotto could not check this thread’s working folder, so nothing was sent and nothing in the folder changed. Send it again.";
-/// What a prompt meets while its thread takes a new permission mode, and a settings change while a prompt is on its way, in
-/// Node's words (`dispatchPending`).
+/// What a prompt meets while its thread takes a new permission mode or another prompt is on its way there, and a settings
+/// change while one is, in Node's words (`dispatchPending`).
 const EARLIER_ACTION_UNKNOWN: &str = "An earlier action has an unknown result. Reconnect and inspect the provider before retrying; Sotto will not send it twice.";
+/// What a steer meets while a prompt is on its way to its thread, in Node's words (`steer`).
+const EARLIER_STEER_UNKNOWN: &str = "An earlier action is uncertain. Refresh to reconcile it; it will not be replayed.";
 /// A Git command for a thread with no folder to work in, in Node's words (`threadRepositoryFolder`).
 const NO_GIT_FOLDER: &str = "This thread has no working folder to read Git from.";
 /// A command for a thread the coordinator does not show, in Node's words (`thread` in `src/main/agents/control.ts`).
@@ -1081,7 +1083,6 @@ struct WatcherSend {
 }
 
 struct InFlightSend {
-    thread_id: String,
     message_id: String,
     command_id: String,
     text: String,
@@ -1352,7 +1353,6 @@ enum ActorMessage {
     },
     RecordStartHandover {
         thread_id: String,
-        command_id: String,
         sent: Value,
         full_text: String,
         reply: oneshot::Sender<()>,
@@ -2709,8 +2709,9 @@ struct CoordinatorActor {
     /// Watcher's Stop, never ends the hold of the one that did.
     busy_thread_ids: Holds,
     thread_queues: HashMap<String, VecDeque<PendingCommand>>,
-    /// The sends on their way, oldest first, each ended by its own command: Watcher's can go beside the composer's.
-    in_flight_sends: Vec<InFlightSend>,
+    /// The send on its way to each thread, one at a time: `spawn_cmd_manual_send` starts no second, so the thread's events
+    /// are its own and only its command ends it.
+    in_flight_sends: HashMap<String, InFlightSend>,
     /// The threads whose provider is taking a new permission mode. A send names the mode its thread had when it left, so
     /// none leaves meanwhile (`permission_changing`), and no settings change starts while one is in `in_flight_sends`.
     permission_changes: Holds,
@@ -2941,7 +2942,7 @@ impl CoordinatorActor {
             global_queue: VecDeque::new(),
             busy_thread_ids: Holds::default(),
             thread_queues: HashMap::new(),
-            in_flight_sends: Vec::new(),
+            in_flight_sends: HashMap::new(),
             permission_changes: Holds::default(),
             fork_facts_pending: HashMap::new(),
             held_worktree_folders: Holds::default(),
@@ -3256,9 +3257,9 @@ impl CoordinatorActor {
                     let _ = reply.send(text);
                 });
             }
-            ActorMessage::RecordStartHandover { thread_id, command_id, sent, full_text, reply } => {
+            ActorMessage::RecordStartHandover { thread_id, sent, full_text, reply } => {
                 self.mark_start_handover_sent(&thread_id, Some(sent));
-                if let Some(in_flight) = self.in_flight_sends.iter_mut().find(|send| send.command_id == command_id) {
+                if let Some(in_flight) = self.in_flight_sends.get_mut(&thread_id) {
                     in_flight.text = full_text;
                 }
                 let _ = reply.send(());
@@ -3610,7 +3611,7 @@ impl CoordinatorActor {
                     return;
                 };
                 if delivery == "queue"
-                    && (thread.status == "running" || self.busy_thread_ids.contains(&thread_id))
+                    && (thread.status == "running" || self.busy_thread_ids.contains(&thread_id) || self.in_flight_sends.contains_key(&thread_id))
                 {
                     let prompt = FollowupPrompt { thread_id, draft_id, text, ..FollowupPrompt::default() };
                     let answer = match self.followups.enqueue_prompt(prompt, &watcher_thread_ids(&self.threads)) {
@@ -4785,6 +4786,9 @@ impl CoordinatorActor {
             self.finish_sync_command(lane, &client, Err(CoordinatorError::invalid("Unknown thread.")), reply);
             return;
         };
+        if self.in_flight_sends.contains_key(&tid) {
+            return self.finish_sync_command(lane, &client, Err(CoordinatorError::invalid(EARLIER_ACTION_UNKNOWN)), reply);
+        }
         let project_path = self
             .projects
             .iter()
@@ -4911,16 +4915,18 @@ impl CoordinatorActor {
         let pending_start_handover = self
             .start_handover_due(&thread, &message_id, is_wake_up)
             .then(|| self.start_handover_context(&tid));
-        self.in_flight_sends.push(InFlightSend {
-            thread_id: tid.clone(),
-            message_id: message_id.clone(),
-            command_id: command_id.clone(),
-            text: text.clone(),
-            attachments: attachments.clone(),
-            created_at: now_iso(),
-            flushed: false,
-            turn_already_completed: None,
-        });
+        self.in_flight_sends.insert(
+            tid.clone(),
+            InFlightSend {
+                message_id: message_id.clone(),
+                command_id: command_id.clone(),
+                text: text.clone(),
+                attachments: attachments.clone(),
+                created_at: now_iso(),
+                flushed: false,
+                turn_already_completed: None,
+            },
+        );
 
         tokio::spawn(async move {
             let started = Instant::now();
@@ -4942,7 +4948,6 @@ impl CoordinatorActor {
                         let (ack_tx, ack_rx) = oneshot::channel();
                         let _ = self_tx.send(ActorMessage::RecordStartHandover {
                             thread_id: tid.clone(),
-                            command_id: command_id.clone(),
                             sent: sent_proof,
                             full_text: text.clone(),
                             reply: ack_tx,
@@ -5420,7 +5425,7 @@ impl CoordinatorActor {
                 start_handover_sent,
                 result,
             } => {
-                let in_flight = self.end_in_flight_send(&command_id);
+                let in_flight = self.in_flight_sends.remove(&thread_id);
                 if let Some(folder) = held_folder {
                     self.held_worktree_folders.release(&folder);
                 }
@@ -5980,7 +5985,7 @@ impl CoordinatorActor {
                 if let Some(folder) = held_folder {
                     self.held_worktree_folders.release(&folder);
                 }
-                self.end_in_flight_send(&command_id);
+                self.in_flight_sends.remove(&thread_id);
                 if drop_start_handover {
                     self.drop_start_handover(&thread_id);
                 } else if start_handover_sent {
@@ -6596,7 +6601,7 @@ impl CoordinatorActor {
         }
         // The composer's send is on another lane and names the settings the thread had when it left, so none change under
         // it. Node's dispatch asks this last, of any settings.
-        if self.send_in_flight(thread_id) {
+        if self.in_flight_sends.contains_key(thread_id) {
             return Err(EARLIER_ACTION_UNKNOWN.into());
         }
         Ok(())
@@ -6917,7 +6922,7 @@ impl CoordinatorActor {
         };
         self.followups.holds_prompts(thread_id)
             || self.deliveries.iter().any(|d| d.thread_id == thread_id && matches!(d.status.as_str(), "uncertain" | "queued" | "submitting"))
-            || self.send_in_flight(thread_id)
+            || self.in_flight_sends.contains_key(thread_id)
             || node_list("outbox").iter().any(named)
             || node_list("deliveries").iter().any(|item| named(item) && node_delivery_pending(item))
     }
@@ -7000,16 +7005,6 @@ impl CoordinatorActor {
             pending.command.get("type").and_then(Value::as_str) == Some("configure-thread") && changes_permission(&pending.command)
         };
         self.permission_changes.contains(thread_id) || self.thread_queues.get(thread_id).is_some_and(|queue| queue.iter().any(waits))
-    }
-
-    /// Whether a send to this thread is on its way to the provider.
-    fn send_in_flight(&self, thread_id: &str) -> bool {
-        self.in_flight_sends.iter().any(|send| send.thread_id == thread_id)
-    }
-
-    fn end_in_flight_send(&mut self, command_id: &str) -> Option<InFlightSend> {
-        let at = self.in_flight_sends.iter().position(|send| send.command_id == command_id)?;
-        Some(self.in_flight_sends.remove(at))
     }
 
     /// Ends a command's own hold on its lane; another command's on the same thread stays.
@@ -7112,7 +7107,7 @@ impl CoordinatorActor {
             self.notice = RECLAIMED_NOTICE.into();
             return self.finish_sync_command(lane, &client, Ok(()), reply);
         }
-        if thread.status == "running" || !thread.requests.is_empty() || self.send_in_flight(&thread_id) {
+        if thread.status == "running" || !thread.requests.is_empty() || self.in_flight_sends.contains_key(&thread_id) {
             let words = "This thread is still working. Wait for it to finish and answer its requests before removing its folder.";
             return self.refuse_sync_command(lane, &client, words.into(), reply);
         }
@@ -8768,7 +8763,7 @@ impl CoordinatorActor {
         if let Some((reading, read)) = self.checkout_reads.iter().find(|(_, read)| read.key == key) {
             return Err(CheckoutHolder::Preparation(read.title.clone()).refused(Some(reading)));
         }
-        if let Some(sending) = threads.iter().find(|id| self.send_in_flight(id.as_str())) {
+        if let Some(sending) = threads.iter().find(|id| self.in_flight_sends.contains_key(id.as_str())) {
             return Err(CheckoutHolder::Send(title(sending)).refused(Some(sending)));
         }
         for id in &threads {
@@ -8810,7 +8805,7 @@ impl CoordinatorActor {
         if let Some((reading, read)) = self.checkout_reads.iter().find(|(_, read)| read.key == key) {
             return Err(CheckoutHolder::Preparation(read.title.clone()).refused(Some(reading)));
         }
-        if let Some(sending) = threads.iter().find(|id| self.send_in_flight(id.as_str())) {
+        if let Some(sending) = threads.iter().find(|id| self.in_flight_sends.contains_key(id.as_str())) {
             return Err(CheckoutHolder::Send(title(sending)).refused(Some(sending)));
         }
         for id in &threads {
@@ -11260,7 +11255,7 @@ impl CoordinatorActor {
                 reply,
             );
         }
-        if self.threads[thread_idx].status == "running" || self.send_in_flight(&thread_id) {
+        if self.threads[thread_idx].status == "running" || self.in_flight_sends.contains_key(&thread_id) {
             return finish_refusal(
                 self,
                 lane,
@@ -11488,7 +11483,7 @@ impl CoordinatorActor {
         if is_closed(thread) || SettledIn::new(&self.projects).settled(thread) {
             return Err("Restore this thread and project before steering.".into());
         }
-        if self.send_in_flight(thread_id) {
+        if self.in_flight_sends.contains_key(thread_id) {
             return Err("Wait for the pending delivery before steering this message.".into());
         }
         self.followups.claim_to_steer(item_id, &watcher_thread_ids(&self.threads)).map(Some)
@@ -11519,7 +11514,7 @@ impl CoordinatorActor {
             let asks = !thread.requests.is_empty();
             let queues = asks
                 || kind == PromptKind::Send
-                    && (thread.status == "running" || self.send_in_flight(&thread_id) || self.followups.holds_prompts(&thread_id));
+                    && (thread.status == "running" || self.in_flight_sends.contains_key(&thread_id) || self.followups.holds_prompts(&thread_id));
             if queues {
                 let mut queued = command.clone();
                 queued.insert("type".into(), json!("queue-followup"));
@@ -11554,9 +11549,6 @@ impl CoordinatorActor {
         if command.get("type").and_then(Value::as_str) == Some("steer") {
             return if thread.requests.is_empty() { self.steer_refusal(thread_id, command) } else { Err(ANSWER_BEFORE_STEERING.into()) };
         }
-        if self.send_in_flight(thread_id) {
-            return Err(EARLIER_ACTION_UNKNOWN.into());
-        }
         if !thread.requests.is_empty() {
             return Err("Answer the pending question or permission explicitly before sending a new prompt.".into());
         }
@@ -11568,6 +11560,9 @@ impl CoordinatorActor {
 
     /// Why a steer may not go, in Node's words and order (`steer` in `control.ts`).
     fn steer_refusal(&self, thread_id: &str, command: &Map<String, Value>) -> Result<(), String> {
+        if self.in_flight_sends.contains_key(thread_id) {
+            return Err(EARLIER_STEER_UNKNOWN.into());
+        }
         let thread = self.can_act(thread_id, true)?;
         if !self.provider_offers(thread, |c| c.steer == Some(true)) {
             return Err("This provider does not support native steering. Queue a follow-up instead.".into());
@@ -11772,7 +11767,7 @@ impl CoordinatorActor {
         }
         for thread_id in thread_ids {
             if self.busy_thread_ids.contains(&thread_id)
-                || self.send_in_flight(&thread_id)
+                || self.in_flight_sends.contains_key(&thread_id)
                 || self.move_fences.contains_key(&thread_id)
             {
                 continue;
@@ -12160,7 +12155,7 @@ impl CoordinatorActor {
                 status,
             } => {
                 self.flush_in_flight_user_message(&thread_id);
-                if let Some(in_flight) = self.in_flight_sends.iter_mut().find(|send| send.thread_id == thread_id) {
+                if let Some(in_flight) = self.in_flight_sends.get_mut(&thread_id) {
                     in_flight.turn_already_completed = Some(status.clone());
                 }
                 self.finish_turn(&thread_id, &status);
@@ -12214,7 +12209,7 @@ impl CoordinatorActor {
 
     fn flush_in_flight_user_message(&mut self, thread_id: &str) -> Option<String> {
         let (user_message, attachments) = {
-            let in_flight = self.in_flight_sends.iter_mut().find(|send| send.thread_id == thread_id)?;
+            let in_flight = self.in_flight_sends.get_mut(thread_id)?;
             if in_flight.flushed {
                 return Some(in_flight.message_id.clone());
             }
@@ -16056,6 +16051,27 @@ mod tests {
         let _ = set.send(Go::Through);
         setting.await.unwrap();
         assert_eq!(renaming.await.unwrap()["host"]["threads"][0]["title"], "Renamed");
+        host.coord.shutdown().await;
+    }
+
+    /// One send at a time is on its way to a thread, so what its provider says is about that one. While the composer's is,
+    /// Watcher's is turned down either way it goes, another waits in the queue, and the history gets the composer's alone.
+    #[tokio::test]
+    async fn a_thread_has_one_send_on_its_way() {
+        let dir = tempdir().unwrap();
+        let mut host = HeldHost::start(dir.path()).await;
+        let sending = host.send("Composed");
+        let composed = host.reached("send Composed in full-access").await;
+        assert_eq!(host.watcher("now", "Beside").await.unwrap(), Err(EARLIER_ACTION_UNKNOWN.into()));
+        assert_eq!(host.watcher("steer", "Beside").await.unwrap(), Err(EARLIER_STEER_UNKNOWN.into()));
+        assert_eq!(host.watcher("queue", "Queued").await.unwrap(), Ok("queued".into()));
+        let shell = host.run(json!({ "type": "manual-send", "threadId": HeldHost::THREAD, "text": "Third" })).await.unwrap();
+        assert_eq!((&shell["followups"][0]["text"], &shell["followups"][1]["text"]), (&json!("Queued"), &json!("Third")));
+
+        let _ = composed.send(Go::Through);
+        assert_eq!(sending.await.unwrap()["error"], Value::Null);
+        let detail = host.coord.detail(HeldHost::THREAD.into()).await.unwrap().unwrap();
+        assert_eq!(detail.messages.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["Composed"]);
         host.coord.shutdown().await;
     }
 
