@@ -531,8 +531,8 @@ struct OpenCodeSharedState {
     pending_requests: Mutex<HashMap<String, PendingOpenCodeRequest>>,
     /// Each thread's own server, by Sotto thread ID. Other locks are taken while it is held: the sweep and
     /// `stop_outdated` call `busy` under it, which takes `holds`, `active_turns`, `background`, `pending_requests` and
-    /// `awaiting_turn`, the sweep takes `activity` too, and `thread_server` takes `status`. So none of those is ever held
-    /// while taking it; a thread's start gate may be.
+    /// `awaiting_turn`, they call `let_go`, which takes `starting` too, the sweep takes `activity`, and `thread_server`
+    /// takes `status`. So none of those is ever held while taking it; a thread's start gate may be.
     servers: Mutex<HashMap<String, Arc<ThreadServer>>>,
     /// One start at a time for each thread, so a thread never gets two servers.
     starting: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -671,17 +671,16 @@ impl OpenCodeSharedState {
     /// client and is stopped once it is not.
     async fn stop_outdated(self: Arc<Self>) {
         let current = self.revision.load(Ordering::SeqCst);
-        let outdated: Vec<(String, Arc<ThreadServer>)> = {
+        let outdated: Vec<Arc<ThreadServer>> = {
             let mut servers = self.servers.lock().unwrap();
             let ids: Vec<String> = servers
                 .iter()
                 .filter(|(id, server)| server.revision < current && !self.busy(id))
                 .map(|(id, _)| id.clone())
                 .collect();
-            ids.iter().filter_map(|id| servers.remove(id).map(|server| (id.clone(), server))).collect()
+            self.take_stopped(&mut servers, &ids)
         };
-        for (id, server) in outdated {
-            self.let_go(&id);
+        for server in outdated {
             self.stop_server(&server).await;
         }
     }
@@ -691,7 +690,7 @@ impl OpenCodeSharedState {
     async fn sweep(&self) {
         let now = Instant::now();
         let current = self.revision.load(Ordering::SeqCst);
-        let stopping: Vec<(String, Arc<ThreadServer>)> = {
+        let stopping: Vec<Arc<ThreadServer>> = {
             let mut servers = self.servers.lock().unwrap();
             let mut activity = self.activity.lock().unwrap();
             let mut ids = Vec::new();
@@ -708,12 +707,24 @@ impl OpenCodeSharedState {
             for id in &ids {
                 activity.remove(id);
             }
-            ids.iter().filter_map(|id| servers.remove(id).map(|server| (id.clone(), server))).collect()
+            self.take_stopped(&mut servers, &ids)
         };
-        for (id, server) in stopping {
-            self.let_go(&id);
+        for server in stopping {
             self.stop_server(&server).await;
         }
+    }
+
+    /// Takes the servers of `ids` out of `servers`, which the caller holds, and lets go of what was kept for each
+    /// thread before any of them is stopped: a send that starts a thread's next server while an earlier one is still
+    /// stopping keeps what it sets.
+    fn take_stopped(&self, servers: &mut HashMap<String, Arc<ThreadServer>>, ids: &[String]) -> Vec<Arc<ThreadServer>> {
+        ids.iter()
+            .filter_map(|id| {
+                let server = servers.remove(id)?;
+                self.let_go(id);
+                Some(server)
+            })
+            .collect()
     }
 
     /// A thread's server ended without Sotto stopping it: its event stream closed, or its process is gone (Node's
@@ -2925,6 +2936,62 @@ mod tests {
         eventually(|| port_of(&adapter, "gone").is_none(), "the forgotten thread's server stopped").await;
         eventually(|| !kept("gone"), "nothing is kept for the forgotten thread").await;
         adapter.disconnect().await.unwrap();
+    }
+
+    /// A thread server on `port` that was given Sotto's watcher tool server for `folder`, with no process of its own.
+    fn tooled_server(port: u16, folder: &str) -> Arc<ThreadServer> {
+        Arc::new(ThreadServer {
+            handle: Arc::new(OpenCodeServerHandle {
+                port,
+                auth_header: "Basic fixture".into(),
+                child: Mutex::new(None),
+                sse_task: Mutex::new(None),
+                closing: Arc::default(),
+                stream_ended: Arc::default(),
+            }),
+            revision: 0,
+            tools: Mutex::new(GivenTools { folder: Some(folder.into()), names: vec!["sotto_watcher".into()], ..GivenTools::default() }),
+            session_rules: SessionRules::default(),
+            rules_turn: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    /// While the sweep stops two idle threads' servers, a send for either lands as the first is still taking its tool
+    /// servers off: what the send set for the thread's next server, its unseen prompt and its background work, is kept.
+    #[tokio::test]
+    async fn a_send_landing_while_the_sweep_stops_servers_keeps_what_it_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = OpenCodeAdapter::new(OpenCodeAdapterConfig::native(dir.path().to_path_buf()));
+        let shared = Arc::clone(&adapter.shared);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        for id in ["a", "b"] {
+            shared.servers.lock().unwrap().insert(id.into(), tooled_server(port, &dir.path().to_string_lossy()));
+        }
+        let sweeping = tokio::spawn({
+            let shared = Arc::clone(&shared);
+            async move { shared.sweep().await }
+        });
+
+        // The first server's tool server is being taken off; the second's stop has not begun.
+        let (first, _) = listener.accept().await.unwrap();
+        for id in ["a", "b"] {
+            shared.awaiting_turn.lock().unwrap().insert(id.into(), Instant::now());
+            shared.background.lock().unwrap().entry(id.into()).or_default().started(Some(&json!({ "status": "running", "shellID": "sh_1" })));
+        }
+        drop(first);
+        tokio::spawn(async move {
+            while let Ok((next, _)) = listener.accept().await {
+                drop(next);
+            }
+        });
+        sweeping.await.unwrap();
+
+        assert!(shared.servers.lock().unwrap().is_empty(), "both idle servers were stopped");
+        for id in ["a", "b"] {
+            assert!(shared.awaiting_turn.lock().unwrap().contains_key(id), "{id}'s unseen prompt is kept");
+            assert!(shared.background.lock().unwrap().get(id).is_some_and(BackgroundWork::holds), "{id}'s background work is kept");
+        }
     }
 
     /// Three threads' first servers on a data folder with no database start one after another until it exists: OpenCode
