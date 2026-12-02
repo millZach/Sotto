@@ -720,22 +720,35 @@ export class DesktopHosts {
     // Between reconnect attempts there is no connection to hold: the retries already under way connect to what it leaves.
     if (!active && this.reconnecting(id)) {
       const held = this.held.get(id)
-      if (held && options?.restartingForUpdate === true) this.options.router.setReconnecting(held, true, { restartingForUpdate: true })
-      return operation()
+      const markedForUpdate = held !== undefined && options?.restartingForUpdate === true
+      if (markedForUpdate) this.options.router.setReconnecting(held, true, { restartingForUpdate: true })
+      let result: { readonly value: T } | undefined
+      try { result = { value: await operation() }; return result.value }
+      finally {
+        const went = result !== undefined && !untouched(result.value)
+        if (markedForUpdate && !went && this.held.get(id) === held) {
+          this.options.router.setReconnecting(held, true)
+        }
+      }
     }
     if (!active) throw new SshFailure('not-connected', t`${{ host: host.name }} is not connected. Nothing was changed.`)
     active.closing = true
     this.clearRetry(id)
-    const registered = active.registeredHostId
+    const registered = active.registeredHostId ?? this.held.get(id)
     this.hold(id, active, options?.restartingForUpdate === true)
     let result: { readonly value: T } | undefined, unsent = false
     try { result = { value: await operation() }; return result.value }
     catch (error) { unsent = error instanceof SshFailure && (error.code === 'request-busy' || error.code === 'not-connected'); throw error }
     finally {
-      if ((unsent || (result !== undefined && untouched(result.value))) && this.live.get(id) === active && this.status.get(id)?.phase === 'connected' && active.up !== false) {
+      const didNotRestart = unsent || (result !== undefined && untouched(result.value))
+      if (didNotRestart && this.live.get(id) === active && this.status.get(id)?.phase === 'connected' && active.up !== false) {
         active.closing = false
         if (registered) { this.held.delete(id); active.registeredHostId = registered; this.options.router.setReconnecting(registered, false) }
       } else if (!this.closed && this.saved.includes(host) && host.enabled !== false) {
+        // The socket dropped while an unsent or untouched restart ran, so clear the update-restart flag before retrying.
+        if (didNotRestart && registered && this.held.get(id) === registered) {
+          this.options.router.setReconnecting(registered, true)
+        }
         // A reconnect, with the backoff behind it: the row reads Reconnecting…, as it does after a drop. Its first minute tries
         // the tailnet alone, as after a drop (ADR-0053, step 6); after a restart sent over the tailnet, its whole budget does.
         const window = reconnect()
@@ -751,7 +764,7 @@ export class DesktopHosts {
    * replaced: after a drop, or through an update's restart. The next connection to the same host takes their place.
    */
   private hold(id: string, active: LiveHost, restartingForUpdate = false): void {
-    const registered = active.registeredHostId
+    const registered = active.registeredHostId ?? this.held.get(id)
     if (!registered) return
     delete active.registeredHostId
     this.held.set(id, registered)

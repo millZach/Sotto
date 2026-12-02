@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { SocketFrames } from '../../../src/host/socketFrames'
 import { SOCKET_DISCONNECTS_FILE, SOCKET_DISCONNECTS_PER_RUN, socketDisconnects, type SocketCloseInfo, type SocketDisconnectEvent } from '../../../src/host/socketDisconnects'
 import { startSocketServer } from '../../../src/host/socketServer'
-import { SocketHostService } from '../../../src/main/agents/socketHostService'
+import { HostRequestUnanswered, SocketHostService } from '../../../src/main/agents/socketHostService'
 import { PairedClients } from '../../../src/main/agents/pairing'
 import type { HostService } from '../../../src/main/agents/hostService'
 import { emptyDesktopState } from '../../../src/main/hosts/inactiveLocalHost'
@@ -216,5 +216,68 @@ describe('SocketHostService listener isolation and disconnect diagnostics', () =
     expect(clientEvents).toHaveLength(1)
     expect(clientEvents[0]).toMatchObject({ side: 'client', reason: 'unreadable-message', detail: 'unknown-event' })
     expect(JSON.stringify(clientEvents[0])).not.toContain('arbitrary-secret')
+  })
+
+  it('completes host and client disconnect cleanup and rejects pending requests even when onDisconnect throws', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sotto-sock-diag-throw-'))
+    dirs.push(dir)
+    const pairing = new PairedClients(dir)
+    await pairing.load()
+    const { service } = minimalHostService()
+    let releaseCommand: (() => void) | undefined
+    const heldService = {
+      ...service,
+      command: (input: { type: string }) => input.type === 'rename-thread'
+        ? new Promise<AgentState>(resolve => { releaseCommand = () => resolve(service.state()) })
+        : Promise.resolve(service.state()),
+    } as unknown as HostService
+    const server = await startSocketServer({
+      service: heldService,
+      pairing,
+      sottoVersion: '0.1.44-owl.20261201.1',
+      onDisconnect: () => { throw new Error('host logger bug') },
+    })
+    try {
+      const code = pairing.issuePairingCode()
+      const url = `http://127.0.0.1:${server.descriptor.port}`
+      const paired = await SocketHostService.pair(url, code.code, 'Desktop')
+      const client = new SocketHostService({
+        url,
+        token: paired.token,
+        clientVersion: '0.1.44-owl.20261201.1',
+        route: 'tailnet',
+        onDisconnect: () => { throw new Error('client logger bug') },
+      })
+      await client.connect()
+      expect(server.peers()).toBe(1)
+
+      const pending = client.command({ type: 'rename-thread', threadId: 'thread', title: 'Pending' })
+      await vi.waitFor(() => expect(releaseCommand).toBeDefined())
+      await client.close()
+      await expect(pending).rejects.toSatisfy((error: unknown) => error instanceof HostRequestUnanswered && error.stage === 'closed')
+      expect(client.connected()).toBe(false)
+      await vi.waitFor(() => expect(server.peers()).toBe(0))
+      releaseCommand?.()
+    } finally {
+      await server.close()
+    }
+  })
+
+  it('sanitizes unexpected streamErrorCode and detail values at the writer boundary', async () => {
+    const writes: string[] = []
+    const record = socketDisconnects('/tmp/sotto-test', async (_path, line) => { writes.push(line) }, () => new Date('2026-12-01T20:00:00.000Z'))
+    record({
+      side: 'client',
+      reason: 'receive-error',
+      ageMs: 10,
+      lastProgressMs: 5,
+      queuedBytes: 0,
+      writableLength: 0,
+      streamErrorCode: 'bad code /home/zach/secret',
+      detail: 'CustomError /secret/path',
+    })
+    await vi.waitFor(() => expect(writes).toHaveLength(1))
+    expect(JSON.parse(writes[0]!)).toMatchObject({ streamErrorCode: 'UNKNOWN_CODE', detail: 'unknown' })
+    expect(writes[0]).not.toContain('secret')
   })
 })

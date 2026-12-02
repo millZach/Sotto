@@ -72,6 +72,11 @@ export const SOCKET_DISCONNECTS_PER_RUN = 200
 
 export type AppendLine = (path: string, line: string) => Promise<void>
 
+const SAFE_ERROR_CODE = /^[A-Z][A-Z0-9_]{0,31}$/
+const SAFE_DETAIL = /^[A-Za-z0-9_-]{1,40}$/
+const safeErrorCode = (value: string): string => SAFE_ERROR_CODE.test(value) ? value : 'UNKNOWN_CODE'
+const safeDetail = (value: string): string => SAFE_DETAIL.test(value) ? value : 'unknown'
+
 const appendLine: AppendLine = (path, line) => appendFile(path, line, { encoding: 'utf8', mode: 0o600 })
 
 /**
@@ -104,8 +109,8 @@ export function socketDisconnects(
     if (event.count !== undefined) record['count'] = event.count
     if (event.pending !== undefined) record['pending'] = event.pending
     if (event.listenerErrors !== undefined) record['listenerErrors'] = event.listenerErrors
-    if (event.streamErrorCode !== undefined) record['streamErrorCode'] = event.streamErrorCode
-    if (event.detail !== undefined) record['detail'] = event.detail
+    if (event.streamErrorCode !== undefined) record['streamErrorCode'] = safeErrorCode(event.streamErrorCode)
+    if (event.detail !== undefined) record['detail'] = safeDetail(event.detail)
     const line = `${JSON.stringify(record)}\n`
     chain = chain.then(() => append(path, line)).catch(() => undefined)
   }

@@ -2943,8 +2943,10 @@ export async function startSocketServer(options: SocketServerOptions) {
     frames.startHeartbeat()
     frames.onClose(() => {
       const info = frames.lastClose
-      if (info) options.onDisconnect?.({ side: 'host', route: tailnet ? 'tailnet' : 'loopback', peerKind: isPhonePeer(peer) ? 'phone' : 'desktop', inFlight: peer.inFlight, count: peer.count, ...info })
-      options.phoneSends?.ended(peer); peer.gone.abort(); peer.answerWatches.clear(); endWatches(peer); peers.delete(peer); followRunsElsewhere(); writingHeld.delete(peer); if (peer.delegationRelay) options.delegationRelay?.desktopGone(peer.delegationRelay); if (peer.tellWatcher) options.tellWatcher?.desktopGone(peer.tellWatcher); if (peer.delegationRemote) options.delegationRemote?.desktopGone(peer.delegationRemote); if (peer.coordinationRelay) options.coordinationRelay?.desktopGone(peer.coordinationRelay); if (!connected(peer.client.clientId)) uploads.leave(peer.client.clientId); if (!closing) { track(observe().catch(() => undefined)); options.onPeersChanged?.() }
+      const inFlight = peer.inFlight, count = peer.count
+      options.phoneSends?.ended(peer); peer.gone.abort(); peer.answerWatches.clear(); endWatches(peer); peers.delete(peer); followRunsElsewhere(); writingHeld.delete(peer); if (peer.delegationRelay) options.delegationRelay?.desktopGone(peer.delegationRelay); if (peer.tellWatcher) options.tellWatcher?.desktopGone(peer.tellWatcher); if (peer.delegationRemote) options.delegationRemote?.desktopGone(peer.delegationRemote); if (peer.coordinationRelay) options.coordinationRelay?.desktopGone(peer.coordinationRelay); if (!connected(peer.client.clientId)) uploads.leave(peer.client.clientId)
+      if (info) { try { options.onDisconnect?.({ side: 'host', route: tailnet ? 'tailnet' : 'loopback', peerKind: isPhonePeer(peer) ? 'phone' : 'desktop', inFlight, count, ...info }) } catch { /* A listener's failure is its own. */ } }
+      if (!closing) { track(observe().catch(() => undefined)); options.onPeersChanged?.() }
     })
     frames.feed(head)
     options.onPeersChanged?.()

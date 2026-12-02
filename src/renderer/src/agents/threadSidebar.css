@@ -592,7 +592,8 @@
 /* In a group, a row's words lead with its project, then a remote computer's badge, then what it is doing at the end. The
    badge is the computer's symbol, its name in the badge's tooltip and the row's description, so the project keeps the
    room ("just use the symbol for forge", Zach, November 11, 2026). */
-.thread-nav__place { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.thread-nav__place { flex: 0 100 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .thread-nav__standing[data-placed] .host-badge { flex: none; padding-inline: 5px; }
 .thread-nav__standing[data-placed] .host-badge__name { display: none; }
-.thread-nav__standing[data-placed] > .thread-nav__status { margin-left: auto; flex: none; max-width: 100%; }
+.thread-nav__standing[data-placed] > .thread-nav__status { margin-left: auto; flex: none; }
+.thread-nav__standing[data-placed] > .thread-nav__status[data-disconnected] { flex: 0 1 auto; min-width: 0; }

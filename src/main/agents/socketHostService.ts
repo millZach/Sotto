@@ -219,7 +219,8 @@ const field = (value: unknown, key: string): unknown => value !== null && typeof
 const refusal = (status: number, otherwise: string | FailureWords, code: HostErrorCode, pairingRequired = false): HostConnectionError =>
   status === 429 ? new HostConnectionError(CONNECT_FAILURES.busy(), 'busy') : status === 403 ? new HostConnectionError(CONNECT_FAILURES.refusedDevice(), 'forbidden')
     : new HostConnectionError(otherwise, code, undefined, pairingRequired)
-/** Known `HostPush['event']` names, so disconnect diagnostics log only a bounded, stable vocabulary. */
+/** Known `HostPush['event']` names and error names, so disconnect diagnostics log only a bounded, stable vocabulary. */
+const KNOWN_ERROR_NAMES: ReadonlySet<string> = new Set(['Error', 'TypeError', 'RangeError', 'SyntaxError', 'HostConnectionError', 'ZodError'])
 const KNOWN_HOST_PUSH_EVENTS: ReadonlySet<string> = new Set<HostPush['event']>([
   'watcher-state', 'watcher-progress', 'shell', 'detail', 'detail-delta', 'answer-receipt', 'error', 'host-update-step',
   'delegations-changed', 'delegation-relay-ask', 'watcher-tell-ask', 'check-queue', 'next-prompts', 'next-prompt',
@@ -519,15 +520,8 @@ export class SocketHostService implements HostService {
     this.cachedWatcher = undefined
     if (this.frames !== frames) return
     const info = frames.lastClose
-    if (info) {
-      this.options.onDisconnect?.({
-        side: 'client',
-        ...(this.options.route ? { route: this.options.route } : {}),
-        pending: this.pending.size,
-        ...(this.listenerErrors > 0 ? { listenerErrors: this.listenerErrors } : {}),
-        ...info,
-      })
-    }
+    const pending = this.pending.size
+    const listenerErrors = this.listenerErrors
     this.frames = undefined
     this.resetComposeQueue()
     for (const [id, item] of this.pending) {
@@ -538,6 +532,17 @@ export class SocketHostService implements HostService {
     this.heldTells.length = 0
     this.heldCoordinationAsks.length = 0
     this.pending.clear(); this.lateDetails.clear(); this.behind.clear(); this.confirmedObserved = new Set()
+    if (info) {
+      try {
+        this.options.onDisconnect?.({
+          side: 'client',
+          ...(this.options.route ? { route: this.options.route } : {}),
+          pending,
+          ...(listenerErrors > 0 ? { listenerErrors } : {}),
+          ...info,
+        })
+      } catch { /* A listener's failure is its own. */ }
+    }
     if (this.cached) this.publish({ ...this.cached, stale: true })
     this.options.onConnectionChange?.(false)
     if (this.options.crossMachineEnabled === true) this.delegationsChanged({ connected: false })
@@ -719,7 +724,7 @@ export class SocketHostService implements HostService {
         else pending.reject(new HostConnectionError(message.error.message, message.error.code, pending.command ? message.id : undefined))
       }
     } catch (error) {
-      const detail = error instanceof Error && error.name ? error.name : undefined
+      const detail = error instanceof Error ? (KNOWN_ERROR_NAMES.has(error.name) ? error.name : 'Error') : undefined
       this.frames?.close('receive-error', detail)
     }
   }

@@ -334,4 +334,71 @@ describe('updating a host from the Threads page (ADR-0040)', () => {
       updates.dispose()
     }
   })
+
+  for (const [label, action] of [
+    ['returns an untouched error', async () => ({ type: 'error' as const, reason: 'update-stop-failed' as const })],
+    ['throws an error', async () => { throw new SshFailure('request-busy') }],
+  ] as const) {
+    it(`clears clientRestartingForUpdate when an update restart ${label} while between reconnect retries (L1)`, async () => {
+      const remote = await add()
+      const thread = await remoteThread()
+      // Put this host in updatesOverSsh via an earlier SSH update step so restartForUpdate runs while reconnecting.
+      fixture.updateHost = async () => ({ type: 'update-fetched', file: `Sotto-host-${packageVersion}-linux-x64.tar.gz`, sha256: 'a'.repeat(64) })
+      await fixture.manager.runUpdate(remote.id, { op: 'update-fetch', version: packageVersion, releasesUrl: 'https://releases.example/download' })
+
+      // Drop the live socket (1ms, scheduling retry #1 in 250ms), then mark SSH closed so press() opens an admin connection.
+      const currentLauncher = launchers.at(-1)!
+      let attempt = 0
+      fixture.retryDelay = () => ++attempt === 1 ? 250 : 60_000
+      await fixture.liveSocket(remote.id).close()
+      await vi.waitFor(() => expect(row(thread)).toMatchObject({ clientConnected: false, clientReconnecting: true }))
+      currentLauncher.callbacks!.onDisconnected!('dropped')
+
+      // Hold the admin connection until retry #1 runs disconnect(id, true) and fails, leaving !active && reconnecting(id).
+      const adminGate = deferred()
+      fixture.onConnect = () => adminGate.promise
+      failures.push(new SshFailure('ssh-unreachable'))
+      let sawUpdateFlag = false
+      fixture.updateHost = async () => {
+        sawUpdateFlag = row(thread)?.clientRestartingForUpdate === true
+        return action()
+      }
+      const restarting = fixture.manager.restartForUpdate(remote.id, packageVersion)
+      await vi.waitFor(() => expect(failures).toHaveLength(0), { timeout: 5_000 })
+      adminGate.resolve()
+      await restarting.catch(() => undefined)
+      expect(sawUpdateFlag).toBe(true)
+      expect(row(thread)).toMatchObject({ clientConnected: false, clientReconnecting: true })
+      expect(row(thread)!.clientRestartingForUpdate).toBeUndefined()
+    })
+  }
+
+  it('clears clientRestartingForUpdate when the socket drops during an unsent or untouched update restart (L2)', async () => {
+    const remote = await add()
+    const thread = await remoteThread()
+    const reconnectGate = deferred()
+    fixture.onConnect = () => reconnectGate.promise
+    try {
+      let sawUpdateFlag = false
+      fixture.updateHost = async () => {
+        await fixture.host.close()
+        await vi.waitFor(() => expect(row(thread)).toMatchObject({ clientConnected: false, clientReconnecting: true, clientRestartingForUpdate: true }))
+        sawUpdateFlag = true
+        return { type: 'error', reason: 'update-stop-failed' }
+      }
+      const restarting = fixture.manager.restartForUpdate(remote.id, packageVersion)
+      // Once the untouched operation returns with the socket already down, the retry clears clientRestartingForUpdate.
+      await vi.waitFor(() => {
+        expect(launchers).toHaveLength(2)
+        expect(row(thread)).toMatchObject({ clientConnected: false, clientReconnecting: true })
+        expect(row(thread)!.clientRestartingForUpdate).toBeUndefined()
+      })
+      expect(sawUpdateFlag).toBe(true)
+      fixture.host = await startHeadlessHost({ dataDirectory: join(fixture.root, 'remote'), port: 0, providers: providers(), reasoner: e2eAgentReasoner, sottoVersion: '0.0.1' })
+      reconnectGate.resolve()
+      expect(await restarting).toEqual({ type: 'error', reason: 'update-stop-failed' })
+    } finally {
+      reconnectGate.resolve()
+    }
+  })
 })
