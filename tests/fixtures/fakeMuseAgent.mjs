@@ -537,8 +537,6 @@ createInterface({ input: process.stdin }).on('line', line => {
     if (script.exitOnApprovalDecide) { writeFileSync(path('script.json'), JSON.stringify({ ...script, exitOnApprovalDecide: undefined })); process.exit(0) }
     // `loseApprovalDecide` takes nothing of the next decision and answers it with words that do not read as an acknowledgement.
     if (script.loseApprovalDecide) { writeFileSync(path('script.json'), JSON.stringify({ ...script, loseApprovalDecide: undefined })); result({ status: 'lost' }); return }
-    // `repeatApprovalOnDecide` asks for the same approval once more, as a race can, before taking the decision that answers it.
-    if (script.repeatApprovalOnDecide) { writeFileSync(path('script.json'), JSON.stringify({ ...script, repeatApprovalOnDecide: undefined })); notify('approval/requested', approval) }
     const terminal = p.choiceId !== 'yes' || approval.currentRequirementId.sourceIndex + 1 >= approval.fixtureStages
     const ack = { commandId: p.commandId, status: 'accepted', approvalId: p.approvalId, terminal }
     const acknowledge = () => result(script.unreadableApprovalAck ? { commandId: p.commandId, status: 'accepted' } : ack)
