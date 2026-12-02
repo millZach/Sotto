@@ -225,12 +225,10 @@ impl MuseAsk {
 }
 
 /// A request up as a thread's card. It stays from its card going up until Muse says it ended, a later stage of its approval
-/// takes its place or its host goes, an answer on its way included.
+/// takes its place, or its turn ends or its host goes, an answer on its way included. So a thread's are its own host's.
 #[derive(Debug, Clone)]
 struct PendingMuseRequest {
     thread_id: String,
-    /// The host that last had Muse ask it, by its `gone`, which is its own.
-    shown_by: Arc<AtomicBool>,
     ask: MuseAsk,
     answer: CardAnswer,
 }
@@ -806,12 +804,12 @@ impl MuseSharedState {
     }
 
     /// Takes down the cards of a thread's requests that `over` names, by their `key` or otherwise.
-    fn end_requests(&self, thread_id: &str, over: impl Fn(&MuseRequests, &str, &PendingMuseRequest) -> bool) {
+    fn end_requests(&self, thread_id: &str, over: impl Fn(&MuseRequests, &str) -> bool) {
         let mut requests = self.requests.lock().unwrap();
         let ended: Vec<(String, String)> = requests
             .cards
             .iter()
-            .filter(|(_, request)| request.thread_id == thread_id && over(&requests, &request.ask.key(), request))
+            .filter(|(_, request)| request.thread_id == thread_id && over(&requests, &request.ask.key()))
             .map(|(card_id, request)| (card_id.clone(), request.ask.key()))
             .collect();
         for (card_id, key) in ended {
@@ -845,7 +843,7 @@ impl MuseSharedState {
             }
             "approval/resolved" => {
                 self.requests.lock().unwrap().note(owner, approval_id);
-                self.end_requests(owner, |_, up, _| up == approval_id);
+                self.end_requests(owner, |_, up| up == approval_id);
             }
             "userInput/settled" => {
                 // Whichever thread has its card, as in Node.
@@ -855,7 +853,7 @@ impl MuseSharedState {
                 let shown_in = said["userInputId"].as_str().and_then(|card_id| requests.cards.get(card_id)).map(|request| request.thread_id.clone());
                 drop(requests);
                 if let Some(thread_id) = shown_in {
-                    self.end_requests(&thread_id, |_, up, _| up == key);
+                    self.end_requests(&thread_id, |_, up| up == key);
                 }
             }
             _ => self.show(owner, MuseAsk::Question(said.clone()), host, None),
@@ -899,7 +897,6 @@ impl MuseSharedState {
             if held.thread_id != thread_id {
                 return;
             }
-            held.shown_by = Arc::clone(&host.gone);
             if matches!(ask, MuseAsk::Approval(_)) && held.ask != ask {
                 self.emit(ProviderEvent::RequestOpened { thread_id: thread_id.to_string(), request: ask.card() });
                 held.ask = ask;
@@ -908,7 +905,7 @@ impl MuseSharedState {
             self.emit(ProviderEvent::RequestOpened { thread_id: thread_id.to_string(), request: ask.card() });
             // One that was answered is asked about again only once Muse is read, since it may have taken that answer.
             let answer = if answered { CardAnswer::Unknown } else { CardAnswer::Open };
-            requests.cards.insert(card_id, PendingMuseRequest { thread_id: thread_id.to_string(), shown_by: Arc::clone(&host.gone), ask, answer });
+            requests.cards.insert(card_id, PendingMuseRequest { thread_id: thread_id.to_string(), ask, answer });
         }
         requests.note(thread_id, &key);
     }
@@ -947,7 +944,7 @@ impl MuseSharedState {
 
     /// Takes down every card the thread has up.
     fn clear_cards(&self, thread_id: &str) {
-        self.end_requests(thread_id, |_, _, _| true);
+        self.end_requests(thread_id, |_, _| true);
     }
 
     /// The part of Node's `toolsLostToCompaction` a failed turn shows by itself: Muse failed it for the session's servers,
@@ -989,6 +986,8 @@ impl MuseSharedState {
             _ => "Turn completed",
         };
         self.active_turns.lock().unwrap().remove(&sotto_tid);
+        // A turn's end takes what it was waiting on with it, as Node's `settleTurn` does.
+        self.clear_cards(&sotto_tid);
         let running = self.turn_activities.lock().unwrap().remove(&sotto_tid);
         let activity = running.map(|mut act| {
             if let Some(obj) = act.as_object_mut() {
@@ -1210,7 +1209,7 @@ impl MspProcess {
         if self.over() {
             return Err(MspRejection::plain("Muse stopped before its open requests could be shown."));
         }
-        self.shared.end_requests(thread_id, |requests, key, _| !held.contains(key) && requests.unchanged(thread_id, key, read.since));
+        self.shared.end_requests(thread_id, |requests, key| !held.contains(key) && requests.unchanged(thread_id, key, read.since));
         for approval in approvals {
             self.shared.show(thread_id, MuseAsk::Approval(approval.clone()), self, Some(read.since));
         }
@@ -1839,8 +1838,8 @@ impl MuseAdapter {
                     if let Some(words) = unread {
                         proc.shutdown().await;
                         // What it had Muse ask meanwhile goes with it, since a card with no host to answer it would keep the
-                        // next send from opening the session. One that was up before it stays, as nothing was read of it.
-                        self.shared.end_requests(&req.thread_id, |_, _, request| Arc::ptr_eq(&request.shown_by, &proc.gone));
+                        // next send from opening the session.
+                        self.shared.clear_cards(&req.thread_id);
                         return Err(words.into());
                     }
                 }
@@ -1934,11 +1933,11 @@ impl MuseAdapter {
             // Its card gone, the approval ended or went on to a later stage, whose card stays.
             Ok(None) => if set_answer(CardAnswer::Unknown) { Err(MUSE_ANSWER_UNKNOWN.into()) } else { Ok(()) },
             Ok(Some(true)) => {
-                shared.end_requests(thread_id, |_, up, _| up == key);
+                shared.end_requests(thread_id, |_, up| up == key);
                 Ok(())
             }
             Err(rejection) if rejection.is(APPROVAL_RESOLVED) || rejection.is(INPUT_SETTLED) => {
-                shared.end_requests(thread_id, |_, up, _| up == key);
+                shared.end_requests(thread_id, |_, up| up == key);
                 Ok(())
             }
             // Taken back before the card may be answered again, so it is never a later answer's that goes.
@@ -2125,8 +2124,10 @@ impl ProviderAdapter for MuseAdapter {
         Box::pin(async move {
             self.shared.generation.fetch_add(1, Ordering::SeqCst);
             let procs: Vec<_> = self.thread_procs.lock().await.drain().collect();
-            for (_, p) in procs {
+            for (thread_id, p) in procs {
                 p.shutdown().await;
+                // As Node's `finishDisconnect`: the next host shows what Muse still asks.
+                self.shared.clear_cards(&thread_id);
             }
             let mut status = self.shared.status.lock().unwrap().clone();
             status.connection = "disconnected".into();
@@ -2858,7 +2859,8 @@ mod tests {
         let _ = adapter.disconnect().await;
     }
 
-    /// An answer Muse refused, or one there was no host to take, leaves the card to be answered again.
+    /// An answer Muse refused leaves the card to be answered again. One a disconnect took down is answered once the next host
+    /// shows it.
     #[tokio::test]
     async fn an_answer_that_did_not_go_leaves_its_card() {
         let (dir, adapter) = fake(json!({}));
@@ -2878,8 +2880,7 @@ mod tests {
         assert_eq!(choices(dir.path()), ["no", "no"], "a second press is delivered");
         assert_eq!(stands(&adapter, &card), None);
         adapter.disconnect().await.unwrap();
-        assert_eq!(adapter.answer_request(deny(&other)).await.unwrap_err(), MUSE_NOT_RUNNING);
-        assert_eq!(stands(&adapter, &other), Some(CardAnswer::Open));
+        assert_eq!(adapter.answer_request(deny(&other)).await.unwrap_err(), MUSE_REQUEST_OVER);
         assert_eq!(adapter.send_message(send("t", "m-2", dir.path())).await.unwrap_err(), MUSE_REQUESTS_OPEN);
         adapter.answer_request(deny(&other)).await.unwrap();
         assert_eq!(choices(dir.path()), ["no", "no", "no"], "and goes once there is one");
@@ -3060,9 +3061,8 @@ mod tests {
     }
 
     /// Every new host reads what Muse still holds as it opens the session, whatever its resume says. A card for an approval
-    /// Muse holds comes back, and the send that brought it back starts no turn, in Node's words. One a lost connection left
-    /// up goes if Muse no longer holds it. A host that has the session open reads nothing, and one that cannot say takes no
-    /// turn.
+    /// Muse holds comes back, and the send that brought it back starts no turn, in Node's words. One Muse no longer holds does
+    /// not. A host that has the session open reads nothing, and one that cannot say takes no turn.
     #[tokio::test]
     async fn a_new_host_shows_what_muse_still_asks() {
         let (dir, adapter) = fake(json!({}));
@@ -3084,7 +3084,7 @@ mod tests {
         assert_eq!(next_card(&mut events).await.unwrap()["id"], card["id"]);
         assert_eq!(counts(), (2, 1), "no turn is started over the card");
         adapter.disconnect().await.unwrap();
-        assert_eq!(stands(&adapter, &card), Some(CardAnswer::Open));
+        assert_eq!(stands(&adapter, &card), None);
         let path = dir.path().join("native-sessions.json");
         let mut stored: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let session = adapter.shared.records.lock().unwrap()["t"].muse_session_id.clone();
@@ -3125,18 +3125,18 @@ mod tests {
         assert_eq!((&card["id"], answered_ids(dir.path())), (&answered["userInputId"], vec![card["id"].clone()]), "saved by Muse's own ID, which is Node's card's");
         assert!(up().is_empty());
         adapter.send_message(send("t", "m-3", dir.path())).await.unwrap();
-        // One left up by a disconnect stays as it is while Muse still asks it, and goes once Muse has settled it.
+        // A disconnect takes it down too, and the next host shows it only while Muse still asks it.
         act(dir.path(), &adapter, "t", json!({ "type": "question", "text": "Which port?" })).await;
         let card = next_card(&mut events).await.unwrap();
         adapter.disconnect().await.unwrap();
+        assert!(up().is_empty());
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(event, ProviderEvent::RequestCleared { request_id, .. } if request_id == card["id"].as_str().unwrap())));
         assert_eq!(adapter.send_message(send("t", "m-4", dir.path())).await.unwrap_err(), MUSE_REQUESTS_OPEN);
         assert_eq!(up(), [card["id"].as_str().unwrap()]);
-        assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(event, ProviderEvent::RequestCleared { .. })));
         adapter.disconnect().await.unwrap();
         script(dir.path(), json!({ "pendingList": { "approvals": [] } }));
         adapter.send_message(send("t", "m-5", dir.path())).await.unwrap();
         assert!(up().is_empty());
-        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(event, ProviderEvent::RequestCleared { request_id, .. } if request_id == card["id"].as_str().unwrap())));
         // One that ended while the list is read is not brought back by it, whether it was up, and one asked since is not taken by it.
         let host = adapter.thread_procs.lock().await["t"].clone();
         let session = adapter.shared.records.lock().unwrap()["t"].muse_session_id.clone();
@@ -3152,7 +3152,7 @@ mod tests {
             assert!(up().is_empty(), "{method}");
         }
         adapter.shared.show("t", asked("input-2"), &host, None);
-        adapter.shared.end_requests("t", |requests, key, _| requests.unchanged("t", key, read.since));
+        adapter.shared.end_requests("t", |requests, key| requests.unchanged("t", key, read.since));
         assert_eq!(up(), ["input-2"]);
         // Nor is an approval taken for a question of the same ID.
         assert!(adapter.shared.hear_request("approval/resolved", &json!({ "sessionId": session, "approvalId": "input-2" }), "t", &host));
@@ -3167,51 +3167,69 @@ mod tests {
         let _ = adapter.disconnect().await;
     }
 
+    /// A turn's end takes down every card its thread has up, as Node's does, before the thread is said to be done, so its next
+    /// message starts a turn. Another thread's stay.
+    #[tokio::test]
+    async fn a_turns_end_takes_its_cards_down() {
+        let (dir, adapter) = fake(json!({}));
+        let (tx, mut events) = mpsc::unbounded_channel();
+        *adapter.shared.events_tx.lock().unwrap() = Some(tx);
+        let mut cards = HashSet::new();
+        for (thread, message) in [("t", "m-1"), ("other", "m-2")] {
+            adapter.send_message(send(thread, message, dir.path())).await.unwrap();
+            for action in ["permission", "question"] {
+                act(dir.path(), &adapter, thread, json!({ "type": action, "text": "make deploy" })).await;
+                let card = next_card(&mut events).await.unwrap();
+                cards.extend((thread == "t").then(|| card["id"].as_str().unwrap().to_string()));
+            }
+        }
+        act(dir.path(), &adapter, "t", json!({ "type": "complete", "text": "Reply" })).await;
+        let seen = events_until(&mut events, |event| matches!(event, ProviderEvent::TurnCompleted { .. })).await;
+        let cleared: HashSet<String> = seen.iter().filter_map(|event| if let ProviderEvent::RequestCleared { request_id, .. } = event { Some(request_id.clone()) } else { None }).collect();
+        assert_eq!((cleared, cards.len()), (cards, 2), "{seen:?}");
+        assert!(adapter.shared.requests.lock().unwrap().cards.len() == 2 && adapter.shared.requests.lock().unwrap().any_of("other"));
+        adapter.send_message(send("t", "m-3", dir.path())).await.unwrap();
+        let _ = adapter.disconnect().await;
+    }
+
     /// What Muse asks while its session is opened goes with a host that is then stopped for want of the list, as one left up
     /// could not be answered and would hold back the send that shows it again. That send opens a new host and does.
     #[tokio::test]
     async fn a_host_stopped_as_it_opens_takes_what_it_showed() {
-        for left_up in [false, true] {
-            let (dir, adapter) = fake(json!({}));
-            let (tx, mut events) = mpsc::unbounded_channel();
-            *adapter.shared.events_tx.lock().unwrap() = Some(tx);
-            let up = || adapter.shared.requests.lock().unwrap().cards.keys().cloned().collect::<HashSet<_>>();
-            adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
-            act(dir.path(), &adapter, "t", json!({ "type": "permission", "text": "make deploy" })).await;
-            let approval = next_card(&mut events).await.unwrap()["id"].as_str().unwrap().to_string();
-            act(dir.path(), &adapter, "t", json!({ "type": "question", "text": "Which port?" })).await;
-            let question = next_card(&mut events).await.unwrap()["id"].as_str().unwrap().to_string();
-            let both = HashSet::from([approval, question]);
-            if left_up {
-                adapter.disconnect().await.unwrap();
-                assert_eq!(up(), both);
-            } else {
-                act(dir.path(), &adapter, "t", json!({ "type": "exit" })).await;
-                host_gone(&adapter).await;
-            }
-            while events.try_recv().is_ok() {}
-            script(dir.path(), json!({ "resumeAsksAgain": true, "rejectPendingList": true }));
-            assert_eq!(adapter.send_message(send("t", "m-2", dir.path())).await.unwrap_err(), MUSE_REQUESTS_UNREAD);
-            assert!(up().is_empty(), "left up before: {left_up}");
-            let cleared: HashSet<String> = std::iter::from_fn(|| events.try_recv().ok())
-                .filter_map(|event| match event {
-                    ProviderEvent::RequestCleared { request_id, .. } => Some(request_id),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(cleared, both, "the coordinator hears of each, so it lets the next send through");
-            script(dir.path(), json!({}));
-            let hosts = frames(dir.path(), "session/resume").len();
-            assert_eq!(adapter.send_message(send("t", "m-3", dir.path())).await.unwrap_err(), MUSE_REQUESTS_OPEN);
-            assert_eq!(frames(dir.path(), "session/resume").len(), hosts + 1, "a new host opened it");
-            assert_eq!(up(), both);
-            assert_eq!(frames(dir.path(), "turn/start").len(), 1);
-            let _ = adapter.disconnect().await;
-        }
+        let (dir, adapter) = fake(json!({}));
+        let (tx, mut events) = mpsc::unbounded_channel();
+        *adapter.shared.events_tx.lock().unwrap() = Some(tx);
+        let up = || adapter.shared.requests.lock().unwrap().cards.keys().cloned().collect::<HashSet<_>>();
+        adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+        act(dir.path(), &adapter, "t", json!({ "type": "permission", "text": "make deploy" })).await;
+        let approval = next_card(&mut events).await.unwrap()["id"].as_str().unwrap().to_string();
+        act(dir.path(), &adapter, "t", json!({ "type": "question", "text": "Which port?" })).await;
+        let question = next_card(&mut events).await.unwrap()["id"].as_str().unwrap().to_string();
+        let both = HashSet::from([approval, question]);
+        act(dir.path(), &adapter, "t", json!({ "type": "exit" })).await;
+        host_gone(&adapter).await;
+        while events.try_recv().is_ok() {}
+        script(dir.path(), json!({ "resumeAsksAgain": true, "rejectPendingList": true }));
+        assert_eq!(adapter.send_message(send("t", "m-2", dir.path())).await.unwrap_err(), MUSE_REQUESTS_UNREAD);
+        assert!(up().is_empty());
+        let cleared: HashSet<String> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                ProviderEvent::RequestCleared { request_id, .. } => Some(request_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cleared, both, "the coordinator hears of each, so it lets the next send through");
+        script(dir.path(), json!({}));
+        let hosts = frames(dir.path(), "session/resume").len();
+        assert_eq!(adapter.send_message(send("t", "m-3", dir.path())).await.unwrap_err(), MUSE_REQUESTS_OPEN);
+        assert_eq!(frames(dir.path(), "session/resume").len(), hosts + 1, "a new host opened it");
+        assert_eq!(up(), both);
+        assert_eq!(frames(dir.path(), "turn/start").len(), 1);
+        let _ = adapter.disconnect().await;
     }
 
     /// A list that cannot be read, or that holds an approval or a question that cannot, is a failed read and never an empty
-    /// list: no card goes, and neither a press on a card that may have an answer nor a send that opens the session goes on.
+    /// list: no card that is up goes, and neither a press on one that may have an answer nor a send that opens the session goes on.
     /// One that leaves them out holds none, as Node reads it.
     #[tokio::test]
     async fn a_list_that_cannot_be_read_takes_no_card_down() {
@@ -3308,7 +3326,6 @@ mod tests {
         for list in &lists {
             script(dir.path(), json!({ "pendingList": list }));
             assert_eq!(adapter.send_message(send("t", "m-2", dir.path())).await.unwrap_err(), MUSE_REQUESTS_UNREAD, "{list}");
-            assert!(stands(&adapter, &card).is_some(), "{list}");
         }
         assert!(choices(dir.path()).is_empty() && frames(dir.path(), "turn/start").len() == 1);
         script(dir.path(), json!({ "pendingList": {} }));
@@ -3800,7 +3817,7 @@ mod tests {
         assert!(cards.len() == 2 && cards.values().all(|request| request.thread_id == "t"), "{cards:?}");
         adapter.send_message(send("other", "m-4", dir.path())).await.unwrap();
         let t_host = adapter.thread_procs.lock().await["t"].clone();
-        assert!(up().len() == 2 && up().values().all(|request| request.thread_id == "t" && Arc::ptr_eq(&request.shown_by, &t_host.gone)), "{:?}", up());
+        assert!(up().len() == 2 && up().values().all(|request| request.thread_id == "t"), "{:?}", up());
         for card in cards.keys() {
             assert_eq!(adapter.answer_request(AnswerRequestInput { thread_id: "other".into(), ..approve(&json!({ "id": card })) }).await.unwrap_err(), MUSE_REQUEST_OVER);
         }
