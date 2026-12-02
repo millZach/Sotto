@@ -1215,7 +1215,7 @@ impl MuseHost {
             return Err(MspRejection::plain("Muse did not list its open requests."));
         }
         if self.over() {
-            return Ok(());
+            return Err(MspRejection::plain("Muse stopped before its open requests could be shown."));
         }
         let approvals = listed.get("approvals").and_then(Value::as_array).cloned().unwrap_or_default();
         let held: HashSet<&str> = approvals.iter().filter_map(|approval| approval.get("approvalId").and_then(Value::as_str)).collect();
@@ -1775,7 +1775,7 @@ impl MuseAdapter {
         let unsettled = matches!(shared.requests.lock().unwrap().cards.get(card_id), Some(PendingMuseRequest::Approval { answer: ApprovalAnswer::Unknown, .. }));
         if unsettled {
             let proc = self.live_thread_process(thread_id).await.ok_or(NO_HOST)?;
-            proc.reread_approvals(thread_id, session_id).await.map_err(|rejection| rejection.message)?;
+            proc.reread_approvals(thread_id, session_id).await.map_err(|_| MUSE_REQUESTS_UNREAD)?;
             let requests = shared.requests.lock().unwrap();
             if !requests.cards.contains_key(card_id) {
                 return Err(if requests.card_of(thread_id, approval_id).is_some() { MUSE_REQUEST_CHANGED } else { MUSE_REQUEST_OVER }.into());
@@ -1805,10 +1805,11 @@ impl MuseAdapter {
             Ok(Some(false)) => {
                 // This answer settled one stage. The next is read if its update has not come, and is the user's to answer.
                 let waiting = shared.requests.lock().unwrap().cards.contains_key(card_id);
-                if waiting && proc.reread_approvals(thread_id, session_id).await.is_err() && shared.set_answer(card_id, ApprovalAnswer::Unknown) {
-                    return Err(MUSE_NEXT_STAGE_UNREAD.into());
+                if waiting {
+                    let _ = proc.reread_approvals(thread_id, session_id).await;
                 }
-                Ok(())
+                // Its card still up, nothing said what comes next, so the next press asks.
+                if shared.set_answer(card_id, ApprovalAnswer::Unknown) { Err(MUSE_NEXT_STAGE_UNREAD.into()) } else { Ok(()) }
             }
             // Its card gone, the approval ended or went on to a later stage, whose card stays.
             Ok(None) => if shared.set_answer(card_id, ApprovalAnswer::Unknown) { Err(MUSE_ANSWER_UNKNOWN.into()) } else { Ok(()) },
@@ -1829,9 +1830,9 @@ impl MuseAdapter {
                 shared.set_answer(card_id, ApprovalAnswer::Open);
                 Err(rejection.message)
             }
-            Err(rejection) => {
+            Err(_) => {
                 shared.set_answer(card_id, ApprovalAnswer::Unknown);
-                Err(rejection.message)
+                Err(MUSE_ANSWER_UNKNOWN.into())
             }
         }
     }
@@ -2917,8 +2918,12 @@ mod tests {
         assert_eq!(next_card(&mut events).await.unwrap()["text"], "rm -rf build");
         assert_eq!(choices(dir.path()), ["yes", "no"], "no allow after it");
         assert!(frames(dir.path(), "approval/listPending").is_empty());
+        script(dir.path(), json!({ "rejectPendingList": true }));
+        assert_eq!(adapter.answer_request(deny(&card)).await.unwrap_err(), MUSE_REQUESTS_UNREAD);
+        assert_eq!((stands(&adapter, &card), choices(dir.path()).len()), (Some(ApprovalAnswer::Unknown), 2), "nothing more goes unread");
+        script(dir.path(), json!({}));
         adapter.answer_request(deny(&card)).await.unwrap();
-        assert_eq!(frames(dir.path(), "approval/listPending").len(), 1);
+        assert_eq!(frames(dir.path(), "approval/listPending").len(), 2);
         assert_eq!(choices(dir.path()), ["yes", "no", "no"], "Muse still asked, so the second press went");
         // One Muse no longer holds: its earlier answer settled it, and nothing more is sent.
         let gone = unknown_approval(&adapter, 0);
@@ -3158,6 +3163,43 @@ mod tests {
         assert_eq!(adapter.answer_request(approve(&second)).await.unwrap_err(), MUSE_REQUEST_CHANGED);
         assert_eq!(next_card(&mut events).await.unwrap()["text"], "make deploy (stage 3)");
         assert_eq!(choices(dir.path()), ["yes", "yes"], "the press that read it sent nothing");
+        let _ = adapter.disconnect().await;
+    }
+
+    /// A host that goes just after it listed what it holds shows none of it, so the card waits to be checked rather than for
+    /// an answer that is over.
+    #[tokio::test]
+    async fn a_card_whose_next_stage_was_never_shown_waits_to_be_checked() {
+        let (dir, adapter) = fake(json!({}));
+        let (tx, mut events) = mpsc::unbounded_channel();
+        *adapter.shared.events_tx.lock().unwrap() = Some(tx);
+        adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+        act(dir.path(), &adapter, "t", json!({ "type": "permission", "text": "make deploy", "stages": 2, "updateTiming": "silent" })).await;
+        let card = next_card(&mut events).await.unwrap();
+        script(dir.path(), json!({ "pendingListRace": "none", "holdPendingList": true }));
+        let host = adapter.thread_procs.lock().await["t"].clone();
+        let going = async {
+            assert_eq!(frames_soon(dir.path(), "approval/listPending", 1).await.len(), 1);
+            host.lost.store(true, Ordering::SeqCst);
+            act(dir.path(), &adapter, "t", json!({ "type": "permission-read-release" })).await;
+        };
+        let (answered, ()) = tokio::join!(adapter.answer_request(approve(&card)), going);
+        assert_eq!(answered.unwrap_err(), MUSE_NEXT_STAGE_UNREAD);
+        assert_eq!(stands(&adapter, &card), Some(ApprovalAnswer::Unknown));
+        let _ = adapter.disconnect().await;
+    }
+
+    /// A host that exits with the answer says what became of it in plain words, never the adapter's own.
+    #[tokio::test]
+    async fn an_answer_a_host_exits_with_says_so_plainly() {
+        let (dir, adapter) = fake(json!({}));
+        let (tx, mut events) = mpsc::unbounded_channel();
+        *adapter.shared.events_tx.lock().unwrap() = Some(tx);
+        adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+        act(dir.path(), &adapter, "t", json!({ "type": "permission", "text": "make deploy" })).await;
+        let card = next_card(&mut events).await.unwrap();
+        script(dir.path(), json!({ "exitOnApprovalDecide": true }));
+        assert_eq!(adapter.answer_request(approve(&card)).await.unwrap_err(), MUSE_ANSWER_UNKNOWN);
         let _ = adapter.disconnect().await;
     }
 
