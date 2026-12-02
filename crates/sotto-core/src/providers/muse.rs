@@ -1384,10 +1384,10 @@ impl ProviderAdapter for MuseAdapter {
                         "excludeItems": true,
                     });
                     tools.carry_in(&mut params);
-                    // Only a resume that went through built the runtime; after one that did not, the next asks again.
-                    if proc.call("session/resume", params, self.config.request_timeout_ms).await.is_ok() {
-                        *proc.tools.built.lock().unwrap() = Some(tools.names);
-                    }
+                    // A refused resume fails the send with Muse's own words, as Node's open throws, rather than a turn that
+                    // cannot start. Only one that went through built the runtime, so after a refusal the next asks again.
+                    proc.call("session/resume", params, self.config.request_timeout_ms).await?;
+                    *proc.tools.built.lock().unwrap() = Some(tools.names);
                     if rec.model_id.as_deref() != Some(raw_model.as_str()) {
                         proc.call(
                             "session/setModel",
@@ -1935,7 +1935,9 @@ mod tests {
         let first = servers(&frames(dir.path(), "session/start")[0]).unwrap().clone();
         adapter.disconnect().await.unwrap();
         std::fs::write(dir.path().join("script.json"), json!({ "rejectResume": true }).to_string()).unwrap();
-        adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
+        // A refused resume fails the send with Muse's own words, as Node's open throws, and no turn is started on it.
+        assert_eq!(adapter.send_message(send("t", "m-2", dir.path())).await.unwrap_err(), "Scripted resume refusal");
+        assert_eq!(frames(dir.path(), "turn/start").len(), 1);
         std::fs::write(dir.path().join("script.json"), "{}").unwrap();
         adapter.send_message(send("t", "m-3", dir.path())).await.unwrap();
         adapter.send_message(send("t", "m-4", dir.path())).await.unwrap();
