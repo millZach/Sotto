@@ -477,6 +477,9 @@ const RECLAIM_STOPPED: &str = "The host stopped before it could remove this fold
 const BRANCH_RESTORED_NOTICE: &str = "Branch restored.";
 /// A send whose check of its folder stopped before it finished: this host's own failure, so nothing went and it may go again.
 const SEND_FOLDER_UNCHECKED: &str = "Sotto could not check this thread’s working folder, so nothing was sent and nothing in the folder changed. Send it again.";
+/// What a prompt meets while its thread takes a new permission mode, and a settings change while a prompt is on its way, in
+/// Node's words (`dispatchPending`).
+const EARLIER_ACTION_UNKNOWN: &str = "An earlier action has an unknown result. Reconnect and inspect the provider before retrying; Sotto will not send it twice.";
 /// A provider adapter that panicked rather than answer, so nothing says whether the provider took the action.
 const ADAPTER_STOPPED: &str = "Sotto’s connection to this provider stopped before it answered, so this may or may not have gone through. Anything you wrote is kept. Check the thread before you try again.";
 /// A Git command for a thread with no folder to work in, in Node's words (`threadRepositoryFolder`).
@@ -1001,6 +1004,18 @@ fn event_thread_id(event: &ProviderEvent) -> Option<&str> {
         | ProviderEvent::RequestCleared { thread_id, .. }
         | ProviderEvent::TurnCompleted { thread_id, .. } => Some(thread_id),
     }
+}
+
+/// Whether a `configure-thread` sets a permission mode or a provider mode, which holds the thread's prompts until its result
+/// is known. One of only a model, an effort or speed holds none, as Node's `holdsNothingBack` has it (#1192).
+fn changes_permission(command: &Map<String, Value>) -> bool {
+    ["runtimeMode", "providerMode"].iter().any(|key| command.get(*key).and_then(Value::as_str).is_some())
+}
+
+/// The turn a prompt queued while its thread rests follows, so it goes without a review.
+fn resting_turn(thread: &AgentThread) -> Option<String> {
+    (thread.status == "idle" && thread.requests.is_empty())
+        .then(|| thread.last_turn.as_ref().map_or(UNKNOWN_TURN, |turn| turn.id.as_str()).to_string())
 }
 
 /// What Settle and Restore act on, as Node's `setWorkspaceSettled` names it.
@@ -2697,6 +2712,9 @@ struct CoordinatorActor {
     thread_queues: HashMap<String, VecDeque<PendingCommand>>,
     /// The sends on their way, oldest first, each ended by its own command: Watcher's can go beside the composer's.
     in_flight_sends: Vec<InFlightSend>,
+    /// The threads whose provider is taking a new permission mode. A send names the mode its thread had when it left, so
+    /// none leaves meanwhile (`permission_changing`), and no settings change starts while one is in `in_flight_sends`.
+    permission_changes: Holds,
     /// The threads a native fork is making, by their new ID, with the facts their record will carry: Node makes the
     /// record before it asks the provider for the copy, so the copy's launch is given the thread's tool servers. Each goes
     /// when its fork's outcome comes back.
@@ -2925,6 +2943,7 @@ impl CoordinatorActor {
             busy_thread_ids: Holds::default(),
             thread_queues: HashMap::new(),
             in_flight_sends: Vec::new(),
+            permission_changes: Holds::default(),
             fork_facts_pending: HashMap::new(),
             held_worktree_folders: Holds::default(),
             git_probes_running: HashMap::new(),
@@ -3590,10 +3609,13 @@ impl CoordinatorActor {
                     let _ = reply.send(Err(CoordinatorError::invalid("Unknown thread.")));
                     return;
                 };
-                if delivery == "queue"
-                    && (thread.status == "running" || self.busy_thread_ids.contains(&thread_id))
+                // Watcher's prompt goes beside the thread's lane, so it waits in the queue for a permission change the user
+                // made first, as Node's waits for it in the lane, and goes once the lane is free.
+                if delivery == "queue" && (thread.status == "running" || self.busy_thread_ids.contains(&thread_id))
+                    || self.permission_changing(&thread_id)
                 {
-                    let prompt = FollowupPrompt { thread_id, draft_id, text, ..FollowupPrompt::default() };
+                    let resume_after_turn_id = resting_turn(thread);
+                    let prompt = FollowupPrompt { thread_id, draft_id, text, resume_after_turn_id, ..FollowupPrompt::default() };
                     let answer = match self.followups.enqueue_prompt(prompt, &watcher_thread_ids(&self.threads)) {
                         Ok(Some(item_id)) => {
                             self.followup_origins.insert(item_id.clone(), FollowupOrigin { client, message_id: Some(message_id) });
@@ -4693,6 +4715,9 @@ impl CoordinatorActor {
         let provider_mode = command.get("providerMode").and_then(Value::as_str).map(ToString::to_string);
         let adapter = self.providers.get(&thread.provider_id).cloned();
         let self_tx = self.self_tx.clone();
+        if changes_permission(command) {
+            self.permission_changes.hold(&tid);
+        }
 
         tokio::spawn(async move {
             let result = match adapter {
@@ -5331,6 +5356,9 @@ impl CoordinatorActor {
                 provider_mode,
                 result,
             } => {
+                if runtime_mode.is_some() || provider_mode.is_some() {
+                    self.permission_changes.release(&thread_id);
+                }
                 // What the provider turns down is turned down in the host's state, as Node's dispatch turns it down.
                 if let Err(words) = result {
                     self.command_refused(words);
@@ -6554,6 +6582,11 @@ impl CoordinatorActor {
         if grants && !client.may_answer {
             return Err(REMOTE_PERMISSION_DENIED.into());
         }
+        // The composer's send is on another lane and names the settings the thread had when it left, so none change under
+        // it. Node's dispatch asks this last, of any settings.
+        if self.send_in_flight(thread_id) {
+            return Err(EARLIER_ACTION_UNKNOWN.into());
+        }
         Ok(())
     }
 
@@ -6946,6 +6979,15 @@ impl CoordinatorActor {
             let outcome = AsyncCommandOutcome::DeletePreview { thread_id, kept: held.or(reason), worktree: facts.map(|facts| facts.to_json()) };
             let _ = self_tx.send(ActorMessage::AsyncCommandDone { lane, client, outcome: Box::new(outcome), reply });
         });
+    }
+
+    /// Whether the user's last choice of this thread's permission mode has no result yet: its provider is taking it, or it
+    /// waits in the thread's lane. A command in the lane goes in its turn; any other prompt asks this before it leaves.
+    fn permission_changing(&self, thread_id: &str) -> bool {
+        let waits = |pending: &PendingCommand| {
+            pending.command.get("type").and_then(Value::as_str) == Some("configure-thread") && changes_permission(&pending.command)
+        };
+        self.permission_changes.contains(thread_id) || self.thread_queues.get(thread_id).is_some_and(|queue| queue.iter().any(waits))
     }
 
     /// Whether a send to this thread is on its way to the provider.
@@ -11215,6 +11257,11 @@ impl CoordinatorActor {
             );
         }
 
+        // The composer's send is on the global lane, not the thread's, so it would leave with the mode the user is changing.
+        if self.permission_changing(&thread_id) {
+            return finish_refusal(self, lane, EARLIER_ACTION_UNKNOWN.into(), reply);
+        }
+
         let mut send_cmd = Map::new();
         send_cmd.insert("type".into(), json!("manual-send"));
         send_cmd.insert("threadId".into(), json!(thread_id));
@@ -11269,10 +11316,7 @@ impl CoordinatorActor {
         if self.thread_drafts.answers(&prompt.thread_id) {
             return Err("Send or clear the existing answer before queuing a prompt.".into());
         }
-        // A prompt queued while its thread rests follows the turn it rests on, so it goes without a review.
-        if thread.status == "idle" && thread.requests.is_empty() {
-            prompt.resume_after_turn_id = Some(thread.last_turn.as_ref().map_or(UNKNOWN_TURN, |turn| turn.id.as_str()).to_string());
-        }
+        prompt.resume_after_turn_id = resting_turn(thread);
         let (thread_id, draft_id) = (prompt.thread_id.clone(), prompt.draft_id.clone());
         let queued = self.followups.enqueue_prompt(prompt, &watcher_thread_ids(&self.threads))?;
         // The revision is queued as a prompt, so it is no longer the thread's draft.
@@ -15931,11 +15975,12 @@ mod tests {
             self.start_command(json!({ "type": "send", "draft": { "threadId": Self::THREAD, "draftId": Uuid::new_v4().to_string(), "text": text } }))
         }
 
-        /// Watcher's send that goes now, which waits on no lane.
-        fn watcher_now(&self, text: &str) -> tokio::task::JoinHandle<Result<(String, Option<String>), CoordinatorError>> {
+        /// Watcher's send that goes now, which waits on no lane. Answers what Watcher is told of its delivery.
+        fn watcher_now(&self, text: &str) -> tokio::task::JoinHandle<Result<String, CoordinatorError>> {
             let (coord, client, text) = (self.coord.clone(), self.client.clone(), text.to_string());
             tokio::spawn(async move {
-                coord.watcher_send_message(Self::THREAD.into(), text, Uuid::new_v4().to_string(), Uuid::new_v4().to_string(), "now".into(), client).await
+                let sent = coord.watcher_send_message(Self::THREAD.into(), text, Uuid::new_v4().to_string(), Uuid::new_v4().to_string(), "now".into(), client);
+                Ok(tokio::time::timeout(Duration::from_secs(10), sent).await.expect("Watcher was answered")?.0)
             })
         }
 
@@ -16016,6 +16061,92 @@ mod tests {
         let _ = host.reached("set high").await.send(Go::Through);
         assert_eq!(setting.await.unwrap()["error"], Value::Null);
         assert_eq!(host.shell().await["busyThreadIds"], json!([]));
+        host.coord.shutdown().await;
+    }
+
+    /// While the provider takes a permission mode, no prompt leaves with the one before it: the composer's send is turned
+    /// down with its words kept, and Watcher's waits in the queue and goes in the mode the user chose.
+    #[tokio::test]
+    async fn no_prompt_leaves_while_its_threads_permission_mode_changes() {
+        let dir = tempdir().unwrap();
+        let mut host = HeldHost::start(dir.path()).await;
+        let setting = host.set("runtimeMode", "approval-required");
+        let set = host.reached("set approval-required").await;
+        let refused = host.send("Composed").await.unwrap();
+        assert_eq!((&refused["error"], &refused["threadDrafts"][0]["text"]), (&json!(EARLIER_ACTION_UNKNOWN), &json!("Composed")));
+        assert_eq!(host.watcher_now("Beside").await.unwrap().unwrap(), "queued");
+        assert_eq!(host.shell().await["followups"][0]["status"], "queued");
+
+        let _ = set.send(Go::Through);
+        assert_eq!(setting.await.unwrap()["error"], Value::Null);
+        let _ = host.reached("send Beside in approval-required").await.send(Go::Through);
+        host.coord.shutdown().await;
+    }
+
+    /// A permission mode that waits its turn in the thread's lane is already the user's last choice, so the prompts that go
+    /// beside the lane wait for it too, and one sent after it in the lane is sent or queued only once it is taken.
+    #[tokio::test]
+    async fn no_prompt_passes_a_permission_mode_that_waits_in_the_lane() {
+        let dir = tempdir().unwrap();
+        let mut host = HeldHost::start(dir.path()).await;
+        let effort = host.set("reasoningEffort", "high");
+        let first = host.reached("set high").await;
+        let mode = host.set("runtimeMode", "approval-required");
+        let after = host.start_command(json!({ "type": "manual-send", "threadId": HeldHost::THREAD, "text": "After" }));
+        assert_eq!(host.send("Composed").await.unwrap()["error"], EARLIER_ACTION_UNKNOWN);
+        assert_eq!(host.watcher_now("Beside").await.unwrap().unwrap(), "queued");
+
+        let _ = first.send(Go::Through);
+        effort.await.unwrap();
+        let _ = host.reached("set approval-required").await.send(Go::Through);
+        mode.await.unwrap();
+        let _ = host.reached("send Beside in approval-required").await.send(Go::Through);
+        assert_eq!(after.await.unwrap()["followups"].as_array().unwrap().last().unwrap()["text"], "After");
+        host.coord.shutdown().await;
+    }
+
+    /// No setting changes under a send on its way, which names the ones it left with. A change of only the effort holds
+    /// back no send, as Node's `holdsNothingBack` has it.
+    #[tokio::test]
+    async fn no_setting_changes_under_a_send_and_an_effort_holds_none_back() {
+        let dir = tempdir().unwrap();
+        let mut host = HeldHost::start(dir.path()).await;
+        let effort = host.set("reasoningEffort", "high");
+        let set = host.reached("set high").await;
+        let sending = host.send("Composed");
+        let sent = host.reached("send Composed in full-access").await;
+        let _ = set.send(Go::Through);
+        effort.await.unwrap();
+        for (key, value) in [("runtimeMode", "approval-required"), ("reasoningEffort", "low")] {
+            assert_eq!(host.set(key, value).await.unwrap()["error"], EARLIER_ACTION_UNKNOWN, "{key}");
+        }
+        let _ = sent.send(Go::Through);
+        let thread = &sending.await.unwrap()["host"]["threads"][0];
+        assert_eq!((&thread["runtimeMode"], &thread["reasoningEffort"]), (&json!("full-access"), &json!("high")));
+        host.coord.shutdown().await;
+    }
+
+    /// However a permission change ends, its hold ends with it: refused, with its adapter panicking, or with the client that
+    /// asked for it gone.
+    #[tokio::test]
+    async fn a_permission_change_that_ends_lets_prompts_go() {
+        let dir = tempdir().unwrap();
+        let mut host = HeldHost::start(dir.path()).await;
+        for (end, words) in [(Go::Refused, "The provider said no."), (Go::Panic, ADAPTER_STOPPED)] {
+            let setting = host.set("runtimeMode", "approval-required");
+            let _ = host.reached("set approval-required").await.send(end);
+            assert_eq!(setting.await.unwrap()["error"], words);
+            let sending = host.send("Composed");
+            let _ = host.reached("send Composed in full-access").await.send(Go::Refused);
+            sending.await.unwrap_err();
+        }
+        drop(host.set("runtimeMode", "approval-required"));
+        let _ = host.reached("set approval-required").await.send(Go::Through);
+        let renamed = host.run(json!({ "type": "rename-thread", "threadId": HeldHost::THREAD, "title": "Renamed" })).await.unwrap();
+        assert_eq!(renamed["host"]["threads"][0]["runtimeMode"], "approval-required");
+        let sending = host.send("Composed");
+        let _ = host.reached("send Composed in approval-required").await.send(Go::Through);
+        assert_eq!(sending.await.unwrap()["error"], Value::Null);
         host.coord.shutdown().await;
     }
 
