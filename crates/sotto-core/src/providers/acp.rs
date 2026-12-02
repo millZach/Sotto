@@ -1335,8 +1335,10 @@ impl ProviderAdapter for AcpAdapter {
         })
     }
 
-    fn keeps_permission_mode(&self, thread_id: &str, started: bool) -> bool {
-        started || self.shared.records.lock().unwrap().contains_key(thread_id)
+    /// Only Grok Build is given a mode, as its session is made (`grok_policy_meta`).
+    fn keeps_permission_mode(&self, thread_id: &str, started: bool) -> Option<&'static str> {
+        let instead = if self.config.flavor == AcpFlavor::Grok { crate::provider::MODE_IN_A_NEW_THREAD } else { crate::provider::MODE_ON_NODE };
+        (started || self.shared.records.lock().unwrap().contains_key(thread_id)).then_some(instead)
     }
 
     fn create_thread(

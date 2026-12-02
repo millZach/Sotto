@@ -6602,8 +6602,9 @@ impl CoordinatorActor {
         // A change of mode its session would not follow is refused whole, whatever else the command changes (#2973).
         let changes = |wanted: Option<&str>, has: &Option<String>| wanted.is_some_and(|mode| has.as_deref() != Some(mode));
         if changes(runtime_mode, &thread.runtime_mode) || changes(provider_mode, &thread.provider_mode) {
-            if let Some(adapter) = self.providers.get(&model.provider_id).filter(|a| a.keeps_permission_mode(thread_id, started)) {
-                return Err(format!("{}’s permission mode can’t change on this host once a thread has started. Nothing was changed. Start a new thread in the mode you want.", adapter.name()));
+            let kept = self.providers.get(&model.provider_id).and_then(|a| Some((a.name(), a.keeps_permission_mode(thread_id, started)?)));
+            if let Some((provider, instead)) = kept {
+                return Err(format!("{provider}’s permission mode can’t change on this host once a thread has started. Nothing was changed. {instead}"));
             }
         }
         // The composer's send is on another lane and names the settings the thread had when it left, so none change under
@@ -15759,7 +15760,7 @@ mod tests {
 
         let effort = coord.shell(true).await.unwrap()["host"]["threads"][0]["reasoningEffort"].clone();
         let refused = configure(json!({ "runtimeMode": "approval-required", "reasoningEffort": "high" })).await.unwrap();
-        assert_eq!(refused["error"], "Codex’s permission mode can’t change on this host once a thread has started. Nothing was changed. Start a new thread in the mode you want.");
+        assert_eq!(refused["error"], "Codex’s permission mode can’t change on this host once a thread has started. Nothing was changed. To choose the mode, run the thread on a host set to Node.");
         let thread = &refused["host"]["threads"][0];
         assert_eq!((&thread["runtimeMode"], &thread["reasoningEffort"]), (&json!("full-access"), &effort));
         assert_ne!(effort, "high");

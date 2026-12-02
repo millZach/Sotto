@@ -132,6 +132,11 @@ pub enum ProviderEvent {
     },
 }
 
+/// The end of a refused change of permission mode, where a new thread starts in the mode chosen for it.
+pub const MODE_IN_A_NEW_THREAD: &str = "Start a new thread in the mode you want.";
+/// The same where this host gives the provider no mode, not even a new thread's; the Host program control's word is Node.
+pub const MODE_ON_NODE: &str = "To choose the mode, run the thread on a host set to Node.";
+
 /// Language-neutral provider adapter interface implemented by Codex, Claude Code, and held/mock
 /// providers in `sotto-core`.
 pub trait ProviderAdapter: Send + Sync {
@@ -180,12 +185,13 @@ pub trait ProviderAdapter: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
-    /// Whether this thread's session keeps the permission mode it has whatever mode is chosen, so a change of it is refused
-    /// rather than reported and not followed (#2973). `started` is whether Sotto has seen the session start; an adapter
-    /// that answers by it counts a session its own record names too, as a first send that failed leaves one. Answer false
-    /// for a session only where the next turn runs in the chosen mode or its send fails.
-    fn keeps_permission_mode(&self, _thread_id: &str, started: bool) -> bool {
-        started
+    /// What the user can do instead where this thread's session keeps the permission mode it has whatever mode is chosen,
+    /// so a change of it is refused rather than reported and not followed (#2973). `started` is whether Sotto has seen the
+    /// session start; an adapter that answers by it counts a session its own record names too, as a first send that failed
+    /// leaves one. Answer `None` for a session only where the next turn runs in the chosen mode or its send fails, and
+    /// `MODE_IN_A_NEW_THREAD` only where a new thread's first start uses the mode.
+    fn keeps_permission_mode(&self, _thread_id: &str, started: bool) -> Option<&'static str> {
+        started.then_some(MODE_ON_NODE)
     }
 
     /// Early-starts a thread's provider session when the user begins typing (`start-thread-session`),
