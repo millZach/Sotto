@@ -1274,6 +1274,12 @@ pub struct ThreadToolFacts {
     pub owlet: bool,
 }
 
+/// The facts a native fork's thread will carry once made, as its `ThreadStarted` record writes them: the chosen model's
+/// provider, an ordinary project thread, never an owlet.
+fn fork_tool_facts(model: &AgentModel) -> ThreadToolFacts {
+    ThreadToolFacts { provider_id: model.provider_id.clone(), kind: Some("project".into()), owlet: false }
+}
+
 struct PullRequestReadPlan {
     folder: String,
     reference: String,
@@ -1812,7 +1818,7 @@ impl CoordinatorHandle {
     }
 
     /// What Sotto's tool servers ask of a thread this host holds before giving it one: its provider, its kind and whether
-    /// it is an owlet. `None` when the host holds no such thread.
+    /// it is an owlet. `None` when the host holds no such thread and is not making it as a native fork.
     pub async fn thread_tool_facts(&self, thread_id: String) -> Result<Option<ThreadToolFacts>, CoordinatorError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
@@ -2678,6 +2684,10 @@ struct CoordinatorActor {
     busy_thread_ids: HashSet<String>,
     thread_queues: HashMap<String, VecDeque<PendingCommand>>,
     in_flight_sends: HashMap<String, InFlightSend>,
+    /// The threads a native fork is making, by their new ID, with the facts their record will carry: Node makes the
+    /// record before it asks the provider for the copy, so the copy's launch is given the thread's tool servers. Each goes
+    /// when its fork's outcome comes back.
+    forks_starting: HashMap<String, ThreadToolFacts>,
     /// The worktree folders being removed (ADR-0041): no Git status read starts in one, as Node's `gitStatus.hold` keeps
     /// one from starting.
     held_worktree_folders: FolderHolds,
@@ -2902,6 +2912,7 @@ impl CoordinatorActor {
             busy_thread_ids: HashSet::new(),
             thread_queues: HashMap::new(),
             in_flight_sends: HashMap::new(),
+            forks_starting: HashMap::new(),
             held_worktree_folders: FolderHolds::default(),
             git_probes_running: HashMap::new(),
             folder_idle_waiters: HashMap::new(),
@@ -3180,11 +3191,16 @@ impl CoordinatorActor {
                 let _ = reply.send(is_owlet);
             }
             ActorMessage::GetThreadToolFacts { thread_id, reply } => {
-                let facts = self.threads.iter().find(|t| t.id == thread_id).map(|thread| ThreadToolFacts {
-                    provider_id: thread.provider_id.clone(),
-                    kind: thread.kind.clone(),
-                    owlet: crate::owlets::is_owlet_thread(&thread.extra),
-                });
+                let facts = self
+                    .threads
+                    .iter()
+                    .find(|t| t.id == thread_id)
+                    .map(|thread| ThreadToolFacts {
+                        provider_id: thread.provider_id.clone(),
+                        kind: thread.kind.clone(),
+                        owlet: crate::owlets::is_owlet_thread(&thread.extra),
+                    })
+                    .or_else(|| self.forks_starting.get(&thread_id).cloned());
                 let _ = reply.send(facts);
             }
             ActorMessage::GetToldUserMessage { thread_id, reply } => {
@@ -5981,6 +5997,7 @@ impl CoordinatorActor {
                 held_folder,
                 result,
             } => {
+                self.forks_starting.remove(&new_thread_id);
                 if let Some(folder) = held_folder {
                     self.held_worktree_folders.release(&folder);
                 }
@@ -10054,6 +10071,9 @@ impl CoordinatorActor {
         let start_from_origin = parsed.start_from_origin;
         let new_thread_id = parsed.new_thread_id;
         let agent_id = parsed.agent_id;
+        if adapter.is_some() {
+            self.forks_starting.insert(new_thread_id.clone(), fork_tool_facts(&model));
+        }
 
         tokio::spawn(async move {
             let prep = tokio::task::spawn_blocking({
@@ -10311,6 +10331,9 @@ impl CoordinatorActor {
         let new_thread_id = parsed.new_thread_id;
         let message_id = parsed.message_id;
         let title = crate::thread_starts::take_utf16(&format!("Fork of {}", source.title), 240);
+        if adapter.is_some() {
+            self.forks_starting.insert(new_thread_id.clone(), fork_tool_facts(&model));
+        }
 
         tokio::spawn(async move {
             let prep = tokio::task::spawn_blocking({
@@ -18206,9 +18229,14 @@ mod tests {
 
     #[tokio::test]
     async fn fork_thread_native_provider_populates_history_and_rolls_back_on_refusal() {
+        /// What each fork saw: its own thread's facts, then an unknown thread's.
+        type FactsSeen = Arc<std::sync::Mutex<Vec<(Option<ThreadToolFacts>, Option<ThreadToolFacts>)>>>;
         struct ForkingCodexAdapter {
             model_id: String,
             should_fail: Arc<std::sync::atomic::AtomicBool>,
+            /// The coordinator, so the fork can ask what Sotto's tool servers would ask of the thread it is making.
+            coord: Arc<std::sync::OnceLock<CoordinatorHandle>>,
+            facts_seen: FactsSeen,
         }
         impl ProviderAdapter for ForkingCodexAdapter {
             fn id(&self) -> &str { "codex" }
@@ -18257,9 +18285,13 @@ mod tests {
             fn answer_request(&self, _: AnswerRequestInput) -> BoxFuture<'_, Result<(), String>> { Box::pin(async { Ok(()) }) }
             fn interrupt(&self, _: String) -> BoxFuture<'_, Result<(), String>> { Box::pin(async { Ok(()) }) }
             fn compact(&self, _: String) -> BoxFuture<'_, Result<(), String>> { Box::pin(async { Ok(()) }) }
-            fn fork_thread(&self, _req: crate::provider::ThreadForkRequest) -> BoxFuture<'_, Result<crate::provider::ThreadForkResult, String>> {
+            fn fork_thread(&self, req: crate::provider::ThreadForkRequest) -> BoxFuture<'_, Result<crate::provider::ThreadForkResult, String>> {
                 let fail = self.should_fail.load(std::sync::atomic::Ordering::SeqCst);
                 Box::pin(async move {
+                    let coord = self.coord.get().expect("coordinator handle").clone();
+                    let own = coord.thread_tool_facts(req.thread_id.clone()).await.unwrap();
+                    let unknown = coord.thread_tool_facts("33333333-3333-4333-8333-333333333333".into()).await.unwrap();
+                    self.facts_seen.lock().unwrap().push((own, unknown));
                     if fail {
                         return Err(crate::thread_starts::FORK_SOURCE_MISSING.into());
                     }
@@ -18304,13 +18336,21 @@ mod tests {
         std::fs::create_dir_all(&proj_dir).unwrap();
         let model_id = public_provider_entity_id("codex", "model", "gpt-5-codex");
         let should_fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let coord_cell = Arc::new(std::sync::OnceLock::new());
+        let facts_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut providers: BTreeMap<String, Arc<dyn ProviderAdapter>> = BTreeMap::new();
         providers.insert(
             "codex".into(),
-            Arc::new(ForkingCodexAdapter { model_id: model_id.clone(), should_fail: Arc::clone(&should_fail) }),
+            Arc::new(ForkingCodexAdapter {
+                model_id: model_id.clone(),
+                should_fail: Arc::clone(&should_fail),
+                coord: Arc::clone(&coord_cell),
+                facts_seen: Arc::clone(&facts_seen),
+            }),
         );
 
         let coord = CoordinatorHandle::spawn(dir.path().to_path_buf(), "host-fork".into(), true, providers).unwrap();
+        let _ = coord_cell.set(coord.clone());
         let client = ClientContext { client_id: "desktop-1".into(), user: "Zach".into(), may_answer: true };
         let obj = |v: Value| v.as_object().unwrap().clone();
 
@@ -18357,6 +18397,11 @@ mod tests {
         let detail = coord.detail(ok_tid.into()).await.unwrap().expect("forked detail");
         assert_eq!(detail.messages.len(), 2);
         assert_eq!(detail.messages[1].text, "Copied reply");
+        // While the provider made the copy, its thread already had the facts its record now carries, as Node's record
+        // exists before its fork, so its launch is given Sotto's tool servers; a thread nobody is making still had none.
+        let made = ThreadToolFacts { provider_id: "codex".into(), kind: Some("project".into()), owlet: false };
+        assert_eq!(facts_seen.lock().unwrap().as_slice(), &[(Some(made.clone()), None)]);
+        assert_eq!(coord.thread_tool_facts(ok_tid.into()).await.unwrap(), Some(made.clone()));
 
         // Refused native fork leaves zero trace of `newThreadId`.
         should_fail.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -18367,6 +18412,9 @@ mod tests {
             .unwrap();
         assert_eq!(fail_shell["error"].as_str(), Some(crate::thread_starts::FORK_SOURCE_MISSING));
         assert!(fail_shell["host"]["threads"].as_array().unwrap().iter().all(|t| t["id"] != fail_tid));
+        // The refused fork's thread had its facts while it was being made, and has none once refused.
+        assert_eq!(facts_seen.lock().unwrap()[1], (Some(made), None));
+        assert_eq!(coord.thread_tool_facts(fail_tid.into()).await.unwrap(), None);
         // L7: refused async fork keeps global shell error clean for other clients.
         assert_eq!(coord.shell(true).await.unwrap()["error"], Value::Null);
 

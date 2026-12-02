@@ -2953,6 +2953,67 @@ mod tests {
         assert_eq!(adapter.scoped_servers("t", None).await.unwrap().len(), 1);
     }
 
+    /// A native fork's `thread/fork` carries the new thread's servers on the fake Codex, as Node's fork is given them.
+    #[tokio::test]
+    async fn a_fork_carries_its_tool_servers() {
+        const FAKE_CODEX: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/fakeCodexAppServer.mjs");
+        let data = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let cwd = work.path().to_string_lossy().into_owned();
+        let adapter = CodexAdapter::new(CodexAdapterConfig::fake(data.path().to_path_buf(), FAKE_CODEX.into()));
+        let (events, _events_rx) = mpsc::unbounded_channel();
+        adapter.connect(events).await.unwrap();
+        let model_id = adapter.models()[0].id.clone();
+        let seed = || crate::provider::ThreadRecordSeed { project_id: "project-1".into(), title: "Fix the build".into(), created_at: "2026-12-01T10:00:00.000Z".into() };
+        let send = |thread_id: &str| SendMessageRequest {
+            thread_id: thread_id.into(),
+            record_seed: seed(),
+            message_id: format!("m-{thread_id}"),
+            cwd: cwd.clone(),
+            model_id: Some(model_id.clone()),
+            reasoning_effort: Some("low".into()),
+            runtime_mode: Some("approval-required".into()),
+            text: "Hello".into(),
+            command_id: format!("c-{thread_id}"),
+            draft_id: format!("d-{thread_id}"),
+            attachments: Vec::new(),
+            owlet_instructions: None,
+        };
+        let fork = |thread_id: &str| ThreadForkRequest {
+            thread_id: thread_id.into(),
+            source_thread_id: "source".into(),
+            record_seed: seed(),
+            cwd: cwd.clone(),
+            model_id: model_id.clone(),
+            reasoning_effort: None,
+            runtime_mode: Some("approval-required".into()),
+            agent_id: None,
+            message_id: None,
+        };
+        let requests = |method: &str| -> Vec<Value> {
+            std::fs::read_to_string(data.path().join("requests.jsonl"))
+                .unwrap_or_default()
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .filter(|request| request["method"] == method)
+                .collect()
+        };
+
+        // The source starts with none of the fork's servers.
+        adapter.use_thread_tools(crate::thread_tools::test_support::one_thread("fork"));
+        adapter.send_message(send("source")).await.unwrap();
+        assert!(requests("thread/start")[0]["params"]["config"].get("mcp_servers").is_none());
+
+        assert!(adapter.fork_thread(fork("fork")).await.unwrap().accepted);
+        let forked = requests("thread/fork");
+        assert_eq!(forked.len(), 1);
+        assert_eq!(
+            forked[0]["params"]["config"]["mcp_servers"],
+            json!({ "sotto_watcher": { "url": "http://127.0.0.1:4100/mcp", "default_tools_approval_mode": "approve", "http_headers": { "Authorization": "Bearer t" } } })
+        );
+        adapter.disconnect().await.unwrap();
+    }
+
     /// A thread's start, resume and fork config carry its servers as Node's `threadConfig` writes them.
     #[test]
     fn a_threads_start_and_resume_carry_its_tool_servers_as_node_writes_them() {
