@@ -21,7 +21,8 @@ import { join } from 'node:path'
 // `session/start` takes a `permissionProfile` (Muse's `:ask-me` and `:auto-review`), refused when script.json says
 // `permissionProfiles: false`; a session started with one reports its reviewer in `permissionState`, or the one
 // script.json's `reviewerAuthority` names, to a connection that asked for the experimental API and unless script.json
-// says `permissionStateHidden`. `session/read` serves a stored session without attaching it.
+// says `permissionStateHidden`. `session/read` serves a stored session without attaching it; `rejectRead` refuses it as a
+// memory-only host does, and `holdRead` never answers it.
 // `parkSetModel` holds one session/setModel for the model it names until a `release-set-model` action answers it,
 // saying nothing.
 // `parkInterruptEnd` answers one turn/interrupt, says `session/contextUsage` of `parkInterruptEnd` tokens, and holds the
@@ -388,6 +389,8 @@ createInterface({ input: process.stdin }).on('line', line => {
       notify('session/contextUsage', { sessionId: session.sessionId, usedTokens: 654 })
     } else result(snapshot)
   } else if (frame.method === 'session/read') {
+    if (script.holdRead) return
+    if (script.rejectRead) { fail('methodNotFound', 'method not found'); return }
     const session = sessions[p.sessionId] ?? (ephemeral ? undefined : current().sessions[p.sessionId])
     if (!session) { fail('sessionNotFound', 'Unknown session'); return }
     result({ session: view(session, true), history: { mode: 'inline', items: p.excludeItems === false ? session.items : null, totalItemCount: session.items.length, nextCursor: null, snapshot: null }, pendingRequests: [], viewCursor: cursor(session) })
