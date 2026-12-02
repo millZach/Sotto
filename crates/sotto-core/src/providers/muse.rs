@@ -42,6 +42,10 @@ const MUSE_NOT_SIGNED_IN: &str = "Muse is not signed in on this machine. Run mus
 const MUSE_REQUESTS_UNREAD: &str = "Sotto could not read what Muse is still asking. Nothing was sent. Try again.";
 /// What a send says when Muse has requests open and no way to list them.
 const MUSE_REQUESTS_UNLISTED: &str = "Muse is still asking something in this thread, and this version of Muse cannot tell Sotto what. Nothing was sent. Update Muse, then send again.";
+/// What a send says when its thread's host went, or said nothing, before the session was open.
+const MUSE_NOT_OPENED: &str = "Muse stopped or did not answer while this thread was being opened, so your message was not sent. Send it again.";
+/// What a send says when the host went with the message on its way.
+const MUSE_SEND_LOST: &str = "Muse stopped before it confirmed your message, so it may not have been read. Look at the thread before you send it again.";
 /// What a send says while the thread has a request up, in Node's words.
 const MUSE_REQUESTS_OPEN: &str = "Answer the pending Muse request before sending another prompt.";
 /// What a send says when the session cannot be put in the thread's permission mode, so no turn runs in another.
@@ -313,6 +317,11 @@ impl MspRejection {
     fn plain(message: impl Into<String>) -> Self {
         Self { message: message.into(), refused: false, kind: None }
     }
+
+    /// Muse's own words where it refused, and `unanswered` where it never answered.
+    fn said(self, unanswered: &str) -> String {
+        if self.refused { self.message } else { unanswered.into() }
+    }
 }
 
 type PendingMspMap = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, MspRejection>>>>>;
@@ -497,19 +506,17 @@ impl MspProcess {
                 } else if has_method {
                     let method = val["method"].as_str().unwrap_or("");
                     let params = val.get("params").cloned().unwrap_or(Value::Null);
-                    if method == "approval/requested" || method == "approval/updated" {
+                    if matches!(method, "approval/requested" | "approval/updated" | "userInput/requested") {
                         let Some(owner) = &owner else { continue };
-                        let unread = RequestsRead::begin(&reader.shared, owner);
-                        if !reader.shared.hear_approval(&params, method == "approval/updated", owner, &reader) {
-                            if let Some(host) = reader_host.upgrade() {
-                                // This reader delivers the answer the read waits for, so the read runs on its own.
-                                tokio::spawn(reread_or_end(host, unread, timeout_ms));
-                            }
+                        if reader.shared.hear_request(method, &params, owner, &reader) {
+                            continue;
                         }
-                        continue;
-                    } else if method == "userInput/requested" {
-                        reader.shared.show_question(&params, &reader, None);
-                        continue;
+                        // As in Node, one Sotto cannot read ends the host rather than leave up a card that is not what Muse
+                        // asks. The host goes as one that exited does, below, and only the thread's next send starts another.
+                        if let Some(mut child) = reader_host.upgrade().and_then(|host| host.child.lock().unwrap().take()) {
+                            let _ = child.start_kill();
+                        }
+                        break;
                     } else if method == "turn/completed" {
                         if let (Some((thread_id, from)), Some(host)) = (reader.shared.tools_audit_failed(&params, &reader.tools), reader_host.upgrade()) {
                             // The gate closes before the turn shows failed, so a send that follows waits for the outcome. The
@@ -549,6 +556,11 @@ impl MspProcess {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, tx);
+        // A host marked gone before this has already let its waiting requests go.
+        if self.gone.load(Ordering::SeqCst) {
+            self.pending.lock().unwrap().remove(&id);
+            return Err(MspRejection::plain("Muse process is not running."));
+        }
         let payload = json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -610,11 +622,6 @@ impl MspProcess {
 
     async fn shutdown(&self) {
         self.gone.store(true, Ordering::SeqCst);
-        self.kill().await;
-    }
-
-    /// Ends the host's process. One not marked `gone` first is taken for one that exited by itself.
-    async fn kill(&self) {
         let child = self.child.lock().unwrap().take();
         if let Some(mut c) = child {
             let _ = c.kill().await;
@@ -776,29 +783,26 @@ impl MuseSharedState {
         }
     }
 
-    /// What a thread's host says of an approval: an `approval/requested`, or an `update` of the card that is up, if one is.
-    /// Answers whether it could be read. One that could not takes down the approval's card, or every card of the thread's
-    /// when it names no approval, so no answer goes to a stage the user was not shown.
-    fn hear_approval(&self, said: &Value, update: bool, owner: &str, host: &MuseHost) -> bool {
-        if named(said, &["sessionId"]) && said["sessionId"].as_str().and_then(|session_id| self.resolve_sotto(session_id)).as_deref() != Some(owner) {
-            return true;
+    /// What a thread's host says Muse asks: an approval, an update of the one whose card is up, or a question. Answers whether
+    /// it reads as Node's schemas have it. Nothing is shown of one that does not, or of another session's.
+    fn hear_request(&self, method: &str, said: &Value, owner: &str, host: &MuseHost) -> bool {
+        let reads = match method {
+            "approval/requested" => reads_as_approval(said),
+            "approval/updated" => named(said, &["approvalId", "sessionId"]) && reads_as_stage(said),
+            _ => reads_as_question(said),
+        };
+        if !reads || said["sessionId"].as_str().and_then(|session_id| self.resolve_sotto(session_id)).as_deref() != Some(owner) {
+            return reads;
         }
-        let approval_id = said["approvalId"].as_str().filter(|id| !id.is_empty());
-        if !(if update { named(said, &["approvalId", "sessionId"]) && reads_as_stage(said) } else { reads_as_approval(said) }) {
-            // Noted whether or not its card is up, so a read already under way shows nothing older.
-            if let Some(approval_id) = approval_id {
-                self.requests.lock().unwrap().note(owner, approval_id);
-            }
-            self.end_requests(owner, |_, up, _| approval_id.is_none_or(|approval_id| up == approval_id));
-            return false;
-        }
-        if update {
-            let up = self.requests.lock().unwrap().card_of(owner, approval_id.unwrap_or_default()).map(|(_, approval)| refreshed_approval(approval, said));
+        if method == "userInput/requested" {
+            self.show_question(said, host, None);
+        } else if method == "approval/requested" {
+            self.show_approval(said, host, None);
+        } else {
+            let up = self.requests.lock().unwrap().card_of(owner, said["approvalId"].as_str().unwrap_or_default()).map(|(_, approval)| refreshed_approval(approval, said));
             if let Some(refreshed) = up {
                 self.show_approval(&refreshed, host, None);
             }
-        } else {
-            self.show_approval(said, host, None);
         }
         true
     }
@@ -858,7 +862,7 @@ impl MuseSharedState {
         };
         let card_id = muse_id("input", user_input_id);
         let questions = input["questions"].as_array().cloned().unwrap_or_default();
-        let text = questions.first().and_then(|question| question["question"].as_str()).unwrap_or("Answer Muse question").to_string();
+        let text = input["questions"][0]["question"].clone();
         let mut requests = self.requests.lock().unwrap();
         if host.over() || since.is_some_and(|since| !requests.unchanged(&thread_id, &card_id, since)) {
             return;
@@ -923,10 +927,8 @@ impl MuseSharedState {
         self.save_records();
     }
 
-    /// Whether Muse asks something in the thread, as far as is known: a card is up, or what it asks is being read.
-    fn asks(&self, thread_id: &str) -> bool {
-        let requests = self.requests.lock().unwrap();
-        requests.reads.contains_key(thread_id) || requests.cards.values().any(|request| request.thread_id() == thread_id)
+    fn has_cards(&self, thread_id: &str) -> bool {
+        self.requests.lock().unwrap().cards.values().any(|request| request.thread_id() == thread_id)
     }
 
     /// Takes down every card the thread has up.
@@ -1200,19 +1202,6 @@ impl MspProcess {
             self.shared.show_question(question, self, Some(read.since));
         }
         Ok(())
-    }
-}
-
-/// Reads what Muse still asks after it said something of an approval that could not be read. With no good read the host is
-/// ended and goes as one that exited, as Node ends a host whose frame it cannot read: its thread's cards go, its turn ends
-/// saying so, and the next send opens the session again and reads the list before anything is sent. `unread` is a read from
-/// before that card went down, so no send goes in between (`asks`).
-async fn reread_or_end(host: Arc<MspProcess>, unread: RequestsRead, timeout_ms: u64) {
-    let session_id = host.shared.records.lock().unwrap().get(&unread.thread_id).map(|record| record.muse_session_id.clone());
-    if let Some(session_id) = session_id {
-        if host.reread_requests(&unread.thread_id, &session_id, timeout_ms).await.is_err() {
-            host.kill().await;
-        }
     }
 }
 
@@ -1670,8 +1659,8 @@ impl MuseAdapter {
     }
 
     /// Puts a session on a model, and says so on its thread's record.
-    async fn set_model(&self, proc: &MspProcess, thread_id: &str, session_id: &str, model: &str) -> Result<(), String> {
-        proc.call("session/setModel", json!({ "commandId": muse_command_id(), "sessionId": session_id, "model": { "modelId": model } }), self.config.request_timeout_ms).await?;
+    async fn set_model(&self, proc: &MspProcess, thread_id: &str, session_id: &str, model: &str) -> Result<(), MspRejection> {
+        proc.request("session/setModel", json!({ "commandId": muse_command_id(), "sessionId": session_id, "model": { "modelId": model } }), self.config.request_timeout_ms).await?;
         self.shared.took(thread_id, session_id, |record| record.model_id = Some(model.to_string()));
         Ok(())
     }
@@ -1718,9 +1707,7 @@ impl MuseAdapter {
                     "approvalMode": muse_approval_mode(req.runtime_mode.as_deref()),
                 });
                 tools.carry_in(&mut params);
-                let res = proc
-                    .call("session/start", params, self.config.request_timeout_ms)
-                    .await?;
+                let res = proc.request("session/start", params, self.config.request_timeout_ms).await.map_err(|rejection| rejection.said(MUSE_NOT_OPENED))?;
                 let sid = res
                     .get("session")
                     .and_then(|s| s.get("sessionId"))
@@ -1768,7 +1755,7 @@ impl MuseAdapter {
                     tools.carry_in(&mut params);
                     // A refused resume fails the send with Muse's own words, as Node's open throws, rather than a turn
                     // that cannot start. Only one that went through built the runtime, so the next send asks again.
-                    let resumed = proc.call("session/resume", params, self.config.request_timeout_ms).await?;
+                    let resumed = proc.request("session/resume", params, self.config.request_timeout_ms).await.map_err(|rejection| rejection.said(MUSE_NOT_OPENED))?;
                     if carried {
                         proc.tools.resumed_with_tools.store(true, Ordering::SeqCst);
                     }
@@ -1790,13 +1777,13 @@ impl MuseAdapter {
                     }
                 }
                 // As Node's send refuses. The coordinator could not know of one the open has just brought back.
-                if self.shared.asks(&req.thread_id) {
+                if self.shared.has_cards(&req.thread_id) {
                     return Err(MUSE_REQUESTS_OPEN.into());
                 }
                 // A session Muse has not confirmed the settings of is put on both before its first turn, the mode last,
                 // since Muse taking it is what can end that (`set_mode`). One Muse does not take fails the send.
                 if rec.extra.contains_key(PENDING_MODE) || rec.model_id.as_deref() != Some(raw_model.as_str()) {
-                    self.set_model(&proc, &req.thread_id, &rec.muse_session_id, &raw_model).await?;
+                    self.set_model(&proc, &req.thread_id, &rec.muse_session_id, &raw_model).await.map_err(|rejection| rejection.said(MUSE_NOT_OPENED))?;
                 }
                 let _settings = proc.settings.lock().await;
                 // Read again: a mode the user chose since this send began is newer than the one it carries, and so is one Muse
@@ -2136,7 +2123,7 @@ impl ProviderAdapter for MuseAdapter {
                 .get(&req.thread_id)
                 .cloned();
             let rpc = if let Some(expected_turn) = active {
-                proc.call(
+                proc.request(
                     "turn/steer",
                     json!({
                         "sessionId": muse_sid,
@@ -2148,7 +2135,7 @@ impl ProviderAdapter for MuseAdapter {
                 )
                 .await
             } else {
-                proc.call(
+                proc.request(
                     "turn/start",
                     json!({
                         "sessionId": muse_sid,
@@ -2180,13 +2167,13 @@ impl ProviderAdapter for MuseAdapter {
                         provider_latency_ms: latency,
                     })
                 }
-                Err(e) if e.starts_with("timeout:") => Ok(SendMessageAck {
+                Err(rejection) if rejection.message.starts_with("timeout:") => Ok(SendMessageAck {
                     message_id,
                     turn_id: Uuid::new_v4().to_string(),
                     status: "uncertain".into(),
                     provider_latency_ms: latency,
                 }),
-                Err(e) => Err(e),
+                Err(rejection) => Err(rejection.said(MUSE_SEND_LOST)),
             }
         })
     }
@@ -2305,7 +2292,7 @@ impl ProviderAdapter for MuseAdapter {
                 };
                 let model = model_id.as_deref().map(|model| parse_public_provider_entity_id(model).map_or(model.to_string(), |(_, _, raw)| raw.to_string()));
                 if let Some(model) = model.filter(|model| rec.model_id.as_ref() != Some(model)) {
-                    self.set_model(proc, &thread_id, &rec.muse_session_id, &model).await?;
+                    self.set_model(proc, &thread_id, &rec.muse_session_id, &model).await.map_err(|rejection| rejection.message)?;
                 }
                 if let Some(mode) = mode {
                     self.set_mode(proc, &thread_id, &rec.muse_session_id, &mode, true).await?;
@@ -2641,7 +2628,7 @@ mod tests {
         let session = adapter.shared.records.lock().unwrap()["t"].muse_session_id.clone();
         let choices = json!([{ "choiceId": "yes", "decision": "approved", "label": "Allow once", "scope": "once" }]);
         let earlier = json!({ "sessionId": session, "approvalId": approval, "subject": { "kind": "shell", "command": "make deploy" }, "availableChoices": choices, "currentRequirementId": { "approvalId": approval, "sourceIndex": 0 } });
-        assert!(adapter.shared.hear_approval(&earlier, true, "t", &adapter.thread_procs.lock().await["t"]));
+        assert!(adapter.shared.hear_request("approval/updated", &earlier, "t", &adapter.thread_procs.lock().await["t"]));
         assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(event, ProviderEvent::RequestOpened { .. })), "no card for the stage the user answered");
         adapter.answer_request(answer(&second)).await.unwrap();
         let stages: Vec<Value> = frames(dir.path(), "approval/decide").iter().map(|frame| frame["params"]["requirementId"]["sourceIndex"].clone()).collect();
@@ -3044,7 +3031,7 @@ mod tests {
         // One settled while the list is read is not brought back by it, and one asked since is not taken by it.
         let host = adapter.thread_procs.lock().await["t"].clone();
         let session = adapter.shared.records.lock().unwrap()["t"].muse_session_id.clone();
-        let asked = |id: &str| json!({ "sessionId": session, "userInputId": id, "questions": [] });
+        let asked = |id: &str| json!({ "sessionId": session, "userInputId": id, "questions": [{ "question": "Which?" }] });
         adapter.shared.show_question(&asked("input-1"), &host, None);
         let read = RequestsRead::begin(&adapter.shared, "t");
         adapter.shared.end_question("t", &muse_id("input", "input-1"));
@@ -3405,102 +3392,93 @@ mod tests {
         let _ = adapter.disconnect().await;
     }
 
-    /// A stage that does not read whole, in an update or an ask, never leaves the command of the stage before on a card the
-    /// user can answer. Its card goes, and what Muse holds is read and shown: its own words for the stage it is now at.
+    /// As in Node, an approval, an update or a question that does not read ends its host at once: every card of the thread's
+    /// goes, its turn ends and says why, and no other host starts until the user's next send, which shows what Muse asks.
     #[tokio::test]
-    async fn a_stage_that_does_not_read_whole_is_read_from_the_list() {
-        for (said, omit) in [("permission-update", "subject"), ("permission-update", "availableChoices"), ("permission-update", "currentRequirementId"), ("permission-update", "approvalId"), ("permission-update", "sessionId"), ("repeat-permission", "subject"), ("repeat-permission", "turnId")] {
+    async fn a_request_that_does_not_read_ends_its_host() {
+        for (said, omit) in [
+            ("permission-update", "subject"),
+            ("permission-update", "approvalId"),
+            ("permission-update", "sessionId"),
+            ("repeat-permission", "subject"),
+            ("repeat-permission", "sessionId"),
+            ("question", "questions"),
+            ("question", "turnId"),
+        ] {
             let (dir, adapter) = fake(json!({}));
             let (tx, mut events) = mpsc::unbounded_channel();
             *adapter.shared.events_tx.lock().unwrap() = Some(tx);
             adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+            act(dir.path(), &adapter, "t", json!({ "type": "question", "text": "Which port?" })).await;
+            next_card(&mut events).await.unwrap();
             act(dir.path(), &adapter, "t", json!({ "type": "permission", "text": "make deploy", "stages": 3 })).await;
-            let first = next_card(&mut events).await.unwrap();
-            act(dir.path(), &adapter, "t", json!({ "type": said, "omit": omit })).await;
-            let shown = next_card(&mut events).await.unwrap();
-            let later = said == "permission-update";
-            assert_eq!((shown["text"] == "make deploy (stage 2)", shown["id"] != first["id"]), (later, later), "{said} {omit}");
-            assert_eq!(stands(&adapter, &first).is_none(), later, "{said} {omit}");
-            assert_eq!(frames(dir.path(), "approval/listPending").len(), 1, "{said} {omit}");
-            adapter.answer_request(deny(&shown)).await.unwrap();
-            let decided = &frames(dir.path(), "approval/decide")[0]["params"];
-            assert_eq!(decided["requirementId"]["sourceIndex"], json!(i64::from(later)), "{said} {omit}");
-            let _ = adapter.disconnect().await;
-        }
-    }
-
-    /// With no good read of the list nothing is left for the user to answer: the host is ended, as Node ends one whose frame
-    /// it cannot read, its turn says so, and the next send shows what Muse holds.
-    #[tokio::test]
-    async fn a_stage_that_cannot_be_read_at_all_is_never_answerable() {
-        for (said, up) in [("permission-update", true), ("repeat-permission", true), ("repeat-permission", false)] {
-            let (dir, adapter) = fake(json!({ "suppressApproval": !up }));
-            let (tx, mut events) = mpsc::unbounded_channel();
-            *adapter.shared.events_tx.lock().unwrap() = Some(tx);
-            adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
-            act(dir.path(), &adapter, "t", json!({ "type": "permission", "text": "make deploy", "stages": 3 })).await;
-            let first = if up { next_card(&mut events).await } else { None };
-            script(dir.path(), json!({ "rejectPendingList": true }));
-            act(dir.path(), &adapter, "t", json!({ "type": said, "omit": "subject" })).await;
+            let card = next_card(&mut events).await.unwrap();
+            let host = adapter.thread_procs.lock().await["t"].clone();
+            let pid = host.child.lock().unwrap().as_ref().unwrap().id().unwrap();
+            act(dir.path(), &adapter, "t", json!({ "type": said, "omit": omit, "text": "Which database?" })).await;
             let seen = events_until(&mut events, |event| matches!(event, ProviderEvent::TurnCompleted { .. })).await;
-            assert!(matches!(seen.last(), Some(ProviderEvent::TurnCompleted { status, .. }) if status == "failed"), "{said}: {seen:?}");
-            assert!(!seen.iter().any(|event| matches!(event, ProviderEvent::RequestOpened { .. })), "{said}: {seen:?}");
+            assert!(matches!(seen.last(), Some(ProviderEvent::TurnCompleted { status, .. }) if status == "failed"), "{said} {omit}: {seen:?}");
+            assert!(seen.iter().any(|event| matches!(event, ProviderEvent::ActivityUpserted { activity, .. } if activity["error"] == THREAD_PROCESS_LOST)), "{said} {omit}: {seen:?}");
+            assert_eq!(seen.iter().filter(|event| matches!(event, ProviderEvent::RequestCleared { .. })).count(), 2, "{said} {omit}: {seen:?}");
+            assert!(!seen.iter().any(|event| matches!(event, ProviderEvent::RequestOpened { .. })), "{said} {omit}: {seen:?}");
             host_gone(&adapter).await;
-            assert!(adapter.shared.requests.lock().unwrap().cards.is_empty(), "{said}");
-            if let Some(first) = &first {
-                assert!(adapter.answer_request(approve(first)).await.is_err(), "{said}");
-            }
-            assert_eq!(adapter.send_message(send("t", "m-2", dir.path())).await.unwrap_err(), MUSE_REQUESTS_UNREAD, "{said}");
-            script(dir.path(), json!({}));
-            assert_eq!(adapter.send_message(send("t", "m-3", dir.path())).await.unwrap_err(), MUSE_REQUESTS_OPEN, "{said}");
-            let shown = next_card(&mut events).await.unwrap();
-            assert_eq!(shown["text"], if said == "permission-update" { "make deploy (stage 2)" } else { "make deploy" });
-            assert!(choices(dir.path()).is_empty(), "{said}");
+            assert!(adapter.shared.requests.lock().unwrap().cards.is_empty());
+            assert!(adapter.answer_request(approve(&card)).await.is_err());
+            assert!(choices(dir.path()).is_empty() && frames(dir.path(), "approval/listPending").is_empty());
+            process_ended(pid).await;
+            assert_eq!(frames(dir.path(), "initialize").len(), 1, "no host starts by itself");
+            assert_eq!(adapter.send_message(send("t", "m-2", dir.path())).await.unwrap_err(), MUSE_REQUESTS_OPEN, "{said} {omit}");
+            let text = if said == "permission-update" { "make deploy (stage 2)" } else { "make deploy" };
+            assert_eq!(next_card(&mut events).await.unwrap()["text"], text, "{said} {omit}");
             let _ = adapter.disconnect().await;
         }
     }
 
-    /// What Muse says unreadably of an approval takes its card down at once, or every card when it names none. A list being
-    /// read then is older, so it brings nothing back.
+    /// Waits until a host's process has ended, reaped or not.
+    async fn process_ended(pid: u32) {
+        #[cfg(target_os = "linux")]
+        {
+            let running = || std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| !stat.rsplit(')').next().unwrap().trim_start().starts_with('Z'));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while running() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(!running(), "its process is ended");
+        }
+        let _ = pid;
+    }
+
+    /// When every host says the same unreadable thing, each send starts one host, says plainly that it was not sent, and leaves
+    /// nothing up. None starts in between.
     #[tokio::test]
-    async fn a_read_under_way_shows_nothing_of_an_approval_muse_said_more_of() {
+    async fn hosts_that_cannot_be_read_start_only_for_a_send() {
         let (dir, adapter) = fake(json!({}));
         let (tx, mut events) = mpsc::unbounded_channel();
         *adapter.shared.events_tx.lock().unwrap() = Some(tx);
         adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
-        act(dir.path(), &adapter, "t", json!({ "type": "permission", "text": "make deploy", "stages": 3 })).await;
+        act(dir.path(), &adapter, "t", json!({ "type": "permission", "text": "make deploy" })).await;
         next_card(&mut events).await.unwrap();
-        let host = adapter.thread_procs.lock().await["t"].clone();
-        let approval = held_approval(&adapter);
-        assert!(!adapter.shared.hear_approval(&json!({ "sessionId": approval["sessionId"] }), true, "t", &host));
-        assert!(adapter.shared.requests.lock().unwrap().cards.is_empty());
-        let read = RequestsRead::begin(&adapter.shared, "t");
-        assert!(!adapter.shared.hear_approval(&json!({ "sessionId": approval["sessionId"], "approvalId": approval["approvalId"] }), true, "t", &host));
-        adapter.shared.show_approval(&approval, &host, Some(read.since));
-        assert!(adapter.shared.requests.lock().unwrap().cards.is_empty());
+        script(dir.path(), json!({ "resumeAsksAgain": "subject" }));
+        act(dir.path(), &adapter, "t", json!({ "type": "repeat-permission", "omit": "subject" })).await;
+        host_gone(&adapter).await;
+        for sends in 1..=3 {
+            assert_eq!(adapter.send_message(send("t", &format!("again-{sends}"), dir.path())).await.unwrap_err(), MUSE_NOT_OPENED);
+            host_gone(&adapter).await;
+            assert_eq!(frames(dir.path(), "initialize").len(), 1 + sends);
+            assert!(adapter.shared.requests.lock().unwrap().cards.is_empty());
+        }
+        assert_eq!(frames(dir.path(), "turn/start").len(), 1);
+        // A host that has gone is not waited for.
+        let gone = adapter.thread_procs.lock().await["t"].clone();
+        assert_eq!(gone.request("turn/start", json!({}), 2_000).await.unwrap_err().message, "Muse process is not running.");
         let _ = adapter.disconnect().await;
     }
 
-    /// No send goes while a card is down for Muse's list to be read.
+    /// A message on its way to a host that goes is not said to be sent, nor to be lost.
     #[tokio::test]
-    async fn a_send_waits_for_what_muse_asks_to_be_read() {
-        let (dir, adapter) = fake(json!({}));
-        let (tx, mut events) = mpsc::unbounded_channel();
-        *adapter.shared.events_tx.lock().unwrap() = Some(tx);
-        adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
-        act(dir.path(), &adapter, "t", json!({ "type": "permission", "text": "make deploy", "stages": 3 })).await;
-        next_card(&mut events).await.unwrap();
-        script(dir.path(), json!({ "pendingListRace": "none", "holdPendingList": true }));
-        act(dir.path(), &adapter, "t", json!({ "type": "permission-update", "omit": "subject" })).await;
-        assert_eq!(frames_soon(dir.path(), "approval/listPending", 1).await.len(), 1);
-        assert!(adapter.shared.requests.lock().unwrap().cards.is_empty());
-        assert_eq!(adapter.send_message(send("t", "m-2", dir.path())).await.unwrap_err(), MUSE_REQUESTS_OPEN);
-        act(dir.path(), &adapter, "t", json!({ "type": "permission-read-release" })).await;
-        let shown = next_card(&mut events).await.unwrap();
-        assert_eq!(shown["text"], "make deploy (stage 2)");
-        adapter.answer_request(deny(&shown)).await.unwrap();
-        adapter.send_message(send("t", "m-3", dir.path())).await.unwrap();
-        assert!(adapter.shared.requests.lock().unwrap().reads.is_empty());
+    async fn a_message_its_host_went_with_is_said_plainly() {
+        let (dir, adapter) = fake(json!({ "exitOnTurn": true }));
+        assert_eq!(adapter.send_message(send("t", "m-1", dir.path())).await.unwrap_err(), MUSE_SEND_LOST);
         let _ = adapter.disconnect().await;
     }
 

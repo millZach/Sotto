@@ -243,12 +243,12 @@ function check() {
     const questions = [{ id: 'q1', header: 'Fixture', question: action.text, selection: { mode: 'single' }, options: [] },
       ...(action.optional ? [{ id: 'q2', header: 'Optional', question: 'Anything else?', selection: { mode: 'single', minSelections: 0 }, options: [] }] : [])]
     session.pendingInputs = [...(session.pendingInputs ?? []), { userInputId, text: action.text, questions }]; save()
-    if (!read('script.json', {}).suppressQuestion) notify('userInput/requested', { userInputId, sessionId: session.sessionId, turnId: session.activeTurnId ?? 'unknown', toolName: 'request_user_input', questions })
+    if (!read('script.json', {}).suppressQuestion) notify('userInput/requested', { userInputId, sessionId: session.sessionId, turnId: session.activeTurnId ?? 'unknown', toolName: 'request_user_input', questions, ...(action.omit ? { [action.omit]: undefined } : {}) })
   } else if (action.type === 'permission-update') {
     const approval = session.pendingApprovals?.[0]
     if (!approval) return
     advanceApproval(approval); save()
-    // `omit` leaves one field out of what Muse says, here and in a repeat.
+    // `omit` leaves one field out of what Muse says, here and in a repeat or a question.
     if (!action.silent) notify('approval/updated', { ...approvalUpdate(approval), ...(action.omit ? { [action.omit]: undefined } : {}) })
   } else if (action.type === 'repeat-permission') {
     // Muse asks again for the first approval it holds, as a race can, with nothing about it changed.
@@ -383,9 +383,10 @@ createInterface({ input: process.stdin }).on('line', line => {
     const pendingRequests = [...(session.pendingApprovals ?? []).map(item => ({ kind: 'approval', approvalId: item.approvalId })),
       ...(session.pendingInputs ?? []).map(item => ({ kind: 'userInput', userInputId: item.userInputId }))]
     const snapshot = globalThis.structuredClone({ session: view(session, true), history: { mode: 'inline', items: p.excludeItems ? null : session.items, totalItemCount: session.items.length, nextCursor: null, snapshot: null }, pendingRequests, viewCursor: cursor(session) })
-    // `resumeAsksAgain` has Muse ask for everything it holds again before it answers the resume.
+    // `resumeAsksAgain` has Muse ask for everything it holds again before it answers the resume, each approval without the
+    // field it names when it names one.
     if (script.resumeAsksAgain) {
-      for (const approval of session.pendingApprovals ?? []) notify('approval/requested', approval)
+      for (const approval of session.pendingApprovals ?? []) notify('approval/requested', { ...approval, [script.resumeAsksAgain]: undefined })
       for (const input of askedInputs(session)) notify('userInput/requested', input)
     }
     if (script.moveDuringResume) {
@@ -456,6 +457,8 @@ createInterface({ input: process.stdin }).on('line', line => {
   } else if (frame.method === 'turn/start' || frame.method === 'turn/steer') {
     const session = hold(p.sessionId); if (!session) { fail('sessionNotFound', 'Unknown session'); return }
     const steer = frame.method === 'turn/steer'
+    // `exitOnTurn` ends this host with a message on its way, before it is answered.
+    if (script.exitOnTurn) process.exit(0)
     // `dropSteer` admits one steer and never delivers it, as Muse does when the turn ends first (#1408): `end-turn` ends the
     // turn just after acknowledging, `end-turn-first` just before, and `hold` leaves the turn running for a later end.
     // `gap` takes the steer but the stream drops its user message, says so with a gap, and ends the turn before the read.
