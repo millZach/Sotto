@@ -459,8 +459,10 @@ mod tests {
             let kept = Keeps { runs_in, instead };
             assert_eq!((adapter.session_mode("new", false, None), adapter.session_mode("begun", false, None)), (NoSession, kept), "{}", adapter.id());
             // Codex starts a session anew for a thread it has no record of, in the mode the thread then has.
-            let follows = adapter.session_mode("new", true, None) == Follows;
-            assert_eq!(follows, adapter.id() == "codex", "{}", adapter.id());
+            match (adapter.id(), adapter.session_mode("new", true, None)) {
+                ("codex", answer) => assert_eq!(answer, Follows),
+                (id, answer) => assert!(matches!(answer, Keeps { .. }), "{id}: {answer:?}"),
+            }
             if adapter.id() == "grok" {
                 let asks = Keeps { runs_in: Some("approval-required".into()), instead };
                 assert_eq!(adapter.session_mode("begun", true, Some("auto-accept-edits")), asks, "Grok has no Allow edits");

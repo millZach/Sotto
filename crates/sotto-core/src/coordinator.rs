@@ -15856,9 +15856,11 @@ mod tests {
     async fn a_thread_that_shows_another_mode_than_its_session_runs_in_takes_that_one_alone() {
         let dir = tempdir().unwrap();
         let mut coord = full_access_codex_thread(dir.path()).await;
-        for (mode, taken) in [("full-access", true), ("approval-required", false)] {
-            let shell = codex_command(&coord, true, json!({ "type": "configure-thread", "threadId": CODEX_THREAD, "runtimeMode": mode, "reasoningEffort": "high" })).await;
-            assert_eq!((shell["error"].is_null(), &shell["host"]["threads"][0]["runtimeMode"]), (taken, &json!("full-access")), "{mode}: {}", shell["error"]);
+        let refusal = json!("Codex’s permission mode can’t change on this host once a thread has started. Nothing was changed. Start a new thread in the mode you want.");
+        for (mode, effort, error) in [("full-access", "high", Value::Null), ("approval-required", "low", refusal)] {
+            let shell = codex_command(&coord, true, json!({ "type": "configure-thread", "threadId": CODEX_THREAD, "runtimeMode": mode, "reasoningEffort": effort })).await;
+            let thread = &shell["host"]["threads"][0];
+            assert_eq!((&shell["error"], &thread["runtimeMode"], &thread["reasoningEffort"]), (&error, &json!("full-access"), &json!("high")), "{mode}");
         }
         for (record, shown) in [("approval-required", "full-access"), ("full-access", "approval-required")] {
             coord.shutdown().await;
