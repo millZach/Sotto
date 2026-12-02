@@ -13,7 +13,7 @@ import { URL } from 'node:url'
 // `[status, times, after]` once `after` have gone through),
 // loseAnswer by operation (the next such request is done and its connection then cut, so its answer never arrives),
 // migrationMs, unavailable, printPassword, pageSize, eventStream: 'refuse' to answer the event stream with an error
-// before its first frame;
+// before its first frame, heartbeatMs (how often the event streams carry a heartbeat comment, 15 seconds by default);
 // mcp and generate for the runtime MCP routes and the stateless generation route, below (a side call's words go to
 // side-calls.jsonl); integrations, sourceModels, oauth by `<integration>:<method>`, oauthExpiresMs and oauthUrl for the
 // sign-in routes),
@@ -145,9 +145,11 @@ let clock = 0
 const now = () => Date.UTC(2026, 9, 16, 12, 0, 0) + clock++ * 1000
 const id = prefix => `${prefix}_${(now() * 4096).toString(16).padStart(12, '0').slice(-12)}${randomBytes(7).toString('hex')}`
 const clients = new Set()
+/** Set by the `silent` driver action: the server stays up but writes nothing more on its event streams, as a hung one. */
+let silent = false
 function emit(type, eventData) {
   const frame = `data: ${JSON.stringify({ id: id('evt'), created: now(), type, data: eventData })}\n\n`
-  for (const client of clients) client.write(frame)
+  if (!silent) for (const client of clients) client.write(frame)
 }
 const info = session => ({ id: session.id, projectID: 'fixture-project', ...(session.model ? { model: session.model } : {}), cost: 0,
   tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, ...(session.outcome ? { outcome: session.outcome } : {}),
@@ -269,6 +271,7 @@ function check() {
   else if (action.type === 'background') background(session, action)
   else if (action.type === 'background-end') backgroundEnd(session, action)
   else if (action.type === 'exit') process.exit(0)
+  else if (action.type === 'silent') silent = true
   else if (action.type === 'malformed') emit('session.text.delta', { sessionID: session.id, assistantMessageID: 7 })
   else if (action.type === 'child') {
     // A tool's process, as a shell call leaves one running under the server. OpenCode is not Node: nothing ends its tools
@@ -579,7 +582,7 @@ function integration(name, integrationID, attemptID, body, query, send) {
   const status = attempt.status ?? (now() >= attempt.time.expires ? 'expired' : 'pending')
   send(200, { location, data: { status, time: attempt.time } })
 }
-const heartbeat = setInterval(() => { for (const client of clients) client.write(': heartbeat\n\n') }, 15_000)
+const heartbeat = setInterval(() => { if (!silent) for (const client of clients) client.write(': heartbeat\n\n') }, startup.heartbeatMs ?? 15_000)
 heartbeat.unref()
 const port = Number(/^--port=(\d+)$/u.exec(args.find(arg => arg.startsWith('--port=')) ?? '')?.[1] ?? 0)
 process.stderr.write('INFO  fixture diagnostics the adapter never reads\n')
