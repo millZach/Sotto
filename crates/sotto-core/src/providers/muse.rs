@@ -488,6 +488,8 @@ struct MuseSharedState {
     /// Sessions this run is deciding to move, is moving or has moved a thread off, so a failure the move did not clear is
     /// not moved again (Node's `copied`), each with the thread it was the session of.
     copied: Mutex<HashMap<String, String>>,
+    /// Each thread's last send, as the coordinator names it and as Muse was given it (Node's `origin.nativeCommandId`).
+    turn_commands: Mutex<HashMap<String, (String, String)>>,
     /// Threads moving onto a copy, each with word of when its move ends, which the thread's sends wait for.
     moves: Mutex<HashMap<String, watch::Receiver<bool>>>,
     /// Counts disconnects, so a move that fails because one stopped its host says nothing (Node's `generation`).
@@ -523,6 +525,7 @@ impl MuseSharedState {
             pending_requests: Mutex::new(HashMap::new()),
             answered_approvals: Mutex::new(HashMap::new()),
             copied: Mutex::new(HashMap::new()),
+            turn_commands: Mutex::new(HashMap::new()),
             moves: Mutex::new(HashMap::new()),
             generation: AtomicU64::new(0),
         }
@@ -711,6 +714,18 @@ impl MuseSharedState {
             return None;
         }
         Some((thread_id, session_id.to_string()))
+    }
+
+    /// What Muse is given for a send's command, which the coordinator names with an ID of its own that Muse would refuse.
+    /// The same send asked for again goes under the same one, so Muse can tell it is a repeat.
+    fn turn_command_id(&self, thread_id: &str, command_id: &str) -> String {
+        let mut commands = self.turn_commands.lock().unwrap();
+        if let Some((_, native)) = commands.get(thread_id).filter(|(command, _)| command == command_id) {
+            return native.clone();
+        }
+        let native = muse_command_id();
+        commands.insert(thread_id.to_string(), (command_id.to_string(), native.clone()));
+        native
     }
 
     /// Ends the thread's turn as Muse says it ended, with `said` on its record when there is something to say, and
@@ -1034,7 +1049,7 @@ async fn admit(admission: MuseAdmission, host: AdmittingHost, shared: Arc<MuseSh
         .request(
             "approval/decide",
             json!({
-                "commandId": Uuid::new_v4().to_string(),
+                "commandId": muse_command_id(),
                 "sessionId": admission.session_id,
                 "approvalId": admission.approval_id,
                 "choiceId": admission.choice_id,
@@ -1060,6 +1075,15 @@ async fn admit(admission: MuseAdmission, host: AdmittingHost, shared: Arc<MuseSh
     }
     // Only now, as Node's `finally` does, so Muse asking again while the card goes up is not answered either.
     host.tools.admitting.lock().unwrap().remove(&admission.stage);
+}
+
+/// Node's `museCommandId`: a UUIDv7, which every MSP command carries as its idempotency handle. Muse refuses any other.
+fn muse_command_id() -> String {
+    Uuid::now_v7().to_string()
+}
+
+fn is_muse_command_id(id: &str) -> bool {
+    Uuid::parse_str(id).is_ok_and(|id| id.get_version_num() == 7)
 }
 
 /// How a turn's `terminal` reads as its status.
@@ -1153,8 +1177,12 @@ async fn copy_session(shared: &MuseSharedState, host: &MspProcess, thread_id: &s
     let command_id = {
         let mut records = shared.records.lock().unwrap();
         let record = records.get_mut(thread_id).ok_or("The thread was forgotten.")?;
-        let command = record.extra.entry("forkCommandId").or_insert_with(|| json!(Uuid::new_v4().to_string()));
-        command.as_str().unwrap_or_default().to_string()
+        // One Muse would refuse every time, as a record can hold from before this host named its commands as Node does, is
+        // replaced: no fork was ever made under it.
+        let saved = record.extra.get("forkCommandId").and_then(Value::as_str).filter(|id| is_muse_command_id(id)).map(ToString::to_string);
+        let command = saved.unwrap_or_else(muse_command_id);
+        record.extra.insert("forkCommandId".into(), json!(command));
+        command
     };
     shared.save_records();
     let forked = host.call("session/fork", json!({ "commandId": command_id, "sessionId": from, "excludeItems": false }), timeout_ms).await?;
@@ -1398,7 +1426,7 @@ impl ProviderAdapter for MuseAdapter {
     /// its entry in this provider's `*-threads.json` goes, under the records lock so no save from an earlier copy
     /// writes it back, and so does the adapter's own map to it. Its host stops, as Node's `forgetThread` stops its
     /// session, since it holds the bearer token of each of the thread's servers, and the name its servers went by goes,
-    /// with what was kept for its answers and its moves onto a copy.
+    /// with what was kept for its answers, its sends and its moves onto a copy.
     fn forget_thread(&self, thread_id: &str) {
         self.server_suffixes.lock().unwrap().remove(thread_id);
         // The host map's lock can be held while another thread's host starts, so a task waits for it. Without a runtime
@@ -1421,6 +1449,7 @@ impl ProviderAdapter for MuseAdapter {
         self.shared.answered_approvals.lock().unwrap().remove(thread_id);
         self.shared.copied.lock().unwrap().retain(|_, thread| thread != thread_id);
         self.shared.moves.lock().unwrap().remove(thread_id);
+        self.shared.turn_commands.lock().unwrap().remove(thread_id);
     }
 
     fn id(&self) -> &str {
@@ -1609,7 +1638,7 @@ impl ProviderAdapter for MuseAdapter {
             let muse_sid = match existing {
                 None => {
                     let mut params = json!({
-                        "commandId": Uuid::new_v4().to_string(),
+                        "commandId": muse_command_id(),
                         "workspaceRoot": req.cwd,
                         "modelId": raw_model,
                         "approvalMode": muse_approval_mode(req.runtime_mode.as_deref()),
@@ -1659,6 +1688,7 @@ impl ProviderAdapter for MuseAdapter {
                     if !opened {
                         let carried = tools.config.is_some();
                         let mut params = json!({
+                            "commandId": muse_command_id(),
                             "sessionId": rec.muse_session_id,
                             "excludeItems": true,
                         });
@@ -1675,7 +1705,7 @@ impl ProviderAdapter for MuseAdapter {
                         proc.call(
                             "session/setModel",
                             json!({
-                                "commandId": Uuid::new_v4().to_string(),
+                                "commandId": muse_command_id(),
                                 "sessionId": rec.muse_session_id,
                                 "model": { "modelId": raw_model },
                             }),
@@ -1692,7 +1722,7 @@ impl ProviderAdapter for MuseAdapter {
                         proc.call(
                             "session/setApprovalMode",
                             json!({
-                                "commandId": Uuid::new_v4().to_string(),
+                                "commandId": muse_command_id(),
                                 "sessionId": rec.muse_session_id,
                                 "mode": muse_approval_mode(req.runtime_mode.as_deref()),
                             }),
@@ -1738,13 +1768,14 @@ impl ProviderAdapter for MuseAdapter {
                 .unwrap()
                 .get(&req.thread_id)
                 .cloned();
+            let turn_command = self.shared.turn_command_id(&req.thread_id, &req.command_id);
             let rpc = if let Some(expected_turn) = active {
                 proc.call(
                     "turn/steer",
                     json!({
                         "sessionId": muse_sid,
                         "expectedTurnId": expected_turn,
-                        "commandId": req.command_id,
+                        "commandId": turn_command,
                         "input": input,
                     }),
                     self.config.request_timeout_ms,
@@ -1755,7 +1786,7 @@ impl ProviderAdapter for MuseAdapter {
                     "turn/start",
                     json!({
                         "sessionId": muse_sid,
-                        "commandId": req.command_id,
+                        "commandId": turn_command,
                         "input": input,
                     }),
                     self.config.request_timeout_ms,
@@ -1838,7 +1869,7 @@ impl ProviderAdapter for MuseAdapter {
                             "approval/decide",
                             json!({
                                 "sessionId": native_session_id,
-                                "commandId": Uuid::new_v4().to_string(),
+                                "commandId": muse_command_id(),
                                 "approvalId": approval_id,
                                 "requirementId": requirement_id,
                                 "choiceId": choice_id,
@@ -1872,6 +1903,7 @@ impl ProviderAdapter for MuseAdapter {
                     proc.call(
                         "userInput/answer",
                         json!({
+                            "commandId": muse_command_id(),
                             "sessionId": native_session_id,
                             "userInputId": user_input_id,
                             "answers": answers,
@@ -1904,7 +1936,7 @@ impl ProviderAdapter for MuseAdapter {
             .ok_or_else(|| "Muse thread process is not running.".to_string())?;
             proc.call(
                 "turn/interrupt",
-                json!({ "sessionId": sid }),
+                json!({ "commandId": muse_command_id(), "sessionId": sid }),
                 self.config.request_timeout_ms,
             )
             .await?;
@@ -1926,7 +1958,7 @@ impl ProviderAdapter for MuseAdapter {
             .ok_or_else(|| "Muse thread process is not running.".to_string())?;
             proc.call(
                 "session/compact",
-                json!({ "sessionId": sid }),
+                json!({ "commandId": muse_command_id(), "sessionId": sid }),
                 self.config.request_timeout_ms,
             )
             .await?;
@@ -1959,7 +1991,7 @@ impl ProviderAdapter for MuseAdapter {
                         proc.call(
                             "session/setModel",
                             json!({
-                                "commandId": Uuid::new_v4().to_string(),
+                                "commandId": muse_command_id(),
                                 "sessionId": rec.muse_session_id,
                                 "model": { "modelId": raw },
                             }),
@@ -1977,7 +2009,7 @@ impl ProviderAdapter for MuseAdapter {
                         proc.call(
                             "session/setApprovalMode",
                             json!({
-                                "commandId": Uuid::new_v4().to_string(),
+                                "commandId": muse_command_id(),
                                 "sessionId": rec.muse_session_id,
                                 "mode": muse_approval_mode(Some(&mode)),
                             }),
@@ -2761,6 +2793,96 @@ mod tests {
         assert!(frames(dir.path(), "session/read").is_empty());
         assert!(frames(dir.path(), "session/resume").iter().all(|resume| resume["params"]["excludeItems"] == json!(true)));
         let _ = adapter.disconnect().await;
+    }
+
+    /// Every command goes to Muse under a UUIDv7 of its own, as Node's `museCommandId` makes it: Muse 1.4.25 refuses any
+    /// other, the coordinator's own ID for a send included.
+    #[tokio::test]
+    async fn every_command_carries_an_id_muse_takes() {
+        let (dir, adapter) = fake(json!({}));
+        let (tx, mut events) = mpsc::unbounded_channel();
+        *adapter.shared.events_tx.lock().unwrap() = Some(tx);
+        adapter.use_thread_tools(one_thread("t"));
+        adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+        let server = servers(&frames(dir.path(), "session/start")[0]).unwrap().keys().next().unwrap().clone();
+        act(dir.path(), &adapter, "t", json!({ "type": "tool-permission", "toolName": muse_tool_name(&server, "tell_watcher") })).await;
+        assert_eq!(frames_soon(dir.path(), "approval/decide", 1).await.len(), 1, "admitted");
+        for action in [json!({ "type": "permission", "text": "rm -rf build" }), json!({ "type": "question", "text": "Which one?" })] {
+            act(dir.path(), &adapter, "t", action).await;
+            let card = next_card(&mut events).await.unwrap();
+            adapter.answer_request(deny(&card)).await.unwrap();
+        }
+        adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
+        adapter.interrupt("t".into()).await.unwrap();
+        assert!(!events_until(&mut events, |event| matches!(event, ProviderEvent::TurnCompleted { .. })).await.is_empty());
+        adapter.compact("t".into()).await.unwrap();
+        adapter.configure_thread("t".into(), Some("another-model".into()), Some("auto".into()), None).await.unwrap();
+        adapter.disconnect().await.unwrap();
+        // A new host resumes the session, and the send puts its model and mode back.
+        adapter.send_message(send("t", "m-3", dir.path())).await.unwrap();
+        let mut seen = HashSet::new();
+        for (method, count) in [
+            ("session/start", 1),
+            ("session/resume", 1),
+            ("turn/start", 2),
+            ("turn/steer", 1),
+            ("turn/interrupt", 1),
+            ("session/compact", 1),
+            ("session/setModel", 2),
+            ("session/setApprovalMode", 2),
+            ("approval/decide", 2),
+            ("userInput/answer", 1),
+        ] {
+            let sent = frames(dir.path(), method);
+            assert_eq!(sent.len(), count, "{method}");
+            for frame in sent {
+                let id = frame["params"]["commandId"].as_str().unwrap_or_default().to_string();
+                assert!(is_muse_command_id(&id), "{method}: {id:?}");
+                assert!(seen.insert(id), "{method} has an ID of its own");
+            }
+        }
+        let _ = adapter.disconnect().await;
+    }
+
+    /// The same send asked for again reaches Muse under the ID it had, whatever the coordinator calls it, and another send
+    /// under one of its own.
+    #[tokio::test]
+    async fn a_send_asked_for_again_keeps_its_command_id() {
+        let (dir, adapter) = fake(json!({}));
+        let (tx, mut events) = mpsc::unbounded_channel();
+        *adapter.shared.events_tx.lock().unwrap() = Some(tx);
+        for message in ["m-1", "m-1", "m-2"] {
+            adapter.send_message(send("t", message, dir.path())).await.unwrap();
+            act(dir.path(), &adapter, "t", json!({ "type": "complete", "text": "Reply" })).await;
+            assert!(!events_until(&mut events, |event| matches!(event, ProviderEvent::TurnCompleted { .. })).await.is_empty());
+        }
+        let ids: Vec<Value> = frames(dir.path(), "turn/start").iter().map(|frame| frame["params"]["commandId"].clone()).collect();
+        assert_eq!(ids.len(), 3);
+        assert_eq!(ids[0], ids[1], "the same send");
+        assert_ne!(ids[1], ids[2], "another one");
+        adapter.forget_thread("t");
+        assert!(adapter.shared.turn_commands.lock().unwrap().is_empty(), "let go with the thread");
+        let _ = adapter.disconnect().await;
+    }
+
+    /// A fork's command saved by an earlier run is asked for again under its ID, so Muse can answer with the copy it
+    /// already made, unless Muse would refuse the ID every time.
+    #[tokio::test]
+    async fn a_saved_fork_command_is_kept_only_if_muse_would_take_it() {
+        for (saved, kept) in [(muse_command_id(), true), (Uuid::new_v4().to_string(), false)] {
+            let (dir, adapter, mut events, before) = left_by_an_earlier_run(true).await;
+            adapter.shared.records.lock().unwrap().get_mut("t").unwrap().extra.insert("forkCommandId".into(), json!(saved));
+            adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
+            assert_eq!(failed_turn(&mut events).await, Some(json!(AUDIT_FAILED)));
+            move_ended(&adapter).await;
+            let forks = frames(dir.path(), "session/fork");
+            assert_eq!(forks.len(), 1);
+            let sent = forks[0]["params"]["commandId"].as_str().unwrap();
+            assert!(is_muse_command_id(sent));
+            assert_eq!(sent == saved, kept, "{saved}");
+            assert_ne!(adapter.shared.records.lock().unwrap()["t"].muse_session_id, before, "the thread is on the copy");
+            let _ = adapter.disconnect().await;
+        }
     }
 
     /// A host that exits ends its thread's running turn as failed and takes its cards with it, as Node's `processLost`

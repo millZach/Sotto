@@ -36,6 +36,9 @@ import { join } from 'node:path'
 // side and says so, as Muse does with session/modelChanged; `moveAfterSetModel` does the same once, to the model it
 // names, after accepting a session/setModel and before answering it. Each turn the session opens records the model it ran on in
 // the stored session's `turnModels`.
+// A command whose `commandId` is not a UUIDv7 is refused, in Muse's own words, on the methods Muse 1.4.25 was seen to refuse
+// a v4 on (`COMMAND_ID_REFUSED`); one without an ID is refused the same way. It took a v4 on session/setApprovalMode, and
+// was not asked about the rest.
 const root = process.argv[2]
 const ephemeral = process.argv.includes('--no-session-log')
 // The serve arguments Sotto started this host with, one line per process, beside the frame logs.
@@ -317,6 +320,12 @@ function load(sessionId, config) {
   if (servers) { sessionServers.set(sessionId, servers); void listServerTools(sessionId, servers) }
   return true
 }
+const UUID_V7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+const COMMAND_ID_REFUSED = {
+  'session/start': 'invalid session/start commandId: expected UUIDv7',
+  'session/fork': 'invalid commandId: expected UUIDv7',
+  ...Object.fromEntries(['turn/start', 'turn/interrupt', 'session/setModel', 'session/compact'].map(method => [method, `Invalid params: invalid ${method} commandId: expected UUIDv7`])),
+}
 const textOf = input => (input ?? []).filter(part => part?.type === 'text').map(part => part.text).join('')
 createInterface({ input: process.stdin }).on('line', line => {
   check()
@@ -325,6 +334,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   const p = frame.params ?? {}; const script = read('script.json', {})
   const result = value => send({ id: frame.id, result: value })
   const fail = (kind, message, reason) => send({ id: frame.id, error: { code: -32602, message, data: { kind, ...(reason ? { reason } : {}) } } })
+  if (Object.hasOwn(COMMAND_ID_REFUSED, frame.method) && !UUID_V7.test(p.commandId)) { fail('invalidParams', COMMAND_ID_REFUSED[frame.method]); return }
   if (frame.method === 'initialize') {
     granted = script.sessionMcp !== false && startup.sessionMcp !== false && (p.capabilities?.requestedCapabilities ?? []).includes('sessionMcp') ? ['sessionMcp'] : []
     experimental = p.capabilities?.experimentalApi === true
