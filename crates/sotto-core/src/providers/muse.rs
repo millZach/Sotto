@@ -1576,10 +1576,10 @@ fn approval_decided(ack: &Value) -> Option<bool> {
     ack.get("terminal").and_then(Value::as_bool).filter(|_| named("approvalId") && named("commandId") && named("status"))
 }
 
-/// Whether an answer to `session/setApprovalMode` leaves the session in that mode. Node reads nothing of it; here one that
-/// names another mode, or is no answer at all, is not Muse's word that it took this one.
+/// Whether an answer to `session/setApprovalMode` leaves the session in that mode. Node reads nothing of it; here one that names
+/// anything else as either mode, a null included, or is no answer at all, is not Muse's word that it took this one.
 fn took_mode(answer: &Value, mode: &str) -> bool {
-    answer.is_object() && ["mode", "effectiveMode"].iter().all(|said| answer[said].as_str().is_none_or(|said| said == mode))
+    answer.is_object() && or_absent(answer, &["mode", "effectiveMode"], |said| said == mode)
 }
 
 /// What Muse says of an answer to an approval that ended, and of one to a stage that did.
@@ -4204,13 +4204,14 @@ mod tests {
         }
     }
 
-    /// A live change Muse never answered for, answered with another mode or with nothing, or answered after naming another, does not take effect by itself: the
-    /// thread stays in the mode it shows, and the next send asks for that one, whichever of the two is wider. While Muse does
-    /// not take it either, nothing is sent, and pressing send again asks again. What was asked for stays pending for Node.
+    /// A live change Muse never answered for, answered with anything else as the mode or with nothing, or answered after naming
+    /// another, does not take effect by itself: the thread stays in the mode it shows, and the next send asks for that one,
+    /// whichever of the two is wider. While Muse does not take it either, nothing is sent, and pressing send again asks again. What
+    /// was asked for stays pending for Node.
     #[tokio::test]
     async fn a_mode_muse_never_answered_for_is_not_the_threads() {
         for (shown, chosen) in [("approval-required", "full-access"), ("full-access", "approval-required")] {
-            for lost in ["exit", r#"{ "mode": "onRequest" }"#, r#"{ "effectiveMode": "onRequest" }"#, "null", "{}"] {
+            for lost in ["exit", r#"{ "mode": "onRequest" }"#, r#"{ "effectiveMode": "onRequest" }"#, r#"{ "mode": null }"#, r#"{ "effectiveMode": false }"#, "null", "{}"] {
                 let (dir, adapter) = fake(json!({}));
                 let sent = || SendMessageRequest { runtime_mode: Some(shown.into()), ..send("t", "m", dir.path()) };
                 let saved = || serde_json::from_str::<Value>(&std::fs::read_to_string(dir.path().join(MUSE_THREADS_FILE)).unwrap()).unwrap()["t"].clone();
