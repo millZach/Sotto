@@ -32,6 +32,9 @@ const THREAD_PROCESS_LOST: &str = "Muse stopped before this reply finished, so i
 /// says when the copy could not be made, as Node's `MUSE_COPYING_CONVERSATION` and `MUSE_COPY_FAILED`.
 const MUSE_COPYING_CONVERSATION: &str = "Muse could not give this thread its tools after its conversation was compacted, so Sotto is moving the thread onto a copy of the conversation. Nothing was lost. Send your message again.";
 const MUSE_COPY_FAILED: &str = "Muse could not give this thread its tools after its conversation was compacted, and Sotto could not copy the conversation. Nothing was lost. Start a new thread to carry on.";
+/// What a turn's record says when Muse failed it, in Node's words. Muse's own error is not written for the user to read.
+const MUSE_TURN_FAILED: &str = "Muse could not finish this turn. Nothing else was lost. Send a message to carry on.";
+const MUSE_NOT_SIGNED_IN: &str = "Muse is not signed in on this machine. Run muse login, then send again.";
 /// What an answer to a request says when the request has moved on, as Node's words are.
 const MUSE_REQUEST_CHANGED: &str = "This request changed. Review it and answer again.";
 const MUSE_REQUEST_OVER: &str = "That Muse request is no longer pending.";
@@ -454,11 +457,10 @@ impl MspProcess {
                     } else if method == "turn/completed" {
                         if let (Some((thread_id, from)), Some(host)) = (reader.shared.tools_audit_failed(&params, &reader.tools), reader_host.upgrade()) {
                             // The gate closes before the turn shows failed, so a send that follows waits for the outcome. The
-                            // turn says what Muse said until its history shows a copy will help. This reader delivers the
-                            // answers the move waits for, so the move runs on its own.
+                            // turn says what any failed one says until its history shows a copy will help. This reader
+                            // delivers the answers the move waits for, so the move runs on its own.
                             let gate = MoveGate::begin(&reader.shared, &thread_id, &from);
-                            let said = params.get("error").and_then(|error| error.get("message")).and_then(Value::as_str);
-                            let failed = reader.shared.complete_turn(thread_id, &params, said);
+                            let failed = reader.shared.complete_turn(thread_id, &params, muse_turn_said(&params));
                             tokio::spawn(move_to_copy(host, failed, gate, timeout_ms));
                             continue;
                         }
@@ -1030,7 +1032,7 @@ impl MuseSharedState {
                 }
             }
             "turn/completed" => {
-                self.complete_turn(sotto_tid, &params, None);
+                self.complete_turn(sotto_tid, &params, muse_turn_said(&params));
             }
             "approval/resolved" => {
                 if let Some(approval_id) = params.get("approvalId").and_then(Value::as_str) {
@@ -1201,6 +1203,14 @@ fn muse_turn_status(terminal: &str) -> &'static str {
     }
 }
 
+/// What a turn's record says of the way Muse ended it, when there is something to say.
+fn muse_turn_said(params: &Value) -> Option<&'static str> {
+    if params["error"]["kind"] == "authRequired" {
+        return Some(MUSE_NOT_SIGNED_IN);
+    }
+    (muse_turn_status(params["terminal"].as_str().unwrap_or("completed")) == "failed").then_some(MUSE_TURN_FAILED)
+}
+
 /// The items a read or a fork served, inline or in a snapshot.
 fn muse_history_items(served: &Value) -> Option<&Vec<Value>> {
     let history = served.get("history")?;
@@ -1261,7 +1271,7 @@ impl Drop for MoveGate {
 ///
 /// Node finds the compaction in the history it keeps. This host keeps none, and a compaction can be older than this run,
 /// so the history is read here, only after such a failure. One with no compaction, or a read Muse refuses, moves nothing,
-/// and the turn keeps Muse's own error.
+/// and the turn says what any failed one does.
 async fn move_to_copy(host: Arc<MspProcess>, failed: Option<Value>, mut gate: MoveGate, timeout_ms: u64) {
     let Ok(read) = host.call("session/read", json!({ "sessionId": gate.from, "excludeItems": false }), timeout_ms).await else {
         return;
@@ -3099,7 +3109,7 @@ mod tests {
     async fn a_compacted_thread_moves_onto_a_copy_when_a_new_host_cannot_give_it_its_tools() {
         let (dir, adapter, mut events, before) = left_by_an_earlier_run(true).await;
         adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
-        assert_eq!(failed_turn(&mut events).await, Some(json!(AUDIT_FAILED)), "nothing says a copy is coming before the history is read");
+        assert_eq!(failed_turn(&mut events).await, Some(json!(MUSE_TURN_FAILED)), "nothing says a copy is coming before the history is read");
         // Sent while the history is still being read, so it waits for the copy.
         adapter.send_message(send("t", "m-3", dir.path())).await.unwrap();
         assert_eq!(said_since(&mut events), [json!(MUSE_COPYING_CONVERSATION)], "then the failed turn says so");
@@ -3134,7 +3144,7 @@ mod tests {
         let (dir, adapter, mut events, before) = left_by_an_earlier_run(true).await;
         std::fs::write(dir.path().join("script.json"), json!({ "compactedToolsBug": true, "rejectFork": true }).to_string()).unwrap();
         adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
-        assert_eq!(failed_turn(&mut events).await, Some(json!(AUDIT_FAILED)));
+        assert_eq!(failed_turn(&mut events).await, Some(json!(MUSE_TURN_FAILED)));
         move_ended(&adapter).await;
         assert_eq!(said_since(&mut events), [json!(MUSE_COPYING_CONVERSATION), json!(MUSE_COPY_FAILED)]);
         assert_eq!(adapter.shared.records.lock().unwrap()["t"].muse_session_id, before);
@@ -3142,12 +3152,12 @@ mod tests {
     }
 
     /// The same failure with no compaction in the history is not one a copy clears, so the thread stays where it is and the
-    /// turn keeps Muse's own error.
+    /// turn says what any failed one does.
     #[tokio::test]
     async fn the_same_failure_without_a_compaction_moves_nothing() {
         let (dir, adapter, mut events, before) = left_by_an_earlier_run(false).await;
         adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
-        assert_eq!(failed_turn(&mut events).await, Some(json!(AUDIT_FAILED)));
+        assert_eq!(failed_turn(&mut events).await, Some(json!(MUSE_TURN_FAILED)));
         move_ended(&adapter).await;
         assert_eq!(frames(dir.path(), "session/read").len(), 1);
         assert!(said_since(&mut events).is_empty(), "and nothing more is said");
@@ -3156,21 +3166,21 @@ mod tests {
         let _ = adapter.disconnect().await;
     }
 
-    /// A history Muse will not serve decides nothing: the turn keeps Muse's own error, and the next failure reads again.
+    /// A history Muse will not serve decides nothing: the turn says no more, and the next failure reads again.
     #[tokio::test]
     async fn a_history_muse_will_not_read_is_read_again_at_the_next_failure() {
         let (dir, adapter, mut events, before) = left_by_an_earlier_run(true).await;
         let script = dir.path().join("script.json");
         std::fs::write(&script, json!({ "compactedToolsBug": true, "rejectRead": true }).to_string()).unwrap();
         adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
-        assert_eq!(failed_turn(&mut events).await, Some(json!(AUDIT_FAILED)));
+        assert_eq!(failed_turn(&mut events).await, Some(json!(MUSE_TURN_FAILED)));
         move_ended(&adapter).await;
         assert!(said_since(&mut events).is_empty(), "nothing more is said");
         assert!(frames(dir.path(), "session/fork").is_empty());
         assert_eq!(adapter.shared.records.lock().unwrap()["t"].muse_session_id, before);
         std::fs::write(&script, json!({ "compactedToolsBug": true }).to_string()).unwrap();
         adapter.send_message(send("t", "m-3", dir.path())).await.unwrap();
-        assert_eq!(failed_turn(&mut events).await, Some(json!(AUDIT_FAILED)));
+        assert_eq!(failed_turn(&mut events).await, Some(json!(MUSE_TURN_FAILED)));
         move_ended(&adapter).await;
         assert_eq!(said_since(&mut events), [json!(MUSE_COPYING_CONVERSATION)]);
         assert_ne!(adapter.shared.records.lock().unwrap()["t"].muse_session_id, before, "the thread is on the copy");
@@ -3185,7 +3195,7 @@ mod tests {
             let (dir, adapter, mut events, before) = left_by_an_earlier_run(true).await;
             std::fs::write(dir.path().join("script.json"), json!({ "compactedToolsBug": true, "holdRead": true }).to_string()).unwrap();
             adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
-            assert_eq!(failed_turn(&mut events).await, Some(json!(AUDIT_FAILED)));
+            assert_eq!(failed_turn(&mut events).await, Some(json!(MUSE_TURN_FAILED)));
             assert_eq!(frames_soon(dir.path(), "session/read", 1).await.len(), 1);
             let host = adapter.thread_procs.lock().await["t"].clone();
             let again = json!({ "sessionId": before, "terminal": "failed", "error": { "kind": "configError", "message": AUDIT_FAILED } });
@@ -3219,6 +3229,27 @@ mod tests {
         assert_eq!(frames(dir.path(), "turn/start").len(), 3);
         assert!(frames(dir.path(), "session/read").is_empty());
         assert!(frames(dir.path(), "session/resume").iter().all(|resume| resume["params"]["excludeItems"] == json!(true)));
+        let _ = adapter.disconnect().await;
+    }
+
+    /// A turn Muse failed says so in Node's words, never Muse's own, and one it failed for want of a sign-in says how to.
+    #[tokio::test]
+    async fn a_failed_turn_says_what_node_says() {
+        let (dir, adapter) = fake(json!({}));
+        let (tx, mut events) = mpsc::unbounded_channel();
+        *adapter.shared.events_tx.lock().unwrap() = Some(tx);
+        let mut turn = adapter.send_message(send("t", "m-1", dir.path())).await.unwrap().turn_id;
+        let session = adapter.shared.records.lock().unwrap()["t"].muse_session_id.clone();
+        for (kind, said) in [("configError", MUSE_TURN_FAILED), ("authRequired", MUSE_NOT_SIGNED_IN)] {
+            let ended = json!({ "sessionId": session, "turnId": turn, "terminal": "failed", "error": { "kind": kind, "message": "invalid run configuration" } });
+            adapter.shared.handle_notification("turn/completed", ended);
+            assert_eq!(failed_turn(&mut events).await, Some(json!(said)));
+            turn = "turn-2".into();
+            adapter.shared.handle_notification("turn/started", json!({ "sessionId": session, "turnId": turn }));
+        }
+        let ended = json!({ "sessionId": session, "turnId": turn, "terminal": "completed" });
+        adapter.shared.handle_notification("turn/completed", ended);
+        assert!(said_since(&mut events).is_empty(), "and one that ended well says nothing");
         let _ = adapter.disconnect().await;
     }
 
@@ -3279,7 +3310,7 @@ mod tests {
             let (dir, adapter, mut events, before) = left_by_an_earlier_run(true).await;
             adapter.shared.records.lock().unwrap().get_mut("t").unwrap().extra.insert("forkCommandId".into(), json!(saved));
             adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
-            assert_eq!(failed_turn(&mut events).await, Some(json!(AUDIT_FAILED)));
+            assert_eq!(failed_turn(&mut events).await, Some(json!(MUSE_TURN_FAILED)));
             move_ended(&adapter).await;
             let forks = frames(dir.path(), "session/fork");
             assert_eq!(forks.len(), 1);
