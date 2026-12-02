@@ -90,7 +90,7 @@ const REVIEWERS = { ':ask-me': 'human', ':read-only': 'human', ':auto-review': '
 // `reopenedAsDefault` describes a resumed or read session by the catalog's default model, as Muse 1.4.10 does, though
 // the session runs the model it was started on or last set to, as its start reply and session/modelChanged say.
 // `approvalMode` describes every session with it, whatever mode it is in, and null leaves it out.
-const described = session => { const { approvalMode } = read('script.json', {}); return approvalMode === undefined ? { mode: session.mode, source: 'wire' } : approvalMode ?? undefined }
+const described = session => { const { approvalMode } = read('script.json', {}); return approvalMode === undefined ? { mode: session.mode, source: 'startup', lastCommandId: null } : approvalMode ?? undefined }
 const view = (session, reopened = false) => ({
   sessionId: session.sessionId, path: `fixture:///${session.sessionId}`, status: session.activeTurnId ? 'running' : 'idle', ephemeral,
   modelId: reopened && read('script.json', {}).reopenedAsDefault ? MODELS.find(model => model.isDefault)?.modelId ?? session.modelId : session.modelId, providerId: 'meta', workspaceRoot: session.cwd, cwd: session.cwd, approvalMode: described(session),
@@ -454,14 +454,15 @@ createInterface({ input: process.stdin }).on('line', line => {
     const session = hold(p.sessionId); if (!session) { fail('sessionNotFound', 'Unknown session'); return }
     if (!APPROVAL_MODES.includes(p.mode)) { fail('invalidParams', `Unknown approval mode ${p.mode}`); return }
     if (script.ceiling && ['allowAll', 'onRequest'].includes(p.mode)) { fail('commandRejected', 'Refused by the fixture ceiling', 'approval_mode_ceiling'); return }
-    const previousMode = session.mode; session.mode = p.mode; save()
-    notify('session/approvalModeChanged', { sessionId: session.sessionId, mode: p.mode, source: 'wire' })
+    const applyOutcome = session.mode === p.mode ? 'noop' : 'completed'; session.mode = p.mode; save()
+    const effectiveMode = { mode: p.mode, source: 'approvalReconfigure', lastCommandId: p.commandId }
+    notify('session/approvalModeChanged', { sessionId: session.sessionId, commandId: p.commandId, clientName: 'sotto', mode: p.mode, source: effectiveMode.source, viewCursor: cursor(session) })
     if (script.moveDuringApprovalMode) {
       writeFileSync(path('script.json'), JSON.stringify({ ...script, moveDuringApprovalMode: undefined }))
       session.modelId = script.moveDuringApprovalMode; save()
       notify('session/modelChanged', { sessionId: session.sessionId, modelId: session.modelId })
     }
-    result({ mode: p.mode, effectiveMode: p.mode, previousMode })
+    result({ commandId: p.commandId, status: 'accepted', applyOutcome, effectiveMode })
   } else if (frame.method === 'turn/start' || frame.method === 'turn/steer') {
     const session = hold(p.sessionId); if (!session) { fail('sessionNotFound', 'Unknown session'); return }
     const steer = frame.method === 'turn/steer'

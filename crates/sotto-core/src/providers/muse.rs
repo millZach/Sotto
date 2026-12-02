@@ -1631,10 +1631,11 @@ fn approval_decided(ack: &Value) -> Option<bool> {
     ack.get("terminal").and_then(Value::as_bool).filter(|_| named("approvalId") && named("commandId") && named("status"))
 }
 
-/// Whether an answer to `session/setApprovalMode` leaves the session in that mode. Node reads nothing of it; here one that names
-/// anything else as either mode, a null included, or is no answer at all, is not Muse's word that it took this one.
+/// Whether an answer to `session/setApprovalMode` leaves the session in that mode, which MSP's `SessionSetApprovalModeResult` names in
+/// its `effectiveMode`, as a session names its own in `approvalMode`. Node reads nothing of it; here one that does not name this mode
+/// there is not Muse's word that it took it.
 fn took_mode(answer: &Value, mode: &str) -> bool {
-    answer.is_object() && or_absent(answer, &["mode", "effectiveMode"], |said| said == mode)
+    answer["effectiveMode"]["mode"] == mode
 }
 
 /// What Muse says of an answer to an approval that ended, and of one to a stage that did.
@@ -4489,16 +4490,27 @@ mod tests {
     #[tokio::test]
     async fn a_mode_muse_never_answered_for_is_not_the_threads() {
         for (shown, chosen) in [("approval-required", "full-access"), ("full-access", "approval-required")] {
-            for lost in ["exit", r#"{ "mode": "onRequest" }"#, r#"{ "effectiveMode": "onRequest" }"#, r#"{ "mode": null }"#, r#"{ "effectiveMode": false }"#, "null", "{}"] {
+            let (own, other) = (muse_approval_mode(Some(shown)), muse_approval_mode(Some(chosen)));
+            for lost in [
+                json!("exit"),
+                json!("another"),
+                json!(null),
+                json!({}),
+                json!({ "mode": other }),
+                json!({ "effectiveMode": null }),
+                json!({ "effectiveMode": other }),
+                json!({ "effectiveMode": { "mode": null } }),
+                json!({ "effectiveMode": { "mode": "onRequest" } }),
+            ] {
                 let (dir, adapter) = fake(json!({}));
                 let sent = || SendMessageRequest { runtime_mode: Some(shown.into()), ..send("t", "m", dir.path()) };
                 let saved = || serde_json::from_str::<Value>(&std::fs::read_to_string(dir.path().join(MUSE_THREADS_FILE)).unwrap()).unwrap()["t"].clone();
                 adapter.send_message(sent()).await.unwrap();
                 turn_over(dir.path(), &adapter).await;
                 let mut answer = format!(r#"{{ "jsonrpc": "2.0", "id": $id, "result": {lost} }}"#);
-                if lost == "{}" {
+                if lost == "another" {
                     let named = json!({ "jsonrpc": "2.0", "method": "session/approvalModeChanged", "params": { "sessionId": adapter.shared.session_of("t"), "mode": "onRequest" } });
-                    answer = format!("{named}\n{answer}");
+                    answer = format!("{named}\n{}", answer.replace(&lost.to_string(), &json!({ "effectiveMode": { "mode": other } }).to_string()));
                 }
                 script(dir.path(), if lost == "exit" { json!({ "exitOn": "session/setApprovalMode", "approvalMode": null }) } else { json!({ "answers": { "session/setApprovalMode": answer } }) });
                 assert_eq!(adapter.configure_thread("t".into(), None, Some(chosen.into()), None).await.unwrap_err(), MUSE_MODE_UNKNOWN);
@@ -4508,7 +4520,6 @@ mod tests {
                 }
                 script(dir.path(), json!({ "approvalMode": null }));
                 adapter.send_message(sent()).await.unwrap();
-                let (own, other) = (muse_approval_mode(Some(shown)), muse_approval_mode(Some(chosen)));
                 assert_eq!(asked(dir.path()), ["turn", other, own, own, own, "turn"], "{shown} {lost}");
                 assert_eq!((&saved()["runtimeMode"], saved().get(PENDING_MODE)), (&json!(shown), None));
                 let _ = adapter.disconnect().await;
