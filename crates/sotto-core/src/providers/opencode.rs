@@ -42,6 +42,8 @@ const REAPER_SWEEP: Duration = Duration::from_secs(5 * 60);
 const UNCONFIRMED_PROMPT_HOLD: Duration = Duration::from_secs(60);
 /// How long a thread's new server may take to open its event stream, which it does before anything is asked of it.
 const STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+/// What a turn whose server stopped under it says, as Node's `SERVER_LOST`.
+const SERVER_LOST: &str = "OpenCode stopped before this reply finished, so it may be cut short. Send a message to carry on.";
 /// How long OpenCode may take to connect one of Sotto's tool servers, from its add to its listing as connected: it may
 /// hold the add while it connects, or answer it at once and list the server as pending until it has (Node's
 /// `TOOL_CONNECT_TIMEOUT_MS`).
@@ -161,6 +163,15 @@ enum PendingOpenCodeRequest {
         form_id: String,
         field_keys: Vec<String>,
     },
+}
+
+impl PendingOpenCodeRequest {
+    /// The Sotto thread whose server asked it.
+    fn thread_id(&self) -> &str {
+        match self {
+            Self::Permission { sotto_thread_id, .. } | Self::Form { sotto_thread_id, .. } => sotto_thread_id,
+        }
+    }
 }
 
 /// The most background work one thread's server is tracked for, as Node's `MAX_BACKGROUND_WORK`.
@@ -353,34 +364,34 @@ impl OpenCodeServerHandle {
             while let Ok(Some(_)) = lines.next_line().await {}
         });
 
-        let closing = Arc::new(AtomicBool::new(false));
-        let stream_ended = Arc::new(AtomicBool::new(false));
-        let mut sse_task = None;
-        if let Some(events) = events {
-            let (opened_tx, opened) = oneshot::channel();
-            let sse_auth = auth_header.clone();
-            let sse_closing = Arc::clone(&closing);
-            let ended = Arc::clone(&stream_ended);
-            let task = tokio::spawn(async move {
-                let _ = run_sse_loop(port, &sse_auth, events, sse_closing, opened_tx).await;
-                ended.store(true, Ordering::SeqCst);
-            });
-            if !matches!(tokio::time::timeout(STREAM_OPEN_TIMEOUT, opened).await, Ok(Ok(()))) {
-                task.abort();
-                let _ = child.kill().await;
-                return Err("OpenCode started but did not open its event stream.".into());
-            }
-            sse_task = Some(task);
-        }
-
-        Ok(Arc::new(Self {
+        let server = Arc::new(Self {
             port,
             auth_header,
             child: Mutex::new(Some(child)),
-            sse_task: Mutex::new(sse_task),
-            closing,
-            stream_ended,
-        }))
+            sse_task: Mutex::new(None),
+            closing: Arc::new(AtomicBool::new(false)),
+            stream_ended: Arc::new(AtomicBool::new(false)),
+        });
+        if let Some(events) = events {
+            let (opened_tx, opened) = oneshot::channel();
+            let auth = server.auth_header.clone();
+            let closing = Arc::clone(&server.closing);
+            let own = Arc::downgrade(&server);
+            let task = tokio::spawn(async move {
+                let _ = run_sse_loop(port, &auth, &events, &closing, opened_tx).await;
+                // A stream Sotto did not close ends only when its server has gone (Node's `stream.ended` with an error).
+                if let Some(server) = own.upgrade() {
+                    server.stream_ended.store(true, Ordering::SeqCst);
+                    events.shared.process_lost(&events.thread_id, &server);
+                }
+            });
+            *server.sse_task.lock().unwrap() = Some(task);
+            if !matches!(tokio::time::timeout(STREAM_OPEN_TIMEOUT, opened).await, Ok(Ok(()))) {
+                server.shutdown().await;
+                return Err("OpenCode started but did not open its event stream.".into());
+            }
+        }
+        Ok(server)
     }
 
     /// Whether the server can still be asked anything: not being stopped, its process still running, and its event
@@ -668,6 +679,66 @@ impl OpenCodeSharedState {
         }
     }
 
+    /// A thread's server ended without Sotto stopping it: its event stream closed, or its process is gone (Node's
+    /// `processLost`). It is stopped, and when it was still the thread's, what ran on it went with it: a running turn
+    /// ends as interrupted and says so, its requests are withdrawn, and its background work and unseen prompt are let
+    /// go, so nothing of it holds the thread's next server.
+    fn process_lost(&self, thread_id: &str, handle: &Arc<OpenCodeServerHandle>) {
+        if handle.closing.load(Ordering::SeqCst) {
+            return;
+        }
+        let lost = {
+            let mut servers = self.servers.lock().unwrap();
+            match servers.get(thread_id) {
+                Some(server) if Arc::ptr_eq(&server.handle, handle) => servers.remove(thread_id),
+                _ => None,
+            }
+        };
+        let stopping = Arc::clone(handle);
+        tokio::spawn(async move { stopping.shutdown().await });
+        if lost.is_none() {
+            return;
+        }
+        self.activity.lock().unwrap().remove(thread_id);
+        self.background.lock().unwrap().remove(thread_id);
+        self.awaiting_turn.lock().unwrap().remove(thread_id);
+        let withdrawn: Vec<String> = {
+            let mut pending = self.pending_requests.lock().unwrap();
+            let ids: Vec<String> = pending.iter().filter(|(_, request)| request.thread_id() == thread_id).map(|(id, _)| id.clone()).collect();
+            for id in &ids {
+                pending.remove(id);
+            }
+            ids
+        };
+        for request_id in withdrawn {
+            self.emit(ProviderEvent::RequestCleared { thread_id: thread_id.to_string(), request_id });
+        }
+        if let Some(turn_id) = self.settle_turn(thread_id, "interrupted", Some(SERVER_LOST)) {
+            self.emit(ProviderEvent::TurnCompleted { thread_id: thread_id.to_string(), turn_id, status: "interrupted".into() });
+        }
+    }
+
+    /// Settles the thread's running turn, if it has one, as `status`: its turn row ends, carrying `error` where one is
+    /// given. Returns the turn's ID, whose completion the caller sends.
+    fn settle_turn(&self, thread_id: &str, status: &str, error: Option<&str>) -> Option<String> {
+        let (turn_id, mut activity) = self.active_turns.lock().unwrap().remove(thread_id)?;
+        let title = match status {
+            "interrupted" => "Turn interrupted",
+            "failed" => "Turn failed",
+            _ => "Turn completed",
+        };
+        if let Some(row) = activity.as_object_mut() {
+            row.insert("status".into(), Value::String(status.into()));
+            row.insert("title".into(), Value::String(title.into()));
+            row.insert("completedAt".into(), Value::String(now_iso()));
+            if let Some(error) = error {
+                row.insert("error".into(), Value::String(error.into()));
+            }
+        }
+        self.emit(ProviderEvent::ActivityUpserted { thread_id: thread_id.to_string(), activity });
+        Some(turn_id)
+    }
+
     fn emit(&self, ev: ProviderEvent) {
         if let Some(tx) = self.events_tx.lock().unwrap().as_ref() {
             let _ = tx.send(ev);
@@ -852,29 +923,7 @@ impl OpenCodeSharedState {
                 } else {
                     "completed"
                 };
-                let title = match status {
-                    "interrupted" => "Turn interrupted",
-                    "failed" => "Turn failed",
-                    _ => "Turn completed",
-                };
-                let (turn_id, act_opt) = match self.active_turns.lock().unwrap().remove(&sotto_tid)
-                {
-                    Some((tid, mut act)) => {
-                        if let Some(obj) = act.as_object_mut() {
-                            obj.insert("status".into(), Value::String(status.into()));
-                            obj.insert("title".into(), Value::String(title.into()));
-                            obj.insert("completedAt".into(), Value::String(now_iso()));
-                        }
-                        (tid, Some(act))
-                    }
-                    None => (Uuid::new_v4().to_string(), None),
-                };
-                if let Some(act) = act_opt {
-                    self.emit(ProviderEvent::ActivityUpserted {
-                        thread_id: sotto_tid.clone(),
-                        activity: act,
-                    });
-                }
+                let turn_id = self.settle_turn(&sotto_tid, status, None).unwrap_or_else(|| Uuid::new_v4().to_string());
                 if let Some(work) = self.background.lock().unwrap().get_mut(&sotto_tid) {
                     work.reported();
                 }
@@ -1062,21 +1111,14 @@ impl OpenCodeAdapter {
         }
         let gate = self.shared.start_gate(thread_id);
         let _starting = gate.lock().await;
-        let gone = {
-            let mut servers = self.shared.servers.lock().unwrap();
-            match servers.get(thread_id) {
-                Some(server) if server.handle.is_running() => {
-                    let server = Arc::clone(server);
-                    drop(servers);
-                    self.shared.touch(thread_id);
-                    return Ok(server);
-                }
-                Some(_) => servers.remove(thread_id),
-                None => None,
+        let current = self.shared.servers.lock().unwrap().get(thread_id).cloned();
+        if let Some(server) = current {
+            if server.handle.is_running() {
+                self.shared.touch(thread_id);
+                return Ok(server);
             }
-        };
-        if let Some(gone) = gone {
-            gone.handle.shutdown().await;
+            // Its process ended before its event stream said so.
+            self.shared.process_lost(thread_id, &server.handle);
         }
         let generation = self.shared.generation.load(Ordering::SeqCst);
         let revision = self.shared.revision.load(Ordering::SeqCst);
@@ -2217,8 +2259,8 @@ fn decode_chunked(mut input: &[u8]) -> Vec<u8> {
 async fn run_sse_loop(
     port: u16,
     auth_header: &str,
-    events: ServerEvents,
-    closing: Arc<AtomicBool>,
+    events: &ServerEvents,
+    closing: &AtomicBool,
     opened: oneshot::Sender<()>,
 ) -> Result<(), String> {
     let mut opened = Some(opened);
@@ -2267,7 +2309,7 @@ async fn run_sse_loop(
                         break;
                     }
                     events.shared.handle_sse_event(&events.thread_id, &val);
-                    if let Some(rules) = own_session_rules(&events, &val) {
+                    if let Some(rules) = own_session_rules(events, &val) {
                         *events.session_rules.lock().unwrap() = Some(rules);
                     }
                     if settles_thread(&val) {
@@ -2719,6 +2761,53 @@ mod tests {
         fake.drive_taken(&session, json!({ "type": "background-end" })).await;
         eventually(|| port_of(&adapter, "a").is_none(), "the server stopped once its work ended").await;
         eventually(|| std::net::TcpStream::connect(("127.0.0.1", port)).is_err(), "its process ended").await;
+        adapter.disconnect().await.unwrap();
+    }
+
+    /// A thread's server that ends mid-turn, with a permission waiting, ends that turn as interrupted with Node's words and
+    /// withdraws the permission as soon as its event stream closes, so the thread is idle and its next server, started
+    /// for a model change, is retired at once by an update.
+    #[tokio::test]
+    async fn a_server_lost_mid_turn_ends_its_turn_and_requests() {
+        let fake = Fake::new(json!({ "migrationMs": 1 }));
+        let adapter = OpenCodeAdapter::new(fake.config());
+        let (events, mut received) = mpsc::unbounded_channel();
+        adapter.connect(events).await.unwrap();
+        adapter.send_message(send("a", "m-1", &fake.folder())).await.unwrap();
+        let session = session_of(&adapter, "a");
+        eventually(|| adapter.shared.active_turns.lock().unwrap().contains_key("a"), "the turn ran").await;
+        fake.drive_taken(&session, json!({ "type": "permission", "text": "Run build?" })).await;
+        eventually(|| !adapter.shared.pending_requests.lock().unwrap().is_empty(), "the permission was shown").await;
+        let port = port_of(&adapter, "a").unwrap();
+
+        fake.drive(&session, json!({ "type": "exit" }));
+        let (mut cleared, mut interrupted, mut said) = (false, false, None);
+        eventually(
+            || {
+                while let Ok(event) = received.try_recv() {
+                    match event {
+                        ProviderEvent::RequestCleared { thread_id, .. } => cleared |= thread_id == "a",
+                        ProviderEvent::ActivityUpserted { activity, .. } if activity["kind"] == "turn" => said = activity["error"].as_str().map(ToString::to_string),
+                        ProviderEvent::TurnCompleted { thread_id, status, .. } => interrupted |= thread_id == "a" && status == "interrupted",
+                        _ => {}
+                    }
+                }
+                interrupted
+            },
+            "the turn ended as interrupted",
+        )
+        .await;
+        assert!(cleared, "its permission was withdrawn");
+        assert_eq!(said.as_deref(), Some(SERVER_LOST));
+        assert!(adapter.shared.pending_requests.lock().unwrap().is_empty());
+        assert!(!adapter.shared.busy("a"), "nothing of the lost server holds the thread");
+        assert_eq!(port_of(&adapter, "a"), None);
+
+        adapter.configure_thread("a".into(), Some("opencode/text-only".into()), None, None).await.unwrap();
+        let next = port_of(&adapter, "a").expect("a model change started a fresh server");
+        assert_ne!(next, port);
+        adapter.client_updated().await.unwrap();
+        assert_eq!(port_of(&adapter, "a"), None, "the next server is retired at once by an update");
         adapter.disconnect().await.unwrap();
     }
 
