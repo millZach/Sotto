@@ -15722,6 +15722,20 @@ mod tests {
         coord.shutdown().await;
     }
 
+    /// A Watcher whose own thread is this one.
+    fn watcher_on(dir: &Path, thread_id: &str) -> crate::watcher::WatcherMaster {
+        let host_id = "00000000-0000-4000-8000-000000000001";
+        let mut watcher = crate::watcher::WatcherMaster::new(dir, host_id, false);
+        watcher.records.update(|record| {
+            record.current = Some(crate::watcher::WatcherIdentity {
+                target: crate::watcher::WatcherThreadTarget::new(host_id, thread_id),
+                project_id: "watcher".into(), provider: "codex".into(), creation_operation_id: Uuid::new_v4().to_string(), created_at: now_iso(),
+            });
+            Ok(())
+        }).unwrap();
+        watcher
+    }
+
     /// A permission mode the session would not follow is refused whole (#2973): the thread keeps its mode and everything else
     /// the command named, and Watcher's own thread is not reported changed either. A thread with no session takes any.
     #[tokio::test]
@@ -15744,14 +15758,7 @@ mod tests {
         assert_eq!((&thread["runtimeMode"], &thread["reasoningEffort"]), (&json!("full-access"), &effort));
         assert_ne!(effort, "high");
 
-        let mut watcher = crate::watcher::WatcherMaster::new(dir.path(), "00000000-0000-4000-8000-000000000001", false);
-        watcher.records.update(|record| {
-            record.current = Some(crate::watcher::WatcherIdentity {
-                target: crate::watcher::WatcherThreadTarget::new("00000000-0000-4000-8000-000000000001", &thread_id),
-                project_id: "watcher".into(), provider: "codex".into(), creation_operation_id: Uuid::new_v4().to_string(), created_at: now_iso(),
-            });
-            Ok(())
-        }).unwrap();
+        let mut watcher = watcher_on(dir.path(), &thread_id);
         let told = watcher.set_permission(&json!({ "runtimeMode": "approval-required" }), &coord, None).await;
         assert_eq!((&told["code"], &watcher.records.view().last_runtime_mode), (&json!("PROVIDER_UNAVAILABLE"), &None));
 
@@ -16246,6 +16253,24 @@ mod tests {
         assert_eq!((&refused["code"], &refused["message"], &refused["receipt"]["target"]["threadId"]), (&json!("TARGET_CHANGED"),
             &json!("The thread was started, but its first prompt was not sent. Send it to that thread rather than start another. This thread’s permission is no longer the one Watcher started it with. Nothing was sent."), &json!(started)));
         assert!(host.coord.detail(started).await.unwrap().unwrap().messages.is_empty());
+        host.coord.shutdown().await;
+    }
+
+    /// Watcher's permission change is told by what its own thread came to, not by the host's error, which another thread's
+    /// command set while the provider took the change.
+    #[tokio::test]
+    async fn watchers_permission_change_is_told_by_its_own_outcome() {
+        let dir = tempdir().unwrap();
+        let mut host = HeldHost::start(dir.path()).await;
+        let mut watcher = watcher_on(dir.path(), HeldHost::THREAD);
+        let (coord, asked) = (host.coord.clone(), json!({ "runtimeMode": "approval-required" }));
+        let changing = tokio::spawn(async move { (watcher.set_permission(&asked, &coord, None).await, watcher.records.view().last_runtime_mode.clone()) });
+        let set = host.reached("set approval-required").await;
+        let refused = host.run(json!({ "type": "configure-thread", "threadId": "another", "reasoningEffort": "high" })).await.unwrap();
+        assert_eq!(refused["error"], NO_THREAD);
+        let _ = set.send(Go::Through);
+        let (told, kept) = changing.await.unwrap();
+        assert_eq!((&told["status"], kept.as_deref()), (&json!("ok"), Some("approval-required")), "{told}");
         host.coord.shutdown().await;
     }
 
