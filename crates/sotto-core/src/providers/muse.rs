@@ -560,17 +560,18 @@ impl MspProcess {
                 } else if let Some(thread_id) = owner.as_ref().filter(|_| has_method) {
                     let method = val["method"].as_str().unwrap_or("");
                     let params = val.get("params").cloned().unwrap_or(Value::Null);
+                    // As Node's `sessionOf`: what another session says, such as the copy a move is making, changes nothing, whether it reads
+                    // or not.
+                    let session = reader.shared.session_of(thread_id);
+                    if session.as_deref().zip(params["sessionId"].as_str()).is_some_and(|(own, said)| own != said) {
+                        continue;
+                    }
                     // As in Node, one Sotto cannot read ends a thread's host too, rather than half of what it says being taken.
                     if !reads_as_notification(method, &params) {
                         break;
                     }
-                    // As Node's `sessionOf`: what another session says, such as the copy a move is making, changes nothing. Until the thread
-                    // has a session, what is said is of the one being started, and only its mode and a gap matter.
-                    let own = match reader.shared.session_of(thread_id) {
-                        Some(session) => params["sessionId"].as_str().is_none_or(|said| said == session),
-                        None => matches!(method, "session/approvalModeChanged" | "view/gap"),
-                    };
-                    if !own {
+                    // Until the thread has a session, what is said is of the one being started, and only its mode and a gap matter.
+                    if session.is_none() && !matches!(method, "session/approvalModeChanged" | "view/gap") {
                         continue;
                     }
                     match method {
@@ -1308,8 +1309,8 @@ fn each(list: &Value, reads: impl Fn(&Value) -> bool) -> bool {
     list.as_array().is_some_and(|list| list.iter().all(reads))
 }
 
-/// Whether a notification reads by Node's schema for it, which Node checks before it looks at whose session it is. One Node has no
-/// schema for always does.
+/// Whether a notification reads by Node's schema for it. One Node has no schema for always does. Node checks before it looks at
+/// whose session it is, so another session's that does not read ends a host there.
 fn reads_as_notification(method: &str, said: &Value) -> bool {
     match method {
         "item/started" | "item/updated" | "item/completed" => named(said, &["sessionId"]) && or_absent(said, &["viewCursor"], Value::is_string) && reads_as_item(&said["item"]),
@@ -3875,7 +3876,7 @@ mod tests {
         let _ = adapter.disconnect().await;
     }
 
-    /// As in Node, a notification that does not read ends its host at once, another session's too: every card of the thread's
+    /// As in Node, a notification that does not read ends its host at once, unless it names another session: every card of the thread's
     /// goes, its turn ends and says why, and no other host starts until the user's next send, which shows what Muse asks.
     #[tokio::test]
     async fn a_notification_that_does_not_read_ends_its_host() {
@@ -3893,7 +3894,6 @@ mod tests {
             ("userInput/settled", "sessionId"),
             ("session/approvalModeChanged", "mode"),
             ("turn/completed", "terminal"),
-            ("turn/completed another", "terminal"),
         ] {
             let (dir, adapter) = fake(json!({}));
             let (tx, mut events) = mpsc::unbounded_channel();
@@ -3906,10 +3906,9 @@ mod tests {
             let host = adapter.thread_procs.lock().await["t"].clone();
             let pid = host.child.lock().unwrap().as_ref().unwrap().id().unwrap();
             let action = if said.contains('/') {
-                let (method, session) = said.split_once(' ').map_or((said, adapter.shared.session_of("t").unwrap()), |(method, session)| (method, session.to_string()));
-                let mut params = json!({ "sessionId": session, "approvalId": "approval-1", "userInputId": "input-1", "turnId": "turn-1" });
+                let mut params = json!({ "sessionId": adapter.shared.session_of("t"), "approvalId": "approval-1", "userInputId": "input-1", "turnId": "turn-1" });
                 params.as_object_mut().unwrap().remove(omit);
-                json!({ "type": "line", "line": json!({ "jsonrpc": "2.0", "method": method, "params": params }).to_string() })
+                json!({ "type": "line", "line": json!({ "jsonrpc": "2.0", "method": said, "params": params }).to_string() })
             } else {
                 json!({ "type": said, "omit": omit, "text": "Which database?" })
             };
@@ -4234,7 +4233,8 @@ mod tests {
     }
 
     /// A host speaks for its own thread's session alone, as in Node. What it says of another, whether that is another thread's or no
-    /// thread's, changes nothing for either thread, whatever the method, and ends nothing. Said of its own, each does something.
+    /// thread's, changes nothing for either thread, whatever the method, and ends nothing, even where it does not read. Said of its
+    /// own, each does something.
     #[tokio::test]
     async fn what_a_host_says_of_another_session_changes_nothing() {
         let (dir, adapter) = fake(json!({}));
@@ -4262,6 +4262,7 @@ mod tests {
             ("userInput/requested", asked),
             ("approval/resolved", json!({ "approvalId": approval["approvalId"] })),
             ("session/approvalModeChanged", json!({ "mode": "allowAll" })),
+            ("item/delta", json!({ "itemId": 1 })),
             ("view/gap", json!({})),
         ];
         host.tools.resumed_with_tools.store(true, Ordering::SeqCst);
@@ -4274,7 +4275,8 @@ mod tests {
         };
         for session in [adapter.shared.session_of("other").unwrap(), "another".to_string(), adapter.shared.session_of("t").unwrap()] {
             let own = adapter.shared.session_of("t").as_ref() == Some(&session);
-            for (method, said) in &said {
+            // One of its own that does not read ends it, as `a_notification_that_does_not_read_ends_its_host` says.
+            for (method, said) in said.iter().filter(|(_, said)| !own || said["itemId"] != 1) {
                 *host.tools.uncompacted.lock().unwrap() = Uncompacted::Known;
                 let before = state();
                 let mut said = said.clone();
