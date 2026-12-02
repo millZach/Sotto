@@ -110,6 +110,11 @@ const PENDING_MODE: &str = "pendingRuntimeMode";
 const ANSWERED_KEPT: usize = 128;
 
 impl MuseThreadRecord {
+    /// The permission mode the thread is to have: one Muse has not confirmed, or the one it runs in.
+    fn wanted_mode(&self) -> Option<&str> {
+        self.extra.get(PENDING_MODE).and_then(Value::as_str).or(self.runtime_mode.as_deref())
+    }
+
     /// Node's `answeredRequestIds`: an ID for each whole approval that is the user's (`muse_id`), which Node keeps and
     /// matches to nothing, and a card's ID for each stage Muse may have an answer to, the user's or Sotto's.
     fn marks(&self) -> Vec<String> {
@@ -1814,14 +1819,16 @@ impl MuseAdapter {
                 if self.shared.has_cards(&req.thread_id) {
                     return Err(MUSE_REQUESTS_OPEN.into());
                 }
-                // A copy has not been put on the thread's settings: both are set before its first turn, the mode last, since
-                // Muse taking it is what ends that (`set_mode`). One Muse does not take fails the send.
-                let unset = rec.extra.get(PENDING_MODE).and_then(Value::as_str);
-                if unset.is_some() || rec.model_id.as_deref() != Some(raw_model.as_str()) {
+                // A session Muse has not confirmed the settings of is put on both before its first turn, the mode last,
+                // since Muse taking it is what ends that (`set_mode`). One Muse does not take fails the send.
+                if rec.extra.contains_key(PENDING_MODE) || rec.model_id.as_deref() != Some(raw_model.as_str()) {
                     self.set_model(&proc, &req.thread_id, &rec.muse_session_id, &raw_model).await?;
                 }
-                let asked = muse_node_runtime_mode(req.runtime_mode.as_deref());
-                if let Some(mode) = asked.as_deref().or(unset).filter(|mode| unset.is_some() || rec.runtime_mode.as_deref() != Some(mode)) {
+                // Read again: a mode the user chose since this send began is newer than the one it carries.
+                let now = self.shared.records.lock().unwrap().get(&req.thread_id).cloned().ok_or("The thread was forgotten.")?;
+                let carried = muse_node_runtime_mode(req.runtime_mode.as_deref()).filter(|_| now.wanted_mode() == rec.wanted_mode());
+                let unset = now.extra.contains_key(PENDING_MODE);
+                if let Some(mode) = carried.as_deref().or(now.wanted_mode()).filter(|mode| unset || now.runtime_mode.as_deref() != Some(mode)) {
                     self.set_mode(&proc, &req.thread_id, &rec.muse_session_id, mode).await?;
                 }
                 rec.muse_session_id
@@ -3926,6 +3933,28 @@ mod tests {
         let sets = frames(dir.path(), "session/setApprovalMode").len();
         adapter.send_message(sent("m-4", "approval-required")).await.unwrap();
         assert_eq!(frames(dir.path(), "session/setApprovalMode").len(), sets, "once");
+        let _ = adapter.disconnect().await;
+    }
+
+    /// A mode the user chose while a send was opening the session is newer than the one the send carries, so the send does
+    /// not put the session back in that.
+    #[tokio::test]
+    async fn a_send_never_puts_back_a_mode_the_user_has_changed() {
+        let (dir, adapter) = fake(json!({}));
+        let sent = |message: &str, model: &str| SendMessageRequest { runtime_mode: Some("full-access".into()), model_id: Some(model.into()), ..send("t", message, dir.path()) };
+        adapter.send_message(sent("m-1", "fixture-model")).await.unwrap();
+        act(dir.path(), &adapter, "t", json!({ "type": "complete", "text": "Reply" })).await;
+        // The send waits for the model it names, which Muse takes only once the mode has changed.
+        script(dir.path(), json!({ "parkSetModel": "another-model" }));
+        let narrowing = async {
+            assert_eq!(frames_soon(dir.path(), "session/setModel", 1).await.len(), 1);
+            adapter.configure_thread("t".into(), None, Some("approval-required".into()), None).await.unwrap();
+            act(dir.path(), &adapter, "t", json!({ "type": "release-set-model" })).await;
+        };
+        let (done, ()) = tokio::join!(adapter.send_message(sent("m-2", "another-model")), narrowing);
+        done.unwrap();
+        let modes: Vec<Value> = frames(dir.path(), "session/setApprovalMode").iter().map(|set| set["params"]["mode"].clone()).collect();
+        assert_eq!(modes, ["promptUnmatched"]);
         let _ = adapter.disconnect().await;
     }
 

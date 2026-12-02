@@ -475,6 +475,8 @@ const RECLAIMED_NOTICE: &str = "Worktree removed. The branch is kept.";
 const RECLAIM_STOPPED: &str = "The host stopped before it could remove this folder. Nothing was removed. Try again.";
 /// What Restore branch says once the checkout is back on the branch of the thread's last send, as Node's coordinator says it.
 const BRANCH_RESTORED_NOTICE: &str = "Branch restored.";
+/// What a prompt says while its thread's provider takes new settings, since it would carry the ones before.
+const SETTINGS_CHANGING: &str = "This thread’s settings are still changing. Your message was not sent. Your text is kept. Send it again in a moment.";
 /// A send whose check of its folder stopped before it finished: this host's own failure, so nothing went and it may go again.
 const SEND_FOLDER_UNCHECKED: &str = "Sotto could not check this thread’s working folder, so nothing was sent and nothing in the folder changed. Send it again.";
 /// A Git command for a thread with no folder to work in, in Node's words (`threadRepositoryFolder`).
@@ -2684,6 +2686,9 @@ struct CoordinatorActor {
     busy_thread_ids: HashSet<String>,
     thread_queues: HashMap<String, VecDeque<PendingCommand>>,
     in_flight_sends: HashMap<String, InFlightSend>,
+    /// Threads whose provider is taking new settings. A send names the settings its thread had when it left, so none leaves
+    /// meanwhile, and no settings change starts while one is in `in_flight_sends`.
+    configuring: HashSet<String>,
     /// The threads a native fork is making, by their new ID, with the facts their record will carry: Node makes the
     /// record before it asks the provider for the copy, so the copy's launch is given the thread's tool servers. Each goes
     /// when its fork's outcome comes back.
@@ -2912,6 +2917,7 @@ impl CoordinatorActor {
             busy_thread_ids: HashSet::new(),
             thread_queues: HashMap::new(),
             in_flight_sends: HashMap::new(),
+            configuring: HashSet::new(),
             fork_facts_pending: HashMap::new(),
             held_worktree_folders: FolderHolds::default(),
             git_probes_running: HashMap::new(),
@@ -4688,6 +4694,7 @@ impl CoordinatorActor {
         let provider_mode = command.get("providerMode").and_then(Value::as_str).map(ToString::to_string);
         let adapter = self.providers.get(&thread.provider_id).cloned();
         let self_tx = self.self_tx.clone();
+        self.configuring.insert(tid.clone());
 
         tokio::spawn(async move {
             let result = match adapter {
@@ -4803,10 +4810,12 @@ impl CoordinatorActor {
         };
 
         // A change holding the thread's checkout, such as Restore branch switching it, turns the prompt down before it goes,
-        // in Node's words for a prompt or, for a follow-up the queue sent, for that.
-        if let Some(holder) = self.send_checkout_holder(&thread) {
+        // in Node's words for a prompt or, for a follow-up the queue sent, for that. So does a settings change under way.
+        let held = self.send_checkout_holder(&thread).map(|holder| {
             let queued = self.followups.items().iter().any(|i| i.thread_id == tid && i.draft_id == draft_id);
-            let words = if queued { holder.queued_refused() } else { holder.draft_refused() };
+            if queued { holder.queued_refused() } else { holder.draft_refused() }
+        });
+        if let Some(words) = held.or_else(|| self.configuring.contains(&tid).then(|| SETTINGS_CHANGING.to_string())) {
             let now = now_iso();
             self.deliveries.push(AgentDelivery {
                 command_id,
@@ -5331,6 +5340,7 @@ impl CoordinatorActor {
                 provider_mode,
                 result,
             } => {
+                self.configuring.remove(&thread_id);
                 // What the provider turns down is turned down in the host's state, as Node's dispatch turns it down.
                 if let Err(words) = result {
                     self.command_refused(words);
@@ -6511,7 +6521,7 @@ impl CoordinatorActor {
         if started && !self.provider_offers(thread, |c| c.configure_thread == Some(true)) {
             return Err("This provider does not support changing thread settings.".into());
         }
-        if thread.status == "running" || !thread.requests.is_empty() {
+        if thread.status == "running" || !thread.requests.is_empty() || self.in_flight_sends.contains_key(thread_id) {
             return Err("Wait for this thread to finish and answer its pending requests before changing settings.".into());
         }
         let model_id = given("modelId").and_then(Value::as_str);
@@ -15824,6 +15834,96 @@ mod tests {
         };
         let (sent, ()) = tokio::join!(send, snooze);
         sent.unwrap();
+        coord.shutdown().await;
+    }
+
+    /// A send names the settings its thread had when it left. So none leaves while the provider takes new ones, and none are
+    /// taken while a send is on its way, though the two are on different lanes.
+    #[tokio::test]
+    async fn a_send_and_a_settings_change_never_overlap() {
+        use crate::provider::BoxFuture;
+
+        /// Holds each send and settings change until it is let go, and keeps the order they reached it in.
+        struct HeldAdapter {
+            inner: MockProviderAdapter,
+            reached: Mutex<Vec<String>>,
+            release: tokio::sync::Semaphore,
+        }
+
+        impl ProviderAdapter for HeldAdapter {
+            fn id(&self) -> &str { self.inner.id() }
+            fn name(&self) -> &str { self.inner.name() }
+            fn status(&self) -> AgentProviderStatus { self.inner.status() }
+            fn models(&self) -> Vec<AgentModel> { self.inner.models() }
+            fn connect(&self, tx: mpsc::UnboundedSender<ProviderEvent>) -> BoxFuture<'_, Result<(), String>> { self.inner.connect(tx) }
+            fn disconnect(&self) -> BoxFuture<'_, Result<(), String>> { self.inner.disconnect() }
+            fn create_thread(&self, thread_id: String, cwd: String, model_id: Option<String>, runtime_mode: Option<String>, reasoning_effort: Option<String>) -> BoxFuture<'_, Result<(), String>> {
+                self.inner.create_thread(thread_id, cwd, model_id, runtime_mode, reasoning_effort)
+            }
+            fn send_message(&self, req: SendMessageRequest) -> BoxFuture<'_, Result<SendMessageAck, String>> {
+                Box::pin(async move {
+                    self.reached.lock().unwrap().push(format!("send in {}", req.runtime_mode.as_deref().unwrap_or("none")));
+                    self.release.acquire().await.unwrap().forget();
+                    self.inner.send_message(req).await
+                })
+            }
+            fn configure_thread(&self, _thread_id: String, _model_id: Option<String>, runtime_mode: Option<String>, _reasoning_effort: Option<String>) -> BoxFuture<'_, Result<(), String>> {
+                Box::pin(async move {
+                    self.reached.lock().unwrap().push(format!("set {}", runtime_mode.as_deref().unwrap_or("none")));
+                    self.release.acquire().await.unwrap().forget();
+                    Ok(())
+                })
+            }
+            fn answer_request(&self, input: AnswerRequestInput) -> BoxFuture<'_, Result<(), String>> { self.inner.answer_request(input) }
+            fn interrupt(&self, thread_id: String) -> BoxFuture<'_, Result<(), String>> { self.inner.interrupt(thread_id) }
+            fn compact(&self, thread_id: String) -> BoxFuture<'_, Result<(), String>> { self.inner.compact(thread_id) }
+        }
+
+        let dir = tempdir().unwrap();
+        let project_dir = dir.path().join("project");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let adapter = Arc::new(HeldAdapter { inner: MockProviderAdapter::new("codex"), reached: Mutex::default(), release: tokio::sync::Semaphore::new(0) });
+        let providers: BTreeMap<String, Arc<dyn ProviderAdapter>> = [("codex".to_string(), Arc::clone(&adapter) as Arc<dyn ProviderAdapter>)].into();
+        let coord = CoordinatorHandle::spawn(dir.path().to_path_buf(), "00000000-0000-4000-8000-000000000001".into(), false, providers).unwrap();
+        let client = ClientContext { client_id: "c1".into(), user: "Test Desktop".into(), may_answer: true };
+        let thread_id = "00000000-0000-4000-8000-00000000000c";
+        let run = |command: Value| {
+            let answered = coord.enqueue_command_with_context(client.clone(), command.as_object().unwrap().clone(), None, None, Some(thread_id.to_string())).unwrap();
+            async move { tokio::time::timeout(Duration::from_secs(10), answered).await.expect("the command was answered").unwrap().unwrap() }
+        };
+        let reached = |count: usize| {
+            let adapter = Arc::clone(&adapter);
+            async move {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while adapter.reached.lock().unwrap().len() < count && Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                adapter.reached.lock().unwrap().clone()
+            }
+        };
+        let shell = run(json!({ "type": "create-project", "provider": "codex", "title": "Held", "path": project_dir.to_string_lossy(), "useExisting": true })).await;
+        let project_id = shell["host"]["projects"][0]["id"].as_str().unwrap().to_string();
+        run(json!({ "type": "create-thread", "threadId": thread_id, "projectId": project_id, "title": "Held",
+            "modelId": "native:codex:model:fixture-model", "workingCopy": "shared", "runtimeMode": "full-access" })).await;
+        let prompt = |text: &str| json!({ "type": "send", "draft": { "threadId": thread_id, "draftId": Uuid::new_v4().to_string(), "text": text } });
+        let narrow = json!({ "type": "configure-thread", "threadId": thread_id, "runtimeMode": "approval-required" });
+
+        let configuring = run(narrow.clone());
+        assert_eq!(reached(1).await, ["set approval-required"]);
+        let shell = run(prompt("Too soon")).await;
+        assert_eq!(shell["error"], SETTINGS_CHANGING);
+        assert_eq!(shell["threadDrafts"][0]["text"], "Too soon", "the text is kept");
+        assert_eq!(reached(1).await.len(), 1, "a send cannot carry the mode the user is leaving");
+        adapter.release.add_permits(1);
+        assert_eq!(configuring.await["host"]["threads"][0]["runtimeMode"], "approval-required");
+
+        let sending = run(prompt("Hello"));
+        assert_eq!(reached(2).await[1], "send in approval-required");
+        let shell = run(json!({ "type": "configure-thread", "threadId": thread_id, "runtimeMode": "full-access" })).await;
+        assert_eq!(shell["error"], "Wait for this thread to finish and answer its pending requests before changing settings.");
+        assert_eq!((reached(2).await.len(), shell["host"]["threads"][0]["runtimeMode"].clone()), (2, json!("approval-required")));
+        adapter.release.add_permits(1);
+        assert_eq!(sending.await["error"], Value::Null);
         coord.shutdown().await;
     }
 
