@@ -600,7 +600,10 @@ impl MspProcess {
                     reader.shared.handle_notification(thread_id.clone(), method, params);
                 }
             }
-            // Nothing more is read of this host, so it goes as one that exited does. Only the thread's next send starts another.
+            // Nothing more is read of this host, whatever ended that, so it knows no mode: under the lock a send's last look holds, as no
+            // message may go on the strength of one it had.
+            *reader.mode.lock().unwrap() = HostMode::Unknown;
+            // So it goes as one that exited does. Only the thread's next send starts another.
             if let Some(mut child) = reader_host.upgrade().and_then(|host| host.child.lock().unwrap().take()) {
                 let _ = child.start_kill();
             }
@@ -4684,6 +4687,34 @@ mod tests {
             let expected: &[&str] = if asks { &["turn"] } else { &["turn", "promptUnmatched", "turn"] };
             assert_eq!(asked(dir.path()), expected);
             assert_eq!((frames(dir.path(), "initialize").len(), frames(dir.path(), "session/resume").len(), frames(dir.path(), "approval/listPending").len()), (2, 1, 1));
+            let _ = adapter.disconnect().await;
+        }
+    }
+
+    /// A host that is no longer read knows no mode from before anything of it is ended, so a send that found its mode confirmed sends
+    /// it nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_host_no_longer_read_knows_no_mode() {
+        let line = |line: &str| json!({ "type": "line", "line": line });
+        for mut ended in [json!({ "type": "gap" }), json!({ "type": "exit" }), line("Muse is starting"), line(r#"{ "jsonrpc": "2.0", "method": "turn/completed" }"#)] {
+            let (dir, adapter) = fake(json!({}));
+            adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+            let host = adapter.thread_procs.lock().await["t"].clone();
+            assert!(matches!(*host.mode.lock().unwrap(), HostMode::Confirmed(_)));
+            ended["id"] = json!("ended");
+            ended["sessionId"] = json!(adapter.shared.session_of("t"));
+            {
+                // The reader waits for this as it takes the thread's cards down, the first thing it ends.
+                let _cards = adapter.shared.requests.lock().unwrap();
+                std::fs::write(dir.path().join("control.json"), ended.to_string()).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !host.over() {
+                    assert!(Instant::now() < deadline, "the host is lost");
+                    std::thread::yield_now();
+                }
+                assert!(!host.gone.load(Ordering::SeqCst), "nothing of it is ended yet");
+                assert_eq!(*host.mode.lock().unwrap(), HostMode::Unknown, "{ended}");
+            }
             let _ = adapter.disconnect().await;
         }
     }
