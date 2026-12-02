@@ -123,16 +123,18 @@ could act without asking.
 shows, unless that Muse process has already confirmed it, and sends nothing when Muse does not. The mode Muse names as it
 starts or resumes the session there confirms it too. What the thread's record says is never taken as confirmed. A change
 Muse never answers leaves the thread in the mode it shows. No mode is set under a running turn, so a steer goes only to a
-turn whose mode is confirmed, and never to one a new Muse process finds running as it resumes the session. A mode Muse
-changes by itself is not followed: the next turn asks for the thread's own. The record still keeps the last mode Muse took
-and one it has not confirmed, a send's own included, so after a rollback Node holds the send.)
+turn whose mode is confirmed, and never to one a new Muse process finds running as it resumes the session. While one runs
+there a settings change is refused, in Node's words. A mode Muse changes by itself is not followed: the next turn asks for
+the thread's own. The record still keeps the last mode Muse took and one it has not confirmed, a send's own included, so
+after a rollback Node holds the send.)
 
 (Amended December 2, 2026: when Muse says it left notifications out (`view/gap`), Node reads the session again on the same
 process. The Rust host does not, on purpose: it keeps no history to read the session into, and a repaired session could
 still show a turn or a mode the gap took. It stops that thread's Muse process as one that was lost (Zach's choice, December
 2, 2026). A running turn ends as failed and says Muse dropped some messages and the conversation is kept. With none running
 nothing is said. The thread's next send resumes the session on a new process, which reads what Muse still asks and confirms
-the mode.)
+the mode. A notification that does not read ends the process on either host, but the Rust host first passes over one that
+names another session, which Node does not.)
 
 Bug Bot's review added three details. When Muse moves a session to another model on its own, with
 `session/modelChanged`, that model becomes the thread's, so no later send sets the one before it back; when Muse moves
