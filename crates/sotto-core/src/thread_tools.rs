@@ -499,14 +499,15 @@ async fn read_body(stream: &mut TcpStream, buffer: &mut Vec<u8>, head: &RequestH
         }
         return read_chunked(stream, buffer, max).await;
     }
-    // Every `Content-Length` must say the same length; two that disagree are refused, as Node's parser does.
+    // One `Content-Length` at most: Node's parser refuses a second one, even one that says the same length.
     let mut lengths = head.headers.iter().filter(|(key, _)| key == "content-length").map(|(_, value)| value.trim());
-    let length = match lengths.next() {
-        None => 0,
-        Some(raw) => match content_length(raw) {
-            Some(length) if lengths.all(|other| other == raw) => length,
-            _ => return BodyRead::Malformed,
+    let length = match (lengths.next(), lengths.next()) {
+        (None, _) => 0,
+        (Some(raw), None) => match content_length(raw) {
+            Some(length) => length,
+            None => return BodyRead::Malformed,
         },
+        (Some(_), Some(_)) => return BodyRead::Malformed,
     };
     if length > max {
         return BodyRead::TooLarge;
@@ -1320,6 +1321,7 @@ mod tests {
         let length = frame.len();
         let cases = [
             (format!("{start}Content-Length: {}\r\nContent-Length: 2\r\n\r\n{frame}", frame.len()), 400),
+            (format!("{start}Content-Length: {0}\r\nContent-Length: {0}\r\n\r\n{frame}", frame.len()), 400),
             (format!("{start}Transfer-Encoding: gzip, chunked\r\n\r\n{:x}\r\n{frame}\r\n0\r\n\r\n", frame.len()), 400),
             (format!("{start}Transfer-Encoding: chunked\r\n\r\n1\r\n{{\r\n{:x}\r\n", usize::MAX), 413),
             // Node's parser takes digits only for a length, and hex digits, then `;` and an extension, for a chunk's size.
