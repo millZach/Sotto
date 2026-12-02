@@ -503,8 +503,8 @@ async fn read_body(stream: &mut TcpStream, buffer: &mut Vec<u8>, head: &RequestH
     let mut lengths = head.headers.iter().filter(|(key, _)| key == "content-length").map(|(_, value)| value.trim());
     let length = match lengths.next() {
         None => 0,
-        Some(raw) => match raw.parse::<usize>() {
-            Ok(length) if lengths.all(|other| other == raw) => length,
+        Some(raw) => match content_length(raw) {
+            Some(length) if lengths.all(|other| other == raw) => length,
             _ => return BodyRead::Malformed,
         },
     };
@@ -515,6 +515,18 @@ async fn read_body(stream: &mut TcpStream, buffer: &mut Vec<u8>, head: &RequestH
         return BodyRead::Closed;
     }
     BodyRead::Body(buffer.drain(..length).collect())
+}
+
+/// A `Content-Length` as Node's parser reads one: decimal digits and nothing else, so `+2` is refused.
+fn content_length(raw: &str) -> Option<usize> {
+    (!raw.is_empty() && raw.bytes().all(|byte| byte.is_ascii_digit())).then(|| raw.parse().ok()).flatten()
+}
+
+/// A chunk's size line as Node's parser reads one: hex digits and nothing else, then the line's end or a `;` before an
+/// extension, so `+a`, a space or a `0x` is refused.
+fn chunk_size(line: &str) -> Option<usize> {
+    let size = line.split_once(';').map_or(line, |(size, _)| size);
+    (!size.is_empty() && size.bytes().all(|byte| byte.is_ascii_hexdigit())).then(|| usize::from_str_radix(size, 16).ok()).flatten()
 }
 
 /// Reads until `buffer` holds at least `wanted` bytes.
@@ -550,8 +562,7 @@ async fn read_chunked(stream: &mut TcpStream, buffer: &mut Vec<u8>, max: usize) 
     let mut body = Vec::new();
     loop {
         let Ok(line) = read_line(stream, buffer).await else { return BodyRead::Closed };
-        let size_text = line.split(';').next().unwrap_or("").trim();
-        let Ok(size) = usize::from_str_radix(size_text, 16) else { return BodyRead::Malformed };
+        let Some(size) = chunk_size(&line) else { return BodyRead::Malformed };
         if size == 0 {
             // Trailers, if any, end with an empty line.
             loop {
@@ -1305,10 +1316,20 @@ mod tests {
         let (port, auth) = (port_of(&given), bearer(&given));
         let start = format!("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: {auth}\r\nContent-Type: application/json\r\n");
         let frame = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }).to_string();
+        let chunked = |size: String| format!("{start}Transfer-Encoding: chunked\r\n\r\n{size}\r\n{frame}\r\n0\r\n\r\n");
+        let length = frame.len();
         let cases = [
             (format!("{start}Content-Length: {}\r\nContent-Length: 2\r\n\r\n{frame}", frame.len()), 400),
             (format!("{start}Transfer-Encoding: gzip, chunked\r\n\r\n{:x}\r\n{frame}\r\n0\r\n\r\n", frame.len()), 400),
             (format!("{start}Transfer-Encoding: chunked\r\n\r\n1\r\n{{\r\n{:x}\r\n", usize::MAX), 413),
+            // Node's parser takes digits only for a length, and hex digits, then `;` and an extension, for a chunk's size.
+            (format!("{start}Content-Length: +{length}\r\n\r\n{frame}"), 400),
+            (chunked(format!("+{length:x}")), 400),
+            (chunked(format!(" {length:x}")), 400),
+            (chunked(format!("{length:x} ")), 400),
+            (chunked(format!("{length:x} ;name=value")), 400),
+            (chunked(format!("0x{length:x}")), 400),
+            (chunked(format!("{length:x};name=value")), 200),
         ];
         for (request, expected) in cases {
             let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
