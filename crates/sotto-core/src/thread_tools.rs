@@ -700,10 +700,10 @@ async fn serve_connection(inner: Arc<ServerInner>, mut stream: TcpStream, port: 
         };
         let head = match read {
             Err(_) => {
-                // Node answers 408 only to a connection's first request whose head began and never finished. One that
-                // sent nothing, or was kept alive after an answer, it closes without a word, so a pooled client that
-                // reuses the socket just then never reads a 408 as its answer.
-                if !answered && !buffer.is_empty() {
+                // Node answers 408 only on a connection it has answered nothing on yet, whether its head began or it
+                // sent nothing at all (checked against Node 24). One kept alive after an answer it closes without a
+                // word, so a pooled client that reuses the socket just then never reads a 408 as its answer.
+                if !answered {
                     let _ = respond(&mut stream, 408, None, &[], true).await;
                 }
                 return;
@@ -1370,8 +1370,8 @@ mod tests {
         let (kept, nothing, twice, once) = ([ping], [], [ping, unfinished], [unfinished]);
         let (kept, silent, again, started) = tokio::join!(rest(&kept), rest(&nothing), rest(&twice), rest(&once));
         assert_eq!(kept, "", "a kept-alive connection left idle");
-        assert_eq!(silent, "", "a connection that sent nothing");
         assert_eq!(again, "", "a second head that never finished");
+        assert!(silent.starts_with("HTTP/1.1 408 Request Timeout\r\n"), "a connection that sent nothing: {silent:?}");
         assert!(started.starts_with("HTTP/1.1 408 Request Timeout\r\n"), "{started:?}");
     }
 
