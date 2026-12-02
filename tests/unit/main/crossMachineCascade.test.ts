@@ -6,11 +6,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { DesktopHostRouter, type DesktopHostConnection } from '../../../src/main/hosts/desktopHostRouter'
-import { CascadedSettles, SETTLE_CASCADE_SKEW_MS, settledWithParent, stopUnreachedWords } from '../../../src/main/hosts/crossMachineCascade'
+import { CascadedSettles, SETTLE_CASCADE_SKEW_MS, childActiveAfterSettle, childSettledWithParent, settledWithParent, stopUnreachedWords } from '../../../src/main/hosts/crossMachineCascade'
 import { emptyDesktopState } from '../../../src/main/hosts/inactiveLocalHost'
 import { desktopWindowClient } from '../../../src/main/agents/hostService'
 import { hostEntityKey } from '../../../src/shared/clientIdentity'
-import type { AgentCommand, AgentThread } from '../../../src/shared/agents'
+import { noteThreadsReplaced } from '../../../src/shared/threadListPatches'
+import type { AgentCommand, AgentState, AgentThread } from '../../../src/shared/agents'
 import type { StopLeft } from '../../../src/main/agents/delegationRelayHost'
 import { HostConnectionError, HostRequestUnanswered } from '../../../src/main/agents/socketHostService'
 
@@ -26,15 +27,51 @@ function host(hostId: string, kind: 'local' | 'remote', name: string, threads: P
   state.host.connected = true; state.connection = 'connected'
   state.host.projects = [{ id: 'project', title: 'Project', path: '/repo' }]
   state.host.threads = threads.map(thread => ({ projectId: 'project', title: 'Task', modelId: '', status: 'idle', messages: [], requests: [], id: 'thread', ...thread }) as AgentThread)
+  const listeners = new Set<(next: AgentState) => void>()
+  const emit = () => { for (const listener of listeners) listener(state) }
   const command = vi.fn(async (input: AgentCommand) => {
-    if (stamp && (input.type === 'settle-thread' || input.type === 'restore-thread')) state.host.threads = state.host.threads.map(thread => thread.id !== input.threadId ? thread
-      : { ...thread, workspaceSettledAt: input.type === 'settle-thread' ? thread.workspaceSettledAt ?? stamp() : null })
+    if (stamp && (input.type === 'settle-thread' || input.type === 'restore-thread')) {
+      const prevHost = state.host
+      const idx = state.host.threads.findIndex(thread => thread.id === input.threadId)
+      if (idx >= 0) {
+        const nextThreads = state.host.threads.slice()
+        const thread = nextThreads[idx]!
+        nextThreads[idx] = { ...thread, workspaceSettledAt: input.type === 'settle-thread' ? thread.workspaceSettledAt ?? stamp() : null }
+        state.host = { ...state.host, threads: nextThreads }
+        noteThreadsReplaced(state.host, prevHost, [idx])
+      }
+    } else if (stamp && (input.type === 'settle-project' || input.type === 'restore-project')) {
+      state.host = {
+        ...state.host,
+        projects: state.host.projects.map(project => project.id !== input.projectId ? project
+          : { ...project, workspaceSettledAt: input.type === 'settle-project' ? project.workspaceSettledAt ?? stamp() : null }),
+      }
+    }
     return state
   })
   let available = true
   const connection: DesktopHostConnection = { hostId, name, kind, available: () => available, ...kind === 'remote' ? { clientId: 'desktop-a' } : {},
-    service: { shell: () => state, subscribe: () => () => undefined, command }, detail: async threadId => ({ threadId, revision: 1, messages: [] }), observe: async () => undefined, preview: () => null }
-  return { state, command, connection, away: () => { available = false }, back: () => { available = true } }
+    service: {
+      shell: () => state,
+      subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
+      command,
+    },
+    detail: async threadId => ({ threadId, revision: 1, messages: [] }), observe: async () => undefined, preview: () => null }
+  const updateThread = (threadId: string, patch: Partial<AgentThread>, withPatchNote = true) => {
+    const prevHost = state.host
+    const idx = state.host.threads.findIndex(thread => thread.id === threadId)
+    if (idx < 0) return
+    const nextThreads = state.host.threads.slice()
+    nextThreads[idx] = { ...nextThreads[idx]!, ...patch }
+    state.host = { ...state.host, threads: nextThreads }
+    if (withPatchNote) noteThreadsReplaced(state.host, prevHost, [idx])
+    emit()
+  }
+  const updateProject = (projectId: string, settledAt: string | null) => {
+    state.host = { ...state.host, projects: state.host.projects.map(project => project.id !== projectId ? project : { ...project, workspaceSettledAt: settledAt }) }
+    emit()
+  }
+  return { state, command, connection, emit, updateThread, updateProject, away: () => { available = false }, back: () => { available = true } }
 }
 /** A thread on this computer that delegated a check to forge, which delegated in turn to the Mac through the relay. */
 function machines(crossMachineWork = true, parent: Partial<AgentThread> = {}, children: { forge?: Partial<AgentThread>; mac?: Partial<AgentThread> } = {},
@@ -371,5 +408,133 @@ describe('Stop, Settle and Restore across machines', () => {
     expect(settledWithParent(SETTLED_AT, new Date(Date.parse(SETTLED_AT) - SETTLE_CASCADE_SKEW_MS).toISOString())).toBe(true)
     expect(settledWithParent(SETTLED_AT, new Date(Date.parse(SETTLED_AT) + SETTLE_CASCADE_SKEW_MS + 1).toISOString())).toBe(false)
     expect(settledWithParent(null, SETTLED_AT)).toBe(false)
+    expect(childSettledWithParent(SETTLED_AT, '2026-10-28T13:00:00.000Z', '2026-10-28T13:00:00.000Z')).toBe(true)
+    expect(childSettledWithParent(SETTLED_AT, '2026-10-28T13:05:00.000Z', '2026-10-28T13:00:00.000Z')).toBe(false)
+    expect(childActiveAfterSettle(Date.parse(SETTLED_AT) + SETTLE_CASCADE_SKEW_MS, SETTLED_AT)).toBe(false)
+    expect(childActiveAfterSettle(Date.parse(SETTLED_AT) + SETTLE_CASCADE_SKEW_MS + 1, SETTLED_AT)).toBe(true)
+  })
+
+  it('cascades settles and restores triggered outside the window (Watcher, auto-settle, phone, reopen) across machines (#1726)', async () => {
+    const clocks = { local: () => SETTLED_AT, forge: () => '2026-10-28T10:00:03.000Z', mac: () => '2026-10-28T10:00:04.000Z' }
+    const { router, local, forge, mac } = machines(true, { status: 'idle' }, { forge: { status: 'idle' }, mac: { status: 'idle' } }, {}, clocks)
+    try {
+      // Simulate Watcher settle_thread / auto-settle / phone settle on local host (bypasses router.command).
+      local.updateThread('parent', { workspaceSettledAt: SETTLED_AT })
+      await vi.waitFor(() => {
+        expect(forge.command).toHaveBeenCalledWith({ type: 'settle-thread', threadId: 'check' }, desktopWindowClient())
+        expect(mac.command).toHaveBeenCalledWith({ type: 'settle-thread', threadId: 'mac-check' }, desktopWindowClient())
+      })
+      expect(router.get().error).toBeNull()
+      // Simulate Watcher unsettle_thread / reopenThreadForWork / phone restore on local host.
+      local.updateThread('parent', { workspaceSettledAt: null })
+      await vi.waitFor(() => {
+        expect(forge.command).toHaveBeenCalledWith({ type: 'restore-thread', threadId: 'check' }, desktopWindowClient())
+        expect(mac.command).toHaveBeenCalledWith({ type: 'restore-thread', threadId: 'mac-check' }, desktopWindowClient())
+      })
+    } finally { router.dispose() }
+  })
+
+  it('cascades external settles on a remote host to delegated threads on other machines (#1726)', async () => {
+    const clocks = { local: () => SETTLED_AT, forge: () => SETTLED_AT, mac: () => '2026-10-28T10:00:02.000Z' }
+    const { router, forge, mac } = machines(true, { status: 'idle' }, { forge: { status: 'idle' }, mac: { status: 'idle' } }, {}, clocks)
+    try {
+      // Simulate auto-settle or phone settle of forge's thread without going through desktop window.
+      forge.updateThread('check', { workspaceSettledAt: SETTLED_AT }, false)
+      await vi.waitFor(() => {
+        expect(mac.command).toHaveBeenCalledWith({ type: 'settle-thread', threadId: 'mac-check' }, desktopWindowClient())
+      })
+      forge.updateThread('check', { workspaceSettledAt: null }, false)
+      await vi.waitFor(() => {
+        expect(mac.command).toHaveBeenCalledWith({ type: 'restore-thread', threadId: 'mac-check' }, desktopWindowClient())
+      })
+    } finally { router.dispose() }
+  })
+
+  it('cascades project settle and restore across machines (#1726)', async () => {
+    const clocks = { local: () => SETTLED_AT, forge: () => '2026-10-28T10:00:03.000Z', mac: () => '2026-10-28T10:00:05.000Z' }
+    const { router, forge, mac } = machines(true, { status: 'idle' }, { forge: { status: 'idle' }, mac: { status: 'idle' } }, {}, clocks)
+    try {
+      await router.command({ type: 'settle-project', projectId: hostEntityKey(LOCAL, 'project') }, desktopWindowClient())
+      expect(forge.command).toHaveBeenCalledWith({ type: 'settle-thread', threadId: 'check' }, desktopWindowClient())
+      expect(mac.command).toHaveBeenCalledWith({ type: 'settle-thread', threadId: 'mac-check' }, desktopWindowClient())
+      await router.command({ type: 'restore-project', projectId: hostEntityKey(LOCAL, 'project') }, desktopWindowClient())
+      expect(forge.command).toHaveBeenCalledWith({ type: 'restore-thread', threadId: 'check' }, desktopWindowClient())
+      expect(mac.command).toHaveBeenCalledWith({ type: 'restore-thread', threadId: 'mac-check' }, desktopWindowClient())
+    } finally { router.dispose() }
+  })
+
+  it('reconciles previously unreached children on reconnect and restores them later despite a multi-hour clock gap (#1726)', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'sotto-cascade-reconnect-'))
+    try {
+      const forgeClock = '2026-10-28T13:00:00.000Z'
+      const settles = new CascadedSettles(directory)
+      await settles.load()
+      const { router, local, forge, mac } = machines(true, { status: 'idle' }, { forge: { status: 'idle' }, mac: { status: 'idle' } },
+        { cascadedSettles: settles }, { local: () => SETTLED_AT, forge: () => forgeClock, mac: () => '2026-10-28T10:00:02.000Z' })
+      try {
+        // Forge is away while Watcher settles parent on local host.
+        forge.away()
+        local.updateThread('parent', { workspaceSettledAt: SETTLED_AT })
+        await vi.waitFor(() => expect(mac.command).toHaveBeenCalledWith({ type: 'settle-thread', threadId: 'mac-check' }, desktopWindowClient()))
+        expect(forge.command).not.toHaveBeenCalled()
+        await vi.waitFor(() => expect(settles.of(parentKey)?.left.has(hostEntityKey(FORGE, 'check'))).toBe(true))
+        // Three hours later forge reconnects: reconciliation settles check automatically and stores its exact stamp.
+        forge.back()
+        router.replace(forge.connection)
+        await vi.waitFor(() => expect(forge.command).toHaveBeenCalledWith({ type: 'settle-thread', threadId: 'check' }, desktopWindowClient()))
+        await vi.waitFor(() => expect(settles.of(parentKey)?.settledStamps?.get(hostEntityKey(FORGE, 'check'))).toBe(forgeClock))
+        // Verify exact stamp persists across restart and restores check even though 3 hours apart from parent's settle.
+        const reloaded = new CascadedSettles(directory)
+        await reloaded.load()
+        expect(reloaded.of(parentKey)?.settledStamps?.get(hostEntityKey(FORGE, 'check'))).toBe(forgeClock)
+        expect(reloaded.of(parentKey)?.parentSettledAt).toBe(SETTLED_AT)
+        await router.command({ type: 'restore-thread', threadId: parentKey }, desktopWindowClient())
+        expect(forge.command).toHaveBeenCalledWith({ type: 'restore-thread', threadId: 'check' }, desktopWindowClient())
+        expect(mac.command).toHaveBeenCalledWith({ type: 'restore-thread', threadId: 'mac-check' }, desktopWindowClient())
+      } finally { router.dispose() }
+    } finally { await rm(directory, { recursive: true, force: true }) }
+  })
+
+  it('reconciles settles made while no desktop was connected, skipping children with newer activity and not re-settling restored ones (#1726)', async () => {
+    const settles = new CascadedSettles()
+    const router = new DesktopHostRouter(emptyDesktopState, { crossMachineWork: true, cascadedSettles: settles })
+    // Parent was settled at 10:00 while desktop was closed: staleChild last moved at 09:58 (reconcile), activeChild moved at 10:15 (keep open).
+    const local = host(LOCAL, 'local', 'This computer', [{ id: 'parent', status: 'idle', workspaceSettledAt: SETTLED_AT }], () => SETTLED_AT)
+    const forge = host(FORGE, 'remote', 'forge', [
+      { id: 'stale-child', status: 'idle', delegatedBy: 'relay:desktop-a:parent', updatedAt: '2026-10-28T09:58:00.000Z' },
+      { id: 'active-child', status: 'idle', delegatedBy: 'relay:desktop-a:parent', updatedAt: '2026-10-28T10:15:00.000Z' },
+    ], () => '2026-10-28T11:00:00.000Z')
+    try {
+      router.add(local.connection)
+      router.add(forge.connection)
+      await vi.waitFor(() => expect(forge.command).toHaveBeenCalledWith({ type: 'settle-thread', threadId: 'stale-child' }, desktopWindowClient()))
+      expect(forge.command).not.toHaveBeenCalledWith({ type: 'settle-thread', threadId: 'active-child' }, desktopWindowClient())
+      // User manually restores stale-child on forge, then forge reconnects: matching parentSettledAt prevents re-settling it.
+      forge.updateThread('stale-child', { workspaceSettledAt: null })
+      forge.command.mockClear()
+      router.replace(forge.connection)
+      await new Promise(resolve => setTimeout(resolve, 25))
+      expect(forge.command).not.toHaveBeenCalled()
+    } finally { router.dispose() }
+  })
+
+  it('restores cascaded children on reconnect when a parent was reopened while disconnected (#1726)', async () => {
+    const settles = new CascadedSettles()
+    await settles.keep(parentKey, {
+      settled: new Set([hostEntityKey(FORGE, 'check')]),
+      left: new Set(),
+      uncertain: new Set(),
+      parentSettledAt: SETTLED_AT,
+      settledStamps: new Map([[hostEntityKey(FORGE, 'check'), '2026-10-28T10:00:05.000Z']]),
+    })
+    const router = new DesktopHostRouter(emptyDesktopState, { crossMachineWork: true, cascadedSettles: settles })
+    const local = host(LOCAL, 'local', 'This computer', [{ id: 'parent', status: 'idle', workspaceSettledAt: null }], () => SETTLED_AT)
+    const forge = host(FORGE, 'remote', 'forge', [{ id: 'check', status: 'idle', delegatedBy: 'relay:desktop-a:parent', workspaceSettledAt: '2026-10-28T10:00:05.000Z' }], () => SETTLED_AT)
+    try {
+      router.add(local.connection)
+      router.add(forge.connection)
+      await vi.waitFor(() => expect(forge.command).toHaveBeenCalledWith({ type: 'restore-thread', threadId: 'check' }, desktopWindowClient()))
+      await vi.waitFor(() => expect(settles.of(parentKey)).toBeUndefined())
+    } finally { router.dispose() }
   })
 })

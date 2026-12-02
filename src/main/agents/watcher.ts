@@ -2060,10 +2060,46 @@ export class WatcherService implements WatcherControlHooks {
     const monitor = thread.monitoring?.[0]
     if (monitor) return `monitoring[${monitor.id}]`
   }
-  /** The threads a thread delegated to, which settle with it (ADR-0081). */
+  /** The threads a thread delegated to, on this computer and connected paired hosts, which settle with it (ADR-0081, #1726). */
   private settlesWith(thread: AgentThread): AgentThread[] {
-    const threads = this.owningSnapshot(thread.hostId ?? this.hostId())?.threads ?? []
-    return threads.some(item => item.delegatedBy) ? delegatedThreadsBelow(threads, thread.id).flatMap(id => threads.find(item => item.id === id) ?? []) : []
+    const ownHost = this.hostId()
+    const parentHost = thread.hostId ?? ownHost
+    if (!this.remote) {
+      const threads = this.owningSnapshot(parentHost)?.threads ?? []
+      return threads.some(item => item.delegatedBy) ? delegatedThreadsBelow(threads, thread.id).flatMap(id => threads.find(item => item.id === id) ?? []) : []
+    }
+    const children = new Map<string, { readonly hostId: string; readonly thread: AgentThread }[]>()
+    const addHost = (hostId: string, threads: readonly AgentThread[]): void => {
+      for (const item of threads) {
+        if (item.delegatedBy === undefined) continue
+        const parent = this.delegatingOf({ id: item.id, hostId, delegatedBy: item.delegatedBy })
+        if (!parent?.target.hostId) continue
+        const parentKey = key({ hostId: parent.target.hostId, threadId: parent.target.threadId })
+        const list = children.get(parentKey)
+        const entry = { hostId, thread: item }
+        if (list) list.push(entry); else children.set(parentKey, [entry])
+      }
+    }
+    addHost(ownHost, this.options.control.watcherSnapshot().threads)
+    for (const remoteHost of this.remote.hosts()) {
+      const snapshot = this.remote.snapshot(remoteHost.hostId)
+      if (snapshot) addHost(remoteHost.hostId, snapshot.threads)
+    }
+    const rootKey = key({ hostId: parentHost, threadId: thread.id })
+    const found: AgentThread[] = [], seen = new Set<string>([rootKey])
+    let level = children.get(rootKey) ?? []
+    for (let depth = 0; depth < DELEGATION_LEVELS_MAX && level.length; depth++) {
+      const next: { readonly hostId: string; readonly thread: AgentThread }[] = []
+      for (const entry of level) {
+        const entryKey = key({ hostId: entry.hostId, threadId: entry.thread.id })
+        if (seen.has(entryKey)) continue
+        seen.add(entryKey)
+        found.push(entry.thread)
+        for (const below of children.get(entryKey) ?? []) next.push(below)
+      }
+      level = next
+    }
+    return found
   }
   /** The open pull requests Sotto's records hold for a settle: the thread's own, and the threads' that settle with it. */
   private settleOpenPullRequests(thread: AgentThread, delegated: readonly AgentThread[]): string[] {
@@ -2091,20 +2127,25 @@ export class WatcherService implements WatcherControlHooks {
     const ask = this.options.pullRequestState
     const thread = this.owningThread(target.hostId, target.threadId)
     if (!thread) return
+    const ownHost = this.hostId()
     const master = this.view().current
-    if (target.hostId !== this.hostId() && !master) refuse('NOT_CURRENT_WATCHER', 'Open Watcher before settling a thread.')
+    if (target.hostId !== ownHost && !master) refuse('NOT_CURRENT_WATCHER', 'Open Watcher before settling a thread.')
     const descendants = this.settlesWith(thread)
-    const heads = [thread, ...descendants].map(item => ({ id: item.id, title: item.title, head: nativeHead(item) }))
+    const heads = [thread, ...descendants].map(item => ({ hostId: item.hostId ?? ownHost, id: item.id, title: item.title, head: nativeHead(item) }))
     const blocking = descendants.filter(item => this.settleBlockingField(item))
+    if (blocking.some(child => (child.hostId ?? ownHost) !== ownHost) && !master) refuse('NOT_CURRENT_WATCHER', 'Open Watcher before settling a thread.')
+    const refreshedRemoteHosts = new Set<string>()
     const unavailable = await Promise.all(blocking.map(async child => {
-      const input = { target: { hostId: target.hostId, threadId: child.id }, limit: 1, includeActivities: false, requireFresh: true as const }
+      const childHost = child.hostId ?? ownHost
+      const input = { target: { hostId: childHost, threadId: child.id }, limit: 1, includeActivities: false, requireFresh: true as const }
       try {
-        const read = target.hostId === this.hostId() ? await this.readThread(input)
-          : watcherToolSchemas.read_thread.output.parse(await this.remote!.read(target.hostId, { master: master!, ...this.adoptOn(target.hostId), call: { name: 'read_thread', input } }))
+        if (childHost !== ownHost) refreshedRemoteHosts.add(childHost)
+        const read = childHost === ownHost ? await this.readThread(input)
+          : watcherToolSchemas.read_thread.output.parse(await this.remote!.read(childHost, { master: master!, ...this.adoptOn(childHost), call: { name: 'read_thread', input } }))
         return read.status !== 'ok' ? child : undefined
       } catch { return child }
     }))
-    if (blocking.length && target.hostId !== this.hostId()) await this.reconcileRemote(target.hostId)
+    if (refreshedRemoteHosts.size) await Promise.all([...refreshedRemoteHosts].map(hostId => this.reconcileRemote(hostId)))
     const current = this.owningThread(target.hostId, target.threadId)
     const urls = new Map(current ? this.settleOpenPullRequests(current, this.settlesWith(current)).map(url => [pullRequestKey(url) ?? url, url]) : [])
     if (ask) await Promise.all([...urls].map(async ([prKey, url]) => {
@@ -2121,10 +2162,13 @@ export class WatcherService implements WatcherControlHooks {
     while (this.settleReads.size > 1_000) this.settleReads.delete(this.settleReads.keys().next().value!)
     return () => {
       for (const before of heads) {
-        const live = this.owningThread(target.hostId, before.id)
+        const live = this.owningThread(before.hostId, before.id)
         if (!live || nativeHead(live) !== before.head) refuse('TARGET_CHANGED', `Thread “${before.title}” (${before.id}) received another instruction during settlement. Read it before settling. Nothing was settled.`)
       }
-      const missing = unavailable.find(child => child !== undefined) ?? blocking.find(child => !this.connected(this.owningThread(target.hostId, child.id)!))
+      const missing = unavailable.find(child => child !== undefined) ?? blocking.find(child => {
+        const live = this.owningThread(child.hostId ?? ownHost, child.id)
+        return !live || !this.connected(live)
+      })
       if (missing) refuse('HISTORY_UNAVAILABLE', `Delegated thread “${missing.title}” (${missing.id}) is unavailable: ${this.settleBlockingField(missing)} could not be refreshed from its provider. Cached history does not prove it finished. Reconnect and read it before settling. Nothing was settled.`, true)
     }
   }

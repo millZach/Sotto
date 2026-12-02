@@ -7,7 +7,7 @@ import { WatcherService } from '../../src/main/agents/watcher'
 import { WatcherToolServer } from '../../src/main/agents/watcherTools'
 import { toldAtStart } from '../../src/main/agents/babysitNews'
 import { GitHubRateLimited } from '../../src/main/agents/git/github'
-import type { AgentThread } from '../../src/shared/agents'
+import { EMPTY_AGENT_HOST, type AgentHostSnapshot, type AgentThread } from '../../src/shared/agents'
 import { workspaceFixture } from '../fixtures/workspaceFixture'
 import { agentControlFixture } from '../fixtures/agentControlFixture'
 
@@ -339,4 +339,66 @@ it.each([
   const result = await f.settle(requestId, target)
   if (refusal) expect(result).toMatchObject({ status: 'refused', code: 'BACKGROUND_WORK_RUNNING', message: refusal })
   else expect(result).toMatchObject({ status: 'ok' })
+})
+
+it('refuses settle_thread when a cross-machine delegated child on a paired host is still running (#1726)', async () => {
+  const f = await fixture(), parent = await f.watched(), requestId = await f.request()
+  await f.endTurn(parent.threadId)
+  const FORGE = '22222222-2222-4222-8222-222222222222'
+  let childStatus: AgentThread['status'] = 'running'
+  const remoteSnapshot = (): AgentHostSnapshot => ({
+    ...EMPTY_AGENT_HOST,
+    hostId: FORGE,
+    name: 'forge',
+    connected: true,
+    models: [],
+    projects: [{ id: 'proj', title: 'Sotto', path: '/srv/sotto' }],
+    threads: [{
+      id: 'forge-check',
+      hostId: FORGE,
+      projectId: 'proj',
+      title: 'Verify Slice 20c on forge',
+      modelId: 'codex:gpt',
+      providerId: 'codex',
+      status: childStatus,
+      delegatedBy: `relay:desktop-a:${parent.threadId}`,
+      requests: [],
+      messages: [],
+      clientConnected: true,
+    } as AgentThread],
+  })
+  f.service.useRemoteHosts({
+    hosts: () => [{
+      hostId: FORGE, name: 'forge', clientId: 'desktop-a', facts: false, origins: false, control: true, reads: true,
+      standingWatch: true, workSettled: true, outcomes: true, checks: false, muse: false, cursor: false, connected: true,
+      permissionCeiling: 'full-access',
+    }],
+    snapshot: id => id === FORGE ? remoteSnapshot() : undefined,
+    read: async () => ({
+      status: 'ok',
+      target: { hostId: FORGE, threadId: 'forge-check' },
+      messages: [],
+      waitsOn: [],
+      activities: [],
+      evidence: [],
+      historyEpoch: 'epoch-1',
+      firstPosition: null,
+      lastPosition: null,
+      nextPosition: null,
+      truncated: false,
+      earlierAvailable: false,
+      observedAt: new Date().toISOString(),
+    }),
+    control: async () => ({ status: 'ok' }),
+    subscribe: () => () => undefined,
+  })
+  // While the delegated thread on forge is running, Watcher refuses settle_thread on the laptop parent.
+  const refused = await f.settle(requestId, parent)
+  expect(refused).toMatchObject({ status: 'refused', code: 'BACKGROUND_WORK_RUNNING' })
+  expect(refused.message).toContain('forge-check')
+  expect(f.settled(parent.threadId)).toBe(false)
+  // Once the remote delegated child finishes, settle_thread succeeds.
+  childStatus = 'idle'
+  expect(await f.settle(requestId, parent)).toMatchObject({ status: 'ok' })
+  expect(f.settled(parent.threadId)).toBe(true)
 })

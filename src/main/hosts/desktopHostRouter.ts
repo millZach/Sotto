@@ -3,7 +3,7 @@ import { withoutOwlets } from '../../shared/owletVisibility'
 import type { HostBrowserFrame, HostBrowserMethod, HostBrowserRequest, HostBrowserResult, HostBrowserThreadRequest } from '../../shared/hostBrowser'
 import type { BrowserEvent } from '../../shared/browser'
 import { t } from '@lingui/core/macro'
-import { CascadedSettles, delegatedElsewhere, LeftTally, restoreLeftWords, settledWithParent, settleLeftWords, stopLeftWords, type DelegatedElsewhere } from './crossMachineCascade'
+import { CascadedSettles, childActiveAfterSettle, childSettledWithParent, delegatedElsewhere, effectiveSettledAt, LeftTally, restoreLeftWords, settleLeftWords, stopLeftWords, type DelegatedElsewhere } from './crossMachineCascade'
 import type { StopLeft } from '../agents/delegationRelayHost'
 import type { AgentThreadPrompts, AgentThreadPromptsRequest } from '../../shared/threadPrompts'
 import { THREAD_WORDS_HOST_WAIT_MS, THREAD_WORDS_HOSTS, THREAD_WORDS_MOST, type AgentThreadWords, type AgentThreadWordsRequest } from '../../shared/threadWords'
@@ -24,7 +24,7 @@ import { BRING_BACK_INTERFACE_WORDS, bringBackInInterfaceLanguage, hostCannotSta
 import { randomUUID } from 'node:crypto'
 import { isAgentThreadDetailDelta } from '../../shared/agentThreadDetail'
 import type { ThreadVideoPart } from '../agents/threadMediaScheme'
-import { agentCommandSchema, isImageAttachment, defaultNewThreadModelId, defaultThreadModelId, enabledThreadProviders, MAX_DELIVERED_DRAFTS, HOST_DISCONNECTED_BEFORE_FILES, SCREENSHOT_WRONG_TYPE, agentShell, isThreadProviderConnected, nameHostInRefusal, type ProviderId, type AgentThread, type AgentHostSnapshot, type AgentAttachmentContent, type AgentAttachmentContentRequest, type AgentAttachmentHandle, type AgentAttachmentStageRequest, type AgentAttachmentUpload, type AgentCommand, type AgentState, type AgentThreadDetail, type AgentThreadDetailUpdate, type AgentAttachmentPreviewRequest, type AgentThreadMediaRequest, type AgentThreadMediaResult, type AgentThreadMediaWindowRequest, type AgentThreadMediaPartRequest, type AgentAttachmentPreviewResult } from '../../shared/agents'
+import { agentCommandSchema, isImageAttachment, defaultNewThreadModelId, defaultThreadModelId, enabledThreadProviders, MAX_DELIVERED_DRAFTS, HOST_DISCONNECTED_BEFORE_FILES, SCREENSHOT_WRONG_TYPE, agentShell, isThreadProviderConnected, nameHostInRefusal, type ProviderId, type AgentProject, type AgentThread, type AgentHostSnapshot, type AgentAttachmentContent, type AgentAttachmentContentRequest, type AgentAttachmentHandle, type AgentAttachmentStageRequest, type AgentAttachmentUpload, type AgentCommand, type AgentState, type AgentThreadDetail, type AgentThreadDetailUpdate, type AgentAttachmentPreviewRequest, type AgentThreadMediaRequest, type AgentThreadMediaResult, type AgentThreadMediaWindowRequest, type AgentThreadMediaPartRequest, type AgentAttachmentPreviewResult } from '../../shared/agents'
 import { noteThreadsReplaced, threadsReplacedSince } from '../../shared/threadListPatches'
 import { clientThreadId, hostEntityKey, mapHostReferences, parseHostEntityKey, projectClientAgentState, type ClientAgentStateProjection } from '../../shared/clientIdentity'
 import type { DetachedRunElsewhere, RunMark } from '../../shared/agentMonitoring'
@@ -502,8 +502,23 @@ export class DesktopHostRouter {
   private readonly held: HeldProviders
   /** Where Owlets are off here (ADR-0213), the owlets a paired Owl host keeps, by host and thread, so nothing here reaches one. */
   private readonly heldOwlets = new Set<string>()
-  /** What the window's Settles did to delegated threads elsewhere (#1316 part 3, Owl `cross-machine-work`). */
+  /** What Settles did to delegated threads elsewhere (#1316 part 3, #1726, Owl `cross-machine-work`). */
   private readonly cascadedSettles: CascadedSettles
+  /** Per-host last observed settlement state, updated O(1) via `threadsReplacedSince` to catch settles/restores from any source (#1726). */
+  private readonly observedSettles = new Map<string, {
+    host: AgentState['host']
+    threadsRef: readonly AgentThread[]
+    projectsRef: readonly AgentProject[]
+    threads: AgentThread[]
+    projects: Map<string, string | null>
+  }>()
+  /** Parent keys currently being settled/restored by a window command or as a cascade target, ref-counted to prevent duplicate cascades. */
+  private readonly activeCascades = new Map<string, number>()
+  /** Per-parent serialization lanes for cross-machine settle/restore cascades so concurrent triggers never race. */
+  private readonly cascadeLanes = new Map<string, Promise<void>>()
+  /** Coalesces reconnect reconciliation across back-to-back host adds/reconnects. */
+  private reconcileScheduled = false
+  private disposed = false
   /** Counts the window's own selections, so a command that ends after one does not undo it. */
   private selections = 0
   /** Receipt reads share a connection and owner state; no answer is replayed or held draft released. */
@@ -735,9 +750,12 @@ export class DesktopHostRouter {
       if (this.held.size) this.rememberDormantProviderThreads(state, connection.hostId)
       return JSON.stringify([state.stale === true, state.host.connected, connection.service.supportsWatcherControl, connection.service.supportsWatcherReads, connection.service.supportsWatcherStandingWatch])
     }
-    let last = signature(connection.service.shell())
+    const initial = connection.service.shell()
+    let last = signature(initial)
+    if (this.options.crossMachineWork === true) this.seedObservedSettles(connection.hostId, initial.host)
     const off = [connection.service.subscribe(state => {
       this.emit(connection.kind === 'local' ? { hostId: connection.hostId, state } : undefined)
+      if (this.options.crossMachineWork === true) this.observeHostSettleChanges(connection.hostId, state)
       const next = signature(state)
       if (connection.kind === 'remote' && next !== last) { last = next; this.watcherChanged(connection.hostId) }
       // Decided from the state the host just pushed, never a read of its own: this runs on every push while a check is owed.
@@ -799,6 +817,7 @@ export class DesktopHostRouter {
     this.selectedHostId ??= connection.hostId
     this.emit()
     this.connected(connection)
+    if (this.options.crossMachineWork === true && this.hosts.size >= 2 && connection.available?.() !== false) this.scheduleReconcileSettles()
     if (connection.kind === 'remote') { this.delegations.taken(connection.hostId); this.coordination.taken(connection.hostId) }
     // The host pushed its check queue after the hello, before this connection was taken, so the queue it holds is told now.
     if (connection.kind === 'remote' && connection.service.checkQueue?.() !== undefined) this.checksChanged()
@@ -836,6 +855,7 @@ export class DesktopHostRouter {
     this.watcherChanged(connection.hostId)
     this.emit()
     this.connected(connection)
+    if (this.options.crossMachineWork === true && this.hosts.size >= 2 && connection.available?.() !== false) this.scheduleReconcileSettles()
     if (connection.kind === 'remote') { this.delegations.taken(connection.hostId); this.coordination.taken(connection.hostId) }
     // In place of the old connection's queue, the one this connection's hello brought, or none.
     if (connection.kind === 'remote') this.checksChanged()
@@ -849,7 +869,10 @@ export class DesktopHostRouter {
     this.watcherChanged(hostId)
     this.emit()
     if (value) { this.delegations.lostHost(hostId); this.coordination.lostHost(hostId) }
-    else { this.delegations.taken(hostId); this.coordination.taken(hostId) }
+    else {
+      this.delegations.taken(hostId); this.coordination.taken(hostId)
+      if (this.options.crossMachineWork === true && this.hosts.size >= 2) this.scheduleReconcileSettles()
+    }
   }
   remove(hostId: string): void {
     // Its runs from elsewhere leave this computer's threads with it; while it is only away they stay as last reported.
@@ -857,6 +880,7 @@ export class DesktopHostRouter {
     this.hosts.get(hostId)?.off.forEach(off => off())
     this.hosts.delete(hostId); this.watcherSnapshots.delete(hostId); this.watcherRoomInputs.delete(hostId)
     this.built.delete(hostId)
+    this.observedSettles.delete(hostId)
     this.dormantProviderIds.delete(hostId)
     this.observedOn.delete(hostId)
     this.owedClientChecks.delete(hostId)
@@ -1919,9 +1943,19 @@ export class DesktopHostRouter {
     const { activeThreadId, activeProjectId } = selectionOf(connection.service)
     const selections = this.selections
     const windowShowed = { hostId: this.selectedHostId, threadId: this.selectedThreadId }
-    // Stop and settle reach a thread's delegated threads on other machines too (#1316 part 3), as the window saw them before.
+    // Stop and settle reach a thread's delegated threads on other machines too (#1316 part 3, #1726), as the window saw them before.
     const across = this.options.crossMachineWork === true && (command.type === 'interrupt' || command.type === 'settle-thread' || command.type === 'restore-thread')
       ? this.delegatedAcross(connection.hostId, command.threadId) : undefined
+    const projectAcross = this.options.crossMachineWork === true && (command.type === 'settle-project' || command.type === 'restore-project')
+      ? this.projectThreadsAcross(connection.hostId, command.projectId) : undefined
+    const markedCascadeKeys: string[] = []
+    if (across && (command.type === 'settle-thread' || command.type === 'restore-thread')) {
+      const key = hostEntityKey(connection.hostId, command.threadId)
+      this.markActiveCascade(key)
+      markedCascadeKeys.push(key)
+    } else if (projectAcross) {
+      for (const item of projectAcross) { this.markActiveCascade(item.key); markedCascadeKeys.push(item.key) }
+    }
     let refused = false
     // A refusal because the folder is held names the thread holding it as this window's key (#1823).
     let checkoutHold: AgentState['checkoutHold']
@@ -1931,83 +1965,94 @@ export class DesktopHostRouter {
     // Watcher hears that the user answered a host's card, never what they answered; an answer that did not go is undone.
     const unmark = connection.kind === 'remote' && command.type === 'answer' ? [...this.answerListeners].map(listener => listener(connection.hostId, command.threadId, command.requestId)) : []
     try {
-      let decisionId: string | undefined
-      let answerTarget: HostAnswerTarget | undefined
-      if (connection.kind === 'remote' && command.type === 'answer') {
-        const state = this.reply()
-        const thread = state.host.threads.find(item => item.id === hostEntityKey(connection.hostId, command.threadId))
-        const request = thread?.requests.find(item => item.id === command.requestId)
-        const questions = request ? requestDraftQuestions(request) : []
-        if (thread && request && questions.length) {
-          decisionId = randomUUID()
-          answerTarget = { threadId: command.threadId, providerId: requestDraftProvider(state.host, thread, state.configuration.provider),
-            requestId: request.id, questionsDigest: requestQuestionsDigest(questions) }
-          await this.options.bindRequestDraftDecision?.({ kind: 'thread', ownerId: thread.id,
-            providerId: requestDraftProvider(state.host, thread, state.configuration.provider), requestId: request.id, questions }, decisionId,
-          request.questions?.length ? command.questionAnswers : { [request.id]: { optionIds: [command.answer] } })
+      try {
+        let decisionId: string | undefined
+        let answerTarget: HostAnswerTarget | undefined
+        if (connection.kind === 'remote' && command.type === 'answer') {
+          const state = this.reply()
+          const thread = state.host.threads.find(item => item.id === hostEntityKey(connection.hostId, command.threadId))
+          const request = thread?.requests.find(item => item.id === command.requestId)
+          const questions = request ? requestDraftQuestions(request) : []
+          if (thread && request && questions.length) {
+            decisionId = randomUUID()
+            answerTarget = { threadId: command.threadId, providerId: requestDraftProvider(state.host, thread, state.configuration.provider),
+              requestId: request.id, questionsDigest: requestQuestionsDigest(questions) }
+            await this.options.bindRequestDraftDecision?.({ kind: 'thread', ownerId: thread.id,
+              providerId: requestDraftProvider(state.host, thread, state.configuration.provider), requestId: request.id, questions }, decisionId,
+            request.questions?.length ? command.questionAnswers : { [request.id]: { optionIds: [command.answer] } })
+          }
         }
-      }
-      // A merge, close or auto-merge on a paired host goes with that host's confirmation receipt (#1691). Only the window's
-      // press reaches this router, after the user's yes in its confirmation dialog, so this is the one place a receipt is
-      // asked for, and the command that follows spends it at once. The window names the reading it showed, which the host
-      // binds the receipt's head to; it never names a receipt, nor the head one holds, and the reading goes no further.
-      let sent: AgentCommand = command
-      if (command.type === 'git-pull-request-action') {
-        const { confirmation: _named, matchHeadCommit: _head, readId, ...press } = command
-        void _named; void _head
-        sent = press
-        const { action } = press
-        if (connection.kind === 'remote' && needsConfirmationReceipt(action) && connection.confirmPullRequestAction) {
-          const confirmation = await connection.confirmPullRequestAction({ threadId: press.threadId, url: press.url, action, ...(press.method ? { method: press.method } : {}),
-            ...(readId ? { readId } : {}) })
-          if (confirmation) sent = { ...press, confirmation }
+        // A merge, close or auto-merge on a paired host goes with that host's confirmation receipt (#1691). Only the window's
+        // press reaches this router, after the user's yes in its confirmation dialog, so this is the one place a receipt is
+        // asked for, and the command that follows spends it at once. The window names the reading it showed, which the host
+        // binds the receipt's head to; it never names a receipt, nor the head one holds, and the reading goes no further.
+        let sent: AgentCommand = command
+        if (command.type === 'git-pull-request-action') {
+          const { confirmation: _named, matchHeadCommit: _head, readId, ...press } = command
+          void _named; void _head
+          sent = press
+          const { action } = press
+          if (connection.kind === 'remote' && needsConfirmationReceipt(action) && connection.confirmPullRequestAction) {
+            const confirmation = await connection.confirmPullRequestAction({ threadId: press.threadId, url: press.url, action, ...(press.method ? { method: press.method } : {}),
+              ...(readId ? { readId } : {}) })
+            if (confirmation) sent = { ...press, confirmation }
+          }
         }
-      }
-      // A host from before continuing agents (#1028) would refuse the command as unknown; it is told why here instead.
-      const result = startsThread(command) && connection.kind === 'remote' && connection.service.supportsThreadStarts !== true ? { error: THREAD_STARTS_UNSUPPORTED }
-        // A host from before bringing changes back (#1030), or one whose Owl answer leaves it off, is told apart here too.
-        : command.type === 'bring-changes-back' && connection.kind === 'remote' && connection.service.supportsBringBack !== true ? { error: BRING_BACK_INTERFACE_WORDS.unsupported() }
-        : await (decisionId ? connection.service.command(command as AgentCommand, client, decisionId)
-          : connection.service.command(sent, client))
-      // Bringing changes back's own refusals arrive in English from this computer's workspace or a host; they are said
-      // in the interface language here, and Git's words stay as Git wrote them.
-      if (result.error && command.type === 'bring-changes-back') result.error = bringBackInInterfaceLanguage(result.error)
-      if (result.error && startsThread(command)) { refused = true; inPlace = this.refusal(connection, result.error) }
-      else if (result.error) {
+        // A host from before continuing agents (#1028) would refuse the command as unknown; it is told why here instead.
+        const result = startsThread(command) && connection.kind === 'remote' && connection.service.supportsThreadStarts !== true ? { error: THREAD_STARTS_UNSUPPORTED }
+          // A host from before bringing changes back (#1030), or one whose Owl answer leaves it off, is told apart here too.
+          : command.type === 'bring-changes-back' && connection.kind === 'remote' && connection.service.supportsBringBack !== true ? { error: BRING_BACK_INTERFACE_WORDS.unsupported() }
+          : await (decisionId ? connection.service.command(command as AgentCommand, client, decisionId)
+            : connection.service.command(sent, client))
+        // Bringing changes back's own refusals arrive in English from this computer's workspace or a host; they are said
+        // in the interface language here, and Git's words stay as Git wrote them.
+        if (result.error && command.type === 'bring-changes-back') result.error = bringBackInInterfaceLanguage(result.error)
+        if (result.error && startsThread(command)) { refused = true; inPlace = this.refusal(connection, result.error) }
+        else if (result.error) {
+          refused = true
+          const hold = 'checkoutHold' in result ? result.checkoutHold : undefined
+          if (hold) checkoutHold = hold.threadId === undefined ? {} : { threadId: hostEntityKey(connection.hostId, hold.threadId) }
+          const unsupportedCompose = command.type === 'compose' && command.threadId !== undefined
+            && connection.kind === 'remote' && (connection.service.supportsAtomicSend === false || connection.service.supportsDraftRevisions === false) && result.error === REMOTE_COMPOSE_UNSAVED
+          const message = this.refusal(connection, result.error)
+          // Compare what is visible now, after the reply. An intervening error or connection change wins.
+          repeatedUnsupportedCompose = unsupportedCompose && this.publishedNotice?.unsupportedCompose === connection
+            && this.hosts.get(connection.hostId)?.connection === connection && this.publishedNotice.message === message
+          if (own) ownRefusal = message
+          else this.notice = repeatedUnsupportedCompose ? this.publishedNotice : { message, ...(unsupportedCompose ? { unsupportedCompose: connection } : {}), ...(decisionId && answerTarget
+            ? { answer: { hostId: connection.hostId, decisionId, target: answerTarget } } : {}) }
+        }
+      } catch (error) {
+        for (const undo of unmark) undo()
+        if (windowRead(command) && droppedConnection(error)) return this.reply()
+        // The host refused this action before dispatch. Return its account through the same state error
+        // as a coordinator refusal, so a permission chip does not mistake it for a lost provider answer.
+        // A dropped connection is still uncertain and must keep the renderer's recovery path.
+        if (connection.kind !== 'remote' || !(error instanceof HostConnectionError) || error.code !== 'forbidden') throw error
         refused = true
-        const hold = 'checkoutHold' in result ? result.checkoutHold : undefined
-        if (hold) checkoutHold = hold.threadId === undefined ? {} : { threadId: hostEntityKey(connection.hostId, hold.threadId) }
-        const unsupportedCompose = command.type === 'compose' && command.threadId !== undefined
-          && connection.kind === 'remote' && (connection.service.supportsAtomicSend === false || connection.service.supportsDraftRevisions === false) && result.error === REMOTE_COMPOSE_UNSAVED
-        const message = this.refusal(connection, result.error)
-        // Compare what is visible now, after the reply. An intervening error or connection change wins.
-        repeatedUnsupportedCompose = unsupportedCompose && this.publishedNotice?.unsupportedCompose === connection
-          && this.hosts.get(connection.hostId)?.connection === connection && this.publishedNotice.message === message
-        if (own) ownRefusal = message
-        else this.notice = repeatedUnsupportedCompose ? this.publishedNotice : { message, ...(unsupportedCompose ? { unsupportedCompose: connection } : {}), ...(decisionId && answerTarget
-          ? { answer: { hostId: connection.hostId, decisionId, target: answerTarget } } : {}) }
+        if (startsThread(command)) inPlace = this.refusal(connection, error.message)
+        else if (own) ownRefusal = this.refusal(connection, error.message)
+        else this.notice = { message: this.refusal(connection, error.message) }
+      } finally {
+        if (SELECTING_COMMANDS.has(command.type) && selections === this.selections) {
+          if (!own) this.follow(connection, { activeThreadId, activeProjectId })
+          // A remote host moves its own selection for the popup's command too, as for any of this computer's. A window that
+          // follows that host's selection keeps what it showed (ADR-0181).
+          else if (connection.kind === 'remote' && connection.hostId === this.selectedHostId && this.selectedThreadId === undefined) this.moveTo(connection.hostId, activeThreadId, activeProjectId)
+        }
       }
-    } catch (error) {
-      for (const undo of unmark) undo()
-      if (windowRead(command) && droppedConnection(error)) return this.reply()
-      // The host refused this action before dispatch. Return its account through the same state error
-      // as a coordinator refusal, so a permission chip does not mistake it for a lost provider answer.
-      // A dropped connection is still uncertain and must keep the renderer's recovery path.
-      if (connection.kind !== 'remote' || !(error instanceof HostConnectionError) || error.code !== 'forbidden') throw error
-      refused = true
-      if (startsThread(command)) inPlace = this.refusal(connection, error.message)
-      else if (own) ownRefusal = this.refusal(connection, error.message)
-      else this.notice = { message: this.refusal(connection, error.message) }
+      if (refused) for (const undo of unmark) undo()
+      if (!refused && this.options.crossMachineWork === true && (command.type === 'settle-thread' || command.type === 'restore-thread' || command.type === 'settle-project' || command.type === 'restore-project')) {
+        this.seedObservedSettles(connection.hostId, readView(connection.service).host)
+      }
+      if (across && !refused && (command.type === 'interrupt' || command.type === 'settle-thread' || command.type === 'restore-thread')) {
+        await this.cascadeAcross(command.type, across, connection, command.threadId, client)
+      } else if (projectAcross && !refused && (command.type === 'settle-project' || command.type === 'restore-project')) {
+        await this.cascadeProjectAcross(command.type, projectAcross, connection, command.projectId, client)
+      }
     } finally {
-      if (SELECTING_COMMANDS.has(command.type) && selections === this.selections) {
-        if (!own) this.follow(connection, { activeThreadId, activeProjectId })
-        // A remote host moves its own selection for the popup's command too, as for any of this computer's. A window that
-        // follows that host's selection keeps what it showed (ADR-0181).
-        else if (connection.kind === 'remote' && connection.hostId === this.selectedHostId && this.selectedThreadId === undefined) this.moveTo(connection.hostId, activeThreadId, activeProjectId)
-      }
+      for (const key of markedCascadeKeys) this.unmarkActiveCascade(key)
     }
-    if (refused) for (const undo of unmark) undo()
-    if (across && !refused && (command.type === 'interrupt' || command.type === 'settle-thread' || command.type === 'restore-thread')) await this.cascadeAcross(command.type, across, connection, command.threadId, client)
     // Only while the window still shows what it did when the creation began: any other move meanwhile wins.
     // A client that keeps its own threads, such as the popup, opens nothing in the window (ADR-0181).
     const unmoved = client.keepsSelection !== true && selections === this.selections && this.selectedHostId === windowShowed.hostId && this.selectedThreadId === windowShowed.threadId
@@ -2032,22 +2077,241 @@ export class DesktopHostRouter {
     return checkoutHold === undefined ? answered : { ...answered, checkoutHold }
   }
   /**
-   * The thread the window names on `hostId`, as the window last showed it, with its delegated threads, both levels, that its
-   * own machine's cascade does not reach (`delegatedElsewhere`, #1316 part 3). Read in place from what was last published,
-   * never a copy.
+   * Projected state read in place for cross-machine cascade decisions: reuses `published` when present and falls back
+   * to `commandShell()` (never `shell()`) when no subscriber is attached.
    */
-  private delegatedAcross(hostId: string, threadId: string): { readonly settledAt: string | null; readonly elsewhere: readonly DelegatedElsewhere[] } {
-    const key = hostEntityKey(hostId, threadId), threads = this.lastPublished().host.threads
-    return { settledAt: threads.find(thread => thread.id === key)?.workspaceSettledAt ?? null, elsewhere: delegatedElsewhere(threads, key) }
+  private projectedStateForCascade(): AgentState { return this.published ?? this.commandShell() }
+  private projectSettledMap(projects: readonly Pick<AgentProject, 'id' | 'workspaceSettledAt'>[]): Map<string, string | null> {
+    const map = new Map<string, string | null>()
+    for (const project of projects) if (project.workspaceSettledAt) map.set(project.id, project.workspaceSettledAt)
+    return map
+  }
+  private markActiveCascade(key: string): void { this.activeCascades.set(key, (this.activeCascades.get(key) ?? 0) + 1) }
+  private unmarkActiveCascade(key: string): void {
+    const count = (this.activeCascades.get(key) ?? 0) - 1
+    if (count > 0) this.activeCascades.set(key, count); else this.activeCascades.delete(key)
+  }
+  private enqueueCascade(parentKey: string, task: () => Promise<void>): Promise<void> {
+    const previous = this.cascadeLanes.get(parentKey) ?? Promise.resolve()
+    const run = previous.catch(() => undefined).then(() => this.disposed ? undefined : task())
+    const settled = run.catch(() => undefined).finally(() => {
+      if (this.cascadeLanes.get(parentKey) === settled) this.cascadeLanes.delete(parentKey)
+    })
+    this.cascadeLanes.set(parentKey, settled)
+    return run
+  }
+  /** Seeds per-host settlement tracking on connect/reconnect without copying the shell. */
+  private seedObservedSettles(hostId: string, host: AgentState['host']): void {
+    this.observedSettles.set(hostId, {
+      host,
+      threadsRef: host.threads,
+      projectsRef: host.projects,
+      threads: host.threads.slice(),
+      projects: this.projectSettledMap(host.projects),
+    })
   }
   /**
-   * After the window's own Stop, Settle or Restore of a thread went through (#1316 part 3, Owl `cross-machine-work`). Stop: the
+   * Watches a host's state updates for any thread or project settlement transition (Watcher, auto-settle, phone, new-work
+   * reopen, Council, thread moves) and routes them through the one cross-machine cascade owner (#1726). On streaming
+   * updates it reads only the positions `threadsReplacedSince` reports (reusing the plain array already projected by
+   * `emit()` when available), doing O(1) work and zero whole-state scans.
+   */
+  private observeHostSettleChanges(hostId: string, state: AgentState): void {
+    if (this.disposed) return
+    const prev = this.observedSettles.get(hostId)
+    if (!prev) { this.seedObservedSettles(hostId, state.host); return }
+    const projectsChanged = state.host.projects !== prev.projectsRef
+    if (state.host.threads === prev.threadsRef && !projectsChanged) return
+    const built = this.built.get(hostId)
+    const sourceThreads = built && built.projection.input.host === state.host && built.projection.threads.length === state.host.threads.length
+      ? built.projection.threads : state.host.threads
+    const transitions: { readonly parentKey: string; readonly beforeSettledAt: string | null; readonly afterSettledAt: string | null }[] = []
+    const replaced = !projectsChanged ? threadsReplacedSince(state.host, prev.host) : undefined
+    if (replaced !== undefined && prev.threads.length === sourceThreads.length) {
+      for (const index of replaced) {
+        const before = prev.threads[index], after = sourceThreads[index]
+        if (after) prev.threads[index] = after
+        if (!before || !after || before.id !== after.id) continue
+        const projectSettled = prev.projects.get(after.projectId) ?? null
+        const project = projectSettled ? { workspaceSettledAt: projectSettled } : undefined
+        const beforeSettledAt = effectiveSettledAt(before, project)
+        const afterSettledAt = effectiveSettledAt(after, project)
+        if (beforeSettledAt !== afterSettledAt) {
+          transitions.push({ parentKey: hostEntityKey(hostId, after.id), beforeSettledAt, afterSettledAt })
+        }
+      }
+      prev.host = state.host
+      prev.threadsRef = state.host.threads
+    } else {
+      const nextProjects = projectsChanged ? this.projectSettledMap(state.host.projects) : prev.projects
+      const prevById = new Map<string, AgentThread>()
+      for (const thread of prev.threads) prevById.set(thread.id, thread)
+      const nextThreads = sourceThreads.slice()
+      for (const after of nextThreads) {
+        const before = prevById.get(after.id)
+        if (!before) continue
+        const beforeProject = prev.projects.get(before.projectId)
+        const afterProject = nextProjects.get(after.projectId)
+        const beforeSettledAt = effectiveSettledAt(before, beforeProject ? { workspaceSettledAt: beforeProject } : undefined)
+        const afterSettledAt = effectiveSettledAt(after, afterProject ? { workspaceSettledAt: afterProject } : undefined)
+        if (beforeSettledAt !== afterSettledAt) {
+          transitions.push({ parentKey: hostEntityKey(hostId, after.id), beforeSettledAt, afterSettledAt })
+        }
+      }
+      prev.host = state.host
+      prev.threadsRef = state.host.threads
+      prev.projectsRef = state.host.projects
+      prev.threads = nextThreads
+      prev.projects = nextProjects
+    }
+    if (!transitions.length || this.hosts.size < 2) return
+    const client = desktopWindowClient()
+    for (const transition of transitions) {
+      if (this.activeCascades.has(transition.parentKey)) continue
+      if (transition.beforeSettledAt === null && transition.afterSettledAt !== null) {
+        void this.enqueueCascade(transition.parentKey, () => this.runSettleCascade(transition.parentKey, 'settle', {
+          beforeSettledAt: null, afterSettledAt: transition.afterSettledAt, client, reportNotice: false,
+        }))
+      } else if (transition.beforeSettledAt !== null && transition.afterSettledAt === null) {
+        void this.enqueueCascade(transition.parentKey, () => this.runSettleCascade(transition.parentKey, 'restore', {
+          beforeSettledAt: transition.beforeSettledAt, afterSettledAt: null, client, reportNotice: false,
+        }))
+      }
+    }
+  }
+  /** Coalesces reconnect reconciliation across simultaneous host adds/reconnects (ADR-0081, #1726). */
+  private scheduleReconcileSettles(): void {
+    if (this.disposed || this.reconcileScheduled || this.options.crossMachineWork !== true) return
+    this.reconcileScheduled = true
+    queueMicrotask(() => {
+      this.reconcileScheduled = false
+      if (!this.disposed && this.options.crossMachineWork === true && this.hosts.size >= 2) void this.reconcileCrossMachineSettles()
+    })
+  }
+  /**
+   * On connect or reconnect, reconciles cross-machine children of settled parents (settling unreached `left` entries and
+   * settles that happened while disconnected when the child has no newer activity past clock skew) and restores children of
+   * parents that were reopened while disconnected (#1726, ADR-0081).
+   */
+  private async reconcileCrossMachineSettles(): Promise<void> {
+    if (this.disposed || this.options.crossMachineWork !== true || this.hosts.size < 2) return
+    const state = this.projectedStateForCascade()
+    const threads = state.host.threads
+    const projectSettled = this.projectSettledMap(state.host.projects)
+    // Collect only parents that actually have a cross-machine child, so hosts with no cross-machine delegation do nothing.
+    const crossParents = new Set<string>()
+    const byId = new Map<string, AgentThread>()
+    for (const thread of threads) byId.set(thread.id, thread)
+    for (const thread of threads) {
+      if (!thread.delegatedBy) continue
+      const childHost = parseHostEntityKey(thread.id)?.hostId
+      let cursor = thread.delegatedBy
+      const seen = new Set<string>([thread.id])
+      for (let hop = 0; hop < 2 && cursor && !seen.has(cursor); hop++) {
+        seen.add(cursor)
+        const parentHost = parseHostEntityKey(cursor)?.hostId
+        if (childHost && parentHost && childHost !== parentHost) crossParents.add(cursor)
+        const parent = byId.get(cursor)
+        if (!parent?.delegatedBy) break
+        cursor = parent.delegatedBy
+      }
+    }
+    if (!crossParents.size) return
+    const client = desktopWindowClient()
+    const tasks: Promise<void>[] = []
+    for (const parentKey of crossParents) {
+      if (this.activeCascades.has(parentKey)) continue
+      const parent = byId.get(parentKey)
+      if (!parent) continue
+      const parentProject = projectSettled.get(parent.projectId)
+      const parentSettledAt = effectiveSettledAt(parent, parentProject ? { workspaceSettledAt: parentProject } : undefined)
+      const record = this.cascadedSettles.of(parentKey)
+      if (parentSettledAt !== null) {
+        const elsewhere = delegatedElsewhere(threads, parentKey, projectSettled)
+        const hasCandidate = elsewhere.some(child => child.settledAt === null && !child.projectSettled && (
+          record?.left.has(child.key)
+          || record?.parentSettledAt !== parentSettledAt && !record?.settled.has(child.key) && !record?.uncertain.has(child.key) && !childActiveAfterSettle(child.activityAt, parentSettledAt)
+        ))
+        if (!hasCandidate) continue
+        tasks.push(this.enqueueCascade(parentKey, () => this.runSettleCascade(parentKey, 'settle', {
+          beforeSettledAt: parentSettledAt, afterSettledAt: parentSettledAt, elsewhere, client, reportNotice: false, reconcile: true,
+        })))
+      } else if (record !== undefined && (record.settled.size > 0 || record.uncertain.size > 0)) {
+        const elsewhere = delegatedElsewhere(threads, parentKey, projectSettled)
+        tasks.push(this.enqueueCascade(parentKey, () => this.runSettleCascade(parentKey, 'restore', {
+          beforeSettledAt: record.parentSettledAt ?? null, afterSettledAt: null, elsewhere, client, reportNotice: false, reconcile: true,
+        })))
+      }
+    }
+    if (tasks.length) await Promise.all(tasks)
+  }
+  /**
+   * The thread the window names on `hostId`, as the window last showed it, with its delegated threads, both levels, that its
+   * own machine's cascade does not reach (`delegatedElsewhere`, #1316 part 3). Read in place without copying.
+   */
+  private delegatedAcross(hostId: string, threadId: string): { readonly settledAt: string | null; readonly elsewhere: readonly DelegatedElsewhere[] } {
+    const key = hostEntityKey(hostId, threadId), state = this.projectedStateForCascade()
+    const threads = state.host.threads, projectSettled = this.projectSettledMap(state.host.projects)
+    const parent = threads.find(thread => thread.id === key)
+    const projectStamp = parent ? projectSettled.get(parent.projectId) : undefined
+    return {
+      settledAt: parent ? effectiveSettledAt(parent, projectStamp ? { workspaceSettledAt: projectStamp } : undefined) : null,
+      elsewhere: delegatedElsewhere(threads, key, projectSettled),
+    }
+  }
+  /** Threads in `projectId` on `hostId` whose own `workspaceSettledAt` is unset and that have cross-machine children. */
+  private projectThreadsAcross(hostId: string, projectId: string): { readonly key: string; readonly threadId: string; readonly settledAt: string | null; readonly elsewhere: readonly DelegatedElsewhere[] }[] {
+    const projectKey = hostEntityKey(hostId, projectId)
+    const state = this.projectedStateForCascade()
+    const threads = state.host.threads, projectSettled = this.projectSettledMap(state.host.projects)
+    const projectStamp = projectSettled.get(projectKey)
+    const result: { readonly key: string; readonly threadId: string; readonly settledAt: string | null; readonly elsewhere: readonly DelegatedElsewhere[] }[] = []
+    for (const thread of threads) {
+      if (thread.projectId !== projectKey || thread.workspaceSettledAt) continue
+      const elsewhere = delegatedElsewhere(threads, thread.id, projectSettled)
+      if (!elsewhere.length) continue
+      const parsed = parseHostEntityKey(thread.id)
+      if (!parsed || parsed.hostId !== hostId) continue
+      result.push({
+        key: thread.id,
+        threadId: parsed.id,
+        settledAt: effectiveSettledAt(thread, projectStamp ? { workspaceSettledAt: projectStamp } : undefined),
+        elsewhere,
+      })
+    }
+    return result
+  }
+  private currentEffectiveSettledAt(hostId: string, threadId: string): string | null {
+    const connection = this.hosts.get(hostId)?.connection
+    if (!connection) return null
+    const host = readView(connection.service).host
+    const thread = host.threads.find(item => item.id === threadId)
+    if (!thread) return null
+    const project = host.projects.find(item => item.id === thread.projectId)
+    return effectiveSettledAt(thread, project)
+  }
+  private async cascadeProjectAcross(type: 'settle-project' | 'restore-project',
+    items: readonly { readonly key: string; readonly threadId: string; readonly settledAt: string | null; readonly elsewhere: readonly DelegatedElsewhere[] }[],
+    connection: DesktopHostConnection, _projectId: string, client: ClientIdentity): Promise<void> {
+    if (!items.length) return
+    const settle = type === 'settle-project'
+    const sharedLeft = new LeftTally()
+    await Promise.all(items.map(item => this.enqueueCascade(item.key, () => this.runSettleCascade(item.key, settle ? 'settle' : 'restore', {
+      beforeSettledAt: item.settledAt,
+      afterSettledAt: settle ? this.currentEffectiveSettledAt(connection.hostId, item.threadId) : null,
+      elsewhere: item.elsewhere,
+      client,
+      reportNotice: true,
+      leftOut: sharedLeft,
+    }))))
+    const counts = sharedLeft.counts()
+    if (counts.length) this.notice = { message: settle ? settleLeftWords(counts) : restoreLeftWords(counts) }
+  }
+  /**
+   * After Stop, Settle or Restore of a thread went through (#1316 part 3, #1726, Owl `cross-machine-work`). Stop: the
    * thread's delegation stops those on other machines through its own asks there, so here the window is told which working
    * ones it could not reach, by machine, and, for a thread on this computer, which its cancels did not see stop once they
-   * answer. Settle: those still open elsewhere are settled there, once, as the thread goes from open to settled, and those it
-   * could not settle are tried again by a later Settle of the settled thread. Restore: those its Settle settled there, still
-   * settled with it, are restored. Which it settled is kept in `cascadedSettles`. Settle and Restore say, by machine, the
-   * ones they could not move; a machine not connected keeps its own.
+   * answer. Settle and Restore delegate to `runSettleCascade`, the single authoritative cross-machine cascade owner.
    */
   private async cascadeAcross(type: 'interrupt' | 'settle-thread' | 'restore-thread', across: { readonly settledAt: string | null; readonly elsewhere: readonly DelegatedElsewhere[] },
     connection: DesktopHostConnection, threadId: string, client: ClientIdentity): Promise<void> {
@@ -2080,52 +2344,137 @@ export class DesktopHostRouter {
       }, () => undefined)
       return
     }
-    const parent = hostEntityKey(connection.hostId, threadId), record = this.cascadedSettles.of(parent)
+    const parent = hostEntityKey(connection.hostId, threadId)
+    const settle = type === 'settle-thread'
+    const afterSettledAt = settle ? this.currentEffectiveSettledAt(connection.hostId, threadId) : null
+    await this.enqueueCascade(parent, () => this.runSettleCascade(parent, settle ? 'settle' : 'restore', {
+      beforeSettledAt: across.settledAt,
+      afterSettledAt,
+      elsewhere: across.elsewhere,
+      client,
+      reportNotice: true,
+    }))
+  }
+  /**
+   * The single authoritative cross-machine Settle/Restore cascade (#1316 part 3, #1726), shared by window commands,
+   * state-change observation (Watcher, auto-settle, phone, new-work reopen, Council, thread moves), and reconnect
+   * reconciliation. Always serialized per `parent` via `enqueueCascade`.
+   */
+  private async runSettleCascade(parent: string, mode: 'settle' | 'restore', options: {
+    readonly beforeSettledAt: string | null
+    readonly afterSettledAt: string | null
+    readonly elsewhere?: readonly DelegatedElsewhere[]
+    readonly client: ClientIdentity
+    readonly reportNotice: boolean
+    readonly reconcile?: boolean
+    readonly leftOut?: LeftTally
+  }): Promise<void> {
+    if (this.disposed) return
+    const reachable = (hostId: string): DesktopHostConnection | undefined => {
+      const connection = this.hosts.get(hostId)?.connection
+      return connection && !this.reconnecting.has(hostId) && connection.available?.() !== false ? connection : undefined
+    }
+    const parsedParent = parseHostEntityKey(parent)
+    const elsewhere = options.elsewhere ?? (parsedParent ? this.delegatedAcross(parsedParent.hostId, parsedParent.id).elsewhere : [])
+    const record = this.cascadedSettles.of(parent)
     // Each delegated thread elsewhere by its key, read once, so what follows does no more work than there are threads.
-    const children = new Map(across.elsewhere.map(child => [child.key, child] as const))
+    const children = new Map(elsewhere.map(child => [child.key, child] as const))
     const shown = (keys: Iterable<string>, wanted: (child: DelegatedElsewhere) => boolean): DelegatedElsewhere[] => {
       const found: DelegatedElsewhere[] = []
       for (const key of keys) { const child = children.get(key); if (child && wanted(child)) found.push(child) }
       return found
     }
-    const settle = type === 'settle-thread'
-    // Settle: as the thread goes from open to settled, each open one elsewhere; once settled, those an earlier Settle of it
-    // never got a settle to that are still open, so none is left open behind it. Restore: only those its Settle settled, and
-    // those whose settle's answer was lost, still settled with it.
-    const targets = settle ? across.settledAt === null ? across.elsewhere.filter(child => child.settledAt === null)
-      : shown(record?.left ?? [], child => child.settledAt === null)
-      : across.settledAt === null ? [] : shown(new Set([...record?.settled ?? [], ...record?.uncertain ?? []]), child => settledWithParent(across.settledAt, child.settledAt))
+    const settle = mode === 'settle'
+    const reconcile = options.reconcile === true
+    let targets: DelegatedElsewhere[]
+    if (settle) {
+      if (reconcile) {
+        targets = elsewhere.filter(child => child.settledAt === null && !child.projectSettled && (
+          record?.left.has(child.key)
+          || record?.parentSettledAt !== options.afterSettledAt
+            && !record?.settled.has(child.key) && !record?.uncertain.has(child.key)
+            && !childActiveAfterSettle(child.activityAt, options.afterSettledAt)
+        ))
+      } else {
+        // Settle: as the thread goes from open to settled, each open one elsewhere; once settled, those an earlier Settle of
+        // it never got a settle to that are still open, so none is left open behind it.
+        targets = options.beforeSettledAt === null
+          ? elsewhere.filter(child => child.settledAt === null && !child.projectSettled)
+          : shown(record?.left ?? [], child => child.settledAt === null && !child.projectSettled)
+      }
+    } else {
+      // Restore: only those its Settle settled, and those whose settle's answer was lost, still settled with it (matching
+      // either the exact stamp recorded at cascade time or the cross-machine skew window).
+      const restoreAnchor = options.beforeSettledAt ?? record?.parentSettledAt ?? null
+      targets = record === undefined ? [] : shown(new Set([...record.settled, ...record.uncertain]),
+        child => childSettledWithParent(restoreAnchor, child.settledAt, record.settledStamps?.get(child.key)))
+    }
     if (!targets.length && record === undefined) return
-    const left = new LeftTally(), moved = new Set<string>(), lost = new Set<string>()
+    if (settle && !targets.length && reconcile) return
+    const type = settle ? 'settle-thread' : 'restore-thread'
+    const left = options.leftOut ?? new LeftTally(), moved = new Set<string>(), lost = new Set<string>()
+    const movedStamps = new Map<string, string>()
     await Promise.all(targets.map(async child => {
       const there = reachable(child.hostId)
       let outcome: 'moved' | 'left' | 'lost' = 'left'
+      let stamped: string | undefined
       if (there) {
-        try { outcome = (await there.service.command({ type, threadId: child.id }, client)).error ? 'left' : 'moved' }
+        this.markActiveCascade(child.key)
+        try {
+          const result = await there.service.command({ type, threadId: child.id }, options.client)
+          if (!result.error) {
+            outcome = 'moved'
+            if (this.options.crossMachineWork === true) this.seedObservedSettles(child.hostId, readView(there.service).host)
+            if (settle) {
+              const rawStamp = result.host.threads.find(item => item.id === child.id)?.workspaceSettledAt
+                ?? readView(there.service).host.threads.find(item => item.id === child.id)?.workspaceSettledAt
+              if (typeof rawStamp === 'string' && rawStamp.length > 0) stamped = rawStamp
+            }
+          }
+        }
         // A host's refusal moved nothing, and nor did a request that never left this computer; an answer lost on the way, once
         // the request went, may have moved it.
         catch (error) {
           const went = error instanceof HostRequestUnanswered ? error.stage !== 'unsent' : !(error instanceof HostConnectionError) || error.code === 'disconnected'
           outcome = there.kind === 'remote' && went ? 'lost' : 'left'
+        } finally {
+          this.unmarkActiveCascade(child.key)
         }
       }
-      if (outcome === 'moved') { moved.add(child.key); return }
+      if (outcome === 'moved') {
+        moved.add(child.key)
+        if (stamped !== undefined) movedStamps.set(child.key, stamped)
+        return
+      }
       if (outcome === 'lost') lost.add(child.key)
       left.add(child.hostId, this.hosts.get(child.hostId)?.connection.name ?? t`Remote host`, child.key)
     }))
-    const counts = left.counts()
-    if (counts.length) this.notice = { message: settle ? settleLeftWords(counts) : restoreLeftWords(counts) }
+    if (options.reportNotice && !options.leftOut) {
+      const counts = left.counts()
+      if (counts.length) this.notice = { message: settle ? settleLeftWords(counts) : restoreLeftWords(counts) }
+    }
     if (!settle) { await this.cascadedSettles.forget(parent); return }
     // What this Settle settled joins what an earlier one did. One whose answer was lost is kept apart: its Restore brings it
     // back only if it is seen settled with the thread, and no Settle sends it again. One that was never sent a settle stays
     // to be tried again, unless it has been settled since: that settle is someone else's, so it keeps its own and leaves
     // the record. One not shown now is kept as it was.
-    const earlier = across.settledAt === null ? undefined : record
+    const earlier = options.beforeSettledAt === null && !reconcile ? undefined : record
     const settled = new Set([...earlier?.settled ?? [], ...moved]), uncertain = new Set([...earlier?.uncertain ?? [], ...lost]), still = new Set<string>()
     for (const key of earlier?.left ?? []) if (!children.has(key)) still.add(key)
     for (const child of targets) if (!moved.has(child.key) && !lost.has(child.key)) still.add(child.key)
-    if (settled.size || uncertain.size || still.size) await this.cascadedSettles.keep(parent, { settled, left: still, uncertain })
-    else await this.cascadedSettles.forget(parent)
+    const settledStamps = new Map<string, string>()
+    if (earlier?.settledStamps) for (const [key, stamp] of earlier.settledStamps) if (settled.has(key)) settledStamps.set(key, stamp)
+    for (const [key, stamp] of movedStamps) if (settled.has(key)) settledStamps.set(key, stamp)
+    const parentSettledAt = options.afterSettledAt ?? earlier?.parentSettledAt
+    if (settled.size || uncertain.size || still.size) {
+      await this.cascadedSettles.keep(parent, {
+        settled,
+        left: still,
+        uncertain,
+        ...(parentSettledAt ? { parentSettledAt } : {}),
+        ...(settledStamps.size ? { settledStamps } : {}),
+      })
+    } else await this.cascadedSettles.forget(parent)
   }
   /** A clearing or deleting command's answer (ADR-0140): the shell as it is now, built only when one answers, with its outcome. */
   private answer(outcome: Partial<AgentState>, withoutHistory = false): AgentState {
@@ -2338,7 +2687,9 @@ export class DesktopHostRouter {
     for (const listener of this.changeListeners) listener()
   }
   dispose(): void {
+    this.disposed = true
     for (const hostId of [...this.hosts.keys()]) this.remove(hostId)
+    this.observedSettles.clear(); this.activeCascades.clear(); this.cascadeLanes.clear()
     this.published = undefined; this.publishedMeta = undefined
     this.listeners.clear(); this.changeListeners.clear(); this.detailListeners.clear()
     this.draftPass.disposed = true; clearTimeout(this.draftPass.gap); this.draftPass.gap = undefined; this.draftPass.wanted = undefined

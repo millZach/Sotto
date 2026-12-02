@@ -514,28 +514,29 @@ const byActivity = (first: { readonly activityAt: number; readonly id: string },
   return (secondAt - firstAt) || first.id.localeCompare(second.id)
 }
 
+/** Whether a thread is a delegated child rather than a top-level thread (a swarm lead keeps its own row while swarms are on). */
+const isDelegatedChild = (thread: Pick<AgentThread, 'id' | 'delegatedBy' | 'swarm'>, swarms: boolean): boolean =>
+  typeof thread.delegatedBy === 'string' && thread.delegatedBy.trim() !== '' && !(swarms && thread.swarm?.leadThreadId === thread.id)
+
 /**
- * Where each delegated thread is reached from (ADR-0081, as Zach settled it on October 17, 2026): the top of its
- * delegation, the thread at the end of its `delegatedBy` links, which the sidebar lists. A delegated thread whose
- * delegating thread is gone from the state is the top of its own, so it stays listed and is never out of reach; so is
- * every thread in a loop of links. So is an open delegated thread whose delegating thread is settled (`settled`, the
- * sidebar's own answer: the project or the thread settled, or the provider closed it), at either level: it stands in
- * Open with its own attention rather than under a thread on the Settled shelf. Threads no thread started are not in
- * the map.
+ * Where each delegated thread is reached from (ADR-0081, matching iPhone #2866): the top of its delegation, the thread at
+ * the end of its `delegatedBy` links, which the sidebar lists. Settlement does not break the link, so an open delegated
+ * thread whose delegating thread is settled stays folded under that parent (rolling Needs you up to it) rather than leaking
+ * into Open or Recent. Threads with no listed parent, or in a loop of links, are not in the map; `withoutDelegated` still
+ * keeps them out of top-level Open/Recent/Settled and surfaces them only in Needs you when they wait on the user.
  */
-export function delegationTops(threads: readonly Pick<AgentThread, 'id' | 'delegatedBy' | 'swarm'>[], settled: (threadId: string) => boolean = () => false, swarms = false): ReadonlyMap<string, string> {
+export function delegationTops(threads: readonly Pick<AgentThread, 'id' | 'delegatedBy' | 'swarm'>[], _settled?: (threadId: string) => boolean, swarms = false): ReadonlyMap<string, string> {
+  void _settled
   // A swarm lead has its own row, even when another thread delegated the swarm. Its angles remain under that lead.
-  const parents = new Map<string, string | undefined>(threads.map(thread => [thread.id, swarms && thread.swarm?.leadThreadId === thread.id ? undefined : thread.delegatedBy]))
-  // A link holds unless it would put an open thread under a settled one.
-  const linked = (child: string, parent: string): boolean => parents.has(parent) && (!settled(parent) || settled(child))
+  const parents = new Map<string, string | undefined>(threads.map(thread => [thread.id, isDelegatedChild(thread, swarms) ? thread.delegatedBy : undefined]))
   const tops = new Map<string, string>()
   for (const thread of threads) {
     const parent = parents.get(thread.id)
-    if (parent === undefined || !linked(thread.id, parent)) continue
+    if (parent === undefined || !parents.has(parent)) continue
     const seen = new Set([thread.id])
     let top = parent
     let loop = false
-    for (let up = parents.get(top); up !== undefined && linked(top, up); up = parents.get(top)) {
+    for (let up = parents.get(top); up !== undefined && parents.has(up); up = parents.get(top)) {
       if (seen.has(top)) { loop = true; break }
       seen.add(top)
       top = up
@@ -549,12 +550,14 @@ export function delegationTops(threads: readonly Pick<AgentThread, 'id' | 'deleg
 const needRank = (row: Pick<ThreadRow, 'state' | 'waitingFor'>): number => row.waitingFor === 'approval' ? 3 : row.waitingFor === 'question' ? 2 : row.state === 'needs' ? 1 : 0
 
 /**
- * The sidebar's rows while delegation is on: no row for a delegated thread, and each thread a delegated thread below it
- * needs the user for says so in the words its own row would: Needs your approval, then Needs your answer, then the
- * error's own words (Needs attention), as one row orders them. Its own waiting wins, and its own error outranks an
- * error below. Working below keeps an otherwise done, open row working too.
+ * The sidebar's rows while delegation is on (ADR-0081): no top-level row for a delegated thread, whether its parent is
+ * open, settled, or absent. Each listed thread a delegated thread below it needs the user for says so in the words its own
+ * row would: Needs your approval, then Needs your answer, then the error's own words (Needs attention), as one row orders
+ * them. Its own waiting wins, and its own error outranks an error below. Working below keeps an otherwise done, open row
+ * working too. An orphaned delegated thread (no listed parent) stays out of `listed` (Open/Working now/Recent/Settled) and
+ * enters `needsRows` only while it waits on the user, so no request is ever stranded.
  */
-function withoutDelegated(rows: readonly ThreadRow[], tops: ReadonlyMap<string, string>, now: number): ThreadRow[] {
+function withoutDelegated(rows: readonly ThreadRow[], tops: ReadonlyMap<string, string>, now: number, swarms: boolean): { readonly listed: ThreadRow[]; readonly needsRows: ThreadRow[] } {
   const waiting = new Map<string, ThreadRow>()
   const working = new Map<string, { stateLabel: string; workingSince: number }>()
   const waitingLabel = t({ message: 'Waiting', comment: 'A thread row\'s state: a command it started is still running.' })
@@ -574,16 +577,29 @@ function withoutDelegated(rows: readonly ThreadRow[], tops: ReadonlyMap<string, 
       })
     }
   }
-  return rows.filter(row => !tops.has(row.thread.id)).map((row): ThreadRow => {
+  const listed: ThreadRow[] = []
+  const needsRows: ThreadRow[] = []
+  for (const row of rows) {
+    if (tops.has(row.thread.id)) continue
+    let rolled = row
     const below = waiting.get(row.thread.id)
     if (below !== undefined && row.waitingFor === null && (below.waitingFor !== null || row.state !== 'needs')) {
-      return { ...row, state: 'needs', waitingFor: below.waitingFor, stateLabel: below.stateLabel, attention: true,
+      rolled = { ...row, state: 'needs', waitingFor: below.waitingFor, stateLabel: below.stateLabel, attention: true,
         when: clockLabel(row.activityAt), workingSince: Number.NaN, waitingIn: below.thread.title }
+    } else {
+      const work = working.get(row.thread.id)
+      if (work !== undefined && row.state === 'done' && row.settledBy === null) {
+        rolled = { ...row, state: 'working', ...work, when: workingLabel(work.workingSince, now) }
+      }
     }
-    const work = working.get(row.thread.id)
-    if (work === undefined || row.state !== 'done' || row.settledBy !== null) return row
-    return { ...row, state: 'working', ...work, when: workingLabel(work.workingSince, now) }
-  })
+    if (isDelegatedChild(row.thread, swarms)) {
+      if (needRank(rolled) > 0) needsRows.push(rolled)
+      continue
+    }
+    listed.push(rolled)
+    needsRows.push(rolled)
+  }
+  return { listed, needsRows }
 }
 
 /** How many approvals and questions stand in Needs you before the rest are counted in one line (ADR-0135). */
@@ -790,9 +806,8 @@ export function settledShelfRows(folders: readonly ProjectFolder[], wordOnly: Re
  * before the search narrows them, so searching never changes it (ADR-0135).
  */
 export function organizeWorkspace(state: AgentState, allRows: readonly ThreadRow[], query: string, activeProjectId: string | null = null, delegation = false, now: number = Date.now(), swarms = false, snoozes?: ReadonlyMap<string, number>, words?: ReadonlyMap<string, unknown>): WorkspaceOrganization {
-  const settledIds = delegation ? new Set(allRows.filter(row => row.settledBy !== null).map(row => row.thread.id)) : undefined
-  const tops = delegation ? delegationTops(state.host.threads, threadId => settledIds!.has(threadId), swarms) : undefined
-  const rows = tops?.size ? withoutDelegated(allRows, tops, now) : allRows
+  const tops = delegation ? delegationTops(state.host.threads, undefined, swarms) : undefined
+  const { listed: rows, needsRows } = delegation ? withoutDelegated(allRows, tops!, now, swarms) : { listed: allRows, needsRows: allRows }
   const { matching, listed, wordOnly } = listThreads(rows, query, words)
   const isListed = new Set(listed)
   const needle = query.trim().toLocaleLowerCase()
@@ -826,5 +841,5 @@ export function organizeWorkspace(state: AgentState, allRows: readonly ThreadRow
     if (settledRows.length) settled.push(folder(id, project, settledRows, false, wordOnly))
   }
   const ordered = (folders: ProjectFolder[]): ProjectFolder[] => folders.sort((first, second) => byActivity(first, second))
-  return { open: ordered(open), ...snoozes?.size ? { snoozed: ordered(snoozed) } : {}, settled: ordered(settled), needsYou: describeNeedsYou(rows, now), matching: matching.length, ...(tops ? { listedAs: tops } : {}), ...(wordOnly.size ? { wordOnly } : {}) }
+  return { open: ordered(open), ...snoozes?.size ? { snoozed: ordered(snoozed) } : {}, settled: ordered(settled), needsYou: describeNeedsYou(needsRows, now), matching: matching.length, ...(tops ? { listedAs: tops } : {}), ...(wordOnly.size ? { wordOnly } : {}) }
 }

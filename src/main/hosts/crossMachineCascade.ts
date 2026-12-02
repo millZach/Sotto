@@ -1,20 +1,40 @@
 import { join } from 'node:path'
 import { plural } from '@lingui/core/macro'
 import { z } from 'zod'
-import type { AgentThread } from '../../shared/agents'
+import type { AgentProject, AgentThread } from '../../shared/agents'
 import { parseHostEntityKey } from '../../shared/clientIdentity'
 import { DELEGATION_LEVELS_MAX } from '../../shared/delegation'
 import { isThreadTurnRunning } from '../../shared/threadActivity'
 import { AtomicJsonStore } from '../storage/atomicJsonStore'
 
 /**
- * Stop and settle reaching every machine (#1316 part 3, Owl `cross-machine-work`). Stopping or settling a thread stops or
- * settles the threads it delegated to, at both levels, as on one machine (ADR-0081 decisions 6 and 11, #1253). Delegation
- * stops those on another machine through the asks it already makes there; settling one there is the same Settle the window
- * sends any thread on that machine. These are the window's side of both: which delegated threads its own machine's
- * cascade does not reach, what Stop, Settle and Restore say of those they could not move, and the record of which ones a
- * Settle settled, which its Restore brings back.
+ * Stop and settle reaching every machine (#1316 part 3, #1726, Owl `cross-machine-work`). Stopping or settling a thread
+ * stops or settles the threads it delegated to, at both levels, as on one machine (ADR-0081 decisions 6 and 11, #1253).
+ * Delegation stops those on another machine through the asks it already makes there; settling one there is the same Settle
+ * sent to that thread's machine, whether triggered from the desktop window, Watcher, auto-settle, a phone, new work
+ * reopening a thread, or reconnect reconciliation. These are the desktop's side of both: which delegated threads its own
+ * machine's cascade does not reach, what Stop, Settle and Restore say of those they could not move, and the record of
+ * which ones a Settle settled, which its Restore brings back.
  */
+
+/** A non-empty ISO timestamp, or null. */
+const stampOrNull = (value: string | null | undefined): string | null => typeof value === 'string' && value.length > 0 ? value : null
+
+/** Effective workspace settlement timestamp for a thread: its own stamp, or its project's when inherited. */
+export function effectiveSettledAt(thread: Pick<AgentThread, 'workspaceSettledAt'>, project?: Pick<AgentProject, 'workspaceSettledAt'>): string | null {
+  return stampOrNull(thread.workspaceSettledAt) ?? stampOrNull(project?.workspaceSettledAt)
+}
+
+/** Latest activity timestamp recorded on a thread, in ms, or NaN when none is valid. */
+export function latestThreadActivityMs(thread: Pick<AgentThread, 'updatedAt' | 'summary' | 'messages'>): number {
+  let latest = Number.NaN
+  for (const raw of [thread.updatedAt, thread.summary?.lastMessageAt, thread.summary?.runningTurnStartedAt, thread.messages.at(-1)?.createdAt]) {
+    if (typeof raw !== 'string' || raw.length === 0) continue
+    const parsed = Date.parse(raw)
+    if (Number.isFinite(parsed) && (!Number.isFinite(latest) || parsed > latest)) latest = parsed
+  }
+  return latest
+}
 
 /**
  * A thread below another, at either level, that the cascade on that thread's own machine does not reach: one on a different
@@ -28,6 +48,10 @@ export interface DelegatedElsewhere {
   readonly id: string
   readonly running: boolean
   readonly settledAt: string | null
+  /** True when the child's own project is settled, so it is already effectively settled without an individual stamp. */
+  readonly projectSettled: boolean
+  /** Latest known activity on the child thread, in ms (NaN when unknown), used by reconnect reconciliation. */
+  readonly activityAt: number
 }
 
 /**
@@ -36,7 +60,7 @@ export interface DelegatedElsewhere {
  * a thread on forge delegated back to this computer for a thread here. Only those whose whole chain stays on the parent's
  * machine are left to that machine. One pass over the threads the window holds, whatever the history.
  */
-export function delegatedElsewhere(threads: readonly AgentThread[], parentKey: string): DelegatedElsewhere[] {
+export function delegatedElsewhere(threads: readonly AgentThread[], parentKey: string, projectSettledAt?: ReadonlyMap<string, string | null>): DelegatedElsewhere[] {
   const parentHost = parseHostEntityKey(parentKey)?.hostId
   const children = new Map<string, AgentThread[]>()
   for (const thread of threads) {
@@ -53,7 +77,17 @@ export function delegatedElsewhere(threads: readonly AgentThread[], parentKey: s
       seen.add(thread.id)
       const key = parseHostEntityKey(thread.id)
       const across = through || key !== null && key.hostId !== parentHost
-      if (key && across) elsewhere.push({ key: thread.id, hostId: key.hostId, id: key.id, running: isThreadTurnRunning(thread), settledAt: thread.workspaceSettledAt ?? null })
+      if (key && across) {
+        elsewhere.push({
+          key: thread.id,
+          hostId: key.hostId,
+          id: key.id,
+          running: isThreadTurnRunning(thread),
+          settledAt: stampOrNull(thread.workspaceSettledAt),
+          projectSettled: stampOrNull(projectSettledAt?.get(thread.projectId)) !== null,
+          activityAt: latestThreadActivityMs(thread),
+        })
+      }
       for (const child of children.get(thread.id) ?? []) next.push({ thread: child, through: across })
     }
     level = next
@@ -78,6 +112,26 @@ export function settledWithParent(parentSettledAt: string | null | undefined, ch
   if (!parentSettledAt || !childSettledAt) return false
   const parent = Date.parse(parentSettledAt), child = Date.parse(childSettledAt)
   return Number.isFinite(parent) && Number.isFinite(child) && Math.abs(child - parent) <= SETTLE_CASCADE_SKEW_MS
+}
+
+/**
+ * Whether a cascaded child is still settled as its parent's settle (or reconnect reconciliation) left it: either its exact
+ * recorded cascade stamp still stands, or its stamp sits within `SETTLE_CASCADE_SKEW_MS` of the parent's settlement.
+ */
+export function childSettledWithParent(parentSettledAt: string | null | undefined, childSettledAt: string | null, recordedStamp?: string | undefined): boolean {
+  if (!childSettledAt) return false
+  if (recordedStamp !== undefined && childSettledAt === recordedStamp) return true
+  return settledWithParent(parentSettledAt, childSettledAt)
+}
+
+/**
+ * Whether a child had activity strictly after its parent's settlement beyond the cross-machine clock skew window, meaning
+ * it may have been reopened or worked on independently after the parent settled while disconnected.
+ */
+export function childActiveAfterSettle(activityAt: number, parentSettledAt: string | null | undefined): boolean {
+  if (!parentSettledAt || !Number.isFinite(activityAt)) return false
+  const parent = Date.parse(parentSettledAt)
+  return Number.isFinite(parent) && activityAt > parent + SETTLE_CASCADE_SKEW_MS
 }
 
 /**
@@ -148,33 +202,39 @@ export interface CascadedSettle {
   readonly settled: ReadonlySet<string>
   readonly left: ReadonlySet<string>
   readonly uncertain: ReadonlySet<string>
+  /** Parent's effective settlement timestamp when this cascade record was written, used to avoid re-cascading on reconnect. */
+  readonly parentSettledAt?: string | undefined
+  /** Exact settlement timestamp stamped on each cascaded child (for Restore after a delayed reconnect cascade). */
+  readonly settledStamps?: ReadonlyMap<string, string> | undefined
 }
 /**
  * A guard against a runaway or corrupt file, far above what anyone settles and has not restored, deleted or cleared: past
  * it the oldest record goes, and that thread's Restore brings back none of its delegated threads elsewhere. A record
- * otherwise lasts until its thread's Restore through the window, its deletion or clearing, or its next Settle.
+ * otherwise lasts until its thread's Restore, its deletion or clearing, or its next Settle.
  */
 const SETTLES_GUARD = 10_000
 /** The window's key for a thread: `host:<hostId>:<id>`, with a host's thread ID of up to 512 characters. */
 const KEY_MAX = 600
+const STAMP_MAX = 64
 const keySchema = z.string().min(1).max(KEY_MAX)
+const stampSchema = z.string().min(1).max(STAMP_MAX)
 /**
  * The file as it is read. Every bound here is one `keep` holds to as it writes, so what is written can always be read: a
  * thread's lists have no bound of their own, since each key is bounded and one Settle lists only the threads below it.
  */
 const settlesFileSchema = z.object({ version: z.literal(1), settles: z.array(z.object({ parent: keySchema, settled: z.array(keySchema), left: z.array(keySchema),
-  uncertain: z.array(keySchema).optional() }).strict()).max(SETTLES_GUARD) }).strict()
+  uncertain: z.array(keySchema).optional(), parentSettledAt: stampSchema.optional(), settledStamps: z.record(keySchema, stampSchema).optional() }).strict()).max(SETTLES_GUARD) }).strict()
 /** Whether a key is one the file can hold. One that is not is left out of the record, and its thread is not restored. */
 const fits = (key: string): boolean => key.length >= 1 && key.length <= KEY_MAX
+const fitsStamp = (stamp: string): boolean => stamp.length >= 1 && stamp.length <= STAMP_MAX
 type SettlesFile = z.infer<typeof settlesFileSchema>
 
 /**
- * The window's record of its cascaded settles (#1316 part 3), so a Restore brings back only the delegated threads elsewhere
- * that its parent's Settle settled, not one settled on its own a minute before. Kept in `cross-machine-settles.json` in
- * Sotto's data folder, since a Restore often comes after a restart: the window's keys of the threads only, never a title,
- * a brief or a reply. Without a folder, as in a test, it is kept in memory. A thread restored some other way, by Watcher, new
- * work or a phone, keeps its record until its next Settle replaces it; its Restore's skew check already leaves the threads
- * it names alone once they are settled again by themselves (#1726).
+ * The desktop's record of its cascaded settles (#1316 part 3, #1726), so a Restore brings back only the delegated threads
+ * elsewhere that its parent's Settle settled, not one settled on its own a minute before, and reconnect reconciliation knows
+ * which settlements have already been cascaded. Kept in `cross-machine-settles.json` in Sotto's data folder, since a Restore
+ * often comes after a restart: thread keys and ISO timestamps only, never a title, a brief or a reply. Without a folder, as
+ * in a test, it is kept in memory.
  */
 export class CascadedSettles {
   private readonly settles = new Map<string, CascadedSettle>()
@@ -186,16 +246,40 @@ export class CascadedSettles {
   }
   async load(): Promise<void> {
     const file = await this.store?.read().catch((): SettlesFile => ({ version: 1, settles: [] }))
-    for (const settle of file?.settles ?? []) this.settles.set(settle.parent, { settled: new Set(settle.settled), left: new Set(settle.left), uncertain: new Set(settle.uncertain) })
+    for (const settle of file?.settles ?? []) {
+      const settledStamps = settle.settledStamps && Object.keys(settle.settledStamps).length
+        ? new Map(Object.entries(settle.settledStamps)) : undefined
+      this.settles.set(settle.parent, {
+        settled: new Set(settle.settled),
+        left: new Set(settle.left),
+        uncertain: new Set(settle.uncertain),
+        ...(settle.parentSettledAt ? { parentSettledAt: settle.parentSettledAt } : {}),
+        ...(settledStamps ? { settledStamps } : {}),
+      })
+    }
   }
-  /** What the window's newest Settle of `parent` did elsewhere, until its Restore. */
+  /** What the newest Settle of `parent` did elsewhere, until its Restore. */
   of(parent: string): CascadedSettle | undefined { return this.settles.get(parent) }
   /** Keeps what a Settle of `parent` did elsewhere, in place of what an earlier one did, and saves it. */
   async keep(parent: string, settle: CascadedSettle): Promise<void> {
     this.settles.delete(parent)
     if (!fits(parent)) { await this.save(); return }
     const held = (keys: ReadonlySet<string>): ReadonlySet<string> => [...keys].every(fits) ? keys : new Set([...keys].filter(fits))
-    this.settles.set(parent, { settled: held(settle.settled), left: held(settle.left), uncertain: held(settle.uncertain) })
+    const settled = held(settle.settled)
+    let settledStamps: Map<string, string> | undefined
+    if (settle.settledStamps?.size) {
+      for (const [key, stamp] of settle.settledStamps) {
+        if (settled.has(key) && fits(key) && fitsStamp(stamp)) (settledStamps ??= new Map()).set(key, stamp)
+      }
+    }
+    const parentSettledAt = settle.parentSettledAt && fitsStamp(settle.parentSettledAt) ? settle.parentSettledAt : undefined
+    this.settles.set(parent, {
+      settled,
+      left: held(settle.left),
+      uncertain: held(settle.uncertain),
+      ...(parentSettledAt ? { parentSettledAt } : {}),
+      ...(settledStamps ? { settledStamps } : {}),
+    })
     if (this.settles.size > SETTLES_GUARD) this.settles.delete(this.settles.keys().next().value!)
     await this.save()
   }
@@ -210,9 +294,17 @@ export class CascadedSettles {
     if (gone) await this.save()
   }
   private async save(): Promise<void> {
-    await this.store?.writeLatest(() => ({ version: 1, settles: [...this.settles].map(([parent, { settled, left, uncertain }]) => ({ parent, settled: [...settled], left: [...left],
-      ...uncertain.size ? { uncertain: [...uncertain] } : {} })) }))
-      .catch(() => undefined)
+    await this.store?.writeLatest(() => ({
+      version: 1,
+      settles: [...this.settles].map(([parent, { settled, left, uncertain, parentSettledAt, settledStamps }]) => ({
+        parent,
+        settled: [...settled],
+        left: [...left],
+        ...(uncertain.size ? { uncertain: [...uncertain] } : {}),
+        ...(parentSettledAt ? { parentSettledAt } : {}),
+        ...(settledStamps?.size ? { settledStamps: Object.fromEntries(settledStamps) } : {}),
+      })),
+    })).catch(() => undefined)
   }
 }
 

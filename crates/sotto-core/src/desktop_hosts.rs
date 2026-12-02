@@ -621,6 +621,10 @@ pub struct CascadedSettleEntry {
     pub left: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub uncertain: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_settled_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settled_stamps: Option<std::collections::BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -705,6 +709,8 @@ impl CascadedSettlesStore {
             } else {
                 Some(uncertain_clean)
             },
+            parent_settled_at: None,
+            settled_stamps: None,
         });
         if self.entries.len() > CASCADED_SETTLES_MAX {
             self.entries.remove(0);
