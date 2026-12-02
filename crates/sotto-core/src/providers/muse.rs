@@ -96,6 +96,9 @@ pub(crate) struct MuseThreadRecord {
     extra: Map<String, Value>,
 }
 
+/// How many marks a thread's record keeps, as Node's Cursor and Hermes adapters keep (`ANSWERED_KEPT`).
+const ANSWERED_KEPT: usize = 128;
+
 impl MuseThreadRecord {
     /// Node's `answeredRequestIds`: a card's ID for each stage the user answered, and an ID for each whole approval that is
     /// the user's (`muse_id`), which Node keeps and matches to nothing.
@@ -684,24 +687,34 @@ impl MuseSharedState {
             return true;
         }
         let marks = self.marks(thread_id);
-        // Node marks only the stage that was answered.
-        let nodes = (0..=requirement_stage(requirement_id).min(127)).any(|stage| marks.contains(&muse_approval_card_id(approval_id, &json!({ "approvalId": requirement_id["approvalId"], "sourceIndex": stage }))));
-        nodes || marks.contains(&muse_id("approval", approval_id))
+        approval_marks(approval_id, requirement_id).iter().any(|mark| marks.contains(mark))
     }
 
     fn marks(&self, thread_id: &str) -> Vec<String> {
         self.records.lock().unwrap().get(thread_id).map(MuseThreadRecord::marks).unwrap_or_default()
     }
 
-    /// Saves that an approval is the user's, and that they answered the stage whose card this is, if they did.
+    /// Saves that an approval is the user's, and that they answered the stage whose card this is, if they did. The newest
+    /// marks stay, and every one of an approval whose card is up.
     fn mark_users(&self, thread_id: &str, approval_id: &str, answered: Option<&str>) {
+        let up: HashSet<String> = {
+            let requests = self.requests.lock().unwrap();
+            let approvals = requests.cards.values().filter_map(|request| match request {
+                PendingMuseRequest::Approval { sotto_thread_id, approval, .. } if sotto_thread_id == thread_id => Some(approval),
+                _ => None,
+            });
+            approvals.flat_map(|approval| approval_marks(approval["approvalId"].as_str().unwrap_or_default(), &approval_requirement(approval))).collect()
+        };
         if let Some(record) = self.records.lock().unwrap().get_mut(thread_id) {
             let mut marks = record.marks();
-            for mark in [Some(muse_id("approval", approval_id)), answered.map(str::to_string)].into_iter().flatten() {
-                if !marks.contains(&mark) {
-                    marks.push(mark);
-                }
-            }
+            let made: Vec<String> = [Some(muse_id("approval", approval_id)), answered.map(str::to_string)].into_iter().flatten().filter(|mark| !marks.contains(mark)).collect();
+            let mut over = (marks.len() + made.len()).saturating_sub(ANSWERED_KEPT);
+            marks.retain(|mark| {
+                let goes = over > 0 && !up.contains(mark);
+                over -= usize::from(goes);
+                !goes
+            });
+            marks.extend(made);
             record.extra.insert("answeredRequestIds".into(), json!(marks));
         }
         self.save_records();
@@ -2303,6 +2316,13 @@ fn muse_approval_card_id(approval_id: &str, requirement_id: &Value) -> String {
     format!("muse-approval-{}", crate::providers::hex_encode(&Sha256::digest(stage.to_string().as_bytes())))
 }
 
+/// Every mark that says an approval is the user's: this host's own, and the card's ID of each stage up to the one it asks
+/// about, since Node saves only the stage that was answered.
+fn approval_marks(approval_id: &str, requirement_id: &Value) -> Vec<String> {
+    let stages = (0..=requirement_stage(requirement_id).min(127)).map(|stage| muse_approval_card_id(approval_id, &json!({ "approvalId": requirement_id["approvalId"], "sourceIndex": stage })));
+    stages.chain([muse_id("approval", approval_id)]).collect()
+}
+
 /// The requirement an approval asks about, its first when it names none.
 fn approval_requirement(approval: &Value) -> Value {
     approval.get("currentRequirementId").cloned().unwrap_or_else(|| json!({ "approvalId": approval["approvalId"], "sourceIndex": 0 }))
@@ -3046,6 +3066,28 @@ mod tests {
         adapter.shared.mark_users("t", asked["approvalId"].as_str().unwrap(), Some(&card_id));
         assert!((0..4).all(|stage| !next_run_admits(dir.path(), &at(stage), tool)), "this host's");
         assert!(adapter.shared.marks("t").contains(&card_id), "with the one Node reads after a rollback");
+        let _ = adapter.disconnect().await;
+    }
+
+    /// A thread keeps its newest marks, and every mark of an approval whose card is up however old, all of them strings, as
+    /// Node's schema takes.
+    #[tokio::test]
+    async fn a_thread_keeps_its_newest_marks_and_those_still_asked_about() {
+        let (dir, adapter) = fake(json!({}));
+        adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+        let answered = muse_approval_card_id("gone-1", &json!({ "approvalId": "gone-1", "sourceIndex": 0 }));
+        adapter.shared.mark_users("t", "gone-1", Some(&answered));
+        adapter.shared.mark_users("t", "over-1", None);
+        adapter.shared.show_approval(&unknown_approval(&adapter, 1), None, None);
+        for later in 0..ANSWERED_KEPT {
+            adapter.shared.mark_users("t", &format!("later-{later}"), None);
+        }
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join(MUSE_THREADS_FILE)).unwrap()).unwrap();
+        let marks: Vec<String> = serde_json::from_value(saved["t"]["answeredRequestIds"].clone()).unwrap();
+        assert_eq!(marks.len(), ANSWERED_KEPT);
+        assert_eq!(marks[..2], [muse_id("approval", "gone-1"), answered], "its card is up, on a later stage");
+        assert!(!marks.contains(&muse_id("approval", "over-1")) && !marks.contains(&muse_id("approval", "later-0")));
+        assert_eq!(marks.last().unwrap(), &muse_id("approval", &format!("later-{}", ANSWERED_KEPT - 1)));
         let _ = adapter.disconnect().await;
     }
 
