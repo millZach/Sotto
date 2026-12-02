@@ -159,6 +159,121 @@ describe('placing activity in the transcript', () => {
     const second = placeActivities(messages, messages, [record({ id: 'a', afterMessageId: 'u1', sequence: 3, status: 'completed' }), record({ id: 'b', afterMessageId: 'u1', sequence: 4 })])
     expect(second.after.get('u1')![0]!.key).toBe(first.after.get('u1')![0]!.key)
   })
+
+  it('folds persisted unanchored Codex child-turn subagent records into their preceding anchored turn instead of stacking under the latest reply', () => {
+    const history = [
+      message('u0', 'user'), message('a0'),
+      message('u1', 'user'), message('a1'),
+      message('u2', 'user'), message('a2'),
+      message('u3', 'user'), message('a3'),
+    ]
+    const subagent = (id: string, turnId: string, seq: number): AgentActivity => ({
+      id, turnId, sequence: seq, kind: 'subagent', status: 'completed', title: 'Subagent', agents: [],
+    })
+    const activities: AgentActivity[] = [
+      turn({ turnId: 'parent-0', afterMessageId: 'u0', status: 'completed', sequence: 0 }),
+      subagent('child-0-a', 'child-turn-0', 1),
+      record({ id: 'cmd-0', turnId: 'parent-0', afterMessageId: 'u0', sequence: 2 }),
+      turn({ turnId: 'parent-1', afterMessageId: 'u1', status: 'completed', sequence: 10 }),
+      record({ id: 'cmd-1a', turnId: 'parent-1', afterMessageId: 'u1', sequence: 11 }),
+      subagent('child-1-a', 'child-turn-1a', 12),
+      subagent('child-1-b', 'child-turn-1b', 13),
+      subagent('child-1-c', 'child-turn-1b', 14),
+      record({ id: 'cmd-1b', turnId: 'parent-1', afterMessageId: 'u1', sequence: 15 }),
+      turn({ turnId: 'parent-2', afterMessageId: 'u2', status: 'completed', sequence: 20 }),
+      record({ id: 'cmd-2', turnId: 'parent-2', afterMessageId: 'u2', sequence: 21 }),
+      subagent('child-2-a', 'child-turn-2', 22),
+      turn({ turnId: 'parent-3', afterMessageId: 'u3', status: 'completed', sequence: 30 }),
+      record({ id: 'cmd-3', turnId: 'parent-3', afterMessageId: 'u3', sequence: 31 }),
+    ]
+    const windowed = placeActivities(history.slice(2), history.slice(2), activities, false, true)
+    expect(windowed.trailing).toEqual([])
+    expect(windowed.leading).toEqual([])
+    expect(windowed.after.get('u1')).toHaveLength(1)
+    expect(windowed.after.get('u1')![0]!.records.map(item => item.id)).toEqual(['cmd-1a', 'child-1-a', 'child-1-b', 'child-1-c', 'cmd-1b'])
+    expect(windowed.after.get('u2')).toHaveLength(1)
+    expect(windowed.after.get('u2')![0]!.records.map(item => item.id)).toEqual(['cmd-2', 'child-2-a'])
+    expect(windowed.after.get('u3')![0]!.records.map(item => item.id)).toEqual(['cmd-3'])
+
+    const full = placeActivities(history, history, activities)
+    expect(full.trailing).toEqual([])
+    expect(full.after.get('u0')![0]!.records.map(item => item.id)).toEqual(['child-0-a', 'cmd-0'])
+  })
+
+  it('places unanchored child work by parentId or assignmentId ahead of sequence order, and coalesces unplaced subagent-only turns', () => {
+    const history = [message('u0', 'user'), message('a0'), message('u1', 'user'), message('a1'), message('u2', 'user'), message('a2')]
+    const activities: AgentActivity[] = [
+      record({ id: 'old-parent', turnId: 'u0', afterMessageId: 'u0', kind: 'tool', sequence: 0 }),
+      record({ id: 'spawn-1', turnId: 'u1', afterMessageId: 'u1', kind: 'subagent', title: 'Subagent', sequence: 10 }),
+      record({ id: 'cmd-2', turnId: 'u2', afterMessageId: 'u2', sequence: 20 }),
+      // Late child completion arriving after turn 2 whose assignmentId names turn 1's spawn record.
+      { id: 'late-from-1', turnId: 'late-child-turn', sequence: 25, kind: 'subagent', status: 'completed', title: 'Subagent', agents: [{ id: 'a', status: 'completed', assignmentId: 'spawn-1' }] },
+      // Late child notification pointing via parentId at an above-window parent stays hidden until earlier messages load.
+      { id: 'old-child', turnId: 'late-turn-0', parentId: 'old-parent', sequence: 26, kind: 'subagent', status: 'completed', title: 'Subagent' },
+    ]
+    const windowed = placeActivities(history.slice(2), history.slice(2), activities, false, true)
+    expect(windowed.trailing).toEqual([])
+    expect(windowed.leading).toEqual([])
+    expect(windowed.after.get('u1')![0]!.records.map(item => item.id)).toEqual(['spawn-1', 'late-from-1'])
+    expect(windowed.after.get('u2')![0]!.records.map(item => item.id)).toEqual(['cmd-2'])
+
+    const full = placeActivities(history, history, activities)
+    expect(full.trailing).toEqual([])
+    expect(full.after.get('u0')![0]!.records.map(item => item.id)).toEqual(['old-parent', 'old-child'])
+
+    // When no earlier anchored turn exists (all parents evicted, or no turn anchored yet), multiple unanchored
+    // subagent-only turns coalesce into one group instead of stacking separate rows.
+    const orphanOnly: AgentActivity[] = [
+      { id: 'o1', turnId: 'ct-1', sequence: 1, kind: 'subagent', status: 'completed', title: 'Subagent', agents: [] },
+      { id: 'o2', turnId: 'ct-2', sequence: 2, kind: 'subagent', status: 'completed', title: 'Subagent', agents: [] },
+      { id: 'o3', turnId: 'ct-3', sequence: 3, kind: 'subagent', status: 'completed', title: 'Subagent', agents: [] },
+    ]
+    const trailingOnly = placeActivities(messages, messages, orphanOnly)
+    expect(trailingOnly.trailing).toHaveLength(1)
+    expect(trailingOnly.trailing[0]!.records.map(item => item.id)).toEqual(['o1', 'o2', 'o3'])
+
+    const leadingOnly = placeActivities(messages, messages, [...orphanOnly, record({ id: 'later', turnId: 'u2', afterMessageId: 'u2', sequence: 10 })])
+    expect(leadingOnly.trailing).toEqual([])
+    expect(leadingOnly.leading).toHaveLength(1)
+    expect(leadingOnly.leading[0]!.records.map(item => item.id)).toEqual(['o1', 'o2', 'o3'])
+  })
+
+  it('keeps sibling records of one persisted child turn together and never hijacks named, dated, or unresolved-parent turns', () => {
+    const history: AgentMessage[] = [
+      { id: 'u1', role: 'user', text: 'turn 1', createdAt: '2026-12-01T10:00:00.000Z' },
+      { id: 'a1', role: 'assistant', text: 'reply 1', createdAt: '2026-12-01T10:01:00.000Z' },
+      { id: 'u2', role: 'user', text: 'turn 2', createdAt: '2026-12-01T10:02:00.000Z' },
+      { id: 'a2', role: 'assistant', text: 'reply 2', createdAt: '2026-12-01T10:03:00.000Z' },
+      { id: 'a3', role: 'assistant', text: 'news reply', createdAt: '2026-12-01T10:05:00.000Z', turnMessageId: 'news-turn' },
+      { id: 'a4', role: 'assistant', text: 'undated news reply', createdAt: '2026-12-01T10:05:30.000Z', turnMessageId: 'news-turn-undated' },
+      { id: 'a5', role: 'assistant', text: 'dated news reply', createdAt: '2026-12-01T10:05:50.000Z' },
+    ]
+    const activities: AgentActivity[] = [
+      record({ id: 'spawn-1', turnId: 'u1', afterMessageId: 'u1', kind: 'subagent', title: 'Subagent', sequence: 10 }),
+      record({ id: 'cmd-2', turnId: 'u2', afterMessageId: 'u2', sequence: 20 }),
+      // Two undated waits in the same native child turn arriving after turn 2: one names spawn-1, one is empty.
+      // Both must fold into turn 1 rather than splitting across turn 1 and turn 2.
+      { id: 'wait-linked', turnId: 'child-turn-shared', sequence: 25, kind: 'subagent', status: 'completed', title: 'Subagent', agents: [{ id: 'a', status: 'completed', assignmentId: 'spawn-1' }] },
+      { id: 'wait-empty', turnId: 'child-turn-shared', sequence: 26, kind: 'subagent', status: 'completed', title: 'Subagent', agents: [] },
+      // Unshown news turns whose replies explicitly name them via turnMessageId must stay on those replies (dated, undated, or referencing an earlier spawn via assignmentId).
+      { id: 'news-sub', turnId: 'news-turn', sequence: 30, kind: 'subagent', status: 'completed', title: 'Subagent', startedAt: '2026-12-01T10:04:00.000Z' },
+      { id: 'news-sub-undated', turnId: 'news-turn-undated', sequence: 31, kind: 'subagent', status: 'completed', title: 'Subagent', agents: [{ id: 'a', status: 'completed', assignmentId: 'spawn-1' }] },
+      // A dated unshown news turn with no turnMessageId (including an undated sibling wait referencing an earlier spawn) stays on its news reply via timestamp placement.
+      { id: 'news-sub-dated-wait', turnId: 'news-turn-dated-wait', sequence: 32, kind: 'subagent', status: 'completed', title: 'Subagent', startedAt: '2026-12-01T10:05:40.000Z', completedAt: '2026-12-01T10:05:49.000Z', agents: [{ id: 'a', status: 'completed', assignmentId: 'spawn-1' }] },
+      { id: 'news-sub-undated-sibling', turnId: 'news-turn-dated-wait', sequence: 33, kind: 'subagent', status: 'completed', title: 'Subagent', agents: [{ id: 'a', status: 'completed', assignmentId: 'spawn-1' }] },
+      // A dated unshown subagent turn after the last reply stays trailing rather than folding backward into turn 2.
+      { id: 'live-unshown', turnId: 'live-news', sequence: 35, kind: 'subagent', status: 'running', title: 'Subagent', startedAt: '2026-12-01T10:06:00.000Z' },
+      // An unanchored subagent record whose explicit parentId is missing (filtered out or evicted) is not hijacked into turn 2.
+      { id: 'orphan-with-parent', turnId: 'missing-parent-turn', parentId: 'evicted-parent', sequence: 36, kind: 'subagent', status: 'completed', title: 'Subagent' },
+    ]
+    const placed = placeActivities(history, history, activities)
+    expect(placed.after.get('u1')![0]!.records.map(item => item.id)).toEqual(['spawn-1', 'wait-linked', 'wait-empty'])
+    expect(placed.after.get('u2')![0]!.records.map(item => item.id)).toEqual(['cmd-2'])
+    expect(placed.unshown.get('a3')![0]!.records.map(item => item.id)).toEqual(['news-sub'])
+    expect(placed.unshown.get('a4')![0]!.records.map(item => item.id)).toEqual(['news-sub-undated'])
+    expect(placed.unshown.get('a5')![0]!.records.map(item => item.id)).toEqual(['news-sub-dated-wait', 'news-sub-undated-sibling'])
+    expect(placed.trailing.map(group => group.records.map(item => item.id))).toEqual([['live-unshown'], ['orphan-with-parent']])
+  })
 })
 
 describe('placing activity when the messages are a window of a longer history', () => {

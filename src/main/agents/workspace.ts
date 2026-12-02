@@ -4551,20 +4551,60 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     if (!watched) records = activities.filter(record => record.turnId === live)
     else {
       let loaded = this.loadedIds.get(thread.messages)
-      if (!loaded) { loaded = new Set(thread.messages.map(message => message.id)); this.loadedIds.set(thread.messages, loaded) }
+      if (!loaded) {
+        loaded = new Set(thread.messages.flatMap(message => message.role !== 'user' && message.turnMessageId !== undefined ? [message.id, message.turnMessageId] : [message.id]))
+        this.loadedIds.set(thread.messages, loaded)
+      }
       const anchors = new Map<string, Set<string>>()
       for (const record of activities) {
         let ids = anchors.get(record.turnId)
         if (!ids) { ids = new Set(); anchors.set(record.turnId, ids) }
         if (record.afterMessageId !== undefined) ids.add(record.afterMessageId)
       }
+      const loadedTurns = new Set<string>()
       const above = new Set<string>()
       for (const [turnId, ids] of anchors) {
         ids.add(turnId)
-        if (turnId === live || [...ids].some(id => loaded.has(id))) continue
+        if (turnId === live || [...ids].some(id => loaded.has(id))) { loadedTurns.add(turnId); continue }
         const stored = this.storesAny(threadId, ids)
         if (stored === undefined) return activities
         if (stored) above.add(turnId)
+      }
+      if (above.size && activities.some(record => record.parentId !== undefined
+        || record.kind === 'subagent' && record.agents?.some(agent => agent.assignmentId !== undefined && agent.assignmentId !== record.id))) {
+        const byId = new Map(activities.map(record => [record.id, record]))
+        const datedTurns = new Set<string>()
+        for (const record of activities) {
+          if (record.startedAt !== undefined || record.completedAt !== undefined) datedTurns.add(record.turnId)
+        }
+        // Propagate above-window status along direct parent/assignment edges in O(N), stopping at loaded turns.
+        const dependents = new Map<string, Set<string>>()
+        for (const record of activities) {
+          if (above.has(record.turnId) || loadedTurns.has(record.turnId)) continue
+          let owner = record.parentId ? byId.get(record.parentId) : undefined
+          if (!owner && record.kind === 'subagent' && !datedTurns.has(record.turnId) && record.agents?.length) {
+            for (const agent of record.agents) {
+              if (agent.assignmentId && agent.assignmentId !== record.id) {
+                owner = byId.get(agent.assignmentId)
+                if (owner) break
+              }
+            }
+          }
+          if (!owner || loadedTurns.has(owner.turnId) || owner.turnId === record.turnId) continue
+          let children = dependents.get(owner.turnId)
+          if (!children) { children = new Set(); dependents.set(owner.turnId, children) }
+          children.add(record.turnId)
+        }
+        const queue = [...above]
+        for (let index = 0; index < queue.length; index++) {
+          const children = dependents.get(queue[index]!)
+          if (!children) continue
+          for (const childTurn of children) {
+            if (above.has(childTurn)) continue
+            above.add(childTurn)
+            queue.push(childTurn)
+          }
+        }
       }
       records = above.size ? activities.filter(record => !above.has(record.turnId)) : activities
     }

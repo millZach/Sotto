@@ -26,7 +26,12 @@ export function subagentActivityClassification(activity: AgentActivity): AgentAc
   return {
     id: activity.id, turnId: activity.turnId, sequence: activity.sequence, kind: activity.kind,
     status: activity.status, title: 'Subagent',
+    ...(activity.afterMessageId !== undefined ? { afterMessageId: activity.afterMessageId } : {}),
     ...(activity.parentId !== undefined ? { parentId: activity.parentId } : {}),
+    ...(activity.startedAt !== undefined ? { startedAt: activity.startedAt } : {}),
+    ...(activity.completedAt !== undefined ? { completedAt: activity.completedAt } : {}),
+    ...(activity.timingSource !== undefined ? { timingSource: activity.timingSource } : {}),
+    ...(activity.durationMs !== undefined ? { durationMs: activity.durationMs } : {}),
     ...(activity.taskUpdatesExcluded !== undefined ? { taskUpdatesExcluded: activity.taskUpdatesExcluded } : {}),
     ...(activity.agents ? { agents: activity.agents.map(agent => ({
       id: agent.id, status: agent.status,

@@ -650,4 +650,40 @@ describe('honest detail', () => {
     fireEvent.click(within(transcript).getByRole('button', { name: 'Show earlier messages (10)' }))
     expect(transcript.querySelectorAll('.thread-work')).toHaveLength(2)
   })
+
+  it('does not stack already-persisted undated Codex subagent turns below the latest reply', () => {
+    const messages = [
+      { id: 'u1', role: 'user' as const, text: 'Build crankcase', createdAt: iso(-200_000) },
+      { id: 'a1', role: 'assistant' as const, text: 'Crankcase ready.', createdAt: iso(-150_000) },
+      { id: 'u2', role: 'user' as const, text: 'Build heads', createdAt: iso(-100_000) },
+      { id: 'a2', role: 'assistant' as const, text: 'Heads ready.', createdAt: iso(-50_000) },
+      { id: 'u3', role: 'user' as const, text: 'Status check', createdAt: iso(-5_000) },
+      { id: 'a3', role: 'assistant' as const, text: 'All checks green.', createdAt: iso(0) },
+    ]
+    const legacySubagent = (id: string, turnId: string, seq: number): AgentActivity => ({
+      id, turnId, sequence: seq, kind: 'subagent', status: 'completed', title: 'Subagent', agents: [],
+    })
+    const { transcript } = mount(stateWith({
+      messages,
+      activities: [
+        lifecycle({ turnId: 'parent-1', afterMessageId: 'u1', status: 'completed', durationMs: 30_000, sequence: 0 }),
+        activity({ id: 'cmd-1', turnId: 'parent-1', afterMessageId: 'u1', command: 'blender --render', sequence: 1 }),
+        legacySubagent('sub-1a', 'child-turn-1a', 2),
+        legacySubagent('sub-1b', 'child-turn-1b', 3),
+        legacySubagent('sub-1c', 'child-turn-1b', 4),
+        lifecycle({ turnId: 'parent-2', afterMessageId: 'u2', status: 'completed', durationMs: 25_000, sequence: 10 }),
+        activity({ id: 'cmd-2', turnId: 'parent-2', afterMessageId: 'u2', command: 'blender --heads', sequence: 11 }),
+        legacySubagent('sub-2a', 'child-turn-2', 12),
+        lifecycle({ turnId: 'parent-3', afterMessageId: 'u3', status: 'completed', durationMs: 4_000, sequence: 20 }),
+        activity({ id: 'cmd-3', turnId: 'parent-3', afterMessageId: 'u3', command: 'git status', sequence: 21 }),
+      ],
+    }))
+    // Every orphaned child-turn subagent action folded into its parent turn; nothing stacks under the latest reply.
+    expect(transcript.querySelectorAll('.thread-activity')).toHaveLength(0)
+    expect(transcript.querySelectorAll('.thread-work')).toHaveLength(3)
+    expect(within(transcript).getByRole('button', { name: 'Worked for 30s · 4 steps · Ran 1 command, 3 agent actions' })).toBeVisible()
+    expect(within(transcript).getByRole('button', { name: 'Worked for 25s · 2 steps · Ran 1 command, 1 agent action' })).toBeVisible()
+    expect(within(transcript).getByRole('button', { name: 'Worked for 4.0s · 1 step · Ran 1 command' })).toBeVisible()
+    expect((transcript.textContent ?? '').trimEnd().endsWith('All checks green.')).toBe(true)
+  })
 })
