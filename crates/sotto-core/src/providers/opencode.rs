@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,8 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::provider::{
@@ -29,6 +31,17 @@ use crate::workspace::{
 
 pub const OPENCODE_THREADS_FILE: &str = "opencode-threads.json";
 
+/// How long a thread's server may sit idle before it is stopped, and how often that is looked for: Node's
+/// `SessionReaper` defaults, which its OpenCode adapter keeps.
+const SESSION_IDLE: Duration = Duration::from_secs(30 * 60);
+const REAPER_SWEEP: Duration = Duration::from_secs(5 * 60);
+/// How long a prompt not yet seen running keeps its thread's server, from when it was sent or its answer was lost: Node's
+/// `UNCONFIRMED_PROMPT_HOLD_MS`. OpenCode may take it after Sotto stopped waiting, and stopping the server then would end
+/// that turn.
+const UNCONFIRMED_PROMPT_HOLD: Duration = Duration::from_secs(60);
+/// How long a thread's new server may take to open its event stream, which it does before anything is asked of it.
+const STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+
 #[derive(Debug, Clone)]
 pub struct OpenCodeAdapterConfig {
     pub data_directory: PathBuf,
@@ -38,6 +51,10 @@ pub struct OpenCodeAdapterConfig {
     pub use_cli_lookup: bool,
     /// How long a side call has (Node's `SIDE_WRITING_TIMEOUT_MS`); a test shortens it.
     pub side_writing_deadline: Duration,
+    /// How long a thread's server may sit idle before it is stopped (Node's `sessionIdleMs`); a test shortens it.
+    pub session_idle: Duration,
+    /// How often idle and outdated thread servers are looked for (Node's `reaperSweepMs`); a test shortens it.
+    pub reaper_sweep: Duration,
 }
 
 impl OpenCodeAdapterConfig {
@@ -53,6 +70,8 @@ impl OpenCodeAdapterConfig {
             request_timeout_ms: 30_000,
             use_cli_lookup: true,
             side_writing_deadline: crate::side_writing::SIDE_WRITING_DEADLINE,
+            session_idle: SESSION_IDLE,
+            reaper_sweep: REAPER_SWEEP,
         }
     }
 
@@ -68,7 +87,24 @@ impl OpenCodeAdapterConfig {
             request_timeout_ms: 3_000,
             use_cli_lookup: false,
             side_writing_deadline: crate::side_writing::SIDE_WRITING_DEADLINE,
+            session_idle: SESSION_IDLE,
+            reaper_sweep: REAPER_SWEEP,
         }
+    }
+
+    /// The data folder every server of Sotto's is given as `XDG_DATA_HOME`, where OpenCode keeps its database.
+    fn data_home(&self) -> PathBuf {
+        if self.use_cli_lookup {
+            self.data_directory.join("opencode").join("data")
+        } else {
+            self.data_directory.join("xdg-data")
+        }
+    }
+
+    /// OpenCode's database in that folder (Node's `opencodeDatabase`): while it is missing, the next server to start
+    /// runs its migrations.
+    fn database(&self) -> PathBuf {
+        self.data_home().join("opencode").join("opencode.db")
     }
 }
 
@@ -114,17 +150,32 @@ enum PendingOpenCodeRequest {
     },
 }
 
+/// Where a thread's server sends what its event stream says: that thread, and only its own provider session's events.
+struct ServerEvents {
+    shared: Arc<OpenCodeSharedState>,
+    thread_id: String,
+}
+
+/// One `opencode serve` process of Sotto's: a thread's own (ADR-0038, ADR-0087), with its event stream, or a short-lived
+/// one the connect check and the update check read the client on, with none.
 struct OpenCodeServerHandle {
     port: u16,
     auth_header: String,
     child: Mutex<Option<Child>>,
-    sse_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    sse_task: Mutex<Option<JoinHandle<()>>>,
+    /// Set as the server is being stopped: nothing its event stream says after is read.
+    closing: Arc<AtomicBool>,
+    /// Set when its event stream ended, which a thread's server only does when it has gone.
+    stream_ended: Arc<AtomicBool>,
 }
 
 impl OpenCodeServerHandle {
+    /// Starts a server in `cwd` and, for a thread's server, opens its event stream before it answers anything, so nothing
+    /// asked of it after can be missed (Node's `stream.connected`). A stream that does not open stops the server again.
     async fn start(
         config: &OpenCodeAdapterConfig,
-        shared: Arc<OpenCodeSharedState>,
+        cwd: &Path,
+        events: Option<ServerEvents>,
     ) -> Result<Arc<Self>, String> {
         let mut pw_bytes = [0u8; 18];
         rand::thread_rng().fill_bytes(&mut pw_bytes);
@@ -170,9 +221,13 @@ impl OpenCodeServerHandle {
                 .env("OPENCODE_CONFIG_CONTENT", r#"{"share":"disabled","update":"disable"}"#)
                 .env("OPENCODE_DISABLE_AUTOUPDATE", "1");
         } else {
-            let xdg_data = config.data_directory.join("xdg-data");
+            let xdg_data = config.data_home();
             let _ = fs::create_dir_all(&xdg_data);
             cmd.env("XDG_DATA_HOME", &xdg_data);
+        }
+        // A thread's server runs in its folder, as Node starts it there; one whose folder is gone starts where Sotto does.
+        if cwd.is_dir() {
+            cmd.current_dir(cwd);
         }
         cmd.args(&config.args)
             .env("OPENCODE_PASSWORD", &password)
@@ -215,18 +270,47 @@ impl OpenCodeServerHandle {
             while let Ok(Some(_)) = lines.next_line().await {}
         });
 
-        let sse_auth = auth_header.clone();
-        let sse_shared = Arc::clone(&shared);
-        let sse_task = tokio::spawn(async move {
-            let _ = run_sse_loop(port, &sse_auth, sse_shared).await;
-        });
+        let closing = Arc::new(AtomicBool::new(false));
+        let stream_ended = Arc::new(AtomicBool::new(false));
+        let mut sse_task = None;
+        if let Some(events) = events {
+            let (opened_tx, opened) = oneshot::channel();
+            let sse_auth = auth_header.clone();
+            let sse_closing = Arc::clone(&closing);
+            let ended = Arc::clone(&stream_ended);
+            let task = tokio::spawn(async move {
+                let _ = run_sse_loop(port, &sse_auth, events, sse_closing, opened_tx).await;
+                ended.store(true, Ordering::SeqCst);
+            });
+            if !matches!(tokio::time::timeout(STREAM_OPEN_TIMEOUT, opened).await, Ok(Ok(()))) {
+                task.abort();
+                let _ = child.kill().await;
+                return Err("OpenCode started but did not open its event stream.".into());
+            }
+            sse_task = Some(task);
+        }
 
         Ok(Arc::new(Self {
             port,
             auth_header,
             child: Mutex::new(Some(child)),
-            sse_task: Mutex::new(Some(sse_task)),
+            sse_task: Mutex::new(sse_task),
+            closing,
+            stream_ended,
         }))
+    }
+
+    /// Whether the server can still be asked anything: not being stopped, its process still running, and its event
+    /// stream, where it has one, still open.
+    fn is_running(&self) -> bool {
+        if self.closing.load(Ordering::SeqCst) || self.stream_ended.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.child
+            .lock()
+            .unwrap()
+            .as_mut()
+            .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
     }
 
     async fn http_json(
@@ -265,12 +349,46 @@ impl OpenCodeServerHandle {
     }
 
     async fn shutdown(&self) {
+        self.closing.store(true, Ordering::SeqCst);
         if let Some(task) = self.sse_task.lock().unwrap().take() {
             task.abort();
         }
         let child = self.child.lock().unwrap().take();
         if let Some(mut c) = child {
             let _ = c.kill().await;
+        }
+    }
+}
+
+/// A thread's own server (ADR-0038, ADR-0087): OpenCode keeps MCP servers per process and per folder, and every
+/// provider session in that folder sees them, so no two threads share one.
+struct ThreadServer {
+    handle: Arc<OpenCodeServerHandle>,
+    /// The client revision it started on: one older than the adapter's is outdated, and moves to a fresh server as soon
+    /// as its thread is not busy (Node's `revision` and `stopOutdated`).
+    revision: u64,
+}
+
+/// A command running for a thread, which keeps its server from being stopped as idle or outdated until it ends (Node's
+/// `hold`). Letting it go stops the thread's server if that server is outdated and the thread is idle now.
+struct ThreadHold {
+    shared: Arc<OpenCodeSharedState>,
+    thread_id: String,
+}
+
+impl Drop for ThreadHold {
+    fn drop(&mut self) {
+        {
+            let mut holds = self.shared.holds.lock().unwrap();
+            match holds.get_mut(&self.thread_id) {
+                Some(count) if *count > 1 => *count -= 1,
+                _ => {
+                    holds.remove(&self.thread_id);
+                }
+            }
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(Arc::clone(&self.shared).stop_outdated());
         }
     }
 }
@@ -287,10 +405,25 @@ struct OpenCodeSharedState {
     last_user_msg: Mutex<HashMap<String, String>>,
     streaming_msgs: Mutex<HashMap<String, (String, String, bool)>>,
     pending_requests: Mutex<HashMap<String, PendingOpenCodeRequest>>,
+    /// Each thread's own server, by Sotto thread ID. Taken before any lock below it and never while holding one.
+    servers: Mutex<HashMap<String, Arc<ThreadServer>>>,
+    /// One start at a time for each thread, so a thread never gets two servers.
+    starting: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// When each thread's server last had activity of its own: a command, an event, or a sweep that found it busy.
+    activity: Mutex<HashMap<String, Instant>>,
+    /// The commands running for each thread (`ThreadHold`).
+    holds: Mutex<HashMap<String, usize>>,
+    /// When each thread's prompt not yet seen running was sent, or its answer lost (`UNCONFIRMED_PROMPT_HOLD`).
+    awaiting_turn: Mutex<HashMap<String, Instant>>,
+    /// Bumped when the client on disk changes: every thread server started before is outdated.
+    revision: AtomicU64,
+    /// Bumped by each disconnect, so a server whose start it overtook is stopped rather than kept.
+    generation: AtomicU64,
+    session_idle: Duration,
 }
 
 impl OpenCodeSharedState {
-    fn new(data_directory: PathBuf) -> Self {
+    fn new(data_directory: PathBuf, session_idle: Duration) -> Self {
         let records = load_opencode_records(&data_directory);
         let mut native_to_sotto = HashMap::new();
         for (sotto_id, rec) in &records {
@@ -315,6 +448,108 @@ impl OpenCodeSharedState {
             last_user_msg: Mutex::new(HashMap::new()),
             streaming_msgs: Mutex::new(HashMap::new()),
             pending_requests: Mutex::new(HashMap::new()),
+            servers: Mutex::new(HashMap::new()),
+            starting: Mutex::new(HashMap::new()),
+            activity: Mutex::new(HashMap::new()),
+            holds: Mutex::new(HashMap::new()),
+            awaiting_turn: Mutex::new(HashMap::new()),
+            revision: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
+            session_idle,
+        }
+    }
+
+    /// Whether the thread's server is in use (Node's `busy`): a command running for it, a turn running, a request the
+    /// user has not answered, or a prompt not yet seen running.
+    fn busy(&self, thread_id: &str) -> bool {
+        if self.holds.lock().unwrap().contains_key(thread_id) || self.active_turns.lock().unwrap().contains_key(thread_id) {
+            return true;
+        }
+        let asking = self.pending_requests.lock().unwrap().values().any(|pending| match pending {
+            PendingOpenCodeRequest::Permission { sotto_thread_id, .. } | PendingOpenCodeRequest::Form { sotto_thread_id, .. } => {
+                sotto_thread_id == thread_id
+            }
+        });
+        if asking {
+            return true;
+        }
+        let mut awaiting = self.awaiting_turn.lock().unwrap();
+        match awaiting.get(thread_id) {
+            Some(since) if since.elapsed() < UNCONFIRMED_PROMPT_HOLD => true,
+            Some(_) => {
+                awaiting.remove(thread_id);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn touch(&self, thread_id: &str) {
+        self.activity.lock().unwrap().insert(thread_id.to_string(), Instant::now());
+    }
+
+    fn start_gate(&self, thread_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(self.starting.lock().unwrap().entry(thread_id.to_string()).or_default())
+    }
+
+    /// Stops a thread's server once it is no longer the thread's: out of `servers`, so nothing new is asked of it.
+    async fn stop_server(&self, server: &ThreadServer) {
+        server.handle.shutdown().await;
+    }
+
+    /// Ends a thread's session (Node's `stopSession`): its server is stopped, and its next action starts a fresh one.
+    async fn stop_session(&self, thread_id: &str) {
+        let server = self.servers.lock().unwrap().remove(thread_id);
+        self.activity.lock().unwrap().remove(thread_id);
+        if let Some(server) = server {
+            self.stop_server(&server).await;
+        }
+    }
+
+    /// Stops each outdated thread server whose thread is not busy (Node's `stopOutdated`); a busy one finishes on the old
+    /// client and is stopped once it is not.
+    async fn stop_outdated(self: Arc<Self>) {
+        let current = self.revision.load(Ordering::SeqCst);
+        let outdated: Vec<Arc<ThreadServer>> = {
+            let mut servers = self.servers.lock().unwrap();
+            let ids: Vec<String> = servers
+                .iter()
+                .filter(|(id, server)| server.revision < current && !self.busy(id))
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.iter().filter_map(|id| servers.remove(id)).collect()
+        };
+        for server in outdated {
+            self.stop_server(&server).await;
+        }
+    }
+
+    /// One pass of Node's `SessionReaper` over the thread servers: a busy one keeps its full idle window from when it
+    /// stops being busy, and one idle past `session_idle`, or outdated and idle, is stopped.
+    async fn sweep(&self) {
+        let now = Instant::now();
+        let current = self.revision.load(Ordering::SeqCst);
+        let stopping: Vec<Arc<ThreadServer>> = {
+            let mut servers = self.servers.lock().unwrap();
+            let mut activity = self.activity.lock().unwrap();
+            let mut ids = Vec::new();
+            for (id, server) in servers.iter() {
+                if self.busy(id) {
+                    activity.insert(id.clone(), now);
+                    continue;
+                }
+                let idle = activity.get(id).is_none_or(|last| now.duration_since(*last) >= self.session_idle);
+                if idle || server.revision < current {
+                    ids.push(id.clone());
+                }
+            }
+            for id in &ids {
+                activity.remove(id);
+            }
+            ids.iter().filter_map(|id| servers.remove(id)).collect()
+        };
+        for server in stopping {
+            self.stop_server(&server).await;
         }
     }
 
@@ -335,7 +570,9 @@ impl OpenCodeSharedState {
         self.native_to_sotto.lock().unwrap().get(native_sid).cloned()
     }
 
-    fn handle_sse_event(&self, event: &Value) {
+    /// One event from `owner`'s own server. Only that thread's provider session is read; everything else is skipped, as
+    /// Node's `applyEvent` skips it.
+    fn handle_sse_event(&self, owner: &str, event: &Value) {
         let etype = event.get("type").and_then(Value::as_str).unwrap_or("");
         let data = event.get("data").cloned().unwrap_or(Value::Null);
         let native_sid = data
@@ -343,9 +580,14 @@ impl OpenCodeSharedState {
             .or_else(|| data.get("form").and_then(|f| f.get("sessionID")))
             .and_then(Value::as_str)
             .unwrap_or("");
-        let Some(sotto_tid) = self.resolve_sotto(native_sid) else {
+        let Some(sotto_tid) = self.resolve_sotto(native_sid).filter(|sotto| sotto == owner) else {
             return;
         };
+        self.touch(&sotto_tid);
+        if etype.starts_with("session.execution.") {
+            // The prompt is running, or has run: the turn, not the prompt, keeps the server now.
+            self.awaiting_turn.lock().unwrap().remove(&sotto_tid);
+        }
 
         match etype {
             "session.execution.started" => {
@@ -612,65 +854,129 @@ impl OpenCodeSharedState {
     }
 }
 
+/// OpenCode 2 as a thread provider (ADR-0087): one `opencode serve` per thread (ADR-0038), started when the thread first
+/// needs it and stopped once it has sat idle, as Node's adapter runs them. Connecting and the update check read the
+/// client on a short-lived server of their own, which stops once it has answered.
 pub struct OpenCodeAdapter {
     config: OpenCodeAdapterConfig,
     shared: Arc<OpenCodeSharedState>,
-    server: tokio::sync::Mutex<Option<Arc<OpenCodeServerHandle>>>,
-    /// Set by `client_updated()` when an updated OpenCode binary is on disk; cleared once the
-    /// shared server has been swapped while idle (`active_turns` and `pending_requests` empty).
-    needs_server_renew: std::sync::atomic::AtomicBool,
+    /// The first server on a data folder with no database starts alone (Node's `withFirstServerLock`).
+    first_start: tokio::sync::Mutex<()>,
+    /// Connecting, disconnecting and the update check, one at a time.
+    lifecycle: tokio::sync::Mutex<()>,
+    /// The sweep for idle and outdated thread servers, while connected.
+    reaper: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl OpenCodeAdapter {
     pub fn new(config: OpenCodeAdapterConfig) -> Self {
-        let shared = Arc::new(OpenCodeSharedState::new(config.data_directory.clone()));
+        let shared = Arc::new(OpenCodeSharedState::new(config.data_directory.clone(), config.session_idle));
         Self {
             config,
             shared,
-            server: tokio::sync::Mutex::new(None),
-            needs_server_renew: std::sync::atomic::AtomicBool::new(false),
+            first_start: tokio::sync::Mutex::new(()),
+            lifecycle: tokio::sync::Mutex::new(()),
+            reaper: Mutex::new(None),
         }
     }
 
-    fn is_idle(&self) -> bool {
-        self.shared.active_turns.lock().unwrap().is_empty()
-            && self.shared.pending_requests.lock().unwrap().is_empty()
+    fn connected(&self) -> bool {
+        self.shared.status.lock().unwrap().connection == "connected"
     }
 
-    async fn get_server(&self) -> Result<Arc<OpenCodeServerHandle>, String> {
-        self.server
-            .lock()
-            .await
-            .clone()
-            .ok_or_else(|| "OpenCode server is not connected.".to_string())
-    }
-
-    /// Renews the shared server with the updated binary only when no turns are running and no
-    /// permission/form approvals are pending (ADR-0042, `opencode.ts:1194`).
-    async fn maybe_renew_server_when_idle(&self) {
-        if !self.needs_server_renew.load(std::sync::atomic::Ordering::SeqCst) || !self.is_idle() {
-            return;
-        }
-        if self.shared.status.lock().unwrap().connection != "connected" {
-            return;
-        }
-        let Ok(fresh) = OpenCodeServerHandle::start(&self.config, Arc::clone(&self.shared)).await else {
-            return;
+    /// Starts one server. Several OpenCode servers migrating one new database at once lose a race over its tables and
+    /// one fails to start, so while the database is missing every start waits for the one running its migrations; once
+    /// it is there, they start side by side (ADR-0087).
+    async fn start_server(&self, cwd: &Path, events: Option<ServerEvents>) -> Result<Arc<OpenCodeServerHandle>, String> {
+        let database = self.config.database();
+        let _first = if database.exists() {
+            None
+        } else {
+            let first = self.first_start.lock().await;
+            (!database.exists()).then_some(first)
         };
-        let mut guard = self.server.lock().await;
-        // Re-check idle and connection under the server lock so an in-flight turn/approval is never killed.
-        if !self.is_idle() || self.shared.status.lock().unwrap().connection != "connected" {
-            drop(guard);
-            fresh.shutdown().await;
+        OpenCodeServerHandle::start(&self.config, cwd, events).await
+    }
+
+    /// Marks a command running for this thread until the hold drops (`ThreadHold`).
+    fn hold(&self, thread_id: &str) -> ThreadHold {
+        *self.shared.holds.lock().unwrap().entry(thread_id.to_string()).or_default() += 1;
+        self.shared.touch(thread_id);
+        ThreadHold { shared: Arc::clone(&self.shared), thread_id: thread_id.to_string() }
+    }
+
+    /// The thread's own server, started in `folder` if it has none or the one it had has gone (Node's `threadProcess`).
+    async fn thread_server(&self, thread_id: &str, folder: &str) -> Result<Arc<ThreadServer>, String> {
+        if !self.connected() {
+            return Err("Connect OpenCode before managing threads.".into());
+        }
+        let gate = self.shared.start_gate(thread_id);
+        let _starting = gate.lock().await;
+        let gone = {
+            let mut servers = self.shared.servers.lock().unwrap();
+            match servers.get(thread_id) {
+                Some(server) if server.handle.is_running() => {
+                    let server = Arc::clone(server);
+                    drop(servers);
+                    self.shared.touch(thread_id);
+                    return Ok(server);
+                }
+                Some(_) => servers.remove(thread_id),
+                None => None,
+            }
+        };
+        if let Some(gone) = gone {
+            gone.handle.shutdown().await;
+        }
+        let generation = self.shared.generation.load(Ordering::SeqCst);
+        let revision = self.shared.revision.load(Ordering::SeqCst);
+        let cwd = if folder.is_empty() { self.config.data_home() } else { PathBuf::from(folder) };
+        let events = ServerEvents { shared: Arc::clone(&self.shared), thread_id: thread_id.to_string() };
+        let handle = self.start_server(&cwd, Some(events)).await?;
+        let server = Arc::new(ThreadServer { handle, revision });
+        let kept = {
+            let mut servers = self.shared.servers.lock().unwrap();
+            let kept = generation == self.shared.generation.load(Ordering::SeqCst) && self.connected();
+            if kept {
+                servers.insert(thread_id.to_string(), Arc::clone(&server));
+            }
+            kept
+        };
+        if !kept {
+            server.handle.shutdown().await;
+            return Err("The OpenCode connection changed while the thread was starting.".into());
+        }
+        self.shared.touch(thread_id);
+        Ok(server)
+    }
+
+    /// The folder a thread's server starts in: its provider session's, or `fallback` for a thread with none yet.
+    fn thread_folder(&self, thread_id: &str, fallback: &str) -> String {
+        self.shared
+            .records
+            .lock()
+            .unwrap()
+            .get(thread_id)
+            .map(|record| record.cwd.clone())
+            .filter(|cwd| !cwd.is_empty())
+            .unwrap_or_else(|| fallback.to_string())
+    }
+
+    /// Sweeps for idle and outdated thread servers every `reaper_sweep` while connected.
+    fn start_reaper(&self) {
+        let mut reaper = self.reaper.lock().unwrap();
+        if reaper.is_some() {
             return;
         }
-        let previous = guard.replace(fresh);
-        self.needs_server_renew
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        drop(guard);
-        if let Some(old) = previous {
-            old.shutdown().await;
-        }
+        let shared = Arc::downgrade(&self.shared);
+        let every = self.config.reaper_sweep;
+        *reaper = Some(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                let Some(shared) = shared.upgrade() else { break };
+                shared.sweep().await;
+            }
+        }));
     }
 }
 
@@ -684,6 +990,12 @@ impl ProviderAdapter for OpenCodeAdapter {
         crate::providers::forget_thread_record(&self.shared.data_directory.join(OPENCODE_THREADS_FILE), thread_id);
         drop(records);
         self.shared.native_to_sotto.lock().unwrap().retain(|_, sotto| sotto != thread_id);
+        // Its own server goes with it, as Node's `forgetThread` stops the thread's session.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let shared = Arc::clone(&self.shared);
+            let thread_id = thread_id.to_string();
+            runtime.spawn(async move { shared.stop_session(&thread_id).await });
+        }
     }
 
     fn id(&self) -> &str {
@@ -709,8 +1021,8 @@ impl ProviderAdapter for OpenCodeAdapter {
     fn connect(&self, events: mpsc::UnboundedSender<ProviderEvent>) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
             *self.shared.events_tx.lock().unwrap() = Some(events);
-            let mut guard = self.server.lock().await;
-            if guard.is_none() {
+            let _lifecycle = self.lifecycle.lock().await;
+            if !self.connected() {
                 let record_err = |err: String| {
                     let status = AgentProviderStatus {
                         id: "opencode".into(),
@@ -731,9 +1043,8 @@ impl ProviderAdapter for OpenCodeAdapter {
                     });
                     err
                 };
-                let srv = OpenCodeServerHandle::start(&self.config, Arc::clone(&self.shared))
-                    .await
-                    .map_err(record_err)?;
+                // The connect check reads the client on a server of its own, which stops once it has answered.
+                let srv = self.start_server(&self.config.data_home(), None).await.map_err(record_err)?;
                 let (_, info) = match srv
                     .http_json("GET", "/api/info", None, self.config.request_timeout_ms)
                     .await
@@ -749,16 +1060,11 @@ impl ProviderAdapter for OpenCodeAdapter {
                     .and_then(Value::as_str)
                     .unwrap_or("2.0.31")
                     .to_string();
-                let (_, model_res) = match srv
+                let model_res = srv
                     .http_json("GET", "/api/model", None, self.config.request_timeout_ms)
-                    .await
-                {
-                    Ok(v) => v,
-                    Err(e) => {
-                        srv.shutdown().await;
-                        return Err(record_err(e));
-                    }
-                };
+                    .await;
+                srv.shutdown().await;
+                let (_, model_res) = model_res.map_err(record_err)?;
 
                 let models = parse_opencode_models(&model_res);
 
@@ -783,7 +1089,7 @@ impl ProviderAdapter for OpenCodeAdapter {
                 *self.shared.status.lock().unwrap() = status.clone();
                 *self.shared.models.lock().unwrap() = models.clone();
                 *self.shared.client_update.lock().unwrap() = Some(upd.clone());
-                *guard = Some(srv);
+                self.start_reaper();
 
                 self.shared.emit(ProviderEvent::StatusChanged {
                     provider_id: "opencode".into(),
@@ -798,13 +1104,13 @@ impl ProviderAdapter for OpenCodeAdapter {
 
     fn client_updated(&self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
-            if self.shared.status.lock().unwrap().connection != "connected" {
+            if !self.connected() {
                 return Ok(());
             }
-            // Start an isolated probe server with its own state so its SSE stream never interferes
-            // with live turns/requests on `self.shared`, matching `opencode.ts:1176-1197`.
-            let probe_shared = Arc::new(OpenCodeSharedState::new(self.config.data_directory.clone()));
-            let probe = OpenCodeServerHandle::start(&self.config, probe_shared)
+            // The new client is checked on a server of its own with no event stream, so nothing it says reaches a
+            // thread, matching `opencode.ts:1176-1197`.
+            let probe = self
+                .start_server(&self.config.data_home(), None)
                 .await
                 .map_err(|_| {
                     "OpenCode was updated, but Sotto cannot find it now. Threads that are working carry on and nothing was lost. Check the OpenCode install, then connect OpenCode again.".to_string()
@@ -854,11 +1160,10 @@ impl ProviderAdapter for OpenCodeAdapter {
             } else {
                 self.shared.models.lock().unwrap().clone()
             };
-            self.needs_server_renew
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            // Renew the shared server now only if completely idle; otherwise defer until active
-            // turns and pending approvals drain so nothing in flight is killed.
-            self.maybe_renew_server_when_idle().await;
+            // Every thread server started before now is outdated (ADR-0042, ADR-0038): an idle one stops now, and a busy
+            // one finishes on the old client and stops once it is not, so its thread's next action starts a fresh one.
+            self.shared.revision.fetch_add(1, Ordering::SeqCst);
+            Arc::clone(&self.shared).stop_outdated().await;
             self.shared.emit(ProviderEvent::StatusChanged {
                 provider_id: "opencode".into(),
                 status,
@@ -871,8 +1176,19 @@ impl ProviderAdapter for OpenCodeAdapter {
 
     fn disconnect(&self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
-            if let Some(srv) = self.server.lock().await.take() {
-                srv.shutdown().await;
+            let _lifecycle = self.lifecycle.lock().await;
+            if let Some(reaper) = self.reaper.lock().unwrap().take() {
+                reaper.abort();
+            }
+            // Bumped under the servers lock, so a start this overtakes is stopped rather than kept.
+            let servers: Vec<Arc<ThreadServer>> = {
+                let mut servers = self.shared.servers.lock().unwrap();
+                self.shared.generation.fetch_add(1, Ordering::SeqCst);
+                servers.drain().map(|(_, server)| server).collect()
+            };
+            self.shared.activity.lock().unwrap().clear();
+            for server in servers {
+                server.handle.shutdown().await;
             }
             let mut status = self.shared.status.lock().unwrap().clone();
             status.connection = "disconnected".into();
@@ -903,9 +1219,10 @@ impl ProviderAdapter for OpenCodeAdapter {
     fn send_message(&self, req: SendMessageRequest) -> BoxFuture<'_, Result<SendMessageAck, String>> {
         Box::pin(async move {
             let started = Instant::now();
-            // Renew the shared server before starting a new turn if an update landed while busy.
-            self.maybe_renew_server_when_idle().await;
-            let srv = self.get_server().await?;
+            let _hold = self.hold(&req.thread_id);
+            let folder = self.thread_folder(&req.thread_id, &req.cwd);
+            let server = self.thread_server(&req.thread_id, &folder).await?;
+            let srv = &server.handle;
 
             let raw_model = req
                 .model_id
@@ -1027,6 +1344,8 @@ impl ProviderAdapter for OpenCodeAdapter {
             }
 
             let path = format!("/api/session/{native_sid}/prompt");
+            // Until its run is seen, the prompt keeps the thread's server, so nothing stops it while OpenCode takes it.
+            self.shared.awaiting_turn.lock().unwrap().insert(req.thread_id.clone(), Instant::now());
             let res = srv
                 .http_json("POST", &path, Some(&body), self.config.request_timeout_ms)
                 .await;
@@ -1039,20 +1358,42 @@ impl ProviderAdapter for OpenCodeAdapter {
                     status: "accepted".into(),
                     provider_latency_ms: latency,
                 }),
-                Ok((status, _)) => Err(format!("OpenCode refused prompt (HTTP {status}).")),
-                Err(e) if e.starts_with("timeout:") => Ok(SendMessageAck {
-                    message_id,
-                    turn_id: Uuid::new_v4().to_string(),
-                    status: "uncertain".into(),
-                    provider_latency_ms: latency,
-                }),
-                Err(e) => Err(e),
+                Ok((status, _)) => {
+                    self.shared.awaiting_turn.lock().unwrap().remove(&req.thread_id);
+                    Err(format!("OpenCode refused prompt (HTTP {status})."))
+                }
+                // Anything but a refusal may have reached OpenCode, so a lost answer holds the server for a minute from
+                // the loss, in case OpenCode is still taking it, as Node's `lostPrompts` does.
+                Err(e) => {
+                    self.shared.awaiting_turn.lock().unwrap().insert(req.thread_id.clone(), Instant::now());
+                    if e.starts_with("timeout:") {
+                        Ok(SendMessageAck {
+                            message_id,
+                            turn_id: Uuid::new_v4().to_string(),
+                            status: "uncertain".into(),
+                            provider_latency_ms: latency,
+                        })
+                    } else {
+                        Err(e)
+                    }
+                }
             }
         })
     }
 
     fn answer_request(&self, req: AnswerRequestInput) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
+            let thread_id = match self.shared.pending_requests.lock().unwrap().get(&req.request_id) {
+                Some(PendingOpenCodeRequest::Permission { sotto_thread_id, .. } | PendingOpenCodeRequest::Form { sotto_thread_id, .. }) => {
+                    sotto_thread_id.clone()
+                }
+                None => return Err("No pending OpenCode request matches that ID.".to_string()),
+            };
+            // The answer goes to the server that asked: the thread's own.
+            let _hold = self.hold(&thread_id);
+            let folder = self.thread_folder(&thread_id, "");
+            let server = self.thread_server(&thread_id, &folder).await?;
+            let srv = &server.handle;
             let pending = self
                 .shared
                 .pending_requests
@@ -1060,7 +1401,6 @@ impl ProviderAdapter for OpenCodeAdapter {
                 .unwrap()
                 .remove(&req.request_id)
                 .ok_or_else(|| "No pending OpenCode request matches that ID.".to_string())?;
-            let srv = self.get_server().await?;
 
             let sotto_tid = match pending {
                 PendingOpenCodeRequest::Permission {
@@ -1120,9 +1460,13 @@ impl ProviderAdapter for OpenCodeAdapter {
                 .get(&thread_id)
                 .map(|r| r.session_id.clone())
                 .ok_or_else(|| "OpenCode has no active session for this thread.".to_string())?;
-            let srv = self.get_server().await?;
+            let _hold = self.hold(&thread_id);
+            let folder = self.thread_folder(&thread_id, "");
+            let server = self.thread_server(&thread_id, &folder).await?;
             let path = format!("/api/session/{sid}/interrupt");
-            srv.http_json("POST", &path, Some(&json!({})), self.config.request_timeout_ms)
+            server
+                .handle
+                .http_json("POST", &path, Some(&json!({})), self.config.request_timeout_ms)
                 .await?;
             Ok(())
         })
@@ -1132,10 +1476,10 @@ impl ProviderAdapter for OpenCodeAdapter {
         Box::pin(async { Ok(()) })
     }
 
-    /// Node's OpenCode `writeShortText` (`src/main/agents/opencode.ts`): calls `POST /api/experimental/generate` with
-    /// the thread's model at its least effort (no tools, no turn). Reads unmarked sessions before and after so a call
-    /// that unexpectedly created a provider session writes nothing; an HTTP refusal (such as OpenCode Zen's 503) writes
-    /// nothing and leaves the stand-in subject in place.
+    /// Node's OpenCode `writeShortText` (`src/main/agents/opencode.ts`): calls `POST /api/experimental/generate` on the
+    /// thread's own server, started for it if it has none, with the thread's model at its least effort (no tools, no
+    /// turn). Reads unmarked sessions before and after so a call that unexpectedly created a provider session writes
+    /// nothing; an HTTP refusal (such as OpenCode Zen's 503) writes nothing and leaves the stand-in subject in place.
     fn write_short_text(&self, thread_id: String, prompt: crate::side_writing::ShortTextPrompt) -> BoxFuture<'_, Result<Option<String>, String>> {
         Box::pin(async move {
             if self.shared.status.lock().unwrap().connection != "connected" {
@@ -1154,11 +1498,11 @@ impl ProviderAdapter for OpenCodeAdapter {
             let models = self.models();
             let least_effort = crate::side_writing::side_writing_effort(&models, &public_provider_entity_id("opencode", "model", &model));
             let model_ref = opencode_model_ref(&models, &model, least_effort.as_deref())?;
-            let Some(srv) = self.server.lock().await.clone() else {
-                return Ok(None);
-            };
+            let _hold = self.hold(&thread_id);
+            let server = self.thread_server(&thread_id, &record.cwd).await?;
+            let srv = &server.handle;
 
-            let before = opencode_unmarked_sessions(&srv, self.config.request_timeout_ms).await?;
+            let before = opencode_unmarked_sessions(srv, self.config.request_timeout_ms).await?;
             let timeout_ms = u64::try_from(self.config.side_writing_deadline.as_millis()).unwrap_or(u64::MAX);
             let (status, answer) = srv
                 .http_json(
@@ -1177,7 +1521,7 @@ impl ProviderAdapter for OpenCodeAdapter {
             let Some(text) = answer.pointer("/data/text").and_then(Value::as_str) else {
                 return Err("OpenCode sent side text Sotto cannot read.".into());
             };
-            let after = opencode_unmarked_sessions(&srv, self.config.request_timeout_ms).await?;
+            let after = opencode_unmarked_sessions(srv, self.config.request_timeout_ms).await?;
             if after.iter().any(|sid| !before.contains(sid)) {
                 return Ok(None);
             }
@@ -1218,11 +1562,13 @@ impl ProviderAdapter for OpenCodeAdapter {
             if rec.model_id.as_deref() == Some(raw.as_str()) && rec.reasoning_effort == eff {
                 return Ok(());
             }
-            let srv = self.get_server().await?;
             let models = self.models();
             let model_obj = opencode_model_ref(&models, &raw, eff.as_deref())?;
+            let _hold = self.hold(&thread_id);
+            let server = self.thread_server(&thread_id, &rec.cwd).await?;
             let path = format!("/api/session/{}/model", rec.session_id);
-            let (status, _) = srv
+            let (status, _) = server
+                .handle
                 .http_json("POST", &path, Some(&json!({ "model": model_obj })), self.config.request_timeout_ms)
                 .await?;
             if !(200..300).contains(&status) {
@@ -1423,11 +1769,16 @@ fn decode_chunked(mut input: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Follows one thread's server's event stream until it ends. `opened` is told on the first frame, which OpenCode sends as
+/// soon as the stream is open (Node's `connected`); a stream refused, or ended before it, never tells it.
 async fn run_sse_loop(
     port: u16,
     auth_header: &str,
-    shared: Arc<OpenCodeSharedState>,
+    events: ServerEvents,
+    closing: Arc<AtomicBool>,
+    opened: oneshot::Sender<()>,
 ) -> Result<(), String> {
+    let mut opened = Some(opened);
     let mut stream = TcpStream::connect(("127.0.0.1", port))
         .await
         .map_err(|e| e.to_string())?;
@@ -1441,6 +1792,11 @@ async fn run_sse_loop(
     stream.flush().await.map_err(|e| e.to_string())?;
 
     let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).await.map_err(|e| e.to_string())?;
+    if status_line.split_whitespace().nth(1) != Some("200") {
+        return Err("OpenCode refused its event stream.".into());
+    }
     // Skip HTTP response headers.
     loop {
         let mut line = String::new();
@@ -1461,7 +1817,18 @@ async fn run_sse_loop(
         if trimmed.is_empty() {
             if !data_buf.is_empty() {
                 if let Ok(val) = serde_json::from_str::<Value>(&data_buf) {
-                    shared.handle_sse_event(&val);
+                    if let Some(opened) = opened.take() {
+                        let _ = opened.send(());
+                    }
+                    if closing.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    events.shared.handle_sse_event(&events.thread_id, &val);
+                    if settles_thread(&val) {
+                        // The thread may be idle now: an outdated server of its moves to a fresh one (Node's
+                        // `stopOutdated` on every emit).
+                        tokio::spawn(Arc::clone(&events.shared).stop_outdated());
+                    }
                 }
                 data_buf.clear();
             }
@@ -1475,6 +1842,21 @@ async fn run_sse_loop(
         }
     }
     Ok(())
+}
+
+/// Whether an event can leave its thread idle: a run ended, or a request it held was settled.
+fn settles_thread(event: &Value) -> bool {
+    matches!(
+        event.get("type").and_then(Value::as_str),
+        Some(
+            "session.execution.succeeded"
+                | "session.execution.interrupted"
+                | "session.execution.failed"
+                | "permission.replied"
+                | "form.replied"
+                | "form.cancelled"
+        )
+    )
 }
 
 fn opencode_capabilities() -> AgentCapabilities {
@@ -1578,46 +1960,285 @@ mod tests {
         assert_eq!(encode_query_component("a/b+c=1~_-."), "a%2Fb%2Bc%3D1~_-.");
     }
 
+    /// A thread's server is in use while a command runs for it, a turn runs, a request waits for the user or a prompt it
+    /// sent has not been seen running for a minute, and only then, so an update or the idle sweep stops it at no other
+    /// time.
     #[tokio::test]
-    async fn client_update_defers_server_renew_while_turns_or_approvals_are_active() {
+    async fn a_thread_is_busy_while_a_command_turn_request_or_unseen_prompt_holds_it() {
         let dir = tempfile::tempdir().unwrap();
         let adapter = OpenCodeAdapter::new(OpenCodeAdapterConfig::native(dir.path().to_path_buf()));
-        adapter.shared.status.lock().unwrap().connection = "connected".into();
-        adapter
-            .needs_server_renew
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let shared = &adapter.shared;
+        assert!(!shared.busy("t1"));
 
-        // With an active turn, `is_idle` is false and `maybe_renew_server_when_idle` does not clear the flag.
-        adapter
-            .shared
-            .active_turns
-            .lock()
-            .unwrap()
-            .insert("t1".into(), ("turn-1".into(), json!({})));
-        assert!(!adapter.is_idle());
-        adapter.maybe_renew_server_when_idle().await;
-        assert!(adapter
-            .needs_server_renew
-            .load(std::sync::atomic::Ordering::SeqCst));
+        let hold = adapter.hold("t1");
+        let second = adapter.hold("t1");
+        assert!(shared.busy("t1"));
+        drop(hold);
+        assert!(shared.busy("t1"), "one command still runs");
+        drop(second);
+        assert!(!shared.busy("t1"));
 
-        // After the turn ends, a pending approval still keeps the live server from being swapped.
-        adapter.shared.active_turns.lock().unwrap().clear();
-        adapter.shared.pending_requests.lock().unwrap().insert(
+        shared.active_turns.lock().unwrap().insert("t1".into(), ("turn-1".into(), json!({})));
+        assert!(shared.busy("t1"));
+        assert!(!shared.busy("t2"), "another thread's turn holds nothing here");
+        shared.active_turns.lock().unwrap().clear();
+
+        shared.pending_requests.lock().unwrap().insert(
             "req-1".into(),
-            PendingOpenCodeRequest::Permission {
-                sotto_thread_id: "t1".into(),
-                native_session_id: "s1".into(),
-                permission_id: "p1".into(),
-            },
+            PendingOpenCodeRequest::Permission { sotto_thread_id: "t1".into(), native_session_id: "s1".into(), permission_id: "p1".into() },
         );
-        assert!(!adapter.is_idle());
-        adapter.maybe_renew_server_when_idle().await;
-        assert!(adapter
-            .needs_server_renew
-            .load(std::sync::atomic::Ordering::SeqCst));
+        assert!(shared.busy("t1"));
+        shared.pending_requests.lock().unwrap().clear();
 
-        // Once both clear, the adapter is idle and eligible to renew.
-        adapter.shared.pending_requests.lock().unwrap().clear();
-        assert!(adapter.is_idle());
+        shared.awaiting_turn.lock().unwrap().insert("t1".into(), Instant::now());
+        assert!(shared.busy("t1"));
+        shared.awaiting_turn.lock().unwrap().insert("t1".into(), Instant::now() - UNCONFIRMED_PROMPT_HOLD);
+        assert!(!shared.busy("t1"), "a prompt unseen for a minute no longer holds the server");
+    }
+
+    const FAKE_OPENCODE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/fakeOpenCodeServer.mjs");
+
+    /// The scripted OpenCode server in its own folder, its data in `data` and threads working in the folder itself.
+    struct Fake {
+        dir: tempfile::TempDir,
+        data: PathBuf,
+    }
+
+    impl Fake {
+        fn new(script: Value) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("data");
+            fs::create_dir_all(&data).unwrap();
+            fs::write(data.join("script.json"), script.to_string()).unwrap();
+            Self { dir, data }
+        }
+
+        fn config(&self) -> OpenCodeAdapterConfig {
+            OpenCodeAdapterConfig::fake(self.data.clone(), FAKE_OPENCODE.into())
+        }
+
+        fn folder(&self) -> String {
+            self.dir.path().to_string_lossy().into_owned()
+        }
+
+        /// Every request the fake's servers took, in order, each with the process that took it.
+        fn requests(&self) -> Vec<Value> {
+            fs::read_to_string(self.data.join("requests.jsonl"))
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .collect()
+        }
+
+        /// The requests of one kind, in order.
+        fn of(&self, method: &str) -> Vec<Value> {
+            self.requests().into_iter().filter(|record| record["method"] == method).collect()
+        }
+
+        /// One driver action, taken by the server holding `session`.
+        fn drive(&self, session: &str, action: Value) {
+            let mut action = action;
+            action["id"] = json!(Uuid::new_v4().to_string());
+            action["sessionId"] = json!(session);
+            fs::write(self.data.join("control.json"), action.to_string()).unwrap();
+        }
+    }
+
+    fn send(thread_id: &str, message_id: &str, cwd: &str) -> SendMessageRequest {
+        SendMessageRequest {
+            thread_id: thread_id.into(),
+            record_seed: crate::provider::ThreadRecordSeed { project_id: "project-1".into(), title: "T".into(), created_at: "2026-12-01T10:00:00.000Z".into() },
+            message_id: message_id.into(),
+            cwd: cwd.into(),
+            model_id: Some("opencode/fixture-model".into()),
+            reasoning_effort: None,
+            runtime_mode: Some("approval-required".into()),
+            text: "Hello".into(),
+            command_id: format!("c-{message_id}"),
+            draft_id: format!("d-{message_id}"),
+            attachments: Vec::new(),
+            owlet_instructions: None,
+        }
+    }
+
+    /// Waits up to fifteen seconds for `ready`.
+    async fn eventually(mut ready: impl FnMut() -> bool, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !ready() {
+            assert!(Instant::now() < deadline, "{what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn session_of(adapter: &OpenCodeAdapter, thread_id: &str) -> String {
+        adapter.shared.records.lock().unwrap()[thread_id].session_id.clone()
+    }
+
+    /// The process that took each request of `method` for `session`, in order.
+    fn process_for(fake: &Fake, method: &str, session: &str) -> Vec<u64> {
+        fake.of(method)
+            .iter()
+            .filter(|record| record["params"]["sessionID"] == session)
+            .filter_map(|record| record["process"].as_u64())
+            .collect()
+    }
+
+    /// The process each thread's provider session was made on.
+    fn created_on(fake: &Fake) -> Vec<u64> {
+        fake.of("session.create").iter().filter_map(|record| record["process"].as_u64()).collect()
+    }
+
+    fn port_of(adapter: &OpenCodeAdapter, thread_id: &str) -> Option<u16> {
+        adapter.shared.servers.lock().unwrap().get(thread_id).map(|server| server.handle.port)
+    }
+
+    /// Two threads in one folder each run on a server of their own, which neither the connect check's server nor the
+    /// other thread's is, and every command for a thread goes to its own: its prompts, model change, answer and stop.
+    #[tokio::test]
+    async fn each_thread_runs_on_its_own_server_and_its_commands_go_there() {
+        let fake = Fake::new(json!({ "migrationMs": 1 }));
+        let adapter = OpenCodeAdapter::new(fake.config());
+        let (events, mut received) = mpsc::unbounded_channel();
+        adapter.connect(events).await.unwrap();
+        let probe = fake.of("server.info")[0]["process"].as_u64().unwrap();
+
+        adapter.send_message(send("a", "m-1", &fake.folder())).await.unwrap();
+        adapter.send_message(send("b", "m-2", &fake.folder())).await.unwrap();
+        let (a, b) = (session_of(&adapter, "a"), session_of(&adapter, "b"));
+        let made = created_on(&fake);
+        assert_eq!(made.len(), 2);
+        let (server_a, server_b) = (made[0], made[1]);
+        assert_ne!(server_a, server_b, "two threads in one folder share no server");
+        assert!(![server_a, server_b].contains(&probe), "the connect check's server is no thread's");
+        assert_eq!(process_for(&fake, "session.prompt", &a), [server_a]);
+        assert_eq!(process_for(&fake, "session.prompt", &b), [server_b]);
+
+        adapter.send_message(send("a", "m-3", &fake.folder())).await.unwrap();
+        assert_eq!(process_for(&fake, "session.prompt", &a), [server_a, server_a], "a thread keeps its server");
+        adapter
+            .configure_thread("a".into(), Some("opencode/text-only".into()), None, None)
+            .await
+            .unwrap();
+        assert_eq!(process_for(&fake, "session.switchModel", &a), [server_a]);
+
+        fake.drive(&b, json!({ "type": "permission", "text": "Run build?" }));
+        let mut asked = None;
+        eventually(
+            || {
+                while let Ok(event) = received.try_recv() {
+                    if let ProviderEvent::RequestOpened { thread_id, request } = event {
+                        assert_eq!(thread_id, "b", "only b's server asked");
+                        asked = request["id"].as_str().map(ToString::to_string);
+                    }
+                }
+                asked.is_some()
+            },
+            "b's permission was shown",
+        )
+        .await;
+        adapter
+            .answer_request(AnswerRequestInput {
+                thread_id: "b".into(),
+                request_id: asked.unwrap(),
+                answer: String::new(),
+                approved: Some(true),
+                permission_choice: None,
+                question_answers: None,
+                skipped: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(process_for(&fake, "session.permission.reply", &b), [server_b]);
+        adapter.interrupt("b".into()).await.unwrap();
+        assert_eq!(process_for(&fake, "session.interrupt", &b), [server_b]);
+        assert!(!fake.data.join("violations.jsonl").exists());
+        adapter.disconnect().await.unwrap();
+        assert!(adapter.shared.servers.lock().unwrap().is_empty());
+    }
+
+    /// A thread's server that sits idle past `session_idle` is stopped, while a thread with a turn running keeps its own;
+    /// the stopped thread's next send starts a fresh server, which reads its provider session as before.
+    #[tokio::test]
+    async fn an_idle_threads_server_stops_while_a_working_ones_stays() {
+        let fake = Fake::new(json!({ "migrationMs": 1 }));
+        let mut config = fake.config();
+        config.session_idle = Duration::from_millis(400);
+        config.reaper_sweep = Duration::from_millis(50);
+        let adapter = OpenCodeAdapter::new(config);
+        let (events, _received) = mpsc::unbounded_channel();
+        adapter.connect(events).await.unwrap();
+
+        adapter.send_message(send("idle", "m-1", &fake.folder())).await.unwrap();
+        adapter.send_message(send("working", "m-2", &fake.folder())).await.unwrap();
+        let idle = session_of(&adapter, "idle");
+        let first = process_for(&fake, "session.prompt", &idle)[0];
+        let idle_port = port_of(&adapter, "idle").unwrap();
+        eventually(|| adapter.shared.active_turns.lock().unwrap().len() == 2, "both turns ran").await;
+        fake.drive(&idle, json!({ "type": "complete", "text": "Done" }));
+
+        eventually(|| port_of(&adapter, "idle").is_none(), "the idle thread's server was stopped").await;
+        eventually(|| std::net::TcpStream::connect(("127.0.0.1", idle_port)).is_err(), "its process ended").await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let working = port_of(&adapter, "working").expect("a working thread keeps its server");
+        assert!(std::net::TcpStream::connect(("127.0.0.1", working)).is_ok());
+
+        adapter.send_message(send("idle", "m-3", &fake.folder())).await.unwrap();
+        let prompts = process_for(&fake, "session.prompt", &idle);
+        assert_eq!(prompts.len(), 2);
+        assert_ne!(prompts[1], first, "its next send started a fresh server");
+        assert!(!fake.data.join("violations.jsonl").exists());
+        adapter.disconnect().await.unwrap();
+    }
+
+    /// After an update, an idle thread's server stops at once and a working one's once its turn ends (ADR-0042), so each
+    /// thread's next action runs on the new client while nothing in flight is cut short.
+    #[tokio::test]
+    async fn an_update_retires_idle_servers_now_and_working_ones_once_their_turn_ends() {
+        let fake = Fake::new(json!({ "migrationMs": 1 }));
+        let adapter = OpenCodeAdapter::new(fake.config());
+        let (events, _received) = mpsc::unbounded_channel();
+        adapter.connect(events).await.unwrap();
+
+        adapter.send_message(send("idle", "m-1", &fake.folder())).await.unwrap();
+        adapter.send_message(send("working", "m-2", &fake.folder())).await.unwrap();
+        let (idle, working) = (session_of(&adapter, "idle"), session_of(&adapter, "working"));
+        eventually(|| adapter.shared.active_turns.lock().unwrap().len() == 2, "both turns ran").await;
+        fake.drive(&idle, json!({ "type": "complete", "text": "Done" }));
+        eventually(|| !adapter.shared.busy("idle"), "the idle thread's turn ended").await;
+
+        adapter.client_updated().await.unwrap();
+        assert!(port_of(&adapter, "idle").is_none(), "an idle thread's outdated server stops at once");
+        assert!(port_of(&adapter, "working").is_some(), "a working thread finishes on the old client");
+
+        fake.drive(&working, json!({ "type": "complete", "text": "Done" }));
+        eventually(|| port_of(&adapter, "working").is_none(), "the working thread's server retired once idle").await;
+        adapter.send_message(send("working", "m-3", &fake.folder())).await.unwrap();
+        let prompts = process_for(&fake, "session.prompt", &working);
+        assert_eq!(prompts.len(), 2);
+        assert_ne!(prompts[0], prompts[1], "its next send runs on a fresh server");
+        adapter.disconnect().await.unwrap();
+    }
+
+    /// Three threads' first servers on a data folder with no database start one after another until it exists: OpenCode
+    /// fails a migration race, which the fake records as a violation and exits on.
+    #[tokio::test]
+    async fn the_first_servers_on_a_new_data_folder_start_one_at_a_time() {
+        let fake = Fake::new(json!({ "migrationMs": 1 }));
+        let adapter = OpenCodeAdapter::new(fake.config());
+        let (events, _received) = mpsc::unbounded_channel();
+        adapter.connect(events).await.unwrap();
+        // The connect check made the database; take it away so the threads' first servers would race to make it again.
+        fs::remove_file(adapter.config.database()).unwrap();
+        fs::write(fake.data.join("script.json"), json!({ "migrationMs": 600 }).to_string()).unwrap();
+
+        let folder = fake.folder();
+        let (one, two, three) = tokio::join!(
+            adapter.send_message(send("one", "m-1", &folder)),
+            adapter.send_message(send("two", "m-2", &folder)),
+            adapter.send_message(send("three", "m-3", &folder)),
+        );
+        assert!(one.is_ok() && two.is_ok() && three.is_ok(), "{one:?} {two:?} {three:?}");
+        assert!(!fake.data.join("violations.jsonl").exists());
+        adapter.disconnect().await.unwrap();
     }
 }
