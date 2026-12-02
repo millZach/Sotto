@@ -6448,9 +6448,11 @@ mod tests {
         serde_json::from_str(body).unwrap()
     }
 
-    /// The next `watcher-tell-ask` pushed on this connection: its ask ID and the ask.
-    async fn next_tell_ask(connection: &mut Connection) -> (String, Value) {
-        tokio::time::timeout(Duration::from_secs(10), async {
+    /// The next `watcher-tell-ask` pushed on this connection: its ask ID and the ask. The deadline is a failure bound, not
+    /// a latency check. A READY TO MERGE first asks GitHub to link its pull request, for up to `READY_LINK_WAIT` (10 s),
+    /// through the machine's own `gh`; the bound sits well past that, so a slow or signed-out `gh` cannot fail the test.
+    async fn next_tell_ask(connection: &mut Connection, what: &str) -> (String, Value) {
+        tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 let Some(OutboundFrame::Text(raw)) = connection.out_rx.recv().await else { continue };
                 let frame: Value = serde_json::from_str(&raw).unwrap();
@@ -6461,7 +6463,17 @@ mod tests {
             }
         })
         .await
-        .expect("no watcher-tell-ask was pushed")
+        .unwrap_or_else(|_| panic!("no watcher-tell-ask was pushed for the {what}"))
+    }
+
+    /// The ask `call` makes, pushed to `connection`. A call that answers before any ask arrives never went through the
+    /// relay, so it fails at once with its answer rather than waiting out the deadline.
+    async fn ask_made_by(connection: &mut Connection, call: &mut tokio::task::JoinHandle<Value>, what: &str) -> (String, Value) {
+        tokio::select! {
+            biased;
+            asked = next_tell_ask(connection, what) => asked,
+            answered = call => panic!("the {what} answered before any ask reached the desktop: {answered:?}"),
+        }
     }
 
     /// A thread's `tell_watcher` call goes from its own tool server, through the relay, to the recorded desktop that
@@ -6489,8 +6501,8 @@ mod tests {
                 thread_tool_request(&server, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": arguments["name"], "arguments": arguments["arguments"] } })).await
             })
         };
-        let told = call(json!({ "name": "tell_watcher", "arguments": { "message": "Start slice 7" } }));
-        let (ask_id, ask) = next_tell_ask(&mut desktop).await;
+        let mut told = call(json!({ "name": "tell_watcher", "arguments": { "message": "Start slice 7" } }));
+        let (ask_id, ask) = ask_made_by(&mut desktop, &mut told, "tell").await;
         assert_eq!(ask["threadId"], ASKING_THREAD);
         assert_eq!(ask["words"], "Start slice 7");
         assert_eq!(ask["userMessage"]["words"], "Go", "the user's own newest message rides along: {ask}");
@@ -6511,8 +6523,8 @@ mod tests {
         assert!(reply["result"]["content"][0]["text"].as_str().unwrap().starts_with("Delivered to Watcher"), "{reply}");
 
         let head = "0123456789abcdef0123456789abcdef01234567";
-        let ready = call(json!({ "name": "ready_to_merge", "arguments": { "pullRequest": "https://github.com/o/r/pull/12", "head": head } }));
-        let (ask_id, ask) = next_tell_ask(&mut desktop).await;
+        let mut ready = call(json!({ "name": "ready_to_merge", "arguments": { "pullRequest": "https://github.com/o/r/pull/12", "head": head } }));
+        let (ask_id, ask) = ask_made_by(&mut desktop, &mut ready, "READY TO MERGE").await;
         assert_eq!(ask, json!({ "threadId": ASKING_THREAD, "ready": { "pullRequest": "https://github.com/o/r/pull/12", "head": head } }));
         let refusal = json!({ "status": "refused", "reason": "no-watcher" });
         let taken = host.ask(&mut desktop, json!({ "v": 1, "id": "a-4", "op": "watcher-tell-answer", "askId": ask_id, "answer": refusal })).await;
