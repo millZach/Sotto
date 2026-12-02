@@ -2438,15 +2438,16 @@ mod tests {
                 eventually(|| !replies(&data).is_empty(), "Sotto's own tool was not answered").await;
                 assert_eq!(replies(&data), [json!({ "outcome": { "outcome": "selected", "optionId": "yes" } })]);
                 assert_eq!(cards(), 0);
-                let mut expected = 0;
-                for (id, tool, options) in [
+                for (shown, (id, tool, options)) in [
                     ("other-tool", "sotto_watcher__make_3d_model", None),
                     ("other-server", "sotto_browser__tell_watcher", None),
                     ("no-allow", "sotto_watcher__ready_to_merge", Some(json!([{ "optionId": "always", "name": "Always", "kind": "allow_always" }, { "optionId": "no", "name": "Deny", "kind": "reject_once" }]))),
-                ] {
+                ]
+                .into_iter()
+                .enumerate()
+                {
                     ask(id, tool, options);
-                    expected += 1;
-                    eventually(|| cards() == expected, id).await;
+                    eventually(|| cards() == shown + 1, id).await;
                 }
                 assert_eq!(replies(&data).len(), 1, "nothing else was answered for the user");
             } else {
