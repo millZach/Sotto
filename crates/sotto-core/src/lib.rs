@@ -54,6 +54,7 @@ pub mod thread_drafts;
 pub mod thread_media;
 pub mod thread_snoozes;
 pub mod thread_starts;
+pub mod thread_tools;
 #[cfg(test)]
 pub(crate) mod store_trip;
 pub mod watcher;

@@ -145,6 +145,10 @@ pub trait ProviderAdapter: Send + Sync {
     fn client_update(&self) -> Option<ClientUpdateRow> {
         None
     }
+    /// The host's thread tool servers, given once before any thread starts. An adapter whose client can reach a
+    /// loopback MCP server hands each thread it starts or resumes the servers that answer for it, as Node's adapters
+    /// take `scopedThreadServers`; side calls and probes get none.
+    fn use_thread_tools(&self, _tools: crate::thread_tools::ThreadTools) {}
 
     fn connect(&self, events: mpsc::UnboundedSender<ProviderEvent>) -> BoxFuture<'_, Result<(), String>>;
     fn disconnect(&self) -> BoxFuture<'_, Result<(), String>>;
