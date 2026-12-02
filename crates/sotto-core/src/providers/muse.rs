@@ -59,6 +59,8 @@ const MUSE_SEND_MODE_UNSAVED: &str = "Sotto could not save this thread’s permi
 const MUSE_MODE_UNSAVED: &str = "Sotto could not save this thread’s permission mode, so it was not changed. Check that the disk has room, then choose it again.";
 /// What a live change of permission mode says when Muse never answered it.
 const MUSE_MODE_UNKNOWN: &str = "Muse did not say whether it took that permission mode, so this thread stays in the one it shows. Sotto asks Muse for that one before your next message goes.";
+/// What a settings change says while a turn is running that the coordinator does not know of, as Node's words are.
+const MUSE_BUSY: &str = "Wait for this Muse thread to finish and answer its pending requests before changing its settings.";
 /// What an answer to a request says when the request has moved on, as Node's words are.
 const MUSE_REQUEST_CHANGED: &str = "This request changed. Review it and answer again.";
 const MUSE_REQUEST_OVER: &str = "That Muse request is no longer pending.";
@@ -2450,6 +2452,10 @@ impl ProviderAdapter for MuseAdapter {
                     }
                     return Ok(());
                 };
+                // As Node refuses it. The coordinator does too, but hears nothing of a turn that a resume found running.
+                if proc.running(&thread_id) {
+                    return Err(MUSE_BUSY.into());
+                }
                 if let Some(mode) = mode {
                     self.set_mode(proc, &thread_id, &rec.muse_session_id, mode).await.map_err(|rejection| rejection.map_or(MUSE_MODE_UNSAVED.into(), |rejection| rejection.said(MUSE_MODE_UNKNOWN)))?;
                 }
@@ -4536,6 +4542,7 @@ mod tests {
         for live in [false, true] {
             let (dir, adapter) = fake(json!({}));
             adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+            turn_over(dir.path(), &adapter).await;
             if !live {
                 adapter.disconnect().await.unwrap();
             }
@@ -4656,12 +4663,12 @@ mod tests {
         for pending in [None, Some(json!("full-access"))] {
             let (dir, adapter) = fake(json!({ "ceiling": true }));
             adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+            turn_over(dir.path(), &adapter).await;
             adapter.shared.records.lock().unwrap().get_mut("t").unwrap().want_mode(pending, Some(json!(false)));
             let record = || serde_json::to_value(&adapter.shared.records.lock().unwrap()["t"]).unwrap();
             let before = record();
             assert_eq!(adapter.configure_thread("t".into(), None, Some("auto".into()), None).await.unwrap_err(), "Refused by the fixture ceiling");
             assert_eq!(record(), before);
-            turn_over(dir.path(), &adapter).await;
             adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
             assert_eq!(asked(dir.path()), ["turn", "onRequest", "promptUnmatched", "turn"]);
             let _ = adapter.disconnect().await;
@@ -5251,8 +5258,40 @@ mod tests {
         }
     }
 
+    /// No setting is changed under a turn the host knows is running, as one it found when it opened the session, and the thread's record
+    /// stays as it was. A turn left from the host before is not one, so it holds nothing back.
+    #[tokio::test]
+    async fn no_setting_is_changed_under_a_turn_the_host_knows_of() {
+        for running in [true, false] {
+            let (dir, adapter) = fake(json!({}));
+            adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+            adapter.disconnect().await.unwrap();
+            assert!(adapter.shared.active_turns.lock().unwrap().contains_key("t"), "left there (#2968)");
+            let session = adapter.shared.session_of("t").unwrap();
+            let found = json!({ "session": { "sessionId": session, "activeTurnId": "turn-2" }, "history": { "mode": "none" } });
+            let (method, result) = if running { ("session/resume", found) } else { ("session/setApprovalMode", json!({})) };
+            script(dir.path(), json!({ "approvalMode": null, "answers": { method: format!(r#"{{ "jsonrpc": "2.0", "id": $id, "result": {result} }}"#) } }));
+            assert_eq!(adapter.send_message(send("t", "m-2", dir.path())).await.unwrap_err(), if running { MUSE_TURN_MODE_UNKNOWN } else { MUSE_MODE_NOT_SET });
+            script(dir.path(), json!({}));
+            let record = || serde_json::to_value(&adapter.shared.records.lock().unwrap()["t"]).unwrap();
+            let (before, sets) = (record(), asked(dir.path()));
+            let mode = || adapter.configure_thread("t".into(), None, Some("full-access".into()), None);
+            let model = || adapter.configure_thread("t".into(), Some("another-model".into()), None, None);
+            if running {
+                assert_eq!((mode().await.unwrap_err().as_str(), model().await.unwrap_err().as_str()), (MUSE_BUSY, MUSE_BUSY));
+                assert_eq!((record(), asked(dir.path())), (before, sets.clone()));
+                say(dir.path(), &adapter, "t", "turn/completed", json!({ "sessionId": session, "turnId": "turn-2", "terminal": "completed" })).await;
+            }
+            mode().await.unwrap();
+            model().await.unwrap();
+            assert_eq!(asked(dir.path())[sets.len()..], ["allowAll", "model"]);
+            let _ = adapter.disconnect().await;
+        }
+    }
+
     /// No mode is set between a send's own and Muse's answer to its message, by a settings change or by another send, so its turn
-    /// starts and is known of in the mode it carries. A second send that carries another mode then finds that turn and stops.
+    /// starts and is known of in the mode it carries. The change, or a second send that carries another mode, then finds that turn and
+    /// stops.
     #[tokio::test]
     async fn no_other_mode_is_set_as_a_send_goes() {
         let full = |message: &str, dir: &Path| SendMessageRequest { runtime_mode: Some("full-access".into()), ..send("t", message, dir) };
@@ -5269,15 +5308,14 @@ mod tests {
                     act(dir.path(), &adapter, "t", json!({ "type": "release-set-model" })).await;
                 };
                 if other == "change" {
-                    tokio::join!(adapter.configure_thread("t".into(), None, Some("full-access".into()), None), released).0.unwrap();
+                    assert_eq!(tokio::join!(adapter.configure_thread("t".into(), None, Some("full-access".into()), None), released).0.unwrap_err(), MUSE_BUSY);
                 } else {
                     let next = SendMessageRequest { model_id: Some("another-model".into()), ..full("m-3", dir.path()) };
                     assert_eq!(tokio::join!(adapter.send_message(next), released).0.unwrap_err(), MUSE_TURN_MODE_UNKNOWN);
                 }
             };
             tokio::join!(going, during).0.unwrap();
-            let before = ["turn", "model", "turn"];
-            assert_eq!(asked(dir.path()), if other == "change" { [&before[..], &["allowAll"]].concat() } else { before.to_vec() }, "{other}");
+            assert_eq!(asked(dir.path()), ["turn", "model", "turn"], "{other}");
             let _ = adapter.disconnect().await;
         }
     }
@@ -5320,6 +5358,7 @@ mod tests {
             let (dir, adapter) = fake(json!({}));
             adapter.send_message(SendMessageRequest { runtime_mode: Some(mode.into()), ..send("t", "m-1", dir.path()) }).await.unwrap();
             assert_eq!(frames(dir.path(), "session/start")[0]["params"]["approvalMode"], asked);
+            turn_over(dir.path(), &adapter).await;
             for other in ["full-access", "approval-required", mode] {
                 adapter.configure_thread("t".into(), None, Some(other.into()), None).await.unwrap();
             }
