@@ -26,6 +26,8 @@ use crate::workspace::{
 };
 
 pub const MUSE_THREADS_FILE: &str = "muse-threads.json";
+/// What a turn says when its host exits under it, as Node's `THREAD_PROCESS_LOST`.
+const THREAD_PROCESS_LOST: &str = "Muse stopped before this reply finished, so it may be cut short. Send a message to carry on.";
 
 #[derive(Debug, Clone)]
 pub struct MuseAdapterConfig {
@@ -187,15 +189,18 @@ struct MspProcess {
     session_mcp: AtomicBool,
     tools: Arc<MspSessionTools>,
     /// Set once this host is stopped or has exited, so it is no longer its thread's. A thread's next host is only ever
-    /// started after its last one was stopped, so a host that has not gone is still its thread's.
+    /// started after its last one has gone, so a host that has not gone is still its thread's.
     gone: Arc<AtomicBool>,
 }
 
 impl MspProcess {
+    /// Starts a host. `owner` is the thread a thread host is for, so its exit can end that thread's turn; a probe or a
+    /// side call has none.
     fn spawn(
         config: &MuseAdapterConfig,
         shared: Arc<MuseSharedState>,
         ephemeral: bool,
+        owner: Option<String>,
     ) -> Result<Arc<Self>, String> {
         let mut args = config.args.clone();
         if ephemeral {
@@ -317,6 +322,13 @@ impl MspProcess {
                         }
                     }
                     reader_shared.handle_notification(method, params);
+                }
+            }
+            // A host that exited by itself, rather than one Sotto stopped, takes its thread's turn and cards with it. That
+            // happens before it is marked gone, so a send that finds it gone and starts the next host finds them cleared.
+            if !reader_gone.load(Ordering::SeqCst) {
+                if let Some(thread_id) = &owner {
+                    reader_shared.host_lost(thread_id);
                 }
             }
             // Marked before the waiting requests hear it, so none of them takes this host for its thread's.
@@ -474,6 +486,36 @@ impl MuseSharedState {
         let requirement_id = params.get("currentRequirementId").cloned()?;
         tools.admitted.lock().unwrap().insert(approval_id.to_string());
         Some(MuseAdmission { session_id: session_id.to_string(), approval_id: approval_id.to_string(), requirement_id, choice_id })
+    }
+
+    /// Node's `processLost`: a thread's host exited by itself, so its cards go, and its running turn ends as failed and
+    /// says why. The thread's next send starts a new host.
+    fn host_lost(&self, thread_id: &str) {
+        let mut cards = Vec::new();
+        self.pending_requests.lock().unwrap().retain(|request_id, pending| {
+            let (PendingMuseRequest::Approval { sotto_thread_id, .. } | PendingMuseRequest::UserInput { sotto_thread_id, .. }) = pending;
+            let theirs = sotto_thread_id == thread_id;
+            if theirs {
+                cards.push(request_id.clone());
+            }
+            !theirs
+        });
+        for request_id in cards {
+            self.emit(ProviderEvent::RequestCleared { thread_id: thread_id.to_string(), request_id });
+        }
+        let Some(turn_id) = self.active_turns.lock().unwrap().remove(thread_id) else {
+            return;
+        };
+        if let Some(mut activity) = self.turn_activities.lock().unwrap().remove(thread_id) {
+            if let Some(obj) = activity.as_object_mut() {
+                obj.insert("status".into(), json!("failed"));
+                obj.insert("title".into(), json!("Turn failed"));
+                obj.insert("completedAt".into(), Value::String(now_iso()));
+                obj.insert("error".into(), json!(THREAD_PROCESS_LOST));
+            }
+            self.emit(ProviderEvent::ActivityUpserted { thread_id: thread_id.to_string(), activity });
+        }
+        self.emit(ProviderEvent::TurnCompleted { thread_id: thread_id.to_string(), turn_id, status: "failed".into() });
     }
 
     fn handle_notification(&self, method: &str, params: Value) {
@@ -977,16 +1019,23 @@ impl MuseAdapter {
         }
     }
 
+    /// The thread's host, started if it has none or its last one has gone, as Node's `threadProcess` starts one after
+    /// `processLost` let the last one go.
     async fn ensure_thread_process(&self, thread_id: &str) -> Result<Arc<MspProcess>, String> {
         let mut map = self.thread_procs.lock().await;
-        if let Some(existing) = map.get(thread_id) {
+        if let Some(existing) = map.get(thread_id).filter(|existing| !existing.gone.load(Ordering::SeqCst)) {
             return Ok(Arc::clone(existing));
         }
-        let proc = MspProcess::spawn(&self.config, Arc::clone(&self.shared), false)?;
+        let proc = MspProcess::spawn(&self.config, Arc::clone(&self.shared), false, Some(thread_id.to_string()))?;
         let init = proc.initialize(self.config.request_timeout_ms).await?;
         proc.session_mcp.store(grants_session_mcp(&init), Ordering::SeqCst);
         map.insert(thread_id.to_string(), Arc::clone(&proc));
         Ok(proc)
+    }
+
+    /// The thread's host if it has one that has not gone. A host that exited answers nothing, so it counts as none.
+    async fn live_thread_process(&self, thread_id: &str) -> Option<Arc<MspProcess>> {
+        self.thread_procs.lock().await.get(thread_id).filter(|proc| !proc.gone.load(Ordering::SeqCst)).cloned()
     }
 
     /// Node's `sessionTools`: what the next `session/start` or `session/resume` on this host carries. Sotto's servers for
@@ -1073,7 +1122,7 @@ impl ProviderAdapter for MuseAdapter {
                 });
                 err
             };
-            let probe = MspProcess::spawn(&self.config, Arc::clone(&self.shared), true)
+            let probe = MspProcess::spawn(&self.config, Arc::clone(&self.shared), true, None)
                 .map_err(record_err)?;
             let init = probe.initialize(self.config.request_timeout_ms).await;
             let init = match init {
@@ -1400,10 +1449,7 @@ impl ProviderAdapter for MuseAdapter {
                 PendingMuseRequest::Approval { sotto_thread_id, .. }
                 | PendingMuseRequest::UserInput { sotto_thread_id, .. } => sotto_thread_id.clone(),
             };
-            let proc = {
-                let map = self.thread_procs.lock().await;
-                map.get(&sotto_tid).cloned()
-            }
+            let proc = self.live_thread_process(&sotto_tid).await
             .ok_or_else(|| "Muse process is not running.".to_string())?;
 
             match pending {
@@ -1473,10 +1519,7 @@ impl ProviderAdapter for MuseAdapter {
                 .get(&thread_id)
                 .map(|r| r.muse_session_id.clone())
                 .ok_or_else(|| "Muse has no active session for this thread.".to_string())?;
-            let proc = {
-                let map = self.thread_procs.lock().await;
-                map.get(&thread_id).cloned()
-            }
+            let proc = self.live_thread_process(&thread_id).await
             .ok_or_else(|| "Muse thread process is not running.".to_string())?;
             proc.call(
                 "turn/interrupt",
@@ -1498,10 +1541,7 @@ impl ProviderAdapter for MuseAdapter {
                 .get(&thread_id)
                 .map(|r| r.muse_session_id.clone())
                 .ok_or_else(|| "Muse has no active session for this thread.".to_string())?;
-            let proc = {
-                let map = self.thread_procs.lock().await;
-                map.get(&thread_id).cloned()
-            }
+            let proc = self.live_thread_process(&thread_id).await
             .ok_or_else(|| "Muse thread process is not running.".to_string())?;
             proc.call(
                 "session/compact",
@@ -1528,10 +1568,7 @@ impl ProviderAdapter for MuseAdapter {
                 .unwrap()
                 .get(&thread_id)
                 .cloned();
-            let proc = {
-                let map = self.thread_procs.lock().await;
-                map.get(&thread_id).cloned()
-            };
+            let proc = self.live_thread_process(&thread_id).await;
             if let (Some(proc), Some(rec)) = (proc, rec) {
                 if let Some(m) = model_id {
                     let raw = parse_public_provider_entity_id(&m)
@@ -1682,6 +1719,24 @@ mod tests {
                 Ok(Some(ProviderEvent::RequestOpened { request, .. })) => return Some(request),
                 Ok(Some(_)) => continue,
                 _ => return None,
+            }
+        }
+    }
+
+    /// Every event the adapter sends until one `done` accepts, that one last; empty if none comes in time.
+    async fn events_until(events: &mut mpsc::UnboundedReceiver<ProviderEvent>, done: impl Fn(&ProviderEvent) -> bool) -> Vec<ProviderEvent> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut seen = Vec::new();
+        loop {
+            match tokio::time::timeout_at(deadline, events.recv()).await {
+                Ok(Some(event)) => {
+                    let last = done(&event);
+                    seen.push(event);
+                    if last {
+                        return seen;
+                    }
+                }
+                _ => return Vec::new(),
             }
         }
     }
@@ -1926,6 +1981,37 @@ mod tests {
         while let Ok(event) = events.try_recv() {
             assert!(!matches!(event, ProviderEvent::RequestOpened { .. }), "no card for a host that is gone");
         }
+        let _ = adapter.disconnect().await;
+    }
+
+    /// A host that exits ends its thread's running turn as failed and takes its cards with it, as Node's `processLost`
+    /// does, and the thread's next send starts a new host, which gives the session its servers again.
+    #[tokio::test]
+    async fn a_host_that_exits_is_replaced_on_the_next_send() {
+        let (dir, adapter) = fake(json!({}));
+        let (tx, mut events) = mpsc::unbounded_channel();
+        *adapter.shared.events_tx.lock().unwrap() = Some(tx);
+        adapter.use_thread_tools(one_thread("t"));
+        let running = adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+        act(dir.path(), &adapter, "t", json!({ "type": "permission", "text": "rm -rf build" })).await;
+        let card = next_card(&mut events).await.unwrap();
+        act(dir.path(), &adapter, "t", json!({ "type": "exit" })).await;
+        let seen = events_until(&mut events, |event| matches!(event, ProviderEvent::TurnCompleted { .. })).await;
+        assert!(seen.iter().any(|event| matches!(event, ProviderEvent::RequestCleared { request_id, .. } if request_id == card["id"].as_str().unwrap())), "its card went with it: {seen:?}");
+        assert!(
+            seen.iter().any(|event| matches!(event, ProviderEvent::ActivityUpserted { activity, .. } if activity["status"] == "failed" && activity["error"] == THREAD_PROCESS_LOST)),
+            "its turn says what happened: {seen:?}"
+        );
+        match seen.last() {
+            Some(ProviderEvent::TurnCompleted { turn_id, status, .. }) => assert_eq!((turn_id.as_str(), status.as_str()), (running.turn_id.as_str(), "failed")),
+            other => panic!("the running turn ended: {other:?}"),
+        }
+        adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
+        assert_eq!(frames(dir.path(), "initialize").len(), 2, "a new host");
+        let resumes = frames(dir.path(), "session/resume");
+        assert_eq!(resumes.len(), 1);
+        assert!(servers(&resumes[0]).is_some(), "the new host gives the session its servers again");
+        assert_eq!(frames(dir.path(), "turn/start").len(), 2);
         let _ = adapter.disconnect().await;
     }
 
