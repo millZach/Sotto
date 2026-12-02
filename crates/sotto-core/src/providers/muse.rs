@@ -1,10 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -18,6 +19,7 @@ use crate::provider::{
     SendMessageRequest,
 };
 use crate::stores::StoredMessage;
+use crate::thread_tools::{ScopedServer, ThreadTools, TOOL_WAIT_HEADER};
 use crate::workspace::{
     now_iso, parse_public_provider_entity_id, public_provider_entity_id,
     AgentCapabilities, AgentModel, AgentProviderStatus, ClientUpdateRow,
@@ -108,13 +110,82 @@ enum PendingMuseRequest {
     },
 }
 
-type PendingMspMap = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, String>>>>>;
+/// Muse's refusal of a request: its words, and the kind its error's `data` names when it names one, as Node's
+/// `MuseRejected` keeps it. A request that went unanswered has no kind.
+#[derive(Debug)]
+struct MspRejection {
+    message: String,
+    kind: Option<String>,
+}
+
+impl MspRejection {
+    fn plain(message: impl Into<String>) -> Self {
+        Self { message: message.into(), kind: None }
+    }
+}
+
+type PendingMspMap = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, MspRejection>>>>>;
+
+/// How requests reach one host, shared by its process and its frame reader, so the reader can answer Muse's prompt for
+/// one of Sotto's own tools without waiting on itself.
+#[derive(Clone)]
+struct MspWriter {
+    stdin_tx: mpsc::UnboundedSender<String>,
+    pending: PendingMspMap,
+    next_id: Arc<AtomicI64>,
+}
+
+impl MspWriter {
+    async fn request(&self, method: &str, params: Value, timeout_ms: u64) -> Result<Value, MspRejection> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(id, tx);
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        let encoded = serde_json::to_string(&payload).map_err(|e| MspRejection::plain(e.to_string()))?;
+        if self.stdin_tx.send(encoded).is_err() {
+            self.pending.lock().unwrap().remove(&id);
+            return Err(MspRejection::plain("Muse process is not running."));
+        }
+        match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(MspRejection::plain("Muse closed before answering.")),
+            Err(_) => {
+                self.pending.lock().unwrap().remove(&id);
+                Err(MspRejection::plain(format!("timeout:{method}")))
+            }
+        }
+    }
+}
+
+/// Sotto's own tools in one host's session, shared with its frame reader (Node's `entry.tools` and `entry.admitted`).
+#[derive(Default)]
+struct MspSessionTools {
+    /// Set once this host has built the thread's session runtime, by a start or the first resume that went through, with
+    /// the names Muse gives Sotto's tools in it: empty when it was built with none. A host gives its servers only once.
+    built: Mutex<Option<HashSet<String>>>,
+    /// The approvals Sotto answered with Muse's one-time allow and has not seen resolved.
+    admitted: Mutex<HashSet<String>>,
+}
+
+/// Muse's prompt for one of a session's own Sotto tools, and the one-time allow Sotto answers it with.
+struct MuseAdmission {
+    session_id: String,
+    approval_id: String,
+    requirement_id: Value,
+    choice_id: String,
+}
 
 struct MspProcess {
-    stdin_tx: mpsc::UnboundedSender<String>,
-    pending_outbound: PendingMspMap,
-    next_id: AtomicI64,
+    writer: MspWriter,
     child: Mutex<Option<Child>>,
+    /// Whether this host granted `sessionMcp` at `initialize`, so its sessions may be given Sotto's tool servers.
+    session_mcp: AtomicBool,
+    tools: Arc<MspSessionTools>,
 }
 
 impl MspProcess {
@@ -183,9 +254,17 @@ impl MspProcess {
             }
         });
 
-        let pending_outbound: PendingMspMap = Arc::new(Mutex::new(HashMap::new()));
-        let reader_pending = Arc::clone(&pending_outbound);
+        let writer = MspWriter {
+            stdin_tx,
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            next_id: Arc::new(AtomicI64::new(1)),
+        };
+        let tools = Arc::new(MspSessionTools::default());
+        let reader_pending = Arc::clone(&writer.pending);
         let reader_shared = Arc::clone(&shared);
+        let reader_writer = writer.clone();
+        let reader_tools = Arc::clone(&tools);
+        let timeout_ms = config.request_timeout_ms;
 
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
@@ -204,12 +283,13 @@ impl MspProcess {
                     if let Some(id_num) = val.get("id").and_then(Value::as_i64) {
                         if let Some(tx) = reader_pending.lock().unwrap().remove(&id_num) {
                             if let Some(err) = val.get("error") {
-                                let msg = err
+                                let message = err
                                     .get("message")
                                     .and_then(Value::as_str)
                                     .unwrap_or("Muse rejected the request.")
                                     .to_string();
-                                let _ = tx.send(Err(msg));
+                                let kind = err.get("data").and_then(|data| data.get("kind")).and_then(Value::as_str).map(str::to_string);
+                                let _ = tx.send(Err(MspRejection { message, kind }));
                             } else {
                                 let _ = tx.send(Ok(val.get("result").cloned().unwrap_or(Value::Null)));
                             }
@@ -218,46 +298,37 @@ impl MspProcess {
                 } else if has_method {
                     let method = val["method"].as_str().unwrap_or("");
                     let params = val.get("params").cloned().unwrap_or(Value::Null);
+                    if method == "approval/requested" {
+                        if let Some(admission) = reader_shared.tool_admission(&params, &reader_tools) {
+                            tokio::spawn(admit(admission, reader_writer.clone(), Arc::clone(&reader_shared), Arc::clone(&reader_tools), params, timeout_ms));
+                            continue;
+                        }
+                    } else if method == "approval/resolved" {
+                        // An approval Sotto admitted was never shown, so there is no card to clear.
+                        let approval_id = params.get("approvalId").and_then(Value::as_str).unwrap_or("");
+                        if reader_tools.admitted.lock().unwrap().remove(approval_id) {
+                            continue;
+                        }
+                    }
                     reader_shared.handle_notification(method, params);
                 }
             }
             let drained: Vec<_> = reader_pending.lock().unwrap().drain().collect();
             for (_, tx) in drained {
-                let _ = tx.send(Err("Muse exited before answering.".into()));
+                let _ = tx.send(Err(MspRejection::plain("Muse exited before answering.")));
             }
         });
 
         Ok(Arc::new(Self {
-            stdin_tx,
-            pending_outbound,
-            next_id: AtomicI64::new(1),
+            writer,
             child: Mutex::new(Some(child)),
+            session_mcp: AtomicBool::new(false),
+            tools,
         }))
     }
 
     async fn call(&self, method: &str, params: Value, timeout_ms: u64) -> Result<Value, String> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        self.pending_outbound.lock().unwrap().insert(id, tx);
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        });
-        let encoded = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
-        if self.stdin_tx.send(encoded).is_err() {
-            self.pending_outbound.lock().unwrap().remove(&id);
-            return Err("Muse process is not running.".into());
-        }
-        match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err("Muse closed before answering.".into()),
-            Err(_) => {
-                self.pending_outbound.lock().unwrap().remove(&id);
-                Err(format!("timeout:{method}"))
-            }
-        }
+        self.writer.request(method, params, timeout_ms).await.map_err(|rejection| rejection.message)
     }
 
     fn notify(&self, method: &str, params: Value) -> Result<(), String> {
@@ -267,7 +338,8 @@ impl MspProcess {
             "params": params,
         });
         let encoded = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
-        self.stdin_tx
+        self.writer
+            .stdin_tx
             .send(encoded)
             .map_err(|_| "Muse process is not running.".to_string())
     }
@@ -281,8 +353,9 @@ impl MspProcess {
                         "name": "sotto",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
+                    // A client that does not know the capability leaves it out of its grant, so asking costs nothing.
                     "capabilities": {
-                        "requestedCapabilities": [],
+                        "requestedCapabilities": [SESSION_MCP],
                         "experimentalApi": false,
                     }
                 }),
@@ -361,6 +434,29 @@ impl MuseSharedState {
 
     fn resolve_sotto(&self, native_sid: &str) -> Option<String> {
         self.native_to_sotto.lock().unwrap().get(native_sid).cloned()
+    }
+
+    /// Node's `admit` for a session's own Sotto tools: Muse's prompt before a call to one of them is answered with Muse's
+    /// own one-time allow, once the host built the session with them, never for a personal chat, and never for a prompt
+    /// already shown, which is the user's. Every other prompt stays the user's card.
+    fn tool_admission(&self, params: &Value, tools: &MspSessionTools) -> Option<MuseAdmission> {
+        let session_id = params.get("sessionId").and_then(Value::as_str)?;
+        let sotto_tid = self.resolve_sotto(session_id)?;
+        if self.records.lock().unwrap().get(&sotto_tid).is_some_and(|record| is_personal(&record.extra)) {
+            return None;
+        }
+        let approval_id = params.get("approvalId").and_then(Value::as_str).filter(|id| !id.is_empty())?;
+        if self.pending_requests.lock().unwrap().contains_key(&muse_id("approval", approval_id)) {
+            return None;
+        }
+        let choice_id = {
+            let built = tools.built.lock().unwrap();
+            let own = built.as_ref().filter(|own| !own.is_empty())?;
+            muse_tool_admission(params, own)?
+        };
+        let requirement_id = params.get("currentRequirementId").cloned()?;
+        tools.admitted.lock().unwrap().insert(approval_id.to_string());
+        Some(MuseAdmission { session_id: session_id.to_string(), approval_id: approval_id.to_string(), requirement_id, choice_id })
     }
 
     fn handle_notification(&self, method: &str, params: Value) {
@@ -683,10 +779,148 @@ impl MuseSharedState {
     }
 }
 
+/// Answers an admitted prompt, as Node's `admit` does, beside whatever the reader reads next. When Muse refuses the answer
+/// the prompt is the user's after all, unless Muse says it was already resolved or it was resolved meanwhile. An answer
+/// whose acknowledgement does not read as one counts as refused.
+async fn admit(
+    admission: MuseAdmission,
+    writer: MspWriter,
+    shared: Arc<MuseSharedState>,
+    tools: Arc<MspSessionTools>,
+    params: Value,
+    timeout_ms: u64,
+) {
+    let decided = writer
+        .request(
+            "approval/decide",
+            json!({
+                "commandId": Uuid::new_v4().to_string(),
+                "sessionId": admission.session_id,
+                "approvalId": admission.approval_id,
+                "choiceId": admission.choice_id,
+                "requirementId": admission.requirement_id,
+            }),
+            timeout_ms,
+        )
+        .await;
+    match decided {
+        Ok(ack) if is_approval_decided(&ack) => return,
+        Err(rejection) if rejection.kind.as_deref() == Some("approvalAlreadyResolved") => return,
+        _ => {}
+    }
+    if tools.admitted.lock().unwrap().remove(&admission.approval_id) {
+        shared.handle_notification("approval/requested", params);
+    }
+}
+
+/// Node's `museApprovalDecidedSchema`: an acknowledgement naming the approval and command, its status and whether it ended.
+fn is_approval_decided(ack: &Value) -> bool {
+    let named = |key: &str| ack.get(key).and_then(Value::as_str).is_some_and(|value| !value.is_empty());
+    named("approvalId") && named("commandId") && named("status") && ack.get("terminal").is_some_and(Value::is_boolean)
+}
+
+/// The capability a host grants before it takes tool servers on `session/start` and `session/resume` (ADR-0079).
+const SESSION_MCP: &str = "sessionMcp";
+/// How long Muse waits for one tool call, in seconds: Muse has no setting for it, so each of Sotto's servers is told
+/// instead (ADR-0079), as Node's `MUSE_TOOL_WAIT_SECONDS`.
+const MUSE_TOOL_WAIT_SECONDS: u64 = 300;
+
+/// Whether a host's `initialize` answer granted `sessionMcp`.
+fn grants_session_mcp(init: &Value) -> bool {
+    init.get("grantedCapabilities")
+        .and_then(Value::as_array)
+        .is_some_and(|granted| granted.iter().any(|capability| capability.as_str() == Some(SESSION_MCP)))
+}
+
+fn is_personal(extra: &Map<String, Value>) -> bool {
+    extra.get("kind").and_then(Value::as_str) == Some("personal")
+}
+
+/// Node's `museToolName`: the name Muse gives a session tool server's tool, `mcp__<server>__<tool>`, every character but
+/// a letter or digit made `_`.
+fn muse_tool_name(server: &str, tool: &str) -> String {
+    let plain = |name: &str| name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect::<String>();
+    format!("mcp__{}__{}", plain(server), plain(tool))
+}
+
+/// Node's `museServerSuffix`: a fresh suffix for one thread's servers, 40 random bits as ten hex digits.
+fn muse_server_suffix() -> String {
+    let mut bytes = [0u8; 5];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    crate::providers::hex_encode(&bytes)
+}
+
+/// Node's `museSessionServerName`: one of Sotto's servers in a Muse session goes by its own name and the thread's suffix,
+/// so no server configured beforehand can show its tool names (ADR-0079). Refused unless it is letters and digits joined
+/// by single underscores, so Muse shows it unchanged and each of Sotto's tool names belongs to exactly one server.
+fn muse_session_server_name(server: &str, suffix: &str) -> Result<String, String> {
+    let name = format!("{server}_{suffix}");
+    if name.split('_').all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric())) {
+        Ok(name)
+    } else {
+        Err("A Sotto tool server name must be letters and digits joined by single underscores.".into())
+    }
+}
+
+/// What the next `session/start` or `session/resume` on a host carries: the `config` with Sotto's servers, when there are
+/// any to give, and the names Muse will give their tools.
+#[derive(Debug, Default)]
+struct MuseSessionTools {
+    config: Option<Value>,
+    names: HashSet<String>,
+}
+
+/// A thread's servers in MSP's form, as Node's `sessionTools` writes them: each by its suffixed name, loopback streamable
+/// HTTP with its bearer token, required for the session to run, and told how long Muse waits for one call.
+fn muse_session_tools(scoped: &[ScopedServer], suffix: &str, wait_seconds: u64) -> Result<MuseSessionTools, String> {
+    if scoped.is_empty() {
+        return Ok(MuseSessionTools::default());
+    }
+    let mut servers = Map::new();
+    let mut names = HashSet::new();
+    for entry in scoped {
+        let name = muse_session_server_name(&entry.server.name, suffix)?;
+        let mut headers = entry.server.headers_object();
+        headers.insert(TOOL_WAIT_HEADER.into(), Value::String(wait_seconds.to_string()));
+        servers.insert(
+            name.clone(),
+            json!({ "transport": "streamableHttp", "url": entry.server.url, "mode": "required", "headers": headers }),
+        );
+        names.extend(entry.tool_names.iter().map(|tool| muse_tool_name(&name, tool)));
+    }
+    Ok(MuseSessionTools { config: Some(json!({ "mcpServers": servers })), names })
+}
+
+/// Node's `museToolAdmission`: Muse's prompt before a call to one of this session's own Sotto tools gets Muse's own
+/// one-time allow (ADR-0079, as Grok's does under ADR-0020 and ADR-0035). Only a tool subject whose name is exactly one
+/// the session was given qualifies; any other subject, or a prompt with no one-time allow, is the user's.
+fn muse_tool_admission(approval: &Value, own: &HashSet<String>) -> Option<String> {
+    let subject = approval.get("subject")?;
+    if subject.get("kind").and_then(Value::as_str) != Some("tool") {
+        return None;
+    }
+    if !subject.get("toolName").and_then(Value::as_str).is_some_and(|tool| own.contains(tool)) {
+        return None;
+    }
+    approval
+        .get("availableChoices")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|choice| choice.get("decision").and_then(Value::as_str) == Some("approved") && choice.get("scope").and_then(Value::as_str) == Some("once"))
+        .and_then(|choice| choice.get("choiceId").and_then(Value::as_str))
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+}
+
 pub struct MuseAdapter {
     config: MuseAdapterConfig,
     shared: Arc<MuseSharedState>,
     thread_procs: tokio::sync::Mutex<HashMap<String, Arc<MspProcess>>>,
+    /// The host's scoped tool servers, handed over once before any thread starts.
+    thread_tools: Mutex<ThreadTools>,
+    /// The suffix each thread's servers carry on Muse for this run. It stays the same for the run and is never saved, so a
+    /// new run names them afresh.
+    server_suffixes: Mutex<HashMap<String, String>>,
 }
 
 impl MuseAdapter {
@@ -696,6 +930,8 @@ impl MuseAdapter {
             config,
             shared,
             thread_procs: tokio::sync::Mutex::new(HashMap::new()),
+            thread_tools: Mutex::new(ThreadTools::default()),
+            server_suffixes: Mutex::new(HashMap::new()),
         }
     }
 
@@ -705,13 +941,38 @@ impl MuseAdapter {
             return Ok(Arc::clone(existing));
         }
         let proc = MspProcess::spawn(&self.config, Arc::clone(&self.shared), false)?;
-        proc.initialize(self.config.request_timeout_ms).await?;
+        let init = proc.initialize(self.config.request_timeout_ms).await?;
+        proc.session_mcp.store(grants_session_mcp(&init), Ordering::SeqCst);
         map.insert(thread_id.to_string(), Arc::clone(&proc));
         Ok(proc)
+    }
+
+    /// Node's `sessionTools`: what the next `session/start` or `session/resume` on this host carries. Sotto's servers for
+    /// the thread (each scoped server that answers for it) go the first time the host builds the session's runtime; none
+    /// when the host did not grant `sessionMcp`, for a personal chat or a Climb judge (`record` is the thread's own, where
+    /// it has one), or once the runtime is built. One server that cannot answer fails the launch.
+    async fn session_tools(&self, thread_id: &str, proc: &MspProcess, record: Option<&Map<String, Value>>) -> Result<MuseSessionTools, String> {
+        if let Some(built) = proc.tools.built.lock().unwrap().clone() {
+            return Ok(MuseSessionTools { config: None, names: built });
+        }
+        if !proc.session_mcp.load(Ordering::SeqCst) || record.is_some_and(is_personal) {
+            return Ok(MuseSessionTools::default());
+        }
+        let tools = self.thread_tools.lock().unwrap().clone();
+        let scoped = crate::providers::launch_servers(&tools, thread_id, record).await?;
+        if scoped.is_empty() {
+            return Ok(MuseSessionTools::default());
+        }
+        let suffix = self.server_suffixes.lock().unwrap().entry(thread_id.to_string()).or_insert_with(muse_server_suffix).clone();
+        muse_session_tools(&scoped, &suffix, MUSE_TOOL_WAIT_SECONDS)
     }
 }
 
 impl ProviderAdapter for MuseAdapter {
+    fn use_thread_tools(&self, tools: ThreadTools) {
+        *self.thread_tools.lock().unwrap() = tools;
+    }
+
     /// Lets go of a deleted thread's alias record (ADR-0140 decision 4), as Node's adapter `forgetThread` removes it:
     /// its entry in this provider's `*-threads.json` goes, under the records lock so no save from an earlier copy
     /// writes it back, and so does the adapter's own map to it.
@@ -899,19 +1160,20 @@ impl ProviderAdapter for MuseAdapter {
                 .unwrap()
                 .get(&req.thread_id)
                 .cloned();
+            let tools = self.session_tools(&req.thread_id, &proc, existing.as_ref().map(|record| &record.extra)).await?;
             let muse_sid = match existing {
                 None => {
+                    let mut params = json!({
+                        "commandId": Uuid::new_v4().to_string(),
+                        "workspaceRoot": req.cwd,
+                        "modelId": raw_model,
+                        "approvalMode": muse_approval_mode(req.runtime_mode.as_deref()),
+                    });
+                    if let Some(config) = tools.config {
+                        params["config"] = config;
+                    }
                     let res = proc
-                        .call(
-                            "session/start",
-                            json!({
-                                "commandId": Uuid::new_v4().to_string(),
-                                "workspaceRoot": req.cwd,
-                                "modelId": raw_model,
-                                "approvalMode": muse_approval_mode(req.runtime_mode.as_deref()),
-                            }),
-                            self.config.request_timeout_ms,
-                        )
+                        .call("session/start", params, self.config.request_timeout_ms)
                         .await?;
                     let sid = res
                         .get("session")
@@ -919,6 +1181,7 @@ impl ProviderAdapter for MuseAdapter {
                         .and_then(Value::as_str)
                         .ok_or_else(|| "Muse session/start returned no sessionId.".to_string())?
                         .to_string();
+                    *proc.tools.built.lock().unwrap() = Some(tools.names);
                     // The record carries what Node's schema requires, so Node reads it after a rollback (ADR-0214).
                     // Node confirms the settings again when it next loads the session.
                     let fields = crate::providers::node_record_fields(
@@ -947,16 +1210,17 @@ impl ProviderAdapter for MuseAdapter {
                     sid
                 }
                 Some(rec) => {
-                    let _ = proc
-                        .call(
-                            "session/resume",
-                            json!({
-                                "sessionId": rec.muse_session_id,
-                                "excludeItems": true,
-                            }),
-                            self.config.request_timeout_ms,
-                        )
-                        .await;
+                    let mut params = json!({
+                        "sessionId": rec.muse_session_id,
+                        "excludeItems": true,
+                    });
+                    if let Some(config) = tools.config {
+                        params["config"] = config;
+                    }
+                    // Only a resume that went through built the runtime; after one that did not, the next asks again.
+                    if proc.call("session/resume", params, self.config.request_timeout_ms).await.is_ok() {
+                        *proc.tools.built.lock().unwrap() = Some(tools.names);
+                    }
                     if rec.model_id.as_deref() != Some(raw_model.as_str()) {
                         proc.call(
                             "session/setModel",
@@ -1296,4 +1560,287 @@ fn muse_id(kind: &str, key: &str) -> String {
 
 fn load_muse_records(data_directory: &Path) -> HashMap<String, MuseThreadRecord> {
     crate::providers::load_thread_records(&data_directory.join(MUSE_THREADS_FILE), crate::providers::parse_serde_record)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::thread_tools::test_support::{failing, one_thread};
+    use crate::thread_tools::{McpHeader, ThreadMcpServer};
+
+    const FAKE_MUSE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/fakeMuseAgent.mjs");
+
+    fn send(thread_id: &str, message_id: &str, cwd: &Path) -> SendMessageRequest {
+        SendMessageRequest {
+            thread_id: thread_id.into(),
+            record_seed: crate::provider::ThreadRecordSeed { project_id: "project-1".into(), title: "T".into(), created_at: "2026-12-01T10:00:00.000Z".into() },
+            message_id: message_id.into(),
+            cwd: cwd.to_string_lossy().into_owned(),
+            model_id: None,
+            reasoning_effort: None,
+            runtime_mode: Some("approval-required".into()),
+            text: "Hello".into(),
+            command_id: format!("c-{message_id}"),
+            draft_id: format!("d-{message_id}"),
+            attachments: Vec::new(),
+            owlet_instructions: None,
+        }
+    }
+
+    /// A Muse adapter on the fake, in a fresh folder, with `script` as its `script.json`.
+    fn fake(script: Value) -> (tempfile::TempDir, MuseAdapter) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("script.json"), script.to_string()).unwrap();
+        let adapter = MuseAdapter::new(MuseAdapterConfig::fake(dir.path().to_path_buf(), FAKE_MUSE.into()));
+        (dir, adapter)
+    }
+
+    /// Every frame of `method` the fake's thread hosts were sent, in order.
+    fn frames(root: &Path, method: &str) -> Vec<Value> {
+        std::fs::read_to_string(root.join("requests.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|frame| frame["method"].as_str() == Some(method))
+            .collect()
+    }
+
+    async fn frames_soon(root: &Path, method: &str, count: usize) -> Vec<Value> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let found = frames(root, method);
+            if found.len() >= count || Instant::now() > deadline {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Hands the fake one driver action for the thread's session and waits until its host has taken it.
+    async fn act(root: &Path, adapter: &MuseAdapter, thread_id: &str, mut action: Value) {
+        let session = adapter.shared.records.lock().unwrap()[thread_id].muse_session_id.clone();
+        action["id"] = json!(Uuid::new_v4().to_string());
+        action["sessionId"] = json!(session);
+        let control = root.join("control.json");
+        std::fs::write(&control, action.to_string()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while control.exists() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!control.exists(), "the fake took the action");
+    }
+
+    /// The next card the adapter shows, skipping every other event.
+    async fn next_card(events: &mut mpsc::UnboundedReceiver<ProviderEvent>) -> Option<Value> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match tokio::time::timeout_at(deadline, events.recv()).await {
+                Ok(Some(ProviderEvent::RequestOpened { request, .. })) => return Some(request),
+                Ok(Some(_)) => continue,
+                _ => return None,
+            }
+        }
+    }
+
+    /// The servers a start or resume carried, by name.
+    fn servers(frame: &Value) -> Option<&Map<String, Value>> {
+        frame["params"].get("config").map(|config| config["mcpServers"].as_object().expect("mcpServers"))
+    }
+
+    fn suffixed(name: &str, server: &str) -> bool {
+        name.strip_prefix(server).and_then(|rest| rest.strip_prefix('_')).is_some_and(|suffix| suffix.len() == 10 && suffix.chars().all(|c| c.is_ascii_hexdigit()))
+    }
+
+    #[test]
+    fn a_threads_servers_go_in_msp_form_under_names_only_this_run_knows() {
+        let scoped = [ScopedServer {
+            server: ThreadMcpServer {
+                name: "sotto_watcher".into(),
+                url: "http://127.0.0.1:4100/mcp".into(),
+                headers: vec![McpHeader { name: "Authorization".into(), value: "Bearer t".into() }],
+            },
+            tool_names: vec!["tell_watcher".into(), "ready_to_merge".into()],
+            timeout_ms: Some(360_000),
+        }];
+        let tools = muse_session_tools(&scoped, "0a1b2c3d4e", 300).unwrap();
+        assert_eq!(
+            tools.config,
+            Some(json!({ "mcpServers": { "sotto_watcher_0a1b2c3d4e": {
+                "transport": "streamableHttp",
+                "url": "http://127.0.0.1:4100/mcp",
+                "mode": "required",
+                "headers": { "Authorization": "Bearer t", "Sotto-Tool-Wait": "300" },
+            } } }))
+        );
+        let names: HashSet<String> = ["mcp__sotto_watcher_0a1b2c3d4e__tell_watcher", "mcp__sotto_watcher_0a1b2c3d4e__ready_to_merge"].map(String::from).into();
+        assert_eq!(tools.names, names);
+        assert!(muse_session_tools(&[], "0a1b2c3d4e", 300).unwrap().config.is_none(), "no server, no config");
+        // Muse would show these changed, or as another server's, so they are refused.
+        for server in ["sotto-watcher", "sotto__watcher", "_sotto", "sotto_", "sotto é"] {
+            assert!(muse_session_server_name(server, "0a1b2c3d4e").is_err(), "{server}");
+        }
+        assert_eq!(muse_tool_name("sotto-browser", "browser.open"), "mcp__sotto_browser__browser_open");
+        let suffix = muse_server_suffix();
+        assert!(suffixed(&format!("s_{suffix}"), "s") && suffix != muse_server_suffix());
+        assert!(grants_session_mcp(&json!({ "grantedCapabilities": ["sessionMcp"] })));
+        assert!(!grants_session_mcp(&json!({ "grantedCapabilities": [] })) && !grants_session_mcp(&json!({})));
+    }
+
+    #[test]
+    fn only_a_prompt_for_the_sessions_own_tool_gets_muses_one_time_allow() {
+        let own: HashSet<String> = ["mcp__sotto_watcher_0a1b2c3d4e__tell_watcher".to_string()].into();
+        let offered = json!([
+            { "choiceId": "for-session", "decision": "approvedForSession", "label": "Allow for this session", "scope": "session" },
+            { "choiceId": "allow-1", "decision": "approved", "label": "Allow once", "scope": "once" },
+            { "choiceId": "no", "decision": "denied", "label": "Deny", "scope": "once" },
+        ]);
+        let approval = |kind: &str, tool: &str, choices: &Value| json!({ "subject": { "kind": kind, "toolName": tool }, "availableChoices": choices });
+        let mine = "mcp__sotto_watcher_0a1b2c3d4e__tell_watcher";
+        assert_eq!(muse_tool_admission(&approval("tool", mine, &offered), &own).as_deref(), Some("allow-1"));
+        for tool in ["mcp__sotto_watcher__tell_watcher", "mcp__someone_else__tell_watcher", "mcp__sotto_watcher_0a1b2c3d4e__run_anything"] {
+            assert_eq!(muse_tool_admission(&approval("tool", tool, &offered), &own), None, "{tool}");
+        }
+        assert_eq!(muse_tool_admission(&approval("shell", mine, &offered), &own), None, "only a tool subject");
+        let wider = json!([offered[0], offered[2]]);
+        assert_eq!(muse_tool_admission(&approval("tool", mine, &wider), &own), None, "never a wider allow");
+    }
+
+    /// A thread's first start carries its servers when the host granted `sessionMcp`, and never again on that host; a
+    /// thread no server answers for, and a host that did not grant it, get none.
+    #[tokio::test]
+    async fn a_session_is_given_its_servers_once_where_the_host_takes_them() {
+        for granted in [true, false] {
+            let (dir, adapter) = fake(json!({ "sessionMcp": granted }));
+            adapter.use_thread_tools(one_thread("t"));
+            adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+            adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
+            adapter.send_message(send("other", "m-3", dir.path())).await.unwrap();
+            for init in frames(dir.path(), "initialize") {
+                assert_eq!(init["params"]["capabilities"]["requestedCapabilities"], json!(["sessionMcp"]));
+            }
+            let starts = frames(dir.path(), "session/start");
+            assert_eq!(starts.len(), 2);
+            if granted {
+                let given = servers(&starts[0]).expect("t's start carries its servers");
+                assert_eq!(given.len(), 1);
+                let (name, server) = given.iter().next().unwrap();
+                assert!(suffixed(name, "sotto_watcher"), "{name}");
+                assert_eq!(
+                    server,
+                    &json!({ "transport": "streamableHttp", "url": "http://127.0.0.1:4100/mcp", "mode": "required", "headers": { "Authorization": "Bearer t", "Sotto-Tool-Wait": "300" } })
+                );
+            } else {
+                assert_eq!(servers(&starts[0]), None, "a host that did not grant sessionMcp is given none");
+            }
+            assert_eq!(servers(&starts[1]), None, "no server answers for this thread");
+            let resumes = frames(dir.path(), "session/resume");
+            assert_eq!(resumes.len(), 1);
+            assert_eq!(servers(&resumes[0]), None, "a host gives its servers once");
+            let _ = adapter.disconnect().await;
+        }
+    }
+
+    /// A new host resumes the session with its servers again under the run's names, as Muse keeps none across hosts, until
+    /// a resume goes through; a Climb judge and a personal chat are given none.
+    #[tokio::test]
+    async fn a_new_host_gives_the_servers_again_but_never_to_a_judge_or_a_personal_chat() {
+        let (dir, adapter) = fake(json!({}));
+        adapter.use_thread_tools(one_thread("t"));
+        adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+        let first = servers(&frames(dir.path(), "session/start")[0]).unwrap().clone();
+        adapter.disconnect().await.unwrap();
+        std::fs::write(dir.path().join("script.json"), json!({ "rejectResume": true }).to_string()).unwrap();
+        adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
+        std::fs::write(dir.path().join("script.json"), "{}").unwrap();
+        adapter.send_message(send("t", "m-3", dir.path())).await.unwrap();
+        adapter.send_message(send("t", "m-4", dir.path())).await.unwrap();
+        let resumes: Vec<Option<Map<String, Value>>> = frames(dir.path(), "session/resume").iter().map(|frame| servers(frame).cloned()).collect();
+        assert_eq!(resumes, [Some(first.clone()), Some(first), None], "a cold resume carries them until one goes through");
+        for (key, value) in [("councilJudge", json!(true)), ("kind", json!("personal"))] {
+            adapter.disconnect().await.unwrap();
+            {
+                let mut records = adapter.shared.records.lock().unwrap();
+                let extra = &mut records.get_mut("t").unwrap().extra;
+                extra.remove("councilJudge");
+                extra.insert(key.into(), value);
+            }
+            adapter.send_message(send("t", &format!("m-{key}"), dir.path())).await.unwrap();
+            assert_eq!(servers(frames(dir.path(), "session/resume").last().unwrap()), None, "{key}");
+        }
+        let _ = adapter.disconnect().await;
+    }
+
+    /// One server that cannot answer fails the launch before Muse is asked to start anything.
+    #[tokio::test]
+    async fn a_server_that_cannot_answer_fails_the_launch() {
+        let (dir, adapter) = fake(json!({}));
+        adapter.use_thread_tools(failing());
+        assert_eq!(adapter.send_message(send("t", "m-1", dir.path())).await.unwrap_err(), "The tool server could not start.");
+        assert!(frames(dir.path(), "session/start").is_empty());
+        let _ = adapter.disconnect().await;
+    }
+
+    /// Muse's prompt for one of the thread's own Sotto tools is answered with the one-time allow Muse offers, and no card
+    /// is shown; a prompt for any other tool, or for a command, is the user's card.
+    #[tokio::test]
+    async fn a_prompt_for_the_threads_own_tool_is_admitted_and_every_other_is_shown() {
+        let (dir, adapter) = fake(json!({}));
+        let (tx, mut events) = mpsc::unbounded_channel();
+        *adapter.shared.events_tx.lock().unwrap() = Some(tx);
+        adapter.use_thread_tools(one_thread("t"));
+        adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+        let server = servers(&frames(dir.path(), "session/start")[0]).unwrap().keys().next().unwrap().clone();
+        let choices = json!([
+            { "choiceId": "allow-1", "decision": "approved", "label": "Allow once", "scope": "once" },
+            { "choiceId": "no", "decision": "denied", "label": "Deny", "scope": "once" },
+        ]);
+        act(dir.path(), &adapter, "t", json!({ "type": "tool-permission", "toolName": muse_tool_name(&server, "tell_watcher"), "choices": choices })).await;
+        let decided = frames_soon(dir.path(), "approval/decide", 1).await;
+        assert_eq!(decided.len(), 1);
+        assert_eq!(decided[0]["params"]["choiceId"], "allow-1");
+        assert_eq!(decided[0]["params"]["requirementId"]["sourceIndex"], 0);
+        let others = [muse_tool_name("sotto_watcher", "tell_watcher"), "mcp__someone_else__tell_watcher".into(), muse_tool_name(&server, "run_anything")];
+        for tool in &others {
+            act(dir.path(), &adapter, "t", json!({ "type": "tool-permission", "toolName": tool })).await;
+            assert_eq!(next_card(&mut events).await.unwrap()["text"], json!(tool), "the first card is the next prompt's, never the admitted one's");
+        }
+        act(dir.path(), &adapter, "t", json!({ "type": "permission", "text": "rm -rf build" })).await;
+        assert_eq!(next_card(&mut events).await.unwrap()["text"], "rm -rf build");
+        assert_eq!(frames(dir.path(), "approval/decide").len(), 1, "only the thread's own tool was answered");
+        let _ = adapter.disconnect().await;
+    }
+
+    /// An admitted prompt Muse resolved before its acknowledgement, which did not read as one, has nothing left to show.
+    #[tokio::test]
+    async fn an_admitted_prompt_muse_resolved_shows_nothing() {
+        let (dir, adapter) = fake(json!({}));
+        let (tx, mut events) = mpsc::unbounded_channel();
+        *adapter.shared.events_tx.lock().unwrap() = Some(tx);
+        adapter.use_thread_tools(one_thread("t"));
+        adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+        let server = servers(&frames(dir.path(), "session/start")[0]).unwrap().keys().next().unwrap().clone();
+        std::fs::write(dir.path().join("script.json"), json!({ "unreadableApprovalAck": true }).to_string()).unwrap();
+        act(dir.path(), &adapter, "t", json!({ "type": "tool-permission", "toolName": muse_tool_name(&server, "tell_watcher") })).await;
+        assert_eq!(frames_soon(dir.path(), "approval/decide", 1).await.len(), 1);
+        act(dir.path(), &adapter, "t", json!({ "type": "permission", "text": "rm -rf build" })).await;
+        assert_eq!(next_card(&mut events).await.unwrap()["text"], "rm -rf build");
+        let _ = adapter.disconnect().await;
+    }
+
+    /// When Muse refuses the allow Sotto sent, the prompt is shown after all.
+    #[tokio::test]
+    async fn an_admission_muse_refuses_is_shown_to_the_user() {
+        let (dir, adapter) = fake(json!({}));
+        let (tx, mut events) = mpsc::unbounded_channel();
+        *adapter.shared.events_tx.lock().unwrap() = Some(tx);
+        adapter.use_thread_tools(one_thread("t"));
+        adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+        let server = servers(&frames(dir.path(), "session/start")[0]).unwrap().keys().next().unwrap().clone();
+        std::fs::write(dir.path().join("script.json"), json!({ "rejectApprovalChoice": true }).to_string()).unwrap();
+        let tool = muse_tool_name(&server, "tell_watcher");
+        act(dir.path(), &adapter, "t", json!({ "type": "tool-permission", "toolName": tool })).await;
+        assert_eq!(next_card(&mut events).await.unwrap()["text"], json!(tool));
+        assert_eq!(frames(dir.path(), "approval/decide").len(), 1);
+        let _ = adapter.disconnect().await;
+    }
 }
