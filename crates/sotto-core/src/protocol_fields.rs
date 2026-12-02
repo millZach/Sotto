@@ -8,6 +8,21 @@ pub const ID_MAX: usize = 512;
 /// The largest integer Node's schema takes as an integer (`Number.MAX_SAFE_INTEGER`).
 pub const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
+/// Zod 4's `z.uuid()`: versions 1 to 8 with the RFC variant, or the nil and max UUIDs written in lower case.
+pub fn zod_uuid(text: &str) -> bool {
+    if text == "00000000-0000-0000-0000-000000000000" || text == "ffffffff-ffff-ffff-ffff-ffffffffffff" {
+        return true;
+    }
+    let bytes = text.as_bytes();
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(at, byte)| match at {
+            8 | 13 | 18 | 23 => *byte == b'-',
+            14 => (b'1'..=b'8').contains(byte),
+            19 => b"89abAB".contains(byte),
+            _ => byte.is_ascii_hexdigit(),
+        })
+}
+
 /// A string's length as zod's `min` and `max` count it: in UTF-16 code units.
 pub fn utf16_len(value: &str) -> usize {
     value.encode_utf16().count()

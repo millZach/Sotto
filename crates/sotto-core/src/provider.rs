@@ -338,6 +338,8 @@ pub struct MockProviderAdapter {
     side_calls: Arc<Mutex<Vec<(String, ShortTextPrompt)>>>,
     /// Whether an interrupt leaves its turn unended, as a provider's turn winds down after one.
     hold_interrupts: Arc<Mutex<bool>>,
+    /// The host's thread tool servers, as the host handed them over.
+    thread_tools: Arc<Mutex<Option<crate::thread_tools::ThreadTools>>>,
 }
 
 type SentOwletInstructions = Arc<Mutex<Vec<(String, Option<String>)>>>;
@@ -374,7 +376,13 @@ impl MockProviderAdapter {
             side_answers: Arc::default(),
             side_calls: Arc::default(),
             hold_interrupts: Arc::default(),
+            thread_tools: Arc::default(),
         }
+    }
+
+    /// The host's thread tool servers, once the host handed them to this adapter.
+    pub fn thread_tools(&self) -> Option<crate::thread_tools::ThreadTools> {
+        self.thread_tools.lock().unwrap().clone()
     }
 
     /// Leaves each interrupted turn to the provider, unended, as a turn still winding down after its stop.
@@ -484,6 +492,10 @@ impl MockProviderAdapter {
 impl ProviderAdapter for MockProviderAdapter {
     fn id(&self) -> &str {
         &self.id
+    }
+
+    fn use_thread_tools(&self, tools: crate::thread_tools::ThreadTools) {
+        *self.thread_tools.lock().unwrap() = Some(tools);
     }
 
     fn forget_thread(&self, thread_id: &str) {

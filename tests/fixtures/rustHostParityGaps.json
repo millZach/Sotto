@@ -26,8 +26,6 @@
         "thread-move",
         "thread-move-keep",
         "thread-move-source",
-        "watcher-ready",
-        "watcher-tell",
         "worker-swarms"
       ],
       "extra": []
