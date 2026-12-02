@@ -568,7 +568,8 @@ last turn failed, though the user had put that work aside and nothing there wait
 Needs you only while a question or permission waits on its card. An error or a failed turn leaves it under Idle, folded
 with the other settled threads, and the line under Watcher's header (3A) does not name it. `list_threads` reads the same
 groups, so it lists such a thread under Idle and leaves it out of the Needs you count; its row still carries the
-thread's status. An unsettled thread's error or failed turn is in Needs you as before.
+thread's status. An unsettled thread's error or failed turn is in Needs you as before, until a client shows it or the
+user dismisses it (amended December 1, 2026, ADR-0092).
 
 ## October 21, 2026: Watcher's changing state is worked out, not kept (#1274)
 

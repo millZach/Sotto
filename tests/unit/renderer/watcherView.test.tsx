@@ -612,6 +612,84 @@ describe("Watcher's room", () => {
     expect(count).toHaveAttribute('aria-expanded', 'true')
   })
 
+  it('lets a failed turn be dismissed from the needs-you list, never a question or a permission, and hands the focus on', async () => {
+    const state = stateWithWatcher()
+    state.host.threads.find(thread => thread.id === 'wav-stall')!.failureId = 'wav-failure'
+    // A thread on a paired host, parked after its turn failed, as forge's F1 Engine Teardown was.
+    state.host.threads.push({ id: 'teardown', title: 'F1 Engine Teardown', projectId: 'workshop', modelId: 'codex:gpt', providerId: 'codex', status: 'error',
+      messages: [], requests: [], hostId: 'forge', remoteHost: true, hostLabel: 'forge', failureId: 'teardown-failure' })
+    const entries = watcherOverview(state, NOW).filter(row => row.group === 'Needs you')
+      .map(overview => ({ overview, facts: describeThread(state, overview.thread, NOW) }))
+    let accept: (accepted: boolean) => void = () => {}
+    const onDismiss = vi.fn(() => new Promise<boolean>(resolve => { accept = resolve }))
+    const onGone = vi.fn()
+    const tree = (waiting: typeof entries) => <WatcherGlance entries={waiting} onOpen={vi.fn()} onShowAll={vi.fn()} allThreadsOpen={false} onDismiss={onDismiss} onGone={onGone} />
+    const view = render(tree(entries))
+    fireEvent.click(screen.getByRole('button', { name: 'Show 3 threads that need you' }))
+    const line = within(screen.getByRole('dialog', { name: 'Threads that need you' }))
+    expect(line.getAllByRole('button', { name: /^Dismiss the failed turn in / }).map(button => button.getAttribute('aria-label')))
+      .toEqual(expect.arrayContaining(['Dismiss the failed turn in Streaming WAV stall', 'Dismiss the failed turn in F1 Engine Teardown']))
+    expect(line.queryByRole('button', { name: 'Dismiss the failed turn in Visual gate flake' })).toBeNull()
+    const both = line.getByRole('button', { name: 'Dismiss the failed turns in 2 threads' })
+    expect(both).toHaveTextContent('Dismiss 2 failed')
+
+    const press = line.getByRole('button', { name: 'Dismiss the failed turn in F1 Engine Teardown' })
+    press.focus()
+    fireEvent.click(press)
+    expect(onDismiss).toHaveBeenCalledWith([{ threadId: 'teardown', failure: 'teardown-failure' }])
+    // A second press while the host has not answered sends nothing more.
+    expect(press).toHaveAttribute('aria-disabled', 'true')
+    fireEvent.click(press)
+    expect(onDismiss).toHaveBeenCalledTimes(1)
+    await act(async () => accept(true))
+    // The host marks it seen: it leaves, and the row that took its place takes the focus.
+    const left = entries.filter(entry => entry.overview.thread.id !== 'teardown')
+    view.rerender(tree(left))
+    expect(press).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Dismiss the failed turns in 2 threads' })).toBeNull()
+    expect(document.activeElement?.closest('li')).not.toBeNull()
+    expect(screen.getByRole('dialog', { name: 'Threads that need you' })).toContainElement(document.activeElement as HTMLElement)
+
+    // Dismissing what is left of the failures, with nothing else waiting, gives the focus to onGone.
+    const alone = left.filter(entry => entry.overview.thread.id === 'wav-stall')
+    view.rerender(tree(alone))
+    const last = screen.getByRole('button', { name: 'Dismiss the failed turn in Streaming WAV stall' })
+    last.focus()
+    fireEvent.click(last)
+    expect(onDismiss).toHaveBeenLastCalledWith([{ threadId: 'wav-stall', failure: 'wav-failure' }])
+    await act(async () => accept(true))
+    view.rerender(tree([]))
+    await waitFor(() => expect(onGone).toHaveBeenCalledTimes(1))
+  })
+
+  it('offers no Dismiss for a failed turn its host has not named, and leaves a seen failure out of the count', async () => {
+    const state = stateWithWatcher()
+    // As forge's thread once its failure was shown: the host published it seen.
+    state.host.threads.push({ id: 'teardown', title: 'F1 Engine Teardown', projectId: 'workshop', modelId: 'codex:gpt', providerId: 'codex', status: 'error',
+      messages: [], requests: [], hostId: 'forge', remoteHost: true, hostLabel: 'forge', failureId: 'teardown-failure', failureSeen: true })
+    const command = renderRoom(state, roomState()).command
+    await paneReady()
+    // Visual gate flake's permission and Streaming WAV stall's failed turn; the seen failure is not counted.
+    fireEvent.click(screen.getByRole('button', { name: 'Show 2 threads that need you' }))
+    const line = within(screen.getByRole('dialog', { name: 'Threads that need you' }))
+    expect(line.queryByRole('button', { name: /F1 Engine Teardown/ })).toBeNull()
+    // Streaming WAV stall's failure has no name from its host, so there is nothing a Dismiss could send.
+    expect(line.queryByRole('button', { name: /^Dismiss/ })).toBeNull()
+    expect(command).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'dismiss-failures' }))
+  })
+
+  it('sends dismiss-failures for the failure its row showed when Dismiss is pressed in the room', async () => {
+    const state = stateWithWatcher()
+    state.host.threads.find(thread => thread.id === 'wav-stall')!.failureId = 'wav-failure'
+    const command = renderRoom(state, roomState()).command
+    await paneReady()
+    fireEvent.click(screen.getByRole('button', { name: 'Show 2 threads that need you' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss the failed turn in Streaming WAV stall' }))
+    expect(command).toHaveBeenCalledWith({ type: 'dismiss-failures', failures: [{ threadId: 'wav-stall', failure: 'wav-failure' }] })
+    // Nothing else is asked of the thread: no send, no settle, no stop.
+    expect(command.mock.calls.map(([request]) => request.type)).not.toEqual(expect.arrayContaining(['send-prompt', 'settle-thread', 'stop-thread']))
+  })
+
   it('leaves a thread whose prototype has no question out of the needs-you line and Needs you (ADR-0108, November 6, 2026)', async () => {
     const state = stateWithWatcher()
     const pages = [{ token: 'f'.repeat(32), kind: 'file' as const, name: 'settings-prototype.html', start: 'settings-prototype.html' }]

@@ -3,7 +3,7 @@ import { Marked } from '../components/marks'
 import { ArrowUp, ChevronDown, List } from 'lucide-react'
 import { Trans, useLingui } from '@lingui/react/macro'
 import { shownWords } from '../features/settings/laterWords'
-import { PROVIDER_LABELS, type AgentSpeed, type AgentState } from '../../../shared/agents'
+import { AGENT_DISMISS_FAILURES_MAX, PROVIDER_LABELS, type AgentSpeed, type AgentState } from '../../../shared/agents'
 import { releaseTrackName } from '../../../shared/releaseTrack'
 import { useReleaseTrack } from '../state/useReleaseTrack'
 import { resolveModel } from '../../../shared/modelCatalog'
@@ -57,7 +57,7 @@ import { useRestartStopped } from '../agents/RestartStopped'
 import { useMoveCards, useMoveProposals, WatcherMoveThreads } from './MoveThreads'
 import { BESIDE_FILE_ID, BESIDE_PANE_ID, BesideDivider, BesideLinkedFile, BesidePane, historyDrawn, roomView, shownShare, useKeptReadingPosition, useRoomView } from './WatcherBeside'
 import { firstMessage, useFirstMessage } from './watcherFirstMessage'
-import { WatcherGlance } from './WatcherGlance'
+import { WatcherGlance, type GlanceFailure } from './WatcherGlance'
 import { WatcherMachines } from './WatcherMachines'
 import { useWatcherProviderWords, watcherProviderOf } from './watcherProviders'
 import { WatcherHandoverOffer, WatcherSendGateContext, watcherSendGate } from './WatcherHandover'
@@ -709,6 +709,12 @@ export function WatcherView({ now: fixedNow }: {
     return found
   }, [placed, shownIds, rowFor])
   const jumpToAsk = useCallback((threadId: string, requestId: string | undefined): boolean => focusInlineAsk(threadId, requestId), [])
+  // A failed turn's Dismiss marks it seen on its own host, as the Threads sidebar's does (ADR-0092); nothing is retried or settled.
+  const dismissFailures = useCallback(async (failures: readonly GlanceFailure[]): Promise<boolean> => {
+    const result = await command({ type: 'dismiss-failures', failures: failures.slice(0, AGENT_DISMISS_FAILURES_MAX) })
+    return result !== null && !result.error
+  }, [command])
+  const focusPrompt = useCallback((): void => { document.getElementById(WATCHER_PROMPT_ID)?.focus() }, [])
   // Watcher's own questions that still wait (#2228): they count in Needs you, and the list goes to their cards.
   const roomQuestions = room?.state?.questions
   const asked = useMemo(() => (roomQuestions ?? []).filter(question => question.state === 'open'), [roomQuestions])
@@ -737,7 +743,8 @@ export function WatcherView({ now: fixedNow }: {
     <WatcherHeader room={room} count={overviewCount(groups)} listOpen={listOpen} listButton={listButton} onToggleList={() => toggleList(listButton.current)}
       stopAll={stopAll} tabs={tabs} more={more} />
     {needs.length > 0 || asked.length > 0 || crossMachine ? <div className="watcher-status">
-      {needs.length > 0 || asked.length > 0 ? <WatcherGlance entries={needs} questions={asked} onQuestion={focusWatcherQuestion} onOpen={openThread} onShowAll={from => toggleList(from, true)} inline={inline} onJump={jumpToAsk} allThreadsOpen={listOpen} /> : null}
+      {needs.length > 0 || asked.length > 0 ? <WatcherGlance entries={needs} questions={asked} onQuestion={focusWatcherQuestion} onOpen={openThread} onShowAll={from => toggleList(from, true)} inline={inline} onJump={jumpToAsk} allThreadsOpen={listOpen}
+        onDismiss={dismissFailures} onGone={focusPrompt} /> : null}
       {crossMachine ? <WatcherMachines state={state} now={fixedNow} /> : null}
     </div> : null}
     {/* While Watcher's own provider is limited or failing, one band under the strip (#2234, Zach's pick A). */}

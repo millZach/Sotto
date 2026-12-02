@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>PROTOTYPE: clearing a failed turn from Watcher's Needs you</title>
+<!--
+  PROTOTYPE, throwaway. Question: how should Watcher's "N needs you" popover let the user clear a failed thread's
+  row, without retrying or settling it? Three variants, switched by ?variant=A|B|C or the bar at the bottom (arrow keys too).
+  Every variant also assumes the fix underneath: a failure a client has already shown (failureSeen) leaves Needs you.
+-->
+<style>
+  :root { --bg:#14161a; --surface:#1b1e23; --card:#23272e; --hover:#2c313a; --text:#e8e9ec; --text2:#a3a8b3; --hair:#323741;
+    --needs:#e3b062; --failed:#e07a6a; --accent:#8fb4ff; color-scheme: dark; }
+  :root[data-theme=light] { --bg:#f6f6f4; --surface:#fff; --card:#fff; --hover:#eef0f3; --text:#1d2026; --text2:#5b616d; --hair:#dfe2e7;
+    --needs:#8a5a12; --failed:#a8382a; --accent:#2556b8; color-scheme: light; }
+  * { box-sizing: border-box; }
+  body { margin:0; font: 14px/1.45 Figtree, system-ui, sans-serif; background: var(--bg); color: var(--text); }
+  .window { max-width: 1100px; margin: 24px auto; border: 1px solid var(--hair); border-radius: 10px; overflow: hidden; background: var(--surface); }
+  .strip { height: 34px; border-bottom: 1px solid var(--hair); display:flex; align-items:center; padding: 0 14px; color: var(--text2); font-size: 12px; gap: 18px; }
+  .strip b { color: var(--text); font-weight: 600; }
+  .room { min-height: 520px; padding: 18px 28px; position: relative; }
+  .status { position: relative; display:flex; align-items:center; gap: 18px; font-size: 13px; }
+  .lead { display:inline-flex; align-items:center; gap:9px; border:0; background:transparent; color: var(--needs); font: inherit; font-weight:600; padding: 4px 0; cursor:pointer; }
+  .lead:hover { color: var(--text); }
+  .chev { width:6px; height:6px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); margin: 0 3px 4px 2px; }
+  .lead[aria-expanded=true] .chev { transform: rotate(225deg); margin-bottom: 0; }
+  .machines { margin-left:auto; color: var(--text2); font-size: 12px; }
+  .panel { position:absolute; top:100%; left:0; z-index:10; width: min(560px, 100%); padding: 12px 20px; border-radius: 10px; background: var(--card); box-shadow: 0 12px 32px rgba(0,0,0,.35); }
+  ul { list-style:none; margin:0; padding:0; }
+  .name { display:grid; grid-template-columns: 8px minmax(0,1fr) auto auto; align-items:center; gap: 10px; min-height: 32px; margin: 0 -8px; padding: 3px 8px; border-radius: 6px; }
+  .name:hover, .name:focus-within { background: var(--hover); }
+  .name button.open { all: unset; cursor: pointer; overflow:hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+  .name button.open:focus-visible, .x:focus-visible, .dismiss:focus-visible, .lead:focus-visible, .sec button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+  .ring { width:8px; height:8px; border-radius:50%; border: 1.5px solid var(--needs); }
+  .ring.failed { border-color: var(--failed); }
+  .why { color: var(--text2); font-size: 12px; white-space: nowrap; }
+  .dismiss { border: 0; background: transparent; color: var(--text2); font: inherit; font-size: 12px; padding: 2px 6px; border-radius: 4px; cursor: pointer; }
+  .dismiss:hover { color: var(--text); background: var(--hair); }
+  .x { border:0; background:transparent; color: var(--text2); width: 22px; height: 22px; border-radius: 4px; cursor:pointer; display:grid; place-items:center; font-size: 15px; line-height: 1; }
+  .x:hover { color: var(--text); background: var(--hair); }
+  .vC .name .x { opacity: 0; }
+  .vC .name:hover .x, .vC .name:focus-within .x { opacity: 1; }
+  .sec { display:flex; align-items:center; justify-content: space-between; margin: 10px 0 4px; color: var(--text2); font-size: 12px; }
+  .sec:first-child { margin-top: 0; }
+  .sec button { border:0; background:transparent; color: var(--text2); font: inherit; font-size: 12px; cursor:pointer; padding: 2px 6px; border-radius: 4px; }
+  .sec button:hover { color: var(--text); background: var(--hair); }
+  .vB .failedrows .name button.open { color: var(--text2); font-weight: 400; }
+  .conv { margin-top: 40px; color: var(--text2); max-width: 640px; }
+  .conv p { background: var(--card); padding: 10px 14px; border-radius: 10px; }
+  .state { margin: 16px auto; max-width: 1100px; font: 12px/1.5 ui-monospace, monospace; color: var(--text2); white-space: pre-wrap; padding: 0 4px; }
+  .explain { max-width: 1100px; margin: 0 auto; padding: 0 4px; color: var(--text2); font-size: 13px; }
+  .explain h2 { color: var(--text); font-size: 15px; margin: 18px 0 4px; }
+  .switcher { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); display:flex; align-items:center; gap: 10px; padding: 8px 14px;
+    background: #fff; color: #111; border-radius: 999px; box-shadow: 0 6px 24px rgba(0,0,0,.4); font: 13px system-ui; z-index: 100; }
+  .switcher button { border:0; background:#eee; border-radius: 999px; padding: 4px 10px; cursor:pointer; font: inherit; }
+  .controls { max-width:1100px; margin: 0 auto; padding: 0 4px; display:flex; gap: 10px; font-size: 12px; color: var(--text2); }
+  .controls button { font: inherit; background: var(--card); color: var(--text); border: 1px solid var(--hair); border-radius: 6px; padding: 4px 10px; cursor: pointer; }
+</style>
+</head>
+<body>
+<div class="controls" style="margin-top:16px">
+  <button id="reset">Reset rows</button>
+  <button id="theme">Light / dark</button>
+  <span>Press a title to "open" it beside Watcher (that shows the failure, so it is seen). Press Dismiss / × to clear it without opening.</span>
+</div>
+<div class="window">
+  <div class="strip"><b>Watcher</b><span>Threads</span><span>Settings</span></div>
+  <div class="room" id="room"></div>
+</div>
+<div class="explain" id="explain"></div>
+<div class="state" id="state"></div>
+<div class="switcher"><button id="prev" aria-label="Previous variant">←</button><span id="label"></span><button id="next" aria-label="Next variant">→</button></div>
+<script>
+const VARIANTS = {
+  A: { name: 'Dismiss on each failed row', text: 'Each failed row keeps its title and "last turn failed", with a quiet Dismiss word at its end, always visible, the same word the Threads sidebar\'s Needs you card uses. Question and permission rows get nothing to clear: they are answered, not dismissed. Two or more failures also show "Dismiss N failed" at the foot.' },
+  B: { name: 'Failed turns in their own quiet section', text: 'Cards that hold an agent lead under "Waiting on you". Failed turns rest underneath in muted ink under "Failed turns", with one "Dismiss all" for the section and an × on each row. The pill counts both.' },
+  C: { name: '× on hover and focus only', text: 'The popover looks as it does today. On a failed row, an × appears while the pointer is over it or the keyboard is on it; Tab reaches it after the title. Nothing new shows at rest.' },
+}
+const START = [
+  { id: 'q', title: 'Mesh export — Luna', kind: 'question', why: 'question' },
+  { id: 'f1', title: 'F1 Engine Teardown — Astra -> Astra (xhigh, forge)', kind: 'failed', why: 'last turn failed', host: 'forge' },
+  { id: 'f2', title: 'Rotor balance sweep (forge)', kind: 'failed', why: 'last turn failed', host: 'forge' },
+  { id: 'p', title: 'Release notes draft', kind: 'permission', why: 'permission' },
+]
+let rows = structuredClone(START), open = true, log = []
+const params = new URLSearchParams(location.search)
+let v = VARIANTS[params.get('variant')] ? params.get('variant') : 'A'
+const el = (h) => { const t = document.createElement('template'); t.innerHTML = h.trim(); return t.content.firstChild }
+function clear(id, how) { const r = rows.find(r => r.id === id); rows = rows.filter(r => r.id !== id); log.unshift(`${how}: ${r.title} -> failureSeen: true (sends dismiss-failures to ${r.host ?? 'this computer'}; not retried, not settled)`); render() }
+function openThread(r) { if (r.kind === 'failed') clear(r.id, 'opened beside Watcher'); else { log.unshift(`opened ${r.title} at its card (stays until answered)`); render() } }
+function rowHtml(r) {
+  const failed = r.kind === 'failed'
+  const tail = !failed ? '<span></span>' : v === 'A' ? `<button class="dismiss" data-x="${r.id}" aria-label="Dismiss ${r.title}'s failed turn">Dismiss</button>`
+    : `<button class="x" data-x="${r.id}" aria-label="Dismiss ${r.title}'s failed turn" title="Dismiss">×</button>`
+  return `<li class="name"><span class="ring ${failed ? 'failed' : ''}"></span><button class="open" data-o="${r.id}" title="${r.title}">${r.title}</button><span class="why">${v === 'B' && failed ? '' : r.why}</span>${tail}</li>`
+}
+function render() {
+  const room = document.getElementById('room'); room.innerHTML = ''; room.className = 'room v' + v
+  const n = rows.length
+  const status = el(`<div class="status"></div>`)
+  if (n > 0) {
+    status.append(el(`<button class="lead" aria-expanded="${open}">${n} ${n === 1 ? 'needs' : 'need'} you<span class="chev"></span></button>`))
+    if (open) {
+      const panel = el(`<div class="panel" role="dialog" aria-label="Threads that need you"></div>`)
+      const cards = rows.filter(r => r.kind !== 'failed'), fails = rows.filter(r => r.kind === 'failed')
+      if (v === 'B') {
+        if (cards.length) panel.append(el(`<div class="sec"><span>Waiting on you</span></div>`), el(`<ul>${cards.map(rowHtml).join('')}</ul>`))
+        if (fails.length) panel.append(el(`<div class="sec"><span>Failed turns</span><button data-all>Dismiss all</button></div>`), el(`<ul class="failedrows">${fails.map(rowHtml).join('')}</ul>`))
+      } else {
+        panel.append(el(`<ul>${rows.map(rowHtml).join('')}</ul>`))
+        if (v === 'A' && fails.length >= 2) panel.append(el(`<div class="sec" style="justify-content:flex-end;margin-top:8px"><button data-all>Dismiss ${fails.length} failed</button></div>`))
+      }
+      status.append(panel)
+    }
+  } else status.append(el(`<span class="why">Nothing needs you.</span>`))
+  status.append(el(`<span class="machines">This computer · forge</span>`))
+  room.append(status, el(`<div class="conv"><p>Watcher: Two threads on forge are parked on Codex's limit until Dec 6. Nothing to do there yet.</p></div>`))
+  room.querySelector('.lead')?.addEventListener('click', () => { open = !open; render() })
+  room.querySelectorAll('[data-x]').forEach(b => b.addEventListener('click', () => clear(b.dataset.x, 'dismissed')))
+  room.querySelectorAll('[data-o]').forEach(b => b.addEventListener('click', () => openThread(rows.find(r => r.id === b.dataset.o))))
+  room.querySelector('[data-all]')?.addEventListener('click', () => rows.filter(r => r.kind === 'failed').map(r => r.id).forEach(id => clear(id, 'dismissed (all)')))
+  document.getElementById('label').textContent = `${v} — ${VARIANTS[v].name}`
+  document.getElementById('explain').innerHTML = `<h2>${v} — ${VARIANTS[v].name}</h2><p>${VARIANTS[v].text}</p>`
+  document.getElementById('state').textContent = `count: ${n}\nrows: ${JSON.stringify(rows.map(r => ({ title: r.title, kind: r.kind })), null, 1)}\n\nlog:\n${log.join('\n') || '(nothing yet)'}`
+}
+function go(d) { const keys = Object.keys(VARIANTS); v = keys[(keys.indexOf(v) + d + keys.length) % keys.length]; history.replaceState(null, '', `?variant=${v}`); render() }
+document.getElementById('prev').onclick = () => go(-1); document.getElementById('next').onclick = () => go(1)
+document.addEventListener('keydown', e => { if (e.target.closest?.('input,textarea,[contenteditable]')) return; if (e.key === 'ArrowLeft') go(-1); if (e.key === 'ArrowRight') go(1); if (e.key === 'Escape' && open) { open = false; render() } })
+document.getElementById('reset').onclick = () => { rows = structuredClone(START); log = []; open = true; render() }
+document.getElementById('theme').onclick = () => { const r = document.documentElement; r.dataset.theme = r.dataset.theme === 'light' ? 'dark' : 'light' }
+render()
+</script>
+</body>
+</html>
