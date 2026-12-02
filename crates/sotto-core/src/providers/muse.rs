@@ -487,9 +487,10 @@ struct MuseSharedState {
     turn_activities: Mutex<HashMap<String, Value>>,
     streaming_items: Mutex<HashMap<String, (String, String, bool)>>,
     pending_requests: Mutex<HashMap<String, PendingMuseRequest>>,
-    /// The approvals the user answered, by thread, until Muse says each is resolved: never Sotto's to answer again, even
-    /// if Muse asks again before it has the user's answer (Node's `answeredRequestIds`).
-    answered_approvals: Mutex<HashMap<String, HashSet<String>>>,
+    /// The stages of approvals the user answered, by thread and approval, each by its requirement, until Muse says the
+    /// approval is resolved (Node's `answeredRequestIds`). An approval in it is never Sotto's to answer, even if Muse asks
+    /// again before it has the user's answer, and an update for a stage the user answered shows nothing.
+    answered_approvals: Mutex<HashMap<String, HashMap<String, Vec<Value>>>>,
     /// Sessions this run is moving or has moved a thread off, so a failure the move did not clear is not moved again
     /// (Node's `copied`).
     copied: Mutex<HashSet<String>>,
@@ -565,10 +566,7 @@ impl MuseSharedState {
             return None;
         }
         let approval_id = params.get("approvalId").and_then(Value::as_str).filter(|id| !id.is_empty())?;
-        if self.pending_requests.lock().unwrap().contains_key(&muse_id("approval", approval_id)) {
-            return None;
-        }
-        if self.answered_approvals.lock().unwrap().get(&sotto_tid).is_some_and(|answered| answered.contains(approval_id)) {
+        if !self.approval_cards(&sotto_tid, approval_id).is_empty() || self.answered_stage(&sotto_tid, approval_id).is_some() {
             return None;
         }
         let choice_id = {
@@ -583,6 +581,77 @@ impl MuseSharedState {
         }
         tools.admitted.lock().unwrap().insert(approval_id.to_string(), params.clone());
         Some(ToolAdmission::Admit(MuseAdmission { session_id: session_id.to_string(), approval_id: approval_id.to_string(), requirement_id, choice_id, stage }))
+    }
+
+    /// The cards up for an approval, one for each stage shown and not yet answered.
+    fn approval_cards(&self, thread_id: &str, approval_id: &str) -> Vec<String> {
+        let pending = self.pending_requests.lock().unwrap();
+        pending
+            .iter()
+            .filter(|(_, request)| matches!(request, PendingMuseRequest::Approval { sotto_thread_id, approval_id: id, .. } if sotto_thread_id == thread_id && id == approval_id))
+            .map(|(card_id, _)| card_id.clone())
+            .collect()
+    }
+
+    /// The latest stage of an approval the user answered, if they answered any.
+    fn answered_stage(&self, thread_id: &str, approval_id: &str) -> Option<i64> {
+        let answered = self.answered_approvals.lock().unwrap();
+        answered.get(thread_id)?.get(approval_id)?.iter().map(requirement_stage).max()
+    }
+
+    /// Notes that the user answered one stage of an approval.
+    fn mark_answered(&self, thread_id: &str, approval_id: &str, requirement_id: &Value) {
+        let mut answered = self.answered_approvals.lock().unwrap();
+        let stages = answered.entry(thread_id.to_string()).or_default().entry(approval_id.to_string()).or_default();
+        if !stages.contains(requirement_id) {
+            stages.push(requirement_id.clone());
+        }
+    }
+
+    /// Shows an approval's current stage as the user's card. A card for an earlier stage of the same approval gives way to
+    /// it, since each stage is its own card (Node's `museApprovalPending`), so an answer meant for one stage never lands on
+    /// another.
+    fn show_approval(&self, sotto_tid: String, native_sid: &str, params: &Value) {
+        let Some(approval_id) = params.get("approvalId").and_then(Value::as_str).filter(|id| !id.is_empty()) else {
+            return;
+        };
+        let requirement_id = params.get("currentRequirementId").cloned().unwrap_or_else(|| json!({ "approvalId": approval_id, "sourceIndex": 0 }));
+        let card_id = muse_approval_card_id(approval_id, &requirement_id);
+        let earlier: Vec<String> = self.approval_cards(&sotto_tid, approval_id).into_iter().filter(|id| *id != card_id).collect();
+        {
+            let mut pending = self.pending_requests.lock().unwrap();
+            for id in &earlier {
+                pending.remove(id);
+            }
+            pending.insert(
+                card_id.clone(),
+                PendingMuseRequest::Approval { sotto_thread_id: sotto_tid.clone(), native_session_id: native_sid.to_string(), approval_id: approval_id.to_string(), requirement_id },
+            );
+        }
+        for request_id in earlier {
+            self.emit(ProviderEvent::RequestCleared { thread_id: sotto_tid.clone(), request_id });
+        }
+        let text = params.get("subject").and_then(|s| s.get("command").or_else(|| s.get("toolName"))).and_then(Value::as_str).unwrap_or("Approve Muse action?");
+        let card = json!({
+            "id": card_id,
+            "kind": "permission",
+            "text": text,
+            "since": now_iso(),
+            "options": [
+                { "id": "allow", "label": "Allow" },
+                { "id": "deny", "label": "Deny" }
+            ],
+            "permissionChoices": [
+                { "id": "allow", "kind": "allow-once", "label": "Allow once" },
+                { "id": "deny", "kind": "deny", "label": "Deny" }
+            ],
+            "context": {
+                // An update names no tool of its own, only its subject's.
+                "toolName": params.get("toolName").or_else(|| params.get("subject").and_then(|subject| subject.get("toolName"))).and_then(Value::as_str).unwrap_or("bash"),
+                "summary": text,
+            }
+        });
+        self.emit(ProviderEvent::RequestOpened { thread_id: sotto_tid, request: card });
     }
 
     /// Node's `processLost`: a thread's host exited by itself, so its cards go, and its running turn ends as failed and
@@ -856,73 +925,52 @@ impl MuseSharedState {
             "turn/completed" => {
                 self.complete_turn(sotto_tid, &params, None);
             }
-            // An update to a prompt that is the user's shows it as it now stands: the card it refreshes, or a later stage
-            // of one the user answered, which needs their answer too.
-            "approval/requested" | "approval/updated" => {
-                let approval_id = params
-                    .get("approvalId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                if approval_id.is_empty() {
+            "approval/requested" => self.show_approval(sotto_tid, native_sid, &params),
+            // An update Sotto did not admit (the reader admits a later stage of one it admitted). Node refreshes a card
+            // that is up and reads a later stage of an approval the user answered once their answer settles; this host
+            // shows that stage when its update comes. An update for a stage the user answered, or for an approval with
+            // no card up and no answer, shows nothing, so a card the user just answered never comes back.
+            "approval/updated" => {
+                let Some(approval_id) = params.get("approvalId").and_then(Value::as_str) else {
                     return;
+                };
+                let up = !self.approval_cards(&sotto_tid, approval_id).is_empty();
+                let stage = params.get("currentRequirementId").and_then(|requirement| requirement.get("sourceIndex")).and_then(Value::as_i64);
+                let show = match self.answered_stage(&sotto_tid, approval_id) {
+                    Some(answered) => stage.is_some_and(|stage| stage > answered),
+                    None => up,
+                };
+                if show {
+                    self.show_approval(sotto_tid, native_sid, &params);
                 }
-                let req_id = muse_id("approval", &approval_id);
-                let text = params
-                    .get("subject")
-                    .and_then(|s| s.get("command").or_else(|| s.get("toolName")))
-                    .and_then(Value::as_str)
-                    .unwrap_or("Approve Muse action?");
-                let req_ref = params
-                    .get("currentRequirementId")
-                    .cloned()
-                    .unwrap_or_else(|| json!({ "approvalId": approval_id, "sourceIndex": 0 }));
-                self.pending_requests.lock().unwrap().insert(
-                    req_id.clone(),
-                    PendingMuseRequest::Approval {
-                        sotto_thread_id: sotto_tid.clone(),
-                        native_session_id: native_sid.to_string(),
-                        approval_id,
-                        requirement_id: req_ref,
-                    },
-                );
-                let card = json!({
-                    "id": req_id,
-                    "kind": "permission",
-                    "text": text,
-                    "since": now_iso(),
-                    "options": [
-                        { "id": "allow", "label": "Allow" },
-                        { "id": "deny", "label": "Deny" }
-                    ],
-                    "permissionChoices": [
-                        { "id": "allow", "kind": "allow-once", "label": "Allow once" },
-                        { "id": "deny", "kind": "deny", "label": "Deny" }
-                    ],
-                    "context": {
-                        // An update names no tool of its own, only its subject's.
-                        "toolName": params.get("toolName").or_else(|| params.get("subject").and_then(|subject| subject.get("toolName"))).and_then(Value::as_str).unwrap_or("bash"),
-                        "summary": text,
-                    }
-                });
-                self.emit(ProviderEvent::RequestOpened {
-                    thread_id: sotto_tid,
-                    request: card,
-                });
             }
             "approval/resolved" => {
                 if let Some(approval_id) = params.get("approvalId").and_then(Value::as_str) {
-                    let mut answered = self.answered_approvals.lock().unwrap();
-                    if answered.get_mut(&sotto_tid).is_some_and(|ids| ids.remove(approval_id) && ids.is_empty()) {
-                        answered.remove(&sotto_tid);
+                    let answered = {
+                        let mut answered = self.answered_approvals.lock().unwrap();
+                        let stages = answered.get_mut(&sotto_tid).and_then(|approvals| approvals.remove(approval_id)).unwrap_or_default();
+                        if answered.get(&sotto_tid).is_some_and(HashMap::is_empty) {
+                            answered.remove(&sotto_tid);
+                        }
+                        stages
+                    };
+                    let up = self.approval_cards(&sotto_tid, approval_id);
+                    {
+                        let mut pending = self.pending_requests.lock().unwrap();
+                        for card_id in &up {
+                            pending.remove(card_id);
+                        }
                     }
-                    drop(answered);
-                    let req_id = muse_id("approval", approval_id);
-                    self.pending_requests.lock().unwrap().remove(&req_id);
-                    self.emit(ProviderEvent::RequestCleared {
-                        thread_id: sotto_tid,
-                        request_id: req_id,
-                    });
+                    // Every stage's card goes, including one the user answered whose answer did not go through.
+                    let mut cleared: Vec<String> = answered.iter().map(|requirement_id| muse_approval_card_id(approval_id, requirement_id)).collect();
+                    for card_id in up {
+                        if !cleared.contains(&card_id) {
+                            cleared.push(card_id);
+                        }
+                    }
+                    for request_id in cleared {
+                        self.emit(ProviderEvent::RequestCleared { thread_id: sotto_tid.clone(), request_id });
+                    }
                 }
             }
             "userInput/requested" => {
@@ -1736,8 +1784,8 @@ impl ProviderAdapter for MuseAdapter {
                 // The user's from here on, whatever Muse makes of the answer, until Muse says it is resolved. Marked before
                 // the card leaves pending and before anything is awaited, so `tool_admission`, which looks in pending and
                 // then here, finds it in one or the other and never answers it over the user.
-                if let PendingMuseRequest::Approval { sotto_thread_id, approval_id, .. } = &pending {
-                    self.shared.answered_approvals.lock().unwrap().entry(sotto_thread_id.clone()).or_default().insert(approval_id.clone());
+                if let PendingMuseRequest::Approval { sotto_thread_id, approval_id, requirement_id, .. } = &pending {
+                    self.shared.mark_answered(sotto_thread_id, approval_id, requirement_id);
                 }
                 pending_requests.remove(&req.request_id);
                 pending
@@ -1797,13 +1845,10 @@ impl ProviderAdapter for MuseAdapter {
                 }
             }
 
-            // A later stage Muse asked about meanwhile is shown under the same card, and stays.
-            if !self.shared.pending_requests.lock().unwrap().contains_key(&req.request_id) {
-                self.shared.emit(ProviderEvent::RequestCleared {
-                    thread_id: sotto_tid,
-                    request_id: req.request_id,
-                });
-            }
+            self.shared.emit(ProviderEvent::RequestCleared {
+                thread_id: sotto_tid,
+                request_id: req.request_id,
+            });
             Ok(())
         })
     }
@@ -1930,6 +1975,17 @@ fn muse_capabilities() -> AgentCapabilities {
         submit: true,
         threads: true,
     }
+}
+
+/// Node's request ID for one stage of an approval (`museApprovalPending`): each stage is its own card.
+fn muse_approval_card_id(approval_id: &str, requirement_id: &Value) -> String {
+    let stage = json!([approval_id, requirement_id.get("approvalId").cloned().unwrap_or(Value::Null), requirement_id.get("sourceIndex").cloned().unwrap_or(Value::Null)]);
+    format!("muse-approval-{}", crate::providers::hex_encode(&Sha256::digest(stage.to_string().as_bytes())))
+}
+
+/// Which stage of its approval a requirement is.
+fn requirement_stage(requirement_id: &Value) -> i64 {
+    requirement_id.get("sourceIndex").and_then(Value::as_i64).unwrap_or(0)
 }
 
 fn muse_id(kind: &str, key: &str) -> String {
@@ -2301,32 +2357,43 @@ mod tests {
         let _ = adapter.disconnect().await;
     }
 
-    /// A later stage of a prompt the user answered is theirs too: it is shown, under the same card, and the answer to the
-    /// stage before does not clear it.
+    /// A later stage of a prompt the user answered is theirs too, on a card of its own, as Node keys each stage. The answer
+    /// to the stage before, sent again, finds no card, so it never approves a stage the user has not seen, and an update
+    /// for the stage they answered brings nothing back.
     #[tokio::test]
-    async fn a_later_stage_of_a_prompt_the_user_answered_is_shown() {
+    async fn a_later_stage_of_a_prompt_the_user_answered_is_a_card_of_its_own() {
         let (dir, adapter) = fake(json!({}));
         let (tx, mut events) = mpsc::unbounded_channel();
         *adapter.shared.events_tx.lock().unwrap() = Some(tx);
         adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
         act(dir.path(), &adapter, "t", json!({ "type": "permission", "text": "make deploy", "stages": 2 })).await;
-        let card = next_card(&mut events).await.unwrap();
-        let answer = |approved| AnswerRequestInput {
+        let first = next_card(&mut events).await.unwrap();
+        let answer = |card: &Value| AnswerRequestInput {
             thread_id: "t".into(),
             request_id: card["id"].as_str().unwrap().into(),
             answer: String::new(),
-            approved: Some(approved),
+            approved: Some(true),
             permission_choice: None,
             question_answers: None,
             skipped: None,
         };
-        adapter.answer_request(answer(true)).await.unwrap();
-        let later = next_card(&mut events).await.expect("the second stage is shown");
-        assert_eq!((later["id"].clone(), later["text"].clone()), (card["id"].clone(), json!("make deploy (stage 2)")));
+        adapter.answer_request(answer(&first)).await.unwrap();
+        let second = next_card(&mut events).await.expect("the second stage is shown");
+        assert_eq!(second["text"], "make deploy (stage 2)");
+        assert_ne!(second["id"], first["id"], "each stage is its own card");
         while let Ok(event) = events.try_recv() {
-            assert!(!matches!(event, ProviderEvent::RequestCleared { .. }), "the answer to the first stage leaves the second: {event:?}");
+            assert!(!matches!(&event, ProviderEvent::RequestCleared { request_id, .. } if *request_id == second["id"]), "the answer to the first stage leaves the second: {event:?}");
         }
-        adapter.answer_request(answer(true)).await.unwrap();
+        assert!(adapter.answer_request(answer(&first)).await.is_err(), "the first stage's answer, sent again, finds no card");
+        assert_eq!(frames(dir.path(), "approval/decide").len(), 1, "and approves nothing");
+        let approval = frames(dir.path(), "approval/decide")[0]["params"]["approvalId"].clone();
+        let session = adapter.shared.records.lock().unwrap()["t"].muse_session_id.clone();
+        adapter.shared.handle_notification(
+            "approval/updated",
+            json!({ "sessionId": session, "approvalId": approval, "subject": { "kind": "shell", "command": "make deploy" }, "availableChoices": [], "currentRequirementId": { "approvalId": approval, "sourceIndex": 0 } }),
+        );
+        assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(event, ProviderEvent::RequestOpened { .. })), "no card for the stage the user answered");
+        adapter.answer_request(answer(&second)).await.unwrap();
         let stages: Vec<Value> = frames(dir.path(), "approval/decide").iter().map(|frame| frame["params"]["requirementId"]["sourceIndex"].clone()).collect();
         assert_eq!(stages, [json!(0), json!(1)]);
         let _ = adapter.disconnect().await;
