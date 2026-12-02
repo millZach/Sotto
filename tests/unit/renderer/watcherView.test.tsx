@@ -647,8 +647,10 @@ describe("Watcher's room", () => {
     view.rerender(tree(left))
     expect(press).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Dismiss the failed turns in 2 threads' })).toBeNull()
-    expect(document.activeElement?.closest('li')).not.toBeNull()
-    expect(screen.getByRole('dialog', { name: 'Threads that need you' })).toContainElement(document.activeElement as HTMLElement)
+    // The row that took its place takes the focus on its name, not its Dismiss, so a second Enter dismisses nothing (#2961).
+    const next = left[Math.min(entries.findIndex(entry => entry.overview.thread.id === 'teardown'), left.length - 1)]!.overview.thread.title
+    expect(document.activeElement).toHaveAttribute('title', next)
+    expect(document.activeElement).toHaveClass('watcher-glance__name')
 
     // Dismissing what is left of the failures, with nothing else waiting, gives the focus to onGone.
     const alone = left.filter(entry => entry.overview.thread.id === 'wav-stall')
@@ -660,6 +662,138 @@ describe("Watcher's room", () => {
     await act(async () => accept(true))
     view.rerender(tree([]))
     await waitFor(() => expect(onGone).toHaveBeenCalledTimes(1))
+  })
+
+  describe('the focus a Dismiss hands on (#2961)', () => {
+    function glanceSetup() {
+      const state = stateWithWatcher()
+      state.host.threads.find(thread => thread.id === 'wav-stall')!.failureId = 'wav-failure'
+      state.host.threads.push({ id: 'teardown', title: 'F1 Engine Teardown', projectId: 'workshop', modelId: 'codex:gpt', providerId: 'codex', status: 'error',
+        messages: [], requests: [], hostId: 'forge', remoteHost: true, hostLabel: 'forge', failureId: 'teardown-failure' })
+      const entries = watcherOverview(state, NOW).filter(row => row.group === 'Needs you')
+        .map(overview => ({ overview, facts: describeThread(state, overview.thread, NOW) }))
+      const answers: ((accepted: boolean) => void)[] = []
+      const onDismiss = vi.fn(() => new Promise<boolean>(resolve => { answers.push(resolve) }))
+      const tree = (waiting: typeof entries, questions: { id: string; question: string }[] = []) =>
+        <><button type="button">Elsewhere</button><WatcherGlance entries={waiting} questions={questions} onOpen={vi.fn()} onShowAll={vi.fn()} allThreadsOpen={false} onDismiss={onDismiss} /></>
+      const without = (...ids: string[]) => entries.filter(entry => !ids.includes(entry.overview.thread.id))
+      return { entries, onDismiss, answers, tree, without }
+    }
+    const open = (count: number) => fireEvent.click(screen.getByRole('button', { name: `Show ${count} threads that need you` }))
+    const dialog = () => within(screen.getByRole('dialog', { name: 'Threads that need you' }))
+
+    it('is dropped when the list closes before the thread leaves, so a later update takes nothing', async () => {
+      const { entries, answers, tree, without } = glanceSetup()
+      const view = render(tree(entries))
+      open(3)
+      fireEvent.click(dialog().getByRole('button', { name: 'Dismiss the failed turn in F1 Engine Teardown' }))
+      fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
+      const count = screen.getByRole('button', { name: 'Show 3 threads that need you' })
+      expect(count).toHaveFocus()
+      // Opened again later, with the focus on the count: the thread leaving then must not pull the focus into the list.
+      open(3)
+      count.focus()
+      await act(async () => answers[0]!(true))
+      view.rerender(tree(without('teardown')))
+      expect(screen.getByRole('button', { name: 'Hide threads that need you' })).toHaveFocus()
+    })
+
+    it('leaves a focus the user moved elsewhere, and ends when the host refuses', async () => {
+      const { entries, answers, tree, without } = glanceSetup()
+      const view = render(tree(entries))
+      open(3)
+      const press = dialog().getByRole('button', { name: 'Dismiss the failed turn in F1 Engine Teardown' })
+      press.focus()
+      fireEvent.click(press)
+      // The host refuses: the row stays and keeps the focus, and nothing waits for it to leave.
+      await act(async () => answers[0]!(false))
+      expect(press).toHaveFocus()
+      // The user moves on to the count; the thread then leaves on its own, by another client's look.
+      const count = screen.getByRole('button', { name: 'Hide threads that need you' })
+      count.focus()
+      view.rerender(tree(without('teardown')))
+      expect(count).toHaveFocus()
+    })
+
+    it('hands the foot\'s focus to the last row left once Dismiss N failed has taken its failures', async () => {
+      const { entries, answers, tree, without } = glanceSetup()
+      const view = render(tree(entries))
+      open(3)
+      const foot = dialog().getByRole('button', { name: 'Dismiss the failed turns in 2 threads' })
+      foot.focus()
+      fireEvent.click(foot)
+      await act(async () => answers[0]!(true))
+      view.rerender(tree(without('teardown', 'wav-stall')))
+      expect(dialog().getByRole('button', { name: 'Open Visual gate flake to answer its permission' })).toHaveFocus()
+    })
+
+    it('hands the foot\'s focus on when its threads leave one host at a time', async () => {
+      const { entries, answers, tree, without } = glanceSetup()
+      const view = render(tree(entries))
+      open(3)
+      const foot = dialog().getByRole('button', { name: 'Dismiss the failed turns in 2 threads' })
+      foot.focus()
+      fireEvent.click(foot)
+      // forge answers first: one failure left, so the foot goes, and the focus with it goes to the row that stays.
+      view.rerender(tree(without('teardown')))
+      const stays = dialog().getByRole('button', { name: 'Open Visual gate flake to answer its permission' })
+      expect(stays).toHaveFocus()
+      // This computer's thread leaves after: the focus stays where it went.
+      await act(async () => answers[0]!(true))
+      view.rerender(tree(without('teardown', 'wav-stall')))
+      expect(stays).toHaveFocus()
+    })
+
+    it('lands on the row after the last pressed one when two presses are in flight, however the rows move meanwhile', async () => {
+      const { entries, tree, without } = glanceSetup()
+      const view = render(tree(entries))
+      open(3)
+      const order = entries.map(entry => entry.overview.thread.id)
+      const failed = order.filter(id => id !== 'visual-gate')
+      expect(failed).toHaveLength(2)
+      const press = (id: string) => {
+        const title = entries.find(entry => entry.overview.thread.id === id)!.overview.thread.title
+        const button = dialog().getByRole('button', { name: `Dismiss the failed turn in ${title}` })
+        button.focus()
+        fireEvent.click(button)
+      }
+      press(failed[0]!)
+      press(failed[1]!)
+      view.rerender(tree(without(failed[0]!)))
+      view.rerender(tree(without(failed[0]!, failed[1]!)))
+      // The second press aimed past the first pressed row, still on its way, at the one row that stays: on its name.
+      expect(document.activeElement).toHaveClass('watcher-glance__name')
+      expect(document.activeElement).toHaveAttribute('title', 'Visual gate flake')
+    })
+
+    it('treats a dismiss that throws as refused, and keeps the row and its focus', async () => {
+      const { entries, without } = glanceSetup()
+      const failing = vi.fn(() => Promise.reject(new Error('host gone')))
+      const view = render(<><WatcherGlance entries={entries} onOpen={vi.fn()} onShowAll={vi.fn()} allThreadsOpen={false} onDismiss={failing} /></>)
+      open(3)
+      const pressed = dialog().getByRole('button', { name: 'Dismiss the failed turn in F1 Engine Teardown' })
+      pressed.focus()
+      fireEvent.click(pressed)
+      await waitFor(() => expect(pressed).not.toHaveAttribute('aria-disabled'))
+      const count = screen.getByRole('button', { name: 'Hide threads that need you' })
+      count.focus()
+      view.rerender(<><WatcherGlance entries={without('teardown')} onOpen={vi.fn()} onShowAll={vi.fn()} allThreadsOpen={false} onDismiss={failing} /></>)
+      expect(count).toHaveFocus()
+    })
+
+    it('offers the foot for a lone failed turn counted past the names', () => {
+      const { entries, onDismiss, tree } = glanceSetup()
+      const failedAlone = entries.filter(entry => entry.overview.thread.id === 'teardown')
+      const questions = [1, 2, 3, 4, 5].map(index => ({ id: `q-${index}`, question: `Question ${index}?` }))
+      render(tree(failedAlone, questions))
+      fireEvent.click(screen.getByRole('button', { name: 'Show the 6 things that need you' }))
+      const line = within(screen.getByRole('dialog', { name: 'What needs you' }))
+      expect(line.queryByRole('button', { name: 'Dismiss the failed turn in F1 Engine Teardown' })).toBeNull()
+      const foot = line.getByRole('button', { name: 'Dismiss the failed turn in 1 thread' })
+      expect(foot).toHaveTextContent('Dismiss 1 failed')
+      fireEvent.click(foot)
+      expect(onDismiss).toHaveBeenCalledWith([{ threadId: 'teardown', failure: 'teardown-failure' }])
+    })
   })
 
   it('offers no Dismiss for a failed turn its host has not named, and leaves a seen failure out of the count', async () => {

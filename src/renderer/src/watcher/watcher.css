@@ -260,7 +260,7 @@
 .watcher-glance__names { margin: 0; padding: 0; list-style: none; }
 /* A row is its name's press, and a failed turn's Dismiss after it (Zach's pick A, December 1, 2026); the row lights as one. */
 .watcher-glance__names > li:has(> .watcher-glance__name) { display: flex; align-items: center; gap: 4px; margin: 0 -8px; border-radius: var(--tt-radius-control); }
-.watcher-glance__names > li:has(> .watcher-glance__name:hover, > .watcher-glance__name:focus-visible, > .watcher-glance__dismiss:hover) { background: var(--tt-hover); }
+.watcher-glance__names > li:has(> .watcher-glance__name:hover, > .watcher-glance__name:focus-visible, > .watcher-glance__dismiss:hover, > .watcher-glance__dismiss:focus-visible) { background: var(--tt-hover); }
 .watcher-glance__name { display: grid; flex: 1 1 auto; grid-template-columns: 8px minmax(0, 1fr) auto; align-items: center; gap: 10px; min-width: 0; min-height: 32px;
   margin: 0; padding: 3px 8px; border: 0; border-radius: var(--tt-radius-control); background: transparent; color: var(--tt-text); font: inherit; line-height: 22px; text-align: left; }
 .watcher-glance__dismiss { flex: none; margin-right: 4px; padding: 2px 6px; border: 0; border-radius: var(--tt-radius-mark); background: transparent; color: var(--tt-text-2);

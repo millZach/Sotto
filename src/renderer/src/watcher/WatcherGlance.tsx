@@ -75,18 +75,29 @@ export function WatcherGlance({ entries, questions = [], onQuestion, onOpen, onS
   const trigger = useRef<HTMLButtonElement>(null)
   const panel = useRef<HTMLDivElement>(null)
   const [dismissing, setDismissing] = useState<ReadonlySet<string>>(new Set())
-  /** Where the row whose Dismiss held the focus stood, so the row that takes its place takes the focus. */
-  const handOff = useRef<number | null>(null)
-  useEffect(() => { if (open) panel.current?.querySelector<HTMLButtonElement>('button')?.focus() }, [open])
+  /**
+   * A Dismiss press waiting for its threads to leave: which threads, and the row the focus goes to when the pressed control
+   * leaves with them, named by its key so rows moving up meanwhile change nothing. It ends when they have all left, when
+   * the host refuses, or when the list closes.
+   */
+  const handOff = useRef<{ readonly ids: readonly string[]; readonly target: string | undefined } | null>(null)
+  useEffect(() => {
+    if (open) panel.current?.querySelector<HTMLButtonElement>('button')?.focus()
+    else handOff.current = null
+  }, [open])
   useLayoutEffect(() => {
-    const at = handOff.current
-    if (at === null || panel.current === null) return
+    const press = handOff.current
+    if (press === null) return
+    if (panel.current === null) { handOff.current = null; return }
     const active = document.activeElement
-    if (active !== null && active !== document.body && panel.current.contains(active)) return
-    handOff.current = null
-    const items = [...panel.current.querySelectorAll<HTMLElement>('.watcher-glance__names > li')]
-    const next = items[Math.min(at, items.length - 1)]
-    ;(next?.querySelector<HTMLButtonElement>('.watcher-glance__dismiss') ?? next?.querySelector<HTMLButtonElement>('button') ?? trigger.current)?.focus()
+    if (active === null || active === document.body) {
+      // The pressed control left, with its row or as the foot did when its count fell, and took the focus with it: the
+      // target row's name takes it, never its Dismiss, so a second press opens a thread rather than dismissing another.
+      handOff.current = null
+      const rows = [...panel.current.querySelectorAll<HTMLElement>('.watcher-glance__names > li')]
+      const row = rows.find(item => item.dataset.glanceKey === press.target) ?? rows.at(-1)
+      ;(row?.querySelector<HTMLButtonElement>('button') ?? trigger.current)?.focus()
+    } else if (!entries.some(entry => press.ids.includes(entry.overview.thread.id))) handOff.current = null
   }, [entries])
   useEffect(() => { if (open && document.activeElement === document.body) trigger.current?.focus() }, [open, entries])
   useEffect(() => {
@@ -108,15 +119,25 @@ export function WatcherGlance({ entries, questions = [], onQuestion, onOpen, onS
   const failureOf = onDismiss ? dismissableFailures(entries) : new Map<string, GlanceFailure>()
   const failures = [...failureOf.values()]
   const failedCount = shownCount(failures.length)
-  const dismiss = (named: readonly GlanceFailure[], from: HTMLElement): void => {
-    const ids = named.map(item => item.threadId)
+  // Each named failure has its row's Dismiss; one counted past the names has only the foot's, which then stands even alone.
+  const unnamedFailure = failures.some(item => !named.some(entry => entry.overview.thread.id === item.threadId))
+  /** The rows in the order they stand, by key: Watcher's own questions, the named threads, then the count of the rest. */
+  const rowKeys = [...asks.map(({ id }) => `question:${id}`), ...named.map(entry => entry.overview.thread.id), ...more > 0 ? ['more'] : []]
+  const dismiss = (toDismiss: readonly GlanceFailure[], from: HTMLElement): void => {
+    const ids = toDismiss.map(item => item.threadId)
     if (onDismiss === undefined || ids.length === 0 || ids.some(id => dismissing.has(id))) return
-    const item = from.closest('li')
-    handOff.current = item?.parentElement ? [...item.parentElement.children].indexOf(item) : null
+    // A row hands the focus to the row after it that stays, or else the one before; the foot, below every row, to the
+    // last row that stays. A row whose own Dismiss is still on its way is not one that stays.
+    const staying = (key: string): boolean => !ids.includes(key) && !dismissing.has(key)
+    const at = rowKeys.indexOf(from.closest<HTMLElement>('.watcher-glance__names > li')?.dataset.glanceKey ?? '')
+    const target = at < 0 ? rowKeys.findLast(staying) : rowKeys.slice(at + 1).find(staying) ?? rowKeys.slice(0, at).findLast(staying)
+    const press = { ids, target }
+    handOff.current = press
     const leavesNothing = questions.length === 0 && entries.every(entry => ids.includes(entry.overview.thread.id))
     setDismissing(current => new Set([...current, ...ids]))
-    void onDismiss(named).then(accepted => {
-      if (accepted && leavesNothing) requestAnimationFrame(() => { if (!section.current?.isConnected) onGone?.() })
+    void onDismiss(toDismiss).catch(() => false).then(accepted => {
+      if (!accepted) { if (handOff.current === press) handOff.current = null; return }
+      if (leavesNothing) requestAnimationFrame(() => { if (!section.current?.isConnected) onGone?.() })
     }).finally(() => setDismissing(current => new Set([...current].filter(id => !ids.includes(id)))))
   }
   return <section ref={section} className="watcher-glance" aria-labelledby={heading} onKeyDown={event => {
@@ -130,7 +151,7 @@ export function WatcherGlance({ entries, questions = [], onQuestion, onOpen, onS
       onClick={() => setOpen(value => !value)}><Plural value={waiting} one="# needs you" other="# need you" /><span className="watcher-glance__chevron" aria-hidden="true" /></button>
     {open ? <div ref={panel} className="watcher-glance__panel" id={list} role="dialog" aria-label={questions.length > 0 ? t`What needs you` : t`Threads that need you`}>
     <ul className="watcher-glance__names">
-      {asks.map(({ id, question: asked }) => <li key={id}>
+      {asks.map(({ id, question: asked }) => <li key={id} data-glance-key={`question:${id}`}>
         <button type="button" className="watcher-glance__name tt-focusable" aria-label={t`Go to Watcher’s question in this conversation: ${asked}`} title={asked}
           onClick={() => { onQuestion?.(id); setOpen(false) }}>
           <span className="watcher-row__ring" data-tone="needs" aria-hidden="true" />
@@ -148,7 +169,7 @@ export function WatcherGlance({ entries, questions = [], onQuestion, onOpen, onS
         const here = (kind === 'question' || kind === 'permission') && onJump !== undefined && inline?.has(thread.id) === true
         const requestId = entry.facts.request?.requestId ?? thread.requests[0]?.id
         const failure = failureOf.get(thread.id)
-        return <li key={thread.id}>
+        return <li key={thread.id} data-glance-key={thread.id}>
           <button type="button" className="watcher-glance__name tt-focusable" aria-label={here ? goToAskLabel(thread.title, kind) : openAtRequestLabel(thread.title, kind)} title={thread.title}
             onClick={event => { if (!(here && !event.shiftKey && onJump?.(thread.id, requestId) === true)) press.onClick(event); setOpen(false) }} onKeyDown={press.onKeyDown}>
             <span className="watcher-row__ring" data-tone={kind === 'failed' ? 'failed' : 'needs'} aria-hidden="true" />
@@ -160,9 +181,9 @@ export function WatcherGlance({ entries, questions = [], onQuestion, onOpen, onS
             {t`Dismiss`}</button> : null}
         </li>
       })}
-      {more > 0 ? <li><button type="button" className="watcher-glance__more tt-focusable" aria-label={t`${more} more need you. Show all threads`} onClick={event => onShowAll(event.currentTarget)}><Trans>{more} more</Trans></button></li> : null}
+      {more > 0 ? <li data-glance-key="more"><button type="button" className="watcher-glance__more tt-focusable" aria-label={t`${more} more need you. Show all threads`} onClick={event => onShowAll(event.currentTarget)}><Trans>{more} more</Trans></button></li> : null}
     </ul>
-    {failures.length >= 2 ? <div className="watcher-glance__foot">
+    {failures.length >= 2 || unnamedFailure ? <div className="watcher-glance__foot">
       <button type="button" className="watcher-glance__dismiss tt-focusable" aria-label={plural(failures.length, { one: `Dismiss the failed turn in ${{ threads: failedCount }} thread`, other: `Dismiss the failed turns in ${{ threads: failedCount }} threads` })}
         aria-disabled={failures.some(item => dismissing.has(item.threadId)) || undefined} onClick={event => dismiss(failures, event.currentTarget)}>
         {t({ message: `Dismiss ${failedCount} failed`, comment: '{failedCount} is how many threads whose last turn failed, in Watcher\'s needs-you list.' })}</button>
