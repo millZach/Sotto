@@ -18,22 +18,32 @@ import { AtomicJsonStore } from '../storage/atomicJsonStore'
  */
 
 /** A non-empty ISO timestamp, or null. */
-const stampOrNull = (value: string | null | undefined): string | null => typeof value === 'string' && value.length > 0 ? value : null
+export const stampOrNull = (value: string | null | undefined): string | null => typeof value === 'string' && value.length > 0 ? value : null
 
 /** Effective workspace settlement timestamp for a thread: its own stamp, or its project's when inherited. */
-export function effectiveSettledAt(thread: Pick<AgentThread, 'workspaceSettledAt'>, project?: Pick<AgentProject, 'workspaceSettledAt'>): string | null {
-  return stampOrNull(thread.workspaceSettledAt) ?? stampOrNull(project?.workspaceSettledAt)
+export function effectiveSettledAt(thread: Pick<AgentThread, 'workspaceSettledAt'>, project?: Pick<AgentProject, 'workspaceSettledAt'> | string | null): string | null {
+  const projectStamp = typeof project === 'string' || project === null || project === undefined ? project : project.workspaceSettledAt
+  return stampOrNull(thread.workspaceSettledAt) ?? stampOrNull(projectStamp)
 }
 
-/** Latest activity timestamp recorded on a thread, in ms, or NaN when none is valid. */
+/**
+ * Latest work activity timestamp recorded on a thread, in ms, or NaN when none is valid. Prefers actual conversation/turn
+ * timestamps (`lastMessageAt`, `runningTurnStartedAt`, newest message) so metadata-only `updatedAt` refreshes do not look
+ * like newer work; falls back to `updatedAt` only when no conversation timestamp exists.
+ */
 export function latestThreadActivityMs(thread: Pick<AgentThread, 'updatedAt' | 'summary' | 'messages'>): number {
   let latest = Number.NaN
-  for (const raw of [thread.updatedAt, thread.summary?.lastMessageAt, thread.summary?.runningTurnStartedAt, thread.messages.at(-1)?.createdAt]) {
+  for (const raw of [thread.summary?.lastMessageAt, thread.summary?.runningTurnStartedAt, thread.messages.at(-1)?.createdAt]) {
     if (typeof raw !== 'string' || raw.length === 0) continue
     const parsed = Date.parse(raw)
     if (Number.isFinite(parsed) && (!Number.isFinite(latest) || parsed > latest)) latest = parsed
   }
-  return latest
+  if (Number.isFinite(latest)) return latest
+  if (typeof thread.updatedAt === 'string' && thread.updatedAt.length > 0) {
+    const parsed = Date.parse(thread.updatedAt)
+    if (Number.isFinite(parsed)) return parsed
+  }
+  return Number.NaN
 }
 
 /**
@@ -132,6 +142,20 @@ export function childActiveAfterSettle(activityAt: number, parentSettledAt: stri
   if (!parentSettledAt || !Number.isFinite(activityAt)) return false
   const parent = Date.parse(parentSettledAt)
   return Number.isFinite(parent) && activityAt > parent + SETTLE_CASCADE_SKEW_MS
+}
+
+/**
+ * Whether an unsettled cross-machine child should be settled during connect/reconnect reconciliation for a settled parent:
+ * either it was previously unreached (`left`), or this parent settlement has not been reconciled yet (and the child is not
+ * already recorded as `settled`/`uncertain`) with no newer work past `SETTLE_CASCADE_SKEW_MS`.
+ */
+export function isReconcileSettleCandidate(child: Pick<DelegatedElsewhere, 'key' | 'settledAt' | 'projectSettled' | 'activityAt'>,
+  parentSettledAt: string | null | undefined, record: CascadedSettle | undefined): boolean {
+  if (child.settledAt !== null || child.projectSettled) return false
+  if (record?.left.has(child.key)) return true
+  if (record?.parentSettledAt === parentSettledAt) return false
+  if (record?.settled.has(child.key) || record?.uncertain.has(child.key)) return false
+  return !childActiveAfterSettle(child.activityAt, parentSettledAt)
 }
 
 /**

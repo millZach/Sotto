@@ -693,6 +693,7 @@ impl CascadedSettlesStore {
         uncertain: Vec<String>,
     ) -> Result<(), String> {
         let fits = |k: &String| !k.is_empty() && k.len() <= CASCADED_SETTLE_KEY_MAX;
+        let previous = self.entries.iter().find(|e| e.parent == parent).cloned();
         self.entries.retain(|e| e.parent != parent);
         if parent.is_empty() || parent.len() > CASCADED_SETTLE_KEY_MAX {
             return self.persist();
@@ -700,6 +701,9 @@ impl CascadedSettlesStore {
         let settled: Vec<String> = settled.into_iter().filter(fits).collect();
         let left: Vec<String> = left.into_iter().filter(fits).collect();
         let uncertain_clean: Vec<String> = uncertain.into_iter().filter(fits).collect();
+        let settled_stamps = previous.as_ref().and_then(|prev| prev.settled_stamps.as_ref()).map(|stamps| {
+            stamps.iter().filter(|(k, _)| settled.iter().any(|s| s == *k)).map(|(k, v)| (k.clone(), v.clone())).collect::<std::collections::BTreeMap<_, _>>()
+        }).filter(|stamps| !stamps.is_empty());
         self.entries.push(CascadedSettleEntry {
             parent: parent.to_string(),
             settled,
@@ -709,8 +713,8 @@ impl CascadedSettlesStore {
             } else {
                 Some(uncertain_clean)
             },
-            parent_settled_at: None,
-            settled_stamps: None,
+            parent_settled_at: previous.and_then(|prev| prev.parent_settled_at),
+            settled_stamps,
         });
         if self.entries.len() > CASCADED_SETTLES_MAX {
             self.entries.remove(0);

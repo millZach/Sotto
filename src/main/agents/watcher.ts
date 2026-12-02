@@ -2060,11 +2060,11 @@ export class WatcherService implements WatcherControlHooks {
     const monitor = thread.monitoring?.[0]
     if (monitor) return `monitoring[${monitor.id}]`
   }
-  /** The threads a thread delegated to, on this computer and connected paired hosts, which settle with it (ADR-0081, #1726). */
+  /** The threads a thread delegated to, on this computer and (when cross-machine work is on) connected paired hosts, which settle with it (ADR-0081, #1726). */
   private settlesWith(thread: AgentThread): AgentThread[] {
     const ownHost = this.hostId()
     const parentHost = thread.hostId ?? ownHost
-    if (!this.remote) {
+    if (this.options.crossMachine !== true || !this.remote) {
       const threads = this.owningSnapshot(parentHost)?.threads ?? []
       return threads.some(item => item.delegatedBy) ? delegatedThreadsBelow(threads, thread.id).flatMap(id => threads.find(item => item.id === id) ?? []) : []
     }

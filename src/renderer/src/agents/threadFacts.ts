@@ -525,8 +525,7 @@ const isDelegatedChild = (thread: Pick<AgentThread, 'id' | 'delegatedBy' | 'swar
  * into Open or Recent. Threads with no listed parent, or in a loop of links, are not in the map; `withoutDelegated` still
  * keeps them out of top-level Open/Recent/Settled and surfaces them only in Needs you when they wait on the user.
  */
-export function delegationTops(threads: readonly Pick<AgentThread, 'id' | 'delegatedBy' | 'swarm'>[], _settled?: (threadId: string) => boolean, swarms = false): ReadonlyMap<string, string> {
-  void _settled
+export function delegationTops(threads: readonly Pick<AgentThread, 'id' | 'delegatedBy' | 'swarm'>[], swarms = false): ReadonlyMap<string, string> {
   // A swarm lead has its own row, even when another thread delegated the swarm. Its angles remain under that lead.
   const parents = new Map<string, string | undefined>(threads.map(thread => [thread.id, isDelegatedChild(thread, swarms) ? thread.delegatedBy : undefined]))
   const tops = new Map<string, string>()
@@ -593,7 +592,9 @@ function withoutDelegated(rows: readonly ThreadRow[], tops: ReadonlyMap<string, 
       }
     }
     if (isDelegatedChild(row.thread, swarms)) {
-      if (needRank(rolled) > 0) needsRows.push(rolled)
+      // Match iPhone (#2866): an orphaned delegated thread never leaks into Open/Recent/Settled, and surfaces in Needs you
+      // only while it (or a child rolled up onto it) has a live approval or question waiting on the user.
+      if (rolled.waitingFor !== null) needsRows.push(rolled)
       continue
     }
     listed.push(rolled)
@@ -806,7 +807,7 @@ export function settledShelfRows(folders: readonly ProjectFolder[], wordOnly: Re
  * before the search narrows them, so searching never changes it (ADR-0135).
  */
 export function organizeWorkspace(state: AgentState, allRows: readonly ThreadRow[], query: string, activeProjectId: string | null = null, delegation = false, now: number = Date.now(), swarms = false, snoozes?: ReadonlyMap<string, number>, words?: ReadonlyMap<string, unknown>): WorkspaceOrganization {
-  const tops = delegation ? delegationTops(state.host.threads, undefined, swarms) : undefined
+  const tops = delegation ? delegationTops(state.host.threads, swarms) : undefined
   const { listed: rows, needsRows } = delegation ? withoutDelegated(allRows, tops!, now, swarms) : { listed: allRows, needsRows: allRows }
   const { matching, listed, wordOnly } = listThreads(rows, query, words)
   const isListed = new Set(listed)

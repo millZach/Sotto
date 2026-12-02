@@ -14,14 +14,14 @@ import { agentControlFixture } from '../fixtures/agentControlFixture'
 const cleanups: (() => Promise<void>)[] = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
 
-async function fixture(on = true, babysittingRetired = false, pullRequestState?: (url: string) => Promise<{ state: 'open' | 'closed' | 'merged'; headRefName: string; headRefOid: string | null }>) {
+async function fixture(on = true, babysittingRetired = false, pullRequestState?: (url: string) => Promise<{ state: 'open' | 'closed' | 'merged'; headRefName: string; headRefOid: string | null }>, crossMachine = false) {
   const workspace = await workspaceFixture()
   cleanups.push(workspace.remove)
   const f = await agentControlFixture({ directory: workspace.root, host: workspace.host, credentialOptions: { mode: 'unavailable' },
     control: { watcherEnabled: true, historyEnabled: () => true } })
   const setting = { on }
   const service = new WatcherService({ directory: f.root, host: workspace.host, control: f.control, historyEnabled: () => true,
-    ordinaryBatch: { quietMs: 50, maxMs: 200 }, settleWithoutAsking: () => setting.on, settledLookAfterMs: 0, ...babysittingRetired ? { babysittingRetired } : {}, ...pullRequestState ? { pullRequestState } : {} })
+    ordinaryBatch: { quietMs: 50, maxMs: 200 }, settleWithoutAsking: () => setting.on, settledLookAfterMs: 0, ...crossMachine ? { crossMachine: true } : {}, ...babysittingRetired ? { babysittingRetired } : {}, ...pullRequestState ? { pullRequestState } : {} })
   const tools = new WatcherToolServer(service)
   workspace.host.useWatcherTools(tools)
   cleanups.push(async () => { service.close(); await tools.close(); f.control.dispose(); await f.control.closed(); await workspace.stop() })
@@ -342,7 +342,7 @@ it.each([
 })
 
 it('refuses settle_thread when a cross-machine delegated child on a paired host is still running (#1726)', async () => {
-  const f = await fixture(), parent = await f.watched(), requestId = await f.request()
+  const f = await fixture(true, false, undefined, true), parent = await f.watched(), requestId = await f.request()
   await f.endTurn(parent.threadId)
   const FORGE = '22222222-2222-4222-8222-222222222222'
   let childStatus: AgentThread['status'] = 'running'

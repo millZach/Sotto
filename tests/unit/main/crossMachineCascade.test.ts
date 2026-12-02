@@ -518,7 +518,7 @@ describe('Stop, Settle and Restore across machines', () => {
     } finally { router.dispose() }
   })
 
-  it('restores cascaded children on reconnect when a parent was reopened while disconnected (#1726)', async () => {
+  it('restores cascaded children on reconnect when a parent was reopened while disconnected or while the child host was away (#1726)', async () => {
     const settles = new CascadedSettles()
     await settles.keep(parentKey, {
       settled: new Set([hostEntityKey(FORGE, 'check')]),
@@ -535,6 +535,37 @@ describe('Stop, Settle and Restore across machines', () => {
       router.add(forge.connection)
       await vi.waitFor(() => expect(forge.command).toHaveBeenCalledWith({ type: 'restore-thread', threadId: 'check' }, desktopWindowClient()))
       await vi.waitFor(() => expect(settles.of(parentKey)).toBeUndefined())
+    } finally { router.dispose() }
+    // Parent reopened while desktop is connected and forge is away: un-restored forge child stays recorded and restores when forge reconnects.
+    const liveSettles = new CascadedSettles()
+    const live = machines(true, { status: 'idle' }, { forge: { status: 'idle' }, mac: { status: 'idle' } },
+      { cascadedSettles: liveSettles }, { local: () => SETTLED_AT, forge: () => '2026-10-28T10:00:02.000Z', mac: () => '2026-10-28T10:00:03.000Z' })
+    try {
+      await live.router.command({ type: 'settle-thread', threadId: parentKey }, desktopWindowClient())
+      live.forge.command.mockClear(); live.mac.command.mockClear()
+      live.forge.away()
+      live.local.updateThread('parent', { workspaceSettledAt: null })
+      await vi.waitFor(() => expect(live.mac.command).toHaveBeenCalledWith({ type: 'restore-thread', threadId: 'mac-check' }, desktopWindowClient()))
+      expect(live.forge.command).not.toHaveBeenCalled()
+      await vi.waitFor(() => expect([...liveSettles.of(parentKey)?.settled ?? []]).toEqual([hostEntityKey(FORGE, 'check')]))
+      // Forge reconnects: reconciliation restores check and then forgets the record.
+      live.forge.back()
+      live.router.replace(live.forge.connection)
+      await vi.waitFor(() => expect(live.forge.command).toHaveBeenCalledWith({ type: 'restore-thread', threadId: 'check' }, desktopWindowClient()))
+      await vi.waitFor(() => expect(liveSettles.of(parentKey)).toBeUndefined())
+    } finally { live.router.dispose() }
+  })
+
+  it('prefers conversation timestamps over metadata-only updatedAt when checking newer child activity (#1726)', async () => {
+    const router = new DesktopHostRouter(emptyDesktopState, { crossMachineWork: true })
+    const local = host(LOCAL, 'local', 'This computer', [{ id: 'parent', status: 'idle', workspaceSettledAt: SETTLED_AT }], () => SETTLED_AT)
+    const forge = host(FORGE, 'remote', 'forge', [
+      { id: 'refreshed-child', status: 'idle', delegatedBy: 'relay:desktop-a:parent', updatedAt: '2026-10-28T10:30:00.000Z', summary: { messageCount: 1, activityCount: 0, lastMessageAt: '2026-10-28T09:55:00.000Z' } },
+    ], () => '2026-10-28T11:00:00.000Z')
+    try {
+      router.add(local.connection)
+      router.add(forge.connection)
+      await vi.waitFor(() => expect(forge.command).toHaveBeenCalledWith({ type: 'settle-thread', threadId: 'refreshed-child' }, desktopWindowClient()))
     } finally { router.dispose() }
   })
 })

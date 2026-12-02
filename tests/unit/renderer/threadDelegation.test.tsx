@@ -215,6 +215,9 @@ describe('delegated threads in the sidebar', () => {
     expect(ids(state)).not.toContain(GRANDCHILD)
     expect(folderOf(state).listedAs).toEqual(new Map([[GRANDCHILD, CHILD]]))
     expect(folderOf(state).needsYou.entries.map(entry => entry.row.thread.id)).not.toContain(CHILD)
+    // An orphaned child that only failed (no pending approval/question) stays out of Needs you too (matching iPhone #2866).
+    state.host.threads.find(thread => thread.id === CHILD)!.status = 'error'
+    expect(folderOf(state).needsYou.entries.map(entry => entry.row.thread.id)).not.toContain(CHILD)
     // When an orphaned child (or its grandchild) waits on the user, it surfaces in Needs you so no request is stranded.
     state.host.threads.find(thread => thread.id === GRANDCHILD)!.requests = [{ id: 'orphan-ask', kind: 'question', text: 'Continue?', options: [] }]
     const waitingOrphan = folderOf(state)
