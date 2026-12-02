@@ -42,6 +42,9 @@ const REAPER_SWEEP: Duration = Duration::from_secs(5 * 60);
 const UNCONFIRMED_PROMPT_HOLD: Duration = Duration::from_secs(60);
 /// How long a thread's new server may take to open its event stream, which it does before anything is asked of it.
 const STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a thread's event stream may say nothing before its server is taken as gone: OpenCode writes a heartbeat every
+/// 15 seconds (Node's `STREAM_SILENCE_MS`).
+const STREAM_SILENCE: Duration = Duration::from_secs(45);
 /// What a turn whose server stopped under it says, as Node's `SERVER_LOST`.
 const SERVER_LOST: &str = "OpenCode stopped before this reply finished, so it may be cut short. Send a message to carry on.";
 /// How long OpenCode may take to connect one of Sotto's tool servers, from its add to its listing as connected: it may
@@ -70,6 +73,8 @@ pub struct OpenCodeAdapterConfig {
     pub session_idle: Duration,
     /// How often idle and outdated thread servers are looked for (Node's `reaperSweepMs`); a test shortens it.
     pub reaper_sweep: Duration,
+    /// How long a thread's event stream may be silent before its server is taken as gone; a test shortens it.
+    pub stream_silence: Duration,
 }
 
 impl OpenCodeAdapterConfig {
@@ -87,6 +92,7 @@ impl OpenCodeAdapterConfig {
             side_writing_deadline: crate::side_writing::SIDE_WRITING_DEADLINE,
             session_idle: SESSION_IDLE,
             reaper_sweep: REAPER_SWEEP,
+            stream_silence: STREAM_SILENCE,
         }
     }
 
@@ -104,6 +110,7 @@ impl OpenCodeAdapterConfig {
             side_writing_deadline: crate::side_writing::SIDE_WRITING_DEADLINE,
             session_idle: SESSION_IDLE,
             reaper_sweep: REAPER_SWEEP,
+            stream_silence: STREAM_SILENCE,
         }
     }
 
@@ -377,8 +384,9 @@ impl OpenCodeServerHandle {
             let auth = server.auth_header.clone();
             let closing = Arc::clone(&server.closing);
             let own = Arc::downgrade(&server);
+            let silence = config.stream_silence;
             let task = tokio::spawn(async move {
-                let _ = run_sse_loop(port, &auth, &events, &closing, opened_tx).await;
+                let _ = run_sse_loop(port, &auth, &events, &closing, opened_tx, silence).await;
                 // A stream Sotto did not close ends only when its server has gone (Node's `stream.ended` with an error).
                 if let Some(server) = own.upgrade() {
                     server.stream_ended.store(true, Ordering::SeqCst);
@@ -2307,37 +2315,35 @@ fn decode_chunked(mut input: &[u8]) -> Vec<u8> {
 }
 
 /// Follows one thread's server's event stream until it ends. `opened` is told on the first frame, which OpenCode sends as
-/// soon as the stream is open (Node's `connected`); a stream refused, or ended before it, never tells it.
+/// soon as the stream is open (Node's `connected`); a stream refused, or ended before it, never tells it. Each step has
+/// `silence` to finish, so any line, a heartbeat comment included, restarts the clock, and a stream silent past it ends
+/// with an error (Node's `STREAM_SILENCE_MS`).
 async fn run_sse_loop(
     port: u16,
     auth_header: &str,
     events: &ServerEvents,
     closing: &AtomicBool,
     opened: oneshot::Sender<()>,
+    silence: Duration,
 ) -> Result<(), String> {
     let mut opened = Some(opened);
-    let mut stream = TcpStream::connect(("127.0.0.1", port))
-        .await
-        .map_err(|e| e.to_string())?;
+    let mut stream = within(silence, TcpStream::connect(("127.0.0.1", port))).await?;
     let req = format!(
         "GET /api/event HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: {auth_header}\r\nAccept: text/event-stream\r\n\r\n"
     );
-    stream
-        .write_all(req.as_bytes())
-        .await
-        .map_err(|e| e.to_string())?;
-    stream.flush().await.map_err(|e| e.to_string())?;
+    within(silence, stream.write_all(req.as_bytes())).await?;
+    within(silence, stream.flush()).await?;
 
     let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
-    reader.read_line(&mut status_line).await.map_err(|e| e.to_string())?;
+    within(silence, reader.read_line(&mut status_line)).await?;
     if status_line.split_whitespace().nth(1) != Some("200") {
         return Err("OpenCode refused its event stream.".into());
     }
     // Skip HTTP response headers.
     loop {
         let mut line = String::new();
-        let n = reader.read_line(&mut line).await.map_err(|e| e.to_string())?;
+        let n = within(silence, reader.read_line(&mut line)).await?;
         if n == 0 || line == "\r\n" || line == "\n" {
             break;
         }
@@ -2346,7 +2352,7 @@ async fn run_sse_loop(
     let mut data_buf = String::new();
     loop {
         let mut line = String::new();
-        let n = reader.read_line(&mut line).await.map_err(|e| e.to_string())?;
+        let n = within(silence, reader.read_line(&mut line)).await?;
         if n == 0 {
             break;
         }
@@ -2382,6 +2388,14 @@ async fn run_sse_loop(
         }
     }
     Ok(())
+}
+
+/// One step of an event stream, which fails once it has taken longer than `silence`.
+async fn within<T>(silence: Duration, step: impl std::future::Future<Output = std::io::Result<T>>) -> Result<T, String> {
+    match tokio::time::timeout(silence, step).await {
+        Ok(done) => done.map_err(|error| error.to_string()),
+        Err(_) => Err("OpenCode stopped answering on its event stream.".into()),
+    }
 }
 
 /// The rule set the thread's own provider session reports it holds now, from a `session.permissions` event.
@@ -2992,6 +3006,46 @@ mod tests {
             assert!(shared.awaiting_turn.lock().unwrap().contains_key(id), "{id}'s unseen prompt is kept");
             assert!(shared.background.lock().unwrap().get(id).is_some_and(BackgroundWork::holds), "{id}'s background work is kept");
         }
+    }
+
+    /// A thread's server whose event stream goes silent, though its process stays up, is taken as gone once the silence
+    /// passes its limit: its turn ends as interrupted with Node's words. Heartbeats alone keep a quiet stream open.
+    #[tokio::test]
+    async fn a_silent_event_stream_ends_its_servers_turn() {
+        let fake = Fake::new(json!({ "migrationMs": 1, "heartbeatMs": 100 }));
+        let mut config = fake.config();
+        config.stream_silence = Duration::from_millis(600);
+        let adapter = OpenCodeAdapter::new(config);
+        let (events, mut received) = mpsc::unbounded_channel();
+        adapter.connect(events).await.unwrap();
+        adapter.send_message(send("a", "m-1", &fake.folder())).await.unwrap();
+        let session = session_of(&adapter, "a");
+        eventually(|| adapter.shared.active_turns.lock().unwrap().contains_key("a"), "the turn ran").await;
+        let port = port_of(&adapter, "a").unwrap();
+
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        assert_eq!(port_of(&adapter, "a"), Some(port), "heartbeats keep a stream with nothing else to say open");
+        assert!(adapter.shared.active_turns.lock().unwrap().contains_key("a"));
+
+        fake.drive_taken(&session, json!({ "type": "silent" })).await;
+        let mut said = None;
+        eventually(
+            || {
+                while let Ok(event) = received.try_recv() {
+                    if let ProviderEvent::ActivityUpserted { activity, .. } = event {
+                        said = activity["error"].as_str().map(ToString::to_string);
+                    }
+                }
+                said.is_some()
+            },
+            "the turn ended once the stream fell silent",
+        )
+        .await;
+        assert_eq!(said.as_deref(), Some(SERVER_LOST));
+        assert!(!adapter.shared.busy("a"));
+        assert_eq!(port_of(&adapter, "a"), None);
+        eventually(|| std::net::TcpStream::connect(("127.0.0.1", port)).is_err(), "the silent server was stopped").await;
+        adapter.disconnect().await.unwrap();
     }
 
     /// Three threads' first servers on a data folder with no database start one after another until it exists: OpenCode
