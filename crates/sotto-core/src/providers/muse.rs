@@ -193,18 +193,19 @@ enum MuseAsk {
 }
 
 impl MuseAsk {
-    /// What a read of Muse's list knows it by: an approval's own ID, whichever its stage, and a question's card ID.
+    /// What a read of Muse's list knows it by: an approval's own ID, whichever its stage, and a question's (`muse_question_key`).
     fn key(&self) -> String {
         match self {
             Self::Approval(approval) => approval["approvalId"].as_str().unwrap_or_default().to_string(),
-            Self::Question(_) => self.card_id(),
+            Self::Question(input) => muse_question_key(&input["userInputId"]),
         }
     }
 
+    /// Node's ID for the card, which is also what both host programs save once it is answered (`answeredRequestIds`).
     fn card_id(&self) -> String {
         match self {
             Self::Approval(approval) => muse_approval_card_id(approval["approvalId"].as_str().unwrap_or_default(), &approval["currentRequirementId"]),
-            Self::Question(input) => muse_id("input", input["userInputId"].as_str().unwrap_or_default()),
+            Self::Question(input) => input["userInputId"].as_str().unwrap_or_default().to_string(),
         }
     }
 
@@ -848,13 +849,13 @@ impl MuseSharedState {
             }
             "userInput/settled" => {
                 // Whichever thread has its card, as in Node.
-                let card_id = muse_id("input", said["userInputId"].as_str().unwrap_or_default());
+                let key = muse_question_key(&said["userInputId"]);
                 let mut requests = self.requests.lock().unwrap();
-                requests.note(owner, &card_id);
-                let shown_in = requests.cards.get(&card_id).map(|request| request.thread_id.clone());
+                requests.note(owner, &key);
+                let shown_in = said["userInputId"].as_str().and_then(|card_id| requests.cards.get(card_id)).map(|request| request.thread_id.clone());
                 drop(requests);
                 if let Some(thread_id) = shown_in {
-                    self.end_requests(&thread_id, |_, up, _| up == card_id);
+                    self.end_requests(&thread_id, |_, up, _| up == key);
                 }
             }
             _ => self.show(owner, MuseAsk::Question(said.clone()), host, None),
@@ -1205,7 +1206,7 @@ impl MspProcess {
         let listed = self.request("approval/listPending", json!({ "sessionId": session_id }), timeout_ms).await?;
         let (approvals, questions) = listed_requests(&listed).ok_or_else(|| MspRejection::plain("Muse did not list its open requests."))?;
         let mut held: HashSet<String> = approvals.iter().filter_map(|approval| approval["approvalId"].as_str()).map(str::to_string).collect();
-        held.extend(questions.iter().filter_map(|question| question["userInputId"].as_str()).map(|id| muse_id("input", id)));
+        held.extend(questions.iter().map(|question| muse_question_key(&question["userInputId"])));
         if self.over() {
             return Err(MspRejection::plain("Muse stopped before its open requests could be shown."));
         }
@@ -2355,6 +2356,11 @@ fn muse_approval_card_id(approval_id: &str, requirement_id: &Value) -> String {
     format!("muse-approval-{}", crate::providers::hex_encode(&Sha256::digest(stage.to_string().as_bytes())))
 }
 
+/// A question's key among a thread's requests, apart from an approval's of the same ID, as Node's is.
+fn muse_question_key(user_input_id: &Value) -> String {
+    muse_id("input", user_input_id.as_str().unwrap_or_default())
+}
+
 /// An approval as the thread's card for its current stage.
 fn muse_approval_card(card_id: &str, approval: &Value) -> Value {
     let text = approval.get("subject").and_then(|s| s.get("command").or_else(|| s.get("toolName"))).and_then(Value::as_str).unwrap_or("Approve Muse action?");
@@ -3114,7 +3120,9 @@ mod tests {
         assert_eq!((&shown["id"], &shown["text"], &shown["kind"]), (&card["id"], &json!("Which database?"), &json!("question")));
         assert_eq!(turns(), 1, "no turn is started over it");
         adapter.answer_request(AnswerRequestInput { answer: "SQLite".into(), approved: None, ..deny(&shown) }).await.unwrap();
-        assert_eq!(frames(dir.path(), "userInput/answer")[0]["params"]["answers"], json!([{ "questionId": "q1", "text": "SQLite" }]));
+        let answered = &frames(dir.path(), "userInput/answer")[0]["params"];
+        assert_eq!(answered["answers"], json!([{ "questionId": "q1", "text": "SQLite" }]));
+        assert_eq!((&card["id"], answered_ids(dir.path())), (&answered["userInputId"], vec![card["id"].clone()]), "saved by Muse's own ID, which is Node's card's");
         assert!(up().is_empty());
         adapter.send_message(send("t", "m-3", dir.path())).await.unwrap();
         // One left up by a disconnect stays as it is while Muse still asks it, and goes once Muse has settled it.
@@ -3145,7 +3153,10 @@ mod tests {
         }
         adapter.shared.show("t", asked("input-2"), &host, None);
         adapter.shared.end_requests("t", |requests, key, _| requests.unchanged("t", key, read.since));
-        assert_eq!(up(), [muse_id("input", "input-2")]);
+        assert_eq!(up(), ["input-2"]);
+        // Nor is an approval taken for a question of the same ID.
+        assert!(adapter.shared.hear_request("approval/resolved", &json!({ "sessionId": session, "approvalId": "input-2" }), "t", &host));
+        assert_eq!(up(), ["input-2"]);
         // One that is up stays as the user was shown it, as in Node.
         adapter.shared.show("t", MuseAsk::Question(json!({ "userInputId": "input-2", "questions": [] })), &host, None);
         assert!(adapter.shared.requests.lock().unwrap().cards.values().all(|request| request.ask == asked("input-2")));
@@ -3807,7 +3818,7 @@ mod tests {
         }
         adapter.shared.show("t", MuseAsk::Question(question), &t_host, None);
         assert!(adapter.shared.hear_request("userInput/settled", &json!({ "sessionId": other, "userInputId": "input-1" }), "other", &t_host));
-        assert!(!up().contains_key(&muse_id("input", "input-1")));
+        assert!(!up().contains_key("input-1"));
         let _ = adapter.disconnect().await;
     }
 
