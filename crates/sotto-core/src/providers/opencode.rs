@@ -634,13 +634,27 @@ impl OpenCodeSharedState {
     /// Ends a thread's session (Node's `stopSession`): its server is stopped, and its next action starts a fresh one. A
     /// start already running for it finishes first, so the server that start makes is the one stopped.
     async fn stop_session(&self, thread_id: &str) {
-        let gate = self.start_gate(thread_id);
-        let _starting = gate.lock().await;
-        let server = self.servers.lock().unwrap().remove(thread_id);
+        let server = {
+            let gate = self.start_gate(thread_id);
+            let _starting = gate.lock().await;
+            self.servers.lock().unwrap().remove(thread_id)
+        };
         self.activity.lock().unwrap().remove(thread_id);
-        self.background.lock().unwrap().remove(thread_id);
+        self.let_go(thread_id);
         if let Some(server) = server {
             self.stop_server(&server).await;
+        }
+    }
+
+    /// Lets go of what was kept for a thread whose server has stopped: its unseen prompt, its background work, and its
+    /// start gate unless a start holds or waits on it, so none of these grows with every thread that ever ran.
+    fn let_go(&self, thread_id: &str) {
+        self.awaiting_turn.lock().unwrap().remove(thread_id);
+        self.background.lock().unwrap().remove(thread_id);
+        let mut starting = self.starting.lock().unwrap();
+        // Only this map holds it: nothing can take it again, since every copy is taken under this lock.
+        if starting.get(thread_id).is_some_and(|gate| Arc::strong_count(gate) == 1) {
+            starting.remove(thread_id);
         }
     }
 
@@ -648,7 +662,7 @@ impl OpenCodeSharedState {
     fn end_session_now(&self, thread_id: &str) {
         let server = self.servers.lock().unwrap().remove(thread_id);
         self.activity.lock().unwrap().remove(thread_id);
-        self.background.lock().unwrap().remove(thread_id);
+        self.let_go(thread_id);
         if let Some(server) = server {
             server.handle.kill_now();
         }
@@ -668,7 +682,7 @@ impl OpenCodeSharedState {
             ids.iter().filter_map(|id| servers.remove(id).map(|server| (id.clone(), server))).collect()
         };
         for (id, server) in outdated {
-            self.background.lock().unwrap().remove(&id);
+            self.let_go(&id);
             self.stop_server(&server).await;
         }
     }
@@ -698,7 +712,7 @@ impl OpenCodeSharedState {
             ids.iter().filter_map(|id| servers.remove(id).map(|server| (id.clone(), server))).collect()
         };
         for (id, server) in stopping {
-            self.background.lock().unwrap().remove(&id);
+            self.let_go(&id);
             self.stop_server(&server).await;
         }
     }
@@ -724,8 +738,7 @@ impl OpenCodeSharedState {
             return;
         }
         self.activity.lock().unwrap().remove(thread_id);
-        self.background.lock().unwrap().remove(thread_id);
-        self.awaiting_turn.lock().unwrap().remove(thread_id);
+        self.let_go(thread_id);
         let withdrawn: Vec<String> = {
             let mut pending = self.pending_requests.lock().unwrap();
             let ids: Vec<String> = pending.iter().filter(|(_, request)| request.thread_id() == thread_id).map(|(id, _)| id.clone()).collect();
@@ -1452,6 +1465,8 @@ impl ProviderAdapter for OpenCodeAdapter {
             };
             self.shared.activity.lock().unwrap().clear();
             self.shared.background.lock().unwrap().clear();
+            self.shared.awaiting_turn.lock().unwrap().clear();
+            self.shared.starting.lock().unwrap().retain(|_, gate| Arc::strong_count(gate) > 1);
             for server in servers {
                 server.handle.shutdown().await;
             }
@@ -2881,6 +2896,35 @@ mod tests {
             eventually(|| std::net::TcpStream::connect(("127.0.0.1", port)).is_err(), "its process ended").await;
             adapter.disconnect().await.unwrap();
         });
+    }
+
+    /// A thread whose idle server stopped, and a forgotten one whose prompt's answer was lost, keep no start gate and no
+    /// unseen prompt, so neither map grows with every thread that ever ran.
+    #[tokio::test]
+    async fn a_stopped_threads_start_gate_and_unseen_prompt_are_let_go() {
+        let fake = Fake::new(json!({ "migrationMs": 1 }));
+        let mut config = fake.config();
+        config.session_idle = Duration::from_millis(300);
+        config.reaper_sweep = Duration::from_millis(50);
+        let adapter = OpenCodeAdapter::new(config);
+        let (events, _received) = mpsc::unbounded_channel();
+        adapter.connect(events).await.unwrap();
+        adapter.send_message(send("idle", "m-1", &fake.folder())).await.unwrap();
+        adapter.send_message(send("gone", "m-2", &fake.folder())).await.unwrap();
+        eventually(|| adapter.shared.active_turns.lock().unwrap().len() == 2, "both turns ran").await;
+        let kept = |thread: &str| {
+            adapter.shared.starting.lock().unwrap().contains_key(thread) || adapter.shared.awaiting_turn.lock().unwrap().contains_key(thread)
+        };
+
+        fake.drive(&session_of(&adapter, "idle"), json!({ "type": "complete", "text": "Done" }));
+        eventually(|| port_of(&adapter, "idle").is_none(), "the idle thread's server stopped").await;
+        eventually(|| !kept("idle"), "nothing is kept for the idle thread").await;
+
+        adapter.shared.awaiting_turn.lock().unwrap().insert("gone".into(), Instant::now());
+        adapter.forget_thread("gone");
+        eventually(|| port_of(&adapter, "gone").is_none(), "the forgotten thread's server stopped").await;
+        eventually(|| !kept("gone"), "nothing is kept for the forgotten thread").await;
+        adapter.disconnect().await.unwrap();
     }
 
     /// Three threads' first servers on a data folder with no database start one after another until it exists: OpenCode
