@@ -812,19 +812,19 @@ impl OpenCodeSharedState {
     }
 
     /// An event from `owner`'s own server that ends background work: a child session's run, or a shell, whose
-    /// `shell.exited` names no session (Node's `backgroundEvent`). Says whether it was one, which nothing else reads.
+    /// `shell.exited` names no session (Node's `backgroundEvent`). Says whether it was one, so the caller reads it no
+    /// further. Only a run's end looks up the thread's own session, to tell a child's run from the thread's.
     fn background_event(&self, owner: &str, etype: &str, data: &Value) -> bool {
-        let Some(own) = self.records.lock().unwrap().get(owner).map(|record| record.session_id.clone()) else {
-            return false;
-        };
         let key = match etype {
             "shell.exited" => data.get("id").and_then(Value::as_str).map(|shell| format!("shell:{shell}")),
-            "session.execution.succeeded" | "session.execution.failed" | "session.execution.interrupted" => data
-                .get("sessionID")
-                .and_then(Value::as_str)
-                .filter(|session| *session != own)
-                .map(|child| format!("session:{child}")),
-            _ => None,
+            "session.execution.succeeded" | "session.execution.failed" | "session.execution.interrupted" => {
+                let Some(session) = data.get("sessionID").and_then(Value::as_str) else {
+                    return false;
+                };
+                let child = self.records.lock().unwrap().get(owner).is_some_and(|record| record.session_id != session);
+                child.then(|| format!("session:{session}"))
+            }
+            _ => return false,
         };
         let Some(key) = key else {
             return false;
