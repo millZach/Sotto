@@ -2462,8 +2462,9 @@ fn raw_codex_model(model_id: &str) -> String {
         .unwrap_or_else(|| model_id.to_string())
 }
 
-/// The mode of a new thread that names none, as Node's `runtimePolicy` has it.
-const DEFAULT_RUNTIME_MODE: &str = "auto-accept-edits";
+/// The mode of a new thread that names none. Node's is Allow edits, which its thread then shows; this host's shows none, so it
+/// is given the narrowest.
+const DEFAULT_RUNTIME_MODE: &str = "approval-required";
 
 /// What Codex is told of a permission mode, as Node's `runtimePolicy` tells it.
 fn runtime_policy(mode: &str) -> [(&'static str, &'static str); 3] {
@@ -2483,7 +2484,7 @@ fn insert_policy(params: &mut Map<String, Value>, mode: &str) {
 /// The mode a session Codex already has goes on in: the one its record names, or the thread's where that is narrower, and
 /// never a wider one. A record with none is one this host made while that meant Ask for approval, or one of Node's first.
 fn resumed_mode(record: &CodexThreadRecord, chosen: Option<&str>) -> String {
-    let kept = record.runtime_mode.as_deref().unwrap_or("approval-required");
+    let kept = record.runtime_mode.as_deref().unwrap_or(DEFAULT_RUNTIME_MODE);
     chosen.filter(|mode| runtime_mode_rank(mode) < runtime_mode_rank(kept)).unwrap_or(kept).to_string()
 }
 
@@ -3121,7 +3122,7 @@ mod tests {
             json!([params["approvalPolicy"], params["approvalsReviewer"], params["sandbox"]])
         };
 
-        for (mode, policy) in [(Some("approval-required"), ASK), (Some("auto-accept-edits"), EDITS), (Some("auto"), AUTO), (Some("full-access"), FULL), (None, EDITS)] {
+        for (mode, policy) in [(Some("approval-required"), ASK), (Some("auto-accept-edits"), EDITS), (Some("auto"), AUTO), (Some("full-access"), FULL), (None, ASK)] {
             send(mode.unwrap_or("none"), mode).await.unwrap();
             assert_eq!(told("thread/start"), json!(policy), "{mode:?}");
             assert_eq!(told("turn/start"), json!([policy[0], policy[1], null]), "{mode:?}");
