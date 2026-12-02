@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -161,6 +161,71 @@ enum PendingOpenCodeRequest {
         form_id: String,
         field_keys: Vec<String>,
     },
+}
+
+/// The most background work one thread's server is tracked for, as Node's `MAX_BACKGROUND_WORK`.
+const MAX_BACKGROUND_WORK: usize = 64;
+
+/// One thread's background work on its own server, as OpenCode 2.3.0 reports it (Node's `OpenCodeBackgroundWork`,
+/// #2635). A subagent's `task` call, or a shell call moved to the background, succeeds at once with `status: running`
+/// in its metadata, naming the child session (`sessionID`) or the shell (`shellID`); the child's own run ending, or
+/// `shell.exited` with that ID, is its end. OpenCode then wakes the thread's session to report it, so an ended one is
+/// held until that session's next run ends. Only whether it holds the server is kept: nothing is saved, and a new
+/// server starts with none.
+#[derive(Default)]
+struct BackgroundWork {
+    /// By what ends it, `session:<child session>` or `shell:<shell ID>`: whether it has ended and is being reported.
+    work: HashMap<String, bool>,
+    /// Endings that came before their call's success, as a quick shell's can: that call left nothing running.
+    ended_early: VecDeque<String>,
+}
+
+impl BackgroundWork {
+    /// Whether anything still runs, or is still being reported: the server must not be stopped under it.
+    fn holds(&self) -> bool {
+        !self.work.is_empty()
+    }
+
+    /// A tool call of the thread's session succeeded with `metadata`; whether it left work in the background.
+    fn started(&mut self, metadata: Option<&Value>) -> bool {
+        let Some(meta) = metadata.filter(|meta| meta.get("status").and_then(Value::as_str) == Some("running")) else {
+            return false;
+        };
+        if self.work.len() >= MAX_BACKGROUND_WORK {
+            return false;
+        }
+        let native = |key: &str| meta.get(key).and_then(Value::as_str).filter(|id| !id.is_empty() && id.len() <= 512);
+        let Some(key) = native("sessionID").map(|child| format!("session:{child}")).or_else(|| native("shellID").map(|shell| format!("shell:{shell}"))) else {
+            return false;
+        };
+        if self.work.contains_key(&key) {
+            return false;
+        }
+        if let Some(early) = self.ended_early.iter().position(|ended| *ended == key) {
+            self.ended_early.remove(early);
+            return false;
+        }
+        self.work.insert(key, false);
+        true
+    }
+
+    /// A child session's run, or a shell, ended.
+    fn ended(&mut self, key: String) {
+        match self.work.get_mut(&key) {
+            Some(reporting) => *reporting = true,
+            None => {
+                self.ended_early.push_back(key);
+                if self.ended_early.len() > MAX_BACKGROUND_WORK {
+                    self.ended_early.pop_front();
+                }
+            }
+        }
+    }
+
+    /// The thread's session finished a run: what it was woken to report has been reported.
+    fn reported(&mut self) {
+        self.work.retain(|_, reporting| !*reporting);
+    }
 }
 
 /// Where a thread's server sends what its event stream says: that thread, and only its own provider session's events.
@@ -452,6 +517,8 @@ struct OpenCodeSharedState {
     holds: Mutex<HashMap<String, usize>>,
     /// When each thread's prompt not yet seen running was sent, or its answer lost (`UNCONFIRMED_PROMPT_HOLD`).
     awaiting_turn: Mutex<HashMap<String, Instant>>,
+    /// Each thread's background work on its own server (#2635).
+    background: Mutex<HashMap<String, BackgroundWork>>,
     /// Bumped when the client on disk changes: every thread server started before is outdated.
     revision: AtomicU64,
     /// Bumped by each disconnect, so a server whose start it overtook is stopped rather than kept.
@@ -490,6 +557,7 @@ impl OpenCodeSharedState {
             activity: Mutex::new(HashMap::new()),
             holds: Mutex::new(HashMap::new()),
             awaiting_turn: Mutex::new(HashMap::new()),
+            background: Mutex::new(HashMap::new()),
             revision: AtomicU64::new(0),
             generation: AtomicU64::new(0),
             session_idle,
@@ -497,9 +565,13 @@ impl OpenCodeSharedState {
     }
 
     /// Whether the thread's server is in use (Node's `busy`): a command running for it, a turn running, a request the
-    /// user has not answered, or a prompt not yet seen running.
+    /// user has not answered, a prompt not yet seen running, or work it left running in the background, which stopping
+    /// the server would end (#2635).
     fn busy(&self, thread_id: &str) -> bool {
-        if self.holds.lock().unwrap().contains_key(thread_id) || self.active_turns.lock().unwrap().contains_key(thread_id) {
+        if self.holds.lock().unwrap().contains_key(thread_id)
+            || self.active_turns.lock().unwrap().contains_key(thread_id)
+            || self.background.lock().unwrap().get(thread_id).is_some_and(BackgroundWork::holds)
+        {
             return true;
         }
         let asking = self.pending_requests.lock().unwrap().values().any(|pending| match pending {
@@ -541,6 +613,7 @@ impl OpenCodeSharedState {
     async fn stop_session(&self, thread_id: &str) {
         let server = self.servers.lock().unwrap().remove(thread_id);
         self.activity.lock().unwrap().remove(thread_id);
+        self.background.lock().unwrap().remove(thread_id);
         if let Some(server) = server {
             self.stop_server(&server).await;
         }
@@ -550,16 +623,17 @@ impl OpenCodeSharedState {
     /// client and is stopped once it is not.
     async fn stop_outdated(self: Arc<Self>) {
         let current = self.revision.load(Ordering::SeqCst);
-        let outdated: Vec<Arc<ThreadServer>> = {
+        let outdated: Vec<(String, Arc<ThreadServer>)> = {
             let mut servers = self.servers.lock().unwrap();
             let ids: Vec<String> = servers
                 .iter()
                 .filter(|(id, server)| server.revision < current && !self.busy(id))
                 .map(|(id, _)| id.clone())
                 .collect();
-            ids.iter().filter_map(|id| servers.remove(id)).collect()
+            ids.iter().filter_map(|id| servers.remove(id).map(|server| (id.clone(), server))).collect()
         };
-        for server in outdated {
+        for (id, server) in outdated {
+            self.background.lock().unwrap().remove(&id);
             self.stop_server(&server).await;
         }
     }
@@ -569,7 +643,7 @@ impl OpenCodeSharedState {
     async fn sweep(&self) {
         let now = Instant::now();
         let current = self.revision.load(Ordering::SeqCst);
-        let stopping: Vec<Arc<ThreadServer>> = {
+        let stopping: Vec<(String, Arc<ThreadServer>)> = {
             let mut servers = self.servers.lock().unwrap();
             let mut activity = self.activity.lock().unwrap();
             let mut ids = Vec::new();
@@ -586,9 +660,10 @@ impl OpenCodeSharedState {
             for id in &ids {
                 activity.remove(id);
             }
-            ids.iter().filter_map(|id| servers.remove(id)).collect()
+            ids.iter().filter_map(|id| servers.remove(id).map(|server| (id.clone(), server))).collect()
         };
-        for server in stopping {
+        for (id, server) in stopping {
+            self.background.lock().unwrap().remove(&id);
             self.stop_server(&server).await;
         }
     }
@@ -610,6 +685,28 @@ impl OpenCodeSharedState {
         self.native_to_sotto.lock().unwrap().get(native_sid).cloned()
     }
 
+    /// An event from `owner`'s own server that ends background work: a child session's run, or a shell, whose
+    /// `shell.exited` names no session (Node's `backgroundEvent`). Says whether it was one, which nothing else reads.
+    fn background_event(&self, owner: &str, etype: &str, data: &Value) -> bool {
+        let Some(own) = self.records.lock().unwrap().get(owner).map(|record| record.session_id.clone()) else {
+            return false;
+        };
+        let key = match etype {
+            "shell.exited" => data.get("id").and_then(Value::as_str).map(|shell| format!("shell:{shell}")),
+            "session.execution.succeeded" | "session.execution.failed" | "session.execution.interrupted" => data
+                .get("sessionID")
+                .and_then(Value::as_str)
+                .filter(|session| *session != own)
+                .map(|child| format!("session:{child}")),
+            _ => None,
+        };
+        let Some(key) = key else {
+            return false;
+        };
+        self.background.lock().unwrap().entry(owner.to_string()).or_default().ended(key);
+        true
+    }
+
     /// One event from `owner`'s own server. Only that thread's provider session is read; everything else is skipped, as
     /// Node's `applyEvent` skips it.
     fn handle_sse_event(&self, owner: &str, event: &Value) {
@@ -620,6 +717,9 @@ impl OpenCodeSharedState {
             .or_else(|| data.get("form").and_then(|f| f.get("sessionID")))
             .and_then(Value::as_str)
             .unwrap_or("");
+        if self.background_event(owner, etype, &data) {
+            return;
+        }
         let Some(sotto_tid) = self.resolve_sotto(native_sid).filter(|sotto| sotto == owner) else {
             return;
         };
@@ -775,11 +875,18 @@ impl OpenCodeSharedState {
                         activity: act,
                     });
                 }
+                if let Some(work) = self.background.lock().unwrap().get_mut(&sotto_tid) {
+                    work.reported();
+                }
                 self.emit(ProviderEvent::TurnCompleted {
                     thread_id: sotto_tid,
                     turn_id,
                     status: status.into(),
                 });
+            }
+            "session.tool.success" => {
+                // A call that succeeds with its work still running left it in the background (#2635).
+                self.background.lock().unwrap().entry(sotto_tid).or_default().started(data.get("metadata"));
             }
             "permission.asked" => {
                 let perm_id = data.get("id").and_then(Value::as_str).unwrap_or("");
@@ -1275,6 +1382,7 @@ impl ProviderAdapter for OpenCodeAdapter {
                 servers.drain().map(|(_, server)| server).collect()
             };
             self.shared.activity.lock().unwrap().clear();
+            self.shared.background.lock().unwrap().clear();
             for server in servers {
                 server.handle.shutdown().await;
             }
@@ -2392,6 +2500,13 @@ mod tests {
             action["sessionId"] = json!(session);
             fs::write(self.data.join("control.json"), action.to_string()).unwrap();
         }
+
+        /// One driver action, waiting until the server has taken it, so another can follow.
+        async fn drive_taken(&self, session: &str, action: Value) {
+            self.drive(session, action);
+            let control = self.data.join("control.json");
+            eventually(|| !control.exists(), "the fake took the action").await;
+        }
     }
 
     fn send(thread_id: &str, message_id: &str, cwd: &str) -> SendMessageRequest {
@@ -2566,6 +2681,44 @@ mod tests {
         let prompts = process_for(&fake, "session.prompt", &working);
         assert_eq!(prompts.len(), 2);
         assert_ne!(prompts[0], prompts[1], "its next send runs on a fresh server");
+        adapter.disconnect().await.unwrap();
+    }
+
+    /// A thread whose turn left a subagent and a shell running in the background keeps its server through the idle sweep
+    /// and through an update, since stopping it would end them (#2635), and loses it once both have ended and been
+    /// reported.
+    #[tokio::test]
+    async fn a_threads_server_stays_while_its_background_work_runs() {
+        let fake = Fake::new(json!({ "migrationMs": 1 }));
+        let mut config = fake.config();
+        config.session_idle = Duration::from_millis(300);
+        config.reaper_sweep = Duration::from_millis(50);
+        let adapter = OpenCodeAdapter::new(config);
+        let (events, _received) = mpsc::unbounded_channel();
+        adapter.connect(events).await.unwrap();
+
+        adapter.send_message(send("a", "m-1", &fake.folder())).await.unwrap();
+        let session = session_of(&adapter, "a");
+        eventually(|| adapter.shared.active_turns.lock().unwrap().contains_key("a"), "the turn ran").await;
+        fake.drive_taken(&session, json!({ "type": "background", "kind": "subagent", "description": "Review" })).await;
+        fake.drive_taken(&session, json!({ "type": "background", "kind": "shell", "command": "npm run dev", "text": "Started both" })).await;
+        eventually(|| !adapter.shared.active_turns.lock().unwrap().contains_key("a"), "the turn ended").await;
+        let port = port_of(&adapter, "a").unwrap();
+
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(port_of(&adapter, "a"), Some(port), "the idle sweep keeps a server with work running on it");
+        adapter.client_updated().await.unwrap();
+        assert_eq!(port_of(&adapter, "a"), Some(port), "an update keeps an outdated server with work running on it");
+
+        fake.drive_taken(&session, json!({ "type": "background-end" })).await;
+        let left = || adapter.shared.background.lock().unwrap().get("a").map(|work| work.work.len());
+        eventually(|| left() == Some(1), "the subagent's end was reported").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(port_of(&adapter, "a"), Some(port), "the shell still runs");
+
+        fake.drive_taken(&session, json!({ "type": "background-end" })).await;
+        eventually(|| port_of(&adapter, "a").is_none(), "the server stopped once its work ended").await;
+        eventually(|| std::net::TcpStream::connect(("127.0.0.1", port)).is_err(), "its process ended").await;
         adapter.disconnect().await.unwrap();
     }
 
