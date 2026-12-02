@@ -1317,6 +1317,12 @@ async fn copy_session(shared: &MuseSharedState, host: &MspProcess, thread_id: &s
         record.extra.insert("forkedMessages".into(), Value::Array(rebuilt));
         record.extra.remove("forkCommandId");
         record.extra.remove("endedTurn");
+        // Steers still unsettled stay so, as Node's `moveToCopy` leaves them: the copy's history can say nothing of them.
+        for origin in record.extra.get_mut("origins").and_then(Value::as_array_mut).into_iter().flatten() {
+            if origin.get("steerTurnId").is_some() && origin["confirmed"] != true && origin["notTaken"] != true {
+                origin["inherited"] = json!(true);
+            }
+        }
     }
     {
         let mut native = shared.native_to_sotto.lock().unwrap();
@@ -3299,6 +3305,29 @@ mod tests {
                 assert!(seen.insert(id), "{method} has an ID of its own");
             }
         }
+        let _ = adapter.disconnect().await;
+    }
+
+    /// A steer Node sent and had not settled is marked as inherited by the copy, whose history can say nothing of it, and one
+    /// that was settled, or was never a steer, is left as it was.
+    #[tokio::test]
+    async fn a_move_marks_unsettled_steers_inherited() {
+        let (dir, adapter, mut events, before) = left_by_an_earlier_run(true).await;
+        let origins = json!([
+            { "messageId": "sent" },
+            { "messageId": "unsettled", "steerTurnId": "turn-1" },
+            { "messageId": "taken", "steerTurnId": "turn-1", "confirmed": true },
+            { "messageId": "refused", "steerTurnId": "turn-1", "notTaken": true },
+        ]);
+        adapter.shared.records.lock().unwrap().get_mut("t").unwrap().extra.insert("origins".into(), origins.clone());
+        adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
+        assert!(failed_turn(&mut events).await.is_some());
+        move_ended(&adapter).await;
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join(MUSE_THREADS_FILE)).unwrap()).unwrap();
+        assert_ne!(saved["t"]["museSessionId"], json!(before), "the thread is on the copy");
+        let mut expected = origins;
+        expected[1]["inherited"] = json!(true);
+        assert_eq!(saved["t"]["origins"], expected);
         let _ = adapter.disconnect().await;
     }
 
