@@ -41,6 +41,8 @@ const MUSE_REQUESTS_UNREAD: &str = "Sotto could not read what Muse is still aski
 /// What an answer to a request says when the request has moved on, as Node's words are.
 const MUSE_REQUEST_CHANGED: &str = "This request changed. Review it and answer again.";
 const MUSE_REQUEST_OVER: &str = "That Muse request is no longer pending.";
+/// What an answer says when its mark could not be saved, so it was not sent (Node's `answer` persists before it sends).
+const MUSE_ANSWER_UNSAVED: &str = "Sotto could not save your answer, so it was not sent. Check that the disk has room, then answer again.";
 const MUSE_NOT_RUNNING: &str = "Muse process is not running.";
 const MUSE_ANSWER_ON_ITS_WAY: &str = "Muse has not said yet whether it took your answer. Wait a moment, then try again.";
 const MUSE_ANSWER_UNKNOWN: &str = "Sotto could not tell whether Muse took your answer. If the request is still there, answer it again.";
@@ -1825,8 +1827,8 @@ impl MuseAdapter {
     }
 
     /// The user's answer to one stage of an approval, as Node's `answer` gives it. Its mark is saved before the card is
-    /// taken for it, and stays whatever becomes of it (`mark_users`). The card's entry stays
-    /// until Muse says what became of the answer.
+    /// taken for it, and stays whatever becomes of it (`mark_users`). One that cannot be saved is not sent. The card's entry
+    /// stays until Muse says what became of the answer.
     ///
     /// A refusal leaves the card as it was, to be answered again. A stale one reads the stage Muse now has, and so does an
     /// answer that settled one stage of several. An answer Muse may have taken keeps its card, and the next press
@@ -1845,7 +1847,7 @@ impl MuseAdapter {
                 return Err(if requests.card_of(thread_id, approval_id).is_some() { MUSE_REQUEST_CHANGED } else { MUSE_REQUEST_OVER }.into());
             }
         }
-        let _ = shared.mark_users(thread_id, approval_id, Some(card_id));
+        shared.mark_users(thread_id, approval_id, Some(card_id)).map_err(|_| MUSE_ANSWER_UNSAVED)?;
         let (approval, stood) = shared.begin_answer(card_id, unsettled)?;
         let Some(proc) = self.live_thread_process(thread_id).await else {
             shared.set_answer(card_id, stood);
@@ -3271,6 +3273,38 @@ mod tests {
         host.present(&shell, Some(read.since));
         assert_eq!(stage_up(&adapter.shared), None);
         assert_eq!(host.tools.admissions.lock().unwrap().admitted["a-1"], own_tool_stage(1));
+    }
+
+    /// An answer whose mark cannot be written is not sent, as Node sends none, and its card is the user's to answer again. A
+    /// card goes up all the same when its mark cannot be written, and the approval is the user's for the rest of the run.
+    #[tokio::test]
+    async fn an_answer_whose_mark_cannot_be_saved_is_not_sent() {
+        let (dir, adapter) = fake(json!({}));
+        let (tx, mut events) = mpsc::unbounded_channel();
+        *adapter.shared.events_tx.lock().unwrap() = Some(tx);
+        adapter.use_thread_tools(one_thread("t"));
+        adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+        let server = servers(&frames(dir.path(), "session/start")[0]).unwrap().keys().next().unwrap().clone();
+        // Nothing can be renamed over a folder.
+        let records = dir.path().join(MUSE_THREADS_FILE);
+        std::fs::remove_file(&records).unwrap();
+        std::fs::create_dir(&records).unwrap();
+        script(dir.path(), json!({ "rejectApprovalChoice": true }));
+        act(dir.path(), &adapter, "t", json!({ "type": "tool-permission", "toolName": muse_tool_name(&server, "tell_watcher") })).await;
+        let card = next_card(&mut events).await.expect("the card is shown all the same");
+        script(dir.path(), json!({}));
+        let stood = stands(&adapter, &card);
+        assert_eq!(adapter.answer_request(deny(&card)).await.unwrap_err(), MUSE_ANSWER_UNSAVED);
+        assert_eq!((stands(&adapter, &card), choices(dir.path())), (stood, vec!["yes".to_string()]), "Sotto's refused allow, and no answer after it");
+        act(dir.path(), &adapter, "t", json!({ "type": "repeat-permission" })).await;
+        act(dir.path(), &adapter, "t", json!({ "type": "permission", "text": "rm -rf build" })).await;
+        assert_eq!(next_card(&mut events).await.unwrap()["text"], "rm -rf build");
+        assert_eq!(choices(dir.path()), ["yes"], "and no allow");
+        std::fs::remove_dir(&records).unwrap();
+        adapter.answer_request(deny(&card)).await.unwrap();
+        assert_eq!(choices(dir.path()), ["yes", "no"]);
+        assert!(std::fs::read_to_string(&records).unwrap().contains(card["id"].as_str().unwrap()), "its mark is saved now");
+        let _ = adapter.disconnect().await;
     }
 
     /// Two first sends at once open one session, so no record takes the place of one whose marks say what is the user's.
