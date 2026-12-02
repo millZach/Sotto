@@ -538,14 +538,15 @@ impl MspProcess {
                 } else if has_method {
                     let method = val["method"].as_str().unwrap_or("");
                     let params = val.get("params").cloned().unwrap_or(Value::Null);
-                    if matches!(method, "approval/requested" | "approval/updated" | "approval/resolved" | "userInput/requested" | "userInput/settled") {
-                        let Some(owner) = &owner else { continue };
-                        if reader.shared.hear_request(method, &params, owner, &reader) {
-                            continue;
-                        }
-                        // As in Node, one Sotto cannot read ends the host too, rather than leave up a card that is not what Muse
-                        // asks.
+                    // As in Node, one Sotto cannot read ends a thread's host too, rather than half of what it says being taken.
+                    if owner.is_some() && !reads_as_notification(method, &params) {
                         break;
+                    }
+                    if matches!(method, "approval/requested" | "approval/updated" | "approval/resolved" | "userInput/requested" | "userInput/settled") {
+                        if let Some(owner) = &owner {
+                            reader.shared.hear_request(method, &params, owner, &reader);
+                        }
+                        continue;
                     } else if method == "session/approvalModeChanged" {
                         reader.hear_mode(&params, owner.as_deref());
                         continue;
@@ -820,17 +821,10 @@ impl MuseSharedState {
     }
 
     /// What a thread's host says of what Muse asks: an approval, an update of the one whose card is up, a question, or the end of
-    /// one. Answers whether it reads as Node's schemas have it. One that does not, or another session's, changes nothing.
-    fn hear_request(&self, method: &str, said: &Value, owner: &str, host: &MuseHost) -> bool {
-        let reads = match method {
-            "approval/requested" => reads_as_approval(said),
-            "approval/updated" => named(said, &["approvalId", "sessionId"]) && reads_as_stage(said),
-            "approval/resolved" => named(said, &["approvalId", "sessionId"]),
-            "userInput/settled" => named(said, &["userInputId", "sessionId"]),
-            _ => reads_as_question(said),
-        };
-        if !reads || said["sessionId"].as_str().and_then(|session_id| self.resolve_sotto(session_id)).as_deref() != Some(owner) {
-            return reads;
+    /// one. Another session's changes nothing.
+    fn hear_request(&self, method: &str, said: &Value, owner: &str, host: &MuseHost) {
+        if said["sessionId"].as_str().and_then(|session_id| self.resolve_sotto(session_id)).as_deref() != Some(owner) {
+            return;
         }
         let approval_id = said["approvalId"].as_str().unwrap_or_default();
         match method {
@@ -858,7 +852,6 @@ impl MuseSharedState {
             }
             _ => self.show(owner, MuseAsk::Question(said.clone()), host, None),
         }
-        true
     }
 
     /// Node's `showRequest`: shows what Muse asks as the thread's card. Each stage of an approval is its own card (Node's
@@ -1183,8 +1176,7 @@ impl MuseHost {
     }
 
     /// Muse says its session's permission mode changed, as it also says of one Sotto set. Any mode but the one this host has
-    /// or asked for, and one that cannot be read, leaves it knowing none. It is never followed: the next send asks for the
-    /// thread's own.
+    /// or asked for leaves it knowing none. It is never followed: the next send asks for the thread's own.
     fn hear_mode(&self, said: &Value, owner: Option<&str>) {
         if said["sessionId"].as_str().is_some_and(|session| self.shared.resolve_sotto(session).as_deref() != owner) {
             return;
@@ -1252,13 +1244,73 @@ fn named(of: &Value, fields: &[&str]) -> bool {
 }
 
 /// Whether each field is of its own kind, where Muse sends it. A null is not a field left out.
-fn or_absent(of: &Value, fields: &[&str], kind: fn(&Value) -> bool) -> bool {
-    fields.iter().all(|field| of.get(*field).is_none_or(kind))
+fn or_absent(of: &Value, fields: &[&str], kind: impl Fn(&Value) -> bool) -> bool {
+    fields.iter().all(|field| of.get(*field).is_none_or(&kind))
 }
 
 /// A whole number as Node's `z.number().int()` takes one: 1.0 is 1, and one past a safe integer is none.
 fn whole(number: &Value) -> Option<i64> {
     number.as_f64().filter(|number| number.fract() == 0.0 && number.abs() <= 9_007_199_254_740_991.0).map(|number| number as i64)
+}
+
+/// Whether a field is a list of what `reads`.
+fn each(list: &Value, reads: impl Fn(&Value) -> bool) -> bool {
+    list.as_array().is_some_and(|list| list.iter().all(reads))
+}
+
+/// Whether a notification reads by Node's schema for it, which Node checks before it looks at whose session it is. One Node has no
+/// schema for always does.
+fn reads_as_notification(method: &str, said: &Value) -> bool {
+    match method {
+        "item/started" | "item/updated" | "item/completed" => named(said, &["sessionId"]) && or_absent(said, &["viewCursor"], Value::is_string) && reads_as_item(&said["item"]),
+        "item/delta" => named(said, &["sessionId", "itemId"]) && said["delta"].is_string() && or_absent(said, &["field", "viewCursor"], Value::is_string),
+        "turn/started" => named(said, &["sessionId", "turnId"]) && or_absent(said, &["commandId", "viewCursor"], Value::is_string),
+        "turn/completed" => {
+            let error = |error: &Value| error.is_object() && or_absent(error, &["kind", "message"], Value::is_string) && or_absent(error, &["retryable"], Value::is_boolean);
+            named(said, &["sessionId", "turnId", "terminal"])
+                && or_absent(said, &["error"], error)
+                && or_absent(said, &["reason", "viewCursor"], Value::is_string)
+                && or_absent(said, &["durationMs"], Value::is_number)
+        }
+        "approval/requested" => reads_as_approval(said),
+        "approval/updated" => named(said, &["approvalId", "sessionId"]) && reads_as_stage(said),
+        "approval/resolved" => named(said, &["approvalId", "sessionId"]),
+        "userInput/requested" => reads_as_question(said),
+        "userInput/settled" => named(said, &["userInputId", "sessionId"]),
+        "session/modelChanged" => named(said, &["sessionId", "modelId"]),
+        "session/approvalModeChanged" => named(said, &["sessionId", "mode"]),
+        "session/tokenUsage" => {
+            let (usage, cumulative) = (&said["usage"], &said["cumulative"]);
+            named(said, &["sessionId"])
+                && or_absent(said, &["modelId"], Value::is_string)
+                && (usage.is_object() && or_absent(usage, &["inputTokens", "outputTokens", "cachedTokens"], Value::is_number))
+                && (cumulative.is_object() && or_absent(cumulative, &["promptTokens", "outputTokens"], Value::is_number))
+        }
+        "session/contextUsage" => named(said, &["sessionId"]) && said["usedTokens"].is_number() && or_absent(said, &["windowTokens"], Value::is_number),
+        "session/todoListChanged" => named(said, &["sessionId"]) && or_absent(said, &["items"], |items| each(items, |item| item["text"].is_string() && item["status"].is_string())),
+        _ => true,
+    }
+}
+
+/// Whether a transcript item reads as one by Node's `museItemSchema`.
+fn reads_as_item(item: &Value) -> bool {
+    let texts = [
+        "recordedAt", "commandId", "text", "displayText", "fallbackText", "tool", "callId", "args", "visibleOutput", "failureReason", "commandText", "role", "objective", "controlStatus", "message", "outcome",
+        "reason",
+    ];
+    let attachment = |attachment: &Value| attachment["type"].is_string() && attachment["mediaType"].is_string() && or_absent(attachment, &["width", "height"], Value::is_number);
+    let child = |child: &Value| child["childId"].is_string() && child["attempt"].is_number() && child["status"].is_string() && or_absent(child, &["label", "terminal"], Value::is_string);
+    named(item, &["itemId", "kind", "status"])
+        && whole(&item["revision"]).is_some_and(|revision| revision >= 1)
+        && or_absent(item, &["turnId"], |turn| turn.is_null() || turn.is_string())
+        && or_absent(item, &texts, Value::is_string)
+        && or_absent(item, &["truncated", "background", "steered", "retracted"], Value::is_boolean)
+        && or_absent(item, &["exitCode"], |code| whole(code).is_some())
+        && or_absent(item, &["durationMs", "tokensBefore", "tokensAfter"], Value::is_number)
+        && or_absent(item, &["attachments"], |attachments| each(attachments, attachment))
+        && or_absent(item, &["summary"], |summary| each(summary, Value::is_string))
+        && or_absent(item, &["result"], |result| result.is_object() && or_absent(result, &["summary", "text"], Value::is_string))
+        && or_absent(item, &["children"], |children| each(children, child))
 }
 
 /// Whether an approval reads as one by Node's `museApprovalSchema`.
@@ -2691,7 +2743,7 @@ mod tests {
         let session = adapter.shared.records.lock().unwrap()["t"].muse_session_id.clone();
         let choices = json!([{ "choiceId": "yes", "decision": "approved", "label": "Allow once", "scope": "once" }]);
         let earlier = json!({ "sessionId": session, "approvalId": approval, "subject": { "kind": "shell", "command": "make deploy" }, "availableChoices": choices, "currentRequirementId": { "approvalId": approval, "sourceIndex": 0 } });
-        assert!(adapter.shared.hear_request("approval/updated", &earlier, "t", &adapter.thread_procs.lock().await["t"]));
+        adapter.shared.hear_request("approval/updated", &earlier, "t", &adapter.thread_procs.lock().await["t"]);
         assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(event, ProviderEvent::RequestOpened { .. })), "no card for the stage the user answered");
         adapter.answer_request(answer(&second)).await.unwrap();
         let stages: Vec<Value> = frames(dir.path(), "approval/decide").iter().map(|frame| frame["params"]["requirementId"]["sourceIndex"].clone()).collect();
@@ -3143,11 +3195,11 @@ mod tests {
         let asked = |id: &str| MuseAsk::Question(json!({ "sessionId": session, "userInputId": id, "questions": [{ "question": "Which?" }] }));
         adapter.shared.show("t", asked("input-1"), &host, None);
         let read = RequestsRead::begin(&adapter.shared, "t");
-        assert!(adapter.shared.hear_request("userInput/settled", &json!({ "sessionId": session, "userInputId": "input-1" }), "t", &host));
+        adapter.shared.hear_request("userInput/settled", &json!({ "sessionId": session, "userInputId": "input-1" }), "t", &host);
         adapter.shared.show("t", asked("input-1"), &host, Some(read.since));
         assert!(up().is_empty());
         for (method, ended) in [("userInput/settled", asked("input-4")), ("approval/resolved", MuseAsk::Approval(unknown_approval(&adapter, 0)))] {
-            assert!(adapter.shared.hear_request(method, &json!({ "sessionId": session, "userInputId": "input-4", "approvalId": "gone-1" }), "t", &host));
+            adapter.shared.hear_request(method, &json!({ "sessionId": session, "userInputId": "input-4", "approvalId": "gone-1" }), "t", &host);
             adapter.shared.show("t", ended, &host, Some(read.since));
             assert!(up().is_empty(), "{method}");
         }
@@ -3155,7 +3207,7 @@ mod tests {
         adapter.shared.end_requests("t", |requests, key| requests.unchanged("t", key, read.since));
         assert_eq!(up(), ["input-2"]);
         // Nor is an approval taken for a question of the same ID.
-        assert!(adapter.shared.hear_request("approval/resolved", &json!({ "sessionId": session, "approvalId": "input-2" }), "t", &host));
+        adapter.shared.hear_request("approval/resolved", &json!({ "sessionId": session, "approvalId": "input-2" }), "t", &host);
         assert_eq!(up(), ["input-2"]);
         // One that is up stays as the user was shown it, as in Node.
         adapter.shared.show("t", MuseAsk::Question(json!({ "userInputId": "input-2", "questions": [] })), &host, None);
@@ -3639,10 +3691,10 @@ mod tests {
         let _ = adapter.disconnect().await;
     }
 
-    /// As in Node, an approval, an update or a question that does not read ends its host at once: every card of the thread's
+    /// As in Node, a notification that does not read ends its host at once, another session's too: every card of the thread's
     /// goes, its turn ends and says why, and no other host starts until the user's next send, which shows what Muse asks.
     #[tokio::test]
-    async fn a_request_that_does_not_read_ends_its_host() {
+    async fn a_notification_that_does_not_read_ends_its_host() {
         for (said, omit) in [
             ("permission-update", "subject"),
             ("permission-update", "approvalId"),
@@ -3655,6 +3707,9 @@ mod tests {
             ("approval/resolved", "sessionId"),
             ("userInput/settled", "userInputId"),
             ("userInput/settled", "sessionId"),
+            ("session/approvalModeChanged", "mode"),
+            ("turn/completed", "terminal"),
+            ("turn/completed another", "terminal"),
         ] {
             let (dir, adapter) = fake(json!({}));
             let (tx, mut events) = mpsc::unbounded_channel();
@@ -3667,9 +3722,10 @@ mod tests {
             let host = adapter.thread_procs.lock().await["t"].clone();
             let pid = host.child.lock().unwrap().as_ref().unwrap().id().unwrap();
             let action = if said.contains('/') {
-                let mut params = json!({ "sessionId": adapter.shared.session_of("t"), "approvalId": "approval-1", "userInputId": "input-1" });
+                let (method, session) = said.split_once(' ').map_or((said, adapter.shared.session_of("t").unwrap()), |(method, session)| (method, session.to_string()));
+                let mut params = json!({ "sessionId": session, "approvalId": "approval-1", "userInputId": "input-1", "turnId": "turn-1" });
                 params.as_object_mut().unwrap().remove(omit);
-                json!({ "type": "line", "line": json!({ "jsonrpc": "2.0", "method": said, "params": params }).to_string() })
+                json!({ "type": "line", "line": json!({ "jsonrpc": "2.0", "method": method, "params": params }).to_string() })
             } else {
                 json!({ "type": said, "omit": omit, "text": "Which database?" })
             };
@@ -3690,6 +3746,85 @@ mod tests {
             assert_eq!(next_card(&mut events).await.unwrap()["text"], text, "{said} {omit}");
             let _ = adapter.disconnect().await;
         }
+    }
+
+    /// What each notification Node has a schema for must name, may leave out and may not hold. Every field here is one Node's schema
+    /// has: each is refused as another type or as a null, but for an item's turn, and each is refused left out or empty only where
+    /// it is listed. The approvals and questions have their own (`a_list_that_cannot_be_read_takes_no_card_down`).
+    #[test]
+    fn a_notification_reads_as_nodes_schema_for_it() {
+        fn fields(value: &Value, at: &str) -> Vec<String> {
+            let inner: Vec<(String, &Value)> = match value {
+                Value::Object(inner) => inner.iter().map(|(key, value)| (format!("{at}/{key}"), value)).collect(),
+                Value::Array(inner) => inner.iter().enumerate().map(|(index, value)| (format!("{at}/{index}"), value)).collect(),
+                _ => Vec::new(),
+            };
+            inner.into_iter().flat_map(|(at, value)| [vec![at.clone()], fields(value, &at)].concat()).collect()
+        }
+        let item = json!({ "itemId": "i", "kind": "k", "status": "s", "revision": 1, "turnId": "t", "recordedAt": "x", "commandId": "x", "text": "x", "displayText": "x", "fallbackText": "x",
+            "attachments": [{ "type": "x", "mediaType": "x", "width": 1.5, "height": 1 }], "summary": ["x"], "tool": "x", "callId": "x", "args": "x", "visibleOutput": "x", "failureReason": "x",
+            "truncated": true, "commandText": "x", "exitCode": 1, "durationMs": 1.5, "role": "x", "objective": "x", "controlStatus": "x", "result": { "summary": "x", "text": "x" },
+            "children": [{ "childId": "x", "attempt": 1.5, "status": "x", "label": "x", "terminal": "x" }], "message": "x", "outcome": "x", "reason": "x", "tokensBefore": 1.5, "tokensAfter": 1,
+            "background": true, "steered": true, "retracted": true });
+        let item_named = ["/sessionId", "/item/itemId", "/item/kind", "/item/status"];
+        let item_needed = ["/item", "/item/revision", "/item/attachments/0/type", "/item/attachments/0/mediaType", "/item/children/0/childId", "/item/children/0/attempt", "/item/children/0/status"];
+        let rows: [(&[&str], Value, &[&str], &[&str]); 9] = [
+            (&["item/started", "item/updated", "item/completed"], json!({ "sessionId": "s", "item": item, "viewCursor": "x" }), &item_named, &item_needed),
+            (&["item/delta"], json!({ "sessionId": "s", "itemId": "i", "delta": "x", "field": "x", "viewCursor": "x" }), &["/sessionId", "/itemId"], &["/delta"]),
+            (&["turn/started"], json!({ "sessionId": "s", "turnId": "t", "commandId": "x", "viewCursor": "x" }), &["/sessionId", "/turnId"], &[]),
+            (
+                &["turn/completed"],
+                json!({ "sessionId": "s", "turnId": "t", "terminal": "completed", "error": { "kind": "x", "message": "x", "retryable": true }, "reason": "x", "durationMs": 1.5, "viewCursor": "x" }),
+                &["/sessionId", "/turnId", "/terminal"],
+                &[],
+            ),
+            (&["session/modelChanged"], json!({ "sessionId": "s", "modelId": "m" }), &["/sessionId", "/modelId"], &[]),
+            (&["session/approvalModeChanged"], json!({ "sessionId": "s", "mode": "m" }), &["/sessionId", "/mode"], &[]),
+            (
+                &["session/tokenUsage"],
+                json!({ "sessionId": "s", "modelId": "x", "usage": { "inputTokens": 1.5, "outputTokens": 1, "cachedTokens": 1 }, "cumulative": { "promptTokens": 1.5, "outputTokens": 1 } }),
+                &["/sessionId"],
+                &["/usage", "/cumulative"],
+            ),
+            (&["session/contextUsage"], json!({ "sessionId": "s", "usedTokens": 1.5, "windowTokens": 1 }), &["/sessionId"], &["/usedTokens"]),
+            (&["session/todoListChanged"], json!({ "sessionId": "s", "items": [{ "text": "x", "status": "x" }] }), &["/sessionId"], &["/items/0/text", "/items/0/status"]),
+        ];
+        for (methods, whole, named, needed) in rows {
+            let reads = |said: &Value| {
+                let reads: HashSet<bool> = methods.iter().map(|method| reads_as_notification(method, said)).collect();
+                assert_eq!(reads.len(), 1, "{methods:?} read alike");
+                reads.contains(&true)
+            };
+            assert!(reads(&whole), "{methods:?}");
+            for field in fields(&whole, "") {
+                let with = |value: Value| {
+                    let mut said = whole.clone();
+                    *said.pointer_mut(&field).unwrap() = value;
+                    reads(&said)
+                };
+                let held = whole.pointer(&field).unwrap();
+                assert!(!with(if held.is_object() { json!([]) } else { json!({}) }), "{methods:?} {field} of another type");
+                assert_eq!(with(json!(null)), field == "/item/turnId", "{methods:?} {field} null");
+                let is_named = named.contains(&field.as_str());
+                if held.is_string() {
+                    assert_eq!(with(json!("")), !is_named, "{methods:?} {field} empty");
+                }
+                let (of, key) = field.rsplit_once('/').unwrap();
+                let mut said = whole.clone();
+                if let Some(of) = said.pointer_mut(of).unwrap().as_object_mut() {
+                    of.remove(key);
+                    assert_eq!(reads(&said), !is_named && !needed.contains(&field.as_str()), "{methods:?} {field} left out");
+                }
+            }
+        }
+        let with = |field: &str, value: Value| {
+            let mut item = item.clone();
+            item[field] = value;
+            reads_as_item(&item)
+        };
+        assert!(with("revision", json!(2.0)) && with("exitCode", json!(-1)));
+        assert!(!with("revision", json!(0)) && !with("revision", json!(1.5)) && !with("exitCode", json!(1.5)));
+        assert!(reads_as_notification("usage/changed", &json!(null)) && reads_as_notification("view/gap", &json!(null)));
     }
 
     /// As in Node, a line that is not one of Muse's frames ends its host, and what waits there for a reply is unanswered, never
@@ -3824,7 +3959,7 @@ mod tests {
         assert!(frames(dir.path(), "approval/decide").is_empty() && frames(dir.path(), "userInput/answer").is_empty());
         let other = adapter.shared.session_of("other");
         for (method, ended) in [("approval/resolved", &session), ("userInput/settled", &session), ("approval/resolved", &other)] {
-            assert!(adapter.shared.hear_request(method, &json!({ "sessionId": ended, "approvalId": approval, "userInputId": "input-1" }), "other", &t_host));
+            adapter.shared.hear_request(method, &json!({ "sessionId": ended, "approvalId": approval, "userInputId": "input-1" }), "other", &t_host);
             assert_eq!(up().len(), 2, "{method}");
         }
         for card in cards.keys() {
@@ -3834,7 +3969,7 @@ mod tests {
             assert_eq!(frames(dir.path(), method)[0]["params"]["sessionId"].as_str(), session.as_deref(), "{method}");
         }
         adapter.shared.show("t", MuseAsk::Question(question), &t_host, None);
-        assert!(adapter.shared.hear_request("userInput/settled", &json!({ "sessionId": other, "userInputId": "input-1" }), "other", &t_host));
+        adapter.shared.hear_request("userInput/settled", &json!({ "sessionId": other, "userInputId": "input-1" }), "other", &t_host);
         assert!(!up().contains_key("input-1"));
         let _ = adapter.disconnect().await;
     }
@@ -4130,12 +4265,12 @@ mod tests {
         let _ = adapter.disconnect().await;
     }
 
-    /// Muse saying its session is in another mode, or in one that cannot be read, leaves the host knowing none. Nothing is sent to
+    /// Muse saying its session is in another mode leaves the host knowing none. Nothing is sent to
     /// the turn running then, and no mode is set under it, and the next turn's is asked for first. Muse saying the mode it was
     /// just asked for, and another session's mode, change nothing.
     #[tokio::test]
     async fn a_mode_muse_changed_is_asked_for_before_the_next_turn() {
-        for (session, mode, known) in [("", json!("allowAll"), false), ("", json!(null), false), ("", json!("promptUnmatched"), true), ("another", json!("allowAll"), true)] {
+        for (session, mode, known) in [("", json!("allowAll"), false), ("", json!("promptUnmatched"), true), ("another", json!("allowAll"), true)] {
             let (dir, adapter) = fake(json!({}));
             adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
             let session = if session.is_empty() { adapter.shared.session_of("t").unwrap() } else { session.to_string() };
