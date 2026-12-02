@@ -387,6 +387,9 @@ struct MuseSharedState {
     turn_activities: Mutex<HashMap<String, Value>>,
     streaming_items: Mutex<HashMap<String, (String, String, bool)>>,
     pending_requests: Mutex<HashMap<String, PendingMuseRequest>>,
+    /// The approvals the user answered, by thread, until Muse says each is resolved: never Sotto's to answer again, even
+    /// if Muse asks again before it has the user's answer (Node's `answeredRequestIds`).
+    answered_approvals: Mutex<HashMap<String, HashSet<String>>>,
 }
 
 impl MuseSharedState {
@@ -416,6 +419,7 @@ impl MuseSharedState {
             turn_activities: Mutex::new(HashMap::new()),
             streaming_items: Mutex::new(HashMap::new()),
             pending_requests: Mutex::new(HashMap::new()),
+            answered_approvals: Mutex::new(HashMap::new()),
         }
     }
 
@@ -438,7 +442,7 @@ impl MuseSharedState {
 
     /// Node's `admit` for a session's own Sotto tools: Muse's prompt before a call to one of them is answered with Muse's
     /// own one-time allow, once the host built the session with them, never for a personal chat, and never for a prompt
-    /// already shown, which is the user's. Every other prompt stays the user's card.
+    /// already shown or one the user answered, which is the user's. Every other prompt stays the user's card.
     fn tool_admission(&self, params: &Value, tools: &MspSessionTools) -> Option<MuseAdmission> {
         let session_id = params.get("sessionId").and_then(Value::as_str)?;
         let sotto_tid = self.resolve_sotto(session_id)?;
@@ -447,6 +451,9 @@ impl MuseSharedState {
         }
         let approval_id = params.get("approvalId").and_then(Value::as_str).filter(|id| !id.is_empty())?;
         if self.pending_requests.lock().unwrap().contains_key(&muse_id("approval", approval_id)) {
+            return None;
+        }
+        if self.answered_approvals.lock().unwrap().get(&sotto_tid).is_some_and(|answered| answered.contains(approval_id)) {
             return None;
         }
         let choice_id = {
@@ -714,6 +721,11 @@ impl MuseSharedState {
             }
             "approval/resolved" => {
                 if let Some(approval_id) = params.get("approvalId").and_then(Value::as_str) {
+                    let mut answered = self.answered_approvals.lock().unwrap();
+                    if answered.get_mut(&sotto_tid).is_some_and(|ids| ids.remove(approval_id) && ids.is_empty()) {
+                        answered.remove(&sotto_tid);
+                    }
+                    drop(answered);
                     let req_id = muse_id("approval", approval_id);
                     self.pending_requests.lock().unwrap().remove(&req_id);
                     self.emit(ProviderEvent::RequestCleared {
@@ -1001,6 +1013,7 @@ impl ProviderAdapter for MuseAdapter {
         crate::providers::forget_thread_record(&self.shared.data_directory.join(MUSE_THREADS_FILE), thread_id);
         drop(records);
         self.shared.native_to_sotto.lock().unwrap().retain(|_, sotto| sotto != thread_id);
+        self.shared.answered_approvals.lock().unwrap().remove(thread_id);
     }
 
     fn id(&self) -> &str {
@@ -1386,6 +1399,8 @@ impl ProviderAdapter for MuseAdapter {
                     requirement_id,
                     ..
                 } => {
+                    // The user's from here on, whatever Muse makes of the answer, until Muse says it is resolved.
+                    self.shared.answered_approvals.lock().unwrap().entry(sotto_tid.clone()).or_default().insert(approval_id.clone());
                     let choice_id = if req.approved.unwrap_or(false) { "yes" } else { "no" };
                     proc.call(
                         "approval/decide",
@@ -1840,6 +1855,39 @@ mod tests {
         assert_eq!(frames_soon(dir.path(), "approval/decide", 1).await.len(), 1);
         act(dir.path(), &adapter, "t", json!({ "type": "permission", "text": "rm -rf build" })).await;
         assert_eq!(next_card(&mut events).await.unwrap()["text"], "rm -rf build");
+        let _ = adapter.disconnect().await;
+    }
+
+    /// A prompt the user answered is never answered for them, even when Muse asks for it again before it has their answer.
+    #[tokio::test]
+    async fn a_prompt_the_user_answered_is_never_admitted() {
+        let (dir, adapter) = fake(json!({}));
+        let (tx, mut events) = mpsc::unbounded_channel();
+        *adapter.shared.events_tx.lock().unwrap() = Some(tx);
+        adapter.use_thread_tools(one_thread("t"));
+        adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+        let server = servers(&frames(dir.path(), "session/start")[0]).unwrap().keys().next().unwrap().clone();
+        // Muse refuses Sotto's allow, so the prompt for the thread's own tool reaches the user.
+        std::fs::write(dir.path().join("script.json"), json!({ "rejectApprovalChoice": true }).to_string()).unwrap();
+        let tool = muse_tool_name(&server, "tell_watcher");
+        act(dir.path(), &adapter, "t", json!({ "type": "tool-permission", "toolName": tool })).await;
+        let card = next_card(&mut events).await.unwrap();
+        std::fs::write(dir.path().join("script.json"), json!({ "repeatApprovalOnDecide": true }).to_string()).unwrap();
+        adapter
+            .answer_request(AnswerRequestInput {
+                thread_id: "t".into(),
+                request_id: card["id"].as_str().unwrap().into(),
+                answer: String::new(),
+                approved: Some(false),
+                permission_choice: None,
+                question_answers: None,
+                skipped: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(next_card(&mut events).await.unwrap()["text"], json!(tool), "Muse's second ask is the user's");
+        let choices: Vec<Value> = frames(dir.path(), "approval/decide").iter().map(|frame| frame["params"]["choiceId"].clone()).collect();
+        assert_eq!(choices, [json!("yes"), json!("no")], "Sotto's refused allow, then the user's no, and nothing after it");
         let _ = adapter.disconnect().await;
     }
 

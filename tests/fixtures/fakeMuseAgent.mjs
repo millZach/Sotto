@@ -507,6 +507,8 @@ createInterface({ input: process.stdin }).on('line', line => {
     if (p.requirementId?.approvalId !== approval.currentRequirementId.approvalId
       || p.requirementId?.sourceIndex !== approval.currentRequirementId.sourceIndex) { fail('approvalRequirementStale', 'The requirement changed'); return }
     if (script.rejectApprovalChoice || !approval.availableChoices.some(choice => choice.choiceId === p.choiceId)) { fail('approvalChoiceInvalid', 'This choice was rejected'); return }
+    // `repeatApprovalOnDecide` asks for the same approval once more, as a race can, before taking the decision that answers it.
+    if (script.repeatApprovalOnDecide) { writeFileSync(path('script.json'), JSON.stringify({ ...script, repeatApprovalOnDecide: undefined })); notify('approval/requested', approval) }
     const terminal = p.choiceId !== 'yes' || approval.currentRequirementId.sourceIndex + 1 >= approval.fixtureStages
     const ack = { commandId: p.commandId, status: 'accepted', approvalId: p.approvalId, terminal }
     const acknowledge = () => result(script.unreadableApprovalAck ? { commandId: p.commandId, status: 'accepted' } : ack)
