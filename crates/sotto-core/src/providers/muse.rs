@@ -2092,13 +2092,6 @@ impl ProviderAdapter for MuseAdapter {
             let started = Instant::now();
             let (proc, muse_sid) = self.clear_of_moves(&req.thread_id, || self.open_for_send(&req)).await?;
 
-            let message_id = req.message_id.clone();
-            self.shared
-                .last_user_msg
-                .lock()
-                .unwrap()
-                .insert(req.thread_id.clone(), message_id.clone());
-
             let mut input = vec![json!({ "type": "text", "text": req.text })];
             for att in &req.attachments {
                 if att.handle.is_image() {
@@ -2122,6 +2115,17 @@ impl ProviderAdapter for MuseAdapter {
                 .unwrap()
                 .get(&req.thread_id)
                 .cloned();
+            // Muse may have asked something since the open looked, while it took the model or the mode. Nothing is awaited from
+            // here until the message is on its way.
+            if self.shared.has_cards(&req.thread_id) {
+                return Err(MUSE_REQUESTS_OPEN.into());
+            }
+            let message_id = req.message_id.clone();
+            self.shared
+                .last_user_msg
+                .lock()
+                .unwrap()
+                .insert(req.thread_id.clone(), message_id.clone());
             let rpc = if let Some(expected_turn) = active {
                 proc.request(
                     "turn/steer",
@@ -4080,6 +4084,28 @@ mod tests {
         done.unwrap();
         let modes: Vec<Value> = frames(dir.path(), "session/setApprovalMode").iter().map(|set| set["params"]["mode"].clone()).collect();
         assert_eq!(modes, ["promptUnmatched"]);
+        let _ = adapter.disconnect().await;
+    }
+
+    /// What Muse asks while a send waits for its model is the user's to answer first, so no turn starts over its card.
+    #[tokio::test]
+    async fn a_send_stops_for_what_muse_asked_while_it_set_the_model() {
+        let (dir, adapter) = fake(json!({}));
+        adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+        act(dir.path(), &adapter, "t", json!({ "type": "complete", "text": "Reply" })).await;
+        script(dir.path(), json!({ "parkSetModel": "another-model" }));
+        let asking = async {
+            assert_eq!(frames_soon(dir.path(), "session/setModel", 1).await.len(), 1);
+            act(dir.path(), &adapter, "t", json!({ "type": "permission", "text": "make deploy" })).await;
+            act(dir.path(), &adapter, "t", json!({ "type": "release-set-model" })).await;
+        };
+        let on = |model: &str| SendMessageRequest { model_id: Some(model.into()), ..send("t", "m-2", dir.path()) };
+        let (sent, ()) = tokio::join!(adapter.send_message(on("another-model")), asking);
+        assert_eq!(sent.unwrap_err(), MUSE_REQUESTS_OPEN);
+        // With its card up from the start, the model is left alone too.
+        assert_eq!(adapter.send_message(on("fixture-model")).await.unwrap_err(), MUSE_REQUESTS_OPEN);
+        assert_eq!(frames(dir.path(), "session/setModel").len(), 1);
+        assert_eq!((frames(dir.path(), "turn/start").len(), frames(dir.path(), "turn/steer").len()), (1, 0));
         let _ = adapter.disconnect().await;
     }
 
