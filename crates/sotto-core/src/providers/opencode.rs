@@ -540,7 +540,7 @@ struct OpenCodeSharedState {
     /// Each thread's own server, by Sotto thread ID. Other locks are taken while it is held: the sweep and
     /// `stop_outdated` call `busy` under it, which takes `holds`, `active_turns`, `background`, `pending_requests` and
     /// `awaiting_turn`, they call `let_go`, which takes `starting` too, the sweep takes `activity`, and `thread_server`
-    /// takes `status`. So none of those is ever held while taking it; a thread's start gate may be.
+    /// takes `status` and its new server's own `child`. So none of those is ever held while taking it; a thread's start gate may be.
     servers: Mutex<HashMap<String, Arc<ThreadServer>>>,
     /// One start at a time for each thread, so a thread never gets two servers.
     starting: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -1192,17 +1192,22 @@ impl OpenCodeAdapter {
             session_rules,
             rules_turn: tokio::sync::Mutex::new(()),
         });
-        let kept = {
+        let refused = {
             let mut servers = self.shared.servers.lock().unwrap();
-            let kept = generation == self.shared.generation.load(Ordering::SeqCst) && self.connected();
-            if kept {
+            if generation != self.shared.generation.load(Ordering::SeqCst) || !self.connected() {
+                Some("The OpenCode connection changed while the thread was starting.")
+            } else if !server.handle.is_running() {
+                // Its event stream already ended, and that loss found no entry to clear: Node wires `processLost` only
+                // once the entry has passed these checks.
+                Some("OpenCode stopped while the thread was starting. Nothing was sent. Try again.")
+            } else {
                 servers.insert(thread_id.to_string(), Arc::clone(&server));
+                None
             }
-            kept
         };
-        if !kept {
+        if let Some(refused) = refused {
             server.handle.shutdown().await;
-            return Err("The OpenCode connection changed while the thread was starting.".into());
+            return Err(refused.into());
         }
         self.shared.touch(thread_id);
         Ok(server)
