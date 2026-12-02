@@ -1885,12 +1885,11 @@ impl MuseAdapter {
                 Ok(sent) => proc.reply(sent, self.config.request_timeout_ms).await,
                 Err(rejection) => Err(rejection),
             };
-            let answer = set.map_err(|rejection| {
+            let answer = set.inspect_err(|rejection| {
                 if rejection.refused {
                     let [pending, confirmed] = before;
                     self.shared.took(thread_id, session_id, |record| drop(record.want_mode(pending, confirmed)));
                 }
-                rejection
             })?;
             let mut known = proc.mode.lock().unwrap();
             if *known != HostMode::Asked(mode) || !took_mode(&answer, mode) {
@@ -3870,7 +3869,9 @@ mod tests {
             "background": true, "steered": true, "retracted": true });
         let item_named = ["/sessionId", "/item/itemId", "/item/kind", "/item/status"];
         let item_needed = ["/item", "/item/revision", "/item/attachments/0/type", "/item/attachments/0/mediaType", "/item/children/0/childId", "/item/children/0/attempt", "/item/children/0/status"];
-        let rows: [(&[&str], Value, &[&str], &[&str]); 9] = [
+        // The methods, one read whole, its fields that must be there and not empty, and the others that must be there.
+        type Row<'a> = (&'a [&'a str], Value, &'a [&'a str], &'a [&'a str]);
+        let rows: [Row; 9] = [
             (&["item/started", "item/updated", "item/completed"], json!({ "sessionId": "s", "item": item, "viewCursor": "x" }), &item_named, &item_needed),
             (&["item/delta"], json!({ "sessionId": "s", "itemId": "i", "delta": "x", "field": "x", "viewCursor": "x" }), &["/sessionId", "/itemId"], &["/delta"]),
             (&["turn/started"], json!({ "sessionId": "s", "turnId": "t", "commandId": "x", "viewCursor": "x" }), &["/sessionId", "/turnId"], &[]),
