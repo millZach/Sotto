@@ -823,19 +823,15 @@ impl MuseSharedState {
         true
     }
 
-    /// Takes down the cards of a thread's requests that `over` names, by their `key` or otherwise.
-    fn end_requests(&self, thread_id: &str, over: impl Fn(&MuseRequests, &str) -> bool) {
+    /// Takes down the cards `over` names, in one pass over them all.
+    fn end_requests(&self, over: impl Fn(&MuseRequests, &PendingMuseRequest) -> bool) {
         let mut requests = self.requests.lock().unwrap();
-        let ended: Vec<(String, String)> = requests
-            .cards
-            .iter()
-            .filter(|(_, request)| request.thread_id == thread_id && over(&requests, &request.ask.key()))
-            .map(|(card_id, request)| (card_id.clone(), request.ask.key()))
-            .collect();
-        for (card_id, key) in ended {
-            requests.cards.remove(&card_id);
-            requests.note(thread_id, &key);
-            self.emit(ProviderEvent::RequestCleared { thread_id: thread_id.to_string(), request_id: card_id });
+        let ended: Vec<String> = requests.cards.iter().filter(|(_, request)| over(&requests, request)).map(|(card_id, _)| card_id.clone()).collect();
+        for request_id in ended {
+            if let Some(PendingMuseRequest { thread_id, ask, .. }) = requests.cards.remove(&request_id) {
+                requests.note(&thread_id, &ask.key());
+                self.emit(ProviderEvent::RequestCleared { thread_id, request_id });
+            }
         }
     }
 
@@ -853,18 +849,13 @@ impl MuseSharedState {
             }
             "approval/resolved" => {
                 self.requests.lock().unwrap().note(owner, approval_id);
-                self.end_requests(owner, |_, up| up == approval_id);
+                self.end_requests(|_, up| up.thread_id == owner && up.ask.key() == approval_id);
             }
             "userInput/settled" => {
                 // Whichever thread has its card, as in Node.
                 let key = muse_question_key(&said["userInputId"]);
-                let mut requests = self.requests.lock().unwrap();
-                requests.note(owner, &key);
-                let shown_in = said["userInputId"].as_str().and_then(|card_id| requests.cards.get(card_id)).map(|request| request.thread_id.clone());
-                drop(requests);
-                if let Some(thread_id) = shown_in {
-                    self.end_requests(&thread_id, |_, up| up == key);
-                }
+                self.requests.lock().unwrap().note(owner, &key);
+                self.end_requests(|_, up| up.ask.key() == key);
             }
             _ => self.show(owner, MuseAsk::Question(said.clone()), host, None),
         }
@@ -953,7 +944,7 @@ impl MuseSharedState {
 
     /// Takes down every card the thread has up.
     fn clear_cards(&self, thread_id: &str) {
-        self.end_requests(thread_id, |_, _| true);
+        self.end_requests(|_, up| up.thread_id == thread_id);
     }
 
     /// The part of Node's `toolsLostToCompaction` a failed turn shows by itself: Muse failed it for the session's servers,
@@ -1258,7 +1249,7 @@ impl MspProcess {
         if self.over() {
             return Err(MspRejection::plain("Muse stopped before its open requests could be shown."));
         }
-        self.shared.end_requests(thread_id, |requests, key| !held.contains(key) && requests.unchanged(thread_id, key, read.since));
+        self.shared.end_requests(|requests, up| up.thread_id == thread_id && !held.contains(&up.ask.key()) && requests.unchanged(thread_id, &up.ask.key(), read.since));
         for approval in approvals {
             self.shared.show(thread_id, MuseAsk::Approval(approval.clone()), self, Some(read.since));
         }
@@ -2026,6 +2017,7 @@ impl MuseAdapter {
         let answered = proc.request(method, params, self.config.request_timeout_ms).await;
         // Muse taking an answer to a question ends it, whatever it says.
         let ended = |ack: Value| if matches!(ask, MuseAsk::Question(_)) { Some(true) } else { approval_decided(&ack) };
+        let end = || shared.end_requests(|_, up| up.thread_id == thread_id && up.ask.key() == key);
         match answered.map(ended) {
             Ok(Some(false)) => {
                 // This answer settled one stage. The next is read if its update has not come, and is the user's to answer.
@@ -2038,14 +2030,8 @@ impl MuseAdapter {
             }
             // Its card gone, the approval ended or went on to a later stage, whose card stays.
             Ok(None) => if set_answer(CardAnswer::Unknown) { Err(MUSE_ANSWER_UNKNOWN.into()) } else { Ok(()) },
-            Ok(Some(true)) => {
-                shared.end_requests(thread_id, |_, up| up == key);
-                Ok(())
-            }
-            Err(rejection) if rejection.is(APPROVAL_RESOLVED) || rejection.is(INPUT_SETTLED) => {
-                shared.end_requests(thread_id, |_, up| up == key);
-                Ok(())
-            }
+            Ok(Some(true)) => Ok(end()),
+            Err(rejection) if rejection.is(APPROVAL_RESOLVED) || rejection.is(INPUT_SETTLED) => Ok(end()),
             Err(rejection) if rejection.is(APPROVAL_STALE) => {
                 set_answer(CardAnswer::Open);
                 let _ = proc.reread_requests(thread_id, session_id, self.config.request_timeout_ms).await;
@@ -2226,11 +2212,13 @@ impl ProviderAdapter for MuseAdapter {
         Box::pin(async move {
             self.shared.generation.fetch_add(1, Ordering::SeqCst);
             let procs: Vec<_> = self.thread_procs.lock().await.drain().collect();
+            let mut stopped = HashSet::new();
             for (thread_id, p) in procs {
                 p.shutdown().await;
-                // As Node's `finishDisconnect`: the next host shows what Muse still asks.
-                self.shared.clear_cards(&thread_id);
+                stopped.insert(thread_id);
             }
+            // As Node's `finishDisconnect`: the next host shows what Muse still asks.
+            self.shared.end_requests(|_, up| stopped.contains(&up.thread_id));
             let mut status = self.shared.status.lock().unwrap().clone();
             status.connection = "disconnected".into();
             *self.shared.status.lock().unwrap() = status.clone();
@@ -3261,7 +3249,7 @@ mod tests {
             assert!(up().is_empty(), "{method}");
         }
         adapter.shared.show("t", asked("input-2"), &host, None);
-        adapter.shared.end_requests("t", |requests, key| requests.unchanged("t", key, read.since));
+        adapter.shared.end_requests(|requests, up| requests.unchanged("t", &up.ask.key(), read.since));
         assert_eq!(up(), ["input-2"]);
         // Nor is an approval taken for a question of the same ID.
         adapter.shared.hear_request("approval/resolved", &json!({ "sessionId": session, "approvalId": "input-2" }), "t", &host);
@@ -3277,7 +3265,7 @@ mod tests {
     }
 
     /// A turn's end takes down every card its thread has up, as Node's does, before the thread is said to be done, so its next
-    /// message starts a turn. Another thread's stay.
+    /// message starts a turn. Another thread's stay, then and when Muse's list of what the thread has open names none.
     #[tokio::test]
     async fn a_turns_end_takes_its_cards_down() {
         let (dir, adapter) = fake(json!({}));
@@ -3296,9 +3284,36 @@ mod tests {
         let seen = events_until(&mut events, |event| matches!(event, ProviderEvent::TurnCompleted { .. })).await;
         let cleared: HashSet<String> = seen.iter().filter_map(|event| if let ProviderEvent::RequestCleared { request_id, .. } = event { Some(request_id.clone()) } else { None }).collect();
         assert_eq!((cleared, cards.len()), (cards, 2), "{seen:?}");
+        let host = adapter.thread_procs.lock().await["t"].clone();
+        host.reread_requests("t", &adapter.shared.session_of("t").unwrap(), 10_000).await.unwrap();
         assert!(adapter.shared.requests.lock().unwrap().cards.len() == 2 && adapter.shared.requests.lock().unwrap().any_of("other"));
         adapter.send_message(send("t", "m-3", dir.path())).await.unwrap();
         let _ = adapter.disconnect().await;
+    }
+
+    /// A disconnect takes every stopped host's cards down at once, when all have stopped, in one pass over the cards.
+    #[tokio::test]
+    async fn a_disconnect_takes_every_card_down_at_once() {
+        let (dir, adapter) = fake(json!({}));
+        for thread in ["t", "other", "third"] {
+            adapter.send_message(send(thread, &format!("m-{thread}"), dir.path())).await.unwrap();
+            act(dir.path(), &adapter, thread, json!({ "type": "permission", "text": "make deploy" })).await;
+            adapter.thread_procs.lock().await[thread].call("session/list", json!({}), 10_000).await.unwrap();
+        }
+        let up = || adapter.shared.requests.lock().unwrap().cards.len();
+        assert_eq!(up(), 3);
+        let seen = async {
+            let mut seen = HashSet::new();
+            while adapter.shared.status.lock().unwrap().connection != "disconnected" || up() > 0 {
+                seen.insert(up());
+                tokio::task::yield_now().await;
+            }
+            seen
+        };
+        adapter.shared.status.lock().unwrap().connection = "connected".into();
+        let (stopped, seen) = tokio::join!(adapter.disconnect(), seen);
+        stopped.unwrap();
+        assert!(seen.is_subset(&HashSet::from([3, 0])), "{seen:?}");
     }
 
     /// What Muse asks while its session is opened goes with a host that is then stopped for want of the list, as one left up
