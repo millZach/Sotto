@@ -45,7 +45,7 @@ const MUSE_REQUEST_CHANGED: &str = "This request changed. Review it and answer a
 const MUSE_REQUEST_OVER: &str = "That Muse request is no longer pending.";
 /// What an answer says when its mark could not be saved, so it was not sent (Node's `answer` persists before it sends).
 const MUSE_ANSWER_UNSAVED: &str = "Sotto could not save your answer, so it was not sent. Check that the disk has room, then answer again.";
-const MUSE_NOT_RUNNING: &str = "Muse process is not running.";
+const MUSE_NOT_RUNNING: &str = "Muse is not running for this thread, so your answer was not sent.";
 const MUSE_ANSWER_ON_ITS_WAY: &str = "Muse has not said yet whether it took your answer. Wait a moment, then try again.";
 const MUSE_ANSWER_UNKNOWN: &str = "Sotto could not tell whether Muse took your answer. If the request is still there, answer it again.";
 const MUSE_NEXT_STAGE_UNREAD: &str = "Muse took your answer, but Sotto could not read what it asks next. Answer again to check.";
