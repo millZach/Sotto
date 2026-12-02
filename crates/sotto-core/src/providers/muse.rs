@@ -1237,7 +1237,8 @@ fn muse_tool_admission(approval: &Value, own: &HashSet<String>) -> Option<String
 pub struct MuseAdapter {
     config: MuseAdapterConfig,
     shared: Arc<MuseSharedState>,
-    thread_procs: tokio::sync::Mutex<HashMap<String, Arc<MspProcess>>>,
+    /// Each thread's own host. Shared, so `forget_thread`, which cannot wait, can have a task stop a forgotten thread's.
+    thread_procs: Arc<tokio::sync::Mutex<HashMap<String, Arc<MspProcess>>>>,
     /// The host's scoped tool servers, handed over once before any thread starts.
     thread_tools: Mutex<ThreadTools>,
     /// The suffix each thread's servers carry on Muse for this run. It stays the same for the run and is never saved, so a
@@ -1251,7 +1252,7 @@ impl MuseAdapter {
         Self {
             config,
             shared,
-            thread_procs: tokio::sync::Mutex::new(HashMap::new()),
+            thread_procs: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             thread_tools: Mutex::new(ThreadTools::default()),
             server_suffixes: Mutex::new(HashMap::new()),
         }
@@ -1307,8 +1308,22 @@ impl ProviderAdapter for MuseAdapter {
 
     /// Lets go of a deleted thread's alias record (ADR-0140 decision 4), as Node's adapter `forgetThread` removes it:
     /// its entry in this provider's `*-threads.json` goes, under the records lock so no save from an earlier copy
-    /// writes it back, and so does the adapter's own map to it.
+    /// writes it back, and so does the adapter's own map to it. Its host stops, as Node's `forgetThread` stops its
+    /// session, since it holds the bearer token of each of the thread's servers, and the name its servers went by goes.
     fn forget_thread(&self, thread_id: &str) {
+        self.server_suffixes.lock().unwrap().remove(thread_id);
+        // The host map's lock can be held while another thread's host starts, so a task waits for it. Without a runtime
+        // there is no host to stop: each is started on one.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let procs = Arc::clone(&self.thread_procs);
+            let owner = thread_id.to_string();
+            runtime.spawn(async move {
+                let host = procs.lock().await.remove(&owner);
+                if let Some(host) = host {
+                    host.shutdown().await;
+                }
+            });
+        }
         let mut records = self.shared.records.lock().unwrap();
         records.remove(thread_id);
         crate::providers::forget_thread_record(&self.shared.data_directory.join(MUSE_THREADS_FILE), thread_id);
@@ -2315,6 +2330,25 @@ mod tests {
         while let Ok(event) = events.try_recv() {
             assert!(!matches!(event, ProviderEvent::RequestOpened { .. }), "no card for a host that is gone");
         }
+        let _ = adapter.disconnect().await;
+    }
+
+    /// Forgetting a thread stops its host, which holds its servers' token, as Node's `forgetThread` stops its session, and
+    /// lets go of the name its servers went by.
+    #[tokio::test]
+    async fn forgetting_a_thread_stops_its_host() {
+        let (dir, adapter) = fake(json!({}));
+        adapter.use_thread_tools(one_thread("t"));
+        adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+        let host = adapter.thread_procs.lock().await["t"].clone();
+        adapter.forget_thread("t");
+        assert!(!adapter.server_suffixes.lock().unwrap().contains_key("t"), "its servers' name is let go");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while adapter.thread_procs.lock().await.contains_key("t") && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!adapter.thread_procs.lock().await.contains_key("t"), "its host is no longer the thread's");
+        assert!(host.gone.load(Ordering::SeqCst) && host.child.lock().unwrap().is_none(), "its host was stopped");
         let _ = adapter.disconnect().await;
     }
 
