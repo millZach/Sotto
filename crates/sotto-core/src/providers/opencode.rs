@@ -529,7 +529,10 @@ struct OpenCodeSharedState {
     last_user_msg: Mutex<HashMap<String, String>>,
     streaming_msgs: Mutex<HashMap<String, (String, String, bool)>>,
     pending_requests: Mutex<HashMap<String, PendingOpenCodeRequest>>,
-    /// Each thread's own server, by Sotto thread ID. Taken before any lock below it and never while holding one.
+    /// Each thread's own server, by Sotto thread ID. Other locks are taken while it is held: the sweep and
+    /// `stop_outdated` call `busy` under it, which takes `holds`, `active_turns`, `background`, `pending_requests` and
+    /// `awaiting_turn`, the sweep takes `activity` too, and `thread_server` takes `status`. So none of those is ever held
+    /// while taking it; a thread's start gate may be.
     servers: Mutex<HashMap<String, Arc<ThreadServer>>>,
     /// One start at a time for each thread, so a thread never gets two servers.
     starting: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -596,11 +599,7 @@ impl OpenCodeSharedState {
         {
             return true;
         }
-        let asking = self.pending_requests.lock().unwrap().values().any(|pending| match pending {
-            PendingOpenCodeRequest::Permission { sotto_thread_id, .. } | PendingOpenCodeRequest::Form { sotto_thread_id, .. } => {
-                sotto_thread_id == thread_id
-            }
-        });
+        let asking = self.pending_requests.lock().unwrap().values().any(|pending| pending.thread_id() == thread_id);
         if asking {
             return true;
         }
@@ -1684,9 +1683,7 @@ impl ProviderAdapter for OpenCodeAdapter {
     fn answer_request(&self, req: AnswerRequestInput) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
             let thread_id = match self.shared.pending_requests.lock().unwrap().get(&req.request_id) {
-                Some(PendingOpenCodeRequest::Permission { sotto_thread_id, .. } | PendingOpenCodeRequest::Form { sotto_thread_id, .. }) => {
-                    sotto_thread_id.clone()
-                }
+                Some(pending) => pending.thread_id().to_string(),
                 None => return Err("No pending OpenCode request matches that ID.".to_string()),
             };
             // The answer goes to the server that asked: the thread's own.
@@ -1782,7 +1779,7 @@ impl ProviderAdapter for OpenCodeAdapter {
     /// nothing; an HTTP refusal (such as OpenCode Zen's 503) writes nothing and leaves the stand-in subject in place.
     fn write_short_text(&self, thread_id: String, prompt: crate::side_writing::ShortTextPrompt) -> BoxFuture<'_, Result<Option<String>, String>> {
         Box::pin(async move {
-            if self.shared.status.lock().unwrap().connection != "connected" {
+            if !self.connected() {
                 return Ok(None);
             }
             let Some(record) = self.shared.records.lock().unwrap().get(&thread_id).cloned() else {
@@ -1799,7 +1796,8 @@ impl ProviderAdapter for OpenCodeAdapter {
             let least_effort = crate::side_writing::side_writing_effort(&models, &public_provider_entity_id("opencode", "model", &model));
             let model_ref = opencode_model_ref(&models, &model, least_effort.as_deref())?;
             let _hold = self.hold(&thread_id);
-            let server = self.thread_server(&thread_id, &record.cwd).await?;
+            let folder = self.thread_folder(&thread_id, "");
+            let server = self.thread_server(&thread_id, &folder).await?;
             let srv = &server.handle;
 
             let before = opencode_unmarked_sessions(srv, self.config.request_timeout_ms).await?;
@@ -1865,7 +1863,8 @@ impl ProviderAdapter for OpenCodeAdapter {
             let models = self.models();
             let model_obj = opencode_model_ref(&models, &raw, eff.as_deref())?;
             let _hold = self.hold(&thread_id);
-            let server = self.thread_server(&thread_id, &rec.cwd).await?;
+            let folder = self.thread_folder(&thread_id, "");
+            let server = self.thread_server(&thread_id, &folder).await?;
             let path = format!("/api/session/{}/model", rec.session_id);
             let (status, _) = server
                 .handle
@@ -2534,7 +2533,8 @@ mod tests {
 
         shared.awaiting_turn.lock().unwrap().insert("t1".into(), Instant::now());
         assert!(shared.busy("t1"));
-        shared.awaiting_turn.lock().unwrap().insert("t1".into(), Instant::now() - UNCONFIRMED_PROMPT_HOLD);
+        let unseen_for_a_minute = Instant::now().checked_sub(UNCONFIRMED_PROMPT_HOLD).unwrap();
+        shared.awaiting_turn.lock().unwrap().insert("t1".into(), unseen_for_a_minute);
         assert!(!shared.busy("t1"), "a prompt unseen for a minute no longer holds the server");
     }
 
