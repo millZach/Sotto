@@ -505,28 +505,24 @@ impl MspProcess {
                 if trimmed.is_empty() {
                     continue;
                 }
-                let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-                    continue;
+                // As in Node, a line that is no frame of Muse's ends the host, so what waits for it is unanswered, never refused.
+                let Some(val) = serde_json::from_str::<Value>(trimmed).ok().filter(reads_as_frame) else {
+                    break;
                 };
-                let has_method = val.get("method").and_then(Value::as_str).is_some();
-                let has_id = val.get("id").is_some();
+                let has_method = val["method"].as_str().is_some_and(|method| !method.is_empty());
 
-                if !has_method && has_id {
-                    if let Some(id_num) = val.get("id").and_then(Value::as_i64) {
-                        if let Some(tx) = reader_pending.lock().unwrap().remove(&id_num) {
-                            if let Some(err) = val.get("error") {
-                                let message = err
-                                    .get("message")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("Muse rejected the request.")
-                                    .to_string();
-                                let missing = err.get("code").and_then(Value::as_i64) == Some(-32601);
-                                let kind = err.get("data").and_then(|data| data.get("kind")).and_then(Value::as_str).or_else(|| missing.then_some(METHOD_NOT_FOUND)).map(str::to_string);
-                                let _ = tx.send(Err(MspRejection { message, refused: true, kind }));
-                            } else {
-                                let _ = tx.send(Ok(val.get("result").cloned().unwrap_or(Value::Null)));
+                if let Some(id) = val.get("id").filter(|_| !has_method) {
+                    // By its value, so 7.0 answers 7, and the string "7" answers nothing.
+                    let waiting = whole(id).and_then(|id| reader_pending.lock().unwrap().remove(&id));
+                    if let Some(tx) = waiting {
+                        let _ = tx.send(match val.get("error") {
+                            Some(error) => {
+                                let missing = whole(&error["code"]) == Some(-32601);
+                                let kind = error["data"]["kind"].as_str().or(missing.then_some(METHOD_NOT_FOUND)).map(str::to_string);
+                                Err(MspRejection { message: error["message"].as_str().unwrap_or_default().to_string(), refused: true, kind })
                             }
-                        }
+                            None => Ok(val.get("result").cloned().unwrap_or(Value::Null)),
+                        });
                     }
                 } else if has_method {
                     let method = val["method"].as_str().unwrap_or("");
@@ -536,11 +532,8 @@ impl MspProcess {
                         if reader.shared.hear_request(method, &params, owner, &reader) {
                             continue;
                         }
-                        // As in Node, one Sotto cannot read ends the host rather than leave up a card that is not what Muse
-                        // asks. The host goes as one that exited does, below, and only the thread's next send starts another.
-                        if let Some(mut child) = reader_host.upgrade().and_then(|host| host.child.lock().unwrap().take()) {
-                            let _ = child.start_kill();
-                        }
+                        // As in Node, one Sotto cannot read ends the host too, rather than leave up a card that is not what Muse
+                        // asks.
                         break;
                     } else if method == "session/approvalModeChanged" {
                         reader.hear_mode(&params, owner.as_deref());
@@ -560,6 +553,10 @@ impl MspProcess {
                     }
                     reader.shared.handle_notification(method, params);
                 }
+            }
+            // Nothing more is read of this host, so it goes as one that exited does. Only the thread's next send starts another.
+            if let Some(mut child) = reader_host.upgrade().and_then(|host| host.child.lock().unwrap().take()) {
+                let _ = child.start_kill();
             }
             // A host that exited by itself, rather than one Sotto stopped, takes its thread's turn and cards with it. That
             // happens before it is marked gone, so a send that finds it gone and starts the next host finds them cleared.
@@ -1207,6 +1204,18 @@ impl MspProcess {
         }
         Ok(())
     }
+}
+
+/// Whether a line reads as a frame by Node's `frameSchema`.
+fn reads_as_frame(frame: &Value) -> bool {
+    let reads_as_error = |error: &Value| {
+        let detail = |data: &Value| data.is_object() && or_absent(data, &["kind", "reason"], Value::is_string);
+        error["code"].is_number() && error["message"].is_string() && error.get("data").is_none_or(detail)
+    };
+    frame["jsonrpc"] == "2.0"
+        && or_absent(frame, &["id"], |id| id.is_string() || id.is_number())
+        && or_absent(frame, &["method"], Value::is_string)
+        && frame.get("error").is_none_or(reads_as_error)
 }
 
 /// The approvals and the questions a list of Muse's open requests holds, as Node's `listPendingSchema` reads them: none of
@@ -3583,6 +3592,57 @@ mod tests {
             assert_eq!(next_card(&mut events).await.unwrap()["text"], text, "{said} {omit}");
             let _ = adapter.disconnect().await;
         }
+    }
+
+    /// As in Node, a line that is not one of Muse's frames ends its host, and what waits there for a reply is unanswered, never
+    /// refused: an answer it may have taken is said to be unknown and stays saved.
+    #[tokio::test]
+    async fn a_reply_that_does_not_read_is_no_refusal() {
+        let error = |error: &str| format!(r#"{{ "jsonrpc": "2.0", "id": $id, "error": {error} }}"#);
+        let lines = [
+            error("null"),
+            error(r#"{ "message": "No" }"#),
+            error(r#"{ "code": "1", "message": "No" }"#),
+            error(r#"{ "code": 1 }"#),
+            error(r#"{ "code": 1, "message": "No", "data": null }"#),
+            error(r#"{ "code": 1, "message": "No", "data": { "kind": 1 } }"#),
+            r#"{ "id": $id, "result": {} }"#.to_string(),
+            r#"{ "jsonrpc": "2.0", "id": null, "result": {} }"#.to_string(),
+            r#"{ "jsonrpc": "2.0", "id": $id, "method": 1 }"#.to_string(),
+            "Muse is starting".to_string(),
+        ];
+        for line in lines {
+            let (dir, adapter) = fake(json!({ "answers": { "approval/decide": line } }));
+            let (tx, mut events) = mpsc::unbounded_channel();
+            *adapter.shared.events_tx.lock().unwrap() = Some(tx);
+            adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+            act(dir.path(), &adapter, "t", json!({ "type": "permission", "text": "make deploy" })).await;
+            let card = next_card(&mut events).await.unwrap();
+            let pid = adapter.thread_procs.lock().await["t"].child.lock().unwrap().as_ref().unwrap().id().unwrap();
+            assert_eq!(adapter.answer_request(approve(&card)).await.unwrap_err(), MUSE_ANSWER_UNKNOWN, "{line}");
+            assert_eq!((stands(&adapter, &card), answered_ids(dir.path())), (None, vec![card["id"].clone()]), "{line}");
+            let seen = events_until(&mut events, |event| matches!(event, ProviderEvent::TurnCompleted { .. })).await;
+            assert!(matches!(seen.last(), Some(ProviderEvent::TurnCompleted { status, .. }) if status == "failed"), "{line}: {seen:?}");
+            host_gone(&adapter).await;
+            process_ended(pid).await;
+        }
+    }
+
+    /// A reply is matched by its ID's value, as Node matches it, and so is the code of a method Muse does not have.
+    #[tokio::test]
+    async fn a_reply_is_matched_by_the_value_of_its_id() {
+        let (dir, adapter) = fake(json!({}));
+        adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+        let host = adapter.thread_procs.lock().await["t"].clone();
+        let answered = |line: &'static str| {
+            script(dir.path(), json!({ "answers": { "session/list": line } }));
+            host.request("session/list", json!({}), 500)
+        };
+        assert_eq!(answered(r#"{ "jsonrpc": "2.0", "id": $id.0, "result": 1 }"#).await.unwrap(), 1);
+        assert!(answered(r#"{ "jsonrpc": "2.0", "id": $id.0, "error": { "code": -32601.0, "message": "No" } }"#).await.unwrap_err().is(METHOD_NOT_FOUND));
+        assert!(!answered(r#"{ "jsonrpc": "2.0", "id": "$id", "result": 1 }"#).await.unwrap_err().refused, "the string answers nothing");
+        assert!(!host.over());
+        let _ = adapter.disconnect().await;
     }
 
     /// Waits until a host's process has ended, reaped or not.
