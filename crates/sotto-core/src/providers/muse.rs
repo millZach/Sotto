@@ -206,6 +206,12 @@ impl MuseAsk {
         }
     }
 
+    /// What the end of the turn it was asked in is noted by (`MuseRequests::note`).
+    fn turn_key(&self) -> String {
+        let (Self::Approval(asked) | Self::Question(asked)) = self;
+        muse_id("turn", asked["turnId"].as_str().unwrap_or_default())
+    }
+
     /// Node's ID for the card, which is also what both host programs save once it is answered (`answeredRequestIds`).
     fn card_id(&self) -> String {
         match self {
@@ -257,7 +263,7 @@ struct MuseRequests {
     cards: HashMap<String, PendingMuseRequest>,
     /// How many reads of Muse's list each thread has under way. Changes are noted only while it has one.
     reads: HashMap<String, usize>,
-    /// When each thread's requests last changed, each by its `key`, by `revision`.
+    /// When each thread's requests last changed, each by its `key`, and its turns last ended, each by its `turn_key`, by `revision`.
     changes: HashMap<String, HashMap<String, u64>>,
     revision: u64,
     /// The number of the last answer given (`CardAnswer::Sent`).
@@ -865,8 +871,8 @@ impl MuseSharedState {
     /// `museApprovalPending`), so an answer meant for one never lands on another: a later stage's takes the place of an
     /// earlier one's, and an earlier one's never that of a later. One asked again while it is up is told afresh, and stays as
     /// answered as it was, and one up in another thread stays there. Nothing is shown for a `host` that is over, or from a read
-    /// of Muse's list when its stream has said something of it since the read began. The only place a card goes up, and only
-    /// for what reads as Node's schemas have it.
+    /// of Muse's list when its stream has said something of it, or ended its turn, since the read began. The only place a card
+    /// goes up, and only for what reads as Node's schemas have it.
     fn show(&self, thread_id: &str, mut ask: MuseAsk, host: &MuseHost, since: Option<u64>) {
         if let MuseAsk::Approval(approval) = &mut ask {
             // Muse may write a stage as 1.0, which Node reads as 1 and hashes and sends back so.
@@ -879,7 +885,7 @@ impl MuseSharedState {
         let Some(answered) = self.records.lock().unwrap().get(thread_id).map(|record| record.answered(&card_id)) else {
             return;
         };
-        if host.over() || since.is_some_and(|since| !requests.unchanged(thread_id, &key, since)) {
+        if host.over() || since.is_some_and(|since| [&key, &ask.turn_key()].iter().any(|key| !requests.unchanged(thread_id, key, since))) {
             return;
         }
         if let MuseAsk::Approval(approval) = &ask {
@@ -982,7 +988,8 @@ impl MuseSharedState {
             _ => "Turn completed",
         };
         self.active_turns.lock().unwrap().remove(&sotto_tid);
-        // A turn's end takes what it was waiting on with it, as Node's `settleTurn` does.
+        // A turn's end takes what it was waiting on with it, as Node's `settleTurn` does, and what a list still being read has of it.
+        self.requests.lock().unwrap().note(&sotto_tid, &muse_id("turn", &turn_id));
         self.clear_cards(&sotto_tid);
         let running = self.turn_activities.lock().unwrap().remove(&sotto_tid);
         let activity = running.map(|mut act| {
@@ -3289,6 +3296,34 @@ mod tests {
         host.reread_requests("t", &adapter.shared.session_of("t").unwrap(), 10_000).await.unwrap();
         assert!(adapter.shared.requests.lock().unwrap().cards.len() == 2 && adapter.shared.requests.lock().unwrap().any_of("other"));
         adapter.send_message(send("t", "m-3", dir.path())).await.unwrap();
+        let _ = adapter.disconnect().await;
+    }
+
+    /// Muse's list can be read as a turn ends and still hold what that turn asked. None of it goes up once the turn is over, and what
+    /// another turn asks does.
+    #[tokio::test]
+    async fn a_list_read_as_a_turn_ends_brings_none_of_its_cards() {
+        let (dir, adapter) = fake(json!({}));
+        let (tx, mut events) = mpsc::unbounded_channel();
+        *adapter.shared.events_tx.lock().unwrap() = Some(tx);
+        adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+        act(dir.path(), &adapter, "t", json!({ "type": "permission", "text": "make deploy" })).await;
+        next_card(&mut events).await.unwrap();
+        let (session, held) = (adapter.shared.session_of("t").unwrap(), held_approval(&adapter));
+        let approval = |id: &str, turn: &Value| {
+            let mut approval = held.clone();
+            (approval["approvalId"], approval["turnId"]) = (json!(id), turn.clone());
+            approval
+        };
+        let question = json!({ "userInputId": "input-1", "sessionId": session, "turnId": held["turnId"], "toolName": "x", "questions": [{ "id": "q", "question": "Which?", "selection": { "mode": "single" } }] });
+        let list = json!({ "approvals": [held, approval("approval-8", &held["turnId"]), approval("approval-9", &json!("turn-9"))], "userInputs": [question] });
+        let ended = json!({ "jsonrpc": "2.0", "method": "turn/completed", "params": { "sessionId": session, "turnId": held["turnId"], "terminal": "completed" } });
+        script(dir.path(), json!({ "answers": { "approval/listPending": format!(r#"{ended}{}{{ "jsonrpc": "2.0", "id": $id, "result": {list} }}"#, '\n') } }));
+        let host = adapter.thread_procs.lock().await["t"].clone();
+        host.reread_requests("t", &session, 10_000).await.unwrap();
+        let up: Vec<String> = adapter.shared.requests.lock().unwrap().cards.values().map(|request| request.ask.key()).collect();
+        assert_eq!(up, ["approval-9"]);
+        assert!(adapter.shared.requests.lock().unwrap().changes.is_empty(), "nothing is kept once the read is over");
         let _ = adapter.disconnect().await;
     }
 
