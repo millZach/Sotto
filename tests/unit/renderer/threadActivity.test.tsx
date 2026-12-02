@@ -661,7 +661,7 @@ describe('honest detail', () => {
       { id: 'a3', role: 'assistant' as const, text: 'All checks green.', createdAt: iso(0) },
     ]
     const legacySubagent = (id: string, turnId: string, seq: number): AgentActivity => ({
-      id, turnId, sequence: seq, kind: 'subagent', status: 'completed', title: 'Subagent', agents: [],
+      id: `codex-activity-${id}`, turnId, sequence: seq, kind: 'subagent', status: 'completed', title: 'Subagent', agents: [],
     })
     const { transcript } = mount(stateWith({
       messages,

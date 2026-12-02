@@ -355,8 +355,10 @@ export class CodexActivityProjection {
     // A nested child still working past its parent turn's end reports its own items under the parent turn.
     if (!context.nested && this.terminalTurns.get(thread)?.has(context.turnId) && status === 'running') return
     if (previous && isTerminalActivity(previous.status) && !isTerminalActivity(status)) return
-    const activity: AgentActivity = { id, turnId: context.turnId, sequence: 0, kind: kind[0], title: kind[1], status,
-      ...(context.afterMessageId ? { afterMessageId: context.afterMessageId } : {}),
+    const turnId = context.nested && previous ? previous.turnId : context.turnId
+    const afterMessageId = context.nested && previous ? previous.afterMessageId : context.afterMessageId
+    const activity: AgentActivity = { id, turnId, sequence: 0, kind: kind[0], title: kind[1], status,
+      ...(afterMessageId ? { afterMessageId } : {}),
       ...(!previous && context.nested ? { parentId: context.nested.parentId } : {}),
     }
     const startedAt = iso(context.startedAtMs) ?? (context.phase === 'started' ? iso(this.now()) : undefined)
@@ -404,10 +406,17 @@ export class CodexActivityProjection {
       if (item.prompt != null) activity.text = item.prompt
       const ids = [...new Set([...(item.receiverThreadIds ?? []), ...Object.keys(item.agentsStates ?? {})])]
       const assignment = item.tool === 'spawnAgent' || (item.tool === 'sendInput' && item.prompt != null)
-      activity.agents = ids.map(child => {
+      activity.agents = ids.flatMap(child => {
         const owner = this.child(thread, child)
         const staleTerminalWait = !assignment && !previous && owner !== undefined && owner.turnId !== context.turnId && this.terminalTurns.get(thread)?.has(context.turnId) === true
-        const prior = previous?.agents?.find(agent => agent.id === agentId(child)) ?? (staleTerminalWait ? undefined : owner?.agent)
+        const turnPrior = staleTerminalWait
+          ? thread.activities?.findLast(record => record.turnId === context.turnId && record.kind === 'subagent' && record.agents?.some(entry => entry.id === agentId(child) && entry.assignmentId !== undefined))
+            ?.agents?.find(entry => entry.id === agentId(child))
+          : undefined
+        // An unseen wait from an already-ended turn whose original assignment was evicted must not emit an
+        // assignment-less observation that the roster would attach to the child's newer task.
+        if (staleTerminalWait && !turnPrior) return []
+        const prior = previous?.agents?.find(agent => agent.id === agentId(child)) ?? (staleTerminalWait ? turnPrior : owner?.agent)
         const assignmentId = assignment ? id : prior?.assignmentId
         const sameAssignment = prior?.assignmentId === assignmentId
         const childStatus = item.agentsStates?.[child]?.status ?? (assignment ? 'running' : prior?.status ?? 'unknown')
@@ -423,17 +432,19 @@ export class CodexActivityProjection {
           ...(item.agentsStates?.[child]?.message != null ? { message: item.agentsStates[child]!.message! } : {}),
           ...(isTerminalActivity(mappedStatus(childStatus, 'unknown')) && observedAt ? { completedAt: sameAssignment && prior?.completedAt ? prior.completedAt : observedAt } : {}),
         }
-        // A late completion of an older wait (or an unseen wait from an already-terminal turn other than the
-        // child's current turn) must not overwrite a newer assignment the child has already started.
-        const staleObservation = staleTerminalWait || (!assignment && owner?.agent.assignmentId !== undefined && assignmentId !== undefined && owner.agent.assignmentId !== assignmentId)
+        // A late or replayed completion of an older wait or assignment (or an unseen wait from an already-terminal
+        // turn other than the child's current turn) must not overwrite a newer assignment the child has already started.
+        const alreadySeen = previous !== undefined || this.seen.get(thread)?.has(id) === true
+        const staleObservation = staleTerminalWait
+          || (owner?.agent.assignmentId !== undefined && assignmentId !== undefined && owner.agent.assignmentId !== assignmentId && (!assignment || alreadySeen))
         if (!staleObservation) {
           const nested = this.childNested(owner, assignment, context)
           const ownerEntry: Child = !assignment && sameAssignment && owner
             ? { ...owner, ...(!context.nested ? { activityId: id } : {}), agent: compactAgentIdentity(agent), ...(nested ? { nested } : {}) }
-            : { thread, turnId: context.turnId, activityId: id, agent: compactAgentIdentity(agent), ...(nested ? { nested } : {}) }
+            : { thread, turnId: activity.turnId, activityId: id, agent: compactAgentIdentity(agent), ...(nested ? { nested } : {}) }
           this.setChild(thread, child, ownerEntry, context.phase !== 'history')
         }
-        return agent
+        return [agent]
       })
     }
     this.put(thread, activity)

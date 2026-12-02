@@ -168,7 +168,7 @@ describe('placing activity in the transcript', () => {
       message('u3', 'user'), message('a3'),
     ]
     const subagent = (id: string, turnId: string, seq: number): AgentActivity => ({
-      id, turnId, sequence: seq, kind: 'subagent', status: 'completed', title: 'Subagent', agents: [],
+      id: `codex-activity-${id}`, turnId, sequence: seq, kind: 'subagent', status: 'completed', title: 'Subagent', agents: [],
     })
     const activities: AgentActivity[] = [
       turn({ turnId: 'parent-0', afterMessageId: 'u0', status: 'completed', sequence: 0 }),
@@ -190,14 +190,14 @@ describe('placing activity in the transcript', () => {
     expect(windowed.trailing).toEqual([])
     expect(windowed.leading).toEqual([])
     expect(windowed.after.get('u1')).toHaveLength(1)
-    expect(windowed.after.get('u1')![0]!.records.map(item => item.id)).toEqual(['cmd-1a', 'child-1-a', 'child-1-b', 'child-1-c', 'cmd-1b'])
+    expect(windowed.after.get('u1')![0]!.records.map(item => item.id)).toEqual(['cmd-1a', 'codex-activity-child-1-a', 'codex-activity-child-1-b', 'codex-activity-child-1-c', 'cmd-1b'])
     expect(windowed.after.get('u2')).toHaveLength(1)
-    expect(windowed.after.get('u2')![0]!.records.map(item => item.id)).toEqual(['cmd-2', 'child-2-a'])
+    expect(windowed.after.get('u2')![0]!.records.map(item => item.id)).toEqual(['cmd-2', 'codex-activity-child-2-a'])
     expect(windowed.after.get('u3')![0]!.records.map(item => item.id)).toEqual(['cmd-3'])
 
     const full = placeActivities(history, history, activities)
     expect(full.trailing).toEqual([])
-    expect(full.after.get('u0')![0]!.records.map(item => item.id)).toEqual(['child-0-a', 'cmd-0'])
+    expect(full.after.get('u0')![0]!.records.map(item => item.id)).toEqual(['codex-activity-child-0-a', 'cmd-0'])
   })
 
   it('places unanchored child work by parentId or assignmentId ahead of sequence order, and coalesces unplaced subagent-only turns', () => {
@@ -222,20 +222,20 @@ describe('placing activity in the transcript', () => {
     expect(full.after.get('u0')![0]!.records.map(item => item.id)).toEqual(['old-parent', 'old-child'])
 
     // When no earlier anchored turn exists (all parents evicted, or no turn anchored yet), multiple unanchored
-    // subagent-only turns coalesce into one group instead of stacking separate rows.
+    // Codex subagent-only turns coalesce into one group instead of stacking separate rows.
     const orphanOnly: AgentActivity[] = [
-      { id: 'o1', turnId: 'ct-1', sequence: 1, kind: 'subagent', status: 'completed', title: 'Subagent', agents: [] },
-      { id: 'o2', turnId: 'ct-2', sequence: 2, kind: 'subagent', status: 'completed', title: 'Subagent', agents: [] },
-      { id: 'o3', turnId: 'ct-3', sequence: 3, kind: 'subagent', status: 'completed', title: 'Subagent', agents: [] },
+      { id: 'codex-activity-o1', turnId: 'ct-1', sequence: 1, kind: 'subagent', status: 'completed', title: 'Subagent', agents: [] },
+      { id: 'codex-activity-o2', turnId: 'ct-2', sequence: 2, kind: 'subagent', status: 'completed', title: 'Subagent', agents: [] },
+      { id: 'codex-activity-o3', turnId: 'ct-3', sequence: 3, kind: 'subagent', status: 'completed', title: 'Subagent', agents: [] },
     ]
     const trailingOnly = placeActivities(messages, messages, orphanOnly)
     expect(trailingOnly.trailing).toHaveLength(1)
-    expect(trailingOnly.trailing[0]!.records.map(item => item.id)).toEqual(['o1', 'o2', 'o3'])
+    expect(trailingOnly.trailing[0]!.records.map(item => item.id)).toEqual(['codex-activity-o1', 'codex-activity-o2', 'codex-activity-o3'])
 
     const leadingOnly = placeActivities(messages, messages, [...orphanOnly, record({ id: 'later', turnId: 'u2', afterMessageId: 'u2', sequence: 10 })])
     expect(leadingOnly.trailing).toEqual([])
     expect(leadingOnly.leading).toHaveLength(1)
-    expect(leadingOnly.leading[0]!.records.map(item => item.id)).toEqual(['o1', 'o2', 'o3'])
+    expect(leadingOnly.leading[0]!.records.map(item => item.id)).toEqual(['codex-activity-o1', 'codex-activity-o2', 'codex-activity-o3'])
   })
 
   it('keeps sibling records of one persisted child turn together and never hijacks named, dated, or unresolved-parent turns', () => {
@@ -264,7 +264,9 @@ describe('placing activity in the transcript', () => {
       // A dated unshown subagent turn after the last reply stays trailing rather than folding backward into turn 2.
       { id: 'live-unshown', turnId: 'live-news', sequence: 35, kind: 'subagent', status: 'running', title: 'Subagent', startedAt: '2026-12-01T10:06:00.000Z' },
       // An unanchored subagent record whose explicit parentId is missing (filtered out or evicted) is not hijacked into turn 2.
-      { id: 'orphan-with-parent', turnId: 'missing-parent-turn', parentId: 'evicted-parent', sequence: 36, kind: 'subagent', status: 'completed', title: 'Subagent' },
+      { id: 'codex-activity-orphan-parent', turnId: 'missing-parent-turn', parentId: 'evicted-parent', sequence: 36, kind: 'subagent', status: 'completed', title: 'Subagent' },
+      // A non-Codex unanchored undated subagent row (e.g., Antigravity restoreChildRow) is not folded backward into turn 2.
+      { id: 'antigravity-child-1', turnId: 'ag-turn', sequence: 37, kind: 'subagent', status: 'completed', title: 'Subagent' },
     ]
     const placed = placeActivities(history, history, activities)
     expect(placed.after.get('u1')![0]!.records.map(item => item.id)).toEqual(['spawn-1', 'wait-linked', 'wait-empty'])
@@ -272,7 +274,7 @@ describe('placing activity in the transcript', () => {
     expect(placed.unshown.get('a3')![0]!.records.map(item => item.id)).toEqual(['news-sub'])
     expect(placed.unshown.get('a4')![0]!.records.map(item => item.id)).toEqual(['news-sub-undated'])
     expect(placed.unshown.get('a5')![0]!.records.map(item => item.id)).toEqual(['news-sub-dated-wait', 'news-sub-undated-sibling'])
-    expect(placed.trailing.map(group => group.records.map(item => item.id))).toEqual([['live-unshown'], ['orphan-with-parent']])
+    expect(placed.trailing.map(group => group.records.map(item => item.id))).toEqual([['live-unshown'], ['codex-activity-orphan-parent'], ['antigravity-child-1']])
   })
 })
 

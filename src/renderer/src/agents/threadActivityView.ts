@@ -207,9 +207,10 @@ export function placeActivities(
  *    record in the list, joins that owning record's turn and anchor (even when the owner is above the loaded window),
  *    unless a reply explicitly names its turn via `turnMessageId`. Unanchored sibling subagent records sharing that
  *    same native child turn inherit the resolved owner so one child turn never splits across two parent folds.
- * 2. Any remaining unanchored, undated subagent-only turn with no `afterMessageId`, no explicit `parentId`, and no
- *    reply naming it via `turnMessageId` joins the nearest earlier anchored turn in sequence order; when no earlier
- *    anchored turn exists, consecutive such turns coalesce under one turn ID so they never stack into separate rows.
+ * 2. Any remaining unanchored, undated Codex child-turn subagent-only turn (`codex-activity-*` / `codex-child-state-*`)
+ *    with no `afterMessageId`, no explicit `parentId`, and no reply naming it via `turnMessageId` joins the nearest
+ *    earlier anchored turn in sequence order; when no earlier anchored turn exists, consecutive such turns coalesce
+ *    under one turn ID so they never stack into separate rows. Non-Codex providers are left untouched.
  */
 function resolveChildTurns(sorted: readonly AgentActivity[], anchors: Map<AgentActivity, string | null>, namedTurnIds: ReadonlySet<string>): (record: AgentActivity) => string {
   const turnOf = new Map<AgentActivity, string>()
@@ -305,7 +306,8 @@ function resolveChildTurns(sorted: readonly AgentActivity[], anchors: Map<AgentA
   let coalescedUnanchoredTurn: string | undefined
   for (const [turnId, records] of unanchoredByTurn) {
     if (namedRawTurns.has(turnId)) continue
-    if (!records.every(record => record.kind === 'subagent' && record.afterMessageId === undefined && record.parentId === undefined
+    if (!records.every(record => record.kind === 'subagent' && (record.id.startsWith('codex-activity-') || record.id.startsWith('codex-child-state-'))
+      && record.afterMessageId === undefined && record.parentId === undefined
       && record.startedAt === undefined && record.completedAt === undefined)) continue
     const owner = precedingAnchored.get(records[0]!)
     if (owner) {

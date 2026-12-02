@@ -499,7 +499,7 @@ statement's `get` or `all`) that takes 250 ms or more is noted, by its query and
 build and a hang recording cannot see inside a native call. The query is Sotto's own, with every value a parameter, so a
 line holds nothing a thread said. The numbers are in `docs/perf/2026-11-17-store-reads-off-main.md`.
 
-## Amendment: subagent classifications keep placement and timing (December 2, 2026)
+## Amendment: subagent classifications keep placement and timing (December 1, 2026)
 
 The September 20, 2026 retained-subagent amendment stripped every field outside the classification skeleton when writing subagent activity to `threads.sqlite`, `workspace.json` fallback and `subagent_classifications`, including `afterMessageId`, `startedAt`, `completedAt`, `timingSource` and `durationMs`. Without an anchor or timestamps, persisted subagent records lost their place in the transcript on reload and read `Time not recorded`.
 

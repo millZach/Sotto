@@ -399,6 +399,7 @@ describe('Codex background work in the projection', () => {
     projection.anchor(t, 'turn-4', 'msg-4')
     projection.item(t, codexItemSchema.parse({ id: 'legacy-spawn-4', type: 'collabAgentToolCall', tool: 'spawnAgent', status: 'completed', receiverThreadIds: ['legacy-b'], agentsStates: { 'legacy-b': { status: 'running' } } }),
       { turnId: 'turn-4', afterMessageId: 'msg-4', phase: 'completed' })
+    const legacySpawn4 = t.activities!.at(-1)!
     projection.item(t, codexItemSchema.parse({ id: 'old-wait-4', type: 'collabAgentToolCall', tool: 'wait', status: 'inProgress', receiverThreadIds: ['legacy-b'], agentsStates: { 'legacy-b': { status: 'running' } } }),
       { turnId: 'turn-4', afterMessageId: 'msg-4', phase: 'started' })
     projection.anchor(t, 'turn-5', 'msg-5')
@@ -412,11 +413,16 @@ describe('Codex background work in the projection', () => {
     })
     expect(t.activities!.at(-1)).toMatchObject({ turnId: 'turn-5', afterMessageId: 'msg-5', parentId: legacyReassign.id })
 
-    // An unseen late wait completing in an already-ended turn must not stamp the newer assignment completed either.
+    // An unseen late wait completing in an already-ended turn resolves to that turn's assignment (not the newer one),
+    // and emits no assignment-less observation if the older turn's records were evicted.
     projection.turn(t, { id: 'turn-4', status: 'completed' }, true)
     projection.item(t, codexItemSchema.parse({ id: 'unseen-wait-4', type: 'collabAgentToolCall', tool: 'wait', status: 'completed', receiverThreadIds: ['legacy-b'], agentsStates: { 'legacy-b': { status: 'completed' } } }),
       { turnId: 'turn-4', afterMessageId: 'msg-4', phase: 'completed' })
-    expect(t.activities!.at(-1)?.agents?.[0]?.assignmentId).toBeUndefined()
+    expect(t.activities!.at(-1)?.agents?.[0]?.assignmentId).toBe(legacySpawn4.id)
+    t.activities = t.activities!.filter(record => record.turnId !== 'turn-4')
+    projection.item(t, codexItemSchema.parse({ id: 'unseen-wait-4-evicted', type: 'collabAgentToolCall', tool: 'wait', status: 'completed', receiverThreadIds: ['legacy-b'], agentsStates: { 'legacy-b': { status: 'completed' } } }),
+      { turnId: 'turn-4', afterMessageId: 'msg-4', phase: 'completed' })
+    expect(t.activities!.at(-1)?.agents).toEqual([])
     projection.childNotification('legacy-b', 'item/completed', {
       turnId: 'legacy-child-turn-3', item: { id: 'legacy-after-unseen-wait', type: 'collabAgentToolCall', tool: 'wait', status: 'completed' },
     })
@@ -435,5 +441,56 @@ describe('Codex background work in the projection', () => {
     })
     const aAfterEvict = t.activities!.find(record => record.parentId === evictedA?.id)
     expect(aAfterEvict).toMatchObject({ turnId: 'turn-1', afterMessageId: 'msg-1' })
+  })
+
+  it('keeps an already-opened nested child item in its original parent turn if sendInput reassigns the child before completion', () => {
+    const t = thread(); const projection = new CodexActivityProjection(() => 4_000)
+    projection.anchor(t, 'T1', 'm1')
+    projection.turn(t, { id: 'T1', status: 'inProgress' }, true)
+    projection.item(t, codexItemSchema.parse({ id: 'spawn-1', type: 'collabAgentToolCall', tool: 'spawnAgent', status: 'completed', receiverThreadIds: ['child-c'], agentsStates: { 'child-c': { status: 'running' } } }),
+      { turnId: 'T1', afterMessageId: 'm1', phase: 'completed' })
+    const spawn1 = t.activities!.find(item => item.title === 'spawnAgent' && item.turnId === 'T1')!
+    projection.childNotification('child-c', 'turn/started', { turn: { id: 'ca1', status: 'inProgress' } })
+    projection.childNotification('child-c', 'item/started', { turnId: 'ca1', item: { id: 'w', type: 'collabAgentToolCall', tool: 'wait', status: 'inProgress' } })
+    const waitStarted = t.activities!.find(item => item.parentId === spawn1.id)!
+    expect(waitStarted).toMatchObject({ turnId: 'T1', afterMessageId: 'm1', status: 'running' })
+    projection.turn(t, { id: 'T1', status: 'completed' }, true)
+
+    // T2 reassigns the child via sendInput before the T1 nested wait completes.
+    projection.anchor(t, 'T2', 'm2')
+    projection.turn(t, { id: 'T2', status: 'inProgress' }, true)
+    projection.item(t, codexItemSchema.parse({ id: 'send-2', type: 'collabAgentToolCall', tool: 'sendInput', prompt: 'Next task', status: 'completed', receiverThreadIds: ['child-c'], agentsStates: { 'child-c': { status: 'running' } } }),
+      { turnId: 'T2', afterMessageId: 'm2', phase: 'completed' })
+
+    // Late completion of w (from native turn ca1) must stay on T1 with m1, never moving turnId to T2.
+    projection.childNotification('child-c', 'item/completed', { turnId: 'ca1', item: { id: 'w', type: 'collabAgentToolCall', tool: 'wait', status: 'completed' } })
+    const waitDone = t.activities!.find(item => item.id === waitStarted.id)!
+    expect(waitDone).toMatchObject({ turnId: 'T1', afterMessageId: 'm1', parentId: spawn1.id, status: 'completed' })
+
+    // A brand-new item emitted in the child's T2 turn still lands on T2 under m2.
+    const send2 = t.activities!.find(item => item.title === 'sendInput' && item.turnId === 'T2')!
+    projection.childNotification('child-c', 'item/completed', { turnId: 'ca2', item: { id: 'w2', type: 'collabAgentToolCall', tool: 'wait', status: 'completed' } })
+    expect(t.activities!.at(-1)).toMatchObject({ turnId: 'T2', afterMessageId: 'm2', parentId: send2.id, status: 'completed' })
+
+    // Replaying the completed T1 spawnAgent or completing an earlier T1 sendInput must not reclaim child-c from T2.
+    projection.item(t, codexItemSchema.parse({ id: 'spawn-1', type: 'collabAgentToolCall', tool: 'spawnAgent', status: 'completed', receiverThreadIds: ['child-c'], agentsStates: { 'child-c': { status: 'completed' } } }),
+      { turnId: 'T1', afterMessageId: 'm1', phase: 'completed' })
+    projection.childNotification('child-c', 'item/completed', { turnId: 'ca2', item: { id: 'w3', type: 'collabAgentToolCall', tool: 'wait', status: 'completed' } })
+    expect(t.activities!.at(-1)).toMatchObject({ turnId: 'T2', afterMessageId: 'm2', parentId: send2.id })
+
+    // An initially unanchored nested item opened in T1 preserves its absent anchor when completed late after T2 reassigns the child.
+    const unanchored = thread(); const p2 = new CodexActivityProjection(() => 5_000)
+    p2.item(unanchored, codexItemSchema.parse({ id: 'spawn-u', type: 'collabAgentToolCall', tool: 'spawnAgent', status: 'completed', receiverThreadIds: ['child-u'], agentsStates: { 'child-u': { status: 'running' } } }),
+      { turnId: 'T1', phase: 'completed' })
+    p2.childNotification('child-u', 'item/started', { turnId: 'cu1', item: { id: 'wu', type: 'collabAgentToolCall', tool: 'wait', status: 'inProgress' } })
+    const wuId = unanchored.activities!.at(-1)!.id
+    expect(unanchored.activities!.at(-1)!.afterMessageId).toBeUndefined()
+    p2.anchor(unanchored, 'T2', 'm2')
+    p2.item(unanchored, codexItemSchema.parse({ id: 'send-u2', type: 'collabAgentToolCall', tool: 'sendInput', prompt: 'Follow up', status: 'completed', receiverThreadIds: ['child-u'], agentsStates: { 'child-u': { status: 'running' } } }),
+      { turnId: 'T2', afterMessageId: 'm2', phase: 'completed' })
+    p2.childNotification('child-u', 'item/completed', { turnId: 'cu1', item: { id: 'wu', type: 'collabAgentToolCall', tool: 'wait', status: 'completed' } })
+    const wuDone = unanchored.activities!.find(item => item.id === wuId)!
+    expect(wuDone.turnId).toBe('T1')
+    expect(wuDone.afterMessageId).toBeUndefined()
   })
 })
