@@ -574,7 +574,7 @@ impl MspProcess {
 
 /// What the adapter's threads share with every host's frame reader. Where locks nest, they are taken in this order and
 /// never the other way: a host's `admitted` (`MspSessionTools`), then one of `native_to_sotto` (through `resolve_sotto`),
-/// `records` (through `answered`) or `requests`, never two of those three at once. `events_tx` is taken only to send an
+/// `records` (through `marks`) or `requests`, never two of those three at once. `events_tx` is taken only to send an
 /// event, under any of them. Every other lock here is held alone.
 struct MuseSharedState {
     data_directory: PathBuf,
