@@ -568,4 +568,162 @@ describe('Stop, Settle and Restore across machines', () => {
       await vi.waitFor(() => expect(forge.command).toHaveBeenCalledWith({ type: 'settle-thread', threadId: 'refreshed-child' }, desktopWindowClient()))
     } finally { router.dispose() }
   })
+
+  it('records parentSettledAt on a no-op reconcile so manually restoring an already-settled child is not undone on a later reconnect (L1)', async () => {
+    const settles = new CascadedSettles()
+    const router = new DesktopHostRouter(emptyDesktopState, { crossMachineWork: true, cascadedSettles: settles })
+    const local = host(LOCAL, 'local', 'This computer', [{ id: 'parent', status: 'idle', workspaceSettledAt: SETTLED_AT }], () => SETTLED_AT)
+    const forge = host(FORGE, 'remote', 'forge', [
+      { id: 'check', status: 'idle', delegatedBy: 'relay:desktop-a:parent', workspaceSettledAt: '2026-10-28T09:58:00.000Z', updatedAt: '2026-10-28T09:57:00.000Z' },
+    ], () => '2026-10-28T11:00:00.000Z')
+    try {
+      router.add(local.connection)
+      router.add(forge.connection)
+      await vi.waitFor(() => expect(settles.of(parentKey)?.parentSettledAt).toBe(SETTLED_AT))
+      expect(forge.command).not.toHaveBeenCalled()
+      // User manually restores check on forge (without sending new turns), then forge reconnects.
+      forge.updateThread('check', { workspaceSettledAt: null })
+      router.replace(forge.connection)
+      await new Promise(resolve => setTimeout(resolve, 25))
+      expect(forge.command).not.toHaveBeenCalled()
+      expect(forge.state.host.threads[0]?.workspaceSettledAt).toBeNull()
+    } finally { router.dispose() }
+  })
+
+  it('does not settle a previously left child on reconnect if it is running or has newer work past clock skew (L2)', async () => {
+    // Running left child stays open and leaves record.left on reconnect.
+    const runningSettles = new CascadedSettles()
+    const running = machines(true, { status: 'idle' }, { forge: { status: 'idle', updatedAt: '2026-10-28T09:58:00.000Z' }, mac: { status: 'idle' } },
+      { cascadedSettles: runningSettles }, { local: () => SETTLED_AT, forge: () => '2026-10-28T10:00:05.000Z', mac: () => '2026-10-28T10:00:02.000Z' })
+    try {
+      running.forge.away()
+      await running.router.command({ type: 'settle-thread', threadId: parentKey }, desktopWindowClient())
+      expect(runningSettles.of(parentKey)?.left.has(hostEntityKey(FORGE, 'check'))).toBe(true)
+      running.forge.updateThread('check', { status: 'running' })
+      running.forge.back()
+      running.router.replace(running.forge.connection)
+      await vi.waitFor(() => expect(runningSettles.of(parentKey)?.left.has(hostEntityKey(FORGE, 'check'))).toBe(false))
+      expect(running.forge.command).not.toHaveBeenCalled()
+    } finally { running.router.dispose() }
+
+    // Left child with newer conversation activity past skew stays open and leaves record.left on reconnect.
+    const activeSettles = new CascadedSettles()
+    const active = machines(true, { status: 'idle' }, { forge: { status: 'idle', updatedAt: '2026-10-28T09:58:00.000Z' }, mac: { status: 'idle' } },
+      { cascadedSettles: activeSettles }, { local: () => SETTLED_AT, forge: () => '2026-10-28T10:00:05.000Z', mac: () => '2026-10-28T10:00:02.000Z' })
+    try {
+      active.forge.away()
+      await active.router.command({ type: 'settle-thread', threadId: parentKey }, desktopWindowClient())
+      expect(activeSettles.of(parentKey)?.left.has(hostEntityKey(FORGE, 'check'))).toBe(true)
+      active.forge.updateThread('check', { summary: { messageCount: 2, activityCount: 0, lastMessageAt: '2026-10-28T10:15:00.000Z' } })
+      active.forge.back()
+      active.router.replace(active.forge.connection)
+      await vi.waitFor(() => expect(activeSettles.of(parentKey)?.left.has(hostEntityKey(FORGE, 'check'))).toBe(false))
+      expect(active.forge.command).not.toHaveBeenCalled()
+    } finally { active.router.dispose() }
+  })
+
+  it('preserves pending restores across a fresh Settle made while the child host is away (L3)', async () => {
+    let localClock = SETTLED_AT
+    const settles = new CascadedSettles()
+    const { router, forge, mac } = machines(true, { status: 'idle' }, { forge: { status: 'idle' }, mac: { status: 'idle' } },
+      { cascadedSettles: settles }, { local: () => localClock, forge: () => '2026-10-28T10:00:02.000Z', mac: () => '2026-10-28T10:00:03.000Z' })
+    try {
+      await router.command({ type: 'settle-thread', threadId: parentKey }, desktopWindowClient())
+      forge.command.mockClear(); mac.command.mockClear()
+      // Restore while forge is away: mac restores, forge stays owed a Restore in the record.
+      forge.away()
+      await router.command({ type: 'restore-thread', threadId: parentKey }, desktopWindowClient())
+      expect(mac.command).toHaveBeenCalledWith({ type: 'restore-thread', threadId: 'mac-check' }, desktopWindowClient())
+      expect([...settles.of(parentKey)?.settled ?? []]).toEqual([hostEntityKey(FORGE, 'check')])
+      // Hours later, before forge returns, settle parent again (fresh Settle: beforeSettledAt === null).
+      localClock = '2026-10-28T14:00:00.000Z'
+      await router.command({ type: 'settle-thread', threadId: parentKey }, desktopWindowClient())
+      expect(settles.of(parentKey)?.settled.has(hostEntityKey(FORGE, 'check'))).toBe(true)
+      expect(settles.of(parentKey)?.settledStamps?.get(hostEntityKey(FORGE, 'check'))).toBe('2026-10-28T10:00:02.000Z')
+      // Forge reconnects and parent is restored: forge's child still restores via its preserved stamp.
+      forge.back()
+      router.replace(forge.connection)
+      await router.command({ type: 'restore-thread', threadId: parentKey }, desktopWindowClient())
+      expect(forge.command).toHaveBeenCalledWith({ type: 'restore-thread', threadId: 'check' }, desktopWindowClient())
+      expect(settles.of(parentKey)).toBeUndefined()
+    } finally { router.dispose() }
+  })
+
+  it('reads fresh child state when a Restore is queued behind an in-flight Settle (L4)', async () => {
+    const settles = new CascadedSettles()
+    const { router, forge, mac } = machines(true, { status: 'idle' }, { forge: { status: 'idle' }, mac: { status: 'idle' } },
+      { cascadedSettles: settles }, { local: () => SETTLED_AT, forge: () => '2026-10-28T10:00:03.000Z', mac: () => '2026-10-28T10:00:04.000Z' })
+    const unsubscribe = router.subscribe(() => undefined)
+    try {
+      const applyForge = forge.command.getMockImplementation()!
+      let releaseForgeSettle!: () => void
+      const forgeSettleStarted = new Promise<void>(resolve => {
+        forge.command.mockImplementationOnce(async input => {
+          resolve()
+          await new Promise<void>(done => { releaseForgeSettle = done })
+          return applyForge(input)
+        })
+      })
+      const settlePromise = router.command({ type: 'settle-thread', threadId: parentKey }, desktopWindowClient())
+      await forgeSettleStarted
+      // Queue Restore while Settle's remote call to forge is still in flight.
+      const restorePromise = router.command({ type: 'restore-thread', threadId: parentKey }, desktopWindowClient())
+      releaseForgeSettle()
+      await Promise.all([settlePromise, restorePromise])
+      expect(forge.command).toHaveBeenCalledWith({ type: 'restore-thread', threadId: 'check' }, desktopWindowClient())
+      expect(mac.command).toHaveBeenCalledWith({ type: 'restore-thread', threadId: 'mac-check' }, desktopWindowClient())
+      expect(forge.state.host.threads[0]?.workspaceSettledAt).toBeNull()
+      expect(settles.of(parentKey)).toBeUndefined()
+    } finally { unsubscribe(); router.dispose() }
+  })
+
+  it('replays an external Restore or Settle that arrives while that parent cascade is in flight (L5)', async () => {
+    const settles = new CascadedSettles()
+    const { router, local, forge, mac } = machines(true, { status: 'idle' }, { forge: { status: 'idle' }, mac: { status: 'idle' } },
+      { cascadedSettles: settles }, { local: () => SETTLED_AT, forge: () => '2026-10-28T10:00:03.000Z', mac: () => '2026-10-28T10:00:04.000Z' })
+    try {
+      const applyForge = forge.command.getMockImplementation()!
+      let releaseForgeSettle!: () => void
+      const forgeSettleStarted = new Promise<void>(resolve => {
+        forge.command.mockImplementationOnce(async input => {
+          resolve()
+          await new Promise<void>(done => { releaseForgeSettle = done })
+          return applyForge(input)
+        })
+      })
+      const settlePromise = router.command({ type: 'settle-thread', threadId: parentKey }, desktopWindowClient())
+      await forgeSettleStarted
+      // While desktop Settle cascade holds activeCascades for parent, phone/Watcher restores parent externally.
+      local.updateThread('parent', { workspaceSettledAt: null })
+      releaseForgeSettle()
+      await settlePromise
+      await vi.waitFor(() => {
+        expect(forge.command).toHaveBeenCalledWith({ type: 'restore-thread', threadId: 'check' }, desktopWindowClient())
+        expect(mac.command).toHaveBeenCalledWith({ type: 'restore-thread', threadId: 'mac-check' }, desktopWindowClient())
+      })
+      expect(forge.state.host.threads[0]?.workspaceSettledAt).toBeNull()
+      await vi.waitFor(() => expect(settles.of(parentKey)).toBeUndefined())
+    } finally { router.dispose() }
+  })
+
+  it('restores settled keys from a pre-#1726 record lacking parentSettledAt when the parent reopened while disconnected (N3)', async () => {
+    const settles = new CascadedSettles()
+    await settles.keep(parentKey, {
+      settled: new Set([hostEntityKey(FORGE, 'check')]),
+      left: new Set(),
+      uncertain: new Set([hostEntityKey(MAC, 'mac-check')]),
+    })
+    const router = new DesktopHostRouter(emptyDesktopState, { crossMachineWork: true, cascadedSettles: settles })
+    const local = host(LOCAL, 'local', 'This computer', [{ id: 'parent', status: 'idle', workspaceSettledAt: null }], () => SETTLED_AT)
+    const forge = host(FORGE, 'remote', 'forge', [{ id: 'check', status: 'idle', delegatedBy: 'relay:desktop-a:parent', workspaceSettledAt: '2026-10-28T10:00:05.000Z' }], () => SETTLED_AT)
+    const mac = host(MAC, 'remote', 'the Mac', [{ id: 'mac-check', status: 'idle', delegatedBy: `relay:desktop-a:${hostEntityKey(FORGE, 'check')}`, workspaceSettledAt: '2026-10-28T10:00:05.000Z' }], () => SETTLED_AT)
+    try {
+      router.add(local.connection)
+      router.add(forge.connection)
+      router.add(mac.connection)
+      await vi.waitFor(() => expect(forge.command).toHaveBeenCalledWith({ type: 'restore-thread', threadId: 'check' }, desktopWindowClient()))
+      expect(mac.command).not.toHaveBeenCalled()
+      await vi.waitFor(() => expect(settles.of(parentKey)).toBeUndefined())
+    } finally { router.dispose() }
+  })
 })

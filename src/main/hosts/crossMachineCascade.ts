@@ -64,20 +64,23 @@ export interface DelegatedElsewhere {
   readonly activityAt: number
 }
 
-/**
- * The threads below `parentKey`, both levels, from the window's own links, that the cascade on its own machine does not
- * reach: every one on another machine, and one back on its machine whose link runs through a thread on another, as a check
- * a thread on forge delegated back to this computer for a thread here. Only those whose whole chain stays on the parent's
- * machine are left to that machine. One pass over the threads the window holds, whatever the history.
- */
-export function delegatedElsewhere(threads: readonly AgentThread[], parentKey: string, projectSettledAt?: ReadonlyMap<string, string | null>): DelegatedElsewhere[] {
-  const parentHost = parseHostEntityKey(parentKey)?.hostId
+/** Groups threads by `delegatedBy` in one pass so callers checking many parents avoid quadratic scans. */
+export function buildDelegationChildren(threads: readonly AgentThread[]): Map<string, AgentThread[]> {
   const children = new Map<string, AgentThread[]>()
   for (const thread of threads) {
     if (!thread.delegatedBy) continue
     const siblings = children.get(thread.delegatedBy)
     if (siblings) siblings.push(thread); else children.set(thread.delegatedBy, [thread])
   }
+  return children
+}
+
+/**
+ * The threads below `parentKey`, both levels, using a prebuilt `delegatedBy` children map from `buildDelegationChildren`.
+ */
+export function delegatedElsewhereFrom(children: ReadonlyMap<string, readonly AgentThread[]>, parentKey: string,
+  projectSettledAt?: ReadonlyMap<string, string | null>): DelegatedElsewhere[] {
+  const parentHost = parseHostEntityKey(parentKey)?.hostId
   const elsewhere: DelegatedElsewhere[] = [], seen = new Set([parentKey])
   let level = (children.get(parentKey) ?? []).map(thread => ({ thread, through: false }))
   for (let depth = 0; depth < DELEGATION_LEVELS_MAX && level.length; depth++) {
@@ -103,6 +106,16 @@ export function delegatedElsewhere(threads: readonly AgentThread[], parentKey: s
     level = next
   }
   return elsewhere
+}
+
+/**
+ * The threads below `parentKey`, both levels, from the window's own links, that the cascade on its own machine does not
+ * reach: every one on another machine, and one back on its machine whose link runs through a thread on another, as a check
+ * a thread on forge delegated back to this computer for a thread here. Only those whose whole chain stays on the parent's
+ * machine are left to that machine. One pass over the threads the window holds, whatever the history.
+ */
+export function delegatedElsewhere(threads: readonly AgentThread[], parentKey: string, projectSettledAt?: ReadonlyMap<string, string | null>): DelegatedElsewhere[] {
+  return delegatedElsewhereFrom(buildDelegationChildren(threads), parentKey, projectSettledAt)
 }
 
 /**
@@ -146,16 +159,18 @@ export function childActiveAfterSettle(activityAt: number, parentSettledAt: stri
 
 /**
  * Whether an unsettled cross-machine child should be settled during connect/reconnect reconciliation for a settled parent:
- * either it was previously unreached (`left`), or this parent settlement has not been reconciled yet (and the child is not
- * already recorded as `settled`/`uncertain`) with no newer work past `SETTLE_CASCADE_SKEW_MS`.
+ * never while the child is running or has newer work past `SETTLE_CASCADE_SKEW_MS`; otherwise, either it was previously
+ * unreached (`left`), or this parent settlement has not been reconciled yet (and the child is not already recorded as
+ * `settled`/`uncertain`).
  */
-export function isReconcileSettleCandidate(child: Pick<DelegatedElsewhere, 'key' | 'settledAt' | 'projectSettled' | 'activityAt'>,
+export function isReconcileSettleCandidate(child: Pick<DelegatedElsewhere, 'key' | 'running' | 'settledAt' | 'projectSettled' | 'activityAt'>,
   parentSettledAt: string | null | undefined, record: CascadedSettle | undefined): boolean {
   if (child.settledAt !== null || child.projectSettled) return false
+  if (child.running || childActiveAfterSettle(child.activityAt, parentSettledAt)) return false
   if (record?.left.has(child.key)) return true
   if (record?.parentSettledAt === parentSettledAt) return false
   if (record?.settled.has(child.key) || record?.uncertain.has(child.key)) return false
-  return !childActiveAfterSettle(child.activityAt, parentSettledAt)
+  return true
 }
 
 /**
@@ -290,17 +305,18 @@ export class CascadedSettles {
     if (!fits(parent)) { await this.save(); return }
     const held = (keys: ReadonlySet<string>): ReadonlySet<string> => [...keys].every(fits) ? keys : new Set([...keys].filter(fits))
     const settled = held(settle.settled)
+    const uncertain = held(settle.uncertain)
     let settledStamps: Map<string, string> | undefined
     if (settle.settledStamps?.size) {
       for (const [key, stamp] of settle.settledStamps) {
-        if (settled.has(key) && fits(key) && fitsStamp(stamp)) (settledStamps ??= new Map()).set(key, stamp)
+        if ((settled.has(key) || uncertain.has(key)) && fits(key) && fitsStamp(stamp)) (settledStamps ??= new Map()).set(key, stamp)
       }
     }
     const parentSettledAt = settle.parentSettledAt && fitsStamp(settle.parentSettledAt) ? settle.parentSettledAt : undefined
     this.settles.set(parent, {
       settled,
       left: held(settle.left),
-      uncertain: held(settle.uncertain),
+      uncertain,
       ...(parentSettledAt ? { parentSettledAt } : {}),
       ...(settledStamps ? { settledStamps } : {}),
     })
