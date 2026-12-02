@@ -1252,12 +1252,12 @@ fn is_muse_command_id(id: &str) -> bool {
     Uuid::parse_str(id).is_ok_and(|id| id.get_version_num() == 7)
 }
 
-/// How a turn's `terminal` reads as its status.
+/// How a turn's `terminal` reads as its status, as Node reads it: one it does not know is a failure.
 fn muse_turn_status(terminal: &str) -> &'static str {
     match terminal {
-        "cancelled" | "interrupted" => "interrupted",
-        "failed" => "failed",
-        _ => "completed",
+        "completed" => "completed",
+        "cancelled" => "interrupted",
+        _ => "failed",
     }
 }
 
@@ -3741,8 +3741,8 @@ mod tests {
         *adapter.shared.events_tx.lock().unwrap() = Some(tx);
         let mut turn = adapter.send_message(send("t", "m-1", dir.path())).await.unwrap().turn_id;
         let session = adapter.shared.records.lock().unwrap()["t"].muse_session_id.clone();
-        for (kind, said) in [("configError", MUSE_TURN_FAILED), ("authRequired", MUSE_NOT_SIGNED_IN)] {
-            let ended = json!({ "sessionId": session, "turnId": turn, "terminal": "failed", "error": { "kind": kind, "message": "invalid run configuration" } });
+        for (terminal, kind, said) in [("failed", "configError", MUSE_TURN_FAILED), ("abandoned", "", MUSE_TURN_FAILED), ("failed", "authRequired", MUSE_NOT_SIGNED_IN)] {
+            let ended = json!({ "sessionId": session, "turnId": turn, "terminal": terminal, "error": { "kind": kind, "message": "invalid run configuration" } });
             adapter.shared.handle_notification("turn/completed", ended);
             assert_eq!(failed_turn(&mut events).await, Some(json!(said)));
             turn = "turn-2".into();
