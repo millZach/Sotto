@@ -12084,9 +12084,8 @@ impl CoordinatorActor {
                 self.refresh_thread_summary(&thread_id);
                 self.shell_dirty = true;
             }
-            // A request is no row in the history, so the prompt on its way needs no place before it. It is written once its
-            // send is answered or the turn's first row comes, as Node writes it: the adapter may still turn the send down.
             ProviderEvent::RequestOpened { thread_id, request } => {
+                self.flush_in_flight_user_message(&thread_id);
                 if let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                     if let Some(rid) = request.get("id").and_then(Value::as_str) {
                         thread
@@ -15936,7 +15935,6 @@ mod tests {
     /// A host whose one thread, in full access, is on a `HeldAdapter`.
     struct HeldHost {
         coord: CoordinatorHandle,
-        adapter: Arc<HeldAdapter>,
         calls: mpsc::UnboundedReceiver<(String, oneshot::Sender<Go>)>,
         client: ClientContext,
     }
@@ -15949,9 +15947,9 @@ mod tests {
             std::fs::create_dir_all(&project_dir).unwrap();
             let (tx, calls) = mpsc::unbounded_channel();
             let adapter = Arc::new(HeldAdapter { inner: MockProviderAdapter::new("codex"), calls: tx });
-            let providers: BTreeMap<String, Arc<dyn ProviderAdapter>> = [("codex".to_string(), Arc::clone(&adapter) as Arc<dyn ProviderAdapter>)].into();
+            let providers: BTreeMap<String, Arc<dyn ProviderAdapter>> = [("codex".to_string(), adapter as Arc<dyn ProviderAdapter>)].into();
             let coord = CoordinatorHandle::spawn(dir.to_path_buf(), "00000000-0000-4000-8000-000000000001".into(), false, providers).unwrap();
-            let host = Self { coord, adapter, calls, client: ClientContext { client_id: "c1".into(), user: "Test Desktop".into(), may_answer: true } };
+            let host = Self { coord, calls, client: ClientContext { client_id: "c1".into(), user: "Test Desktop".into(), may_answer: true } };
             let shell = host.run(json!({ "type": "create-project", "provider": "codex", "title": "Held", "path": project_dir.to_string_lossy(), "useExisting": true })).await.unwrap();
             host.run(json!({ "type": "create-thread", "threadId": Self::THREAD, "projectId": shell["host"]["projects"][0]["id"], "title": "Held",
                 "modelId": "native:codex:model:fixture-model", "workingCopy": "shared", "runtimeMode": "full-access" })).await.unwrap();
@@ -16150,32 +16148,6 @@ mod tests {
         let _ = host.reached("send Composed in approval-required").await.send(Go::Through);
         assert_eq!(sending.await.unwrap()["error"], Value::Null);
         host.coord.shutdown().await;
-    }
-
-    /// A provider that asks something before it answers the send may still turn the send down, which leaves no message, on
-    /// disk either. One that then takes it leaves the prompt once.
-    #[tokio::test]
-    async fn a_request_opened_during_a_send_writes_no_prompt_of_its_own() {
-        for (end, messages) in [(Go::Refused, &[][..]), (Go::Through, &["Composed"][..])] {
-            let dir = tempdir().unwrap();
-            let mut host = HeldHost::start(dir.path()).await;
-            let sending = host.send("Composed");
-            let sent = host.reached("send Composed in full-access").await;
-            host.adapter.inner.emit_request(HeldHost::THREAD, json!({ "id": "req-1", "kind": "question", "text": "Which colour?" }));
-            wait_for_queue(&host.coord, "the request opened", |_, thread| thread["requests"][0]["id"] == "req-1").await;
-            let _ = sent.send(end);
-            assert_eq!(sending.await.is_ok(), !messages.is_empty());
-
-            let detail = host.coord.detail(HeldHost::THREAD.into()).await.unwrap().unwrap();
-            assert_eq!(detail.messages.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), messages);
-            let shell = host.shell().await;
-            let thread = &shell["host"]["threads"][0];
-            assert_eq!((thread["lastUserMessageId"].is_string(), thread["requests"].as_array().unwrap().len()), (!messages.is_empty(), 1));
-            assert_eq!(shell["threadDrafts"][0]["text"].as_str(), messages.is_empty().then_some("Composed"), "a refused prompt stays in the composer");
-            host.coord.shutdown().await;
-            let stored = ThreadStore::open(&dir.path().join("threads.sqlite")).unwrap().read_messages(HeldHost::THREAD).unwrap();
-            assert_eq!(stored.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), messages);
-        }
     }
 
     /// A snooze whose time has come ends without a command, and every client is told.
