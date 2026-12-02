@@ -551,45 +551,47 @@ impl MspProcess {
                             None => Ok(val.get("result").cloned().unwrap_or(Value::Null)),
                         });
                     }
-                } else if has_method {
+                } else if let Some(thread_id) = owner.as_ref().filter(|_| has_method) {
                     let method = val["method"].as_str().unwrap_or("");
                     let params = val.get("params").cloned().unwrap_or(Value::Null);
                     // As in Node, one Sotto cannot read ends a thread's host too, rather than half of what it says being taken.
-                    if owner.is_some() && !reads_as_notification(method, &params) {
+                    if !reads_as_notification(method, &params) {
                         break;
                     }
-                    // Node reads the session again on the same host. This one keeps no history to read it into, so the host ends and the
-                    // thread's next send opens the session afresh (ADR-0079).
-                    if owner.is_some() && method == "view/gap" {
-                        lost = MUSE_STREAM_GAP;
-                        break;
+                    // As Node's `sessionOf`: what another session says, such as the copy a move is making, changes nothing. Until the thread
+                    // has a session, what is said is of the one being started, and only its mode and a gap matter.
+                    let own = match reader.shared.session_of(thread_id) {
+                        Some(session) => params["sessionId"].as_str().is_none_or(|said| said == session),
+                        None => matches!(method, "session/approvalModeChanged" | "view/gap"),
+                    };
+                    if !own {
+                        continue;
                     }
-                    if matches!(method, "approval/requested" | "approval/updated" | "approval/resolved" | "userInput/requested" | "userInput/settled") {
-                        if let Some(owner) = &owner {
-                            reader.shared.hear_request(method, &params, owner, &reader);
+                    match method {
+                        // Node reads the session again on the same host. This one keeps no history to read it into, so the host ends and the
+                        // thread's next send opens the session afresh (ADR-0079).
+                        "view/gap" => {
+                            lost = MUSE_STREAM_GAP;
+                            break;
                         }
-                        continue;
-                    } else if method == "session/approvalModeChanged" {
-                        reader.hear_mode(&params, owner.as_deref());
-                        continue;
-                    }
-                    if matches!(method, "turn/started" | "turn/completed") && reader.is_of(&params, owner.as_deref()) {
-                        reader.turn_heard.store(true, Ordering::SeqCst);
+                        "session/approvalModeChanged" => reader.hear_mode(&params),
+                        "approval/requested" | "approval/updated" | "approval/resolved" | "userInput/requested" | "userInput/settled" => reader.shared.hear_request(method, &params, thread_id, &reader),
+                        "turn/started" | "turn/completed" => reader.turn_heard.store(true, Ordering::SeqCst),
+                        "item/completed" if is_compaction(&params["item"]) => *reader.tools.uncompacted.lock().unwrap() = Uncompacted::Unknown,
+                        _ => {}
                     }
                     if method == "turn/completed" {
-                        if let (Some((thread_id, from)), Some(host)) = (reader.shared.tools_audit_failed(&params, &reader.tools), reader_host.upgrade()) {
+                        if let (Some(from), Some(host)) = (reader.shared.tools_audit_failed(&params, &reader.tools), reader_host.upgrade()) {
                             // The gate closes before the turn shows failed, so a send that follows waits for the outcome. The
                             // turn says what any failed one says until its history shows a copy will help. This reader
                             // delivers the answers the move waits for, so the move runs on its own.
-                            let gate = MoveGate::begin(&reader.shared, &thread_id, &from);
-                            let failed = reader.shared.complete_turn(thread_id, &params, muse_turn_said(&params));
+                            let gate = MoveGate::begin(&reader.shared, thread_id, &from);
+                            let failed = reader.shared.complete_turn(thread_id.clone(), &params, muse_turn_said(&params));
                             tokio::spawn(move_to_copy(host, failed, gate, timeout_ms));
                             continue;
                         }
-                    } else if method == "item/completed" && is_compaction(&params["item"]) {
-                        *reader.tools.uncompacted.lock().unwrap() = Uncompacted::Unknown;
                     }
-                    reader.shared.handle_notification(method, params);
+                    reader.shared.handle_notification(thread_id.clone(), method, params);
                 }
             }
             // Nothing more is read of this host, so it goes as one that exited does. Only the thread's next send starts another.
@@ -701,7 +703,6 @@ struct MuseSharedState {
     models: Mutex<Vec<AgentModel>>,
     client_update: Mutex<Option<ClientUpdateRow>>,
     records: Mutex<HashMap<String, MuseThreadRecord>>,
-    native_to_sotto: Mutex<HashMap<String, String>>,
     active_turns: Mutex<HashMap<String, String>>,
     last_user_msg: Mutex<HashMap<String, String>>,
     turn_activities: Mutex<HashMap<String, Value>>,
@@ -719,10 +720,6 @@ struct MuseSharedState {
 impl MuseSharedState {
     fn new(data_directory: PathBuf) -> Self {
         let records = load_muse_records(&data_directory);
-        let mut native_to_sotto = HashMap::new();
-        for (sotto_id, rec) in &records {
-            native_to_sotto.insert(rec.muse_session_id.clone(), sotto_id.clone());
-        }
         Self {
             data_directory,
             events_tx: Mutex::new(None),
@@ -737,7 +734,6 @@ impl MuseSharedState {
             models: Mutex::new(Vec::new()),
             client_update: Mutex::new(None),
             records: Mutex::new(records),
-            native_to_sotto: Mutex::new(native_to_sotto),
             active_turns: Mutex::new(HashMap::new()),
             last_user_msg: Mutex::new(HashMap::new()),
             turn_activities: Mutex::new(HashMap::new()),
@@ -776,10 +772,6 @@ impl MuseSharedState {
             records.insert(thread_id.to_string(), before);
         }
         saved
-    }
-
-    fn resolve_sotto(&self, native_sid: &str) -> Option<String> {
-        self.native_to_sotto.lock().unwrap().get(native_sid).cloned()
     }
 
     /// The session a thread is on, which its requests are answered in as in Node, whichever one they name.
@@ -847,11 +839,8 @@ impl MuseSharedState {
     }
 
     /// What a thread's host says of what Muse asks: an approval, an update of the one whose card is up, a question, or the end of
-    /// one. Another session's changes nothing.
+    /// one.
     fn hear_request(&self, method: &str, said: &Value, owner: &str, host: &MuseHost) {
-        if said["sessionId"].as_str().and_then(|session_id| self.resolve_sotto(session_id)).as_deref() != Some(owner) {
-            return;
-        }
         let approval_id = said["approvalId"].as_str().unwrap_or_default();
         match method {
             "approval/requested" => self.show(owner, MuseAsk::Approval(said.clone()), host, None),
@@ -969,8 +958,8 @@ impl MuseSharedState {
     /// The part of Node's `toolsLostToCompaction` a failed turn shows by itself: Muse failed it for the session's servers,
     /// on a host that resumed the session with them and has not read that its history holds no compaction, and this run is
     /// not moving or has not moved the thread off that session. `move_to_copy` reads whether the history holds one. Names
-    /// the thread and its session.
-    fn tools_audit_failed(&self, params: &Value, tools: &MspSessionTools) -> Option<(String, String)> {
+    /// the session.
+    fn tools_audit_failed(&self, params: &Value, tools: &MspSessionTools) -> Option<String> {
         if muse_turn_status(params.get("terminal").and_then(Value::as_str).unwrap_or("completed")) != "failed" {
             return None;
         }
@@ -982,11 +971,7 @@ impl MuseSharedState {
             return None;
         }
         let session_id = params.get("sessionId").and_then(Value::as_str)?;
-        let thread_id = self.resolve_sotto(session_id)?;
-        if self.copied.lock().unwrap().contains_key(session_id) {
-            return None;
-        }
-        Some((thread_id, session_id.to_string()))
+        (!self.copied.lock().unwrap().contains_key(session_id)).then(|| session_id.to_string())
     }
 
     /// Ends the thread's turn as Muse says it ended, with `said` on its record when there is something to say, and
@@ -1024,15 +1009,7 @@ impl MuseSharedState {
         activity
     }
 
-    fn handle_notification(&self, method: &str, params: Value) {
-        let native_sid = params
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let Some(sotto_tid) = self.resolve_sotto(native_sid) else {
-            return;
-        };
-
+    fn handle_notification(&self, sotto_tid: String, method: &str, params: Value) {
         match method {
             "turn/started" => {
                 let turn_id = params
@@ -1048,6 +1025,7 @@ impl MuseSharedState {
                     .unwrap()
                     .insert(sotto_tid.clone(), turn_id.clone());
                 let after = self.last_user_msg.lock().unwrap().get(&sotto_tid).cloned();
+                let native_sid = params["sessionId"].as_str().unwrap_or_default();
                 let mut act = json!({
                     "id": muse_id("activity", &format!("{native_sid}:{turn_id}")),
                     "kind": "turn",
@@ -1201,11 +1179,6 @@ impl MuseHost {
         self.lost.load(Ordering::SeqCst) || self.gone.load(Ordering::SeqCst)
     }
 
-    /// Whether a notification is of this host's session, which any is until the thread has one, as in Node's `sessionOf`.
-    fn is_of(&self, said: &Value, owner: Option<&str>) -> bool {
-        owner.and_then(|thread_id| self.shared.session_of(thread_id)).is_none_or(|session| said["sessionId"] == session)
-    }
-
     /// Whether this host's session is running a turn.
     fn running(&self, thread_id: &str) -> bool {
         self.turn_heard.load(Ordering::SeqCst) && self.shared.active_turns.lock().unwrap().contains_key(thread_id)
@@ -1213,10 +1186,7 @@ impl MuseHost {
 
     /// Muse says its session's permission mode changed, as it also says of one Sotto set. Any mode but the one this host has
     /// or asked for leaves it knowing none. It is never followed: the next send asks for the thread's own.
-    fn hear_mode(&self, said: &Value, owner: Option<&str>) {
-        if !self.is_of(said, owner) {
-            return;
-        }
+    fn hear_mode(&self, said: &Value) {
         let mut mode = self.mode.lock().unwrap();
         let stands = match *mode {
             HostMode::Asked(known) | HostMode::Confirmed(known) => said["mode"] == known,
@@ -1605,11 +1575,6 @@ async fn copy_session(shared: &MuseSharedState, host: &MspProcess, thread_id: &s
             }
         })
         .map_err(|_| MUSE_COPY_UNSAVED)?;
-    {
-        let mut native = shared.native_to_sotto.lock().unwrap();
-        native.remove(from);
-        native.insert(session_id.to_string(), thread_id.to_string());
-    }
     if !host.gone.load(Ordering::SeqCst) {
         host.shutdown().await;
     }
@@ -1926,11 +1891,6 @@ impl MuseAdapter {
                     fields,
                 );
                 self.shared.records.lock().unwrap().insert(req.thread_id.clone(), record);
-                self.shared
-                    .native_to_sotto
-                    .lock()
-                    .unwrap()
-                    .insert(sid.clone(), req.thread_id.clone());
                 self.shared.save_records();
                 sid
             }
@@ -2085,9 +2045,9 @@ impl ProviderAdapter for MuseAdapter {
 
     /// Lets go of a deleted thread's alias record (ADR-0140 decision 4), as Node's adapter `forgetThread` removes it:
     /// its entry in this provider's `*-threads.json` goes, under the records lock so no save from an earlier copy
-    /// writes it back, and so does the adapter's own map to it. Its host stops, as Node's `forgetThread` stops its
-    /// session, since it holds the bearer token of each of the thread's servers, and the name its servers went by goes,
-    /// with its cards and what was kept for its moves onto a copy.
+    /// writes it back. Its host stops, as Node's `forgetThread` stops its session, since it holds the bearer token of
+    /// each of the thread's servers, and the name its servers went by goes, with its cards and what was kept for its
+    /// moves onto a copy.
     fn forget_thread(&self, thread_id: &str) {
         self.server_suffixes.lock().unwrap().remove(thread_id);
         // The host map's lock can be held while another thread's host starts, so a task waits for it. Without a runtime
@@ -2102,7 +2062,6 @@ impl ProviderAdapter for MuseAdapter {
                 }
             });
         }
-        self.shared.native_to_sotto.lock().unwrap().retain(|_, sotto| sotto != thread_id);
         let mut records = self.shared.records.lock().unwrap();
         records.remove(thread_id);
         crate::providers::forget_thread_record(&self.shared.data_directory.join(MUSE_THREADS_FILE), thread_id);
@@ -2596,8 +2555,11 @@ mod tests {
     }
 
     /// Hands the fake one driver action for the thread's session and waits until its host has taken it.
-    async fn act(root: &Path, adapter: &MuseAdapter, thread_id: &str, mut action: Value) {
-        let session = adapter.shared.records.lock().unwrap()[thread_id].muse_session_id.clone();
+    async fn act(root: &Path, adapter: &MuseAdapter, thread_id: &str, action: Value) {
+        act_on(root, &adapter.shared.session_of(thread_id).unwrap(), action).await;
+    }
+
+    async fn act_on(root: &Path, session: &str, mut action: Value) {
         action["id"] = json!(Uuid::new_v4().to_string());
         action["sessionId"] = json!(session);
         let control = root.join("control.json");
@@ -2607,6 +2569,14 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(!control.exists(), "the fake took the action");
+    }
+
+    /// Has a thread's host say one notification, and waits until it was read, or until the host is over.
+    async fn say(root: &Path, adapter: &MuseAdapter, thread_id: &str, method: &str, params: Value) {
+        let line = json!({ "jsonrpc": "2.0", "method": method, "params": params }).to_string();
+        act(root, adapter, thread_id, json!({ "type": "line", "line": line })).await;
+        let host = adapter.thread_procs.lock().await[thread_id].clone();
+        let _ = host.call("session/list", json!({}), 10_000).await;
     }
 
     /// The next card the adapter shows, skipping every other event.
@@ -3731,12 +3701,22 @@ mod tests {
         let (dir, adapter) = fake(json!({}));
         adapter.use_thread_tools(one_thread("t"));
         adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
-        let host = adapter.thread_procs.lock().await["t"].clone();
+        let (tx, mut events) = mpsc::unbounded_channel();
+        *adapter.shared.events_tx.lock().unwrap() = Some(tx);
+        let (hosts, session) = (adapter.thread_procs.lock().await, adapter.shared.session_of("t").unwrap());
+        let host = hosts["t"].clone();
         adapter.shared.copied.lock().unwrap().insert("moved-off".into(), "t".into());
         adapter.shared.moves.lock().unwrap().insert("t".into(), watch::channel(false).1);
         let approval = unknown_approval(&adapter, 0);
-        ask(&adapter, &approval).await;
+        adapter.shared.show("t", MuseAsk::Approval(approval.clone()), &host, None);
         adapter.forget_thread("t");
+        // What its host still says until it is stopped is no thread's, so none of it is kept.
+        while events.try_recv().is_ok() {}
+        let said = json!({ "jsonrpc": "2.0", "method": "item/completed", "params": { "sessionId": session, "item": { "itemId": "i-1", "kind": "agentMessage", "status": "completed", "revision": 1, "text": "Hello" } } });
+        act_on(dir.path(), &session, json!({ "type": "line", "line": said.to_string() })).await;
+        host.call("session/list", json!({}), 10_000).await.unwrap();
+        assert!(events.try_recv().is_err());
+        drop(hosts);
         // Nor does a list still being read bring one back.
         let reading = MuseHost { shared: Arc::clone(&adapter.shared), tools: Arc::default(), gone: Arc::default(), lost: Arc::default(), mode: Arc::default(), turn_heard: Arc::default() };
         adapter.shared.show("t", MuseAsk::Approval(approval), &reading, None);
@@ -4046,9 +4026,9 @@ mod tests {
             assert_eq!(adapter.answer_request(AnswerRequestInput { thread_id: "other".into(), ..approve(&json!({ "id": card })) }).await.unwrap_err(), MUSE_REQUEST_OVER);
         }
         assert!(frames(dir.path(), "approval/decide").is_empty() && frames(dir.path(), "userInput/answer").is_empty());
-        let other = adapter.shared.session_of("other");
-        for (method, ended) in [("approval/resolved", &session), ("userInput/settled", &session), ("approval/resolved", &other)] {
-            adapter.shared.hear_request(method, &json!({ "sessionId": ended, "approvalId": approval, "userInputId": "input-1" }), "other", &t_host);
+        // Nor does the other thread's host end them, the one by another session's word and the other by its own of an approval it has not.
+        for (method, ended) in [("userInput/settled", &session), ("approval/resolved", &adapter.shared.session_of("other"))] {
+            say(dir.path(), &adapter, "other", method, json!({ "sessionId": ended, "approvalId": approval, "userInputId": "input-1" })).await;
             assert_eq!(up().len(), 2, "{method}");
         }
         for card in cards.keys() {
@@ -4058,8 +4038,65 @@ mod tests {
             assert_eq!(frames(dir.path(), method)[0]["params"]["sessionId"].as_str(), session.as_deref(), "{method}");
         }
         adapter.shared.show("t", MuseAsk::Question(question), &t_host, None);
-        adapter.shared.hear_request("userInput/settled", &json!({ "sessionId": other, "userInputId": "input-1" }), "other", &t_host);
+        say(dir.path(), &adapter, "other", "userInput/settled", json!({ "sessionId": adapter.shared.session_of("other"), "userInputId": "input-1" })).await;
         assert!(!up().contains_key("input-1"));
+        let _ = adapter.disconnect().await;
+    }
+
+    /// A host speaks for its own thread's session alone, as in Node. What it says of another, whether that is another thread's or no
+    /// thread's, changes nothing for either thread, whatever the method, and ends nothing. Said of its own, each does something.
+    #[tokio::test]
+    async fn what_a_host_says_of_another_session_changes_nothing() {
+        let (dir, adapter) = fake(json!({}));
+        let (tx, mut events) = mpsc::unbounded_channel();
+        adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+        adapter.send_message(send("other", "m-2", dir.path())).await.unwrap();
+        turn_over(dir.path(), &adapter).await;
+        act(dir.path(), &adapter, "other", json!({ "type": "permission", "text": "make deploy" })).await;
+        adapter.thread_procs.lock().await["other"].call("session/list", json!({}), 10_000).await.unwrap();
+        let (approval, host) = (held_approval(&adapter), adapter.thread_procs.lock().await["t"].clone());
+        let mut another = approval.clone();
+        another["approvalId"] = json!("approval-9");
+        *adapter.shared.events_tx.lock().unwrap() = Some(tx);
+        let item = |kind: &str| json!({ "itemId": "i-1", "kind": kind, "status": "completed", "revision": 1, "text": "Hello" });
+        let failed = json!({ "turnId": "turn-9", "terminal": "failed", "error": { "kind": "configError", "message": AUDIT_FAILED } });
+        let asked = json!({ "userInputId": "input-1", "turnId": "turn-9", "toolName": "x", "questions": [{ "id": "q", "question": "Which?", "selection": { "mode": "single" } }] });
+        let said = [
+            ("turn/started", json!({ "turnId": "turn-9" })),
+            ("turn/completed", failed),
+            ("item/started", json!({ "item": item("agentMessage") })),
+            ("item/delta", json!({ "itemId": "i-1", "delta": "Hello" })),
+            ("item/completed", json!({ "item": item("agentMessage") })),
+            ("item/completed", json!({ "item": item("compaction") })),
+            ("approval/requested", another),
+            ("userInput/requested", asked),
+            ("approval/resolved", json!({ "approvalId": approval["approvalId"] })),
+            ("session/approvalModeChanged", json!({ "mode": "allowAll" })),
+            ("view/gap", json!({})),
+        ];
+        host.tools.resumed_with_tools.store(true, Ordering::SeqCst);
+        let state = || {
+            let turn = |thread: &str| adapter.shared.active_turns.lock().unwrap().get(thread).cloned();
+            let mut cards: Vec<String> = adapter.shared.requests.lock().unwrap().cards.keys().cloned().collect();
+            cards.sort();
+            let compacted = *host.tools.uncompacted.lock().unwrap() != Uncompacted::Known;
+            format!("{:?} {:?} {cards:?} {compacted} {:?} {} {}", turn("t"), turn("other"), *host.mode.lock().unwrap(), host.over(), adapter.shared.copied.lock().unwrap().len())
+        };
+        for session in [adapter.shared.session_of("other").unwrap(), "another".to_string(), adapter.shared.session_of("t").unwrap()] {
+            let own = adapter.shared.session_of("t").as_ref() == Some(&session);
+            for (method, said) in &said {
+                *host.tools.uncompacted.lock().unwrap() = Uncompacted::Known;
+                let before = state();
+                let mut said = said.clone();
+                said["sessionId"] = json!(session);
+                say(dir.path(), &adapter, "t", method, said).await;
+                move_ended(&adapter).await;
+                let heard = std::iter::from_fn(|| events.try_recv().ok()).count() > 0;
+                // The approval is the other thread's, so its end takes nothing down here.
+                assert_eq!(heard || state() != before, own && *method != "approval/resolved", "{method} of {session}");
+            }
+        }
+        host_gone(&adapter).await;
         let _ = adapter.disconnect().await;
     }
 
@@ -4250,7 +4287,7 @@ mod tests {
             assert_eq!(said_since(&mut events), [json!(MUSE_COPYING_CONVERSATION), json!(MUSE_COPY_UNSAVED)]);
             assert_eq!(frames(dir.path(), "session/fork").len(), usize::from(made), "no copy is asked for under a command that was not saved");
             assert_eq!(adapter.shared.records.lock().unwrap()["t"].muse_session_id, before);
-            assert_eq!(adapter.shared.resolve_sotto(&before).as_deref(), Some("t"));
+            assert_eq!(adapter.shared.session_of("t").as_deref(), Some(before.as_str()));
             assert!(!adapter.thread_procs.lock().await["t"].gone.load(Ordering::SeqCst), "its host still has its session");
             saves_again(dir.path());
             script(dir.path(), json!({ "compactedToolsBug": true }));
@@ -4411,10 +4448,7 @@ mod tests {
             let (dir, adapter) = fake(json!({}));
             adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
             let session = if session.is_empty() { adapter.shared.session_of("t").unwrap() } else { session.to_string() };
-            let said = json!({ "jsonrpc": "2.0", "method": "session/approvalModeChanged", "params": { "sessionId": session, "mode": mode } });
-            act(dir.path(), &adapter, "t", json!({ "type": "line", "line": said.to_string() })).await;
-            // Its answer comes after what was said, so the host has read that.
-            adapter.thread_procs.lock().await["t"].call("session/list", json!({}), 10_000).await.unwrap();
+            say(dir.path(), &adapter, "t", "session/approvalModeChanged", json!({ "sessionId": session, "mode": mode })).await;
             let steered = adapter.send_message(send("t", "m-2", dir.path())).await;
             assert_eq!(steered.err().as_deref(), (!known).then_some(MUSE_TURN_MODE_UNKNOWN), "{mode}");
             turn_over(dir.path(), &adapter).await;
@@ -4429,9 +4463,7 @@ mod tests {
     async fn a_turn_muse_took_a_message_for_is_running() {
         let (dir, adapter) = fake(json!({ "answers": { "turn/start": r#"{ "jsonrpc": "2.0", "id": $id, "result": { "turnId": "turn-1" } }"# } }));
         adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
-        let said = json!({ "jsonrpc": "2.0", "method": "session/approvalModeChanged", "params": { "sessionId": adapter.shared.session_of("t"), "mode": "allowAll" } });
-        act(dir.path(), &adapter, "t", json!({ "type": "line", "line": said.to_string() })).await;
-        adapter.thread_procs.lock().await["t"].call("session/list", json!({}), 10_000).await.unwrap();
+        say(dir.path(), &adapter, "t", "session/approvalModeChanged", json!({ "sessionId": adapter.shared.session_of("t"), "mode": "allowAll" })).await;
         assert_eq!(adapter.send_message(send("t", "m-2", dir.path())).await.unwrap_err(), MUSE_TURN_MODE_UNKNOWN);
         assert_eq!(asked(dir.path()), ["turn"]);
         let _ = adapter.disconnect().await;
@@ -5079,13 +5111,13 @@ mod tests {
         let session = adapter.shared.records.lock().unwrap()["t"].muse_session_id.clone();
         for (terminal, kind, said) in [("failed", "configError", MUSE_TURN_FAILED), ("abandoned", "", MUSE_TURN_FAILED), ("failed", "authRequired", MUSE_NOT_SIGNED_IN)] {
             let ended = json!({ "sessionId": session, "turnId": turn, "terminal": terminal, "error": { "kind": kind, "message": "invalid run configuration" } });
-            adapter.shared.handle_notification("turn/completed", ended);
+            adapter.shared.handle_notification("t".into(), "turn/completed", ended);
             assert_eq!(failed_turn(&mut events).await, Some(json!(said)));
             turn = "turn-2".into();
-            adapter.shared.handle_notification("turn/started", json!({ "sessionId": session, "turnId": turn }));
+            adapter.shared.handle_notification("t".into(), "turn/started", json!({ "sessionId": session, "turnId": turn }));
         }
         let ended = json!({ "sessionId": session, "turnId": turn, "terminal": "completed" });
-        adapter.shared.handle_notification("turn/completed", ended);
+        adapter.shared.handle_notification("t".into(), "turn/completed", ended);
         assert!(said_since(&mut events).is_empty(), "and one that ended well says nothing");
         let _ = adapter.disconnect().await;
     }
