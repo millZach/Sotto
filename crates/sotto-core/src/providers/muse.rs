@@ -33,6 +33,8 @@ const THREAD_PROCESS_LOST: &str = "Muse stopped before this reply finished, so i
 /// says when the copy could not be made, as Node's `MUSE_COPYING_CONVERSATION` and `MUSE_COPY_FAILED`.
 const MUSE_COPYING_CONVERSATION: &str = "Muse could not give this thread its tools after its conversation was compacted, so Sotto is moving the thread onto a copy of the conversation. Nothing was lost. Send your message again.";
 const MUSE_COPY_FAILED: &str = "Muse could not give this thread its tools after its conversation was compacted, and Sotto could not copy the conversation. Nothing was lost. Start a new thread to carry on.";
+/// What it says when the move could not be saved. The next turn fails the same way and tries again.
+const MUSE_COPY_UNSAVED: &str = "Muse could not give this thread its tools after its conversation was compacted, and Sotto could not save the thread’s move onto a copy of it. Nothing was lost, and the thread is where it was. Check that the disk has room, then send your message again.";
 /// What a turn's record says when Muse failed it, in Node's words. Muse's own error is not written for the user to read.
 const MUSE_TURN_FAILED: &str = "Muse could not finish this turn. Nothing else was lost. Send a message to carry on.";
 const MUSE_NOT_SIGNED_IN: &str = "Muse is not signed in on this machine. Run muse login, then send again.";
@@ -44,6 +46,8 @@ const MUSE_REQUESTS_UNLISTED: &str = "Muse is still asking something in this thr
 const MUSE_REQUESTS_OPEN: &str = "Answer the pending Muse request before sending another prompt.";
 /// What a send says when the session cannot be put in the thread's permission mode, so no turn runs in another.
 const MUSE_MODE_NOT_SET: &str = "Sotto could not set this thread’s permission mode in Muse, so your message was not sent. Try again, or choose another permission mode.";
+/// What a change of permission mode says when no host is there to take it and it could not be saved for the next one.
+const MUSE_MODE_UNSAVED: &str = "Sotto could not save this thread’s permission mode, so it was not changed. Check that the disk has room, then choose it again.";
 /// What an answer to a request says when the request has moved on, as Node's words are.
 const MUSE_REQUEST_CHANGED: &str = "This request changed. Review it and answer again.";
 const MUSE_REQUEST_OVER: &str = "That Muse request is no longer pending.";
@@ -649,6 +653,19 @@ impl MuseSharedState {
     fn write_records(&self, records: &HashMap<String, MuseThreadRecord>) -> std::io::Result<()> {
         let path = self.data_directory.join(MUSE_THREADS_FILE);
         crate::providers::write_thread_records(&path, records, crate::providers::parse_serde_record::<MuseThreadRecord>, crate::providers::encode_serde_record)
+    }
+
+    /// Changes a thread's record and saves it. What could not be saved is not kept either.
+    fn save_change(&self, thread_id: &str, change: impl FnOnce(&mut MuseThreadRecord)) -> std::io::Result<()> {
+        let mut records = self.records.lock().unwrap();
+        let record = records.get_mut(thread_id).ok_or(std::io::ErrorKind::NotFound)?;
+        let before = record.clone();
+        change(record);
+        let saved = self.write_records(&records);
+        if saved.is_err() {
+            records.insert(thread_id.to_string(), before);
+        }
+        saved
     }
 
     fn resolve_sotto(&self, native_sid: &str) -> Option<String> {
@@ -1340,10 +1357,10 @@ async fn move_to_copy(host: Arc<MspProcess>, failed: Option<Value>, mut gate: Mo
         return;
     }
     gate.say(&failed, MUSE_COPYING_CONVERSATION);
-    gate.moved = copy_session(&gate.shared, &host, &gate.thread_id, &gate.from, timeout_ms).await.is_ok();
-    // A disconnect or a forgotten thread stopped the move rather than Muse refusing it, so `say` then says nothing.
-    if !gate.moved {
-        gate.say(&failed, MUSE_COPY_FAILED);
+    match copy_session(&gate.shared, &host, &gate.thread_id, &gate.from, timeout_ms).await {
+        Ok(()) => gate.moved = true,
+        // A disconnect or a forgotten thread stopped the move rather than Muse refusing it, so `say` then says nothing.
+        Err(said) => gate.say(&failed, said),
     }
 }
 
@@ -1358,51 +1375,51 @@ async fn read_history(host: &MspProcess, session_id: &str, timeout_ms: u64) -> R
     }
 }
 
-async fn copy_session(shared: &MuseSharedState, host: &MspProcess, thread_id: &str, from: &str, timeout_ms: u64) -> Result<(), String> {
+/// Puts the thread on a fork of its session, or answers what its failed turn says instead. The thread goes on to the copy
+/// only once that is saved, and until then it is on its session, on the host that has it.
+async fn copy_session(shared: &MuseSharedState, host: &MspProcess, thread_id: &str, from: &str, timeout_ms: u64) -> Result<(), &'static str> {
     // The fork's command is saved before it is asked for, so a lost answer is asked for again, not repeated.
-    let command_id = {
-        let mut records = shared.records.lock().unwrap();
-        let record = records.get_mut(thread_id).ok_or("The thread was forgotten.")?;
-        // One Muse would refuse every time, as a record can hold from before this host named its commands as Node does, is
-        // replaced: no fork was ever made under it.
-        let saved = record.extra.get("forkCommandId").and_then(Value::as_str).filter(|id| is_muse_command_id(id)).map(ToString::to_string);
-        let command = saved.unwrap_or_else(muse_command_id);
-        record.extra.insert("forkCommandId".into(), json!(command));
-        command
-    };
-    shared.save_records();
-    let forked = host.call("session/fork", json!({ "commandId": command_id, "sessionId": from, "excludeItems": false }), timeout_ms).await?;
-    let session_id = forked.get("session").and_then(|session| session.get("sessionId")).and_then(Value::as_str).filter(|id| !id.is_empty()).ok_or("Muse did not name the copy.")?;
-    let items = muse_history_items(&forked).ok_or("Muse did not serve the copy’s history.")?;
-    if !host.gone.load(Ordering::SeqCst) {
-        host.shutdown().await;
-    }
-    // Requests the old host raised while it forked end with it; the copy's own come when it opens.
-    shared.clear_cards(thread_id);
-    let rebuilt = muse_rebuilt_messages(items);
-    {
-        let mut records = shared.records.lock().unwrap();
-        let record = records.get_mut(thread_id).ok_or("The thread was forgotten.")?;
-        record.muse_session_id = session_id.to_string();
-        record.extra.insert("forkedMessages".into(), Value::Array(rebuilt));
-        // Muse copied the settings the session had when it made the fork, and one can have changed since.
-        let mode = record.wanted_mode().unwrap_or("approval-required").to_string();
-        record.want_mode(&mode);
-        record.extra.remove("forkCommandId");
-        record.extra.remove("endedTurn");
-        // Steers still unsettled stay so, as Node's `moveToCopy` leaves them: the copy's history can say nothing of them.
-        for origin in record.extra.get_mut("origins").and_then(Value::as_array_mut).into_iter().flatten() {
-            if origin.get("steerTurnId").is_some() && origin["confirmed"] != true && origin["notTaken"] != true {
-                origin["inherited"] = json!(true);
+    let mut command_id = String::new();
+    shared
+        .save_change(thread_id, |record| {
+            // One Muse would refuse every time, as a record can hold from before this host named its commands as Node does, is
+            // replaced: no fork was ever made under it.
+            let saved = record.extra.get("forkCommandId").and_then(Value::as_str).filter(|id| is_muse_command_id(id)).map(ToString::to_string);
+            command_id = saved.unwrap_or_else(muse_command_id);
+            record.extra.insert("forkCommandId".into(), json!(command_id));
+        })
+        .map_err(|_| MUSE_COPY_UNSAVED)?;
+    let forked = host.call("session/fork", json!({ "commandId": command_id, "sessionId": from, "excludeItems": false }), timeout_ms).await.map_err(|_| MUSE_COPY_FAILED)?;
+    let session_id = forked.get("session").and_then(|session| session.get("sessionId")).and_then(Value::as_str).filter(|id| !id.is_empty()).ok_or(MUSE_COPY_FAILED)?;
+    let rebuilt = muse_rebuilt_messages(muse_history_items(&forked).ok_or(MUSE_COPY_FAILED)?);
+    // One that cannot be saved keeps the fork's command, so the next try is answered with the copy Muse has just made.
+    shared
+        .save_change(thread_id, |record| {
+            record.muse_session_id = session_id.to_string();
+            record.extra.insert("forkedMessages".into(), Value::Array(rebuilt));
+            // Muse copied the settings the session had when it made the fork, and one can have changed since.
+            let mode = record.wanted_mode().unwrap_or("approval-required").to_string();
+            record.want_mode(&mode);
+            record.extra.remove("forkCommandId");
+            record.extra.remove("endedTurn");
+            // Steers still unsettled stay so, as Node's `moveToCopy` leaves them: the copy's history can say nothing of them.
+            for origin in record.extra.get_mut("origins").and_then(Value::as_array_mut).into_iter().flatten() {
+                if origin.get("steerTurnId").is_some() && origin["confirmed"] != true && origin["notTaken"] != true {
+                    origin["inherited"] = json!(true);
+                }
             }
-        }
-    }
+        })
+        .map_err(|_| MUSE_COPY_UNSAVED)?;
     {
         let mut native = shared.native_to_sotto.lock().unwrap();
         native.remove(from);
         native.insert(session_id.to_string(), thread_id.to_string());
     }
-    shared.save_records();
+    if !host.gone.load(Ordering::SeqCst) {
+        host.shutdown().await;
+    }
+    // Requests the old host raised while it forked end with it; the copy's own come when it opens.
+    shared.clear_cards(thread_id);
     // One sent as the move began can have been running on the host that stopped. Nothing more is heard of its session.
     shared.end_running_turn(thread_id, MUSE_COPYING_CONVERSATION);
     Ok(())
@@ -2226,7 +2243,9 @@ impl ProviderAdapter for MuseAdapter {
                 // no record of its own: every send names it.
                 let Some(proc) = proc.as_ref().filter(|proc| proc.tools.built.load(Ordering::SeqCst)) else {
                     if let Some(mode) = mode {
-                        self.shared.took(&thread_id, &rec.muse_session_id, |record| record.want_mode(&mode));
+                        // One a move has taken off that session since is left as it is, and the change made over again.
+                        let change = |record: &mut MuseThreadRecord| if record.muse_session_id == rec.muse_session_id { record.want_mode(&mode) };
+                        self.shared.save_change(&thread_id, change).map_err(|_| MUSE_MODE_UNSAVED)?;
                     }
                     return Ok(());
                 };
@@ -3444,6 +3463,70 @@ mod tests {
         move_ended(&adapter).await;
         assert_eq!(said_since(&mut events), [json!(MUSE_COPYING_CONVERSATION), json!(MUSE_COPY_FAILED)]);
         assert_eq!(adapter.shared.records.lock().unwrap()["t"].muse_session_id, before);
+        let _ = adapter.disconnect().await;
+    }
+
+    /// Has no write of the threads' records go through until `saves_again`: nothing can be renamed over a folder.
+    fn saves_fail(root: &Path) {
+        std::fs::rename(root.join(MUSE_THREADS_FILE), root.join("set-aside.json")).unwrap();
+        std::fs::create_dir(root.join(MUSE_THREADS_FILE)).unwrap();
+    }
+
+    fn saves_again(root: &Path) {
+        std::fs::remove_dir(root.join(MUSE_THREADS_FILE)).unwrap();
+        std::fs::rename(root.join("set-aside.json"), root.join(MUSE_THREADS_FILE)).unwrap();
+    }
+
+    /// A copy whose command cannot be saved is not asked for, and one Muse made that cannot be saved is not gone on to: the
+    /// thread stays on its session and its host, its turn says so, and the next try asks for the copy under the same command.
+    #[tokio::test]
+    async fn a_move_that_cannot_be_saved_leaves_the_thread_where_it_was() {
+        for made in [false, true] {
+            let (dir, adapter, mut events, before) = left_by_an_earlier_run(true).await;
+            script(dir.path(), json!({ "compactedToolsBug": true, "holdFork": made }));
+            if !made {
+                saves_fail(dir.path());
+            }
+            adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
+            assert_eq!(failed_turn(&mut events).await, Some(json!(MUSE_TURN_FAILED)));
+            if made {
+                assert_eq!(frames_soon(dir.path(), "session/fork", 1).await.len(), 1);
+                saves_fail(dir.path());
+                act(dir.path(), &adapter, "t", json!({ "type": "release-fork" })).await;
+            }
+            move_ended(&adapter).await;
+            assert_eq!(said_since(&mut events), [json!(MUSE_COPYING_CONVERSATION), json!(MUSE_COPY_UNSAVED)]);
+            assert_eq!(frames(dir.path(), "session/fork").len(), usize::from(made), "no copy is asked for under a command that was not saved");
+            assert_eq!(adapter.shared.records.lock().unwrap()["t"].muse_session_id, before);
+            assert_eq!(adapter.shared.resolve_sotto(&before).as_deref(), Some("t"));
+            assert!(!adapter.thread_procs.lock().await["t"].gone.load(Ordering::SeqCst), "its host still has its session");
+            saves_again(dir.path());
+            script(dir.path(), json!({ "compactedToolsBug": true }));
+            adapter.send_message(send("t", "m-3", dir.path())).await.unwrap();
+            assert_eq!(failed_turn(&mut events).await, Some(json!(MUSE_TURN_FAILED)));
+            move_ended(&adapter).await;
+            let saved: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join(MUSE_THREADS_FILE)).unwrap()).unwrap();
+            assert_ne!(saved["t"]["museSessionId"], json!(before), "the thread is on the copy");
+            let commands: HashSet<String> = frames(dir.path(), "session/fork").iter().map(|fork| fork["params"]["commandId"].to_string()).collect();
+            assert_eq!(commands.len(), 1, "every try is the same command, so Muse makes one copy");
+            let _ = adapter.disconnect().await;
+        }
+    }
+
+    /// A permission mode chosen with no host to take it is refused when it cannot be saved, and the thread's stays as it was.
+    #[tokio::test]
+    async fn a_mode_that_cannot_be_saved_is_not_changed() {
+        let (dir, adapter) = fake(json!({}));
+        adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+        adapter.disconnect().await.unwrap();
+        let record = || serde_json::to_value(&adapter.shared.records.lock().unwrap()["t"]).unwrap();
+        let before = record();
+        saves_fail(dir.path());
+        assert_eq!(adapter.configure_thread("t".into(), None, Some("full-access".into()), None).await.unwrap_err(), MUSE_MODE_UNSAVED);
+        assert_eq!(record(), before);
+        saves_again(dir.path());
+        adapter.configure_thread("t".into(), None, Some("full-access".into()), None).await.unwrap();
+        assert_eq!(record()[PENDING_MODE], json!("full-access"));
         let _ = adapter.disconnect().await;
     }
 
