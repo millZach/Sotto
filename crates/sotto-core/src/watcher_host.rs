@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-use crate::coordinator::{ClientContext, CoordinatorHandle};
+use crate::coordinator::{ClientContext, CoordinatorHandle, MoveGuard};
 use crate::desktop_clients::DesktopClients;
 use crate::ops::{working_copy_options, WorkingCopyOptions};
 use crate::watcher::{
@@ -761,6 +761,28 @@ fn refuse_retryable(code: &'static str, message: impl Into<String>) -> WatcherRe
     WatcherRefusal::new(code, message, true)
 }
 
+/// What a thread's queue holds that a prompt sent now may not pass, in Node's words (`watcherSendHolds.ts`). A wake-up is
+/// Sotto's and holds nothing back.
+fn queue_hold(shell: &Value, thread_id: &str) -> Option<WatcherRefusal> {
+    let queue = shell.get("followups").and_then(Value::as_array)?;
+    let held: Vec<&str> = queue
+        .iter()
+        .filter(|item| item["threadId"] == thread_id && item["wakeUp"] != true)
+        .filter_map(|item| item["status"].as_str())
+        .collect();
+    if held.contains(&"uncertain") {
+        return Some(refuse("DELIVERY_UNCERTAIN", "An earlier send to this thread is unconfirmed, and Sotto will not send it twice. Read the thread to see what happened, and tell the user if it stays unconfirmed. Nothing was sent."));
+    }
+    let words = if held.contains(&"failed") {
+        "A queued prompt in this thread failed and waits for the user to review it. Nothing was sent."
+    } else if held.contains(&"paused") {
+        "This thread’s queue is paused until the user reviews it. Nothing was sent."
+    } else {
+        "This thread has a queued prompt that goes first, as soon as its turn is free. Queue this one behind it. Nothing was sent."
+    };
+    (!held.is_empty()).then(|| refuse("THREAD_BUSY", words))
+}
+
 fn runtime_mode_rank(mode: &str) -> Option<usize> {
     RUNTIME_MODE_ORDER.iter().position(|&m| m == mode)
 }
@@ -1105,7 +1127,7 @@ pub struct WatcherHostService {
     host_id: String,
     coordinator: CoordinatorHandle,
     desktops: Option<Arc<Mutex<DesktopClients>>>,
-    record_store: Mutex<WatcherRecordStore>,
+    record_store: Arc<Mutex<WatcherRecordStore>>,
     runtime: Mutex<WatcherHostRuntime>,
     tx_lock: tokio::sync::Mutex<()>,
     notify_tx: broadcast::Sender<()>,
@@ -1124,7 +1146,7 @@ impl WatcherHostService {
             host_id,
             coordinator,
             desktops: None,
-            record_store: Mutex::new(store),
+            record_store: Arc::new(Mutex::new(store)),
             runtime: Mutex::new(WatcherHostRuntime::default()),
             tx_lock: tokio::sync::Mutex::new(()),
             notify_tx,
@@ -3248,6 +3270,9 @@ impl WatcherHostService {
                 if delivery == "now" && is_thread_turn_running(t) {
                     return Err(refuse("THREAD_BUSY", RUNNING_TURN_HOLD));
                 }
+                if let Some(held) = queue_hold(shell, &operation.target.thread_id).filter(|_| delivery == "now") {
+                    return Err(held);
+                }
                 if delivery == "steer" {
                     if !is_thread_turn_running(t) {
                         return Err(refuse(
@@ -3515,6 +3540,7 @@ impl WatcherHostService {
                         op.draft_id.clone().unwrap_or_default(),
                         op.message_id.clone().unwrap_or_default(),
                         delivery,
+                        self.dispatch_guard(&op.id),
                         client.clone(),
                     )
                     .await;
@@ -3853,6 +3879,7 @@ impl WatcherHostService {
                 op.draft_id.clone().unwrap_or_default(),
                 op.message_id.clone().unwrap_or_default(),
                 "now".into(),
+                self.dispatch_guard(&op.id),
                 client.clone(),
             )
             .await;
@@ -3978,6 +4005,17 @@ impl WatcherHostService {
         Ok((mode, existing_path, base_branch))
     }
 
+    /// Asked as Watcher's prompt leaves its thread's lane, as Node's `guardOperation`: a Stop that came while it waited ended
+    /// its operation, so it goes no further.
+    fn dispatch_guard(&self, operation_id: &str) -> MoveGuard {
+        let (store, id) = (Arc::clone(&self.record_store), operation_id.to_string());
+        Box::new(move || {
+            let store = store.lock().map_err(|_| "Sotto could not read Watcher's record. Nothing was sent.".to_string())?;
+            let stopped = store.view().operations.iter().any(|o| o.id == id && o.delivery_state == "failed");
+            if stopped { Err("This operation was cancelled before dispatch. Nothing was sent.".into()) } else { Ok(()) }
+        })
+    }
+
     fn commit_send_outcome(
         &self,
         op: &WatcherOperation,
@@ -4011,6 +4049,8 @@ impl WatcherHostService {
                             saved.refusal_code = None;
                         }
                     }
+                    // A Stop ended it while it waited, and said why.
+                    Err(_) if saved.delivery_state == "failed" => {}
                     Err(_) => {
                         saved.delivery_state = "failed".into();
                         saved.refusal_code = Some("PROVIDER_UNAVAILABLE".into());
