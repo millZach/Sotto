@@ -297,7 +297,7 @@ const loadedServers = new Map()
 // `compactedToolsBug` plays Muse 1.4.12: a compacted session whose runtime a new host builds with tool servers fails
 // every turn at once with a config error. A fork of it builds cleanly; the fork's runtime loads, without servers, in the
 // host that made it, and its history is rebuilt: the compaction's summary takes the first message's item, and an
-// assistant item Muse writes itself follows it. `rejectFork` refuses session/fork.
+// assistant item Muse writes itself follows it. A commandId asked again answers the copy it made. `rejectFork` refuses session/fork.
 // `holdFork` makes the copy and answers only once the driver's `release-fork` says so.
 const auditBroken = new Set()
 const AUDIT_FAILED = { kind: 'configError', message: 'invalid run configuration: MCP startup audit failed; MCP is disabled for this runtime', retryable: false }
@@ -580,12 +580,13 @@ createInterface({ input: process.stdin }).on('line', line => {
   } else if (frame.method === 'session/fork') {
     if (script.rejectFork) { fail('commandRejected', 'Scripted fork refusal'); return }
     const source = hold(p.sessionId); if (!source) { fail('sessionNotFound', 'Unknown session'); return }
-    const sessionId = randomUUID(), first = source.items.findIndex(item => item.kind === 'userMessage')
+    const made = Object.values(current().sessions).find(session => session.forkCommandId === p.commandId)
+    const sessionId = made?.sessionId ?? randomUUID(), first = source.items.findIndex(item => item.kind === 'userMessage')
     const items = source.items.filter(item => !source.activeTurnId || item.turnId !== source.activeTurnId).map((item, index) => index === first ? { ...item, text: 'summary: what the conversation held', displayText: undefined } : item)
     if (first >= 0) items.splice(first + 1, 0, { itemId: `item-${randomUUID()}`, kind: 'agentMessage', status: 'completed', revision: 1, turnId: items[first].turnId, recordedAt: stamp(), text: '[Previous turn ended without an assistant reply.]' })
-    const session = { ...globalThis.structuredClone(source), sessionId, items, compacted: false, activeTurnId: undefined, pendingApprovals: [], pendingInputs: [], forkedFrom: source.sessionId }
+    const session = made ? hold(sessionId) : { ...globalThis.structuredClone(source), sessionId, items, compacted: false, activeTurnId: undefined, pendingApprovals: [], pendingInputs: [], forkedFrom: source.sessionId, forkCommandId: p.commandId }
     sessions[sessionId] = session; save(); held.add(sessionId); holding(sessionId, true); load(sessionId, undefined)
-    const answer = () => result({ session: view(session), history: { mode: 'inline', items: p.excludeItems ? null : items, totalItemCount: items.length, nextCursor: null, snapshot: null }, pendingRequests: [], viewCursor: cursor(session) })
+    const answer = () => result({ session: view(session), history: { mode: 'inline', items: p.excludeItems ? null : session.items, totalItemCount: session.items.length, nextCursor: null, snapshot: null }, pendingRequests: [], viewCursor: cursor(session) })
     if (script.holdFork) parkedFork = answer; else answer()
   }
   else if (frame.method === 'usage/read' && !script.noUsageRead) result(hostUsage ? { usage: hostUsage } : {})

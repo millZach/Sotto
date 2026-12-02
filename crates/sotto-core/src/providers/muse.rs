@@ -3765,8 +3765,9 @@ mod tests {
             move_ended(&adapter).await;
             let saved: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join(MUSE_THREADS_FILE)).unwrap()).unwrap();
             assert_ne!(saved["t"]["museSessionId"], json!(before), "the thread is on the copy");
-            let commands: HashSet<String> = frames(dir.path(), "session/fork").iter().map(|fork| fork["params"]["commandId"].to_string()).collect();
-            assert_eq!(commands.len(), 1, "every try is the same command, so Muse makes one copy");
+            let stored: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("native-sessions.json")).unwrap()).unwrap();
+            let copies: Vec<&Value> = stored["sessions"].as_object().unwrap().values().filter(|session| session["forkedFrom"] == json!(before)).map(|session| &session["sessionId"]).collect();
+            assert_eq!(copies, [&saved["t"]["museSessionId"]], "every try is the same command, so Muse makes one copy");
             let _ = adapter.disconnect().await;
         }
     }
