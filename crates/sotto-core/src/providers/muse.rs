@@ -2503,14 +2503,22 @@ fn muse_question_key(user_input_id: &Value) -> String {
     muse_id("input", user_input_id.as_str().unwrap_or_default())
 }
 
-/// What an approval asks, as Node's `approvalText` says it: the file, the host or the command Muse names, and only the tool for any
+/// What an approval asks, as Node's `approvalText` says it but for a file whose access is not named: the file, the host or the command Muse names, and only the tool for any
 /// other kind, whose fields could say anything. Nothing is cut, and a command stands alone, since this card shows nothing else of it.
 fn muse_approval_text(approval: &Value) -> String {
     let subject = &approval["subject"];
     let said = |field: &str| subject[field].as_str().filter(|said| !said.is_empty());
     let asked = match subject["kind"].as_str() {
         Some("shell") => said("command").map(str::to_string),
-        Some("fileAccess") => said("path").map(|path| format!("{} {path}", if said("access") == Some("write") { "Write to" } else { "Read" })),
+        // Only where Muse says so: Node calls anything but a write a read, and MSP lets an edit come with no access named.
+        Some("fileAccess") => said("path").map(|path| {
+            let access = match said("access") {
+                Some("read") => "Read",
+                Some("write") => "Write to",
+                _ => "Use",
+            };
+            format!("{access} {path}")
+        }),
         Some("network") => said("host").map(|host| format!("Connect to {host}{}", whole(&subject["port"]).filter(|port| *port != 0).map_or(String::new(), |port| format!(":{port}")))),
         _ => None,
     };
@@ -3859,7 +3867,8 @@ mod tests {
             (json!({ "kind": "tool", "toolName": "mcp__server__tool" }), "Use bash"),
             (json!({ "kind": "fileAccess", "access": "write", "path": "/etc/hosts", "toolName": "edit" }), "Write to /etc/hosts"),
             (json!({ "kind": "fileAccess", "access": "read", "path": "/etc/hosts" }), "Read /etc/hosts"),
-            (json!({ "kind": "fileAccess", "path": "/etc/hosts" }), "Read /etc/hosts"),
+            (json!({ "kind": "fileAccess", "path": "/etc/hosts" }), "Use /etc/hosts"),
+            (json!({ "kind": "fileAccess", "access": "readWrite", "path": "/etc/hosts" }), "Use /etc/hosts"),
             (json!({ "kind": "network", "host": "example.com", "port": 443 }), "Connect to example.com:443"),
             (json!({ "kind": "network", "host": "example.com" }), "Connect to example.com"),
             (json!({ "kind": "unixSocket", "path": "/run/a.sock" }), "Use bash"),
@@ -4872,6 +4881,9 @@ mod tests {
             // It ends no second time, as it could where its sender and its host's end come to it together.
             adapter.shared.complete_turn("t".into(), &json!({ "turnId": "turn-1", "terminal": "failed" }), Some(THREAD_PROCESS_LOST));
             assert!(events.try_recv().is_err());
+            if after.contains(&&gap) {
+                host_gone(&adapter).await;
+            }
             script(dir.path(), json!({}));
             adapter.send_message(send("t", "m-3", dir.path())).await.unwrap();
             assert_eq!(asked(dir.path()), ["turn", "turn", "turn"], "{after:?}");
