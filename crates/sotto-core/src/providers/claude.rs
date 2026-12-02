@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -20,6 +21,7 @@ use crate::provider::{
     SendMessageRequest, ThreadForkRequest, ThreadForkResult,
 };
 use crate::stores::StoredMessage;
+use crate::thread_tools::{ScopedServer, ThreadTools};
 use crate::workspace::{
     now_iso, parse_public_provider_entity_id, public_provider_entity_id,
     AgentCapabilities, AgentModel, AgentProviderStatus,
@@ -218,6 +220,7 @@ impl ClaudeSessionProcess {
         resume: bool,
         metadata_only: bool,
         owlet_instructions: Option<&str>,
+        mcp: Option<ClaudeMcpConfig>,
     ) -> Result<Arc<Self>, String> {
         let (args, disable_auto_memory) = build_claude_session_args(
             config,
@@ -229,6 +232,7 @@ impl ClaudeSessionProcess {
             resume,
             metadata_only,
             owlet_instructions,
+            mcp.as_ref(),
         );
 
         let launch = config.launch().ok_or_else(|| {
@@ -243,6 +247,10 @@ impl ClaudeSessionProcess {
             .kill_on_drop(true);
         if disable_auto_memory {
             cmd.env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
+        }
+        // The longest wait any offered server needs, as Node sets it.
+        if let Some(timeout_ms) = mcp.as_ref().and_then(|mcp| mcp.timeout_ms) {
+            cmd.env("MCP_TOOL_TIMEOUT", timeout_ms.to_string());
         }
         if let Some(ref home) = config.claude_home {
             let _ = fs::create_dir_all(home);
@@ -292,6 +300,8 @@ impl ClaudeSessionProcess {
         let reader_thread = sotto_thread_id;
 
         tokio::spawn(async move {
+            // The launch's tool config goes once its process has ended.
+            let _mcp = mcp;
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 let trimmed = line.trim();
@@ -875,6 +885,8 @@ pub struct ClaudeAdapter {
     shared: Arc<ClaudeSharedState>,
     sessions: tokio::sync::Mutex<HashMap<String, Arc<ClaudeSessionProcess>>>,
     client_revision: std::sync::atomic::AtomicU64,
+    /// The host's scoped tool servers, handed over once before any thread starts.
+    thread_tools: Mutex<Option<ThreadTools>>,
 }
 
 impl ClaudeAdapter {
@@ -885,6 +897,7 @@ impl ClaudeAdapter {
             shared,
             sessions: tokio::sync::Mutex::new(HashMap::new()),
             client_revision: std::sync::atomic::AtomicU64::new(0),
+            thread_tools: Mutex::new(None),
         }
     }
 
@@ -990,6 +1003,14 @@ impl ClaudeAdapter {
             ),
         };
 
+        // Each of Sotto's scoped servers that answers for this thread, written for this launch alone, as Node's
+        // `scopedThreadServers` gives them; one that cannot answer fails the launch.
+        let tools = self.thread_tools.lock().unwrap().clone();
+        let scoped = match tools {
+            Some(tools) => tools.scoped_servers(&req.thread_id).await?,
+            None => Vec::new(),
+        };
+        let mcp = ClaudeMcpConfig::write(&self.config.data_directory, &scoped)?;
         let proc = ClaudeSessionProcess::spawn(
             &self.config,
             Arc::clone(&self.shared),
@@ -1002,6 +1023,7 @@ impl ClaudeAdapter {
             resume,
             false,
             req.owlet_instructions.as_deref(),
+            mcp,
         )?;
         proc.client_revision
             .store(current_rev, std::sync::atomic::Ordering::SeqCst);
@@ -1028,6 +1050,10 @@ impl ClaudeAdapter {
 }
 
 impl ProviderAdapter for ClaudeAdapter {
+    fn use_thread_tools(&self, tools: ThreadTools) {
+        *self.thread_tools.lock().unwrap() = Some(tools);
+    }
+
     fn thread_instructions_changed(&self, thread_id: String) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             let old = self.sessions.lock().await.remove(&thread_id);
@@ -1066,6 +1092,14 @@ impl ProviderAdapter for ClaudeAdapter {
     fn connect(&self, events: mpsc::UnboundedSender<ProviderEvent>) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
             *self.shared.events_tx.lock().unwrap() = Some(events);
+            // A tool config a stopped host left behind goes, as Node clears them on connect; only while no session runs
+            // here, since Node's connect stops every session first and this one keeps them.
+            {
+                let sessions = self.sessions.lock().await;
+                if sessions.is_empty() {
+                    remove_leftover_mcp_configs(&self.config.data_directory);
+                }
+            }
             let cwd = self.config.data_directory.to_string_lossy().into_owned();
             let probe = match ClaudeSessionProcess::spawn(
                 &self.config,
@@ -1078,6 +1112,7 @@ impl ProviderAdapter for ClaudeAdapter {
                 None,
                 false,
                 true,
+                None,
                 None,
             ) {
                 Ok(p) => p,
@@ -1211,6 +1246,7 @@ impl ProviderAdapter for ClaudeAdapter {
                 None,
                 false,
                 true,
+                None,
                 None,
             )
             .map_err(|_| {
@@ -1578,6 +1614,7 @@ impl ProviderAdapter for ClaudeAdapter {
                 false,
                 true,
                 None,
+                None,
             ) {
                 Ok(p) => p,
                 Err(_) => return Ok(claude_skills_error(&thread_id, &effective_cwd)),
@@ -1746,8 +1783,14 @@ fn build_claude_session_args(
     resume: bool,
     metadata_only: bool,
     owlet_instructions: Option<&str>,
+    mcp: Option<&ClaudeMcpConfig>,
 ) -> (Vec<String>, bool) {
     let mut args = config.prefix_args.clone();
+    // Sotto's tools straight after the caller's own arguments, as Node puts them; `--allowedTools` takes a list, so
+    // another option always follows it. A probe gets none.
+    if let Some(mcp) = mcp.filter(|_| !metadata_only) {
+        args.extend(mcp.args());
+    }
     args.push("--print".into());
     if metadata_only {
         args.push("--safe-mode".into());
@@ -1805,6 +1848,83 @@ fn build_claude_session_args(
         args.push(instr.into());
     }
     (args, disable_auto_memory)
+}
+
+const CLAUDE_MCP_CONFIG_PREFIX: &str = "claude-mcp-";
+
+/// A Claude launch's Sotto tool servers, as Node writes them: a `claude-mcp-<uuid>.json` of their own in the data folder,
+/// readable by this user alone and never written over another file, the tools Claude lets through without its own
+/// prompt (Sotto's answer is the one that matters, ADR-0020), and the longest wait one may need. The file goes when this
+/// does: when the launch fails, or once its process has ended. It holds no token in its `Debug`, only the file's path.
+#[derive(Debug)]
+struct ClaudeMcpConfig {
+    path: PathBuf,
+    allowed: Vec<String>,
+    timeout_ms: Option<u64>,
+}
+
+impl ClaudeMcpConfig {
+    /// None when no server answers for this thread, so the launch takes no `--mcp-config`.
+    fn write(data_directory: &Path, scoped: &[ScopedServer]) -> Result<Option<Self>, String> {
+        if scoped.is_empty() {
+            return Ok(None);
+        }
+        let servers: Map<String, Value> = scoped
+            .iter()
+            .map(|entry| {
+                let server = &entry.server;
+                (server.name.clone(), json!({ "type": "http", "url": server.url, "headers": Value::Object(server.headers_object()) }))
+            })
+            .collect();
+        let body = json!({ "mcpServers": servers }).to_string();
+        let path = data_directory.join(format!("{CLAUDE_MCP_CONFIG_PREFIX}{}.json", Uuid::new_v4()));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let refused = || "Sotto could not give Claude Code its tools, so the thread did not start and nothing was sent. Try again.".to_string();
+        let mut file = fs::create_dir_all(data_directory).and_then(|_| options.open(&path)).map_err(|_| refused())?;
+        let config = Self {
+            path,
+            allowed: scoped
+                .iter()
+                .flat_map(|entry| entry.tool_names.iter().map(|tool| format!("mcp__{}__{tool}", entry.server.name)))
+                .collect(),
+            timeout_ms: scoped.iter().filter_map(|entry| entry.timeout_ms).max().filter(|ms| *ms > 0),
+        };
+        file.write_all(body.as_bytes()).map_err(|_| refused())?;
+        Ok(Some(config))
+    }
+
+    fn args(&self) -> Vec<String> {
+        let mut args = vec!["--mcp-config".to_string(), self.path.to_string_lossy().into_owned()];
+        if !self.allowed.is_empty() {
+            args.push("--allowedTools".into());
+            args.extend(self.allowed.iter().cloned());
+        }
+        args
+    }
+}
+
+impl Drop for ClaudeMcpConfig {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Removes every `claude-mcp-*.json` in the data folder, as Node's `removeLeftoverConfigs` does.
+fn remove_leftover_mcp_configs(data_directory: &Path) {
+    let Ok(entries) = fs::read_dir(data_directory) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(CLAUDE_MCP_CONFIG_PREFIX) && name.ends_with(".json") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn claude_skills_error(thread_id: &str, cwd: &str) -> Value {
@@ -2299,6 +2419,7 @@ mod tests {
             false,
             false,
             Some(instr),
+            None,
         );
         assert!(owlet_mem_off);
         let settings_idx = owlet_args.iter().position(|a| a == "--settings").expect("--settings flag");
@@ -2316,10 +2437,78 @@ mod tests {
             false,
             false,
             None,
+            None,
         );
         assert!(!normal_mem_off);
         assert!(!normal_args.iter().any(|a| a == "--settings"));
         assert!(!normal_args.iter().any(|a| a == "--append-system-prompt"));
+    }
+
+    fn watcher_server(timeout_ms: Option<u64>) -> ScopedServer {
+        ScopedServer {
+            server: crate::thread_tools::ThreadMcpServer {
+                name: "sotto_watcher".into(),
+                url: "http://127.0.0.1:4100/mcp".into(),
+                headers: vec![crate::thread_tools::McpHeader { name: "Authorization".into(), value: "Bearer secret-token".into() }],
+            },
+            tool_names: vec!["tell_watcher".into(), "ready_to_merge".into()],
+            timeout_ms,
+        }
+    }
+
+    /// A thread's launch reads its servers from a file of its own, written as Node writes it, straight after the
+    /// caller's arguments with each tool let through by name; the file goes with the launch, and a probe gets none.
+    #[test]
+    fn a_threads_launch_carries_its_tool_servers_in_a_config_file_of_its_own() {
+        let data = tempfile::tempdir().unwrap();
+        assert!(ClaudeMcpConfig::write(data.path(), &[]).unwrap().is_none(), "no server, no config");
+        let mcp = ClaudeMcpConfig::write(data.path(), &[watcher_server(None)]).unwrap().unwrap();
+        let name = mcp.path.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("claude-mcp-") && name.ends_with(".json"), "{name}");
+        let written: Value = serde_json::from_str(&fs::read_to_string(&mcp.path).unwrap()).unwrap();
+        assert_eq!(
+            written,
+            json!({ "mcpServers": { "sotto_watcher": { "type": "http", "url": "http://127.0.0.1:4100/mcp", "headers": { "Authorization": "Bearer secret-token" } } } })
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&mcp.path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert!(!format!("{mcp:?}").contains("secret-token"));
+        assert_eq!(mcp.timeout_ms, None);
+
+        let mut cfg = ClaudeAdapterConfig::native(data.path().to_path_buf());
+        cfg.prefix_args = vec!["fake-claude.mjs".into()];
+        let (args, _) = build_claude_session_args(&cfg, "s-1", "/work", "claude-sonnet", None, None, false, false, None, Some(&mcp));
+        let path = mcp.path.to_string_lossy().into_owned();
+        assert_eq!(
+            args[..6],
+            ["fake-claude.mjs", "--mcp-config", path.as_str(), "--allowedTools", "mcp__sotto_watcher__tell_watcher", "mcp__sotto_watcher__ready_to_merge"]
+        );
+        assert_eq!(args[6], "--print", "an option follows the tool list");
+        let (probe, _) = build_claude_session_args(&cfg, "metadata", "/work", "", None, None, false, true, None, Some(&mcp));
+        assert!(!probe.iter().any(|arg| arg == "--mcp-config" || arg == "--allowedTools"), "a probe gets no tools: {probe:?}");
+        let (bare, _) = build_claude_session_args(&cfg, "s-2", "/work", "claude-sonnet", None, None, false, false, None, None);
+        assert_eq!(bare[1], "--print");
+
+        let kept = mcp.path.clone();
+        drop(mcp);
+        assert!(!kept.exists(), "the file goes with its launch");
+        let longest = ClaudeMcpConfig::write(data.path(), &[watcher_server(Some(300_000)), watcher_server(Some(360_000))]).unwrap().unwrap();
+        assert_eq!(longest.timeout_ms, Some(360_000));
+    }
+
+    #[test]
+    fn leftover_tool_configs_are_cleared_and_nothing_else() {
+        let data = tempfile::tempdir().unwrap();
+        fs::write(data.path().join("claude-mcp-0b0e.json"), "{}").unwrap();
+        fs::write(data.path().join("claude-threads.json"), "{}").unwrap();
+        fs::write(data.path().join("claude-mcp-notes.txt"), "").unwrap();
+        remove_leftover_mcp_configs(data.path());
+        assert!(!data.path().join("claude-mcp-0b0e.json").exists());
+        assert!(data.path().join("claude-threads.json").exists());
+        assert!(data.path().join("claude-mcp-notes.txt").exists());
     }
 
     #[tokio::test]

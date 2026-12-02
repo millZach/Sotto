@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,7 @@ use crate::provider::{
     SendMessageRequest,
 };
 use crate::stores::StoredMessage;
+use crate::thread_tools::ThreadTools;
 use crate::workspace::{
     now_iso, provider_label, public_provider_entity_id, AgentCapabilities,
     AgentModel, AgentProviderStatus, ClientUpdateRow,
@@ -209,6 +210,8 @@ struct AcpProcess {
     /// The model, reasoning effort, and `thought_level` config option ID last seen or applied for each native session
     /// on this process instance, so a model switch saved while idle is still applied when a fresh process loads it.
     session_state: Mutex<HashMap<String, AcpSessionState>>,
+    /// Whether this client said at `initialize` that it takes HTTP MCP servers (`acp_takes_http_servers`).
+    http_tool_servers: AtomicBool,
 }
 
 impl AcpProcess {
@@ -342,6 +345,7 @@ impl AcpProcess {
             next_id: AtomicI64::new(1),
             child: Mutex::new(Some(child)),
             session_state: Mutex::new(HashMap::new()),
+            http_tool_servers: AtomicBool::new(false),
         }))
     }
 
@@ -850,6 +854,8 @@ pub struct AcpAdapter {
     config: AcpAdapterConfig,
     shared: Arc<AcpSharedState>,
     thread_procs: tokio::sync::Mutex<HashMap<String, Arc<AcpProcess>>>,
+    /// The host's scoped tool servers, handed over once before any thread starts.
+    thread_tools: Mutex<Option<ThreadTools>>,
 }
 
 impl AcpAdapter {
@@ -865,7 +871,20 @@ impl AcpAdapter {
             config,
             shared,
             thread_procs: tokio::sync::Mutex::new(HashMap::new()),
+            thread_tools: Mutex::new(None),
         }
+    }
+
+    /// Sotto's own tool servers for this thread, each with the thread's bearer token, as Node's ACP adapters pass them
+    /// in `session/new`, `session/load` and `session/resume`: none where the client cannot take HTTP servers, nor for a
+    /// personal Grok chat; one server that cannot answer fails the launch.
+    async fn tool_servers(&self, proc: &AcpProcess, thread_id: &str, personal: bool) -> Result<Vec<Value>, String> {
+        if !proc.http_tool_servers.load(Ordering::SeqCst) || (personal && self.config.flavor == AcpFlavor::Grok) {
+            return Ok(Vec::new());
+        }
+        let tools = self.thread_tools.lock().unwrap().clone();
+        let Some(tools) = tools else { return Ok(Vec::new()) };
+        Ok(tools.scoped_servers(thread_id).await?.iter().map(|entry| entry.server.to_json()).collect())
     }
 
     async fn ensure_thread_process(
@@ -878,8 +897,11 @@ impl AcpAdapter {
             return Ok(Arc::clone(existing));
         }
         let proc = AcpProcess::spawn(&self.config, Arc::clone(&self.shared), cwd)?;
-        proc.initialize(self.config.flavor, self.config.request_timeout_ms)
+        let init = proc
+            .initialize(self.config.flavor, self.config.request_timeout_ms)
             .await?;
+        proc.http_tool_servers
+            .store(acp_takes_http_servers(self.config.flavor, &init), Ordering::SeqCst);
         map.insert(sotto_thread_id.to_string(), Arc::clone(&proc));
         Ok(proc)
     }
@@ -1052,6 +1074,10 @@ impl AcpAdapter {
 }
 
 impl ProviderAdapter for AcpAdapter {
+    fn use_thread_tools(&self, tools: ThreadTools) {
+        *self.thread_tools.lock().unwrap() = Some(tools);
+    }
+
     /// Lets go of a deleted thread's alias record (ADR-0140 decision 4), as Node's adapter `forgetThread` removes it:
     /// its entry in this provider's `*-threads.json` goes, under the records lock so no save from an earlier copy
     /// writes it back, and so does the adapter's own map to it.
@@ -1315,9 +1341,16 @@ impl ProviderAdapter for AcpAdapter {
                 .cloned();
             let session_id = match existing {
                 None => {
+                    let servers = self.tool_servers(&proc, &req.thread_id, false).await?;
+                    // Windows Hermes can stall when a new ChatGPT session creates and attaches its HTTP tool servers
+                    // together, so Node attaches them with a load straight after; so does this.
+                    let attach_after_create = cfg!(windows)
+                        && flavor == AcpFlavor::Hermes
+                        && !servers.is_empty()
+                        && req.model_id.as_deref().is_some_and(is_hermes_chatgpt_model);
                     let mut params = json!({
                         "cwd": req.cwd,
-                        "mcpServers": [],
+                        "mcpServers": if attach_after_create { Vec::new() } else { servers.clone() },
                     });
                     if flavor == AcpFlavor::Grok {
                         params.as_object_mut().unwrap().insert(
@@ -1334,6 +1367,12 @@ impl ProviderAdapter for AcpAdapter {
                         .ok_or_else(|| format!("{} session/new returned no sessionId.", flavor.name()))?
                         .to_string();
                     proc.record_session_config(&sid, &created);
+                    if attach_after_create {
+                        let attached = proc
+                            .call("session/load", json!({ "sessionId": sid, "cwd": req.cwd, "mcpServers": servers }), self.config.request_timeout_ms)
+                            .await?;
+                        proc.record_session_config(&sid, &attached);
+                    }
                     // The record carries what Node's schema requires, so Node reads it after a rollback (ADR-0214).
                     // The model is the one the thread asked for; Node confirms it again when it next loads the session.
                     let record = AcpThreadRecord::created(flavor, &self.shared.data_directory, &req, sid.clone());
@@ -1353,10 +1392,12 @@ impl ProviderAdapter for AcpAdapter {
                     } else {
                         "session/load"
                     };
+                    let personal = rec.extra.get("kind").and_then(Value::as_str) == Some("personal");
+                    let servers = self.tool_servers(&proc, &req.thread_id, personal).await?;
                     let mut params = json!({
                         "sessionId": rec.session_id,
                         "cwd": req.cwd,
-                        "mcpServers": [],
+                        "mcpServers": servers,
                     });
                     if flavor == AcpFlavor::Grok {
                         params.as_object_mut().unwrap().insert(
@@ -2217,9 +2258,129 @@ fn build_acp_response_payload(
     }
 }
 
+/// Whether a client takes Sotto's HTTP MCP servers, by what it said at `initialize`, as each of Node's ACP adapters reads
+/// it: Grok Build, Devin and Cursor only when they say so; Antigravity unless it says it does not (agy 1.5.13 says
+/// nothing and takes them); Hermes always (it takes them and says nothing in v0.23.0).
+fn acp_takes_http_servers(flavor: AcpFlavor, init: &Value) -> bool {
+    let http = init.get("agentCapabilities").and_then(|caps| caps.get("mcpCapabilities")).and_then(|mcp| mcp.get("http")).and_then(Value::as_bool);
+    match flavor {
+        AcpFlavor::Grok | AcpFlavor::Devin | AcpFlavor::Cursor => http == Some(true),
+        AcpFlavor::Antigravity => http != Some(false),
+        AcpFlavor::Hermes => true,
+    }
+}
+
+/// Node's `isHermesChatGptModel`: a model Hermes reaches through the ChatGPT sign-in.
+fn is_hermes_chatgpt_model(model_id: &str) -> bool {
+    crate::workspace::parse_public_provider_entity_id(model_id)
+        .map(|(_, _, raw)| raw.to_string())
+        .unwrap_or_else(|| model_id.to_string())
+        .starts_with("openai-codex/")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::thread_tools::{McpHeader, ScopedThreadTools, ThreadMcpServer, ThreadToolDefinition};
+
+    const FAKE_GROK: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/fakeGrokThreadAgent.mjs");
+
+    /// A server that answers for `t` alone.
+    struct OneThread;
+
+    impl ScopedThreadTools for OneThread {
+        fn name(&self) -> &str {
+            "sotto_watcher"
+        }
+        fn definitions(&self) -> Vec<ThreadToolDefinition> {
+            Vec::new()
+        }
+        fn mcp_server<'a>(&'a self, thread_id: &'a str) -> BoxFuture<'a, Result<Option<ThreadMcpServer>, String>> {
+            Box::pin(async move {
+                Ok((thread_id == "t").then(|| ThreadMcpServer {
+                    name: "sotto_watcher".into(),
+                    url: "http://127.0.0.1:4100/mcp".into(),
+                    headers: vec![McpHeader { name: "Authorization".into(), value: "Bearer t".into() }],
+                }))
+            })
+        }
+    }
+
+    fn send(thread_id: &str, message_id: &str, cwd: &Path) -> SendMessageRequest {
+        SendMessageRequest {
+            thread_id: thread_id.into(),
+            record_seed: crate::provider::ThreadRecordSeed { project_id: "project-1".into(), title: "T".into(), created_at: "2026-12-01T10:00:00.000Z".into() },
+            message_id: message_id.into(),
+            cwd: cwd.to_string_lossy().into_owned(),
+            model_id: None,
+            reasoning_effort: None,
+            runtime_mode: Some("approval-required".into()),
+            text: "Hello".into(),
+            command_id: format!("c-{message_id}"),
+            draft_id: format!("d-{message_id}"),
+            attachments: Vec::new(),
+            owlet_instructions: None,
+        }
+    }
+
+    /// The `mcpServers` each `session/new` and `session/load` the fake was sent carried, in order.
+    fn session_servers(data: &Path) -> Vec<(String, Value)> {
+        fs::read_to_string(data.join("requests.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|frame| matches!(frame["method"].as_str(), Some("session/new" | "session/load")))
+            .map(|frame| (frame["method"].as_str().unwrap().to_string(), frame["params"]["mcpServers"].clone()))
+            .collect()
+    }
+
+    /// A thread's `session/new` and every `session/load` after it carry its servers as Node passes them, once the client
+    /// said it takes HTTP servers; a client that did not is given none.
+    #[tokio::test]
+    async fn a_threads_sessions_carry_its_tool_servers_where_the_client_takes_them() {
+        for http in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("data");
+            fs::create_dir_all(&data).unwrap();
+            fs::write(data.join("script.json"), json!({ "browserHttp": http }).to_string()).unwrap();
+            let adapter = AcpAdapter::new(AcpAdapterConfig::fake(AcpFlavor::Grok, data.clone(), FAKE_GROK.into()));
+            adapter.use_thread_tools(ThreadTools::new(vec![Arc::new(OneThread)]));
+            adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+            adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
+            adapter.send_message(send("other", "m-3", dir.path())).await.unwrap();
+            let given = if http {
+                json!([{ "name": "sotto_watcher", "type": "http", "url": "http://127.0.0.1:4100/mcp", "headers": [{ "name": "Authorization", "value": "Bearer t" }] }])
+            } else {
+                json!([])
+            };
+            let sessions = session_servers(&data);
+            assert_eq!(
+                sessions,
+                [("session/new".to_string(), given.clone()), ("session/load".to_string(), given), ("session/new".to_string(), json!([]))],
+                "http {http}"
+            );
+            let _ = adapter.disconnect().await;
+        }
+    }
+
+    #[test]
+    fn each_flavour_reads_whether_its_client_takes_http_servers_as_node_does() {
+        let said = |http: Option<bool>| match http {
+            Some(http) => json!({ "agentCapabilities": { "loadSession": true, "mcpCapabilities": { "http": http } } }),
+            None => json!({ "agentCapabilities": { "loadSession": true } }),
+        };
+        for flavor in [AcpFlavor::Grok, AcpFlavor::Devin, AcpFlavor::Cursor] {
+            assert!(acp_takes_http_servers(flavor, &said(Some(true))));
+            assert!(!acp_takes_http_servers(flavor, &said(None)), "{flavor:?}");
+            assert!(!acp_takes_http_servers(flavor, &said(Some(false))));
+        }
+        assert!(acp_takes_http_servers(AcpFlavor::Antigravity, &said(None)), "agy says nothing and takes them");
+        assert!(!acp_takes_http_servers(AcpFlavor::Antigravity, &said(Some(false))));
+        assert!(acp_takes_http_servers(AcpFlavor::Hermes, &said(Some(false))), "Hermes takes them whatever it says");
+        assert!(is_hermes_chatgpt_model("native:hermes:model:openai-codex/gpt-5.5"));
+        assert!(is_hermes_chatgpt_model("openai-codex/gpt-5.5"));
+        assert!(!is_hermes_chatgpt_model("native:hermes:model:anthropic/claude"));
+    }
 
     #[test]
     fn acp_permission_responses_never_choose_allow_always() {
