@@ -1830,7 +1830,8 @@ impl MuseAdapter {
     /// taking it says so: after a refusal, no answer or one that cannot be read, the host knows no mode and the next send asks.
     ///
     /// The mode is saved as pending before Muse is asked, as Node saves it, so one whose answer is lost is still pending there. A
-    /// refusal puts back what was. One that cannot be saved is not asked for, and answers no rejection.
+    /// refusal puts back what was, and so does a host that went before it was asked. One that cannot be saved is not asked for, and
+    /// answers no rejection.
     async fn set_mode(&self, proc: &MspProcess, thread_id: &str, session_id: &str, runtime_mode: &str) -> Result<(), Option<MspRejection>> {
         let (mode, recorded) = (muse_approval_mode(Some(runtime_mode)), muse_node_runtime_mode(runtime_mode));
         let confirmed = *proc.mode.lock().unwrap() == HostMode::Confirmed(mode);
@@ -1839,9 +1840,12 @@ impl MuseAdapter {
             self.shared.save_change(thread_id, |record| before = record.want_mode(Some(json!(recorded)), Some(json!(false)))).map_err(|_| None)?;
             let params = json!({ "commandId": muse_command_id(), "sessionId": session_id, "mode": mode });
             *proc.mode.lock().unwrap() = HostMode::Asked(mode);
-            let set = proc.request("session/setApprovalMode", params, self.config.request_timeout_ms).await;
+            let (asked, set) = match proc.send("session/setApprovalMode", params) {
+                Ok(sent) => (true, proc.reply(sent, self.config.request_timeout_ms).await),
+                Err(rejection) => (false, Err(rejection)),
+            };
             let answer = set.inspect_err(|rejection| {
-                if rejection.refused {
+                if rejection.refused || !asked {
                     let [pending, confirmed] = before;
                     self.shared.took(thread_id, session_id, |record| drop(record.want_mode(pending, confirmed)));
                 }
@@ -4432,11 +4436,11 @@ mod tests {
     }
 
     /// A mode a send asks for by itself is pending in the thread's record until Muse answers, as a chosen one is, so Node holds the
-    /// thread after a rollback where the answer was lost. Muse taking it ends that, a refusal puts back what was there, and one that
-    /// cannot be saved is not asked for.
+    /// thread after a rollback where the answer was lost. Muse taking it ends that, a refusal puts back what was there, and so does a
+    /// host that went before it was asked. One that cannot be saved is not asked for.
     #[tokio::test]
     async fn a_mode_a_send_asks_for_is_pending_until_muse_answers() {
-        for outcome in ["taken", "lost", "refused", "unsaved"] {
+        for outcome in ["taken", "lost", "refused", "unsent", "unsaved"] {
             let (dir, adapter) = fake(json!({}));
             adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
             adapter.disconnect().await.unwrap();
@@ -4454,7 +4458,13 @@ mod tests {
             if outcome == "unsaved" {
                 saves_fail(dir.path());
             }
-            let sent = adapter.send_message(SendMessageRequest { runtime_mode: Some("full-access".into()), ..send("t", "m-2", dir.path()) }).await;
+            let sent = if outcome == "unsent" {
+                let host = adapter.ensure_thread_process("t").await.unwrap();
+                host.shutdown().await;
+                adapter.set_mode(&host, "t", &session, "full-access").await.map_err(|rejection| rejection.map_or("unsaved", |_| MUSE_MODE_NOT_SET).to_string())
+            } else {
+                adapter.send_message(SendMessageRequest { runtime_mode: Some("full-access".into()), ..send("t", "m-2", dir.path()) }).await.map(|_| ())
+            };
             let words = match outcome {
                 "taken" => None,
                 "unsaved" => Some(MUSE_SEND_MODE_UNSAVED),
@@ -4473,7 +4483,7 @@ mod tests {
                 _ => before,
             };
             assert_eq!(kept, expected, "{outcome}");
-            assert_eq!(frames(dir.path(), "session/setApprovalMode").len(), usize::from(outcome != "unsaved"), "{outcome}");
+            assert_eq!(frames(dir.path(), "session/setApprovalMode").len(), usize::from(!outcome.starts_with("uns")), "{outcome}");
             let _ = adapter.disconnect().await;
         }
     }
