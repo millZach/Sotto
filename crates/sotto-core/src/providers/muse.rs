@@ -1234,16 +1234,6 @@ impl MspProcess {
         Ok(opened)
     }
 
-    /// Shows what Muse still asks once its session is resumed, as Node's open shows it, or answers what a send says when it cannot be read.
-    async fn show_open_requests(&self, thread_id: &str, session_id: &str, resumed: &Value, timeout_ms: u64) -> Result<(), &'static str> {
-        match self.reread_requests(thread_id, session_id, timeout_ms).await {
-            Ok(()) => Ok(()),
-            // A Muse with no such list is asking nothing when its resume named nothing it asks.
-            Err(rejection) if rejection.is(METHOD_NOT_FOUND) => if resumed.get("pendingRequests").is_some_and(|asked| *asked != json!([])) { Err(MUSE_REQUESTS_UNLISTED) } else { Ok(()) },
-            Err(_) => Err(MUSE_REQUESTS_UNREAD),
-        }
-    }
-
     /// Reads what Muse still asks in a thread, as Node's `resync` does: a card for an approval or a question it no longer holds
     /// goes, and the stage it holds of each other approval, and each other question, is shown. All are this thread's, whatever
     /// session one names, as in Node. What its stream said of one since the read began is newer, and stands.
@@ -1931,6 +1921,7 @@ impl MuseAdapter {
                         "excludeItems": true,
                     });
                     tools.carry_in(&mut params);
+                    let before = RequestsRead::begin(&self.shared, &req.thread_id);
                     // A refused resume fails the send with Muse's own words, as Node's open throws, rather than a turn
                     // that cannot start. Only one that went through built the runtime, so the next send asks again.
                     let resumed = proc.open_session(&req.thread_id, "session/resume", params, self.config.request_timeout_ms).await.map_err(|rejection| rejection.said(MUSE_NOT_OPENED))?;
@@ -1938,8 +1929,18 @@ impl MuseAdapter {
                         proc.tools.resumed_with_tools.store(true, Ordering::SeqCst);
                     }
                     proc.tools.built.store(true, Ordering::SeqCst);
+                    let unread = match proc.reread_requests(&req.thread_id, &rec.muse_session_id, self.config.request_timeout_ms).await {
+                        Ok(()) => None,
+                        Err(rejection) if !rejection.is(METHOD_NOT_FOUND) => Some(MUSE_REQUESTS_UNREAD),
+                        Err(_) if resumed.get("pendingRequests").is_some_and(|asked| *asked != json!([])) => Some(MUSE_REQUESTS_UNLISTED),
+                        // A Muse with no such list is asking nothing when its resume named nothing it asks, but for what it has asked since.
+                        Err(_) => {
+                            self.shared.end_requests(|requests, up| up.thread_id == req.thread_id && requests.unchanged(&up.thread_id, &up.ask.key(), before.since));
+                            None
+                        }
+                    };
                     // A host that cannot say what Muse still asks is stopped, so the next send asks.
-                    if let Err(words) = proc.show_open_requests(&req.thread_id, &rec.muse_session_id, &resumed, self.config.request_timeout_ms).await {
+                    if let Some(words) = unread {
                         proc.shutdown().await;
                         // What it had Muse ask meanwhile goes with it, since a card with no host to answer it would keep the
                         // next send from opening the session.
@@ -3494,8 +3495,9 @@ mod tests {
         let _ = adapter.disconnect().await;
     }
 
-    /// A Muse that has no list of its open requests takes a send that opens the session when its resume names none, and the
-    /// send is refused in plain words when it names one, until it can be listed.
+    /// A Muse that has no list of its open requests takes a send that opens the session when its resume names none. A card up from
+    /// before the resume is then over, and one Muse asks for as it resumes is not. The send is refused in plain words when the resume
+    /// names one, until it can be listed.
     #[tokio::test]
     async fn a_muse_with_no_list_of_its_requests_goes_by_its_resume() {
         // One with a kind of its own beside the code says the same.
@@ -3518,6 +3520,25 @@ mod tests {
         script(dir.path(), json!({}));
         assert_eq!(adapter.send_message(send("t", "m-5", dir.path())).await.unwrap_err(), MUSE_REQUESTS_OPEN);
         assert_eq!(sent(), before);
+        let session = adapter.shared.session_of("t").unwrap();
+        let mut asked = unknown_approval(&adapter, 0);
+        asked.as_object_mut().unwrap().extend(json!({ "turnId": "turn-9", "toolCallId": "c", "itemId": "i", "availableChoices": [{ "choiceId": "yes", "decision": "approved", "label": "Yes", "scope": "once" }] }).as_object().unwrap().clone());
+        let asks = json!({ "jsonrpc": "2.0", "method": "approval/requested", "params": asked });
+        let resumed = json!({ "session": { "sessionId": session }, "history": { "mode": "none" }, "pendingRequests": [] });
+        for since in [false, true] {
+            adapter.disconnect().await.unwrap();
+            let answer = format!(r#"{}{{ "jsonrpc": "2.0", "id": $id, "result": {resumed} }}"#, if since { format!("{asks}\n") } else { String::new() });
+            script(dir.path(), json!({ "answers": { "approval/listPending": unsupported, "session/resume": answer } }));
+            adapter.ensure_thread_process("t").await.unwrap();
+            if !since {
+                ask(&adapter, &asked).await;
+                let others = PendingMuseRequest { thread_id: "other".into(), ask: MuseAsk::Approval(asked.clone()), answer: CardAnswer::Open };
+                adapter.shared.requests.lock().unwrap().cards.insert("others".into(), others);
+            }
+            assert_eq!(adapter.send_message(send("t", "m-2", dir.path())).await.err().as_deref(), since.then_some(MUSE_REQUESTS_OPEN), "asked since: {since}");
+            let up = adapter.shared.requests.lock().unwrap().cards.clone();
+            assert!(up.contains_key("others") && up.len() == if since { 2 } else { 1 }, "asked since: {since}");
+        }
         let _ = adapter.disconnect().await;
     }
 
