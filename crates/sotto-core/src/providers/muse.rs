@@ -2500,8 +2500,27 @@ fn muse_question_key(user_input_id: &Value) -> String {
 }
 
 /// An approval as the thread's card for its current stage.
+/// What an approval asks, by its subject's kind: Node's words for a file and for a host, and otherwise what the subject names. A card
+/// that left the file or the host out would have the user allow what it does not show.
+fn muse_approval_text(approval: &Value) -> String {
+    let subject = &approval["subject"];
+    let said = |field: &str| subject[field].as_str().filter(|said| !said.is_empty());
+    match (subject["kind"].as_str(), said("path"), said("host")) {
+        (Some("fileAccess"), Some(path), _) => {
+            let access = match said("access") {
+                Some("read") => "Read",
+                Some("write") => "Write to",
+                _ => "Use",
+            };
+            format!("{access} {path}")
+        }
+        (Some("network"), _, Some(host)) => format!("Connect to {host}{}", whole(&subject["port"]).map_or(String::new(), |port| format!(":{port}"))),
+        _ => ["command", "toolName", "target", "path", "host"].into_iter().find_map(said).map_or_else(|| format!("Use {}", approval["toolName"].as_str().unwrap_or("Muse")), str::to_string),
+    }
+}
+
 fn muse_approval_card(card_id: &str, approval: &Value) -> Value {
-    let text = approval.get("subject").and_then(|s| s.get("command").or_else(|| s.get("toolName"))).and_then(Value::as_str).unwrap_or("Approve Muse action?");
+    let text = muse_approval_text(approval);
     json!({
         "id": card_id,
         "kind": "permission",
@@ -3831,6 +3850,26 @@ mod tests {
         record.set_answered("r-2", false);
         assert_eq!(record.extra.remove("answeredRequestIds"), Some(json!(["r-1"])));
         assert!(record.answered("r-1") && !record.answered("r-2"));
+    }
+
+    /// A card names what the approval is for, whatever kind MSP says it is, and never only that something is asked.
+    #[test]
+    fn a_card_says_what_is_asked() {
+        for (subject, text) in [
+            (json!({ "kind": "shell", "command": "make deploy" }), "make deploy"),
+            (json!({ "kind": "tool", "toolName": "mcp__server__tool" }), "mcp__server__tool"),
+            (json!({ "kind": "fileAccess", "access": "write", "path": "/etc/hosts", "toolName": "edit" }), "Write to /etc/hosts"),
+            (json!({ "kind": "fileAccess", "access": "read", "path": "/etc/hosts" }), "Read /etc/hosts"),
+            (json!({ "kind": "fileAccess", "path": "/etc/hosts" }), "Use /etc/hosts"),
+            (json!({ "kind": "network", "host": "example.com", "port": 443 }), "Connect to example.com:443"),
+            (json!({ "kind": "network", "host": "example.com" }), "Connect to example.com"),
+            (json!({ "kind": "unixSocket", "path": "/run/a.sock" }), "/run/a.sock"),
+            (json!({ "kind": "process", "target": "make" }), "make"),
+            (json!({ "kind": "newer" }), "Use bash"),
+        ] {
+            let card = muse_approval_card("c-1", &json!({ "toolName": "bash", "subject": subject }));
+            assert_eq!((card["text"].as_str(), card["context"]["summary"].as_str()), (Some(text), Some(text)), "{subject}");
+        }
     }
 
     /// An ask for an earlier stage never takes the place of a later one's card.
