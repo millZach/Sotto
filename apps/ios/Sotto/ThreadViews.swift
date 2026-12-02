@@ -1926,7 +1926,7 @@ private struct MarkdownTableView: View {
     @ScaledMetric(relativeTo: .footnote) private var shortColumn: CGFloat = 120
     @Environment(\.duoLayout) private var duo
     @Environment(\.dynamicTypeSize) private var typeSize
-    /// How wide the cards stand, so a folded card can tell which of its values fit on one line (`shortFields`).
+    /// How wide the cards stand, so a folded table can tell which of its columns fit on one line (`quietColumns`).
     @State private var cardsWidth: CGFloat = 0
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Radius.md, style: .continuous)
@@ -2023,12 +2023,12 @@ private struct MarkdownTableView: View {
                 .padding(.vertical, Space.dense(Space.s3, density))
                 .frame(maxWidth: .infinity, alignment: .leading)
         } else {
-            // Folded, once any row has a short field the table's cards take the shorter form (`shortCard`).
-            let short = duo.isFolded && table.rows.contains { !shortFields($0).isEmpty }
+            // Folded, once any column fits on the quiet line the table's cards take the shorter form (`quietCard`).
+            let quiet = duo.isFolded ? quietColumns : []
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(Array(table.rows.enumerated()), id: \.offset) { index, row in
                     if index > 0 { Rectangle().fill(Palette.hairline).frame(height: 1) }
-                    if short { shortCard(row) } else { card(row) }
+                    if quiet.isEmpty { card(row) } else { quietCard(row, quiet: quiet) }
                 }
             }
             .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { cardsWidth = $0 }
@@ -2090,23 +2090,23 @@ private struct MarkdownTableView: View {
         .accessibilityElement(children: .combine)
     }
 
-    /// Folded, a card whose label and value lines made a tall form of every record: its title as before, then its short
-    /// fields on one quiet line joined with " · ", in the table's own words, and each other field under its own small
-    /// label at the card's full width (Zach's round 8 pick A, November 10, 2026). VoiceOver still hears each short field's
-    /// label with its value.
-    private func shortCard(_ row: [MarkdownInline]) -> some View {
-        let short = shortFields(row)
-        let rest = row.indices.dropFirst().filter { !short.contains($0) && !row[$0].source.isEmpty }
+    /// Folded, a card whose label and value lines made a tall form of every record: its title as before, then its quiet
+    /// columns' fields on one quiet line joined with " · ", each after its column's name, and each other field under its own small
+    /// label at the card's full width (Zach's round 8 pick A, November 10, 2026, with every field named, his pick A on
+    /// December 1, 2026). VoiceOver hears each quiet field's label with its value.
+    private func quietCard(_ row: [MarkdownInline], quiet: [Int]) -> some View {
+        let fields = quiet.filter { !row[$0].source.isEmpty }
+        let rest = row.indices.dropFirst().filter { !fields.contains($0) && !row[$0].source.isEmpty }
         return VStack(alignment: .leading, spacing: Space.s2) {
             VStack(alignment: .leading, spacing: 2) {
                 cardTitle(row)
-                if !short.isEmpty {
-                    Text(joined(short, of: row))
+                if !fields.isEmpty {
+                    Text(joined(fields, of: row))
                         .font(.sotto(.small).monospacedDigit())
                         .foregroundStyle(Palette.muted)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
-                        .accessibilityLabel(short.map { "\(table.header[$0].text), \(row[$0].text)" }.joined(separator: ", "))
+                        .accessibilityLabel(fields.map { spoken(column: $0, of: row) }.joined(separator: ", "))
                 }
             }
             ForEach(rest, id: \.self) { column in
@@ -2127,34 +2127,47 @@ private struct MarkdownTableView: View {
         .accessibilityElement(children: .combine)
     }
 
-    /// The columns between a row's first and last whose values fit on one line of the card, empty ones left out.
-    private func shortFields(_ row: [MarkdownInline]) -> [Int] {
-        guard row.count > 2, cardsWidth > 0 else { return [] }
+    /// The columns on a folded card's quiet line at the cards' width (`DuoWords.quietColumns`). The name and the value are
+    /// measured in the faces `joined` draws them in, bold and code included, so a value judged to fit doesn't wrap.
+    private var quietColumns: [Int] {
+        guard cardsWidth > 0 else { return [] }
         let traits = UITraitCollection(preferredContentSizeCategory: FilledLines.category(typeSize))
-        let font = UIFont.figtree(TextScale.small.size, .footnote, .regular, traits: traits)
+        let nameFont = UIFont.figtree(TextScale.small.size, .footnote, .semibold, traits: traits)
         let room = cardsWidth - Space.s4 * 2
-        return (1..<(row.count - 1)).filter { column in
-            let words = row[column].text
-            guard !words.isEmpty, !words.contains("\n") else { return false }
-            return ceil((words as NSString).size(withAttributes: [.font: font]).width) <= room
+        return DuoWords.quietColumns(header: table.header.map(\.text), rows: table.rows.map { $0.map(\.text) }) { column, row in
+            let name = table.header[column].text
+            let named = name.isEmpty ? 0 : ("\(name): " as NSString).size(withAttributes: [.font: nameFont]).width
+            let value = InlineStyle.attributed(table.rows[row][column], ink: .ink, theme: theme, traits: traits,
+                                               scale: TextScale.small.size / TextScale.body.size, textStyle: .footnote).size().width
+            return ceil(named + value) <= room
         }
     }
 
-    /// A row's cells on one line, each with its inline Markdown, joined with " · ". A value that can't say what it is on
-    /// its own, a bare yes or no, a number or a mark, keeps its column's name before it ("Fixed: No"), where the pick's
-    /// "Not fixed" named itself.
+    /// A row's cells on one line, each after its column's name in a heavier weight ("Nov 25 Baseline: 53 of 67 missing"),
+    /// joined with " · ". A column with no name shows its value alone.
     private func joined(_ columns: [Int], of row: [MarkdownInline]) -> AttributedString {
         var line = AttributedString()
         for (index, column) in columns.enumerated() {
             if index > 0 { line.append(AttributedString(" · ")) }
             let header = table.header[column]
-            if !header.source.isEmpty, !DuoWords.namesItself(row[column].text) {
-                line.append(InlineStyle.render(header, theme: theme))
-                line.append(AttributedString(": "))
+            if !header.source.isEmpty {
+                var name = InlineStyle.render(header, theme: theme)
+                name.append(AttributedString(": "))
+                // Code and key chords keep their own face; the rest of the name takes the semibold one.
+                var semibold = AttributeContainer()
+                semibold[AttributeScopes.SwiftUIAttributes.FontAttribute.self] = Font.sotto(.small, .semibold).monospacedDigit()
+                name.mergeAttributes(semibold, mergePolicy: .keepCurrent)
+                line.append(name)
             }
             line.append(InlineStyle.render(row[column], theme: theme))
         }
         return line
+    }
+
+    /// What VoiceOver says for one field: its column's name, then its value, or the value alone when the column has none.
+    private func spoken(column: Int, of row: [MarkdownInline]) -> String {
+        let name = table.header[column].text
+        return name.isEmpty ? row[column].text : "\(name), \(row[column].text)"
     }
 
     /// A card's value; a centred column reads as leading, since a card has no column to centre it in.
@@ -2465,13 +2478,13 @@ private enum InlineStyle {
         return out
     }
     /// The words as `render` draws them at the body step, for a text view: Figtree in the ink given, code on the code
-    /// surface, a key chord on the raised one, scaled to the text size in `traits`.
+    /// surface, a key chord on the raised one, scaled to the text size in `traits` as `textStyle` scales.
     static func attributed(_ inline: MarkdownInline, ink: ThemeRoleName, theme: ThemeSwatch, traits: UITraitCollection,
-                           scale: CGFloat = 1) -> NSAttributedString {
+                           scale: CGFloat = 1, textStyle: UIFont.TextStyle = .body) -> NSAttributedString {
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = 3
-        let regular = UIFont.figtree(TextScale.body.size * scale, .body, traits: traits)
-        let bold = UIFont.figtree(TextScale.body.size * scale, .body, .bold, traits: traits)
+        let regular = UIFont.figtree(TextScale.body.size * scale, textStyle, traits: traits)
+        let bold = UIFont.figtree(TextScale.body.size * scale, textStyle, .bold, traits: traits)
         let parsed = inline.cachedAttributed()
         let out = NSMutableAttributedString()
         for run in parsed.runs {

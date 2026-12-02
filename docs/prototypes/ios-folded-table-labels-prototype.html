@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>PROTOTYPE: folded table cards keep their column names</title>
+<!--
+  THROWAWAY PROTOTYPE. Not product code.
+  Question: on the folded iPhone Duo, a table card's quiet line ("53 of 67 missing · 0 missing") dropped its columns'
+  names because each value had words in it. How should a folded card name its middle columns?
+  Switch variants with the bar at the bottom or ?v=now|A|B|C. Cards are drawn at the folded Duo's width; the app's own
+  measurements (15 pt values, 13 pt labels, 16 pt card padding) are used. "VoiceOver reads" under each card is what a
+  swipe onto it says.
+-->
+<style>
+@font-face { font-family: 'Figtree'; font-weight: 300 900; font-display: swap; src: url('ios-duo-climb/figtree-latin.woff2') format('woff2'); }
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body { font: 15px/1.3 'Figtree', -apple-system, system-ui, sans-serif; background: #000; color: #eee; padding-bottom: 120px; }
+.dark { --ground:#040507; --card:#111316; --ink:#f3f4f5; --muted:#a0a5ae; --hair:rgba(255,255,255,.1); --accent:#47b8a9; }
+.light { --ground:#f9f8f5; --card:#f2f0ec; --ink:#1c1a17; --muted:#68625b; --hair:rgba(0,0,0,.1); --accent:#007d74; }
+#phones { display: flex; flex-wrap: wrap; gap: 24px; padding: 20px; justify-content: center; }
+.phone { width: 360px; background: var(--ground); color: var(--ink); border-radius: 28px; padding: 18px 16px 24px; border: 1px solid #2c2e33; }
+.phone h2 { font-size: 13px; font-weight: 600; color: var(--muted); margin: 0 0 10px; }
+.bubble { font-size: 17px; line-height: 1.32; margin: 0 0 12px; }
+.tbl { border: 1px solid var(--hair); border-radius: 14px; background: color-mix(in srgb, var(--card) 45%, var(--ground)); overflow: hidden; margin-bottom: 8px; }
+.cd { padding: 11px 16px 12px; }
+.cd + .cd { border-top: 1px solid var(--hair); }
+.k { font-size: 13px; color: var(--muted); font-weight: 600; line-height: 17px; }
+.t { font-size: 17px; font-weight: 600; line-height: 21px; margin: 3px 0 0; }
+.q { font-size: 15px; color: var(--muted); line-height: 19px; margin-top: 2px; font-variant-numeric: tabular-nums; }
+.q b { font-weight: 700; }
+.q .lb { font-weight: 600; }
+.f { margin-top: 8px; }
+.x { font-size: 15px; line-height: 19px; margin-top: 1px; font-variant-numeric: tabular-nums; }
+.grid { display: grid; grid-template-columns: minmax(0, 140px) 1fr; column-gap: 12px; row-gap: 4px; font-size: 15px; line-height: 19px; margin-top: 8px; }
+.grid .gl { color: var(--muted); }
+.vo { font-size: 12px; color: #8a8f97; margin: 2px 2px 14px; line-height: 1.35; }
+.vo i { color: #c8cbd0; font-style: normal; }
+#bar { position: fixed; left: 0; right: 0; bottom: 0; background: #17181b; border-top: 1px solid #2c2e33; padding: 10px 12px 14px; }
+#bar .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; justify-content: center; }
+.seg { display: inline-flex; background: #26282c; border-radius: 9px; padding: 2px; }
+.seg button { border: 0; background: none; padding: 6px 11px; border-radius: 7px; font: 600 14px 'Figtree', system-ui; color: #b5b8be; }
+.seg button.on { background: #47b8a9; color: #04201c; }
+.seg button.rec::after { content: ' ★'; font-size: 11px; }
+#caption { font-size: 13px; color: #c8cbd0; margin-top: 8px; text-align: center; max-width: 760px; margin-left: auto; margin-right: auto; line-height: 1.35; }
+#caption b { color: #fff; }
+</style>
+</head>
+<body>
+<div id="phones"></div>
+<div id="bar">
+  <div class="row">
+    <div class="seg" id="vseg"></div>
+    <div class="seg" id="tseg"></div>
+  </div>
+  <div id="caption"></div>
+</div>
+<script>
+const VARIANTS = {
+  now: 'Now: a middle value with words in it loses its column\'s name on the quiet line, so "53 of 67 missing · 0 missing" says nothing about which is which.',
+  A: '<b>A ★</b> Keep the quiet line (your round 8 pick) and name every field on it: "Nov 25 Baseline: 53 of 67 missing". A column whose named values don\'t all fit on one line takes the full-width form, its small name over its value, the same in every card of the table.',
+  B: '<b>B</b> No joined line: each middle field is its own quiet line, "Name: value", one under the other. Every card has the same shape; a long name wraps with its value.',
+  C: '<b>C</b> Folded cards go back to the label and value rows every other iPhone shows, the name in a column on the left. The round 8 pick is undone for every table.',
+};
+const TABLES = [
+  { title: 'The table Watcher sent', words: 'Where the Rust host stands:',
+    header: ['Surface', 'Nov 25 Baseline', 'Remaining (once PR #2960 lands)', 'Progress'],
+    rows: [
+      ['**Remote commands**', '53 of 67 missing', '**0 missing**', '**100%**'],
+      ['**Unrecorded-client hello features**', '41 missing', '**5 missing**', '**88%**'],
+      ['**Remote operations**', '39 missing (+ 2 unseen)', '**12 missing (+ 2 unseen)**', '**69%**'],
+      ['**Desktop hello features**', '66 missing (+ 3 unseen)', '**22 missing (+ 3 unseen)**', '**67%**'],
+    ] },
+  { title: 'Round 8\'s findings table', words: 'Two findings are left:',
+    header: ['Finding', 'Where', 'Fixed', 'What to do next'],
+    rows: [
+      ['Drawer toggle', 'Terminal mode', 'No', 'Move the toggle on screen before the drawer opens'],
+      ['Tooltips', 'Every pane', 'No', 'Name the chord only while the shortcut is on'],
+    ] },
+  { title: 'Three columns, short', words: 'Timings:',
+    header: ['Step', 'Before', 'After'],
+    rows: [['Open the thread', '1.2 s', '0.3 s'], ['First reply', '2.4 s', '0.9 s']] },
+];
+const md = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/`(.+?)`/g, '<code>$1</code>');
+const plain = s => s.replace(/\*\*|`/g, '');
+const ctx = document.createElement('canvas').getContext('2d');
+const width = (s, weight = 400) => { ctx.font = `${weight} 15px Figtree, system-ui`; return ctx.measureText(plain(s)).width; };
+const ROOM = 360 - 32 - 2 - 32; // phone padding, table border, card padding
+const bare = new Set(['yes', 'no', 'y', 'n', 'true', 'false', 'on', 'off', 'n/a', 'na', 'none']);
+const namesItself = v => /\p{L}/u.test(plain(v)) && !bare.has(plain(v).trim().toLowerCase());
+const state = { v: new URLSearchParams(location.search).get('v') || 'A', theme: 'dark' };
+
+function fullField(h, v) { return `<div class="f">${h ? `<div class="k">${md(h)}</div>` : ''}<div class="x">${md(v)}</div></div>`; }
+
+function card(t, row) {
+  const h = t.header, mids = row.map((_, i) => i).slice(1, -1), last = row.length - 1;
+  let body = '', vo = [`${plain(h[0])}, ${plain(row[0])}`];
+  const title = `<div class="k">${md(h[0])}</div><div class="t">${md(row[0])}</div>`;
+  if (state.v === 'C') {
+    body = `<div class="grid">${row.slice(1).map((v, i) => `<div class="gl">${md(h[i + 1])}</div><div>${md(v)}</div>`).join('')}</div>`;
+    row.slice(1).forEach((v, i) => vo.push(`${plain(h[i + 1])}, ${plain(v)}`));
+    return { html: title + body, vo };
+  }
+  if (state.v === 'B') {
+    body = mids.filter(c => plain(row[c])).map(c => `<div class="q"><span class="lb">${md(h[c])}:</span> ${md(row[c])}</div>`).join('');
+    mids.forEach(c => vo.push(`${plain(h[c])}, ${plain(row[c])}`));
+    body += plain(row[last]) ? fullField(h[last], row[last]) : '';
+    vo.push(`${plain(h[last])}, ${plain(row[last])}`);
+    return { html: title + body, vo };
+  }
+  // now and A: short fields on one quiet line, others at full width.
+  let short;
+  if (state.v === 'now') {
+    short = mids.filter(c => plain(row[c]) && width(row[c]) <= ROOM);
+  } else {
+    // A column is short when every row's "Name: value" fits on one line, so every card of the table has one shape.
+    short = mids.filter(c => t.rows.every(r => !plain(r[c]) || width(`${h[c]}: ${r[c]}`, 600) <= ROOM)).filter(c => plain(row[c]));
+  }
+  const line = short.map(c => {
+    const named = state.v === 'A' || !namesItself(row[c]);
+    return (named && plain(h[c]) ? `<span class="lb">${md(h[c])}:</span> ` : '') + md(row[c]);
+  }).join(' · ');
+  if (line) body += `<div class="q">${line}</div>`;
+  short.forEach(c => vo.push(`${plain(h[c])}, ${plain(row[c])}`));
+  row.forEach((v, c) => { if (c > 0 && !short.includes(c) && plain(v)) { body += fullField(h[c], v); vo.push(`${plain(h[c])}, ${plain(v)}`); } });
+  return { html: title + body, vo };
+}
+
+function render() {
+  document.body.className = state.theme;
+  document.getElementById('phones').innerHTML = TABLES.map(t => `<div class="phone"><h2>${t.title} · folded</h2><p class="bubble">${t.words}</p><div class="tbl">${t.rows.map(r => { const c = card(t, r); return `<div class="cd">${c.html}</div>`; }).join('')}</div>${t.rows.slice(0, 1).map(r => `<div class="vo">VoiceOver reads the first card: <i>${card(t, r).vo.join(', ')}</i></div>`).join('')}</div>`).join('');
+  document.getElementById('vseg').innerHTML = ['now', 'A', 'B', 'C'].map(v => `<button class="${v === state.v ? 'on' : ''} ${v === 'A' ? 'rec' : ''}" data-v="${v}">${v === 'now' ? 'Now' : v}</button>`).join('');
+  document.getElementById('tseg').innerHTML = ['dark', 'light'].map(m => `<button class="${m === state.theme ? 'on' : ''}" data-t="${m}">${m === 'dark' ? 'Dark' : 'Light'}</button>`).join('');
+  document.getElementById('caption').innerHTML = VARIANTS[state.v];
+  history.replaceState(null, '', `?v=${state.v}`);
+}
+document.getElementById('bar').addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return;
+  if (b.dataset.v) state.v = b.dataset.v; if (b.dataset.t) state.theme = b.dataset.t; render();
+});
+document.fonts.ready.then(render); render();
+</script>
+</body>
+</html>
