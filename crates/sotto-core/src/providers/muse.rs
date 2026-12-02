@@ -1116,7 +1116,6 @@ impl MuseHost {
     fn over(&self) -> bool {
         self.lost.load(Ordering::SeqCst) || self.gone.load(Ordering::SeqCst)
     }
-
 }
 
 impl MspProcess {
@@ -1126,10 +1125,8 @@ impl MspProcess {
     async fn reread_approvals(&self, thread_id: &str, session_id: &str, timeout_ms: u64) -> Result<(), MspRejection> {
         let read = ApprovalRead::begin(&self.shared, thread_id);
         let listed = self.request("approval/listPending", json!({ "sessionId": session_id }), timeout_ms).await?;
-        // One with no list of approvals, or an approval that names no ID, says nothing of the cards that are up.
-        let unlisted = || MspRejection::plain("Muse did not list its open requests.");
-        let approvals = listed["approvals"].as_array().ok_or_else(unlisted)?;
-        let held: HashSet<&str> = approvals.iter().map(|approval| approval["approvalId"].as_str().filter(|id| !id.is_empty())).collect::<Option<_>>().ok_or_else(unlisted)?;
+        let approvals = listed_approvals(&listed).ok_or_else(|| MspRejection::plain("Muse did not list its open requests."))?;
+        let held: HashSet<&str> = approvals.iter().filter_map(|approval| approval["approvalId"].as_str()).collect();
         if self.over() {
             return Err(MspRejection::plain("Muse stopped before its open requests could be shown."));
         }
@@ -1139,6 +1136,38 @@ impl MspProcess {
         }
         Ok(())
     }
+}
+
+/// The approvals a list of Muse's open requests holds, as Node's `listPendingSchema` reads them: none when it leaves them
+/// out, and nothing at all, which is a failed read, when the reply or any approval in it does not read as one.
+fn listed_approvals(listed: &Value) -> Option<&[Value]> {
+    let approvals = match listed.as_object()?.get("approvals") {
+        Some(approvals) => approvals.as_array()?.as_slice(),
+        None => &[],
+    };
+    approvals.iter().all(reads_as_approval).then_some(approvals)
+}
+
+/// Whether an approval reads as one by Node's `museApprovalSchema`: what it requires is there, and what it lets Muse leave
+/// out is of its own kind when Muse sends it. A null is not a field left out.
+fn reads_as_approval(approval: &Value) -> bool {
+    let named = |of: &Value, fields: &[&str]| fields.iter().all(|field| of[*field].as_str().is_some_and(|text| !text.is_empty()));
+    let or_absent = |of: &Value, fields: &[&str], kind: fn(&Value) -> bool| fields.iter().all(|field| of.get(*field).is_none_or(kind));
+    let choice = |choice: &Value| {
+        named(choice, &["choiceId", "decision", "label", "scope"])
+            && or_absent(choice, &["acceptsFeedback"], Value::is_boolean)
+            && or_absent(choice, &["rulePreview"], Value::is_string)
+    };
+    let (subject, requirement) = (&approval["subject"], &approval["currentRequirementId"]);
+    named(approval, &["approvalId", "sessionId", "turnId", "toolName", "toolCallId", "itemId"])
+        && or_absent(approval, &["rawArgs"], Value::is_string)
+        && named(subject, &["kind"])
+        && or_absent(subject, &["command", "path", "access", "host", "toolName", "target"], Value::is_string)
+        && or_absent(subject, &["port"], Value::is_number)
+        && approval["availableChoices"].as_array().is_some_and(|choices| !choices.is_empty() && choices.iter().all(choice))
+        && named(requirement, &["approvalId"])
+        && requirement["sourceIndex"].is_i64()
+        && approval.get("subagentOrigin").is_none_or(|origin| named(origin, &["childRunId", "childSessionId", "subagentId"]))
 }
 
 /// Node's `museCommandId`: a UUIDv7, which every MSP command carries as its idempotency handle. Muse refuses any other.
@@ -2858,8 +2887,9 @@ mod tests {
         let _ = adapter.disconnect().await;
     }
 
-    /// A list with no approvals in it, or one that cannot be read, is a failed read and never an empty list: no card goes, and
-    /// neither a press on a card that may have an answer nor a send that opens the session goes on.
+    /// A list that cannot be read, or that holds an approval that cannot, is a failed read and never an empty list: no card
+    /// goes, and neither a press on a card that may have an answer nor a send that opens the session goes on. One that leaves
+    /// its approvals out holds none, as Node reads it.
     #[tokio::test]
     async fn a_list_that_cannot_be_read_takes_no_card_down() {
         let (dir, adapter) = fake(json!({}));
@@ -2869,7 +2899,47 @@ mod tests {
         act(dir.path(), &adapter, "t", json!({ "type": "permission", "text": "make deploy" })).await;
         let card = next_card(&mut events).await.unwrap();
         adapter.shared.set_answer(card["id"].as_str().unwrap(), ApprovalAnswer::Unknown);
-        let lists = [json!({}), json!({ "approvals": null }), json!({ "approvals": {} }), json!({ "approvals": [{}] }), json!(null)];
+        let stored: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("native-sessions.json")).unwrap()).unwrap();
+        let session = adapter.shared.records.lock().unwrap()["t"].muse_session_id.clone();
+        let held = &stored["sessions"][&session]["pendingApprovals"][0];
+        assert!(listed_approvals(&json!({ "approvals": [held] })).is_some_and(|approvals| approvals.len() == 1));
+        let part = |pointer: &str, value: Value| {
+            let mut approval = held.clone();
+            let (of, field) = pointer.rsplit_once('/').unwrap();
+            approval.pointer_mut(of).unwrap()[field] = value;
+            json!({ "approvals": [approval] })
+        };
+        let mut unnamed = held.clone();
+        unnamed.as_object_mut().unwrap().remove("approvalId");
+        let lists = [
+            json!(null),
+            json!("approvals"),
+            json!([]),
+            json!({ "approvals": null }),
+            json!({ "approvals": {} }),
+            json!({ "approvals": [held, {}] }),
+            json!({ "approvals": [unnamed] }),
+            part("/turnId", json!("")),
+        ];
+        for (pointer, value) in [
+            ("/sessionId", json!(null)),
+            ("/toolName", json!("")),
+            ("/toolCallId", json!(7)),
+            ("/itemId", json!("")),
+            ("/rawArgs", json!(null)),
+            ("/subject", json!({})),
+            ("/subject/command", json!(null)),
+            ("/subject/port", json!("443")),
+            ("/availableChoices", json!([])),
+            ("/availableChoices/0/scope", json!("")),
+            ("/availableChoices/0/acceptsFeedback", json!("yes")),
+            ("/availableChoices/0/rulePreview", json!(null)),
+            ("/currentRequirementId/approvalId", json!("")),
+            ("/currentRequirementId/sourceIndex", json!("0")),
+            ("/subagentOrigin", json!({ "childRunId": "r", "childSessionId": "s" })),
+        ] {
+            assert_eq!(listed_approvals(&part(pointer, value)), None, "{pointer}");
+        }
         for list in &lists {
             script(dir.path(), json!({ "pendingList": list }));
             assert_eq!(adapter.answer_request(deny(&card)).await.unwrap_err(), MUSE_REQUESTS_UNREAD, "{list}");
@@ -2882,6 +2952,9 @@ mod tests {
             assert!(stands(&adapter, &card).is_some(), "{list}");
         }
         assert!(choices(dir.path()).is_empty() && frames(dir.path(), "turn/start").len() == 1);
+        script(dir.path(), json!({ "pendingList": {} }));
+        adapter.send_message(send("t", "m-3", dir.path())).await.unwrap();
+        assert_eq!(stands(&adapter, &card), None, "a list that leaves them out holds none");
         let _ = adapter.disconnect().await;
     }
 
