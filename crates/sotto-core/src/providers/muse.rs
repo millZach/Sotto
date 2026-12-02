@@ -995,6 +995,10 @@ impl MuseSharedState {
         // A turn's end takes what it was waiting on with it, as Node's `settleTurn` does, and what a list still being read has of it.
         self.requests.lock().unwrap().note(&sotto_tid, &muse_id("turn", &turn_id));
         self.clear_cards(&sotto_tid);
+        // One Muse never said it started has nothing to say why on, so it is put up as it ends.
+        if said.is_some() && !self.turn_activities.lock().unwrap().contains_key(&sotto_tid) {
+            self.show_turn(&sotto_tid, &turn_id);
+        }
         let running = self.turn_activities.lock().unwrap().remove(&sotto_tid);
         let activity = running.map(|mut act| {
             if let Some(obj) = act.as_object_mut() {
@@ -1012,6 +1016,27 @@ impl MuseSharedState {
         activity
     }
 
+    /// Puts a turn up as running, after the message this run last sent.
+    fn show_turn(&self, thread_id: &str, turn_id: &str) {
+        let after = self.last_user_msg.lock().unwrap().get(thread_id).cloned();
+        let native_sid = self.session_of(thread_id).unwrap_or_default();
+        let mut act = json!({
+            "id": muse_id("activity", &format!("{native_sid}:{turn_id}")),
+            "kind": "turn",
+            "sequence": 0,
+            "startedAt": now_iso(),
+            "status": "running",
+            "timingSource": "provider",
+            "title": "Working",
+            "turnId": turn_id,
+        });
+        if let Some(ref a) = after {
+            act["afterMessageId"] = json!(a);
+        }
+        self.turn_activities.lock().unwrap().insert(thread_id.to_string(), act.clone());
+        self.emit(ProviderEvent::TurnStarted { thread_id: thread_id.to_string(), turn_id: turn_id.to_string(), after_message_id: after, activity: act });
+    }
+
     fn handle_notification(&self, sotto_tid: String, method: &str, params: Value) {
         match method {
             "turn/started" => {
@@ -1027,33 +1052,7 @@ impl MuseSharedState {
                     .lock()
                     .unwrap()
                     .insert(sotto_tid.clone(), turn_id.clone());
-                let after = self.last_user_msg.lock().unwrap().get(&sotto_tid).cloned();
-                let native_sid = params["sessionId"].as_str().unwrap_or_default();
-                let mut act = json!({
-                    "id": muse_id("activity", &format!("{native_sid}:{turn_id}")),
-                    "kind": "turn",
-                    "sequence": 0,
-                    "startedAt": now_iso(),
-                    "status": "running",
-                    "timingSource": "provider",
-                    "title": "Working",
-                    "turnId": turn_id,
-                });
-                if let Some(ref a) = after {
-                    act.as_object_mut()
-                        .unwrap()
-                        .insert("afterMessageId".into(), Value::String(a.clone()));
-                }
-                self.turn_activities
-                    .lock()
-                    .unwrap()
-                    .insert(sotto_tid.clone(), act.clone());
-                self.emit(ProviderEvent::TurnStarted {
-                    thread_id: sotto_tid,
-                    turn_id,
-                    after_message_id: after,
-                    activity: act,
-                });
+                self.show_turn(&sotto_tid, &turn_id);
             }
             "item/started" => {
                 let Some(item) = params.get("item") else {
@@ -4732,6 +4731,29 @@ mod tests {
             let expected: &[&str] = if asks { &["turn"] } else { &["turn", "promptUnmatched", "turn"] };
             assert_eq!(asked(dir.path()), expected);
             assert_eq!((frames(dir.path(), "initialize").len(), frames(dir.path(), "session/resume").len(), frames(dir.path(), "approval/listPending").len()), (2, 1, 1));
+            let _ = adapter.disconnect().await;
+        }
+    }
+
+    /// A turn whose start Muse never said is put up as it fails, so the thread says why, whatever ended it. One that ends with nothing to
+    /// say is not.
+    #[tokio::test]
+    async fn a_turn_muse_never_said_it_started_still_says_why_it_failed() {
+        let completed = |terminal: &str| json!({ "type": "line", "line": json!({ "jsonrpc": "2.0", "method": "turn/completed", "params": { "sessionId": "own", "turnId": "turn-1", "terminal": terminal } }).to_string() });
+        for (ended, words) in [(json!({ "type": "exit" }), Some(THREAD_PROCESS_LOST)), (json!({ "type": "gap" }), Some(MUSE_STREAM_GAP)), (completed("failed"), Some(MUSE_TURN_FAILED)), (completed("completed"), None)] {
+            let (dir, adapter) = fake(json!({ "answers": { "turn/start": r#"{ "jsonrpc": "2.0", "id": $id, "result": { "turnId": "turn-1" } }"# } }));
+            let (tx, mut events) = mpsc::unbounded_channel();
+            *adapter.shared.events_tx.lock().unwrap() = Some(tx);
+            adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+            let ended = serde_json::from_str(&ended.to_string().replace("own", &adapter.shared.session_of("t").unwrap())).unwrap();
+            act(dir.path(), &adapter, "t", ended).await;
+            let seen = events_until(&mut events, |event| matches!(event, ProviderEvent::TurnCompleted { .. })).await;
+            assert!(matches!(seen.last(), Some(ProviderEvent::TurnCompleted { turn_id, .. }) if turn_id == "turn-1"), "{seen:?}");
+            if let Some(words) = words {
+                assert!(matches!(&seen[0], ProviderEvent::TurnStarted { turn_id, after_message_id, .. } if turn_id == "turn-1" && after_message_id.as_deref() == Some("m-1")), "{seen:?}");
+                assert!(matches!(&seen[1], ProviderEvent::ActivityUpserted { activity, .. } if activity["turnId"] == "turn-1" && activity["status"] == "failed" && activity["error"] == words), "{seen:?}");
+            }
+            assert_eq!(seen.len(), if words.is_some() { 3 } else { 1 }, "{seen:?}");
             let _ = adapter.disconnect().await;
         }
     }
