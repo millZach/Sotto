@@ -15,8 +15,8 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
-use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::{JoinHandle, JoinSet};
 use uuid::Uuid;
 
 use crate::provider::{
@@ -24,6 +24,7 @@ use crate::provider::{
     SendMessageRequest,
 };
 use crate::stores::StoredMessage;
+use crate::thread_tools::{ScopedServer, ThreadTools};
 use crate::workspace::{
     now_iso, parse_public_provider_entity_id, public_provider_entity_id,
     AgentCapabilities, AgentModel, AgentProviderStatus, ClientUpdateRow,
@@ -41,6 +42,18 @@ const REAPER_SWEEP: Duration = Duration::from_secs(5 * 60);
 const UNCONFIRMED_PROMPT_HOLD: Duration = Duration::from_secs(60);
 /// How long a thread's new server may take to open its event stream, which it does before anything is asked of it.
 const STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long OpenCode may take to connect one of Sotto's tool servers, from its add to its listing as connected: it may
+/// hold the add while it connects, or answer it at once and list the server as pending until it has (Node's
+/// `TOOL_CONNECT_TIMEOUT_MS`).
+const TOOL_CONNECT_TIMEOUT: Duration = Duration::from_secs(45);
+/// How often the tool servers OpenCode lists as pending are read again.
+const TOOL_SETTLE_POLL: Duration = Duration::from_millis(250);
+/// How long a send waits for its server's tool servers before it goes without them. Sotto's servers answer at once, so
+/// they are in place well inside this; a connect that hangs never holds a prompt longer, and the tools join a later step.
+const TOOL_SEND_GRACE: Duration = Duration::from_secs(2);
+/// How long taking the tool servers off may take, retries included, as a thread's session ends; its server is stopped
+/// whatever the answer.
+const TOOL_REMOVE_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone)]
 pub struct OpenCodeAdapterConfig {
@@ -154,7 +167,12 @@ enum PendingOpenCodeRequest {
 struct ServerEvents {
     shared: Arc<OpenCodeSharedState>,
     thread_id: String,
+    /// The thread's server's `session_rules`, which a change its provider session reports replaces.
+    session_rules: SessionRules,
 }
+
+/// The rule set a thread's provider session holds, as its server made, read or changed it last; `None` until then.
+type SessionRules = Arc<Mutex<Option<Vec<Value>>>>;
 
 /// One `opencode serve` process of Sotto's: a thread's own (ADR-0038, ADR-0087), with its event stream, or a short-lived
 /// one the connect check and the update check read the client on, with none.
@@ -367,6 +385,25 @@ struct ThreadServer {
     /// The client revision it started on: one older than the adapter's is outdated, and moves to a fresh server as soon
     /// as its thread is not busy (Node's `revision` and `stopOutdated`).
     revision: u64,
+    /// Sotto's tool servers given to it, for the folder they were given for.
+    tools: Mutex<GivenTools>,
+    session_rules: SessionRules,
+    /// Changes to the provider session's rule set, one at a time.
+    rules_turn: tokio::sync::Mutex<()>,
+}
+
+/// What a thread's server was given of Sotto's tool servers (Node's `toolsFolder`, `toolServers` and `toolActions`). It
+/// holds names and permission actions only: a server's token goes to OpenCode and is never kept here.
+#[derive(Default)]
+struct GivenTools {
+    /// The folder they were given for, the one its thread's provider session works in.
+    folder: Option<String>,
+    /// Every server it was asked to add, which are taken off again when the thread's session ends.
+    names: Vec<String>,
+    /// The permission actions of the servers it was given and connected, the only ones its rule set allows.
+    actions: Vec<String>,
+    /// Told once the servers are given and the rule set brought in line; a send waits a moment for it.
+    settled: Option<watch::Receiver<bool>>,
 }
 
 /// A command running for a thread, which keeps its server from being stopped as idle or outdated until it ends (Node's
@@ -492,8 +529,11 @@ impl OpenCodeSharedState {
         Arc::clone(self.starting.lock().unwrap().entry(thread_id.to_string()).or_default())
     }
 
-    /// Stops a thread's server once it is no longer the thread's: out of `servers`, so nothing new is asked of it.
+    /// Stops a thread's server once it is no longer the thread's: out of `servers`, so nothing new is asked of it. Its
+    /// tool servers are taken off first, and it is stopped whatever OpenCode answers (Node's `stopSession`).
     async fn stop_server(&self, server: &ThreadServer) {
+        server.handle.closing.store(true, Ordering::SeqCst);
+        remove_tool_servers(server).await;
         server.handle.shutdown().await;
     }
 
@@ -866,6 +906,8 @@ pub struct OpenCodeAdapter {
     lifecycle: tokio::sync::Mutex<()>,
     /// The sweep for idle and outdated thread servers, while connected.
     reaper: Mutex<Option<JoinHandle<()>>>,
+    /// The host's scoped tool servers, handed over once before any thread starts.
+    thread_tools: Mutex<ThreadTools>,
 }
 
 impl OpenCodeAdapter {
@@ -877,6 +919,7 @@ impl OpenCodeAdapter {
             first_start: tokio::sync::Mutex::new(()),
             lifecycle: tokio::sync::Mutex::new(()),
             reaper: Mutex::new(None),
+            thread_tools: Mutex::new(ThreadTools::default()),
         }
     }
 
@@ -931,9 +974,20 @@ impl OpenCodeAdapter {
         let generation = self.shared.generation.load(Ordering::SeqCst);
         let revision = self.shared.revision.load(Ordering::SeqCst);
         let cwd = if folder.is_empty() { self.config.data_home() } else { PathBuf::from(folder) };
-        let events = ServerEvents { shared: Arc::clone(&self.shared), thread_id: thread_id.to_string() };
+        let session_rules = SessionRules::default();
+        let events = ServerEvents {
+            shared: Arc::clone(&self.shared),
+            thread_id: thread_id.to_string(),
+            session_rules: Arc::clone(&session_rules),
+        };
         let handle = self.start_server(&cwd, Some(events)).await?;
-        let server = Arc::new(ThreadServer { handle, revision });
+        let server = Arc::new(ThreadServer {
+            handle,
+            revision,
+            tools: Mutex::new(GivenTools::default()),
+            session_rules,
+            rules_turn: tokio::sync::Mutex::new(()),
+        });
         let kept = {
             let mut servers = self.shared.servers.lock().unwrap();
             let kept = generation == self.shared.generation.load(Ordering::SeqCst) && self.connected();
@@ -962,6 +1016,36 @@ impl OpenCodeAdapter {
             .unwrap_or_else(|| fallback.to_string())
     }
 
+    /// Gives a thread's server Sotto's tool servers for the folder its provider session works in, unless it has them for
+    /// that folder already (Node's `giveTools`). It runs beside whatever the thread does next, since OpenCode holds the
+    /// request while it connects. Only a send gives them: a side call, the connect check and the update check never do,
+    /// and a Climb judge's record is given none.
+    fn give_tools(&self, thread_id: &str, server: &Arc<ThreadServer>, folder: &str) {
+        let (settled_tx, settled) = watch::channel(false);
+        {
+            let mut given = server.tools.lock().unwrap();
+            if given.folder.as_deref() == Some(folder) || server.handle.closing.load(Ordering::SeqCst) {
+                return;
+            }
+            // Servers given for another folder are not this one's, so their tools are allowed no longer.
+            given.folder = Some(folder.to_string());
+            given.actions.clear();
+            given.settled = Some(settled);
+        }
+        let tools = self.thread_tools.lock().unwrap().clone();
+        let record = self.shared.records.lock().unwrap().get(thread_id).map(|record| record.extra.clone());
+        let shared = Arc::clone(&self.shared);
+        let server = Arc::clone(server);
+        let thread_id = thread_id.to_string();
+        let folder = folder.to_string();
+        let timeout_ms = self.config.request_timeout_ms;
+        tokio::spawn(async move {
+            add_tool_servers(&tools, &thread_id, record.as_ref(), &server, &folder, timeout_ms).await;
+            sync_tool_rules(&shared, &thread_id, &server, timeout_ms).await;
+            let _ = settled_tx.send(true);
+        });
+    }
+
     /// Sweeps for idle and outdated thread servers every `reaper_sweep` while connected.
     fn start_reaper(&self) {
         let mut reaper = self.reaper.lock().unwrap();
@@ -981,6 +1065,10 @@ impl OpenCodeAdapter {
 }
 
 impl ProviderAdapter for OpenCodeAdapter {
+    fn use_thread_tools(&self, tools: ThreadTools) {
+        *self.thread_tools.lock().unwrap() = tools;
+    }
+
     /// Lets go of a deleted thread's alias record (ADR-0140 decision 4), as Node's adapter `forgetThread` removes it:
     /// its entry in this provider's `*-threads.json` goes, under the records lock so no save from an earlier copy
     /// writes it back, and so does the adapter's own map to it.
@@ -1223,6 +1311,7 @@ impl ProviderAdapter for OpenCodeAdapter {
             let folder = self.thread_folder(&req.thread_id, &req.cwd);
             let server = self.thread_server(&req.thread_id, &folder).await?;
             let srv = &server.handle;
+            self.give_tools(&req.thread_id, &server, &folder);
 
             let raw_model = req
                 .model_id
@@ -1258,6 +1347,18 @@ impl ProviderAdapter for OpenCodeAdapter {
                         }
                         self.shared.save_records();
                     }
+                    // A provider session made before the thread had its tools, or on a server given others, gets the
+                    // allows for this server's once this server has read the rules it holds (Node's `open`).
+                    if server.session_rules.lock().unwrap().is_none() {
+                        let path = format!("/api/session/{}", rec.session_id);
+                        if let Ok((status, read)) = srv.http_json("GET", &path, None, self.config.request_timeout_ms).await {
+                            if (200..300).contains(&status) {
+                                let held = read.pointer("/data/permissions").and_then(Value::as_array).cloned().unwrap_or_default();
+                                *server.session_rules.lock().unwrap() = Some(held);
+                                sync_tool_rules(&self.shared, &req.thread_id, &server, self.config.request_timeout_ms).await;
+                            }
+                        }
+                    }
                     rec.session_id
                 }
                 None => {
@@ -1276,19 +1377,21 @@ impl ProviderAdapter for OpenCodeAdapter {
                         .map(ToString::to_string)
                         .unwrap_or_else(|| Uuid::new_v4().to_string());
                     let model_obj = opencode_model_ref(&models, &raw_model, req.reasoning_effort.as_deref())?;
+                    // The rule set allows the tools the thread's server has been given, so it waits a moment for them.
+                    tools_given(&server).await;
+                    let rules = rules_json(&tool_rules(&server.tools.lock().unwrap().actions));
                     // OpenCode Zen refuses client-chosen session IDs; omit `id` on session.create.
+                    let mut create = json!({
+                        "title": "Sotto thread",
+                        "location": { "directory": req.cwd },
+                        "model": model_obj,
+                        "metadata": { "sotto": { "thread": create_token } },
+                    });
+                    if !rules.is_empty() {
+                        create["permissions"] = Value::Array(rules.clone());
+                    }
                     let (_, created) = srv
-                        .http_json(
-                            "POST",
-                            "/api/session",
-                            Some(&json!({
-                                "title": "Sotto thread",
-                                "location": { "directory": req.cwd },
-                                "model": model_obj,
-                                "metadata": { "sotto": { "thread": create_token } },
-                            })),
-                            self.config.request_timeout_ms,
-                        )
+                        .http_json("POST", "/api/session", Some(&create), self.config.request_timeout_ms)
                         .await?;
                     let sid = created
                         .get("data")
@@ -1314,9 +1417,14 @@ impl ProviderAdapter for OpenCodeAdapter {
                         .unwrap()
                         .insert(sid.clone(), req.thread_id.clone());
                     self.shared.save_records();
+                    *server.session_rules.lock().unwrap() = Some(rules);
+                    // Tools that connected while the session was being made are allowed now.
+                    sync_tool_rules(&self.shared, &req.thread_id, &server, self.config.request_timeout_ms).await;
                     sid
                 }
             };
+            // The prompt waits a moment for the server's tool servers, as Node's send does, and goes without them after.
+            tools_given(&server).await;
 
             let message_id = req.message_id.clone();
             self.shared
@@ -1584,6 +1692,233 @@ impl ProviderAdapter for OpenCodeAdapter {
     }
 }
 
+/// A location query as OpenCode reads it, deep-object style (Node's `locationQuery`).
+fn location_query(folder: &str) -> String {
+    format!("{}={}", encode_query_component("location[directory]"), encode_query_component(folder))
+}
+
+/// One of Sotto's tool servers in the form OpenCode 2's runtime MCP route takes (Node's `opencodeToolServer`): loopback
+/// HTTP with the thread's bearer token, each tool under its own name rather than only from a script, and the server's
+/// own wait for one call where it names one.
+fn opencode_tool_config(scoped: &ScopedServer) -> Value {
+    let mut config = json!({
+        "type": "remote",
+        "url": scoped.server.url,
+        "headers": Value::Object(scoped.server.headers_object()),
+        "oauth": false,
+        "codemode": false,
+    });
+    if let Some(wait) = scoped.timeout_ms.filter(|wait| *wait > 0) {
+        config["timeout"] = json!({ "execution": wait });
+    }
+    config
+}
+
+/// The permission actions OpenCode names a server's tools by: `<server>_<tool>`, the name the model is offered and the
+/// action a permission request carries (checked against 2.0.31 in Node).
+fn tool_actions(scoped: &ScopedServer) -> Vec<String> {
+    scoped.tool_names.iter().map(|tool| format!("{}_{tool}", scoped.server.name)).collect()
+}
+
+/// Each server OpenCode lists in `GET /api/mcp`, by name, with its status: `connected`, `pending` while it is connecting,
+/// `failed`, `needs_auth` or `disabled` (Node's `toolServerStatuses`). An answer Sotto cannot read gives none.
+fn tool_server_statuses(body: &Value) -> Option<HashMap<String, Option<String>>> {
+    body.get("data")?
+        .as_array()?
+        .iter()
+        .map(|server| {
+            let name = server.get("name")?.as_str()?.to_string();
+            let status = server.pointer("/status/status").and_then(Value::as_str).map(ToString::to_string);
+            Some((name, status))
+        })
+        .collect()
+}
+
+/// One rule of a rule set as `(action, resource, effect)`, the parts OpenCode reads.
+fn rule_parts(rule: &Value) -> Option<(String, String, String)> {
+    let part = |key: &str| rule.get(key).and_then(Value::as_str).map(ToString::to_string);
+    Some((part("action")?, part("resource")?, part("effect")?))
+}
+
+/// One of Sotto's tool allows, which says nothing of the thread's mode. Sotto's servers all go by `sotto_` names.
+fn is_tool_rule((action, _, effect): &(String, String, String)) -> bool {
+    effect == "allow" && action.starts_with("sotto_")
+}
+
+/// The rules that let the model call Sotto's own tools with no prompt of OpenCode's, each by its own action name, so
+/// nothing else is widened (Node's `opencodeToolRules`, ADR-0020, ADR-0087).
+fn tool_rules(actions: &[String]) -> Vec<(String, String, String)> {
+    actions.iter().map(|action| (action.clone(), "*".to_string(), "allow".to_string())).collect()
+}
+
+fn rules_json(rules: &[(String, String, String)]) -> Vec<Value> {
+    rules.iter().map(|(action, resource, effect)| json!({ "action": action, "resource": resource, "effect": effect })).collect()
+}
+
+/// Sotto's tool servers reach an OpenCode thread as remote MCP servers on that thread's own server, each with the thread's
+/// bearer token (Node's `addToolServers`, ADR-0087): the same servers Claude, Codex and ACP threads get, asked for at each
+/// start, so a renewed token reaches a new server. OpenCode keeps them for the folder until the process ends. They are
+/// asked for again once the first ones connect, so a scoped server that began answering for the thread meanwhile is
+/// given too. A server OpenCode refuses, or does not list as connected once it has stopped connecting it, leaves its tools
+/// unallowed and nothing more is asked.
+async fn add_tool_servers(
+    tools: &ThreadTools,
+    thread_id: &str,
+    record: Option<&Map<String, Value>>,
+    server: &ThreadServer,
+    folder: &str,
+    timeout_ms: u64,
+) {
+    let stale = || server.handle.closing.load(Ordering::SeqCst) || server.tools.lock().unwrap().folder.as_deref() != Some(folder);
+    let location = location_query(folder);
+    let mut given: Vec<(String, Vec<String>)> = Vec::new();
+    for _round in 0..2 {
+        let Ok(offered) = crate::providers::launch_servers(tools, thread_id, record).await else {
+            return;
+        };
+        let offered: Vec<ScopedServer> = offered.into_iter().filter(|scoped| !given.iter().any(|(name, _)| *name == scoped.server.name)).collect();
+        if stale() || offered.is_empty() {
+            return;
+        }
+        {
+            let mut held = server.tools.lock().unwrap();
+            for scoped in &offered {
+                if !held.names.contains(&scoped.server.name) {
+                    held.names.push(scoped.server.name.clone());
+                }
+            }
+        }
+        let deadline = Instant::now() + TOOL_CONNECT_TIMEOUT;
+        let mut adds = JoinSet::new();
+        for scoped in &offered {
+            let handle = Arc::clone(&server.handle);
+            let path = format!("/api/experimental/mcp/{}?{location}", encode_query_component(&scoped.server.name));
+            let body = json!({ "config": opencode_tool_config(scoped) });
+            adds.spawn(async move {
+                let wait = u64::try_from(TOOL_CONNECT_TIMEOUT.as_millis()).unwrap_or(u64::MAX);
+                matches!(handle.http_json("PUT", &path, Some(&body), wait).await, Ok((status, _)) if (200..300).contains(&status))
+            });
+        }
+        let mut added = true;
+        while let Some(answer) = adds.join_next().await {
+            added &= matches!(answer, Ok(true));
+        }
+        if stale() {
+            return;
+        }
+        let names: Vec<String> = offered.iter().map(|scoped| scoped.server.name.clone()).collect();
+        let connected = if added {
+            connected_once_settled(&server.handle, &location, &names, deadline, &stale, timeout_ms).await
+        } else {
+            std::collections::HashSet::new()
+        };
+        if stale() {
+            return;
+        }
+        for scoped in &offered {
+            if connected.contains(&scoped.server.name) {
+                given.push((scoped.server.name.clone(), tool_actions(scoped)));
+            }
+        }
+        server.tools.lock().unwrap().actions = given.iter().flat_map(|(_, actions)| actions.clone()).collect();
+        if !names.iter().all(|name| connected.contains(name)) {
+            return;
+        }
+    }
+}
+
+/// Which of `names` OpenCode lists as connected once each has settled (Node's `connectedOnceSettled`). OpenCode may
+/// answer an add before it has connected the server and list it as pending meanwhile, so the list is read again until
+/// none of them is pending, or `deadline` passes, or the server is no longer meant to have them. A list it cannot give
+/// ends the wait with none connected.
+async fn connected_once_settled(
+    handle: &OpenCodeServerHandle,
+    location: &str,
+    names: &[String],
+    deadline: Instant,
+    stale: &impl Fn() -> bool,
+    timeout_ms: u64,
+) -> std::collections::HashSet<String> {
+    loop {
+        let statuses = match handle.http_json("GET", &format!("/api/mcp?{location}"), None, timeout_ms).await {
+            Ok((status, body)) if (200..300).contains(&status) => tool_server_statuses(&body),
+            _ => None,
+        };
+        let Some(statuses) = statuses else {
+            return std::collections::HashSet::new();
+        };
+        let status_of = |name: &String| statuses.get(name).and_then(Option::as_deref);
+        let connected = names.iter().filter(|name| status_of(name) == Some("connected")).cloned().collect();
+        if !names.iter().any(|name| status_of(name) == Some("pending")) || Instant::now() >= deadline || stale() {
+            return connected;
+        }
+        tokio::time::sleep(TOOL_SETTLE_POLL).await;
+    }
+}
+
+/// Brings the thread's provider session's rule set in line with the tool servers its server was given (Node's
+/// `syncToolRules`): the rules it holds that are not Sotto's tool allows, then an allow for each given server's tools and
+/// for nothing else. It runs once the tools are given and whenever this server makes or first opens the session, so a
+/// session made before the thread had its tools, or on a server given others, gets the right allows. A session this
+/// server has not made or read yet is left for then.
+async fn sync_tool_rules(shared: &OpenCodeSharedState, thread_id: &str, server: &ThreadServer, timeout_ms: u64) {
+    let _turn = server.rules_turn.lock().await;
+    let Some(session_id) = shared.records.lock().unwrap().get(thread_id).map(|record| record.session_id.clone()) else {
+        return;
+    };
+    let Some(held) = server.session_rules.lock().unwrap().clone() else {
+        return;
+    };
+    if server.handle.closing.load(Ordering::SeqCst) {
+        return;
+    }
+    let held: Vec<(String, String, String)> = held.iter().filter_map(rule_parts).collect();
+    let actions = server.tools.lock().unwrap().actions.clone();
+    let mut wanted: Vec<(String, String, String)> = held.iter().filter(|rule| !is_tool_rule(rule)).cloned().collect();
+    wanted.extend(tool_rules(&actions));
+    if wanted == held {
+        return;
+    }
+    let rules = rules_json(&wanted);
+    let path = format!("/api/session/{session_id}");
+    if let Ok((status, _)) = server.handle.http_json("PATCH", &path, Some(&json!({ "permissions": rules })), timeout_ms).await {
+        if (200..300).contains(&status) {
+            *server.session_rules.lock().unwrap() = Some(rules);
+        }
+    }
+}
+
+/// A send waits a moment for its server's tool servers, never longer: a connect that hangs does not hold the prompt.
+async fn tools_given(server: &ThreadServer) {
+    let settled = server.tools.lock().unwrap().settled.clone();
+    if let Some(mut settled) = settled {
+        let _ = tokio::time::timeout(TOOL_SEND_GRACE, settled.wait_for(|done| *done)).await;
+    }
+}
+
+/// Takes Sotto's tool servers off a thread's server as its session ends (Node's `removeToolServers`), all within one
+/// deadline, so retries for a folder not ready yet cannot hold the stop past it.
+async fn remove_tool_servers(server: &ThreadServer) {
+    let (folder, names) = {
+        let given = server.tools.lock().unwrap();
+        (given.folder.clone(), given.names.clone())
+    };
+    let Some(folder) = folder.filter(|_| !names.is_empty()) else {
+        return;
+    };
+    let location = location_query(&folder);
+    let wait = u64::try_from(TOOL_REMOVE_TIMEOUT.as_millis()).unwrap_or(u64::MAX);
+    let mut removals = JoinSet::new();
+    for name in names {
+        let handle = Arc::clone(&server.handle);
+        let path = format!("/api/experimental/mcp/{}?{location}", encode_query_component(&name));
+        removals.spawn(async move {
+            let _ = handle.http_json("DELETE", &path, None, wait).await;
+        });
+    }
+    let _ = tokio::time::timeout(TOOL_REMOVE_TIMEOUT, async { while removals.join_next().await.is_some() {} }).await;
+}
+
 /// Node's `modelRef` (`src/main/agents/opencode.ts`): splits `providerID/id` and attaches `variant` only when the
 /// model offers that effort (excluding `"default"`), mapping `"off"` to `"none"`.
 fn opencode_model_ref(models: &[AgentModel], model_id: &str, effort: Option<&str>) -> Result<Value, String> {
@@ -1824,6 +2159,9 @@ async fn run_sse_loop(
                         break;
                     }
                     events.shared.handle_sse_event(&events.thread_id, &val);
+                    if let Some(rules) = own_session_rules(&events, &val) {
+                        *events.session_rules.lock().unwrap() = Some(rules);
+                    }
                     if settles_thread(&val) {
                         // The thread may be idle now: an outdated server of its moves to a fresh one (Node's
                         // `stopOutdated` on every emit).
@@ -1842,6 +2180,18 @@ async fn run_sse_loop(
         }
     }
     Ok(())
+}
+
+/// The rule set the thread's own provider session reports it holds now, from a `session.permissions` event.
+fn own_session_rules(events: &ServerEvents, event: &Value) -> Option<Vec<Value>> {
+    if event.get("type").and_then(Value::as_str) != Some("session.permissions") {
+        return None;
+    }
+    let session = event.pointer("/data/sessionID").and_then(Value::as_str)?;
+    if events.shared.resolve_sotto(session).as_deref() != Some(events.thread_id.as_str()) {
+        return None;
+    }
+    event.pointer("/data/permissions").and_then(Value::as_array).cloned()
 }
 
 /// Whether an event can leave its thread idle: a run ended, or a request it held was settled.
@@ -2239,6 +2589,217 @@ mod tests {
         );
         assert!(one.is_ok() && two.is_ok() && three.is_ok(), "{one:?} {two:?} {three:?}");
         assert!(!fake.data.join("violations.jsonl").exists());
+        adapter.disconnect().await.unwrap();
+    }
+
+    /// `sotto_watcher` as a real loopback tool server, which gives each thread its own token and admits no other, so the
+    /// fake connects a server only with the token of the thread it is meant for.
+    struct RealTools(crate::thread_tools::ThreadToolServer);
+
+    impl RealTools {
+        fn new() -> Arc<Self> {
+            use crate::thread_tools::{ThreadToolDefinition, ThreadToolResult, ThreadToolServer, ThreadToolServerIdentity};
+            let identity = ThreadToolServerIdentity {
+                name: "sotto_watcher".into(),
+                server_name: "sotto-watcher".into(),
+                instructions: "Test instructions.".into(),
+                unavailable: "Unavailable.".into(),
+                failed: "Failed.".into(),
+                max_request_bytes: None,
+            };
+            let definitions = ["tell_watcher", "ready_to_merge"]
+                .into_iter()
+                .map(|name| ThreadToolDefinition {
+                    name: name.into(),
+                    description: String::new(),
+                    input_schema: json!({ "type": "object" }),
+                    output_schema: None,
+                    annotations: None,
+                    meta: None,
+                })
+                .collect();
+            let invoke: crate::thread_tools::ThreadToolInvoke = Arc::new(|_, _, _, _| Box::pin(async { Ok(ThreadToolResult::text("ok")) }));
+            Arc::new(Self(ThreadToolServer::new(identity, definitions, invoke, None)))
+        }
+
+        async fn token(&self, thread_id: &str) -> String {
+            self.0.mcp_server(thread_id).await.unwrap().headers[0].value.clone()
+        }
+    }
+
+    impl crate::thread_tools::ScopedThreadTools for RealTools {
+        fn name(&self) -> &str {
+            "sotto_watcher"
+        }
+        fn definitions(&self) -> Vec<crate::thread_tools::ThreadToolDefinition> {
+            self.0.definitions().to_vec()
+        }
+        fn mcp_server<'a>(&'a self, thread_id: &'a str) -> BoxFuture<'a, Result<Option<crate::thread_tools::ThreadMcpServer>, String>> {
+            Box::pin(async move { self.0.mcp_server(thread_id).await.map(Some) })
+        }
+    }
+
+    fn with_tools(adapter: &OpenCodeAdapter, tools: &Arc<RealTools>) -> ThreadTools {
+        let list = ThreadTools::new(vec![Arc::clone(tools) as Arc<dyn crate::thread_tools::ScopedThreadTools>]);
+        adapter.use_thread_tools(list.clone());
+        list
+    }
+
+    const WATCHER_ALLOWS: [&str; 2] = ["sotto_watcher_tell_watcher", "sotto_watcher_ready_to_merge"];
+
+    fn allows() -> Vec<Value> {
+        WATCHER_ALLOWS.iter().map(|action| json!({ "action": action, "resource": "*", "effect": "allow" })).collect()
+    }
+
+    /// The rule set OpenCode was last given by a process, at a session's creation or by a change since.
+    fn rules_sent(fake: &Fake, process: u64) -> Option<Value> {
+        fake.requests()
+            .into_iter()
+            .filter(|record| matches!(record["method"].as_str(), Some("session.create" | "session.update")))
+            .rfind(|record| record["process"].as_u64() == Some(process) && record["params"].get("permissions").is_some())
+            .map(|record| record["params"]["permissions"].clone())
+    }
+
+    /// Two threads in one folder each have Sotto's tool server added to their own server only, with their own token, for
+    /// the folder their provider session works in; OpenCode connects each with that token, and each session's rules
+    /// allow exactly that server's tools by the names OpenCode gives them.
+    #[tokio::test]
+    async fn each_threads_server_is_given_its_own_tool_servers_with_its_own_token() {
+        let fake = Fake::new(json!({ "migrationMs": 1 }));
+        let adapter = OpenCodeAdapter::new(fake.config());
+        let tools = RealTools::new();
+        with_tools(&adapter, &tools);
+        let (events, _received) = mpsc::unbounded_channel();
+        adapter.connect(events).await.unwrap();
+
+        adapter.send_message(send("a", "m-1", &fake.folder())).await.unwrap();
+        adapter.send_message(send("b", "m-2", &fake.folder())).await.unwrap();
+        eventually(|| fake.of("fixture/mcp-connected").len() == 2, "both tool servers connected").await;
+        let made = created_on(&fake);
+        let (server_a, server_b) = (made[0], made[1]);
+        for record in fake.of("fixture/mcp-connected") {
+            assert_eq!(record["params"], json!({ "server": "sotto_watcher", "status": "connected" }));
+        }
+        let url = tools.0.mcp_server("a").await.unwrap().url;
+        let added = fake.of("experimental.mcp.add");
+        assert_eq!(added.len(), 2, "one add on each thread's server");
+        for (thread, process) in [("a", server_a), ("b", server_b)] {
+            let own: Vec<&Value> = added.iter().filter(|record| record["process"].as_u64() == Some(process)).collect();
+            assert_eq!(own.len(), 1, "{thread}'s server was given its servers once");
+            assert_eq!(own[0]["params"]["server"], "sotto_watcher");
+            assert_eq!(own[0]["params"]["query"], json!({ "location[directory]": fake.folder() }));
+            assert_eq!(
+                own[0]["params"]["config"],
+                json!({ "type": "remote", "url": url, "headers": { "Authorization": tools.token(thread).await }, "oauth": false, "codemode": false }),
+                "{thread}'s server carries only {thread}'s token"
+            );
+            assert_eq!(rules_sent(&fake, process), Some(Value::Array(allows())));
+        }
+        assert_ne!(tools.token("a").await, tools.token("b").await);
+        assert!(!fake.of("mcp.list").is_empty(), "OpenCode was asked whether they connected");
+        assert!(!fake.data.join("violations.jsonl").exists());
+        adapter.disconnect().await.unwrap();
+    }
+
+    /// As a thread's idle session ends, its tool servers are taken off its server for their folder before the server
+    /// stops, as Node's `stopSession` does.
+    #[tokio::test]
+    async fn a_threads_tool_servers_come_off_its_server_as_its_session_ends() {
+        let fake = Fake::new(json!({ "migrationMs": 1 }));
+        let mut config = fake.config();
+        config.session_idle = Duration::from_millis(400);
+        config.reaper_sweep = Duration::from_millis(50);
+        let adapter = OpenCodeAdapter::new(config);
+        let tools = RealTools::new();
+        with_tools(&adapter, &tools);
+        let (events, _received) = mpsc::unbounded_channel();
+        adapter.connect(events).await.unwrap();
+
+        adapter.send_message(send("a", "m-1", &fake.folder())).await.unwrap();
+        eventually(|| fake.of("fixture/mcp-connected").len() == 1, "the tool server connected").await;
+        let server_a = created_on(&fake)[0];
+        eventually(|| adapter.shared.active_turns.lock().unwrap().contains_key("a"), "the turn ran").await;
+        fake.drive(&session_of(&adapter, "a"), json!({ "type": "complete", "text": "Done" }));
+
+        eventually(|| !fake.of("experimental.mcp.remove").is_empty(), "the tool server was taken off").await;
+        eventually(|| port_of(&adapter, "a").is_none(), "the server was stopped").await;
+        let removed = fake.of("experimental.mcp.remove");
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0]["process"].as_u64(), Some(server_a));
+        assert_eq!(removed[0]["params"]["server"], "sotto_watcher");
+        assert_eq!(removed[0]["params"]["query"], json!({ "location[directory]": fake.folder() }));
+        adapter.disconnect().await.unwrap();
+    }
+
+    /// A Climb judge's server is given none of Sotto's tool servers, and nor is a server started for a side call, while
+    /// a worker thread beside them is given its own.
+    #[tokio::test]
+    async fn a_council_judge_and_a_side_call_get_no_tool_servers() {
+        let fake = Fake::new(json!({ "migrationMs": 1 }));
+        let adapter = OpenCodeAdapter::new(fake.config());
+        let list = ThreadTools::default();
+        adapter.use_thread_tools(list.clone());
+        let (events, _received) = mpsc::unbounded_channel();
+        adapter.connect(events).await.unwrap();
+        adapter.send_message(send("judge", "m-1", &fake.folder())).await.unwrap();
+        adapter.send_message(send("writer", "m-2", &fake.folder())).await.unwrap();
+        adapter.shared.records.lock().unwrap().get_mut("judge").unwrap().extra.insert("councilJudge".into(), Value::Bool(true));
+        list.set(vec![RealTools::new() as Arc<dyn crate::thread_tools::ScopedThreadTools>]);
+        // Every server goes, so each thread's next action starts a fresh one with the tools on the list.
+        adapter.disconnect().await.unwrap();
+        let (events, _received) = mpsc::unbounded_channel();
+        adapter.connect(events).await.unwrap();
+
+        adapter.send_message(send("judge", "m-3", &fake.folder())).await.unwrap();
+        let prompt = crate::side_writing::ShortTextPrompt {
+            instruction: "Name this.".into(),
+            material: "Material.".into(),
+            purpose: crate::side_writing::ShortTextPurpose::ThreadTitle,
+        };
+        assert_eq!(adapter.write_short_text("writer".into(), prompt).await, Ok(Some("Fixture side text".into())));
+        adapter.send_message(send("worker", "m-4", &fake.folder())).await.unwrap();
+        eventually(|| fake.of("fixture/mcp-connected").len() == 1, "the worker's tool server connected").await;
+
+        let judge = *process_for(&fake, "session.prompt", &session_of(&adapter, "judge")).last().unwrap();
+        let side: Vec<u64> = fs::read_to_string(fake.data.join("side-calls.jsonl"))
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok()?["process"].as_u64())
+            .collect();
+        let worker = *created_on(&fake).last().unwrap();
+        let added: Vec<u64> = fake.of("experimental.mcp.add").iter().filter_map(|record| record["process"].as_u64()).collect();
+        assert_eq!(added, [worker], "only the worker's server was given tool servers (judge {judge}, side call {side:?})");
+        adapter.disconnect().await.unwrap();
+    }
+
+    /// A provider session made before its thread had Sotto's tools gets their allows when a server given them first reads
+    /// it, after the rules it already holds, which stay as they were (Node's `syncToolRules` on `open`).
+    #[tokio::test]
+    async fn a_session_made_before_its_thread_had_tools_allows_them_when_read_again() {
+        let fake = Fake::new(json!({ "migrationMs": 1 }));
+        let adapter = OpenCodeAdapter::new(fake.config());
+        let list = ThreadTools::default();
+        adapter.use_thread_tools(list.clone());
+        let (events, _received) = mpsc::unbounded_channel();
+        adapter.connect(events).await.unwrap();
+        adapter.send_message(send("a", "m-1", &fake.folder())).await.unwrap();
+        let session = session_of(&adapter, "a");
+        assert!(fake.of("session.create")[0]["params"].get("permissions").is_none(), "no tools, no rules sent");
+        // The session holds a mode's rule, as one Node made does.
+        let ask = json!([{ "action": "shell", "resource": "*", "effect": "ask" }]);
+        let server = adapter.shared.servers.lock().unwrap()["a"].clone();
+        let path = format!("/api/session/{session}");
+        server.handle.http_json("PATCH", &path, Some(&json!({ "permissions": ask })), 3_000).await.unwrap();
+        list.set(vec![RealTools::new() as Arc<dyn crate::thread_tools::ScopedThreadTools>]);
+        adapter.disconnect().await.unwrap();
+        let (events, _received) = mpsc::unbounded_channel();
+        adapter.connect(events).await.unwrap();
+
+        adapter.send_message(send("a", "m-2", &fake.folder())).await.unwrap();
+        let fresh = *process_for(&fake, "session.prompt", &session).last().unwrap();
+        let mut wanted = ask.as_array().unwrap().clone();
+        wanted.extend(allows());
+        assert_eq!(rules_sent(&fake, fresh), Some(Value::Array(wanted)));
         adapter.disconnect().await.unwrap();
     }
 }
