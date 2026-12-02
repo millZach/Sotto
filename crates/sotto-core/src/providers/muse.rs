@@ -44,8 +44,8 @@ const MUSE_NOT_SIGNED_IN: &str = "Muse is not signed in on this machine. Run mus
 const MUSE_REQUESTS_UNREAD: &str = "Sotto could not read what Muse is still asking. Nothing was sent. Try again.";
 /// What a send says when Muse has requests open and no way to list them.
 const MUSE_REQUESTS_UNLISTED: &str = "Muse is still asking something in this thread, and this version of Muse cannot tell Sotto what. Nothing was sent. Update Muse, then send again.";
-/// What a send says when its thread's host went, or said nothing, before the session was open.
-const MUSE_NOT_OPENED: &str = "Muse stopped or did not answer while this thread was being opened, so your message was not sent. Send it again.";
+/// What a send says when its thread's host went, or gave no answer that reads, before the session was open.
+const MUSE_NOT_OPENED: &str = "Muse stopped, or gave no answer Sotto could read, while this thread was being opened, so your message was not sent. Send it again.";
 /// What a send says when the host went with the message on its way.
 const MUSE_SEND_LOST: &str = "Muse stopped before it confirmed your message, so it may not have been read. Look at the thread before you send it again.";
 /// What a send says while the thread has a request up, in Node's words.
@@ -1199,12 +1199,24 @@ impl MuseHost {
 }
 
 impl MspProcess {
+    /// The session Muse starts, resumes or forks. A reply Node's schema refuses, or one to a resume that names another session, is no
+    /// answer.
+    async fn session(&self, method: &str, params: Value, timeout_ms: u64) -> Result<Value, MspRejection> {
+        let asked = params["sessionId"].clone();
+        let served = self.request(method, params, timeout_ms).await?;
+        if reads_as_session(method, &served) && (method != "session/resume" || served["session"]["sessionId"] == asked) {
+            Ok(served)
+        } else {
+            Err(MspRejection::plain("Muse did not name the session it was asked for."))
+        }
+    }
+
     /// Asks Muse to open the session here, by a start or a resume, and takes the turn and the mode its answer describes the session
     /// with as its own word, as Node's `open` does, where its stream has said nothing of them since. A mode that is not there, or
     /// is none Sotto sets, says nothing. Nor does that of a turn this host finds running, which can have begun in another.
     async fn open_session(&self, thread_id: &str, method: &str, params: Value, timeout_ms: u64) -> Result<Value, MspRejection> {
         *self.mode.lock().unwrap() = HostMode::Opening;
-        let opened = self.request(method, params, timeout_ms).await?;
+        let opened = self.session(method, params, timeout_ms).await?;
         let session = &opened["session"];
         if session["status"] == "running" || session["activeTurnId"].is_string() {
             let mut turns = self.shared.active_turns.lock().unwrap();
@@ -1334,6 +1346,22 @@ fn reads_as_notification(method: &str, said: &Value) -> bool {
         "session/todoListChanged" => named(said, &["sessionId"]) && or_absent(said, &["items"], |items| each(items, |item| item["text"].is_string() && item["status"].is_string())),
         _ => true,
     }
+}
+
+/// Whether a reply to a start, a resume or a fork reads by Node's schema for it. All name a session, and all but a start serve a
+/// history, if one with nothing in it.
+fn reads_as_session(method: &str, served: &Value) -> bool {
+    let (session, history) = (&served["session"], &served["history"]);
+    let items = |items: &Value| items.is_null() || each(items, reads_as_item);
+    let snapshot = |snapshot: &Value| snapshot.is_null() || snapshot["state"].is_object() && or_absent(&snapshot["state"], &["items"], |items| each(items, reads_as_item));
+    named(session, &["sessionId"])
+        && or_absent(session, &["status"], Value::is_string)
+        && or_absent(session, &["modelId", "providerId", "activeTurnId"], |said| said.is_null() || said.is_string())
+        && or_absent(session, &["approvalMode"], |mode| mode["mode"].is_string())
+        && or_absent(session, &["permissionState"], |state| state.is_object() && or_absent(state, &["reviewerAuthority"], Value::is_string))
+        && (method == "session/fork" || or_absent(served, &["viewCursor"], Value::is_string))
+        && (method != "session/resume" || or_absent(served, &["pendingRequests"], |asked| each(asked, |asked| asked["kind"].is_string())))
+        && (method == "session/start" || history["mode"].is_string() && or_absent(history, &["items"], items) && or_absent(history, &["snapshot"], snapshot))
 }
 
 /// Whether a transcript item reads as one by Node's `museItemSchema`.
@@ -1533,7 +1561,7 @@ async fn move_to_copy(host: Arc<MspProcess>, failed: Option<Value>, mut gate: Mo
 async fn read_history(host: &MspProcess, session_id: &str, timeout_ms: u64) -> Result<Value, MspRejection> {
     match host.request("session/read", json!({ "sessionId": session_id, "excludeItems": false }), timeout_ms).await {
         Err(rejection) if rejection.is(METHOD_NOT_FOUND) => {
-            host.request("session/resume", json!({ "commandId": muse_command_id(), "sessionId": session_id, "excludeItems": false }), timeout_ms).await
+            host.session("session/resume", json!({ "commandId": muse_command_id(), "sessionId": session_id, "excludeItems": false }), timeout_ms).await
         }
         read => read,
     }
@@ -1555,8 +1583,8 @@ async fn copy_session(shared: &MuseSharedState, host: &MspProcess, thread_id: &s
             settings = (record.model_id.clone(), record.runtime_mode.clone());
         })
         .map_err(|_| MUSE_COPY_UNSAVED)?;
-    let forked = host.call("session/fork", json!({ "commandId": command_id, "sessionId": from, "excludeItems": false }), timeout_ms).await.map_err(|_| MUSE_COPY_FAILED)?;
-    let session_id = forked.get("session").and_then(|session| session.get("sessionId")).and_then(Value::as_str).filter(|id| !id.is_empty()).ok_or(MUSE_COPY_FAILED)?;
+    let forked = host.session("session/fork", json!({ "commandId": command_id, "sessionId": from, "excludeItems": false }), timeout_ms).await.map_err(|_| MUSE_COPY_FAILED)?;
+    let session_id = forked["session"]["sessionId"].as_str().ok_or(MUSE_COPY_FAILED)?;
     let rebuilt = muse_rebuilt_messages(muse_history_items(&forked).ok_or(MUSE_COPY_FAILED)?);
     // One that cannot be saved keeps the fork's command, so the next try is answered with the copy Muse has just made.
     shared
@@ -1864,12 +1892,7 @@ impl MuseAdapter {
                 });
                 tools.carry_in(&mut params);
                 let res = proc.open_session(&req.thread_id, "session/start", params, self.config.request_timeout_ms).await.map_err(|rejection| rejection.said(MUSE_NOT_OPENED))?;
-                let sid = res
-                    .get("session")
-                    .and_then(|s| s.get("sessionId"))
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "Muse session/start returned no sessionId.".to_string())?
-                    .to_string();
+                let sid = res["session"]["sessionId"].as_str().unwrap_or_default().to_string();
                 proc.tools.built.store(true, Ordering::SeqCst);
                 // The record carries what Node's schema requires, so Node reads it after a rollback (ADR-0214).
                 // Node confirms the settings again when it next loads the session.
@@ -3790,11 +3813,12 @@ mod tests {
         }
     }
 
-    /// What each notification Node has a schema for must name, may leave out and may not hold. Every field here is one Node's schema
-    /// has: each is refused as another type or as a null, but for an item's turn, and each is refused left out or empty only where
-    /// it is listed. The approvals and questions have their own (`a_list_that_cannot_be_read_takes_no_card_down`).
+    /// What each notification Node has a schema for, and each reply that opens a session, must name, may leave out and may not hold.
+    /// Every field here is one Node's schema has: each is refused as another type or as a null, but for those `or_null` lists, and
+    /// each is refused left out or empty only where it is listed. The approvals and questions have their own
+    /// (`a_list_that_cannot_be_read_takes_no_card_down`).
     #[test]
-    fn a_notification_reads_as_nodes_schema_for_it() {
+    fn a_notification_or_a_session_reads_as_nodes_schema_for_it() {
         fn fields(value: &Value, at: &str) -> Vec<String> {
             let inner: Vec<(String, &Value)> = match value {
                 Value::Object(inner) => inner.iter().map(|(key, value)| (format!("{at}/{key}"), value)).collect(),
@@ -3810,9 +3834,20 @@ mod tests {
             "background": true, "steered": true, "retracted": true });
         let item_named = ["/sessionId", "/item/itemId", "/item/kind", "/item/status"];
         let item_needed = ["/item", "/item/revision", "/item/attachments/0/type", "/item/attachments/0/mediaType", "/item/children/0/childId", "/item/children/0/attempt", "/item/children/0/status"];
+        let session = json!({ "sessionId": "s", "status": "x", "modelId": "x", "providerId": "x", "activeTurnId": "x", "approvalMode": { "mode": "x" }, "permissionState": { "reviewerAuthority": "x" } });
+        let items = json!([{ "itemId": "i", "kind": "k", "status": "s", "revision": 1 }]);
+        let history = json!({ "mode": "x", "items": items, "snapshot": { "state": { "items": items } } });
+        let served_named = ["/session/sessionId", "/history/items/0/itemId", "/history/items/0/kind", "/history/items/0/status", "/history/snapshot/state/items/0/itemId",
+            "/history/snapshot/state/items/0/kind", "/history/snapshot/state/items/0/status"];
+        let served_needed = ["/session", "/session/approvalMode/mode", "/history", "/history/mode", "/history/items/0/revision", "/history/snapshot/state", "/history/snapshot/state/items/0/revision",
+            "/pendingRequests/0/kind"];
+        let or_null = ["/item/turnId", "/session/modelId", "/session/providerId", "/session/activeTurnId", "/history/items", "/history/snapshot"];
         // The methods, one read whole, its fields that must be there and not empty, and the others that must be there.
         type Row<'a> = (&'a [&'a str], Value, &'a [&'a str], &'a [&'a str]);
-        let rows: [Row; 9] = [
+        let rows: [Row; 12] = [
+            (&["session/start"], json!({ "session": session, "viewCursor": "x" }), &served_named, &served_needed),
+            (&["session/resume"], json!({ "session": session, "history": history, "pendingRequests": [{ "kind": "x" }], "viewCursor": "x" }), &served_named, &served_needed),
+            (&["session/fork"], json!({ "session": session, "history": history }), &served_named, &served_needed),
             (&["item/started", "item/updated", "item/completed"], json!({ "sessionId": "s", "item": item, "viewCursor": "x" }), &item_named, &item_needed),
             (&["item/delta"], json!({ "sessionId": "s", "itemId": "i", "delta": "x", "field": "x", "viewCursor": "x" }), &["/sessionId", "/itemId"], &["/delta"]),
             (&["turn/started"], json!({ "sessionId": "s", "turnId": "t", "commandId": "x", "viewCursor": "x" }), &["/sessionId", "/turnId"], &[]),
@@ -3835,7 +3870,8 @@ mod tests {
         ];
         for (methods, whole, named, needed) in rows {
             let reads = |said: &Value| {
-                let reads: HashSet<bool> = methods.iter().map(|method| reads_as_notification(method, said)).collect();
+                let opens = matches!(methods[0], "session/start" | "session/resume" | "session/fork");
+                let reads: HashSet<bool> = methods.iter().map(|method| if opens { reads_as_session(method, said) } else { reads_as_notification(method, said) }).collect();
                 assert_eq!(reads.len(), 1, "{methods:?} read alike");
                 reads.contains(&true)
             };
@@ -3848,7 +3884,7 @@ mod tests {
                 };
                 let held = whole.pointer(&field).unwrap();
                 assert!(!with(if held.is_object() { json!([]) } else { json!({}) }), "{methods:?} {field} of another type");
-                assert_eq!(with(json!(null)), field == "/item/turnId", "{methods:?} {field} null");
+                assert_eq!(with(json!(null)), or_null.contains(&field.as_str()), "{methods:?} {field} null");
                 let is_named = named.contains(&field.as_str());
                 if held.is_string() {
                     assert_eq!(with(json!("")), !is_named, "{methods:?} {field} empty");
@@ -3869,6 +3905,38 @@ mod tests {
         assert!(with("revision", json!(2.0)) && with("exitCode", json!(-1)));
         assert!(!with("revision", json!(0)) && !with("revision", json!(1.5)) && !with("exitCode", json!(1.5)));
         assert!(reads_as_notification("usage/changed", &json!(null)) && reads_as_notification("view/gap", &json!(null)));
+    }
+
+    /// A reply that does not read, or one to a resume that names another session, opens nothing: the send is refused in plain words,
+    /// nothing in it is taken as Muse's word, and the next send asks again. Nor does one make a copy.
+    #[tokio::test]
+    async fn a_reply_that_names_no_session_opens_none() {
+        let described = |session: &str| json!({ "sessionId": session, "activeTurnId": "turn-2", "approvalMode": { "mode": "promptUnmatched" } });
+        let answer = |method: &str, result: &Value| json!({ "answers": { method: format!(r#"{{ "jsonrpc": "2.0", "id": $id, "result": {result} }}"#) } });
+        for (method, result) in [
+            ("session/start", json!({ "session": described("") })),
+            ("session/start", json!({ "session": described("new"), "viewCursor": null })),
+            ("session/resume", json!({ "session": described("another"), "history": { "mode": "none" } })),
+            ("session/resume", json!({ "session": described("t's"), "history": null })),
+        ] {
+            let (dir, adapter) = fake(json!({}));
+            if method == "session/resume" {
+                adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+                turn_over(dir.path(), &adapter).await;
+                adapter.disconnect().await.unwrap();
+            }
+            let own = adapter.shared.session_of("t");
+            let result: Value = serde_json::from_str(&result.to_string().replace("t's", own.as_deref().unwrap_or_default())).unwrap();
+            script(dir.path(), answer(method, &result));
+            assert_eq!(adapter.send_message(send("t", "m-2", dir.path())).await.unwrap_err(), MUSE_NOT_OPENED, "{method} {result}");
+            let host = adapter.thread_procs.lock().await["t"].clone();
+            assert!(!matches!(*host.mode.lock().unwrap(), HostMode::Confirmed(_)) && !host.running("t") && !host.tools.built.load(Ordering::SeqCst), "{method} {result}");
+            assert_eq!(adapter.shared.session_of("t"), own);
+            script(dir.path(), json!({}));
+            adapter.send_message(send("t", "m-3", dir.path())).await.unwrap();
+            assert_eq!(frames(dir.path(), method).len(), 2, "{method} {result}");
+            let _ = adapter.disconnect().await;
+        }
     }
 
     /// As in Node, a line that is not one of Muse's frames ends its host, and what waits there for a reply is unanswered, never
@@ -4230,17 +4298,20 @@ mod tests {
         let _ = adapter.disconnect().await;
     }
 
-    /// When Muse will not copy the conversation, the failed turn says so and the thread stays on its session.
+    /// When Muse will not copy the conversation, or its copy does not read, the failed turn says so and the thread stays on its session.
     #[tokio::test]
     async fn a_compacted_thread_muse_will_not_copy_stays_on_its_session() {
-        let (dir, adapter, mut events, before) = left_by_an_earlier_run(true).await;
-        std::fs::write(dir.path().join("script.json"), json!({ "compactedToolsBug": true, "rejectFork": true }).to_string()).unwrap();
-        adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
-        assert_eq!(failed_turn(&mut events).await, Some(json!(MUSE_TURN_FAILED)));
-        move_ended(&adapter).await;
-        assert_eq!(said_since(&mut events), [json!(MUSE_COPYING_CONVERSATION), json!(MUSE_COPY_FAILED)]);
-        assert_eq!(adapter.shared.records.lock().unwrap()["t"].muse_session_id, before);
-        let _ = adapter.disconnect().await;
+        let unread = r#"{ "jsonrpc": "2.0", "id": $id, "result": { "session": { "sessionId": "copy" }, "history": { "items": [] } } }"#;
+        for scripted in [json!({ "compactedToolsBug": true, "rejectFork": true }), json!({ "compactedToolsBug": true, "answers": { "session/fork": unread } })] {
+            let (dir, adapter, mut events, before) = left_by_an_earlier_run(true).await;
+            script(dir.path(), scripted);
+            adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
+            assert_eq!(failed_turn(&mut events).await, Some(json!(MUSE_TURN_FAILED)));
+            move_ended(&adapter).await;
+            assert_eq!(said_since(&mut events), [json!(MUSE_COPYING_CONVERSATION), json!(MUSE_COPY_FAILED)]);
+            assert_eq!(adapter.shared.records.lock().unwrap()["t"].muse_session_id, before);
+            let _ = adapter.disconnect().await;
+        }
     }
 
     /// Has no write of the threads' records go through until `saves_again`: nothing can be renamed over a folder.
@@ -4591,7 +4662,7 @@ mod tests {
         let _ = adapter.disconnect().await;
     }
 
-    /// A host with no `session/read` serves the history to a resume of the session it already has open.
+    /// A host with no `session/read` serves the history to a resume of the session it already has open. Another session's is none.
     #[tokio::test]
     async fn a_host_that_cannot_read_a_session_serves_its_history_to_a_resume() {
         for missing in [json!(true), json!("code")] {
@@ -4608,6 +4679,13 @@ mod tests {
             assert!(read.get("config").is_none(), "the runtime is built already");
             let _ = adapter.disconnect().await;
         }
+        let another = r#"{ "jsonrpc": "2.0", "id": $id, "result": { "session": { "sessionId": "another" }, "history": { "mode": "inline", "items": [] } } }"#;
+        let (dir, adapter) = fake(json!({}));
+        adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+        script(dir.path(), json!({ "noSessionRead": true, "answers": { "session/resume": another } }));
+        let host = adapter.thread_procs.lock().await["t"].clone();
+        assert!(read_history(&host, &adapter.shared.session_of("t").unwrap(), 10_000).await.is_err());
+        let _ = adapter.disconnect().await;
     }
 
     /// A further page's cursor, or a count of more items than were served, each say a history is not whole.
@@ -4819,7 +4897,7 @@ mod tests {
     #[tokio::test]
     async fn a_new_host_goes_by_what_muse_says_whatever_the_record_does() {
         for (left, pending) in [(Some("approval-required"), None), (Some("approval-required"), Some("full-access")), (Some("full-access"), Some("approval-required")), (None, None)] {
-            for described in [json!({ "mode": "promptUnmatched" }), json!({ "mode": "allowAll" }), json!({ "mode": "denyUnmatched" }), json!({ "mode": 1 }), json!("promptUnmatched"), json!(null)] {
+            for described in [json!({ "mode": "promptUnmatched" }), json!({ "mode": "allowAll" }), json!({ "mode": "denyUnmatched" }), json!(null)] {
                 let (dir, earlier) = fake(json!({ "approvalMode": described }));
                 earlier.send_message(send("t", "m-1", dir.path())).await.unwrap();
                 earlier.disconnect().await.unwrap();
@@ -4856,7 +4934,7 @@ mod tests {
             }
             let session = adapter.shared.session_of("t").unwrap_or("new".into());
             let changed = json!({ "jsonrpc": "2.0", "method": "session/approvalModeChanged", "params": { "sessionId": session, "mode": "allowAll" } });
-            let opened = json!({ "session": { "sessionId": session, "approvalMode": { "mode": "promptUnmatched" } } });
+            let opened = json!({ "session": { "sessionId": session, "approvalMode": { "mode": "promptUnmatched" } }, "history": { "mode": "none" } });
             script(dir.path(), json!({ "answers": { method: format!(r#"{changed}{}{{ "jsonrpc": "2.0", "id": $id, "result": {opened} }}"#, '\n') } }));
             // The fake never started the session `new`, so it refuses the mode asked for.
             assert_eq!(adapter.send_message(send("t", "m-2", dir.path())).await.err().as_deref(), (method == "session/start").then_some(MUSE_MODE_NOT_SET));
@@ -4882,7 +4960,7 @@ mod tests {
                 "another's" => json!({ "sessionId": session }),
                 _ => json!({ "sessionId": session, "status": "idle", "activeTurnId": "turn-2", "approvalMode": { "mode": "promptUnmatched" } }),
             };
-            let resumed = format!(r#"{{ "jsonrpc": "2.0", "id": $id, "result": {} }}"#, json!({ "session": description, "pendingRequests": [] }));
+            let resumed = format!(r#"{{ "jsonrpc": "2.0", "id": $id, "result": {} }}"#, json!({ "session": description, "history": { "mode": "none" } }));
             let ended = json!({ "jsonrpc": "2.0", "method": "turn/completed", "params": { "sessionId": session, "turnId": "turn-2", "terminal": "completed" } });
             let another = json!({ "jsonrpc": "2.0", "method": "turn/started", "params": { "sessionId": "another", "turnId": "turn-3" } });
             script(dir.path(), match found {
