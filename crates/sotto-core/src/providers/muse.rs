@@ -3284,6 +3284,7 @@ mod tests {
         let seen = events_until(&mut events, |event| matches!(event, ProviderEvent::TurnCompleted { .. })).await;
         let cleared: HashSet<String> = seen.iter().filter_map(|event| if let ProviderEvent::RequestCleared { request_id, .. } = event { Some(request_id.clone()) } else { None }).collect();
         assert_eq!((cleared, cards.len()), (cards, 2), "{seen:?}");
+        script(dir.path(), json!({ "pendingList": {} }));
         let host = adapter.thread_procs.lock().await["t"].clone();
         host.reread_requests("t", &adapter.shared.session_of("t").unwrap(), 10_000).await.unwrap();
         assert!(adapter.shared.requests.lock().unwrap().cards.len() == 2 && adapter.shared.requests.lock().unwrap().any_of("other"));
