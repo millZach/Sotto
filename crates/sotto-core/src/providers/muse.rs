@@ -863,11 +863,27 @@ fn muse_session_server_name(server: &str, suffix: &str) -> Result<String, String
 }
 
 /// What the next `session/start` or `session/resume` on a host carries: the `config` with Sotto's servers, when there are
-/// any to give, and the names Muse will give their tools.
-#[derive(Debug, Default)]
+/// any to give, and the names Muse will give their tools. Its `Debug` names the tools and never shows the config, whose
+/// headers carry each server's bearer token.
+#[derive(Default)]
 struct MuseSessionTools {
     config: Option<Value>,
     names: HashSet<String>,
+}
+
+impl std::fmt::Debug for MuseSessionTools {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MuseSessionTools").field("config", &self.config.as_ref().map(|_| "<servers>")).field("names", &self.names).finish()
+    }
+}
+
+impl MuseSessionTools {
+    /// Puts the servers, when there are any, in a `session/start` or `session/resume`'s `config`.
+    fn carry_in(&mut self, params: &mut Value) {
+        if let Some(config) = self.config.take() {
+            params["config"] = config;
+        }
+    }
 }
 
 /// A thread's servers in MSP's form, as Node's `sessionTools` writes them: each by its suffixed name, loopback streamable
@@ -1160,7 +1176,7 @@ impl ProviderAdapter for MuseAdapter {
                 .unwrap()
                 .get(&req.thread_id)
                 .cloned();
-            let tools = self.session_tools(&req.thread_id, &proc, existing.as_ref().map(|record| &record.extra)).await?;
+            let mut tools = self.session_tools(&req.thread_id, &proc, existing.as_ref().map(|record| &record.extra)).await?;
             let muse_sid = match existing {
                 None => {
                     let mut params = json!({
@@ -1169,9 +1185,7 @@ impl ProviderAdapter for MuseAdapter {
                         "modelId": raw_model,
                         "approvalMode": muse_approval_mode(req.runtime_mode.as_deref()),
                     });
-                    if let Some(config) = tools.config {
-                        params["config"] = config;
-                    }
+                    tools.carry_in(&mut params);
                     let res = proc
                         .call("session/start", params, self.config.request_timeout_ms)
                         .await?;
@@ -1214,9 +1228,7 @@ impl ProviderAdapter for MuseAdapter {
                         "sessionId": rec.muse_session_id,
                         "excludeItems": true,
                     });
-                    if let Some(config) = tools.config {
-                        params["config"] = config;
-                    }
+                    tools.carry_in(&mut params);
                     // Only a resume that went through built the runtime; after one that did not, the next asks again.
                     if proc.call("session/resume", params, self.config.request_timeout_ms).await.is_ok() {
                         *proc.tools.built.lock().unwrap() = Some(tools.names);
@@ -1674,6 +1686,7 @@ mod tests {
         );
         let names: HashSet<String> = ["mcp__sotto_watcher_0a1b2c3d4e__tell_watcher", "mcp__sotto_watcher_0a1b2c3d4e__ready_to_merge"].map(String::from).into();
         assert_eq!(tools.names, names);
+        assert!(!format!("{tools:?}").contains("Bearer"), "its Debug never shows a token: {tools:?}");
         assert!(muse_session_tools(&[], "0a1b2c3d4e", 300).unwrap().config.is_none(), "no server, no config");
         // Muse would show these changed, or as another server's, so they are refused.
         for server in ["sotto-watcher", "sotto__watcher", "_sotto", "sotto_", "sotto é"] {
