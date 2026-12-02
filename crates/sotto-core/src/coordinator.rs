@@ -1630,6 +1630,7 @@ enum ActorMessage {
         machine: String,
         moving_to: Option<String>,
         delegated_open: bool,
+        full: bool,
         reply: oneshot::Sender<HoldThreadOutcome>,
     },
     Shutdown {
@@ -2472,13 +2473,16 @@ impl CoordinatorHandle {
     }
 
     /// Atomically checks move eligibility (including pending work, follow-ups, fences, and
-    /// delegated children) and fences `thread_id` in one coordinator actor turn (#1178).
+    /// delegated children) and fences `thread_id` in one coordinator actor turn (#1178). `full`
+    /// (the source's held records at their cap) refuses only once the thread itself could move,
+    /// as Node's `hold` checks eligibility before the cap.
     pub async fn hold_thread_for_move(
         &self,
         thread_id: String,
         machine: String,
         moving_to: Option<String>,
         delegated_open: bool,
+        full: bool,
     ) -> Result<HoldThreadOutcome, CoordinatorError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
@@ -2487,6 +2491,7 @@ impl CoordinatorHandle {
                 machine,
                 moving_to,
                 delegated_open,
+                full,
                 reply: reply_tx,
             })
             .map_err(|_| CoordinatorError::unavailable("Host coordinator stopped."))?;
@@ -3732,6 +3737,7 @@ impl CoordinatorActor {
                 machine,
                 moving_to,
                 delegated_open,
+                full,
                 reply,
             } => {
                 let outcome = self.hold_thread_for_move_inner(
@@ -3739,6 +3745,7 @@ impl CoordinatorActor {
                     &machine,
                     moving_to.as_deref(),
                     delegated_open,
+                    full,
                 );
                 let _ = reply.send(outcome);
             }
@@ -12588,6 +12595,7 @@ impl CoordinatorActor {
         machine: &str,
         moving_to: Option<&str>,
         delegated_open: bool,
+        full: bool,
     ) -> HoldThreadOutcome {
         let Some(thread) = self.threads.iter().find(|t| t.id == thread_id) else {
             return HoldThreadOutcome::Refused(crate::thread_moves::WORD_GONE.into());
@@ -12617,6 +12625,9 @@ impl CoordinatorActor {
         };
         if let Some(refusal) = crate::thread_moves::thread_move_refusal(thread, &elig) {
             return HoldThreadOutcome::Refused(refusal);
+        }
+        if full {
+            return HoldThreadOutcome::Refused(crate::thread_moves::WORD_FULL.into());
         }
         let words = crate::thread_moves::fence_words(machine);
         let prev = self.move_fences.insert(thread_id.to_string(), words);

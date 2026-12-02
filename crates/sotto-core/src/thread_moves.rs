@@ -632,7 +632,7 @@ fn send_outcome_status(shell: Option<&Value>, thread_id: &str, draft_id: &str) -
         .get("deliveries")
         .and_then(Value::as_array)
         .and_then(|arr| {
-            arr.iter().rev().find(|item| {
+            arr.iter().find(|item| {
                 item.get("threadId").and_then(Value::as_str) == Some(thread_id)
                     && item.get("draftId").and_then(Value::as_str) == Some(draft_id)
             })
@@ -641,7 +641,7 @@ fn send_outcome_status(shell: Option<&Value>, thread_id: &str, draft_id: &str) -
         .get("followups")
         .and_then(Value::as_array)
         .and_then(|arr| {
-            arr.iter().rev().find(|item| {
+            arr.iter().find(|item| {
                 item.get("threadId").and_then(Value::as_str) == Some(thread_id)
                     && item.get("draftId").and_then(Value::as_str) == Some(draft_id)
             })
@@ -1497,9 +1497,6 @@ impl HostThreadMoveSources {
                 .count();
             (other, count)
         };
-        if held_count >= HOST_THREAD_MOVES_MAX {
-            return Ok(refused_json("not-movable", WORD_FULL));
-        }
         let delegated_open = self
             .delegations
             .as_ref()
@@ -1512,6 +1509,7 @@ impl HostThreadMoveSources {
                 machine.to_string(),
                 other_machine,
                 delegated_open,
+                held_count >= HOST_THREAD_MOVES_MAX,
             )
             .await
             .map_err(|e| e.message)?
@@ -1998,18 +1996,18 @@ impl HostThreadMoves {
                 .map_err(|e| e.message)?;
             let made_now = thread_exists(&after_snap.threads, &record.thread_id);
             if let Err(err) = create_res {
-                if made_now || self.closed.load(Ordering::SeqCst) {
+                if made_now {
                     return Err(err.message);
                 }
+                // Nothing was made, so the answer is definite, closing or not. As Node's `catch`, the
+                // error's own words go unread: only the grant gone says more than the failed words.
                 self.remove_unmade(&record.move_id)?;
                 let msg = if grant_gone.load(Ordering::SeqCst) {
-                    WORD_GRANT_GONE.to_string()
-                } else if !err.message.is_empty() {
-                    truncate_utf16(&err.message, 600)
+                    WORD_GRANT_GONE
                 } else {
-                    WORD_FAILED.to_string()
+                    WORD_FAILED
                 };
-                return Ok(refused_json("failed", &msg));
+                return Ok(refused_json("failed", msg));
             }
             if !made_now {
                 let created_err = create_res
@@ -2075,12 +2073,9 @@ impl HostThreadMoves {
                         && outcome != "failed"
                         && outcome != "queued"
                 }
-                Err(_) => {
-                    if self.closed.load(Ordering::SeqCst) {
-                        return Err("Sotto is stopping.".into());
-                    }
-                    false
-                }
+                // A missing result may have followed dispatch: unconfirmed, kept as sent like an uncertain
+                // send so the desktop never sends the prompt twice (`threadMovesHost.ts`, `sendOutcome`).
+                Err(_) => !grant_gone.load(Ordering::SeqCst),
             };
             if !went {
                 let mut answer = Map::new();
@@ -2327,7 +2322,8 @@ mod tests {
     }
 
     #[test]
-    fn send_outcome_reads_latest_delivery_for_retried_draft() {
+    fn send_outcome_reads_the_first_delivery_for_a_draft_as_node_does() {
+        // `sendOutcome.ts` takes the first delivery and the first follow-up for a thread and draft.
         let shell = json!({
             "deliveries": [
                 { "threadId": "t-1", "draftId": "d-1", "status": "failed" },
@@ -2335,7 +2331,12 @@ mod tests {
             ],
             "followups": []
         });
-        assert_eq!(send_outcome_status(Some(&shell), "t-1", "d-1"), "accepted");
+        assert_eq!(send_outcome_status(Some(&shell), "t-1", "d-1"), "failed");
+    }
+
+    #[test]
+    fn send_outcome_with_no_result_is_unconfirmed() {
+        assert_eq!(send_outcome_status(None, "t-1", "d-1"), "unconfirmed");
     }
 
     #[test]
