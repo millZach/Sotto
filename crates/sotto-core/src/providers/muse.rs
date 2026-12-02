@@ -1167,7 +1167,7 @@ impl MspProcess {
     async fn reread_approvals(&self, thread_id: &str, session_id: &str, timeout_ms: u64) -> Result<(), MspRejection> {
         let read = ApprovalRead::begin(&self.shared, thread_id);
         let listed = self.request("approval/listPending", json!({ "sessionId": session_id }), timeout_ms).await?;
-        let approvals = listed_approvals(&listed).ok_or_else(|| MspRejection::plain("Muse did not list its open requests."))?;
+        let (approvals, _) = listed_requests(&listed).ok_or_else(|| MspRejection::plain("Muse did not list its open requests."))?;
         let held: HashSet<&str> = approvals.iter().filter_map(|approval| approval["approvalId"].as_str()).collect();
         if self.over() {
             return Err(MspRejection::plain("Muse stopped before its open requests could be shown."));
@@ -1193,14 +1193,18 @@ async fn reread_or_end(host: Arc<MspProcess>, unread: ApprovalRead, timeout_ms: 
     }
 }
 
-/// The approvals a list of Muse's open requests holds, as Node's `listPendingSchema` reads them: none when it leaves them
-/// out, and nothing at all, which is a failed read, when the reply or any approval in it does not read as one.
-fn listed_approvals(listed: &Value) -> Option<&[Value]> {
-    let approvals = match listed.as_object()?.get("approvals") {
-        Some(approvals) => approvals.as_array()?.as_slice(),
-        None => &[],
-    };
-    approvals.iter().all(reads_as_approval).then_some(approvals)
+/// The approvals and the questions a list of Muse's open requests holds, as Node's `listPendingSchema` reads them: none of
+/// either when it leaves them out, and nothing at all, which is a failed read, when the reply or anything in it does not read.
+fn listed_requests(listed: &Value) -> Option<(&[Value], &[Value])> {
+    let listed = listed.as_object()?;
+    Some((listed_part(listed, "approvals", reads_as_approval)?, listed_part(listed, "userInputs", reads_as_question)?))
+}
+
+fn listed_part<'a>(listed: &'a Map<String, Value>, part: &str, reads: fn(&Value) -> bool) -> Option<&'a [Value]> {
+    match listed.get(part) {
+        Some(part) => part.as_array().map(Vec::as_slice).filter(|part| part.iter().all(reads)),
+        None => Some(&[]),
+    }
 }
 
 /// Whether each field is there with something in it, as Node's schemas require of one.
@@ -1236,6 +1240,26 @@ fn reads_as_stage(said: &Value) -> bool {
         && said["availableChoices"].as_array().is_some_and(|choices| !choices.is_empty() && choices.iter().all(choice))
         && named(requirement, &["approvalId"])
         && requirement["sourceIndex"].is_i64()
+}
+
+/// Whether a question Muse waits on reads as one by Node's `museUserInputSchema`.
+fn reads_as_question(input: &Value) -> bool {
+    let option = |option: &Value| {
+        named(option, &["label"])
+            && or_absent(option, &["description"], Value::is_string)
+            && option.get("preview").is_none_or(|preview| preview["format"].is_string() && preview["content"].is_string())
+    };
+    let question = |question: &Value| {
+        let selection = &question["selection"];
+        named(question, &["id", "question"])
+            && or_absent(question, &["header"], Value::is_string)
+            && (selection["mode"] == "single" || selection["mode"] == "multiple")
+            && or_absent(selection, &["minSelections", "maxSelections"], Value::is_i64)
+            && question.get("options").is_none_or(|options| options.as_array().is_some_and(|options| options.iter().all(option)))
+    };
+    named(input, &["userInputId", "sessionId", "turnId", "toolName"])
+        && input["questions"].as_array().is_some_and(|questions| !questions.is_empty() && questions.iter().all(question))
+        && or_absent(input, &["autoResolutionMs"], Value::is_number)
 }
 
 /// Node's `museCommandId`: a UUIDv7, which every MSP command carries as its idempotency handle. Muse refuses any other.
@@ -2952,9 +2976,9 @@ mod tests {
         let _ = adapter.disconnect().await;
     }
 
-    /// A list that cannot be read, or that holds an approval that cannot, is a failed read and never an empty list: no card
-    /// goes, and neither a press on a card that may have an answer nor a send that opens the session goes on. One that leaves
-    /// its approvals out holds none, as Node reads it.
+    /// A list that cannot be read, or that holds an approval or a question that cannot, is a failed read and never an empty
+    /// list: no card goes, and neither a press on a card that may have an answer nor a send that opens the session goes on.
+    /// One that leaves them out holds none, as Node reads it.
     #[tokio::test]
     async fn a_list_that_cannot_be_read_takes_no_card_down() {
         let (dir, adapter) = fake(json!({}));
@@ -2967,13 +2991,20 @@ mod tests {
         let stored: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("native-sessions.json")).unwrap()).unwrap();
         let session = adapter.shared.records.lock().unwrap()["t"].muse_session_id.clone();
         let held = &stored["sessions"][&session]["pendingApprovals"][0];
-        assert!(listed_approvals(&json!({ "approvals": [held] })).is_some_and(|approvals| approvals.len() == 1));
-        let part = |pointer: &str, value: Value| {
-            let mut approval = held.clone();
-            let (of, field) = pointer.rsplit_once('/').unwrap();
-            approval.pointer_mut(of).unwrap()[field] = value;
-            json!({ "approvals": [approval] })
+        let asked = json!({ "userInputId": "input-1", "sessionId": session, "turnId": "turn-1", "toolName": "request_user_input", "autoResolutionMs": 1.5,
+            "questions": [{ "id": "q1", "header": "", "question": "Which?", "selection": { "mode": "multiple", "minSelections": 0 }, "options": [{ "label": "One", "description": "", "preview": { "format": "", "content": "" } }] }, { "id": "q2", "question": "And?", "selection": { "mode": "single" } }] });
+        assert!(listed_requests(&json!({ "approvals": [held], "userInputs": [asked] })).is_some_and(|(approvals, questions)| (approvals.len(), questions.len()) == (1, 1)));
+        let changed = |whole: &Value, pointer: &str, value: Value| {
+            let mut whole = whole.clone();
+            *whole.pointer_mut(pointer).unwrap_or_else(|| panic!("{pointer}")) = value;
+            whole
         };
+        let mut held = held.clone();
+        held["subagentOrigin"] = json!({ "childRunId": "r", "childSessionId": "s", "subagentId": "a" });
+        held["subject"]["port"] = json!(443);
+        held["availableChoices"][0]["acceptsFeedback"] = json!(true);
+        held["availableChoices"][0]["rulePreview"] = json!("");
+        assert!(listed_requests(&json!({ "approvals": [held] })).is_some());
         let mut unnamed = held.clone();
         unnamed.as_object_mut().unwrap().remove("approvalId");
         let lists = [
@@ -2984,10 +3015,13 @@ mod tests {
             json!({ "approvals": {} }),
             json!({ "approvals": [held, {}] }),
             json!({ "approvals": [unnamed] }),
-            part("/turnId", json!("")),
+            json!({ "userInputs": null }),
+            json!({ "approvals": [held], "userInputs": {} }),
+            json!({ "approvals": [], "userInputs": [asked, {}] }),
         ];
         for (pointer, value) in [
             ("/sessionId", json!(null)),
+            ("/turnId", json!("")),
             ("/toolName", json!("")),
             ("/toolCallId", json!(7)),
             ("/itemId", json!("")),
@@ -3003,7 +3037,27 @@ mod tests {
             ("/currentRequirementId/sourceIndex", json!("0")),
             ("/subagentOrigin", json!({ "childRunId": "r", "childSessionId": "s" })),
         ] {
-            assert_eq!(listed_approvals(&part(pointer, value)), None, "{pointer}");
+            assert_eq!(listed_requests(&json!({ "approvals": [changed(&held, pointer, value)] })), None, "{pointer}");
+        }
+        for (pointer, value) in [
+            ("/userInputId", json!("")),
+            ("/sessionId", json!(null)),
+            ("/turnId", json!("")),
+            ("/toolName", json!(7)),
+            ("/autoResolutionMs", json!(null)),
+            ("/questions", json!([])),
+            ("/questions/0/id", json!("")),
+            ("/questions/0/header", json!(null)),
+            ("/questions/0/question", json!("")),
+            ("/questions/0/selection", json!(null)),
+            ("/questions/0/selection/mode", json!("many")),
+            ("/questions/0/selection/minSelections", json!("0")),
+            ("/questions/0/options", json!(null)),
+            ("/questions/0/options/0/label", json!("")),
+            ("/questions/0/options/0/description", json!(null)),
+            ("/questions/0/options/0/preview", json!({ "format": "text" })),
+        ] {
+            assert_eq!(listed_requests(&json!({ "userInputs": [changed(&asked, pointer, value)] })), None, "{pointer}");
         }
         for list in &lists {
             script(dir.path(), json!({ "pendingList": list }));
