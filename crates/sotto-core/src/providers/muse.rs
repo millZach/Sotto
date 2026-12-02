@@ -172,6 +172,23 @@ struct MspSessionTools {
     built: Mutex<Option<HashSet<String>>>,
     /// The approvals Sotto answered with Muse's one-time allow and has not seen resolved.
     admitted: Mutex<HashSet<String>>,
+    /// The stages of approvals whose one-time allow is on its way (`admission_stage`), so Muse asking for one again
+    /// meanwhile gets no second answer (Node's `entry.admitting`).
+    admitting: Mutex<HashSet<String>>,
+}
+
+/// One stage of one approval, as `admitting` keys it: Muse asks again under the same approval for each later stage, and
+/// each is answered on its own.
+fn admission_stage(approval_id: &str, requirement_id: &Value) -> String {
+    format!("{approval_id}:{requirement_id}")
+}
+
+/// What Sotto does with Muse's prompt: answer it with Muse's one-time allow, leave it to the allow already on its way, or
+/// leave it to the user.
+enum ToolAdmission {
+    Admit(MuseAdmission),
+    Answering,
+    Show,
 }
 
 /// Muse's prompt for one of a session's own Sotto tools, and the one-time allow Sotto answers it with.
@@ -180,6 +197,7 @@ struct MuseAdmission {
     approval_id: String,
     requirement_id: Value,
     choice_id: String,
+    stage: String,
 }
 
 struct MspProcess {
@@ -309,10 +327,14 @@ impl MspProcess {
                     let method = val["method"].as_str().unwrap_or("");
                     let params = val.get("params").cloned().unwrap_or(Value::Null);
                     if method == "approval/requested" {
-                        if let Some(admission) = reader_shared.tool_admission(&params, &reader_tools) {
-                            let host = AdmittingHost { writer: reader_writer.clone(), tools: Arc::clone(&reader_tools), gone: Arc::clone(&reader_gone) };
-                            tokio::spawn(admit(admission, host, Arc::clone(&reader_shared), params, timeout_ms));
-                            continue;
+                        match reader_shared.tool_admission(&params, &reader_tools) {
+                            ToolAdmission::Admit(admission) => {
+                                let host = AdmittingHost { writer: reader_writer.clone(), tools: Arc::clone(&reader_tools), gone: Arc::clone(&reader_gone) };
+                                tokio::spawn(admit(admission, host, Arc::clone(&reader_shared), params, timeout_ms));
+                                continue;
+                            }
+                            ToolAdmission::Answering => continue,
+                            ToolAdmission::Show => {}
                         }
                     } else if method == "approval/resolved" {
                         // An approval Sotto admitted was never shown, so there is no card to clear.
@@ -464,8 +486,13 @@ impl MuseSharedState {
 
     /// Node's `admit` for a session's own Sotto tools: Muse's prompt before a call to one of them is answered with Muse's
     /// own one-time allow, once the host built the session with them, never for a personal chat, and never for a prompt
-    /// already shown or one the user answered, which is the user's. Every other prompt stays the user's card.
-    fn tool_admission(&self, params: &Value, tools: &MspSessionTools) -> Option<MuseAdmission> {
+    /// already shown or one the user answered, which is the user's. Every other prompt stays the user's card. One asked
+    /// for again while its allow is on its way is left to that allow.
+    fn tool_admission(&self, params: &Value, tools: &MspSessionTools) -> ToolAdmission {
+        self.admission(params, tools).unwrap_or(ToolAdmission::Show)
+    }
+
+    fn admission(&self, params: &Value, tools: &MspSessionTools) -> Option<ToolAdmission> {
         let session_id = params.get("sessionId").and_then(Value::as_str)?;
         let sotto_tid = self.resolve_sotto(session_id)?;
         if self.records.lock().unwrap().get(&sotto_tid).is_some_and(|record| is_personal(&record.extra)) {
@@ -484,8 +511,12 @@ impl MuseSharedState {
             muse_tool_admission(params, own)?
         };
         let requirement_id = params.get("currentRequirementId").cloned()?;
+        let stage = admission_stage(approval_id, &requirement_id);
+        if !tools.admitting.lock().unwrap().insert(stage.clone()) {
+            return Some(ToolAdmission::Answering);
+        }
         tools.admitted.lock().unwrap().insert(approval_id.to_string());
-        Some(MuseAdmission { session_id: session_id.to_string(), approval_id: approval_id.to_string(), requirement_id, choice_id })
+        Some(ToolAdmission::Admit(MuseAdmission { session_id: session_id.to_string(), approval_id: approval_id.to_string(), requirement_id, choice_id, stage }))
     }
 
     /// Node's `processLost`: a thread's host exited by itself, so its cards go, and its running turn ends as failed and
@@ -869,16 +900,19 @@ async fn admit(admission: MuseAdmission, host: AdmittingHost, shared: Arc<MuseSh
             timeout_ms,
         )
         .await;
-    match decided {
-        Ok(ack) if is_approval_decided(&ack) => return,
-        Err(rejection) if rejection.kind.as_deref() == Some("approvalAlreadyResolved") => return,
-        _ => {}
+    let settled = match decided {
+        Ok(ack) => is_approval_decided(&ack),
+        Err(rejection) => rejection.kind.as_deref() == Some("approvalAlreadyResolved"),
+    };
+    if !settled {
+        // Held while the card goes up, so whoever sees the admission gone sees what it left.
+        let mut admitted = host.tools.admitted.lock().unwrap();
+        if admitted.remove(&admission.approval_id) && !host.gone.load(Ordering::SeqCst) {
+            shared.handle_notification("approval/requested", params);
+        }
     }
-    // Held while the card goes up, so whoever sees the admission gone sees what it left.
-    let mut admitted = host.tools.admitted.lock().unwrap();
-    if admitted.remove(&admission.approval_id) && !host.gone.load(Ordering::SeqCst) {
-        shared.handle_notification("approval/requested", params);
-    }
+    // Only now, as Node's `finally` does, so Muse asking again while the card goes up is not answered either.
+    host.tools.admitting.lock().unwrap().remove(&admission.stage);
 }
 
 /// Node's `museApprovalDecidedSchema`: an acknowledgement naming the approval and command, its status and whether it ended.
@@ -1963,6 +1997,25 @@ mod tests {
         assert_eq!(next_card(&mut events).await.unwrap()["text"], json!(tool), "Muse's second ask is the user's");
         let choices: Vec<Value> = frames(dir.path(), "approval/decide").iter().map(|frame| frame["params"]["choiceId"].clone()).collect();
         assert_eq!(choices, [json!("yes"), json!("no")], "Sotto's refused allow, then the user's no, and nothing after it");
+        let _ = adapter.disconnect().await;
+    }
+
+    /// Muse asking again for a prompt whose allow is on its way gets no second answer, as Node's `admitting` swallows it.
+    #[tokio::test]
+    async fn a_prompt_asked_again_while_its_allow_is_on_its_way_is_answered_once() {
+        let (dir, adapter) = fake(json!({}));
+        let (tx, mut events) = mpsc::unbounded_channel();
+        *adapter.shared.events_tx.lock().unwrap() = Some(tx);
+        adapter.use_thread_tools(one_thread("t"));
+        adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+        let server = servers(&frames(dir.path(), "session/start")[0]).unwrap().keys().next().unwrap().clone();
+        std::fs::write(dir.path().join("script.json"), json!({ "repeatApprovalOnDecide": true }).to_string()).unwrap();
+        act(dir.path(), &adapter, "t", json!({ "type": "tool-permission", "toolName": muse_tool_name(&server, "tell_watcher") })).await;
+        assert_eq!(frames_soon(dir.path(), "approval/decide", 1).await.len(), 1);
+        // A later prompt the user must answer comes after the repeat, so the adapter has read the repeat by then.
+        act(dir.path(), &adapter, "t", json!({ "type": "permission", "text": "rm -rf build" })).await;
+        assert_eq!(next_card(&mut events).await.unwrap()["text"], "rm -rf build", "no card for the repeat");
+        assert_eq!(frames(dir.path(), "approval/decide").len(), 1, "one answer, not one for each ask");
         let _ = adapter.disconnect().await;
     }
 
