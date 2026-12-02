@@ -971,6 +971,9 @@ impl MuseAdapter {
         if let Some(built) = proc.tools.built.lock().unwrap().clone() {
             return Ok(MuseSessionTools { config: None, names: built });
         }
+        // Only a record can say personal: a thread with none yet is one this host made, and `cmd_create_thread`, the
+        // `ThreadStarted` outcome and `cmd_create_owlet` in coordinator.rs make every thread `kind: Some("project")`.
+        // Node's personal chats came with their own provider record and were never Muse's (`retiredChats.ts`).
         if !proc.session_mcp.load(Ordering::SeqCst) || record.is_some_and(is_personal) {
             return Ok(MuseSessionTools::default());
         }
