@@ -533,7 +533,11 @@ impl MspProcess {
                 };
                 let has_method = val["method"].as_str().is_some_and(|method| !method.is_empty());
 
-                if let Some(id) = val.get("id").filter(|_| !has_method) {
+                if let Some(id) = val.get("id").filter(|_| has_method) {
+                    // As in Node: MSP's questions come as notifications, so a request of Muse's own is one Sotto cannot answer.
+                    let refusal = json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "Sotto does not handle this request." } });
+                    let _ = reader_host.upgrade().map(|host| host.stdin_tx.send(refusal.to_string()));
+                } else if let Some(id) = val.get("id") {
                     // By its value, so 7.0 answers 7, and the string "7" answers nothing.
                     let waiting = whole(id).and_then(|id| reader_pending.lock().unwrap().remove(&id));
                     if let Some(tx) = waiting {
@@ -3936,6 +3940,30 @@ mod tests {
         assert!(answered(r#"{ "jsonrpc": "2.0", "id": $id, "error": { "code": -32601, "message": "No", "data": { "kind": "unsupported" } } }"#).await.unwrap_err().is(METHOD_NOT_FOUND));
         assert!(!answered(r#"{ "jsonrpc": "2.0", "id": "$id", "result": 1 }"#).await.unwrap_err().refused, "the string answers nothing");
         assert!(!host.over());
+        let _ = adapter.disconnect().await;
+    }
+
+    /// A frame with both an ID and a method is a request of Muse's own. It is refused as Node refuses it, by its own ID, and never read
+    /// as a notification: a method that is one, whole or not, changes nothing and ends nothing.
+    #[tokio::test]
+    async fn a_request_of_muses_own_is_refused() {
+        let (dir, adapter) = fake(json!({}));
+        adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+        let host = adapter.thread_procs.lock().await["t"].clone();
+        let approval = json!({ "approvalId": "approval-1", "sessionId": adapter.shared.session_of("t"), "turnId": "turn-1", "toolName": "bash", "toolCallId": "call-1", "itemId": "item-1",
+            "subject": { "kind": "shell" }, "availableChoices": [{ "choiceId": "yes", "decision": "approved", "label": "Allow once", "scope": "once" }], "currentRequirementId": { "approvalId": "approval-1", "sourceIndex": 0 } });
+        assert!(reads_as_approval(&approval));
+        for (id, method, params) in [(json!(7), "approval/request", json!({})), (json!("a-1"), "turn/completed", json!({})), (json!(8), "approval/requested", approval), (json!(9), "view/gap", json!({}))] {
+            let asked = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+            act(dir.path(), &adapter, "t", json!({ "type": "line", "line": asked.to_string() })).await;
+            // The first answer comes after the request, so the host has read that, and the second after the fake has read its refusal.
+            for _ in 0..2 {
+                host.call("session/list", json!({}), 10_000).await.unwrap();
+            }
+            let answered = std::fs::read_to_string(dir.path().join("requests.jsonl")).unwrap().lines().map(|line| serde_json::from_str::<Value>(line).unwrap()).find(|frame| frame.get("method").is_none() && frame["id"] == id);
+            assert_eq!(answered.unwrap()["error"], json!({ "code": -32601, "message": "Sotto does not handle this request." }), "{method}");
+        }
+        assert!(!host.over() && !adapter.shared.requests.lock().unwrap().any_of("t"));
         let _ = adapter.disconnect().await;
     }
 
