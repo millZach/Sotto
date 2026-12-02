@@ -442,6 +442,17 @@ impl OpenCodeServerHandle {
         }
     }
 
+    /// Ends the server without waiting for its process, for where nothing can wait.
+    fn kill_now(&self) {
+        self.closing.store(true, Ordering::SeqCst);
+        if let Some(task) = self.sse_task.lock().unwrap().take() {
+            task.abort();
+        }
+        if let Some(mut child) = self.child.lock().unwrap().take() {
+            let _ = child.start_kill();
+        }
+    }
+
     async fn shutdown(&self) {
         self.closing.store(true, Ordering::SeqCst);
         if let Some(task) = self.sse_task.lock().unwrap().take() {
@@ -620,13 +631,26 @@ impl OpenCodeSharedState {
         server.handle.shutdown().await;
     }
 
-    /// Ends a thread's session (Node's `stopSession`): its server is stopped, and its next action starts a fresh one.
+    /// Ends a thread's session (Node's `stopSession`): its server is stopped, and its next action starts a fresh one. A
+    /// start already running for it finishes first, so the server that start makes is the one stopped.
     async fn stop_session(&self, thread_id: &str) {
+        let gate = self.start_gate(thread_id);
+        let _starting = gate.lock().await;
         let server = self.servers.lock().unwrap().remove(thread_id);
         self.activity.lock().unwrap().remove(thread_id);
         self.background.lock().unwrap().remove(thread_id);
         if let Some(server) = server {
             self.stop_server(&server).await;
+        }
+    }
+
+    /// Ends a thread's session where nothing can wait: its server is ended at once, its tool servers left to go with it.
+    fn end_session_now(&self, thread_id: &str) {
+        let server = self.servers.lock().unwrap().remove(thread_id);
+        self.activity.lock().unwrap().remove(thread_id);
+        self.background.lock().unwrap().remove(thread_id);
+        if let Some(server) = server {
+            server.handle.kill_now();
         }
     }
 
@@ -1228,10 +1252,13 @@ impl ProviderAdapter for OpenCodeAdapter {
         drop(records);
         self.shared.native_to_sotto.lock().unwrap().retain(|_, sotto| sotto != thread_id);
         // Its own server goes with it, as Node's `forgetThread` stops the thread's session.
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let shared = Arc::clone(&self.shared);
-            let thread_id = thread_id.to_string();
-            runtime.spawn(async move { shared.stop_session(&thread_id).await });
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                let shared = Arc::clone(&self.shared);
+                let thread_id = thread_id.to_string();
+                runtime.spawn(async move { shared.stop_session(&thread_id).await });
+            }
+            Err(_) => self.shared.end_session_now(thread_id),
         }
     }
 
@@ -2809,6 +2836,51 @@ mod tests {
         adapter.client_updated().await.unwrap();
         assert_eq!(port_of(&adapter, "a"), None, "the next server is retired at once by an update");
         adapter.disconnect().await.unwrap();
+    }
+
+    /// A thread forgotten while its first server is still starting has that server stopped once the start finishes,
+    /// rather than left running for a thread that is gone.
+    #[tokio::test]
+    async fn a_thread_forgotten_while_its_server_starts_has_it_stopped() {
+        let fake = Fake::new(json!({ "migrationMs": 1 }));
+        let adapter = Arc::new(OpenCodeAdapter::new(fake.config()));
+        let (events, _received) = mpsc::unbounded_channel();
+        adapter.connect(events).await.unwrap();
+        // With no database, the thread's first server takes a while to start.
+        fs::remove_file(adapter.config.database()).unwrap();
+        fs::write(fake.data.join("script.json"), json!({ "migrationMs": 800 }).to_string()).unwrap();
+
+        let sending = {
+            let adapter = Arc::clone(&adapter);
+            let folder = fake.folder();
+            tokio::spawn(async move { adapter.send_message(send("x", "m-1", &folder)).await })
+        };
+        let starting = || adapter.shared.starting.lock().unwrap().get("x").is_some_and(|gate| gate.try_lock().is_err());
+        eventually(starting, "x's server is starting").await;
+        adapter.forget_thread("x");
+        let _ = sending.await.unwrap();
+        eventually(|| port_of(&adapter, "x").is_none(), "the forgotten thread's server was stopped").await;
+        adapter.disconnect().await.unwrap();
+    }
+
+    /// A thread forgotten where no runtime runs still has its server ended at once.
+    #[test]
+    fn a_thread_forgotten_outside_a_runtime_has_its_server_ended() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let fake = Fake::new(json!({ "migrationMs": 1 }));
+        let adapter = OpenCodeAdapter::new(fake.config());
+        let port = runtime.block_on(async {
+            let (events, _received) = mpsc::unbounded_channel();
+            adapter.connect(events).await.unwrap();
+            adapter.send_message(send("x", "m-1", &fake.folder())).await.unwrap();
+            port_of(&adapter, "x").unwrap()
+        });
+        adapter.forget_thread("x");
+        assert_eq!(port_of(&adapter, "x"), None);
+        runtime.block_on(async {
+            eventually(|| std::net::TcpStream::connect(("127.0.0.1", port)).is_err(), "its process ended").await;
+            adapter.disconnect().await.unwrap();
+        });
     }
 
     /// Three threads' first servers on a data folder with no database start one after another until it exists: OpenCode
