@@ -261,9 +261,19 @@ struct ServerEvents {
     session_rules: SessionRules,
 }
 
-/// Each reply still streaming, by its thread and OpenCode's message ID: the Sotto message ID, its text so far and whether
-/// it was added yet.
-type StreamingReplies = HashMap<(String, String), (String, String, bool)>;
+/// Each reply still streaming, by its thread and OpenCode's message ID.
+type StreamingReplies = HashMap<(String, String), StreamingReply>;
+
+/// One reply still streaming.
+#[derive(Default)]
+struct StreamingReply {
+    /// The Sotto message it shows as.
+    sotto_id: String,
+    /// Its text so far.
+    text: String,
+    /// Whether the message was added yet; later text is appended to it.
+    added: bool,
+}
 
 /// The rule set a thread's provider session holds, as its server made, read or changed it last; `None` until then.
 type SessionRules = Arc<Mutex<Option<Vec<Value>>>>;
@@ -552,8 +562,9 @@ struct OpenCodeSharedState {
     pending_requests: Mutex<HashMap<String, PendingOpenCodeRequest>>,
     /// Each thread's own server, by Sotto thread ID. Other locks are taken while it is held: the sweep and
     /// `stop_outdated` call `busy` under it, which takes `holds`, `active_turns`, `background`, `pending_requests` and
-    /// `awaiting_turn`, they call `let_go`, which takes `streaming_msgs` and `starting` too, the sweep takes `activity`, and `thread_server`
-    /// takes `status` and its new server's own `child`. So none of those is ever held while taking it; a thread's start gate may be.
+    /// `awaiting_turn`; they call `let_go`, which takes `streaming_msgs` and `starting` too; the sweep takes `activity`;
+    /// and `thread_server` takes `status` and its new server's own `child`. So none of those is ever held while taking
+    /// it; a thread's start gate may be.
     servers: Mutex<HashMap<String, Arc<ThreadServer>>>,
     /// One start at a time for each thread, so a thread never gets two servers.
     starting: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -672,7 +683,8 @@ impl OpenCodeSharedState {
     fn let_go(&self, thread_id: &str) {
         self.awaiting_turn.lock().unwrap().remove(thread_id);
         self.background.lock().unwrap().remove(thread_id);
-        // A reply that was still streaming ends with its server (Node's `log.release`).
+        // A reply that was still streaming ends with its server. Dropping its buffers is the Rust counterpart of Node's
+        // `log.release`, which unpins the thread's message log; it is not the same thing.
         self.streaming_msgs.lock().unwrap().retain(|(thread, _), _| thread != thread_id);
         let mut starting = self.starting.lock().unwrap();
         // Only this map holds it: nothing can take it again, since every copy is taken under this lock.
@@ -829,10 +841,16 @@ impl OpenCodeSharedState {
 
     /// An event from `owner`'s own server that ends background work: a child session's run, or a shell, whose
     /// `shell.exited` names no session (Node's `backgroundEvent`). Says whether it was one, so the caller reads it no
-    /// further. Only a run's end looks up the thread's own session, to tell a child's run from the thread's.
+    /// further. Only a thread with a record has any, as Node asks for its alias first, so a late end for a forgotten
+    /// thread leaves nothing behind; only a run's end copies its session, to tell a child's run from the thread's.
     fn background_event(&self, owner: &str, etype: &str, data: &Value) -> bool {
         let key = match etype {
-            "shell.exited" => data.get("id").and_then(Value::as_str).map(|shell| format!("shell:{shell}")),
+            "shell.exited" => {
+                if !self.records.lock().unwrap().contains_key(owner) {
+                    return false;
+                }
+                data.get("id").and_then(Value::as_str).map(|shell| format!("shell:{shell}"))
+            }
             "session.execution.succeeded" | "session.execution.failed" | "session.execution.interrupted" => {
                 let Some(session) = data.get("sessionID").and_then(Value::as_str) else {
                     return false;
@@ -911,14 +929,14 @@ impl OpenCodeSharedState {
                     return;
                 }
                 let mut map = self.streaming_msgs.lock().unwrap();
-                let entry = map
+                let reply = map
                     .entry((sotto_tid.clone(), msg_key.to_string()))
-                    .or_insert_with(|| (Uuid::new_v4().to_string(), String::new(), false));
-                entry.1.push_str(delta);
-                let msg_id = entry.0.clone();
-                if !entry.2 {
-                    entry.2 = true;
-                    let text = entry.1.clone();
+                    .or_insert_with(|| StreamingReply { sotto_id: Uuid::new_v4().to_string(), ..StreamingReply::default() });
+                reply.text.push_str(delta);
+                let msg_id = reply.sotto_id.clone();
+                if !reply.added {
+                    reply.added = true;
+                    let text = reply.text.clone();
                     drop(map);
                     self.emit(ProviderEvent::MessageAdded {
                         thread_id: sotto_tid,
@@ -956,7 +974,7 @@ impl OpenCodeSharedState {
                 }
                 let prev = self.streaming_msgs.lock().unwrap().remove(&(sotto_tid.clone(), msg_key.to_string()));
                 let (msg_id, was_added) = match prev {
-                    Some((id, _, added)) => (id, added),
+                    Some(reply) => (reply.sotto_id, reply.added),
                     None => (Uuid::new_v4().to_string(), false),
                 };
                 let msg = StoredMessage {
@@ -1505,6 +1523,7 @@ impl ProviderAdapter for OpenCodeAdapter {
             self.shared.activity.lock().unwrap().clear();
             self.shared.background.lock().unwrap().clear();
             self.shared.awaiting_turn.lock().unwrap().clear();
+            self.shared.streaming_msgs.lock().unwrap().clear();
             self.shared.starting.lock().unwrap().retain(|_, gate| Arc::strong_count(gate) > 1);
             for server in servers {
                 server.handle.shutdown().await;
@@ -2869,7 +2888,8 @@ mod tests {
         eventually(|| !adapter.shared.pending_requests.lock().unwrap().is_empty(), "the permission was shown").await;
         let port = port_of(&adapter, "a").unwrap();
         // A reply is still streaming, as one cut off mid-sentence is.
-        adapter.shared.streaming_msgs.lock().unwrap().insert(("a".into(), "msg_1".into()), ("m-a".into(), "Half".into(), true));
+        let half = StreamingReply { sotto_id: "m-a".into(), text: "Half".into(), added: true };
+        adapter.shared.streaming_msgs.lock().unwrap().insert(("a".into(), "msg_1".into()), half);
 
         fake.drive(&session, json!({ "type": "exit" }));
         let (mut cleared, mut interrupted, mut said) = (false, false, None);
@@ -2925,7 +2945,7 @@ mod tests {
         adapter.forget_thread("x");
         let _ = sending.await.unwrap();
         // The start ran to its end: a process other than the connect check's started and opened its event stream.
-        let probe = fake.of("server.info")[0]["process"].as_u64().unwrap();
+        let probe = fake.of("server.info").first().expect("the connect check read the client")["process"].as_u64().unwrap();
         let started: Vec<u64> = fake.of("fixture/process").iter().filter_map(|record| record["process"].as_u64()).filter(|pid| *pid != probe).collect();
         assert_eq!(started.len(), 1, "one server was started for x");
         assert!(fake.of("event.subscribe").iter().any(|record| record["process"].as_u64() == Some(started[0])), "its event stream opened");
@@ -3042,9 +3062,9 @@ mod tests {
     /// passes its limit: its turn ends as interrupted with Node's words. Heartbeats alone keep a quiet stream open.
     #[tokio::test]
     async fn a_silent_event_stream_ends_its_servers_turn() {
-        let fake = Fake::new(json!({ "migrationMs": 1, "heartbeatMs": 100 }));
+        let fake = Fake::new(json!({ "migrationMs": 1, "heartbeatMs": 50 }));
         let mut config = fake.config();
-        config.stream_silence = Duration::from_millis(600);
+        config.stream_silence = Duration::from_millis(300);
         let adapter = OpenCodeAdapter::new(config);
         let (events, mut received) = mpsc::unbounded_channel();
         adapter.connect(events).await.unwrap();
@@ -3053,7 +3073,7 @@ mod tests {
         eventually(|| adapter.shared.active_turns.lock().unwrap().contains_key("a"), "the turn ran").await;
         let port = port_of(&adapter, "a").unwrap();
 
-        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        tokio::time::sleep(Duration::from_millis(650)).await;
         assert_eq!(port_of(&adapter, "a"), Some(port), "heartbeats keep a stream with nothing else to say open");
         assert!(adapter.shared.active_turns.lock().unwrap().contains_key("a"));
 
