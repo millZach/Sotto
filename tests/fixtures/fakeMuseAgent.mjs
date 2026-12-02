@@ -491,6 +491,8 @@ createInterface({ input: process.stdin }).on('line', line => {
     }
     endTurn(session, 'cancelled')
   } else if (frame.method === 'approval/listPending') {
+    // `rejectPendingList` refuses every read of the open requests while it is set.
+    if (script.rejectPendingList) { fail('commandRejected', 'Scripted list refusal'); return }
     const session = hold(p.sessionId); if (!session) { fail('sessionNotFound', 'Unknown session'); return }
     const snapshot = globalThis.structuredClone({ approvals: session.pendingApprovals ?? [], userInputs: (session.pendingInputs ?? []).map(item => ({ userInputId: item.userInputId, sessionId: session.sessionId, turnId: session.activeTurnId ?? 'unknown', toolName: 'request_user_input', questions: item.questions ?? [{ id: 'q1', header: 'Fixture', question: item.text, selection: { mode: 'single' }, options: [] }] })) })
     if (script.pendingListRace) {
@@ -526,6 +528,8 @@ createInterface({ input: process.stdin }).on('line', line => {
     if (script.rejectApprovalChoice || !approval.availableChoices.some(choice => choice.choiceId === p.choiceId)) { fail('approvalChoiceInvalid', 'This choice was rejected'); return }
     // `exitOnApprovalDecide` ends this host on the next decision, before it is answered, as a host that goes away does.
     if (script.exitOnApprovalDecide) { writeFileSync(path('script.json'), JSON.stringify({ ...script, exitOnApprovalDecide: undefined })); process.exit(0) }
+    // `loseApprovalDecide` takes nothing of the next decision and answers it with words that do not read as an acknowledgement.
+    if (script.loseApprovalDecide) { writeFileSync(path('script.json'), JSON.stringify({ ...script, loseApprovalDecide: undefined })); result({ status: 'lost' }); return }
     // `repeatApprovalOnDecide` asks for the same approval once more, as a race can, before taking the decision that answers it.
     if (script.repeatApprovalOnDecide) { writeFileSync(path('script.json'), JSON.stringify({ ...script, repeatApprovalOnDecide: undefined })); notify('approval/requested', approval) }
     const terminal = p.choiceId !== 'yes' || approval.currentRequirementId.sourceIndex + 1 >= approval.fixtureStages
