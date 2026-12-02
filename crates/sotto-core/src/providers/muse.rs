@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -11,7 +11,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
 use crate::provider::{
@@ -28,6 +28,12 @@ use crate::workspace::{
 pub const MUSE_THREADS_FILE: &str = "muse-threads.json";
 /// What a turn says when its host exits under it, as Node's `THREAD_PROCESS_LOST`.
 const THREAD_PROCESS_LOST: &str = "Muse stopped before this reply finished, so it may be cut short. Send a message to carry on.";
+/// What a turn Muse 1.4.12 failed for a compacted session's servers says while the thread moves onto a copy, and what it
+/// says when the copy could not be made, as Node's `MUSE_COPYING_CONVERSATION` and `MUSE_COPY_FAILED`.
+const MUSE_COPYING_CONVERSATION: &str = "Muse could not give this thread its tools after its conversation was compacted, so Sotto is moving the thread onto a copy of the conversation. Nothing was lost. Send your message again.";
+const MUSE_COPY_FAILED: &str = "Muse could not give this thread its tools after its conversation was compacted, and Sotto could not copy the conversation. Nothing was lost. Start a new thread to carry on.";
+/// Muse 1.4.12's refusal of a compacted session's tool servers on a new host, from its turn's error.
+const MUSE_TOOL_AUDIT_FAILED: &str = "MCP startup audit failed";
 
 #[derive(Debug, Clone)]
 pub struct MuseAdapterConfig {
@@ -176,6 +182,11 @@ struct MspSessionTools {
     /// The stages of approvals whose one-time allow is on its way (`admission_stage`), so Muse asking for one again
     /// meanwhile gets no second answer (Node's `entry.admitting`).
     admitting: Mutex<HashSet<String>>,
+    /// This host resumed the session with Sotto's servers rather than starting it (Node's `resumedWithTools`).
+    resumed_with_tools: AtomicBool,
+    /// The session's history on this host holds a compaction: in what its resume with the servers served, or one Muse
+    /// made since (Node looks in the thread's fold).
+    compacted: AtomicBool,
 }
 
 /// One stage of one approval, as `admitting` keys it: Muse asks again under the same approval for each later stage, and
@@ -294,6 +305,15 @@ impl MspProcess {
         let reader_writer = writer.clone();
         let reader_tools = Arc::clone(&tools);
         let timeout_ms = config.request_timeout_ms;
+        let proc = Arc::new(Self {
+            writer,
+            child: Mutex::new(Some(child)),
+            session_mcp: AtomicBool::new(false),
+            tools,
+            gone,
+        });
+        // Weak, so the reader never keeps its host from being dropped and killed.
+        let reader_host = Arc::downgrade(&proc);
 
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
@@ -359,6 +379,18 @@ impl MspProcess {
                             }
                             continue;
                         }
+                    } else if method == "item/completed" {
+                        if params.get("item").and_then(|item| item.get("kind")).and_then(Value::as_str) == Some("compaction") {
+                            reader_tools.compacted.store(true, Ordering::SeqCst);
+                        }
+                    } else if method == "turn/completed" {
+                        if let (Some((thread_id, from)), Some(host)) = (reader_shared.tools_lost_to_compaction(&params, &reader_tools), reader_host.upgrade()) {
+                            // The move starts before the turn shows failed, so a send that follows waits for it.
+                            let gate = MoveGate::begin(&reader_shared, &thread_id, &from);
+                            let failed = reader_shared.complete_turn(thread_id.clone(), &params, Some(MUSE_COPYING_CONVERSATION));
+                            tokio::spawn(move_to_copy(host, thread_id, from, failed, gate, timeout_ms));
+                            continue;
+                        }
                     } else if method == "approval/resolved" {
                         // An approval Sotto admitted was never shown, so there is no card to clear.
                         let approval_id = params.get("approvalId").and_then(Value::as_str).unwrap_or("");
@@ -384,13 +416,7 @@ impl MspProcess {
             }
         });
 
-        Ok(Arc::new(Self {
-            writer,
-            child: Mutex::new(Some(child)),
-            session_mcp: AtomicBool::new(false),
-            tools,
-            gone,
-        }))
+        Ok(proc)
     }
 
     async fn call(&self, method: &str, params: Value, timeout_ms: u64) -> Result<Value, String> {
@@ -457,6 +483,13 @@ struct MuseSharedState {
     /// The approvals the user answered, by thread, until Muse says each is resolved: never Sotto's to answer again, even
     /// if Muse asks again before it has the user's answer (Node's `answeredRequestIds`).
     answered_approvals: Mutex<HashMap<String, HashSet<String>>>,
+    /// Sessions this run is moving or has moved a thread off, so a failure the move did not clear is not moved again
+    /// (Node's `copied`).
+    copied: Mutex<HashSet<String>>,
+    /// Threads moving onto a copy, each with word of when its move ends, which the thread's sends wait for.
+    moves: Mutex<HashMap<String, watch::Receiver<bool>>>,
+    /// Counts disconnects, so a move that fails because one stopped its host says nothing (Node's `generation`).
+    generation: AtomicU64,
 }
 
 impl MuseSharedState {
@@ -487,6 +520,9 @@ impl MuseSharedState {
             streaming_items: Mutex::new(HashMap::new()),
             pending_requests: Mutex::new(HashMap::new()),
             answered_approvals: Mutex::new(HashMap::new()),
+            copied: Mutex::new(HashSet::new()),
+            moves: Mutex::new(HashMap::new()),
+            generation: AtomicU64::new(0),
         }
     }
 
@@ -545,18 +581,7 @@ impl MuseSharedState {
     /// Node's `processLost`: a thread's host exited by itself, so its cards go, and its running turn ends as failed and
     /// says why. The thread's next send starts a new host.
     fn host_lost(&self, thread_id: &str) {
-        let mut cards = Vec::new();
-        self.pending_requests.lock().unwrap().retain(|request_id, pending| {
-            let (PendingMuseRequest::Approval { sotto_thread_id, .. } | PendingMuseRequest::UserInput { sotto_thread_id, .. }) = pending;
-            let theirs = sotto_thread_id == thread_id;
-            if theirs {
-                cards.push(request_id.clone());
-            }
-            !theirs
-        });
-        for request_id in cards {
-            self.emit(ProviderEvent::RequestCleared { thread_id: thread_id.to_string(), request_id });
-        }
+        self.clear_cards(thread_id);
         let Some(turn_id) = self.active_turns.lock().unwrap().remove(thread_id) else {
             return;
         };
@@ -570,6 +595,78 @@ impl MuseSharedState {
             self.emit(ProviderEvent::ActivityUpserted { thread_id: thread_id.to_string(), activity });
         }
         self.emit(ProviderEvent::TurnCompleted { thread_id: thread_id.to_string(), turn_id, status: "failed".into() });
+    }
+
+    /// Takes down every card the thread has up.
+    fn clear_cards(&self, thread_id: &str) {
+        let mut cards = Vec::new();
+        self.pending_requests.lock().unwrap().retain(|request_id, pending| {
+            let (PendingMuseRequest::Approval { sotto_thread_id, .. } | PendingMuseRequest::UserInput { sotto_thread_id, .. }) = pending;
+            let theirs = sotto_thread_id == thread_id;
+            if theirs {
+                cards.push(request_id.clone());
+            }
+            !theirs
+        });
+        for request_id in cards {
+            self.emit(ProviderEvent::RequestCleared { thread_id: thread_id.to_string(), request_id });
+        }
+    }
+
+    /// Node's `toolsLostToCompaction`: Muse 1.4.12 fails every turn of a compacted session whose runtime a new host built
+    /// with Sotto's servers, and nothing on that session clears it. Only that failure, on a host that resumed the session
+    /// with them and whose history holds a compaction, moves the thread, once per session in a run. Names the thread and
+    /// the session it leaves.
+    fn tools_lost_to_compaction(&self, params: &Value, tools: &MspSessionTools) -> Option<(String, String)> {
+        if muse_turn_status(params.get("terminal").and_then(Value::as_str).unwrap_or("completed")) != "failed" {
+            return None;
+        }
+        let error = params.get("error")?;
+        if error.get("kind").and_then(Value::as_str) != Some("configError") || !error.get("message").and_then(Value::as_str).is_some_and(|message| message.contains(MUSE_TOOL_AUDIT_FAILED)) {
+            return None;
+        }
+        if !tools.resumed_with_tools.load(Ordering::SeqCst) || !tools.compacted.load(Ordering::SeqCst) {
+            return None;
+        }
+        let session_id = params.get("sessionId").and_then(Value::as_str)?;
+        let thread_id = self.resolve_sotto(session_id)?;
+        if self.copied.lock().unwrap().contains(session_id) {
+            return None;
+        }
+        Some((thread_id, session_id.to_string()))
+    }
+
+    /// Ends the thread's turn as Muse says it ended, with `said` on its record when there is something to say, and
+    /// answers the record as it ended.
+    fn complete_turn(&self, sotto_tid: String, params: &Value, said: Option<&str>) -> Option<Value> {
+        let turn_id = params
+            .get("turnId")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .or_else(|| self.active_turns.lock().unwrap().get(&sotto_tid).cloned())
+            .unwrap_or_default();
+        let status = muse_turn_status(params.get("terminal").and_then(Value::as_str).unwrap_or("completed"));
+        let title = match status {
+            "interrupted" => "Turn interrupted",
+            "failed" => "Turn failed",
+            _ => "Turn completed",
+        };
+        self.active_turns.lock().unwrap().remove(&sotto_tid);
+        let running = self.turn_activities.lock().unwrap().remove(&sotto_tid);
+        let activity = running.map(|mut act| {
+            if let Some(obj) = act.as_object_mut() {
+                obj.insert("status".into(), Value::String(status.into()));
+                obj.insert("title".into(), Value::String(title.into()));
+                obj.insert("completedAt".into(), Value::String(now_iso()));
+                if let Some(said) = said {
+                    obj.insert("error".into(), json!(said));
+                }
+            }
+            self.emit(ProviderEvent::ActivityUpserted { thread_id: sotto_tid.clone(), activity: act.clone() });
+            act
+        });
+        self.emit(ProviderEvent::TurnCompleted { thread_id: sotto_tid, turn_id, status: status.into() });
+        activity
     }
 
     fn handle_notification(&self, method: &str, params: Value) {
@@ -736,43 +833,7 @@ impl MuseSharedState {
                 }
             }
             "turn/completed" => {
-                let turn_id = params
-                    .get("turnId")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string)
-                    .or_else(|| self.active_turns.lock().unwrap().get(&sotto_tid).cloned())
-                    .unwrap_or_default();
-                let terminal = params
-                    .get("terminal")
-                    .and_then(Value::as_str)
-                    .unwrap_or("completed");
-                let status = match terminal {
-                    "cancelled" | "interrupted" => "interrupted",
-                    "failed" => "failed",
-                    _ => "completed",
-                };
-                let title = match status {
-                    "interrupted" => "Turn interrupted",
-                    "failed" => "Turn failed",
-                    _ => "Turn completed",
-                };
-                self.active_turns.lock().unwrap().remove(&sotto_tid);
-                if let Some(mut act) = self.turn_activities.lock().unwrap().remove(&sotto_tid) {
-                    if let Some(obj) = act.as_object_mut() {
-                        obj.insert("status".into(), Value::String(status.into()));
-                        obj.insert("title".into(), Value::String(title.into()));
-                        obj.insert("completedAt".into(), Value::String(now_iso()));
-                    }
-                    self.emit(ProviderEvent::ActivityUpserted {
-                        thread_id: sotto_tid.clone(),
-                        activity: act,
-                    });
-                }
-                self.emit(ProviderEvent::TurnCompleted {
-                    thread_id: sotto_tid,
-                    turn_id,
-                    status: status.into(),
-                });
+                self.complete_turn(sotto_tid, &params, None);
             }
             // An update to a prompt that is the user's shows it as it now stands: the card it refreshes, or a later stage
             // of one the user answered, which needs their answer too.
@@ -943,6 +1004,107 @@ async fn admit(admission: MuseAdmission, host: AdmittingHost, shared: Arc<MuseSh
     }
     // Only now, as Node's `finally` does, so Muse asking again while the card goes up is not answered either.
     host.tools.admitting.lock().unwrap().remove(&admission.stage);
+}
+
+/// How a turn's `terminal` reads as its status.
+fn muse_turn_status(terminal: &str) -> &'static str {
+    match terminal {
+        "cancelled" | "interrupted" => "interrupted",
+        "failed" => "failed",
+        _ => "completed",
+    }
+}
+
+/// The items a resume or a fork served, inline or in a snapshot.
+fn muse_history_items(served: &Value) -> Option<&Vec<Value>> {
+    let history = served.get("history")?;
+    history.get("items").and_then(Value::as_array).or_else(|| history.get("snapshot")?.get("state")?.get("items")?.as_array())
+}
+
+/// A thread's move onto a copy of its session, which its sends wait for; letting go of it ends the move. Node makes the
+/// move the thread's open, so a send waits for it rather than reaching the session it leaves.
+struct MoveGate {
+    shared: Arc<MuseSharedState>,
+    thread_id: String,
+    generation: u64,
+    done: watch::Sender<bool>,
+}
+
+impl MoveGate {
+    fn begin(shared: &Arc<MuseSharedState>, thread_id: &str, from: &str) -> Self {
+        shared.copied.lock().unwrap().insert(from.to_string());
+        let (done, moving) = watch::channel(false);
+        shared.moves.lock().unwrap().insert(thread_id.to_string(), moving);
+        Self { shared: Arc::clone(shared), thread_id: thread_id.to_string(), generation: shared.generation.load(Ordering::SeqCst), done }
+    }
+}
+
+impl Drop for MoveGate {
+    fn drop(&mut self) {
+        self.shared.moves.lock().unwrap().remove(&self.thread_id);
+        let _ = self.done.send(true);
+    }
+}
+
+/// Node's `moveToCopy`: moves the thread onto a fork of its session, made on the host that failed it. The fork loaded its
+/// runtime there without Sotto's servers, so that host stops, and the thread's next send opens the copy on a new host
+/// that gives them, as every send resumes the thread's session. When no copy can be made, the failed turn says so and
+/// the thread stays where it was.
+async fn move_to_copy(host: Arc<MspProcess>, thread_id: String, from: String, failed: Option<Value>, gate: MoveGate, timeout_ms: u64) {
+    let shared = Arc::clone(&gate.shared);
+    if copy_session(&shared, &host, &thread_id, &from, timeout_ms).await.is_ok() {
+        return;
+    }
+    shared.copied.lock().unwrap().remove(&from);
+    // A disconnect stopped the move rather than Muse refusing it, so there is nothing to say.
+    if shared.generation.load(Ordering::SeqCst) != gate.generation {
+        return;
+    }
+    if let Some(mut activity) = failed {
+        activity["error"] = json!(MUSE_COPY_FAILED);
+        shared.emit(ProviderEvent::ActivityUpserted { thread_id, activity });
+    }
+}
+
+async fn copy_session(shared: &MuseSharedState, host: &MspProcess, thread_id: &str, from: &str, timeout_ms: u64) -> Result<(), String> {
+    // The fork's command is saved before it is asked for, so a lost answer is asked for again, not repeated.
+    let command_id = {
+        let mut records = shared.records.lock().unwrap();
+        let record = records.get_mut(thread_id).ok_or("The thread was forgotten.")?;
+        let command = record.extra.entry("forkCommandId").or_insert_with(|| json!(Uuid::new_v4().to_string()));
+        command.as_str().unwrap_or_default().to_string()
+    };
+    shared.save_records();
+    let forked = host.call("session/fork", json!({ "commandId": command_id, "sessionId": from, "excludeItems": false }), timeout_ms).await?;
+    let session_id = forked.get("session").and_then(|session| session.get("sessionId")).and_then(Value::as_str).filter(|id| !id.is_empty()).ok_or("Muse did not name the copy.")?;
+    let items = muse_history_items(&forked).ok_or("Muse did not serve the copy’s history.")?;
+    if !host.gone.load(Ordering::SeqCst) {
+        host.shutdown().await;
+    }
+    // Requests the old host raised while it forked end with it; the copy's own come when it opens.
+    shared.clear_cards(thread_id);
+    // Muse rebuilds the copy's history, reusing the old messages' items for other words. Node keeps those out of every
+    // later read of the copy, so they are saved for it; this host never reads them.
+    let rebuilt: Vec<Value> = items
+        .iter()
+        .filter(|item| matches!(item.get("kind").and_then(Value::as_str), Some("userMessage" | "agentMessage")))
+        .filter_map(|item| item.get("itemId").cloned())
+        .collect();
+    {
+        let mut records = shared.records.lock().unwrap();
+        let record = records.get_mut(thread_id).ok_or("The thread was forgotten.")?;
+        record.muse_session_id = session_id.to_string();
+        record.extra.insert("forkedMessages".into(), Value::Array(rebuilt));
+        record.extra.remove("forkCommandId");
+        record.extra.remove("endedTurn");
+    }
+    {
+        let mut native = shared.native_to_sotto.lock().unwrap();
+        native.remove(from);
+        native.insert(session_id.to_string(), thread_id.to_string());
+    }
+    shared.save_records();
+    Ok(())
 }
 
 /// Node's `museApprovalRefreshed`: an approval as a later stage leaves it, with the subject, choices and requirement that
@@ -1283,6 +1445,7 @@ impl ProviderAdapter for MuseAdapter {
 
     fn disconnect(&self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
+            self.shared.generation.fetch_add(1, Ordering::SeqCst);
             let procs: Vec<_> = self.thread_procs.lock().await.drain().collect();
             for (_, p) in procs {
                 p.shutdown().await;
@@ -1316,6 +1479,11 @@ impl ProviderAdapter for MuseAdapter {
     fn send_message(&self, req: SendMessageRequest) -> BoxFuture<'_, Result<SendMessageAck, String>> {
         Box::pin(async move {
             let started = Instant::now();
+            // A move onto a copy ends first, so the send reaches the copy rather than the session the move leaves.
+            let moving = self.shared.moves.lock().unwrap().get(&req.thread_id).cloned();
+            if let Some(mut moving) = moving {
+                let _ = moving.wait_for(|moved| *moved).await;
+            }
             let proc = self.ensure_thread_process(&req.thread_id).await?;
             let raw_model = req
                 .model_id
@@ -1379,14 +1547,23 @@ impl ProviderAdapter for MuseAdapter {
                     sid
                 }
                 Some(rec) => {
+                    // A resume that gives the servers reads the history as well, so a turn Muse 1.4.12 fails for a
+                    // compacted session's servers can be told from any other (`tools_lost_to_compaction`).
+                    let carried = tools.config.is_some();
                     let mut params = json!({
                         "sessionId": rec.muse_session_id,
-                        "excludeItems": true,
+                        "excludeItems": !carried,
                     });
                     tools.carry_in(&mut params);
                     // A refused resume fails the send with Muse's own words, as Node's open throws, rather than a turn that
                     // cannot start. Only one that went through built the runtime, so after a refusal the next asks again.
-                    proc.call("session/resume", params, self.config.request_timeout_ms).await?;
+                    let resumed = proc.call("session/resume", params, self.config.request_timeout_ms).await?;
+                    if carried {
+                        proc.tools.resumed_with_tools.store(true, Ordering::SeqCst);
+                        if muse_history_items(&resumed).is_some_and(|items| items.iter().any(|item| item.get("kind").and_then(Value::as_str) == Some("compaction"))) {
+                            proc.tools.compacted.store(true, Ordering::SeqCst);
+                        }
+                    }
                     *proc.tools.built.lock().unwrap() = Some(tools.names);
                     if rec.model_id.as_deref() != Some(raw_model.as_str()) {
                         proc.call(
@@ -2138,6 +2315,74 @@ mod tests {
         while let Ok(event) = events.try_recv() {
             assert!(!matches!(event, ProviderEvent::RequestOpened { .. }), "no card for a host that is gone");
         }
+        let _ = adapter.disconnect().await;
+    }
+
+    /// Sends `m-1` and lets its turn finish, compacts the thread, and disconnects, so the next send's new host resumes the
+    /// compacted session with the thread's servers. Answers the session it was on.
+    async fn compact_then_disconnect(dir: &Path, adapter: &MuseAdapter, events: &mut mpsc::UnboundedReceiver<ProviderEvent>) -> String {
+        adapter.use_thread_tools(one_thread("t"));
+        adapter.send_message(send("t", "m-1", dir)).await.unwrap();
+        act(dir, adapter, "t", json!({ "type": "complete", "text": "First reply" })).await;
+        assert!(!events_until(events, |event| matches!(event, ProviderEvent::TurnCompleted { .. })).await.is_empty());
+        adapter.compact("t".into()).await.unwrap();
+        adapter.disconnect().await.unwrap();
+        adapter.shared.records.lock().unwrap()["t"].muse_session_id.clone()
+    }
+
+    /// The failed turn the send after `compact_then_disconnect` ran, and what its record says.
+    async fn failed_turn(events: &mut mpsc::UnboundedReceiver<ProviderEvent>) -> Option<Value> {
+        let seen = events_until(events, |event| matches!(event, ProviderEvent::TurnCompleted { .. })).await;
+        assert!(matches!(seen.last(), Some(ProviderEvent::TurnCompleted { status, .. }) if status == "failed"), "{seen:?}");
+        seen.into_iter().rev().find_map(|event| match event {
+            ProviderEvent::ActivityUpserted { activity, .. } if activity["kind"] == "turn" => Some(activity["error"].clone()),
+            _ => None,
+        })
+    }
+
+    /// Muse 1.4.12 fails every turn of a compacted session whose runtime a new host built with Sotto's servers, and a copy
+    /// of it builds cleanly. The thread moves onto a copy, as Node's `moveToCopy` moves it, saving what Node saves, and its
+    /// next send runs on the copy, which a new host opened with the thread's servers.
+    #[tokio::test]
+    async fn a_compacted_thread_moves_onto_a_copy_when_a_new_host_cannot_give_it_its_tools() {
+        let (dir, adapter) = fake(json!({ "compactedToolsBug": true }));
+        let (tx, mut events) = mpsc::unbounded_channel();
+        *adapter.shared.events_tx.lock().unwrap() = Some(tx);
+        let before = compact_then_disconnect(dir.path(), &adapter, &mut events).await;
+        adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
+        assert_eq!(failed_turn(&mut events).await, Some(json!(MUSE_COPYING_CONVERSATION)));
+        adapter.send_message(send("t", "m-3", dir.path())).await.unwrap();
+        let forks = frames(dir.path(), "session/fork");
+        assert_eq!(forks.len(), 1);
+        assert_eq!((forks[0]["params"]["sessionId"].as_str(), forks[0]["params"]["excludeItems"].clone()), (Some(before.as_str()), json!(false)));
+        let record = adapter.shared.records.lock().unwrap()["t"].clone();
+        assert_ne!(record.muse_session_id, before, "the thread is on the copy");
+        assert!(record.extra.get("forkCommandId").is_none());
+        assert!(record.extra["forkedMessages"].as_array().is_some_and(|ids| !ids.is_empty()), "Node keeps the copy's rebuilt messages out of its log");
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join(MUSE_THREADS_FILE)).unwrap()).unwrap();
+        assert_eq!(saved["t"]["museSessionId"], json!(record.muse_session_id), "saved");
+        let resume = frames(dir.path(), "session/resume").pop().unwrap();
+        assert_eq!(resume["params"]["sessionId"], json!(record.muse_session_id));
+        assert!(servers(&resume).is_some(), "a new host opens the copy with the thread's servers");
+        act(dir.path(), &adapter, "t", json!({ "type": "complete", "text": "Second reply" })).await;
+        let seen = events_until(&mut events, |event| matches!(event, ProviderEvent::TurnCompleted { .. })).await;
+        assert!(matches!(seen.last(), Some(ProviderEvent::TurnCompleted { status, .. }) if status == "completed"), "{seen:?}");
+        let _ = adapter.disconnect().await;
+    }
+
+    /// When Muse will not copy the conversation, the failed turn says so and the thread stays on its session.
+    #[tokio::test]
+    async fn a_compacted_thread_muse_will_not_copy_stays_on_its_session() {
+        let (dir, adapter) = fake(json!({ "compactedToolsBug": true }));
+        let (tx, mut events) = mpsc::unbounded_channel();
+        *adapter.shared.events_tx.lock().unwrap() = Some(tx);
+        let before = compact_then_disconnect(dir.path(), &adapter, &mut events).await;
+        std::fs::write(dir.path().join("script.json"), json!({ "compactedToolsBug": true, "rejectFork": true }).to_string()).unwrap();
+        adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
+        assert_eq!(failed_turn(&mut events).await, Some(json!(MUSE_COPYING_CONVERSATION)));
+        let seen = events_until(&mut events, |event| matches!(event, ProviderEvent::ActivityUpserted { .. })).await;
+        assert!(matches!(seen.last(), Some(ProviderEvent::ActivityUpserted { activity, .. }) if activity["error"] == MUSE_COPY_FAILED), "{seen:?}");
+        assert_eq!(adapter.shared.records.lock().unwrap()["t"].muse_session_id, before);
         let _ = adapter.disconnect().await;
     }
 
