@@ -120,11 +120,14 @@ permission mode Muse has not confirmed still holds a send back, since a turn und
 could act without asking.
 
 (Amended December 2, 2026: the Rust host, ADR-0214, holds nothing. Before a turn it asks Muse for the mode the thread
-shows, unless that Muse process has already confirmed it, and sends nothing when Muse does not. What the thread's record
-says is never taken as confirmed. A change Muse never answers leaves the thread in the mode it shows. No mode is set under
-a running turn, so a steer goes only to a turn whose mode is confirmed. A mode Muse changes by itself is not followed: the
-next turn asks for the thread's own. The record still keeps the last mode Muse took and one it has not confirmed, so after
-a rollback Node holds the send.)
+shows, unless that Muse process has already confirmed it, and sends nothing when Muse does not. The mode Muse names as it
+starts or resumes the session there confirms it too. What the thread's record says is never taken as confirmed. A change
+Muse never answers leaves the thread in the mode it shows. No mode is set under a running turn, so a steer goes only to a
+turn whose mode is confirmed, and never to one a new Muse process finds running as it resumes the session. A mode Muse
+changes by itself is not followed: the next turn asks for the thread's own. When Muse says it left notifications out
+(`view/gap`), the session is resumed again and what Muse still asks is read before anything is sent. The record still
+keeps the last mode Muse took and one it has not confirmed, a send's own included, so after a rollback Node holds the
+send.)
 
 Bug Bot's review added three details. When Muse moves a session to another model on its own, with
 `session/modelChanged`, that model becomes the thread's, so no later send sets the one before it back; when Muse moves
