@@ -38,6 +38,8 @@ const MUSE_TURN_FAILED: &str = "Muse could not finish this turn. Nothing else wa
 const MUSE_NOT_SIGNED_IN: &str = "Muse is not signed in on this machine. Run muse login, then send again.";
 /// What a send, or a press on a card whose last answer may have reached Muse, says when Muse's open requests cannot be read.
 const MUSE_REQUESTS_UNREAD: &str = "Sotto could not read what Muse is still asking. Nothing was sent. Try again.";
+/// What a send says while the thread has a request up, in Node's words.
+const MUSE_REQUESTS_OPEN: &str = "Answer the pending Muse request before sending another prompt.";
 /// What an answer to a request says when the request has moved on, as Node's words are.
 const MUSE_REQUEST_CHANGED: &str = "This request changed. Review it and answer again.";
 const MUSE_REQUEST_OVER: &str = "That Muse request is no longer pending.";
@@ -1796,18 +1798,21 @@ impl MuseAdapter {
                     tools.carry_in(&mut params);
                     // A refused resume fails the send with Muse's own words, as Node's open throws, rather than a turn
                     // that cannot start. Only one that went through built the runtime, so the next send asks again.
-                    let resumed = proc.call("session/resume", params, self.config.request_timeout_ms).await?;
+                    proc.call("session/resume", params, self.config.request_timeout_ms).await?;
                     if carried {
                         proc.tools.resumed_with_tools.store(true, Ordering::SeqCst);
                     }
                     *proc.tools.built.lock().unwrap() = Some(tools.names);
                     // What Muse still holds is shown again, as Node's open shows it, and a card a lost connection left up
                     // for an approval it no longer holds goes. A host that cannot say is stopped, so the next send asks.
-                    let holds = resumed["pendingRequests"].as_array().is_some_and(|held| !held.is_empty());
-                    if (holds || self.shared.has_cards(&req.thread_id)) && proc.reread_approvals(&req.thread_id, &rec.muse_session_id).await.is_err() {
+                    if proc.reread_approvals(&req.thread_id, &rec.muse_session_id).await.is_err() {
                         proc.shutdown().await;
                         return Err(MUSE_REQUESTS_UNREAD.into());
                     }
+                }
+                // As Node's send refuses. The coordinator could not know of one the open has just brought back.
+                if self.shared.has_cards(&req.thread_id) {
+                    return Err(MUSE_REQUESTS_OPEN.into());
                 }
                 // A copy has not been put on the thread's settings: both are set before its first turn, the mode last, since
                 // Muse taking it is what ends that (`set_mode`). One Muse does not take fails the send.
@@ -2900,7 +2905,7 @@ mod tests {
         adapter.disconnect().await.unwrap();
         assert_eq!(adapter.answer_request(deny(&other)).await.unwrap_err(), MUSE_NOT_RUNNING);
         assert_eq!(stands(&adapter, &other), Some(ApprovalAnswer::Open));
-        adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
+        assert_eq!(adapter.send_message(send("t", "m-2", dir.path())).await.unwrap_err(), MUSE_REQUESTS_OPEN);
         adapter.answer_request(deny(&other)).await.unwrap();
         assert_eq!(choices(dir.path()), ["yes", "no", "no", "no"], "and goes once there is one");
         let _ = adapter.disconnect().await;
@@ -3053,7 +3058,7 @@ mod tests {
 
     /// Once an approval was the user's card, because Muse did not take Sotto's allow or for any other reason, answered or not,
     /// Sotto never sends its allow for it again: not after an answer was refused, not for a later stage, not on the thread's
-    /// next host and not in the next run. The next host shows it, and the user's answer goes.
+    /// next host and not in the next run. The next host shows it and takes no prompt, and the user's answer goes.
     #[tokio::test]
     async fn an_approval_that_is_the_users_stays_theirs_on_every_later_host_and_run() {
         for case in ["refused deny", "answered stage", "refused allow", "only shown"] {
@@ -3097,7 +3102,7 @@ mod tests {
             let answered = matches!(case, "refused deny" | "refused allow");
             let card_id = muse_approval_card_id(held["approvalId"].as_str().unwrap(), &held["currentRequirementId"]);
             assert_eq!(saved.contains(&card_id), answered, "Node shows a stage Muse may have an answer to as uncertain after a rollback: {case}");
-            adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
+            assert_eq!(adapter.send_message(send("t", "m-2", dir.path())).await.unwrap_err(), MUSE_REQUESTS_OPEN);
             let card = next_card(&mut events).await.unwrap();
             assert_eq!(card["id"], json!(muse_approval_card_id(held["approvalId"].as_str().unwrap(), &held["currentRequirementId"])), "{case}");
             assert_eq!(stands(&adapter, &card), Some(if answered { ApprovalAnswer::Unknown } else { ApprovalAnswer::Open }), "{case}");
@@ -3332,16 +3337,18 @@ mod tests {
         let _ = adapter.disconnect().await;
     }
 
-    /// A card for an approval Muse still holds comes back on the thread's next host, and one a lost connection left up goes
-    /// if Muse no longer holds it. A send on a host that has the session open reads nothing, and a host that cannot say what
-    /// it holds takes no turn.
+    /// Every new host reads what Muse still holds as it opens the session, whatever its resume says. A card for an approval
+    /// Muse holds comes back, and the send that brought it back starts no turn, in Node's words. One a lost connection left
+    /// up goes if Muse no longer holds it. A host that has the session open reads nothing, and one that cannot say takes no
+    /// turn.
     #[tokio::test]
     async fn a_new_host_shows_what_muse_still_asks() {
         let (dir, adapter) = fake(json!({}));
         let (tx, mut events) = mpsc::unbounded_channel();
         *adapter.shared.events_tx.lock().unwrap() = Some(tx);
-        let reads = || frames(dir.path(), "approval/listPending").len();
+        let counts = || (frames(dir.path(), "approval/listPending").len(), frames(dir.path(), "turn/start").len());
         adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
+        assert_eq!(counts(), (0, 1), "a session just started holds nothing");
         act(dir.path(), &adapter, "t", json!({ "type": "permission", "text": "make deploy" })).await;
         let card = next_card(&mut events).await.unwrap();
         act(dir.path(), &adapter, "t", json!({ "type": "exit" })).await;
@@ -3349,13 +3356,11 @@ mod tests {
         assert_eq!(stands(&adapter, &card), None);
         script(dir.path(), json!({ "rejectPendingList": true }));
         assert_eq!(adapter.send_message(send("t", "m-2", dir.path())).await.unwrap_err(), MUSE_REQUESTS_UNREAD);
-        assert_eq!((reads(), frames(dir.path(), "turn/start").len()), (1, 1));
+        assert_eq!(counts(), (1, 1));
         script(dir.path(), json!({}));
-        adapter.send_message(send("t", "m-3", dir.path())).await.unwrap();
+        assert_eq!(adapter.send_message(send("t", "m-3", dir.path())).await.unwrap_err(), MUSE_REQUESTS_OPEN);
         assert_eq!(next_card(&mut events).await.unwrap()["id"], card["id"]);
-        assert_eq!(reads(), 2);
-        adapter.send_message(send("t", "m-4", dir.path())).await.unwrap();
-        assert_eq!(reads(), 2, "a warm send reads nothing");
+        assert_eq!(counts(), (2, 1), "no turn is started over the card");
         adapter.disconnect().await.unwrap();
         assert_eq!(stands(&adapter, &card), Some(ApprovalAnswer::Open));
         let path = dir.path().join("native-sessions.json");
@@ -3363,11 +3368,13 @@ mod tests {
         let session = adapter.shared.records.lock().unwrap()["t"].muse_session_id.clone();
         stored["sessions"][&session]["pendingApprovals"] = json!([]);
         std::fs::write(&path, stored.to_string()).unwrap();
+        adapter.send_message(send("t", "m-4", dir.path())).await.unwrap();
+        assert_eq!((counts(), stands(&adapter, &card)), ((3, 2), None), "Muse no longer holds it");
         adapter.send_message(send("t", "m-5", dir.path())).await.unwrap();
-        assert_eq!((reads(), stands(&adapter, &card)), (3, None), "Muse no longer holds it");
+        assert_eq!(counts().0, 3, "a warm send reads nothing");
         adapter.disconnect().await.unwrap();
         adapter.send_message(send("t", "m-6", dir.path())).await.unwrap();
-        assert_eq!(reads(), 3, "and with nothing held or up there is nothing to read");
+        assert_eq!(counts().0, 4, "with nothing held or up it is read all the same");
         let _ = adapter.disconnect().await;
     }
 
@@ -3913,7 +3920,7 @@ mod tests {
             .filter(|frame| frame["params"]["sessionId"] == json!(copy) && !frame["method"].as_str().unwrap().starts_with("fixture/"))
             .map(|frame| (frame["method"].as_str().unwrap().to_string(), frame["params"]["mode"].clone()))
             .collect();
-        let expected = [("session/resume", json!(null)), ("session/setModel", json!(null)), ("session/setApprovalMode", json!("promptUnmatched")), ("turn/start", json!(null))];
+        let expected = [("session/resume", json!(null)), ("approval/listPending", json!(null)), ("session/setModel", json!(null)), ("session/setApprovalMode", json!("promptUnmatched")), ("turn/start", json!(null))];
         assert_eq!(of_copy, expected.map(|(method, mode)| (method.to_string(), mode)));
         assert!(record().extra.get(PENDING_MODE).is_none());
         let sets = frames(dir.path(), "session/setApprovalMode").len();
@@ -4160,7 +4167,9 @@ mod tests {
             Some(ProviderEvent::TurnCompleted { turn_id, status, .. }) => assert_eq!((turn_id.as_str(), status.as_str()), (running.turn_id.as_str(), "failed")),
             other => panic!("the running turn ended: {other:?}"),
         }
-        adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
+        assert_eq!(adapter.send_message(send("t", "m-2", dir.path())).await.unwrap_err(), MUSE_REQUESTS_OPEN, "Muse still asks");
+        adapter.answer_request(deny(&card)).await.unwrap();
+        adapter.send_message(send("t", "m-3", dir.path())).await.unwrap();
         assert_eq!(frames(dir.path(), "initialize").len(), 2, "a new host");
         let resumes = frames(dir.path(), "session/resume");
         assert_eq!(resumes.len(), 1);
