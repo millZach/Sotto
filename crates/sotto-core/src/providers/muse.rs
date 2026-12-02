@@ -793,16 +793,6 @@ impl MuseSharedState {
         saved
     }
 
-    /// Takes that back once Muse refused the answer, as Node does, so either host program shows the request as one nobody
-    /// answered.
-    fn take_back_answered(&self, thread_id: &str, card_id: &str) {
-        let mut records = self.records.lock().unwrap();
-        if let Some(record) = records.get_mut(thread_id) {
-            record.set_answered(card_id, false);
-            let _ = self.write_records(&records);
-        }
-    }
-
     /// Takes a card for the answer the user gave it, and answers what it asks, where its last answer stood and where this one
     /// does. One whose last answer may have reached Muse is taken only once that was `checked`.
     fn begin_answer(&self, thread_id: &str, card_id: &str, checked: bool) -> Result<(MuseAsk, CardAnswer, CardAnswer), String> {
@@ -817,9 +807,20 @@ impl MuseSharedState {
     }
 
     /// Says where a card's answer now stands, if the card is up in that thread and `sent` is still its answer: a later stage,
-    /// Muse's own end of the approval and a host that went each took it away for good.
+    /// Muse's own end of the approval and a host that went each took it away for good. An answer Muse refused leaves its card open,
+    /// and its ID is taken back under the same lock, as Node does, so either host program shows the request as one nobody answered.
     fn set_answer(&self, thread_id: &str, card_id: &str, sent: CardAnswer, stands: CardAnswer) -> bool {
-        self.requests.lock().unwrap().up_in(thread_id, card_id).filter(|request| request.answer == sent).map(|request| request.answer = stands).is_some()
+        let mut requests = self.requests.lock().unwrap();
+        let Some(request) = requests.up_in(thread_id, card_id).filter(|request| request.answer == sent) else {
+            return false;
+        };
+        request.answer = stands;
+        let mut records = self.records.lock().unwrap();
+        if let Some(record) = records.get_mut(thread_id).filter(|record| stands == CardAnswer::Open && record.answered(card_id)) {
+            record.set_answered(card_id, false);
+            let _ = self.write_records(&records);
+        }
+        true
     }
 
     /// Takes down the cards of a thread's requests that `over` names, by their `key` or otherwise.
@@ -2041,15 +2042,12 @@ impl MuseAdapter {
                 shared.end_requests(thread_id, |_, up| up == key);
                 Ok(())
             }
-            // Taken back before the card may be answered again, so it is never a later answer's that goes.
             Err(rejection) if rejection.is(APPROVAL_STALE) => {
-                shared.take_back_answered(thread_id, card_id);
                 set_answer(CardAnswer::Open);
                 let _ = proc.reread_requests(thread_id, session_id, self.config.request_timeout_ms).await;
                 Err(MUSE_REQUEST_CHANGED.into())
             }
             Err(rejection) if rejection.refused => {
-                shared.take_back_answered(thread_id, card_id);
                 set_answer(CardAnswer::Open);
                 Err(rejection.message)
             }
@@ -3051,7 +3049,7 @@ mod tests {
     }
 
     /// What becomes of an answer settles that answer, in its own thread. One that comes late says nothing of a later answer to the
-    /// card, which the thread's next host has shown again.
+    /// card, which the thread's next host has shown again, nor takes back that Muse may have one.
     #[tokio::test]
     async fn what_becomes_of_an_answer_settles_only_that_one() {
         let (dir, adapter) = fake(json!({}));
@@ -3064,14 +3062,16 @@ mod tests {
         shared.save_answered("t", id).unwrap();
         act(dir.path(), &adapter, "t", json!({ "type": "exit" })).await;
         host_gone(&adapter).await;
-        assert!(!shared.set_answer("t", id, first, CardAnswer::Unknown), "its card is gone");
+        for settled in [CardAnswer::Unknown, CardAnswer::Open] {
+            assert!(!shared.set_answer("t", id, first, settled), "its card is gone");
+        }
         assert_eq!(adapter.send_message(send("t", "m-2", dir.path())).await.unwrap_err(), MUSE_REQUESTS_OPEN);
         let (_, stood, second) = shared.begin_answer("t", id, true).unwrap();
         assert_eq!(stood, CardAnswer::Unknown);
         assert!(!shared.set_answer("t", id, first, CardAnswer::Open) && !shared.set_answer("other", id, second, CardAnswer::Open));
-        assert_eq!(stands(&adapter, &card), Some(second), "the later answer is still on its way");
+        assert_eq!((stands(&adapter, &card), answered_ids(dir.path())), (Some(second), vec![card["id"].clone()]), "the later answer is still on its way");
         assert!(shared.set_answer("t", id, second, CardAnswer::Open));
-        assert_eq!(stands(&adapter, &card), Some(CardAnswer::Open));
+        assert_eq!((stands(&adapter, &card), answered_ids(dir.path())), (Some(CardAnswer::Open), vec![]));
         let _ = adapter.disconnect().await;
     }
 
