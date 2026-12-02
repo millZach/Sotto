@@ -478,11 +478,8 @@ const RECLAIM_STOPPED: &str = "The host stopped before it could remove this fold
 const BRANCH_RESTORED_NOTICE: &str = "Branch restored.";
 /// A send whose check of its folder stopped before it finished: this host's own failure, so nothing went and it may go again.
 const SEND_FOLDER_UNCHECKED: &str = "Sotto could not check this thread’s working folder, so nothing was sent and nothing in the folder changed. Send it again.";
-/// What the composer's send meets while its thread's permission mode changes. Node says `EARLIER_ACTION_UNKNOWN` there, but
-/// nothing about this prompt is unknown.
-const PERMISSION_CHANGING: &str = "This thread’s permission mode is still changing, so your prompt was not sent. Your draft is saved; send it again once the change is done.";
-/// What a prompt or a settings change meets while another prompt is on its way to its thread, in Node's words
-/// (`dispatchPending`).
+/// What a prompt meets while its thread takes a new permission mode or another prompt is on its way there, and a settings
+/// change while one is, in Node's words (`dispatchPending`).
 const EARLIER_ACTION_UNKNOWN: &str = "An earlier action has an unknown result. Reconnect and inspect the provider before retrying; Sotto will not send it twice.";
 /// What a steer meets while a prompt is on its way to its thread, in Node's words (`steer`).
 const EARLIER_STEER_UNKNOWN: &str = "An earlier action is uncertain. Refresh to reconcile it; it will not be replayed.";
@@ -11242,10 +11239,8 @@ impl CoordinatorActor {
         }
 
         // The composer's send is on the global lane, not the thread's, so it would leave with the mode the user is changing.
-        // Its draft is the thread's by here, but for a revision already queued as a prompt, which is no draft to send again.
         if self.permission_changing(&thread_id) {
-            let queued = self.followups.receipts().iter().any(|r| r.thread_id == thread_id && r.draft_id == draft_id);
-            return finish_refusal(self, lane, if queued { EARLIER_ACTION_UNKNOWN } else { PERMISSION_CHANGING }.into(), reply);
+            return finish_refusal(self, lane, EARLIER_ACTION_UNKNOWN.into(), reply);
         }
 
         let mut send_cmd = Map::new();
@@ -16271,19 +16266,12 @@ mod tests {
         let setting = host.set("runtimeMode", "approval-required");
         let set = host.reached("set approval-required").await;
         let refused = host.send("Composed").await.unwrap();
-        assert_eq!((&refused["error"], &refused["threadDrafts"][0]["text"]), (&json!(PERMISSION_CHANGING), &json!("Composed")));
+        assert_eq!((&refused["error"], &refused["threadDrafts"][0]["text"]), (&json!(EARLIER_ACTION_UNKNOWN), &json!("Composed")));
         for delivery in ["now", "steer"] {
             assert_eq!(host.watcher(host.prompt(delivery, "Beside")).await.unwrap(), Err("THREAD_BUSY"), "{delivery}");
         }
         let shell = host.shell().await;
         assert_eq!((&shell["followups"], shell["threadDrafts"].as_array().unwrap().len()), (&json!([]), 1));
-        // A revision already queued as a prompt is no draft, so nobody is told to send it again.
-        let queued = json!({ "threadId": HeldHost::THREAD, "draftId": Uuid::new_v4().to_string(), "text": "Queued" });
-        let mut queue = queued.clone();
-        queue["type"] = json!("queue-followup");
-        host.run(queue).await.unwrap();
-        assert_eq!(host.run(json!({ "type": "send", "draft": queued })).await.unwrap()["error"], EARLIER_ACTION_UNKNOWN);
-        host.run(json!({ "type": "remove-followup", "threadId": HeldHost::THREAD, "itemId": host.shell().await["followups"][0]["id"] })).await.unwrap();
 
         let _ = set.send(Go::Through);
         assert_eq!(setting.await.unwrap()["error"], Value::Null);
@@ -16305,7 +16293,7 @@ mod tests {
         let first = host.reached("set high").await;
         let mode = host.set("runtimeMode", "approval-required");
         let after = host.start_command(json!({ "type": "manual-send", "threadId": HeldHost::THREAD, "text": "After" }));
-        assert_eq!(host.send("Composed").await.unwrap()["error"], PERMISSION_CHANGING);
+        assert_eq!(host.send("Composed").await.unwrap()["error"], EARLIER_ACTION_UNKNOWN);
 
         let _ = first.send(Go::Through);
         effort.await.unwrap();
