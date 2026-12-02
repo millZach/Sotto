@@ -717,7 +717,7 @@ struct MuseSharedState {
     client_update: Mutex<Option<ClientUpdateRow>>,
     records: Mutex<HashMap<String, MuseThreadRecord>>,
     active_turns: Mutex<HashMap<String, String>>,
-    /// The turn of each thread's that ended last, which is never put back as its active one.
+    /// The turn of each thread's that ended last, which the sender of its message never puts back as the active one.
     ended_turns: Mutex<HashMap<String, String>>,
     last_user_msg: Mutex<HashMap<String, String>>,
     turn_activities: Mutex<HashMap<String, Value>>,
@@ -999,7 +999,8 @@ impl MuseSharedState {
     }
 
     /// Ends the thread's turn as Muse says it ended, with `said` on its record when there is something to say, and
-    /// answers the record as it ended. A turn ends once.
+    /// answers the record as it ended. A turn ends once, and again only if it was active again: a new host can find the turn its last
+    /// one went with still running, by its ID or without one, or hear it start.
     fn complete_turn(&self, sotto_tid: String, params: &Value, said: Option<&str>) -> Option<Value> {
         let turn_id = params
             .get("turnId")
@@ -1014,8 +1015,9 @@ impl MuseSharedState {
             _ => "Turn completed",
         };
         let mut turns = self.active_turns.lock().unwrap();
+        let active = turns.get(&sotto_tid).is_some_and(|active| active.is_empty() || *active == turn_id);
         let ended = self.ended_turns.lock().unwrap().insert(sotto_tid.clone(), turn_id.clone());
-        if ended.is_some_and(|ended| !ended.is_empty() && ended == turn_id) {
+        if !active && ended.as_ref() == Some(&turn_id) {
             return None;
         }
         turns.remove(&sotto_tid);
@@ -4865,6 +4867,61 @@ mod tests {
             script(dir.path(), json!({}));
             adapter.send_message(send("t", "m-3", dir.path())).await.unwrap();
             assert_eq!(asked(dir.path()), ["turn", "turn", "turn"], "{after:?}");
+            let _ = adapter.disconnect().await;
+        }
+    }
+
+    /// A turn ended as failed with its host can still run in Muse. Where the next host finds it, by Muse's description with or without
+    /// its ID or by its stream, its own end is heard: the thread is not left running, nor held back. An end said once more changes nothing, the next turn included.
+    #[tokio::test]
+    async fn a_turn_a_new_host_finds_again_ends_again() {
+        for found in ["turn", "status", "started"] {
+            let (dir, adapter) = fake(json!({}));
+            let (tx, mut events) = mpsc::unbounded_channel();
+            *adapter.shared.events_tx.lock().unwrap() = Some(tx);
+            let turn = adapter.send_message(send("t", "m-1", dir.path())).await.unwrap().turn_id;
+            let session = adapter.shared.session_of("t").unwrap();
+            act(dir.path(), &adapter, "t", json!({ "type": "exit" })).await;
+            host_gone(&adapter).await;
+            let described = match found {
+                "turn" => json!({ "sessionId": session, "activeTurnId": turn }),
+                "status" => json!({ "sessionId": session, "status": "running", "activeTurnId": null }),
+                _ => json!({ "sessionId": session }),
+            };
+            let mut resumed = format!(r#"{{ "jsonrpc": "2.0", "id": $id, "result": {} }}"#, json!({ "session": described, "history": { "mode": "none" } }));
+            if found == "started" {
+                let started = json!({ "jsonrpc": "2.0", "method": "turn/started", "params": { "sessionId": session, "turnId": turn } });
+                resumed = format!("{started}\n{resumed}");
+            }
+            script(dir.path(), json!({ "answers": { "session/resume": resumed } }));
+            assert_eq!(adapter.send_message(send("t", "m-2", dir.path())).await.unwrap_err(), MUSE_TURN_MODE_UNKNOWN, "{found}");
+            let host = adapter.thread_procs.lock().await["t"].clone();
+            assert!(host.running("t"), "{found}");
+            let seen = |events: &mut mpsc::UnboundedReceiver<ProviderEvent>| {
+                let mut seen = Vec::new();
+                while let Ok(event) = events.try_recv() {
+                    match event {
+                        ProviderEvent::TurnStarted { .. } => seen.push("started".to_string()),
+                        ProviderEvent::TurnCompleted { status, .. } => seen.push(status),
+                        _ => {}
+                    }
+                }
+                seen
+            };
+            let before = if found == "started" { vec!["started", "failed", "started"] } else { vec!["started", "failed"] };
+            assert_eq!(seen(&mut events), before, "{found}");
+            let ended = json!({ "sessionId": session, "turnId": turn, "terminal": "completed" });
+            say(dir.path(), &adapter, "t", "turn/completed", ended.clone()).await;
+            assert!(!host.running("t") && !adapter.shared.active_turns.lock().unwrap().contains_key("t"), "{found}");
+            assert_eq!(seen(&mut events), ["completed"], "{found}");
+            say(dir.path(), &adapter, "t", "turn/completed", ended.clone()).await;
+            assert!(seen(&mut events).is_empty(), "{found}");
+            adapter.configure_thread("t".into(), None, Some("full-access".into()), None).await.unwrap();
+            adapter.send_message(send("t", "m-3", dir.path())).await.unwrap();
+            assert_eq!(asked(dir.path()), ["turn", "allowAll", "promptUnmatched", "turn"], "{found}");
+            say(dir.path(), &adapter, "t", "turn/completed", ended).await;
+            assert!(adapter.thread_procs.lock().await["t"].running("t"), "{found}");
+            assert_eq!(seen(&mut events), ["started"], "{found}");
             let _ = adapter.disconnect().await;
         }
     }
