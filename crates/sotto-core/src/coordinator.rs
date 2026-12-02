@@ -6526,7 +6526,7 @@ impl CoordinatorActor {
         let model_id = given("modelId").and_then(Value::as_str);
         let model = resolve_model(&self.models, model_id.unwrap_or(&thread.model_id));
         // A session Sotto never saw start, as a first send that failed leaves, cannot move either.
-        let has_session = started || self.providers.get(&thread.provider_id).is_some_and(|a| a.session_mode(thread_id, false) != SessionMode::NoSession);
+        let has_session = started || self.providers.get(&thread.provider_id).is_some_and(|a| a.session_mode(thread_id, false, None) != SessionMode::NoSession);
         if has_session && model_id.is_some() && !thread.provider_id.is_empty() && model.is_none_or(|m| m.provider_id != thread.provider_id) {
             return Err("Choose a model from this thread provider. Existing sessions cannot move between providers.".into());
         }
@@ -6567,10 +6567,12 @@ impl CoordinatorActor {
         }
         // A change of mode its session would not follow is refused whole, whatever else the command changes (#2973). The
         // session is the chosen model's provider's: the thread's own has none by here where the two differ.
-        let changes = |wanted: Option<&str>, has: Option<&String>| wanted.is_some_and(|mode| has.is_none_or(|has| has != mode));
-        let session = self.providers.get(&model.provider_id).map(|a| (a.name(), a.session_mode(thread_id, started)));
-        if let Some((provider, SessionMode::Keeps { unset, instead })) = session {
-            if changes(runtime_mode, thread.runtime_mode.as_ref().or(unset.as_ref())) || changes(provider_mode, thread.provider_mode.as_ref()) {
+        // Where its adapter knows the mode it runs in, that one alone may be chosen, which puts right a thread that shows another.
+        let changes = |wanted: Option<&str>, has: Option<&str>| wanted.is_some_and(|mode| has != Some(mode));
+        let saved = thread.runtime_mode.as_deref();
+        let session = self.providers.get(&model.provider_id).map(|a| (a.name(), a.session_mode(thread_id, started, saved)));
+        if let Some((provider, SessionMode::Keeps { runs_in, instead })) = session {
+            if changes(runtime_mode, runs_in.as_deref().or(saved)) || changes(provider_mode, thread.provider_mode.as_deref()) {
                 return Err(format!("{provider}’s permission mode can’t change on this host once a thread has started. Nothing was changed. {instead}"));
             }
         }
@@ -15781,7 +15783,7 @@ mod tests {
     async fn choosing_the_mode_a_session_already_runs_in_is_no_change() {
         let dir = tempdir().unwrap();
         let (coord, mock, client, thread_id) = failing_workspace(dir.path()).await;
-        mock.answer_session_mode(SessionMode::Keeps { unset: Some("approval-required".into()), instead: crate::provider::MODE_IN_A_NEW_THREAD });
+        mock.answer_session_mode(SessionMode::Keeps { runs_in: Some("approval-required".into()), instead: crate::provider::MODE_IN_A_NEW_THREAD });
         let choose = |mode: &str| coord.run_command(client.clone(), json!({ "type": "configure-thread", "threadId": thread_id, "runtimeMode": mode }).as_object().unwrap().clone());
 
         let refused = choose("full-access").await.unwrap();
@@ -15853,6 +15855,34 @@ mod tests {
         coord.shutdown().await;
     }
 
+    /// The mode a Codex session goes on in is the one that may be chosen, and choosing it puts right a thread that shows
+    /// another. That is the narrower of its record's and its thread's, whichever of them it is.
+    #[tokio::test]
+    async fn a_thread_that_shows_another_mode_than_its_session_runs_in_takes_that_one_alone() {
+        let dir = tempdir().unwrap();
+        let mut coord = full_access_codex_thread(dir.path()).await;
+        for (record, shown) in [("approval-required", "full-access"), ("full-access", "approval-required")] {
+            coord.shutdown().await;
+            let path = dir.path().join("codex-threads.json");
+            let mut records: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            records.as_object_mut().unwrap().values_mut().for_each(|thread| thread["runtimeMode"] = json!(record));
+            std::fs::write(&path, records.to_string()).unwrap();
+            coord = codex_host(dir.path());
+            codex_command(&coord, true, json!({ "type": "connect", "provider": "codex" })).await;
+            let choose = |mode: &str| codex_command(&coord, true, json!({ "type": "configure-thread", "threadId": CODEX_THREAD, "runtimeMode": mode }));
+            for mode in ["full-access", "auto"] {
+                let refused = choose(mode).await;
+                assert_eq!(refused["error"], "Codex’s permission mode can’t change on this host once a thread has started. Nothing was changed. Start a new thread in the mode you want.", "{mode}");
+                assert_eq!(refused["host"]["threads"][0]["runtimeMode"], shown, "{mode}");
+            }
+            let chosen = choose("approval-required").await;
+            assert_eq!((&chosen["error"], &chosen["host"]["threads"][0]["runtimeMode"]), (&Value::Null, &json!("approval-required")));
+            codex_turn(&coord).await;
+            assert_eq!(codex_told(dir.path(), "thread/resume"), json!(["untrusted", "read-only"]), "{record}");
+        }
+        coord.shutdown().await;
+    }
+
     /// A thread's session is its current provider's, whichever provider's model a change names, so a thread Sotto never saw
     /// start still cannot leave the provider that made it one. The provider it goes to is asked of its own.
     #[tokio::test]
@@ -15868,7 +15898,7 @@ mod tests {
         run(json!({ "type": "create-thread", "threadId": thread_id, "projectId": shell["host"]["projects"][0]["id"], "title": "Moving",
             "modelId": "native:codex:model:fixture-model", "workingCopy": "shared", "runtimeMode": "approval-required" })).await.unwrap();
 
-        let kept = || SessionMode::Keeps { unset: None, instead: crate::provider::MODE_IN_A_NEW_THREAD };
+        let kept = || SessionMode::Keeps { runs_in: None, instead: crate::provider::MODE_IN_A_NEW_THREAD };
         for (codexs, groks, error, provider, mode) in [
             (kept(), SessionMode::NoSession, json!("Choose a model from this thread provider. Existing sessions cannot move between providers."), "codex", "approval-required"),
             (SessionMode::Follows, SessionMode::NoSession, json!("Choose a model from this thread provider. Existing sessions cannot move between providers."), "codex", "approval-required"),

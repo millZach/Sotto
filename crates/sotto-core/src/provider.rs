@@ -145,9 +145,9 @@ pub enum SessionMode {
     NoSession,
     /// The next turn runs in the chosen mode, or its send fails.
     Follows,
-    /// The session keeps the mode it has. `unset` is that mode where the thread has none saved, if this host knows it, and
-    /// `instead` is what the user can do.
-    Keeps { unset: Option<String>, instead: &'static str },
+    /// The session keeps the mode it has. `runs_in` is the mode its next turn runs in, where this host knows it, whatever the
+    /// thread shows, and `instead` is what the user can do.
+    Keeps { runs_in: Option<String>, instead: &'static str },
 }
 
 /// Language-neutral provider adapter interface implemented by Codex, Claude Code, and held/mock
@@ -200,10 +200,10 @@ pub trait ProviderAdapter: Send + Sync {
 
     /// What this thread's session makes of a newly chosen permission mode, so a change it would not follow is refused rather
     /// than reported (#2973). `started` is whether Sotto has seen the session start; an adapter counts one its own record
-    /// names too, as a first send that failed leaves one. Answer `MODE_IN_A_NEW_THREAD` only where a new thread's first start
-    /// uses the mode.
-    fn session_mode(&self, _thread_id: &str, started: bool) -> SessionMode {
-        if started { SessionMode::Keeps { unset: None, instead: MODE_ON_NODE } } else { SessionMode::NoSession }
+    /// names too, as a first send that failed leaves one. `saved` is the mode the thread shows, which a send names. Answer
+    /// `MODE_IN_A_NEW_THREAD` only where a new thread's first start uses the mode.
+    fn session_mode(&self, _thread_id: &str, started: bool, _saved: Option<&str>) -> SessionMode {
+        if started { SessionMode::Keeps { runs_in: None, instead: MODE_ON_NODE } } else { SessionMode::NoSession }
     }
 
     /// Early-starts a thread's provider session when the user begins typing (`start-thread-session`),
@@ -536,8 +536,8 @@ impl ProviderAdapter for MockProviderAdapter {
         self.forgotten.lock().unwrap().push(thread_id.to_string());
     }
 
-    fn session_mode(&self, _thread_id: &str, started: bool) -> SessionMode {
-        let kept = started.then_some(SessionMode::Keeps { unset: None, instead: MODE_ON_NODE });
+    fn session_mode(&self, _thread_id: &str, started: bool, _saved: Option<&str>) -> SessionMode {
+        let kept = started.then_some(SessionMode::Keeps { runs_in: None, instead: MODE_ON_NODE });
         self.session_mode.lock().unwrap().clone().or(kept).unwrap_or(SessionMode::NoSession)
     }
 

@@ -1358,7 +1358,7 @@ impl ProviderAdapter for ClaudeAdapter {
     }
 
     /// Its process is started again in the chosen mode (`ensure_thread_session`), or the send fails.
-    fn session_mode(&self, thread_id: &str, started: bool) -> SessionMode {
+    fn session_mode(&self, thread_id: &str, started: bool, _saved: Option<&str>) -> SessionMode {
         if started || self.shared.records.lock().unwrap().contains_key(thread_id) { SessionMode::Follows } else { SessionMode::NoSession }
     }
 

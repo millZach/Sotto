@@ -1458,13 +1458,13 @@ impl ProviderAdapter for CodexAdapter {
         })
     }
 
-    fn session_mode(&self, thread_id: &str, started: bool) -> SessionMode {
+    fn session_mode(&self, thread_id: &str, started: bool, saved: Option<&str>) -> SessionMode {
         let records = self.shared.records.lock().unwrap();
         let record = records.get(thread_id);
         if !started && record.is_none() {
             return SessionMode::NoSession;
         }
-        SessionMode::Keeps { unset: record.map(|record| resumed_mode(record, None)), instead: MODE_IN_A_NEW_THREAD }
+        SessionMode::Keeps { runs_in: record.map(|record| resumed_mode(record, saved)), instead: MODE_IN_A_NEW_THREAD }
     }
 
     fn create_thread(

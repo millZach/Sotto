@@ -1543,11 +1543,11 @@ impl ProviderAdapter for OpenCodeAdapter {
         })
     }
 
-    fn session_mode(&self, thread_id: &str, started: bool) -> SessionMode {
+    fn session_mode(&self, thread_id: &str, started: bool, _saved: Option<&str>) -> SessionMode {
         if !started && !self.shared.records.lock().unwrap().contains_key(thread_id) {
             return SessionMode::NoSession;
         }
-        SessionMode::Keeps { unset: None, instead: MODE_ON_NODE }
+        SessionMode::Keeps { runs_in: None, instead: MODE_ON_NODE }
     }
 
     fn create_thread(
