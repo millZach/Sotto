@@ -239,6 +239,10 @@ function check() {
     if (!approval) return
     advanceApproval(approval); save()
     if (!action.silent) notify('approval/updated', approvalUpdate(approval))
+  } else if (action.type === 'repeat-permission') {
+    // Muse asks again for the first approval it holds, as a race can, with nothing about it changed.
+    const approval = session.pendingApprovals?.[0]
+    if (approval) notify('approval/requested', approval)
   } else if (action.type === 'permission-read-release') {
     pendingListReply?.(); pendingListReply = undefined
   } else if (action.type === 'permission') {
