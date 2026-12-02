@@ -308,6 +308,39 @@ describe('the activity a pane is given beside a history window', () => {
     expect(f.published().messages[0]?.id).toBe('long-u0')
     expect(f.pane()).toHaveLength(90)
   })
+
+  it('keeps unanchored child turns whose parent or assignment sits above the window out of the pane, without hiding children of visible turns', async () => {
+    const f = await longThread()
+    const aboveParent = f.provider.activities!.find(record => record.id === 'cmd-5')!
+    f.provider.messages = [
+      ...f.provider.messages,
+      { id: 'long-news-reply', role: 'assistant', text: 'News reply', createdAt: at(120), turnMessageId: 'named-news-turn' },
+    ]
+    f.provider.activities = [
+      ...f.provider.activities!,
+      { id: 'late-child-by-parent', turnId: 'child-turn-parent', parentId: aboveParent.id, sequence: 900, kind: 'subagent', title: 'Subagent', status: 'completed' },
+      { id: 'late-child-by-assign', turnId: 'child-turn-assign', sequence: 901, kind: 'subagent', title: 'Subagent', status: 'completed', agents: [{ id: 'a1', status: 'completed', assignmentId: aboveParent.id }] },
+      { id: 'late-child-sibling', turnId: 'child-turn-assign', sequence: 902, kind: 'subagent', title: 'Subagent', status: 'completed', agents: [] },
+      // A visible wait in loaded turn t25 referencing the above-window assignment must keep its own unanchored child visible.
+      { id: 'visible-wait', turnId: 't25', afterMessageId: 'long-u25', sequence: 903, kind: 'subagent', title: 'Subagent', status: 'completed', agents: [{ id: 'a1', status: 'completed', assignmentId: aboveParent.id }] },
+      { id: 'child-of-visible-wait', turnId: 'child-turn-visible', parentId: 'visible-wait', sequence: 904, kind: 'subagent', title: 'Subagent', status: 'completed' },
+      // A wait in a turn named by a visible reply's turnMessageId, and a dated news turn (even with an undated sibling wait), both stay visible.
+      { id: 'named-news-wait', turnId: 'named-news-turn', sequence: 905, kind: 'subagent', title: 'Subagent', status: 'completed', agents: [{ id: 'a1', status: 'completed', assignmentId: aboveParent.id }] },
+      { id: 'dated-news-wait', turnId: 'dated-news-turn', sequence: 906, kind: 'subagent', title: 'Subagent', status: 'completed', startedAt: at(121), agents: [{ id: 'a1', status: 'completed', assignmentId: aboveParent.id }] },
+      { id: 'dated-news-undated-sibling', turnId: 'dated-news-turn', sequence: 907, kind: 'subagent', title: 'Subagent', status: 'completed', agents: [{ id: 'a1', status: 'completed', assignmentId: aboveParent.id }] },
+    ]
+    f.adapter.emit()
+    await f.host.snapshot()
+    const ids = new Set(f.pane().map(record => record.id))
+    expect(ids.has('late-child-by-parent')).toBe(false)
+    expect(ids.has('late-child-by-assign')).toBe(false)
+    expect(ids.has('late-child-sibling')).toBe(false)
+    expect(ids.has('visible-wait')).toBe(true)
+    expect(ids.has('child-of-visible-wait')).toBe(true)
+    expect(ids.has('named-news-wait')).toBe(true)
+    expect(ids.has('dated-news-wait')).toBe(true)
+    expect(ids.has('dated-news-undated-sibling')).toBe(true)
+  })
 })
 
 /** A provider that says what changed rather than publishing a whole history (issue #120). */
