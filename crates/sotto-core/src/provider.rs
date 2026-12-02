@@ -180,6 +180,14 @@ pub trait ProviderAdapter: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// Whether this thread's session keeps the permission mode it has whatever mode is chosen, so a change of it is refused
+    /// rather than reported and not followed (#2973). `started` is whether Sotto has seen the session start; an adapter
+    /// that answers by it counts a session its own record names too, as a first send that failed leaves one. Answer false
+    /// for a session only where the next turn runs in the chosen mode or its send fails.
+    fn keeps_permission_mode(&self, _thread_id: &str, started: bool) -> bool {
+        started
+    }
+
     /// Early-starts a thread's provider session when the user begins typing (`start-thread-session`),
     /// matching `startThreadSession` in `src/main/agents/control.ts`.
     fn start_thread_session(&self, _thread_id: String, _cwd: String) -> BoxFuture<'_, Result<(), String>> {

@@ -4243,10 +4243,11 @@ impl WatcherMaster {
             cmd.insert("type".into(), json!("configure-thread"));
             cmd.insert("threadId".into(), json!(cur.target.thread_id));
             cmd.insert("runtimeMode".into(), json!(runtime_mode));
+            // A refused change comes back as the state's error, as Node reads it.
             if coordinator
                 .run_command(local_desktop_client(), cmd)
                 .await
-                .is_err()
+                .map_or(true, |shell| !shell["error"].is_null())
             {
                 let _ = self.records.update(|rec| {
                     rec.last_runtime_mode = previous;

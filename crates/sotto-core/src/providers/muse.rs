@@ -870,6 +870,11 @@ impl ProviderAdapter for MuseAdapter {
         })
     }
 
+    /// `session/setApprovalMode` gives it the chosen mode, now or before the next turn, or the send fails.
+    fn keeps_permission_mode(&self, _thread_id: &str, _started: bool) -> bool {
+        false
+    }
+
     fn create_thread(
         &self,
         _thread_id: String,

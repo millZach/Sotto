@@ -6599,6 +6599,13 @@ impl CoordinatorActor {
         if grants && !client.may_answer {
             return Err(REMOTE_PERMISSION_DENIED.into());
         }
+        // A change of mode its session would not follow is refused whole, whatever else the command changes (#2973).
+        let changes = |wanted: Option<&str>, has: &Option<String>| wanted.is_some_and(|mode| has.as_deref() != Some(mode));
+        if changes(runtime_mode, &thread.runtime_mode) || changes(provider_mode, &thread.provider_mode) {
+            if let Some(adapter) = self.providers.get(&model.provider_id).filter(|a| a.keeps_permission_mode(thread_id, started)) {
+                return Err(format!("{}’s permission mode can’t change on this host once a thread has started. Nothing was changed. Start a new thread in the mode you want.", adapter.name()));
+            }
+        }
         // The composer's send is on another lane and names the settings the thread had when it left, so none change under
         // it. Node's dispatch asks this last, of any settings.
         if self.in_flight_sends.contains_key(thread_id) {
@@ -15732,6 +15739,45 @@ mod tests {
         assert_eq!(changed["notice"], "Thread settings saved.");
         let unknown = run(client.clone(), json!({ "type": "create-project", "provider": "nobody", "title": "Probe", "path": fresh.to_string_lossy() })).await.unwrap_err();
         assert_eq!(unknown.code, HostErrorCode::InvalidRequest);
+        coord.shutdown().await;
+    }
+
+    /// A permission mode the session would not follow is refused whole (#2973): the thread keeps its mode and everything else
+    /// the command named, and Watcher's own thread is not reported changed either. A thread with no session takes any.
+    #[tokio::test]
+    async fn a_mode_the_session_would_not_follow_is_refused_whole() {
+        let dir = tempdir().unwrap();
+        let (coord, mock, client, thread_id) = failing_workspace(dir.path()).await;
+        let configure = |extra: Value| {
+            let mut command = json!({ "type": "configure-thread", "threadId": thread_id });
+            command.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            coord.run_command(client.clone(), command.as_object().unwrap().clone())
+        };
+        let widened = configure(json!({ "runtimeMode": "full-access" })).await.unwrap();
+        assert_eq!((&widened["error"], &widened["host"]["threads"][0]["runtimeMode"]), (&Value::Null, &json!("full-access")));
+        fail_a_turn(&coord, &mock, &client, &thread_id).await;
+
+        let effort = coord.shell(true).await.unwrap()["host"]["threads"][0]["reasoningEffort"].clone();
+        let refused = configure(json!({ "runtimeMode": "approval-required", "reasoningEffort": "high" })).await.unwrap();
+        assert_eq!(refused["error"], "Codex’s permission mode can’t change on this host once a thread has started. Nothing was changed. Start a new thread in the mode you want.");
+        let thread = &refused["host"]["threads"][0];
+        assert_eq!((&thread["runtimeMode"], &thread["reasoningEffort"]), (&json!("full-access"), &effort));
+        assert_ne!(effort, "high");
+
+        let mut watcher = crate::watcher::WatcherMaster::new(dir.path(), "00000000-0000-4000-8000-000000000001", false);
+        watcher.records.update(|record| {
+            record.current = Some(crate::watcher::WatcherIdentity {
+                target: crate::watcher::WatcherThreadTarget::new("00000000-0000-4000-8000-000000000001", &thread_id),
+                project_id: "watcher".into(), provider: "codex".into(), creation_operation_id: Uuid::new_v4().to_string(), created_at: now_iso(),
+            });
+            Ok(())
+        }).unwrap();
+        let told = watcher.set_permission(&json!({ "runtimeMode": "approval-required" }), &coord, None).await;
+        assert_eq!((&told["code"], &watcher.records.view().last_runtime_mode), (&json!("PROVIDER_UNAVAILABLE"), &None));
+
+        // The mode it has, named beside an effort, is no change of mode.
+        let changed = configure(json!({ "runtimeMode": "full-access", "reasoningEffort": "high" })).await.unwrap();
+        assert_eq!((&changed["error"], &changed["host"]["threads"][0]["reasoningEffort"]), (&Value::Null, &json!("high")));
         coord.shutdown().await;
     }
 

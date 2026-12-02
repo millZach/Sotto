@@ -1335,6 +1335,10 @@ impl ProviderAdapter for AcpAdapter {
         })
     }
 
+    fn keeps_permission_mode(&self, thread_id: &str, started: bool) -> bool {
+        started || self.shared.records.lock().unwrap().contains_key(thread_id)
+    }
+
     fn create_thread(
         &self,
         _thread_id: String,

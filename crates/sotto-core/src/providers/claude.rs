@@ -1357,6 +1357,11 @@ impl ProviderAdapter for ClaudeAdapter {
         })
     }
 
+    /// Its process is started again in the chosen mode (`ensure_thread_session`), or the send fails.
+    fn keeps_permission_mode(&self, _thread_id: &str, _started: bool) -> bool {
+        false
+    }
+
     fn create_thread(
         &self,
         _thread_id: String,

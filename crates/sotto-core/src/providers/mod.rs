@@ -430,6 +430,33 @@ mod tests {
         }
     }
 
+    /// Only Claude Code and Muse put a session into a newly chosen permission mode (#2973). The others keep a session's for
+    /// good, and count one their own record names though Sotto never saw it start, as a first send that failed leaves.
+    #[test]
+    fn each_provider_says_whether_a_session_keeps_its_permission_mode() {
+        use crate::provider::ProviderAdapter;
+        use acp::AcpFlavor::{Antigravity, Cursor, Devin, Grok, Hermes};
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().to_path_buf();
+        let store = |file: &str, field: &str| std::fs::write(data.join(file), json!({ "begun": { field: "native-1", "cwd": "/w" } }).to_string()).unwrap();
+        store("codex-threads.json", "codexThreadId");
+        store("opencode-threads.json", "sessionId");
+        let mut keeping: Vec<Box<dyn ProviderAdapter>> = vec![
+            Box::new(codex::CodexAdapter::new(codex::CodexAdapterConfig::native(data.clone()))),
+            Box::new(opencode::OpenCodeAdapter::new(opencode::OpenCodeAdapterConfig::native(data.clone()))),
+        ];
+        for flavor in [Grok, Devin, Cursor, Antigravity, Hermes] {
+            store(flavor.threads_file(), flavor.session_id_field());
+            keeping.push(Box::new(acp::AcpAdapter::new(acp::AcpAdapterConfig::native(flavor, data.clone()))));
+        }
+        for adapter in keeping {
+            let keeps = |thread: &str, started| adapter.keeps_permission_mode(thread, started);
+            assert_eq!((keeps("new", false), keeps("begun", false), keeps("new", true)), (false, true, true), "{}", adapter.id());
+        }
+        assert!(!claude::ClaudeAdapter::new(claude::ClaudeAdapterConfig::native(data.clone())).keeps_permission_mode("begun", true));
+        assert!(!muse::MuseAdapter::new(muse::MuseAdapterConfig::native(data.clone())).keeps_permission_mode("begun", true));
+    }
+
     /// Node keys a provider store by the adapter's own ID for each thread, which `threads.json` binds to the Sotto thread.
     /// On forge none of Node's threads matched a Rust lookup by Sotto ID, so every send there began a fresh session.
     #[test]
