@@ -497,8 +497,8 @@ struct MuseSharedState {
     /// again before it has the user's answer, and an update for a stage the user answered shows nothing.
     answered_approvals: Mutex<HashMap<String, HashMap<String, Vec<Value>>>>,
     /// Sessions this run is moving or has moved a thread off, so a failure the move did not clear is not moved again
-    /// (Node's `copied`).
-    copied: Mutex<HashSet<String>>,
+    /// (Node's `copied`), each with the thread it was the session of.
+    copied: Mutex<HashMap<String, String>>,
     /// Threads moving onto a copy, each with word of when its move ends, which the thread's sends wait for.
     moves: Mutex<HashMap<String, watch::Receiver<bool>>>,
     /// Counts disconnects, so a move that fails because one stopped its host says nothing (Node's `generation`).
@@ -533,7 +533,7 @@ impl MuseSharedState {
             streaming_items: Mutex::new(HashMap::new()),
             pending_requests: Mutex::new(HashMap::new()),
             answered_approvals: Mutex::new(HashMap::new()),
-            copied: Mutex::new(HashSet::new()),
+            copied: Mutex::new(HashMap::new()),
             moves: Mutex::new(HashMap::new()),
             generation: AtomicU64::new(0),
         }
@@ -733,7 +733,7 @@ impl MuseSharedState {
         if !self.records.lock().unwrap().get(&thread_id).is_some_and(|record| record.history_compacted) {
             return None;
         }
-        if self.copied.lock().unwrap().contains(session_id) {
+        if self.copied.lock().unwrap().contains_key(session_id) {
             return None;
         }
         Some((thread_id, session_id.to_string()))
@@ -1114,7 +1114,7 @@ struct MoveGate {
 
 impl MoveGate {
     fn begin(shared: &Arc<MuseSharedState>, thread_id: &str, from: &str) -> Self {
-        shared.copied.lock().unwrap().insert(from.to_string());
+        shared.copied.lock().unwrap().insert(from.to_string(), thread_id.to_string());
         let (done, moving) = watch::channel(false);
         shared.moves.lock().unwrap().insert(thread_id.to_string(), moving);
         Self { shared: Arc::clone(shared), thread_id: thread_id.to_string(), generation: shared.generation.load(Ordering::SeqCst), done }
@@ -1397,7 +1397,8 @@ impl ProviderAdapter for MuseAdapter {
     /// Lets go of a deleted thread's alias record (ADR-0140 decision 4), as Node's adapter `forgetThread` removes it:
     /// its entry in this provider's `*-threads.json` goes, under the records lock so no save from an earlier copy
     /// writes it back, and so does the adapter's own map to it. Its host stops, as Node's `forgetThread` stops its
-    /// session, since it holds the bearer token of each of the thread's servers, and the name its servers went by goes.
+    /// session, since it holds the bearer token of each of the thread's servers, and the name its servers went by goes,
+    /// with what was kept for its answers and its moves onto a copy.
     fn forget_thread(&self, thread_id: &str) {
         self.server_suffixes.lock().unwrap().remove(thread_id);
         // The host map's lock can be held while another thread's host starts, so a task waits for it. Without a runtime
@@ -1418,6 +1419,8 @@ impl ProviderAdapter for MuseAdapter {
         drop(records);
         self.shared.native_to_sotto.lock().unwrap().retain(|_, sotto| sotto != thread_id);
         self.shared.answered_approvals.lock().unwrap().remove(thread_id);
+        self.shared.copied.lock().unwrap().retain(|_, thread| thread != thread_id);
+        self.shared.moves.lock().unwrap().remove(thread_id);
     }
 
     fn id(&self) -> &str {
@@ -2548,15 +2551,20 @@ mod tests {
     }
 
     /// Forgetting a thread stops its host, which holds its servers' token, as Node's `forgetThread` stops its session, and
-    /// lets go of the name its servers went by.
+    /// lets go of the name its servers went by and of everything kept for its moves and answers.
     #[tokio::test]
     async fn forgetting_a_thread_stops_its_host() {
         let (dir, adapter) = fake(json!({}));
         adapter.use_thread_tools(one_thread("t"));
         adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
         let host = adapter.thread_procs.lock().await["t"].clone();
+        adapter.shared.copied.lock().unwrap().insert("moved-off".into(), "t".into());
+        adapter.shared.moves.lock().unwrap().insert("t".into(), watch::channel(false).1);
+        adapter.shared.mark_answered("t", "approval-1", &json!({ "approvalId": "approval-1", "sourceIndex": 0 }));
         adapter.forget_thread("t");
         assert!(!adapter.server_suffixes.lock().unwrap().contains_key("t"), "its servers' name is let go");
+        assert!(adapter.shared.copied.lock().unwrap().is_empty() && adapter.shared.moves.lock().unwrap().is_empty(), "and its moves");
+        assert!(adapter.shared.answered_approvals.lock().unwrap().is_empty(), "and its answers");
         let deadline = Instant::now() + Duration::from_secs(10);
         while adapter.thread_procs.lock().await.contains_key("t") && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;
