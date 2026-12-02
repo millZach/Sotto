@@ -2501,7 +2501,6 @@ fn muse_question_key(user_input_id: &Value) -> String {
     muse_id("input", user_input_id.as_str().unwrap_or_default())
 }
 
-/// An approval as the thread's card for its current stage.
 /// What an approval asks, by its subject's kind: Node's words for a file and for a host, and otherwise what the subject names. A card
 /// that left the file or the host out would have the user allow what it does not show.
 fn muse_approval_text(approval: &Value) -> String {
@@ -2521,6 +2520,7 @@ fn muse_approval_text(approval: &Value) -> String {
     }
 }
 
+/// An approval as the thread's card for its current stage.
 fn muse_approval_card(card_id: &str, approval: &Value) -> Value {
     let text = muse_approval_text(approval);
     json!({
