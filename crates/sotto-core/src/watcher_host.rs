@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-use crate::coordinator::{ClientContext, CoordinatorHandle, MoveGuard};
+use crate::coordinator::{ClientContext, CoordinatorHandle, WatcherPrompt};
 use crate::desktop_clients::DesktopClients;
 use crate::ops::{working_copy_options, WorkingCopyOptions};
 use crate::watcher::{
@@ -58,7 +58,7 @@ const RUNTIME_MODE_ORDER: &[&str] = &[
 const PAGE_TTL: Duration = Duration::from_secs(60);
 const PAGES_MAX: usize = 16;
 const EVIDENCE_PER_THREAD_MAX: usize = 100;
-const RUNNING_TURN_HOLD: &str = "This thread is already running a turn. Wait for its news, steer it, or queue a follow-up instead.";
+pub(crate) const RUNNING_TURN_HOLD: &str = "This thread is already running a turn. Wait for its news, steer it, or queue a follow-up instead.";
 const USER_TURN_RUNNING: &str = "The user’s own turn is running in this thread. Wait for it to finish, or steer it.";
 const WATCH_PAUSED_HOLD: &str = "This watch is paused while the user’s turn is running. Wait for it to finish before sending.";
 
@@ -713,9 +713,9 @@ pub fn parse_watcher_host_read(raw: &Value) -> Result<WatcherHostRead, String> {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-struct WatcherRefusal {
-    code: &'static str,
-    message: String,
+pub(crate) struct WatcherRefusal {
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
     retryable: bool,
     receipt: Option<Value>,
     history_cursor: Option<Value>,
@@ -753,23 +753,41 @@ impl WatcherRefusal {
     }
 }
 
-fn refuse(code: &'static str, message: impl Into<String>) -> WatcherRefusal {
+pub(crate) fn refuse(code: &'static str, message: impl Into<String>) -> WatcherRefusal {
     WatcherRefusal::new(code, message, false)
 }
 
-fn refuse_retryable(code: &'static str, message: impl Into<String>) -> WatcherRefusal {
+pub(crate) fn refuse_retryable(code: &'static str, message: impl Into<String>) -> WatcherRefusal {
     WatcherRefusal::new(code, message, true)
 }
 
-/// What a thread's queue holds that a prompt sent now may not pass, in Node's words (`watcherSendHolds.ts`). A wake-up is
-/// Sotto's and holds nothing back.
-fn queue_hold(shell: &Value, thread_id: &str) -> Option<WatcherRefusal> {
-    let queue = shell.get("followups").and_then(Value::as_array)?;
-    let held: Vec<&str> = queue
-        .iter()
-        .filter(|item| item["threadId"] == thread_id && item["wakeUp"] != true)
-        .filter_map(|item| item["status"].as_str())
-        .collect();
+/// A prompt of Watcher's as its operation names it, held to nothing yet.
+fn watcher_prompt(op: &WatcherOperation, text: &str, delivery: &str) -> WatcherPrompt {
+    WatcherPrompt {
+        thread_id: op.target.thread_id.clone(),
+        text: text.into(),
+        draft_id: op.draft_id.clone().unwrap_or_default(),
+        message_id: op.message_id.clone().unwrap_or_default(),
+        delivery: delivery.into(),
+        admitted: None,
+        expected_turn_id: op.expected_turn_id.clone(),
+        expected_last_user_message_id: op.expected_last_user_message_id.clone(),
+    }
+}
+
+/// What the call whose prompt the coordinator turned down is told: the refusal as it was made, which the record keeps only
+/// the code of.
+fn in_its_own_words(sent: Result<(String, Option<String>), WatcherRefusal>, result: Value) -> Value {
+    match sent {
+        Err(refused) => refused.with_receipt(result["receipt"].clone()).to_value(),
+        Ok(_) => result,
+    }
+}
+
+/// What a thread's queue, given by its prompts' statuses, holds that a prompt sent now may not pass, in Node's words
+/// (`watcherSendHolds.ts`). A wake-up is Sotto's and holds nothing back, so the caller leaves it out.
+pub(crate) fn queue_hold<'a>(queued: impl Iterator<Item = &'a str>) -> Option<WatcherRefusal> {
+    let held: Vec<&str> = queued.collect();
     if held.contains(&"uncertain") {
         return Some(refuse("DELIVERY_UNCERTAIN", "An earlier send to this thread is unconfirmed, and Sotto will not send it twice. Read the thread to see what happened, and tell the user if it stays unconfirmed. Nothing was sent."));
     }
@@ -1127,7 +1145,7 @@ pub struct WatcherHostService {
     host_id: String,
     coordinator: CoordinatorHandle,
     desktops: Option<Arc<Mutex<DesktopClients>>>,
-    record_store: Arc<Mutex<WatcherRecordStore>>,
+    record_store: Mutex<WatcherRecordStore>,
     runtime: Mutex<WatcherHostRuntime>,
     tx_lock: tokio::sync::Mutex<()>,
     notify_tx: broadcast::Sender<()>,
@@ -1146,7 +1164,7 @@ impl WatcherHostService {
             host_id,
             coordinator,
             desktops: None,
-            record_store: Arc::new(Mutex::new(store)),
+            record_store: Mutex::new(store),
             runtime: Mutex::new(WatcherHostRuntime::default()),
             tx_lock: tokio::sync::Mutex::new(()),
             notify_tx,
@@ -2660,7 +2678,7 @@ impl WatcherHostService {
                 "THREAD_TAKEN_OVER" => {
                     "The user sent this thread an instruction first, so this was not sent. Read it before sending again."
                 }
-                "THREAD_BUSY" => RUNNING_TURN_HOLD,
+                "THREAD_BUSY" => "This thread was busy when the prompt came, so it was not sent. Read the thread before sending again.",
                 "REQUEST_NOT_ACTIVE" => {
                     "This Watcher request has stopped. Nothing was sent."
                 }
@@ -3270,7 +3288,9 @@ impl WatcherHostService {
                 if delivery == "now" && is_thread_turn_running(t) {
                     return Err(refuse("THREAD_BUSY", RUNNING_TURN_HOLD));
                 }
-                if let Some(held) = queue_hold(shell, &operation.target.thread_id).filter(|_| delivery == "now") {
+                let queued = shell["followups"].as_array().into_iter().flatten();
+                let queued = queued.filter(|item| item["threadId"] == operation.target.thread_id.as_str() && item["wakeUp"] != true);
+                if let Some(held) = queue_hold(queued.filter_map(|item| item["status"].as_str())).filter(|_| delivery == "now") {
                     return Err(held);
                 }
                 if delivery == "steer" {
@@ -3534,17 +3554,9 @@ impl WatcherHostService {
                 let delivery = sent.delivery.as_deref().unwrap_or("now").to_string();
                 let send_res = self
                     .coordinator
-                    .watcher_send_message(
-                        op.target.thread_id.clone(),
-                        sent.text.clone(),
-                        op.draft_id.clone().unwrap_or_default(),
-                        op.message_id.clone().unwrap_or_default(),
-                        delivery,
-                        self.dispatch_guard(&op.id),
-                        client.clone(),
-                    )
+                    .watcher_send_message(watcher_prompt(op, &sent.text, &delivery), client.clone())
                     .await;
-                self.commit_send_outcome(op, send_res)?;
+                self.commit_send_outcome(op, &send_res)?;
                 let shell = self.refresh_shell(may_answer).await?;
                 self.observe_shell(&shell);
                 let record = self.record_snapshot();
@@ -3553,7 +3565,7 @@ impl WatcherHostService {
                     .iter()
                     .find(|o| o.id == op.id)
                     .unwrap_or(op);
-                Ok(self.operation_result(&shell, &record, call, live))
+                Ok(in_its_own_words(send_res, self.operation_result(&shell, &record, call, live)))
             }
             WatcherControlCall::StopThread(_) => {
                 // First check if this stop targets a waiting check in the check queue (`watcher-check-stop`).
@@ -3842,12 +3854,12 @@ impl WatcherHostService {
         if let Some(Some(ref sp)) = create.speed {
             create_cmd.insert("speed".into(), Value::String(sp.clone()));
         }
-        match perm {
+        match &perm {
             WatcherPermission::Runtime { mode } => {
-                create_cmd.insert("runtimeMode".into(), Value::String(mode));
+                create_cmd.insert("runtimeMode".into(), json!(mode));
             }
             WatcherPermission::Provider { choice_id } => {
-                create_cmd.insert("providerMode".into(), Value::String(choice_id));
+                create_cmd.insert("providerMode".into(), json!(choice_id));
             }
         }
         create_cmd.insert("workingCopy".into(), Value::String(wc_mode.into()));
@@ -3874,26 +3886,26 @@ impl WatcherHostService {
         let send_res = self
             .coordinator
             .watcher_send_message(
-                op.target.thread_id.clone(),
-                create.first_prompt.clone(),
-                op.draft_id.clone().unwrap_or_default(),
-                op.message_id.clone().unwrap_or_default(),
-                "now".into(),
-                self.dispatch_guard(&op.id),
+                WatcherPrompt { admitted: Some(perm), ..watcher_prompt(op, &create.first_prompt, "now") },
                 client.clone(),
             )
             .await;
-        self.commit_send_outcome(op, send_res)?;
+        self.commit_send_outcome(op, &send_res)?;
         let latest_shell = self.refresh_shell(may_answer).await?;
         self.observe_shell(&latest_shell);
         let rec = self.record_snapshot();
         let live = rec.operations.iter().find(|o| o.id == op.id).unwrap_or(op);
-        Ok(self.operation_result(
+        let result = self.operation_result(
             &latest_shell,
             &rec,
             &WatcherControlCall::StartThread(Box::new(create.clone())),
             live,
-        ))
+        );
+        let send_res = send_res.map_err(|refused| WatcherRefusal {
+            message: format!("The thread was started, but its first prompt was not sent. Send it to that thread rather than start another. {}", refused.message),
+            ..refused
+        });
+        Ok(in_its_own_words(send_res, result))
     }
 
     fn resolve_working_copy(
@@ -4005,21 +4017,10 @@ impl WatcherHostService {
         Ok((mode, existing_path, base_branch))
     }
 
-    /// Asked as Watcher's prompt leaves its thread's lane, as Node's `guardOperation`: a Stop that came while it waited ended
-    /// its operation, so it goes no further.
-    fn dispatch_guard(&self, operation_id: &str) -> MoveGuard {
-        let (store, id) = (Arc::clone(&self.record_store), operation_id.to_string());
-        Box::new(move || {
-            let store = store.lock().map_err(|_| "Sotto could not read Watcher's record. Nothing was sent.".to_string())?;
-            let stopped = store.view().operations.iter().any(|o| o.id == id && o.delivery_state == "failed");
-            if stopped { Err("This operation was cancelled before dispatch. Nothing was sent.".into()) } else { Ok(()) }
-        })
-    }
-
     fn commit_send_outcome(
         &self,
         op: &WatcherOperation,
-        send_res: Result<(String, Option<String>), crate::coordinator::CoordinatorError>,
+        send_res: &Result<(String, Option<String>), WatcherRefusal>,
     ) -> Result<(), WatcherRefusal> {
         let _ = self.update_record(|next| {
             let mut should_refund = false;
@@ -4028,7 +4029,7 @@ impl WatcherHostService {
             if let Some(saved) = next.operations.iter_mut().find(|o| o.id == op.id) {
                 op_request_id = saved.request_id.clone();
                 op_target = saved.target.clone();
-                match &send_res {
+                match send_res {
                     Ok((status, item_id)) => {
                         saved.delivery_state = match status.as_str() {
                             "queued" => "queued".into(),
@@ -4049,11 +4050,9 @@ impl WatcherHostService {
                             saved.refusal_code = None;
                         }
                     }
-                    // A Stop ended it while it waited, and said why.
-                    Err(_) if saved.delivery_state == "failed" => {}
-                    Err(_) => {
+                    Err(refused) => {
                         saved.delivery_state = "failed".into();
-                        saved.refusal_code = Some("PROVIDER_UNAVAILABLE".into());
+                        saved.refusal_code = Some(refused.code.into());
                         if saved.prompt_refunded != Some(true) {
                             saved.prompt_refunded = Some(true);
                             should_refund = true;
@@ -6236,6 +6235,15 @@ mod tests {
             r#"["send_to_thread",{{"requestId":"{req_id}","retryKey":"{retry_key}","target":{{"hostId":"{host_id}","threadId":"t-1"}},"text":"hello","delivery":"now"}}]"#
         );
         assert_eq!(call.digest(), sha256_str(&expected_json));
+    }
+
+    /// The coordinator asks the turn and message an operation names again as its prompt goes, so the prompt carries them.
+    #[test]
+    fn a_prompt_carries_the_turn_and_message_its_operation_names() {
+        let op: WatcherOperation = serde_json::from_value(json!({ "id": "o", "requestId": "r", "retryKey": "k", "digest": "d", "action": "send", "target": { "hostId": "h", "threadId": "t" }, "generation": 0,
+            "expectedTurnId": "turn-1", "expectedLastUserMessageId": "message-1", "deliveryState": "queued", "createdAt": "", "updatedAt": "", "receiptId": "", "cardId": "" })).unwrap();
+        let prompt = watcher_prompt(&op, "text", "steer");
+        assert_eq!((prompt.expected_turn_id.as_deref(), prompt.expected_last_user_message_id.as_deref()), (Some("turn-1"), Some("message-1")));
     }
 
     #[tokio::test]

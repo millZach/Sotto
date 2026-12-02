@@ -30,6 +30,7 @@ use crate::thread_drafts::{DraftFacts, DraftSave, DraftSaved, SeenRevision, Thre
 use crate::thread_lifecycle::{has_time, is_closed, SettledIn};
 use crate::thread_snoozes::{SnoozeUntil, ThreadSnoozes, SAVED_KEY as THREAD_SNOOZES_KEY};
 use crate::watcher::{FollowupStore, QueuedFollowup};
+use crate::watcher_host::{queue_hold, refuse, refuse_retryable, WatcherPermission, WatcherRefusal, RUNNING_TURN_HOLD};
 use crate::stores::{
     StoredMessage, StoredThreadEvent, SubagentStore, ThreadEvent, ThreadEventAttribution, ThreadStore,
     MAX_AGENT_ACTIVITIES,
@@ -1032,7 +1033,7 @@ pub enum HoldThreadOutcome {
     Error(String),
 }
 
-/// Dispatch-time guard evaluated right when a move command, or a prompt of Watcher's, leaves its lane (ADR-0004).
+/// Dispatch-time guard evaluated right when a move command leaves its lane (ADR-0004).
 pub type MoveGuard = Box<dyn FnOnce() -> Result<(), String> + Send>;
 
 const MOVE_FENCES_KEY: &str = "moveFences";
@@ -1071,15 +1072,20 @@ struct PendingCommand {
     selected_thread_id: Option<String>,
     /// Internal move origin (`commandFromMove`, #1178): evaluated at lane dispatch right before running.
     move_guard: Option<MoveGuard>,
-    /// What makes a prompt Watcher's own rather than a client's.
-    watcher_send: Option<WatcherSend>,
     reply: oneshot::Sender<Result<Value, CoordinatorError>>,
 }
 
-/// A prompt of Watcher's waiting in its thread's lane: the message ID its record names it by, and what it asks as it leaves.
-struct WatcherSend {
-    message_id: String,
-    guard: MoveGuard,
+/// A prompt of Watcher's for a thread, with what its own check admitted it on that may have changed since.
+pub(crate) struct WatcherPrompt {
+    pub thread_id: String,
+    pub text: String,
+    pub draft_id: String,
+    pub message_id: String,
+    pub delivery: String,
+    /// For the first prompt of a thread it started, the permission that start was admitted with (ADR-0073).
+    pub admitted: Option<WatcherPermission>,
+    pub expected_turn_id: Option<String>,
+    pub expected_last_user_message_id: Option<String>,
 }
 
 struct InFlightSend {
@@ -1581,15 +1587,9 @@ enum ActorMessage {
         reply: oneshot::Sender<Result<(), CoordinatorError>>,
     },
     WatcherSendMessage {
-        thread_id: String,
-        text: String,
-        draft_id: String,
-        message_id: String,
-        delivery: String,
-        /// Asked as the prompt leaves the thread's lane, as Node's `guardOperation` is.
-        guard: MoveGuard,
+        prompt: WatcherPrompt,
         client: ClientContext,
-        reply: oneshot::Sender<Result<(String, Option<String>), CoordinatorError>>,
+        reply: oneshot::Sender<Result<(String, Option<String>), WatcherRefusal>>,
     },
     WatcherCancelQueuedFollowups {
         draft_ids: HashSet<String>,
@@ -2276,33 +2276,12 @@ impl CoordinatorHandle {
             .map_err(|_| CoordinatorError::unavailable("Host coordinator stopped."))?
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn watcher_send_message(
-        &self,
-        thread_id: String,
-        text: String,
-        draft_id: String,
-        message_id: String,
-        delivery: String,
-        guard: MoveGuard,
-        client: ClientContext,
-    ) -> Result<(String, Option<String>), CoordinatorError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(ActorMessage::WatcherSendMessage {
-                thread_id,
-                text,
-                draft_id,
-                message_id,
-                delivery,
-                guard,
-                client,
-                reply: reply_tx,
-            })
-            .map_err(|_| CoordinatorError::unavailable("Host coordinator stopped."))?;
-        reply_rx
-            .await
-            .map_err(|_| CoordinatorError::unavailable("Host coordinator stopped."))?
+    /// Where Watcher's prompt got to, or why the coordinator turned it down with nothing sent or kept.
+    pub(crate) async fn watcher_send_message(&self, prompt: WatcherPrompt, client: ClientContext) -> Result<(String, Option<String>), WatcherRefusal> {
+        let stopped = || refuse("PROVIDER_UNAVAILABLE", "Host coordinator stopped.");
+        let (reply, answer) = oneshot::channel();
+        self.tx.send(ActorMessage::WatcherSendMessage { prompt, client, reply }).map_err(|_| stopped())?;
+        answer.await.map_err(|_| stopped())?
     }
 
     pub async fn watcher_cancel_queued_followups(
@@ -3593,26 +3572,19 @@ impl CoordinatorActor {
                 let _ = reply.send(res);
             }
             ActorMessage::WatcherSendMessage {
-                thread_id,
-                text,
-                draft_id,
-                message_id,
-                delivery,
-                guard,
+                prompt,
                 client,
                 reply,
             } => {
-                if let Some(words) = self.move_fences.get(&thread_id) {
-                    let _ = reply.send(Err(CoordinatorError::invalid(words.clone())));
-                    return;
-                }
-                let Some(thread) = self.threads.iter().find(|t| t.id == thread_id) else {
-                    let _ = reply.send(Err(CoordinatorError::invalid("Unknown thread.")));
-                    return;
+                let queues = match self.watcher_prompt_queues(&prompt) {
+                    Ok(queues) => queues,
+                    Err(refused) => {
+                        let _ = reply.send(Err(refused));
+                        return;
+                    }
                 };
-                if delivery == "queue"
-                    && (thread.status == "running" || self.busy_thread_ids.contains(&thread_id) || self.in_flight_sends.contains_key(&thread_id))
-                {
+                let WatcherPrompt { thread_id, text, draft_id, message_id, .. } = prompt;
+                if queues {
                     let prompt = FollowupPrompt { thread_id, draft_id, text, ..FollowupPrompt::default() };
                     let answer = match self.followups.enqueue_prompt(prompt, &watcher_thread_ids(&self.threads)) {
                         Ok(Some(item_id)) => {
@@ -3620,31 +3592,28 @@ impl CoordinatorActor {
                             Ok(("queued".into(), Some(item_id)))
                         }
                         Ok(None) => Ok(("accepted".into(), None)),
-                        Err(words) => Err(CoordinatorError::invalid(words)),
+                        Err(words) => Err(refuse("PROVIDER_UNAVAILABLE", words)),
                     };
                     self.shell_dirty = true;
                     self.flush_dirty();
                     let _ = reply.send(answer);
                     return;
                 }
-                // Any other goes in its turn in the thread's lane, behind a settings change the user made first, as Node's
-                // `commandFromWatcher` sends it.
                 let mut cmd = Map::new();
-                cmd.insert("type".into(), Value::String(if delivery == "steer" { "steer" } else { "manual-send" }.into()));
-                cmd.insert("threadId".into(), Value::String(thread_id));
+                cmd.insert("type".into(), Value::String("manual-send".into()));
+                cmd.insert("threadId".into(), Value::String(thread_id.clone()));
                 cmd.insert("text".into(), Value::String(text));
                 cmd.insert("draftId".into(), Value::String(draft_id.clone()));
                 let (inner_tx, inner_rx) = oneshot::channel();
-                self.enqueue_or_dispatch(PendingCommand {
+                self.busy_thread_ids.hold(&thread_id);
+                self.spawn_cmd_manual_send(
+                    Some(thread_id),
                     client,
-                    command: cmd,
-                    decision_id: None,
-                    match_head_commit: None,
-                    selected_thread_id: None,
-                    move_guard: None,
-                    watcher_send: Some(WatcherSend { message_id, guard }),
-                    reply: inner_tx,
-                });
+                    &cmd,
+                    Some(message_id),
+                    false,
+                    inner_tx,
+                );
                 tokio::spawn(async move {
                     let mapped = match inner_rx.await {
                         Ok(Ok(shell)) => {
@@ -3662,8 +3631,8 @@ impl CoordinatorActor {
                                 .to_string();
                             Ok((status, None))
                         }
-                        Ok(Err(err)) => Err(err),
-                        Err(_) => Err(CoordinatorError::unavailable("Host coordinator stopped.")),
+                        // What the send met on its way is a failed delivery.
+                        _ => Ok(("failed".into(), None)),
                     };
                     let _ = reply.send(mapped);
                 });
@@ -3794,7 +3763,6 @@ impl CoordinatorActor {
                     match_head_commit: None,
                     selected_thread_id: None,
                     move_guard: Some(guard),
-                    watcher_send: None,
                     reply,
                 });
             }
@@ -3900,7 +3868,6 @@ impl CoordinatorActor {
                     match_head_commit,
                     selected_thread_id,
                     move_guard: None,
-                    watcher_send: None,
                     reply,
                 });
             }
@@ -4247,7 +4214,6 @@ impl CoordinatorActor {
             match_head_commit,
             selected_thread_id,
             move_guard,
-            watcher_send,
             reply,
         } = pending;
 
@@ -4311,8 +4277,6 @@ impl CoordinatorActor {
                     self.release_lane(&lane);
                     self.answer_privately(&client, Ok(Some(words)), reply);
                     self.drain_lane(lane);
-                } else if watcher_send.is_some() {
-                    self.finish_sync_command(lane, &client, Err(CoordinatorError::invalid(words)), reply);
                 } else {
                     self.refuse_sync_command(lane, &client, words, reply);
                 }
@@ -4320,9 +4284,6 @@ impl CoordinatorActor {
             }
         }
 
-        if let Some(send) = watcher_send {
-            return self.cmd_watcher_prompt(lane, client, &command, send, reply);
-        }
         match cmd_type {
             // Fast, purely local commands execute synchronously and release the lane immediately.
             "refresh" => {
@@ -11541,29 +11502,47 @@ impl CoordinatorActor {
         self.spawn_cmd_manual_send(lane, client, command, None, false, reply);
     }
 
-    /// Sends a prompt of Watcher's as its turn in the thread's lane comes, as Node's `sendManual` and `steer` send one. It
-    /// never joins the queue from here: what the thread cannot take now is told to Watcher alone, in Node's words.
-    fn cmd_watcher_prompt(&mut self, lane: Option<String>, client: ClientContext, command: &Map<String, Value>, send: WatcherSend, reply: oneshot::Sender<Result<Value, CoordinatorError>>) {
-        let WatcherSend { message_id, guard } = send;
-        match guard().and_then(|()| self.watcher_prompt_refusal(command)) {
-            Ok(()) => self.spawn_cmd_manual_send(lane, client, command, Some(message_id), false, reply),
-            Err(words) => self.finish_sync_command(lane, &client, Err(CoordinatorError::invalid(words)), reply),
+    /// Whether Watcher's prompt joins the thread's queue, or goes now and holds the thread's lane as a client's does. One that
+    /// can do neither is turned down with nothing sent or kept: it never waits in a lane. What may have changed since Watcher's
+    /// own check is asked again here, with the codes of Node's `checkOperation`.
+    fn watcher_prompt_queues(&self, prompt: &WatcherPrompt) -> Result<bool, WatcherRefusal> {
+        let (thread_id, delivery) = (&prompt.thread_id, prompt.delivery.as_str());
+        if let Some(words) = self.move_fences.get(thread_id) {
+            return Err(refuse("PROVIDER_UNAVAILABLE", words.clone()));
         }
-    }
-
-    fn watcher_prompt_refusal(&self, command: &Map<String, Value>) -> Result<(), String> {
-        let thread_id = command.get("threadId").and_then(Value::as_str).unwrap_or_default();
-        let thread = self.threads.iter().find(|t| t.id == thread_id).ok_or(NO_THREAD)?;
-        if command.get("type").and_then(Value::as_str) == Some("steer") {
-            return if thread.requests.is_empty() { self.steer_refusal(thread_id, command) } else { Err(ANSWER_BEFORE_STEERING.into()) };
+        let thread = self.threads.iter().find(|t| t.id == *thread_id).ok_or_else(|| refuse("UNKNOWN_TARGET", "That thread is unavailable. Read the thread list again."))?;
+        // A command waits in a lane only while another holds it; the composer's send, on the global lane, is in flight.
+        let busy = self.busy_thread_ids.contains(thread_id) || self.in_flight_sends.contains_key(thread_id);
+        if busy && delivery != "queue" {
+            return Err(refuse_retryable("THREAD_BUSY", "This thread is busy with another change. Nothing was sent. Try again shortly."));
         }
         if !thread.requests.is_empty() {
-            return Err("Answer the pending question or permission explicitly before sending a new prompt.".into());
+            return Err(refuse("PENDING_USER_REQUEST", "This thread is waiting for a user answer. Nothing was sent."));
         }
-        if thread.status == "running" {
-            return Err("This thread is still working. Your draft is saved; wait for it to finish.".into());
+        let as_admitted = match &prompt.admitted {
+            Some(WatcherPermission::Runtime { mode }) => thread.runtime_mode.as_ref() == Some(mode) && thread.provider_mode.is_none(),
+            Some(WatcherPermission::Provider { choice_id }) => thread.provider_mode.as_ref() == Some(choice_id),
+            None => true,
+        };
+        if !as_admitted {
+            return Err(refuse("TARGET_CHANGED", "This thread’s permission is no longer the one Watcher started it with. Nothing was sent."));
         }
-        Ok(())
+        let head = thread.last_user_message_id.as_ref().or(thread.summary.last_user.as_ref().map(|user| &user.id));
+        if prompt.expected_last_user_message_id.is_some() && prompt.expected_last_user_message_id.as_ref() != head {
+            return Err(refuse("TARGET_CHANGED", "This thread received another instruction. Read it before sending. Nothing was sent."));
+        }
+        // The user's queued prompts go first, one queued since Watcher's check too.
+        let queued = self.followups.items().iter().filter(|i| i.thread_id == *thread_id && i.wake_up != Some(true));
+        match delivery {
+            "queue" => return Ok(busy || thread.status == "running" || self.followups.holds_prompts(thread_id)),
+            "steer" if thread.status != "running" || prompt.expected_turn_id.is_some() && prompt.expected_turn_id.as_ref() != thread.last_turn.as_ref().map(|turn| &turn.id) => {
+                return Err(refuse("TURN_CHANGED", "The running turn changed. Nothing was steered."));
+            }
+            "steer" => {}
+            _ if turn_running(thread) => return Err(refuse_retryable("THREAD_BUSY", RUNNING_TURN_HOLD)),
+            _ => queue_hold(queued.map(|i| i.status.as_str())).map_or(Ok(()), Err)?,
+        }
+        Ok(false)
     }
 
     /// Why a steer may not go, in Node's words and order (`steer` in `control.ts`).
@@ -16058,12 +16037,18 @@ mod tests {
             self.start_command(json!({ "type": "send", "draft": { "threadId": Self::THREAD, "draftId": Uuid::new_v4().to_string(), "text": text } }))
         }
 
-        /// Watcher's prompt, delivered `now` or as a `steer`. Answers what Watcher is told of its delivery.
-        fn watcher(&self, delivery: &'static str, text: &'static str) -> tokio::task::JoinHandle<Result<String, String>> {
-            let (coord, client, id) = (self.coord.clone(), self.client.clone(), || Uuid::new_v4().to_string());
+        fn prompt(&self, delivery: &str, text: &str) -> WatcherPrompt {
+            let id = || Uuid::new_v4().to_string();
+            WatcherPrompt { thread_id: Self::THREAD.into(), text: text.into(), draft_id: id(), message_id: id(), delivery: delivery.into(), admitted: None,
+                expected_turn_id: None, expected_last_user_message_id: None }
+        }
+
+        /// Gives the host a prompt of Watcher's now, in this order with the commands. Answers its delivery or its refusal's code.
+        fn watcher(&self, prompt: WatcherPrompt) -> tokio::task::JoinHandle<Result<String, &'static str>> {
+            let (coord, client) = (self.coord.clone(), self.client.clone());
             tokio::spawn(async move {
-                let sent = coord.watcher_send_message(Self::THREAD.into(), text.into(), id(), id(), delivery.into(), Box::new(|| Ok(())), client);
-                tokio::time::timeout(Duration::from_secs(10), sent).await.expect("Watcher was answered").map(|told| told.0).map_err(|err| err.message)
+                let sent = coord.watcher_send_message(prompt, client);
+                tokio::time::timeout(Duration::from_secs(10), sent).await.expect("Watcher was answered").map(|told| told.0).map_err(|refused| refused.code)
             })
         }
 
@@ -16109,9 +16094,11 @@ mod tests {
         let mut host = HeldHost::start(dir.path()).await;
         let sending = host.send("Composed");
         let composed = host.reached("send Composed in full-access").await;
-        assert_eq!(host.watcher("now", "Beside").await.unwrap(), Err(EARLIER_ACTION_UNKNOWN.into()));
-        assert_eq!(host.watcher("steer", "Beside").await.unwrap(), Err(EARLIER_STEER_UNKNOWN.into()));
-        assert_eq!(host.watcher("queue", "Queued").await.unwrap(), Ok("queued".into()));
+        for delivery in ["now", "steer"] {
+            assert_eq!(host.watcher(host.prompt(delivery, "Beside")).await.unwrap(), Err("THREAD_BUSY"), "{delivery}");
+        }
+        assert_eq!(host.run(json!({ "type": "steer", "threadId": HeldHost::THREAD, "text": "Beside" })).await.unwrap()["error"], EARLIER_STEER_UNKNOWN);
+        assert_eq!(host.watcher(host.prompt("queue", "Queued")).await.unwrap(), Ok("queued".into()));
         let shell = host.run(json!({ "type": "manual-send", "threadId": HeldHost::THREAD, "text": "Third" })).await.unwrap();
         assert_eq!((&shell["followups"][0]["text"], &shell["followups"][1]["text"]), (&json!("Queued"), &json!("Third")));
 
@@ -16123,7 +16110,7 @@ mod tests {
     }
 
     /// While the provider takes a permission mode, no prompt leaves with the one before it: the composer's send is turned
-    /// down with its words kept, and Watcher's waits in the thread's lane and goes in the mode the user chose.
+    /// down with its words kept, and Watcher's with nothing kept. One of Watcher's after the change goes in the user's mode.
     #[tokio::test]
     async fn no_prompt_leaves_while_its_threads_permission_mode_changes() {
         let dir = tempdir().unwrap();
@@ -16132,16 +16119,19 @@ mod tests {
         let set = host.reached("set approval-required").await;
         let refused = host.send("Composed").await.unwrap();
         assert_eq!((&refused["error"], &refused["threadDrafts"][0]["text"]), (&json!(EARLIER_ACTION_UNKNOWN), &json!("Composed")));
-        let steer = host.watcher("steer", "Steered");
-        let beside = host.watcher("now", "Beside");
-        assert_eq!(host.shell().await["followups"], json!([]));
+        for delivery in ["now", "steer"] {
+            assert_eq!(host.watcher(host.prompt(delivery, "Beside")).await.unwrap(), Err("THREAD_BUSY"), "{delivery}");
+        }
+        let shell = host.shell().await;
+        assert_eq!((&shell["followups"], shell["threadDrafts"].as_array().unwrap().len()), (&json!([]), 1));
 
         let _ = set.send(Go::Through);
         assert_eq!(setting.await.unwrap()["error"], Value::Null);
-        let _ = host.reached("send Beside in approval-required").await.send(Go::Through);
-        assert_eq!(beside.await.unwrap(), Ok("accepted".into()));
-        assert!(steer.await.unwrap().is_err(), "a steer with no turn running goes nowhere");
-        assert_eq!(host.shell().await["followups"], json!([]));
+        let after = host.watcher(host.prompt("now", "After"));
+        let _ = host.reached("send After in approval-required").await.send(Go::Through);
+        assert_eq!(after.await.unwrap(), Ok("accepted".into()));
+        let detail = host.coord.detail(HeldHost::THREAD.into()).await.unwrap().unwrap();
+        assert_eq!(detail.messages.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["After"]);
         host.coord.shutdown().await;
     }
 
@@ -16163,62 +16153,99 @@ mod tests {
         mode.await.unwrap();
         let _ = host.reached("send After in approval-required").await.send(Go::Through);
         assert_eq!(after.await.unwrap()["error"], Value::Null);
-        assert_eq!(host.watcher("now", "Beside").await.unwrap(), Err("This thread is still working. Your draft is saved; wait for it to finish.".into()));
         host.coord.shutdown().await;
     }
 
-    /// Watcher's `now` waits in the thread's lane as its own and not as a queued prompt: a Stop that comes first keeps it
-    /// back for good, and with work in the thread's queue it is refused as it comes, in Node's words.
+    /// What may have changed since Watcher's own check is asked again as its prompt goes: the permission its start was admitted
+    /// with, the message and turn it names, and the thread's queue, whose prompts go first.
     #[tokio::test]
-    async fn watchers_now_waits_for_its_turn_or_is_refused() {
-        use crate::watcher_host::{SendToThreadInput, StopThreadInput, WatcherControlCall, WatcherHostService};
+    async fn a_prompt_of_watchers_is_checked_again_as_it_goes() {
+        let dir = tempdir().unwrap();
+        let mut host = HeldHost::start(dir.path()).await;
+        let prompt = host.prompt("now", "Started");
+        let narrower = Some(WatcherPermission::Runtime { mode: "approval-required".into() });
+        assert_eq!(host.watcher(WatcherPrompt { admitted: narrower, ..prompt }).await.unwrap(), Err("TARGET_CHANGED"));
+        let admitted = Some(WatcherPermission::Runtime { mode: "full-access".into() });
+        let started = host.watcher(WatcherPrompt { admitted, ..host.prompt("now", "Started") });
+        let _ = host.reached("send Started in full-access").await.send(Go::Through);
+        assert_eq!(started.await.unwrap(), Ok("accepted".into()));
+
+        let thread = host.shell().await["host"]["threads"][0].clone();
+        let (turn, head) = (thread["lastTurn"]["id"].as_str().map(String::from), thread["lastUserMessageId"].as_str().map(String::from));
+        let steer = |turn: &Option<String>, head: &Option<String>| WatcherPrompt { expected_turn_id: turn.clone(), expected_last_user_message_id: head.clone(), ..host.prompt("steer", "Steered") };
+        assert_eq!(host.watcher(steer(&Some("gone".into()), &head)).await.unwrap(), Err("TURN_CHANGED"));
+        assert_eq!(host.watcher(steer(&turn, &Some("older".into()))).await.unwrap(), Err("TARGET_CHANGED"));
+        assert_eq!(host.watcher(host.prompt("now", "Beside")).await.unwrap(), Err("THREAD_BUSY"));
+        let steered = host.watcher(steer(&turn, &head));
+        let _ = host.reached("send Steered in full-access").await.send(Go::Through);
+        assert_eq!(steered.await.unwrap(), Ok("accepted".into()));
+        host.coord.shutdown().await;
+
+        let dir = tempdir().unwrap();
+        let mut host = HeldHost::start(dir.path()).await;
+        host.run(json!({ "type": "queue-followup", "threadId": HeldHost::THREAD, "draftId": Uuid::new_v4().to_string(), "text": "First" })).await.unwrap();
+        let _ = host.reached("send First in full-access").await.send(Go::Refused);
+        tokio::time::timeout(Duration::from_secs(10), async { while host.shell().await["followups"][0]["status"] != "failed" {} }).await.expect("the queued prompt failed");
+        assert_eq!(host.watcher(host.prompt("now", "Passing")).await.unwrap(), Err("THREAD_BUSY"));
+        assert_eq!(host.watcher(host.prompt("queue", "Behind")).await.unwrap(), Ok("queued".into()));
+        host.coord.shutdown().await;
+    }
+
+    /// The call whose prompt the coordinator turns down is told so in the refusal's own code and words, with its operation
+    /// ended and its prompt given back. A thread Watcher started is there all the same, and the answer says so.
+    #[tokio::test]
+    async fn watcher_is_told_the_coordinators_own_refusal() {
+        use crate::watcher_host::{WatcherControlCall, WatcherHostService};
         let dir = tempdir().unwrap();
         let mut host = HeldHost::start(dir.path()).await;
         let host_id = "00000000-0000-4000-8000-000000000001";
-        let watcher = Arc::new(WatcherHostService::open(dir.path().into(), host_id.into(), host.coord.clone()).unwrap());
-        watcher.observe_shell(&host.shell().await);
-        let (master, root) = (crate::watcher::WatcherThreadTarget::new(Uuid::new_v4().to_string(), Uuid::new_v4().to_string()), Uuid::new_v4().to_string());
-        let (request_id, created_at) = (Uuid::new_v4().to_string(), now_iso());
-        let identity = json!({ "target": master, "projectId": "watcher", "provider": "codex", "creationOperationId": Uuid::new_v4().to_string(), "createdAt": created_at });
-        let target = crate::watcher::WatcherThreadTarget::new(host_id, HeldHost::THREAD);
-        let admit = |call: WatcherControlCall, generation: u64| {
-            let id = || Uuid::new_v4().to_string();
-            let (name, action, input, retry_key) = match &call {
-                WatcherControlCall::SendToThread(sent) => ("send_to_thread", "send", json!(sent), sent.retry_key.clone()),
-                WatcherControlCall::StopThread(stop) => ("stop_thread", "stop", json!(stop), stop.retry_key.clone()),
-                _ => unreachable!(),
-            };
-            let mut operation = json!({ "id": id(), "requestId": request_id, "retryKey": retry_key, "digest": call.digest(), "action": action, "target": target, "generation": generation,
-                "deliveryState": "queued", "createdAt": created_at, "updatedAt": created_at, "receiptId": id(), "cardId": id(), "anchorMessageId": root });
-            if action == "send" {
-                operation.as_object_mut().unwrap().extend([("delivery".into(), json!("now")), ("draftId".into(), json!(id())), ("messageId".into(), json!(id()))]);
+        let watcher = WatcherHostService::open(dir.path().into(), host_id.into(), host.coord.clone()).unwrap();
+        let first = host.shell().await;
+        watcher.observe_shell(&first);
+        let id = || Uuid::new_v4().to_string();
+        let (master, root, request_id, created_at) = (crate::watcher::WatcherThreadTarget::new(id(), id()), id(), id(), now_iso());
+        let identity = json!({ "target": master, "projectId": "watcher", "provider": "codex", "creationOperationId": id(), "createdAt": created_at });
+        let admit = |action: &str, thread_id: &str, mut input: Value| {
+            let target = json!({ "hostId": host_id, "threadId": thread_id });
+            input.as_object_mut().unwrap().extend([("requestId".into(), json!(request_id)), ("retryKey".into(), json!(id()))]);
+            let named = json!({ "name": if action == "start" { "start_thread" } else { "send_to_thread" }, "input": input });
+            let call: WatcherControlCall = serde_json::from_value(named.clone()).unwrap();
+            let mut operation = json!({ "id": id(), "requestId": request_id, "retryKey": input["retryKey"], "digest": call.digest(), "action": action, "target": target, "generation": 0,
+                "delivery": "now", "draftId": id(), "messageId": id(), "deliveryState": "queued", "createdAt": created_at, "updatedAt": created_at, "receiptId": id(), "cardId": id(), "anchorMessageId": root });
+            if action == "start" {
+                operation.as_object_mut().unwrap().extend([("creationReceiptId".into(), json!(id())), ("firstPromptReceiptId".into(), json!(id()))]);
             }
             let packet = json!({ "master": identity, "request": { "id": request_id, "watcher": master, "rootUserMessageId": root, "createdAt": created_at },
-                "ceiling": "full-access", "operation": operation, "call": { "name": name, "input": input } });
-            let watcher = Arc::clone(&watcher);
-            tokio::spawn(async move { tokio::time::timeout(Duration::from_secs(10), watcher.admit_remote(packet, "c1", "Test Desktop", true)).await.expect("Watcher was answered") })
+                "ceiling": "full-access", "operation": operation, "call": named });
+            tokio::time::timeout(Duration::from_secs(10), watcher.admit_remote(packet, "c1", "Test Desktop", true))
         };
-        let now = |text: &str| WatcherControlCall::SendToThread(SendToThreadInput { request_id: request_id.clone(), retry_key: Uuid::new_v4().to_string(), target: target.clone(), text: text.into(),
-            delivery: Some("now".into()), expected_last_user_message_id: None, expected_turn_id: None, go_merge: None });
 
         let setting = host.set("runtimeMode", "approval-required");
         let set = host.reached("set approval-required").await;
-        let waiting = admit(now("Waiting"), 0);
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while watcher.record_snapshot().operations.is_empty() {
-                tokio::task::yield_now().await;
-            }
-        }).await.expect("Watcher's record took the send");
-        let stop = WatcherControlCall::StopThread(StopThreadInput { request_id: request_id.clone(), retry_key: Uuid::new_v4().to_string(), target: target.clone() });
-        let stopped = admit(stop, 0).await.unwrap();
-        assert_eq!(stopped["status"], "ok", "{stopped}");
-        host.run(json!({ "type": "queue-followup", "threadId": HeldHost::THREAD, "draftId": Uuid::new_v4().to_string(), "text": "Next" })).await.unwrap();
-        let refused = admit(now("Second"), 1).await.unwrap();
-        assert_eq!((&refused["code"], &refused["message"]), (&json!("THREAD_BUSY"), &json!("This thread has a queued prompt that goes first, as soon as its turn is free. Queue this one behind it. Nothing was sent.")));
-
+        let sent = json!({ "target": { "hostId": host_id, "threadId": HeldHost::THREAD }, "text": "Beside", "delivery": "now" });
+        let refused = admit("send", HeldHost::THREAD, sent).await.unwrap();
+        assert_eq!((&refused["code"], &refused["message"], &refused["retryable"], &refused["receipt"]["deliveryState"]),
+            (&json!("THREAD_BUSY"), &json!("This thread is busy with another change. Nothing was sent. Try again shortly."), &json!(true), &json!("failed")));
+        let record = watcher.record_snapshot();
+        assert_eq!((record.operations[0].refusal_code.as_deref(), record.requests[0].participants[0].prompt_count), (Some("THREAD_BUSY"), 0));
         let _ = set.send(Go::Through);
         setting.await.unwrap();
-        assert_eq!(waiting.await.unwrap()["code"], "REQUEST_NOT_ACTIVE");
+
+        // The start stands still once its thread is made, while the user narrows that thread's permission.
+        let started = id();
+        let start = json!({ "project": { "hostId": host_id, "projectId": first["host"]["projects"][0]["id"] }, "modelId": "native:codex:model:fixture-model", "title": "Worker", "firstPrompt": "Begin",
+            "permission": { "kind": "runtime", "mode": "full-access" }, "workingCopy": { "kind": "shared" } });
+        let mut starting = std::pin::pin!(admit("start", &started, start));
+        while !host.shell().await["host"]["threads"].as_array().unwrap().iter().any(|t| t["id"] == started.as_str()) {
+            tokio::select! { biased; told = &mut starting => panic!("{told:?}"), () = std::future::ready(()) => {} }
+        }
+        let narrowed = host.start_command(json!({ "type": "configure-thread", "threadId": started, "runtimeMode": "approval-required" }));
+        let _ = host.reached("set approval-required").await.send(Go::Through);
+        narrowed.await.unwrap();
+        let refused = starting.await.unwrap();
+        assert_eq!((&refused["code"], &refused["message"], &refused["receipt"]["target"]["threadId"]), (&json!("TARGET_CHANGED"),
+            &json!("The thread was started, but its first prompt was not sent. Send it to that thread rather than start another. This thread’s permission is no longer the one Watcher started it with. Nothing was sent."), &json!(started)));
+        assert!(host.coord.detail(started).await.unwrap().unwrap().messages.is_empty());
         host.coord.shutdown().await;
     }
 
