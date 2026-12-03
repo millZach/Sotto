@@ -314,7 +314,7 @@ fn created_runtime_mode(models: &[AgentModel], provider_id: &str, model_id: &str
 }
 
 /// What a settings change says when the provider took it but the host could not save it.
-const SETTINGS_NOT_SAVED: &str = "Sotto could not save this thread\u{2019}s settings. After the host restarts, the thread may come back with its earlier ones; if it does, choose them again. Check access to Sotto\u{2019}s data folder.";
+const SETTINGS_NOT_SAVED: &str = "Sotto could not save this thread\u{2019}s settings. After the host restarts, the thread may come back with its earlier ones. Check access to Sotto\u{2019}s data folder, then choose the settings you wanted again.";
 
 /// The catalog's model for an ID, as Node's `resolveModel` finds it: the ID itself, or for a Claude long-context
 /// variant (`…[1m]`) the base model it is offered on.

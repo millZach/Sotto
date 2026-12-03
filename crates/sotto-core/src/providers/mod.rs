@@ -189,6 +189,38 @@ pub(crate) fn write_thread_records<T>(
     crate::workspace::write_atomic_json(path, &serde_json::Value::Object(out))
 }
 
+/// One thread's entry in a provider's `*-threads.json` as it is on disk, under its key there (`StoreKeys`), whether or not
+/// this build can read it. None where there is no entry or no file that reads as an object.
+pub(crate) fn thread_record_on_disk(path: &std::path::Path, sotto_id: &str) -> Option<serde_json::Value> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let serde_json::Value::Object(mut map) = serde_json::from_str::<serde_json::Value>(&raw).ok()? else { return None };
+    map.remove(StoreKeys::of(path).disk(sotto_id))
+}
+
+/// Puts one thread's entry in a provider's `*-threads.json` back as it was: `entry` under its key on disk, exactly, or no
+/// entry where there was none. Every other entry stays as it is. A missing file with nothing to put back is left alone.
+pub(crate) fn put_back_thread_record(path: &std::path::Path, sotto_id: &str, entry: Option<&serde_json::Value>) -> std::io::Result<()> {
+    use serde_json::Value;
+    let mut map = match std::fs::read_to_string(path) {
+        Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+            Ok(Value::Object(map)) => map,
+            _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "thread records are not an object")),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && entry.is_none() => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+        Err(error) => return Err(error),
+    };
+    let key = StoreKeys::of(path).disk(sotto_id).to_string();
+    let changed = match entry {
+        Some(entry) => map.insert(key, entry.clone()).as_ref() != Some(entry),
+        None => map.remove(&key).is_some(),
+    };
+    if !changed {
+        return Ok(());
+    }
+    crate::workspace::write_atomic_json(path, &Value::Object(map))
+}
+
 /// Takes one thread's record out of a provider's `*-threads.json`, as Node's adapters' `forgetThread` delete its alias
 /// (ADR-0140 decision 4): the entry under its key on disk (`StoreKeys`) goes, whether or not this build can read it, and
 /// every other entry stays as it was. A file that is missing or is not an object is left alone.

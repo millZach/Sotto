@@ -138,6 +138,15 @@ async fn eventually(mut ready: impl FnMut() -> bool, what: &str) {
     }
 }
 
+/// Waits up to ten seconds for `ready` without yielding, for a test thread holding a lock no await may hold.
+fn wait_for(mut ready: impl FnMut() -> bool, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// The frames once a prompt after `from` has reached the fake: a send returns once its prompt is queued, before Devin reads it.
 async fn prompted_after(fixture: &Fixture, from: usize) -> Vec<Value> {
     eventually(|| first_after(&fixture.frames(), from, method("session/prompt")).is_some(), "no prompt reached Devin").await;
@@ -528,12 +537,24 @@ async fn a_send_after_a_disconnect_keeps_nothing_and_sends_nothing() {
 }
 
 /// A mode Devin announces while a thread's first record is being saved, after the checks before its prompt passed, stops
-/// the send: no prompt goes, the send fails, and the record that save wrote is taken back. The save is held from another
-/// thread until the reader has read the announcement, as a slow disk or a busy host would hold it.
+/// the send: no prompt goes, the send fails, and the thread's entry on disk is put back exactly as it was, a Node record
+/// with no session yet whole and no entry where there was none (ADR-0214). The save is held from another thread until the
+/// reader has read the announcement, as a slow disk or a busy host would hold it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_mode_change_while_the_first_record_is_saved_sends_nothing_and_keeps_nothing() {
+    let node_record = json!({ "projectId": "project-1", "title": "T", "createdAt": "2026-11-30T09:00:00.000Z", "origins": [],
+        "modelId": "fixture-model", "settingsConfirmed": false, "nodeOnly": { "kept": true } });
+    for before in [None, Some(node_record)] {
+        mode_change_while_the_first_record_is_saved(before).await;
+    }
+}
+
+async fn mode_change_while_the_first_record_is_saved(before: Option<Value>) {
     let fixture = Fixture::new();
     fixture.script(json!({ "holdMode": true }));
+    if let Some(record) = &before {
+        fs::write(fixture.data().join("devin-threads.json"), json!({ "t": record }).to_string()).unwrap();
+    }
     let (adapter, mut events) = fixture.adapter();
     let adapter = Arc::new(adapter);
     // Off the runtime's workers, so the send waiting on the held save stalls none of the I/O the reader and this test need.
@@ -570,12 +591,147 @@ async fn a_mode_change_while_the_first_record_is_saved_sends_nothing_and_keeps_n
     assert_eq!(sending.await.unwrap().unwrap_err(), devin::MODE_CHANGED);
     fs::remove_file(fixture.data().join(format!("control-{session}.json"))).unwrap();
     assert!(!fixture.frames().iter().any(method("session/prompt")), "a prompt was sent");
-    assert_eq!(fixture.saved().get("t"), None, "the record the save wrote was kept");
+    assert_eq!(fixture.saved().get("t"), before.as_ref(), "the thread's entry on disk was not put back as it was");
     assert!(adapter.shared.records.lock().unwrap().is_empty());
     assert!(adapter.thread_procs.lock().await.is_empty(), "the process was kept");
     while let Ok(event) = events.try_recv() {
         assert!(!matches!(event, ProviderEvent::TurnStarted { .. }), "a turn was started");
     }
     assert_eq!(fixture.violations(), "");
+    let _ = adapter.disconnect().await;
+}
+
+/// Once the reader has seen Devin change its own mode, nothing more reaches Devin: a frame queued after that is dropped, and
+/// the request waiting on it fails rather than being answered.
+#[tokio::test]
+async fn nothing_is_written_to_devin_once_it_has_changed_its_own_mode() {
+    let fixture = Fixture::new();
+    let (adapter, _events) = fixture.adapter();
+    adapter.send_message(fixture.sending("m-1", "ask-first", "Hello")).await.unwrap();
+    finish_turn(&fixture, &adapter, "Reply one").await;
+    let proc = adapter.thread_procs.lock().await.get("t").cloned().unwrap();
+    // As the reader marks it, first, on reading Devin's own change.
+    proc.devin.as_ref().unwrap().changed_mode.store(true, Ordering::SeqCst);
+    let before = fixture.frames().len();
+    assert!(proc.call("_cognition.ai/config/read", json!({}), 30_000).await.is_err(), "Devin answered a frame sent after it changed its mode");
+    assert_eq!(first_after(&fixture.frames(), before, method("_cognition.ai/config/read")), None, "the frame reached Devin");
+    let _ = adapter.disconnect().await;
+}
+
+/// The reader marks Devin's own change of mode before it waits on anything, so a prompt being queued while it waits sees the
+/// mark and is not sent.
+#[tokio::test]
+async fn the_reader_marks_a_mode_change_before_it_waits_on_a_prompt_being_queued() {
+    let fixture = Fixture::new();
+    let (adapter, _events) = fixture.adapter();
+    adapter.send_message(fixture.sending("m-1", "ask-first", "Hello")).await.unwrap();
+    finish_turn(&fixture, &adapter, "Reply one").await;
+    let state = adapter.thread_procs.lock().await.get("t").and_then(|proc| proc.devin.clone()).unwrap();
+    let session = session_of(&adapter);
+    // Holds the process as a prompt being queued holds it, and says whether the mark came while it held it.
+    let (holding, held) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn({
+        let state = Arc::clone(&state);
+        move || {
+            let _queueing = state.running.lock().unwrap();
+            holding.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !state.changed_mode.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            state.changed_mode.load(Ordering::SeqCst)
+        }
+    });
+    held.recv().unwrap();
+    fixture.control(&session, json!({ "type": "mode", "mode": "bypass" }));
+    eventually(|| state.closed(), "the process that changed its mode was not stopped").await;
+    fs::remove_file(fixture.data().join(format!("control-{session}.json"))).unwrap();
+    assert!(holder.join().unwrap(), "the reader waited before it marked the change");
+    let _ = adapter.disconnect().await;
+}
+
+/// A start that comes while a disconnect is still stopping the processes it took finds Devin disconnected and keeps
+/// nothing: the disconnect marks it before it takes them.
+#[tokio::test]
+async fn a_start_while_a_disconnect_stops_its_processes_keeps_nothing() {
+    let fixture = Fixture::new();
+    let (adapter, _events) = fixture.adapter();
+    let adapter = Arc::new(adapter);
+    adapter.send_message(fixture.sending("m-1", "ask-first", "Hello")).await.unwrap();
+    finish_turn(&fixture, &adapter, "Reply one").await;
+    let state = adapter.thread_procs.lock().await.get("t").and_then(|proc| proc.devin.clone()).unwrap();
+    // Holds the thread's process, so the disconnect waits on it once it has taken it, and meanwhile starts another thread on
+    // a runtime of its own.
+    let (holding, held) = std::sync::mpsc::channel();
+    let starter = std::thread::spawn({
+        let adapter = Arc::clone(&adapter);
+        let request = fixture.sending_for("u", "m-2", "ask-first", "Other");
+        move || {
+            let _stopping = state.running.lock().unwrap();
+            holding.send(()).unwrap();
+            wait_for(|| adapter.thread_procs.try_lock().is_ok_and(|procs| procs.is_empty()), "the disconnect never took the thread's process");
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(adapter.send_message(request))
+        }
+    });
+    held.recv().unwrap();
+    adapter.disconnect().await.unwrap();
+    assert_eq!(starter.join().unwrap().unwrap_err(), devin::CONNECTION_CHANGED);
+    assert!(adapter.thread_procs.lock().await.is_empty(), "the start's process was kept");
+    assert_eq!(fixture.saved().get("u"), None);
+}
+
+/// A prompt that is not sent publishes no turn, so the thread is not left working and the send again the refusal asks for
+/// is not turned down as one Devin is still working on.
+#[tokio::test]
+async fn a_prompt_that_is_not_sent_leaves_no_turn_working() {
+    let fixture = Fixture::new();
+    let (adapter, mut events) = fixture.adapter();
+    adapter.send_message(fixture.sending("m-1", "ask-first", "Hello")).await.unwrap();
+    finish_turn(&fixture, &adapter, "Reply one").await;
+    while events.try_recv().is_ok() {}
+    let proc = adapter.thread_procs.lock().await.get("t").cloned().unwrap();
+    proc.devin.as_ref().unwrap().changed_mode.store(true, Ordering::SeqCst);
+    let refused = adapter.dispatch_prompt(&proc, &fixture.sending("m-2", "ask-first", "Next"), &session_of(&adapter), Instant::now());
+    assert_eq!(refused.unwrap_err(), devin::MODE_CHANGED);
+    assert!(!adapter.shared.devin_working("t"), "the thread was left working");
+    while let Ok(event) = events.try_recv() {
+        assert!(!matches!(event, ProviderEvent::TurnStarted { .. }), "a turn was published");
+    }
+    let _ = adapter.disconnect().await;
+}
+
+/// Where the record a refused first send saved cannot be put back as it was, the send says so and what to do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_that_cannot_be_put_back_is_said_so() {
+    let fixture = Fixture::new();
+    fixture.script(json!({ "holdMode": true }));
+    let (adapter, _events) = fixture.adapter();
+    let adapter = Arc::new(adapter);
+    let sending = tokio::task::spawn_blocking({
+        let adapter = Arc::clone(&adapter);
+        let request = fixture.sending("m-1", "ask-first", "Hello");
+        let runtime = tokio::runtime::Handle::current();
+        move || runtime.block_on(adapter.send_message(request))
+    });
+    eventually(|| fixture.frames().iter().any(mode_set("accept-edits")), "the start never asked for its mode").await;
+    let frames = fixture.frames();
+    let session = frames.iter().find(|frame| mode_set("accept-edits")(frame)).unwrap()["params"]["sessionId"].as_str().unwrap().to_string();
+    let state = adapter.thread_procs.lock().await.get("t").and_then(|proc| proc.devin.clone()).unwrap();
+    let records = fixture.data().join("devin-threads.json");
+    {
+        // Held as a prompt being queued holds it, here and never across an await: the send saves its record and then waits
+        // to queue its prompt while Devin changes its mode and the record's file becomes one Sotto cannot write.
+        let _queueing = state.running.lock().unwrap();
+        fs::write(fixture.data().join("release-mode"), "").unwrap();
+        wait_for(|| fixture.saved().get("t").is_some(), "the send never saved its record");
+        fixture.control(&session, json!({ "type": "mode", "mode": "bypass" }));
+        wait_for(|| state.changed_mode.load(Ordering::SeqCst), "the change was never read");
+        fs::remove_file(&records).unwrap();
+        fs::create_dir(&records).unwrap();
+    }
+    assert_eq!(sending.await.unwrap().unwrap_err(), devin::RECORD_NOT_PUT_BACK);
+    fs::remove_dir(&records).unwrap();
+    fs::remove_file(fixture.data().join(format!("control-{session}.json"))).unwrap();
+    assert!(!fixture.frames().iter().any(method("session/prompt")), "a prompt was sent");
     let _ = adapter.disconnect().await;
 }

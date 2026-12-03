@@ -123,6 +123,7 @@ pub(crate) const REJECTED: &str = "Devin turned down a request Sotto made for th
 pub(crate) const UNANSWERED: &str = "Devin stopped answering. Nothing was sent. Your thread and draft are kept. Try again, or reconnect Devin.";
 pub(crate) const SESSION_NOT_MADE: &str = "Devin did not start a session for this thread. Nothing was sent. Your draft is kept. Try again, or reconnect Devin.";
 pub(crate) const THREAD_NOT_SAVED: &str = "Sotto could not save this Devin thread. Nothing was sent. Your draft is kept. Check access to Sotto\u{2019}s data folder, then try again.";
+pub(crate) const RECORD_NOT_PUT_BACK: &str = "Devin stopped before this message went, and Sotto could not put this thread\u{2019}s saved Devin record back as it was. Nothing was sent. Your draft is kept. Check access to Sotto\u{2019}s data folder, then send again.";
 pub(crate) const CONNECTION_CHANGED: &str = "The Devin connection changed while this thread was starting. Nothing was sent. Your draft is kept. Try again.";
 pub(crate) const MODE_UNOFFERED: &str = "Devin does not offer that permission setting.";
 pub(crate) const ONLY_EFFORT_AND_PERMISSIONS: &str = "Devin can only change this thread\u{2019}s effort and permissions. Start a new thread to choose a model.";
