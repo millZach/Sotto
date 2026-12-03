@@ -440,7 +440,7 @@ mod tests {
         }
     }
 
-    /// Only Claude Code and Muse put a session into a newly chosen permission mode (#2973). The others keep a session's for
+    /// Only Claude Code, Muse and OpenCode put a session into a newly chosen permission mode (#2973). The others keep a session's for
     /// good, and count one their own record names though Sotto never saw it start, as a first send that failed leaves. A
     /// new thread is offered only on the two whose first start uses the mode.
     #[test]
@@ -454,7 +454,6 @@ mod tests {
         store("opencode-threads.json", "sessionId");
         let mut keeping: Vec<Box<dyn ProviderAdapter>> = vec![
             Box::new(codex::CodexAdapter::new(codex::CodexAdapterConfig::native(data.clone()))),
-            Box::new(opencode::OpenCodeAdapter::new(opencode::OpenCodeAdapterConfig::native(data.clone()))),
         ];
         for flavor in [Grok, Devin, Cursor, Antigravity, Hermes] {
             store(flavor.threads_file(), flavor.session_id_field());
@@ -483,7 +482,9 @@ mod tests {
         }
         let claude = claude::ClaudeAdapter::new(claude::ClaudeAdapterConfig::native(data.clone()));
         let muse = muse::MuseAdapter::new(muse::MuseAdapterConfig::native(data.clone()));
-        for adapter in [&claude as &dyn ProviderAdapter, &muse] {
+        let opencode = opencode::OpenCodeAdapter::new(opencode::OpenCodeAdapterConfig::native(data.clone()));
+        assert_eq!(opencode.session_mode("begun", false, None), Follows);
+        for adapter in [&claude as &dyn ProviderAdapter, &muse, &opencode] {
             assert_eq!((adapter.session_mode("new", false, None), adapter.session_mode("new", true, None)), (NoSession, Follows), "{}", adapter.id());
         }
     }
