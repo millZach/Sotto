@@ -15866,7 +15866,7 @@ mod tests {
         assert_eq!(codex_told(dir.path(), "turn/start"), json!(["untrusted", null]));
 
         std::fs::write(dir.path().join("script.json"), json!({ "reply": "Done", "threadResumeSettings": { "sandbox": { "type": "dangerFullAccess" } } }).to_string()).unwrap();
-        let unconfirmed = json!("Codex did not confirm this change, so this thread keeps the settings it shows. Nothing was lost. Choose them again to retry.");
+        let unconfirmed = json!("Codex did not confirm this change, so this thread keeps the settings it shows. Its conversation is kept, but a command it left running may have stopped. Choose the settings again to retry.");
         assert_eq!(choose(&coord, "auto-accept-edits").await, (unconfirmed, json!("approval-required")));
 
         for record in ["approval-required", "full-access"] {

@@ -39,7 +39,7 @@ const SESSION_MISSING: &str = "Codex could not find this thread’s saved sessio
 /// What a message to a running turn says when the turn runs in another permission mode than it would be sent in.
 const TURN_IN_ANOTHER_MODE: &str = "This turn does not run in the thread’s permission mode, so your message was not sent. Send it again when the turn ends.";
 /// What a settings change says when Codex did not confirm it.
-const CHANGE_UNCONFIRMED: &str = "Codex did not confirm this change, so this thread keeps the settings it shows. Nothing was lost. Choose them again to retry.";
+const CHANGE_UNCONFIRMED: &str = "Codex did not confirm this change, so this thread keeps the settings it shows. Its conversation is kept, but a command it left running may have stopped. Choose the settings again to retry.";
 /// What a change that names no permission mode says where Node left one of the mode unconfirmed.
 const MODE_FIRST: &str = "Codex did not confirm this thread’s permission mode, so nothing was changed. Choose the permission mode first.";
 /// What a settings change says under a turn or an open request, in Node's words.
