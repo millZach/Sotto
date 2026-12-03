@@ -1034,9 +1034,6 @@ impl AcpSharedState {
         if !self.store_unreadable.load(Ordering::SeqCst) {
             return true;
         }
-        let Ok(loaded) = read_acp_records(&self.data_directory, self.flavor) else {
-            return false;
-        };
         #[cfg(test)]
         {
             let hold = self.read_again_hold.lock().unwrap().take();
@@ -1044,11 +1041,16 @@ impl AcpSharedState {
                 hold();
             }
         }
+        // Read, moved aside if malformed, and put in place under the records lock, so no other caller's read, save or
+        // forgotten thread comes in between: a second reader never moves aside a store the first has saved since.
         let mut records = self.records.lock().unwrap();
-        // Another caller read the store again first and may have saved since: what this host holds now is newer than this read.
+        // Another caller read the store again first and may have saved since: what this host holds now is newer.
         if !self.store_unreadable.load(Ordering::SeqCst) {
             return true;
         }
+        let Ok(loaded) = read_acp_records(&self.data_directory, self.flavor) else {
+            return false;
+        };
         *self.native_to_sotto.lock().unwrap() = loaded.iter().map(|(thread, record)| (record.session_id.clone(), thread.clone())).collect();
         *records = loaded;
         // Cleared under the records lock, so no send reads the threads before they are in place.
@@ -2653,6 +2655,7 @@ impl ProviderAdapter for AcpAdapter {
         drop(records);
         shared.native_to_sotto.lock().unwrap().retain(|_, sotto| sotto != thread_id);
         shared.thread_commands.lock().unwrap().remove(thread_id);
+        shared.thread_process.lock().unwrap().remove(thread_id);
     }
 
     fn id(&self) -> &str {
