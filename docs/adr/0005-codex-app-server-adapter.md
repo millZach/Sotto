@@ -362,3 +362,33 @@ Codex's Computer Use in a Sotto thread needed the Codex desktop app open. The ap
 Before a thread starts or resumes, Sotto reads Codex's effective config (`config/read` without a folder). Everything goes into the thread's one `mcp_servers` table, since Codex applies a thread's config keys in no fixed order and a whole table set after a dotted `mcp_servers.…` key wipes the key out. A `config.toml` server whose env sets the switch to `"1"` gets only `env.SKY_CUA_NATIVE_PIPE = "0"`, which Codex merges into the user's definition. A plugin's server cannot take a partial definition, which Codex refuses ("invalid transport"). So for each enabled plugin, Sotto reads the version Codex loads (`local` if there is one, else the name Codex orders above every other, as releases or else by their bytes, as `active_plugin_version` chooses in Codex 0.170.0; a pre-release Sotto does not order leaves the plugin alone), and only when its `plugin.json` names `./.mcp.json` as its servers. Each server there that sets the switch, whose command is an absolute path that exists, and for which the user's config holds no policy of its own (`plugins."<id>".mcp_servers.<name>`), goes into the table whole, with the switch at `"0"`. Codex uses that definition in place of the plugin's own. With the switch off, Codex's Computer Use library starts its own helper (`codex-computer-use.exe`) as a child of the server. The helper exits with the server, which ends with the thread's app-server. Its question before each app ("Allow Codex to use <app>?") goes through Codex as the app's helper's does, as a confirmation with nothing to fill in. In Full access, the only mode Computer Use runs in, Codex 0.170.0 accepts such a confirmation itself (`can_auto_accept_elicitation`), with the app open or closed, so this change neither adds nor removes a question the user sees. Only on Windows: the switch is read by the library's Windows transport, and a Mac was never tried. Watcher's threads and Climb judges are left alone. A config Sotto cannot read, a version folder Codex would not order the same way, a plugin file it cannot parse, or a server that is not as described leaves Codex's own definition, and the pipe, in place, so nothing is worse than before.
 
 `SKY_CUA_NATIVE_PIPE` is OpenAI's internal switch, not a documented setting, and it has already moved once: in September only `node_repl` used it, and now the model calls `cua_repl`. A Codex update may move it again. If Codex updates while a thread's app-server is running, the copied plugin definition can name the old install until that app-server restarts. Evidence: `docs/verification/2026-11-19-codex-computer-use-without-the-app.md`.
+
+## Amendment: a Rust host loads the session again to change its mode (December 2, 2026, #2973)
+
+Node changes a loaded thread's settings with `thread/settings/update`, saves them as `pendingSettings` before it asks, and
+waits for the `thread/settings/updated` that confirms them. The Rust host (ADR-0214) did none of it, so it refused every
+change of mode on a started Codex thread. It also sent the prompt after a start that came back wider, and after a resume that
+came back wider or failed.
+
+A Rust host does not port the update. When the settings a thread should run in are not the ones its session was loaded in,
+the host lets the idle thread's app-server go, resumes the session on a new one with the whole policy, and reads Codex's
+reply. The reply must name the approval policy, reviewer and sandbox asked for. An app-server whose reply does not, or whose
+resume fails, is let go, and nothing is sent. So this host leaves no change unconfirmed, has no `pendingSettings` to save and
+no notification to wait for, and the next send loads the session in the mode the thread still shows. Node does the same
+restart where a narrower mode has to reach its role files (`releaseNarrowedRoles`).
+
+- **What it costs.** A change takes as long as Codex takes to start, and a command the thread left running in the background
+  may stop with its app-server. Claude Code's adapter on this host restarts for a change too.
+- **When it is asked.** A change of mode is confirmed before Sotto says it is saved. A change of only a model or an effort is
+  loaded by the next send, whose session then differs. A running turn takes no message in another mode.
+- **A loaded session is not resumed again**, as Node's `live` has it. Codex takes no settings from that resume, and it fails
+  for a session with no saved rollout.
+- **Starts and forks** are checked as Node checks them: the mode, the model and any chosen effort. Node does not check the
+  policy a plain resume answers with; this host does.
+- **A change Node left unconfirmed** holds the thread as Node's `settingsHold` does, until its settings are chosen again.
+- **A session whose first message Codex refused** has no rollout to load again, so its record goes and the next send starts
+  another.
+- **Letting an app-server go closes its input too**, as Node's `end` does, since a kill ends only a launcher, as npm's `codex`
+  is. Its end is handled then and once, so its output ending late ends nothing of the next app-server's turn.
+
+None of this was run against a real Codex: the shapes are Node's schemas, and the fake app-server's.
