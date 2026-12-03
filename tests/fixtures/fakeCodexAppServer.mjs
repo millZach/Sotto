@@ -98,8 +98,9 @@ function withState(change) {
       try {
         const before = statSync(file('state.lock'), { bigint: true }).ino
         const holder = Number(readFileSync(file('state.lock'), 'utf8'))
-        // The same file is checked before removing, since a new holder may have taken it meanwhile.
-        if (holder && !running(holder) && statSync(file('state.lock'), { bigint: true }).ino === before) rmSync(file('state.lock'), { force: true })
+        // The same file is checked before removing, since a new holder may have taken it meanwhile. One naming this
+        // process is a dead holder's whose process ID this one was given, since this one is not holding it.
+        if (holder && (holder === process.pid || !running(holder)) && statSync(file('state.lock'), { bigint: true }).ino === before) rmSync(file('state.lock'), { force: true })
       } catch { /* Released meanwhile. */ }
       Atomics.wait(pause, 0, 0, 1)
     }
