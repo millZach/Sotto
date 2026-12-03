@@ -290,6 +290,15 @@ fn configure_shape(command: &Map<String, Value>) -> Result<(), CoordinatorError>
     Ok(())
 }
 
+/// The runtime mode a provider's own permission setting means, by the allowance the model's `providerModes` entry carries
+/// (Node's `RUNTIME_OF_ALLOWANCE`, which Devin's adapter projects onto its threads), so every surface that reads a thread's
+/// runtime mode still reads the truth.
+fn runtime_of_provider_mode(model: Option<&AgentModel>, provider_mode: &str) -> Option<String> {
+    let modes = model?.provider_modes.as_ref()?;
+    let entry = modes.iter().find(|mode| mode.get("id").and_then(Value::as_str) == Some(provider_mode))?;
+    crate::providers::devin::runtime_of_allowance(entry.get("allows")?.as_str()?).map(ToString::to_string)
+}
+
 /// The catalog's model for an ID, as Node's `resolveModel` finds it: the ID itself, or for a Claude long-context
 /// variant (`…[1m]`) the base model it is offered on.
 pub(crate) fn resolve_model<'a>(models: &'a [AgentModel], model_id: &str) -> Option<&'a AgentModel> {
@@ -4696,6 +4705,7 @@ impl CoordinatorActor {
                         tid.clone(),
                         model_id.clone(),
                         runtime_mode.clone(),
+                        provider_mode.clone(),
                         reasoning_effort.clone(),
                     )
                     .await
@@ -5034,6 +5044,7 @@ impl CoordinatorActor {
                     model_id: model_opt,
                     reasoning_effort: thread.reasoning_effort.clone(),
                     runtime_mode: thread.runtime_mode.clone(),
+                    provider_mode: thread.provider_mode.clone(),
                     text: text.clone(),
                     command_id: command_id.clone(),
                     draft_id: draft_id.clone(),
@@ -5345,6 +5356,11 @@ impl CoordinatorActor {
                 // A new model with no effort named takes that model's default, or none (`effortAfterChange`), and a thread
                 // with no session yet goes to the new model's provider.
                 let chosen = model_id.as_deref().and_then(|id| resolve_model(&self.models, id)).map(|m| (m.default_reasoning_effort.clone(), m.provider_id.clone()));
+                // A provider's own setting carries what it allows, and the thread's runtime mode says the same, as Node's
+                // Devin adapter projects it.
+                let current_model = self.threads.iter().find(|t| t.id == thread_id).map(|t| t.model_id.as_str()).unwrap_or_default();
+                let model = resolve_model(&self.models, model_id.as_deref().unwrap_or(current_model));
+                let runtime_mode = provider_mode.as_deref().and_then(|mode| runtime_of_provider_mode(model, mode)).or(runtime_mode);
                 if let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                     let started = session_started(thread);
                     if let Some(m) = model_id {
@@ -6722,6 +6738,12 @@ impl CoordinatorActor {
                 }
             }
         }
+        // A thread made in a provider's own setting shows the runtime mode that setting allows, whatever runtime mode the
+        // command also named, as Node's Devin adapter projects it: a thread never shows narrower than it runs.
+        let runtime_mode = provider_mode
+            .as_deref()
+            .and_then(|mode| runtime_of_provider_mode(resolve_model(&self.models, &model_id), mode))
+            .or(runtime_mode);
 
         let (worktree, working_directory) = if let Some(move_id) = start_from_move {
             if !crate::branch_moves::is_valid_lowercase_uuid(&move_id) {
@@ -15789,6 +15811,57 @@ mod tests {
         coord.shutdown().await;
     }
 
+    /// A Devin thread shows the runtime mode its own setting allows, whatever else a command names, and its sends carry the
+    /// setting it shows to the adapter, which sets that mode on Devin's session before the prompt (#2973, ADR-0022).
+    #[tokio::test]
+    async fn a_devin_thread_shows_and_sends_the_setting_it_was_given() {
+        use crate::providers::acp::{AcpAdapter, AcpAdapterConfig, AcpFlavor};
+        let dir = tempdir().unwrap();
+        let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/fakeDevinAgent.mjs");
+        let mut config = AcpAdapterConfig::fake(AcpFlavor::Devin, dir.path().to_path_buf(), fake.into());
+        config.request_timeout_ms = 30_000;
+        let devin = Arc::new(AcpAdapter::new(config));
+        let providers: BTreeMap<String, Arc<dyn ProviderAdapter>> = [("devin".to_string(), devin as Arc<dyn ProviderAdapter>)].into();
+        let coord = CoordinatorHandle::spawn(dir.path().to_path_buf(), "00000000-0000-4000-8000-000000000001".into(), true, providers).unwrap();
+        let client = ClientContext { client_id: "c1".into(), user: "Test Desktop".into(), may_answer: true };
+        let run = |command: Value| coord.run_command(client.clone(), command.as_object().unwrap().clone());
+        run(json!({ "type": "connect", "provider": "devin" })).await.unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let shell = run(json!({ "type": "create-project", "provider": "devin", "title": "Repo", "path": project.to_string_lossy(), "useExisting": true })).await.unwrap();
+        let thread_id = "00000000-0000-4000-8000-000000000020";
+        let shown = |shell: &Value| {
+            let thread = shell["host"]["threads"].as_array().unwrap().iter().find(|t| t["id"] == thread_id).cloned().unwrap_or_else(|| panic!("{}", shell["error"]));
+            (thread["providerMode"].clone(), thread["runtimeMode"].clone())
+        };
+        let made = run(json!({ "type": "create-thread", "threadId": thread_id, "projectId": shell["host"]["projects"][0]["id"], "title": "Devin",
+            "modelId": public_provider_entity_id("devin", "model", "fixture-model"), "workingCopy": "shared",
+            "runtimeMode": "approval-required", "providerMode": "bypass" })).await.unwrap();
+        assert_eq!(shown(&made), (json!("bypass"), json!("full-access")), "a thread that runs in Bypass permissions showed less");
+
+        let configure = |mode: &str| run(json!({ "type": "configure-thread", "threadId": thread_id, "providerMode": mode }));
+        let narrowed = configure("plan").await.unwrap();
+        assert_eq!((&narrowed["error"], shown(&narrowed)), (&Value::Null, (json!("plan"), json!("approval-required"))));
+        let widened = configure("bypass").await.unwrap();
+        assert_eq!((&widened["error"], shown(&widened)), (&Value::Null, (json!("bypass"), json!("full-access"))));
+        let sent = run(json!({ "type": "manual-send", "threadId": thread_id, "text": "Hello" })).await.unwrap();
+        assert_eq!(sent["error"], Value::Null);
+        let modes = || {
+            std::fs::read_to_string(dir.path().join("requests.jsonl")).unwrap_or_default().lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|frame| frame["method"] == "session/set_config_option" && frame["params"]["configId"] == "mode")
+                .map(|frame| frame["params"]["value"].clone())
+                .collect::<Vec<_>>()
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while modes().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("no mode was set on Devin's session");
+        assert_eq!(modes(), [json!("bypass")], "the send did not carry the setting the thread shows");
+        coord.shutdown().await;
+    }
+
     const CODEX_THREAD: &str = "00000000-0000-4000-8000-000000000010";
 
     /// A host on the fake Codex, whose data folder is the host's own.
@@ -16142,7 +16215,7 @@ mod tests {
                 self.inner.send_message(req).await
             })
         }
-        fn configure_thread(&self, _thread_id: String, _model_id: Option<String>, runtime_mode: Option<String>, reasoning_effort: Option<String>) -> BoxFuture<'_, Result<(), String>> {
+        fn configure_thread(&self, _thread_id: String, _model_id: Option<String>, runtime_mode: Option<String>, _provider_mode: Option<String>, reasoning_effort: Option<String>) -> BoxFuture<'_, Result<(), String>> {
             Box::pin(self.held(format!("set {}", runtime_mode.or(reasoning_effort).unwrap_or_default())))
         }
         fn answer_request(&self, input: AnswerRequestInput) -> BoxFuture<'_, Result<(), String>> { self.inner.answer_request(input) }

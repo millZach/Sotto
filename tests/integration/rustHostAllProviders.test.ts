@@ -12,7 +12,7 @@ import { ClientFold, FOLDED_PUSHES } from '../referee/fold'
 import { drive, nativeSession, type RefereeProvider } from '../referee/providers'
 import { CLIENTS, PROFILES, THREAD, type ClientName } from '../referee/scenario'
 import { expectNodeReadsRustRecord } from './rustHostNodeStores'
-import { expectNextTurnFollows, expectStartedNarrows, expectUnstartedTakesMode, type PermissionThread } from './rustHostPermissionChange'
+import { expectNextTurnFollows, expectStartedNarrows, expectUnstartedTakesMode, permissionCommand, type PermissionThread } from './rustHostPermissionChange'
 import { openSocket, pairClient, startHost, type Socket } from '../referee/wire'
 
 const RUN_RUST_HOST = process.env.SOTTO_TEST_RUST_HOST === '1'
@@ -212,7 +212,7 @@ describe.skipIf(!RUN_RUST_HOST)('Rust sotto-host Phase 3.4a all remaining provid
           provider,
           dataDir,
           ask: async (name, runtimeMode) => {
-            const answer = await sendReq(clients.find(c => c.name === name)!, { op: 'command', command: { type: 'configure-thread', threadId: THREAD, runtimeMode } })
+            const answer = await sendReq(clients.find(c => c.name === name)!, { op: 'command', command: permissionCommand(provider, THREAD, runtimeMode) })
             return (answer.result as { error?: unknown } | undefined)?.error
           },
           shown: runtimeMode => waitFor(clients, () => clients.every(c => threadOf(c)?.runtimeMode === runtimeMode), `every client shows ${runtimeMode}`),

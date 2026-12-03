@@ -2435,6 +2435,7 @@ impl ProviderAdapter for MuseAdapter {
         thread_id: String,
         model_id: Option<String>,
         runtime_mode: Option<String>,
+        _provider_mode: Option<String>,
         _reasoning_effort: Option<String>,
     ) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
@@ -2585,6 +2586,7 @@ mod tests {
             model_id: None,
             reasoning_effort: None,
             runtime_mode: Some("approval-required".into()),
+            provider_mode: None,
             text: "Hello".into(),
             command_id: format!("c-{message_id}"),
             draft_id: format!("d-{message_id}"),
@@ -4603,11 +4605,11 @@ mod tests {
             let record = || serde_json::to_value(&adapter.shared.records.lock().unwrap()["t"]).unwrap();
             let before = record();
             saves_fail(dir.path());
-            assert_eq!(adapter.configure_thread("t".into(), Some("another-model".into()), Some("full-access".into()), None).await.unwrap_err(), MUSE_MODE_UNSAVED);
+            assert_eq!(adapter.configure_thread("t".into(), Some("another-model".into()), Some("full-access".into()), None, None).await.unwrap_err(), MUSE_MODE_UNSAVED);
             assert_eq!(record(), before);
             assert_eq!(asked(dir.path()), ["turn"]);
             saves_again(dir.path());
-            adapter.configure_thread("t".into(), None, Some("full-access".into()), None).await.unwrap();
+            adapter.configure_thread("t".into(), None, Some("full-access".into()), None, None).await.unwrap();
             assert_eq!((&record()["runtimeMode"], record().get(PENDING_MODE).is_some()), (&json!(if live { "full-access" } else { "approval-required" }), !live));
             let _ = adapter.disconnect().await;
         }
@@ -4643,7 +4645,7 @@ mod tests {
                     answer = format!("{named}\n{}", answer.replace(&lost.to_string(), &json!({ "effectiveMode": { "mode": other } }).to_string()));
                 }
                 script(dir.path(), if lost == "exit" { json!({ "exitOn": "session/setApprovalMode", "approvalMode": null }) } else { json!({ "answers": { "session/setApprovalMode": answer } }) });
-                assert_eq!(adapter.configure_thread("t".into(), None, Some(chosen.into()), None).await.unwrap_err(), MUSE_MODE_UNKNOWN);
+                assert_eq!(adapter.configure_thread("t".into(), None, Some(chosen.into()), None, None).await.unwrap_err(), MUSE_MODE_UNKNOWN);
                 assert_eq!((&saved()["runtimeMode"], &saved()[PENDING_MODE], &saved()["settingsConfirmed"]), (&json!(shown), &json!(chosen), &json!(false)));
                 for _ in 0..2 {
                     assert_eq!(adapter.send_message(sent()).await.unwrap_err(), MUSE_MODE_NOT_SET);
@@ -4721,7 +4723,7 @@ mod tests {
             adapter.shared.records.lock().unwrap().get_mut("t").unwrap().want_mode(pending, Some(json!(false)));
             let record = || serde_json::to_value(&adapter.shared.records.lock().unwrap()["t"]).unwrap();
             let before = record();
-            assert_eq!(adapter.configure_thread("t".into(), None, Some("auto".into()), None).await.unwrap_err(), "Refused by the fixture ceiling");
+            assert_eq!(adapter.configure_thread("t".into(), None, Some("auto".into()), None, None).await.unwrap_err(), "Refused by the fixture ceiling");
             assert_eq!(record(), before);
             adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
             assert_eq!(asked(dir.path()), ["turn", "onRequest", "promptUnmatched", "turn"]);
@@ -4736,7 +4738,7 @@ mod tests {
         let (dir, adapter) = fake(json!({ "rejectSetModel": ["refused-model"] }));
         adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
         turn_over(dir.path(), &adapter).await;
-        assert_eq!(adapter.configure_thread("t".into(), Some("refused-model".into()), Some("full-access".into()), None).await.unwrap_err(), "Refused by the fixture");
+        assert_eq!(adapter.configure_thread("t".into(), Some("refused-model".into()), Some("full-access".into()), None, None).await.unwrap_err(), "Refused by the fixture");
         adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
         assert_eq!(asked(dir.path()), ["turn", "allowAll", "model", "promptUnmatched", "turn"]);
         let _ = adapter.disconnect().await;
@@ -4936,7 +4938,7 @@ mod tests {
             assert_eq!(seen(&mut events), ["completed"], "{found}");
             say(dir.path(), &adapter, "t", "turn/completed", ended.clone()).await;
             assert!(seen(&mut events).is_empty(), "{found}");
-            adapter.configure_thread("t".into(), None, Some("full-access".into()), None).await.unwrap();
+            adapter.configure_thread("t".into(), None, Some("full-access".into()), None, None).await.unwrap();
             adapter.send_message(send("t", "m-3", dir.path())).await.unwrap();
             assert_eq!(asked(dir.path()), ["turn", "allowAll", "promptUnmatched", "turn"], "{found}");
             say(dir.path(), &adapter, "t", "turn/completed", ended).await;
@@ -5212,7 +5214,7 @@ mod tests {
         let host = adapter.thread_procs.lock().await["t"].clone();
         let gate = MoveGate::begin(&adapter.shared, "t", &before);
         let (configured, ()) = tokio::join!(
-            adapter.configure_thread("t".into(), None, Some("approval-required".into()), None),
+            adapter.configure_thread("t".into(), None, Some("approval-required".into()), None, None),
             move_to_copy(host, None, gate, 10_000)
         );
         configured.unwrap();
@@ -5246,7 +5248,7 @@ mod tests {
         for (case, carried) in ["disconnected", "exited", "not opened"].into_iter().flat_map(|case| [(case, "approval-required"), (case, "full-access")]) {
             let (dir, adapter) = fake(json!({}));
             let sent = |message: &str, mode: &str| SendMessageRequest { runtime_mode: Some(mode.into()), ..send("t", message, dir.path()) };
-            adapter.configure_thread("t".into(), None, Some("auto".into()), None).await.unwrap();
+            adapter.configure_thread("t".into(), None, Some("auto".into()), None, None).await.unwrap();
             assert!(adapter.shared.records.lock().unwrap().is_empty(), "a thread with no session has nothing to save it on");
             adapter.send_message(sent("m-1", "full-access")).await.unwrap();
             turn_over(dir.path(), &adapter).await;
@@ -5262,13 +5264,13 @@ mod tests {
                 script(dir.path(), json!({}));
             }
             let saved = || serde_json::from_str::<Value>(&std::fs::read_to_string(dir.path().join(MUSE_THREADS_FILE)).unwrap()).unwrap()["t"].clone();
-            adapter.configure_thread("t".into(), None, Some("full-access".into()), None).await.unwrap();
+            adapter.configure_thread("t".into(), None, Some("full-access".into()), None, None).await.unwrap();
             assert!(saved().get(PENDING_MODE).is_none());
             // As Node leaves it once Muse has taken them all.
             adapter.shared.took("t", &adapter.shared.session_of("t").unwrap(), |record| drop(record.extra.insert("settingsConfirmed".into(), json!(true))));
             // Choosing that one again leaves nothing else pending.
             for mode in ["approval-required", "full-access", "approval-required"] {
-                adapter.configure_thread("t".into(), None, Some(mode.into()), None).await.unwrap();
+                adapter.configure_thread("t".into(), None, Some(mode.into()), None, None).await.unwrap();
                 assert_eq!((&saved()["runtimeMode"], &saved()[PENDING_MODE], &saved()["settingsConfirmed"]), (&json!("full-access"), &json!(mode), &json!(false)));
             }
             adapter.send_message(sent("m-2", carried)).await.unwrap();
@@ -5391,8 +5393,8 @@ mod tests {
             script(dir.path(), json!({}));
             let record = || serde_json::to_value(&adapter.shared.records.lock().unwrap()["t"]).unwrap();
             let (before, sets) = (record(), asked(dir.path()));
-            let mode = || adapter.configure_thread("t".into(), None, Some("full-access".into()), None);
-            let model = || adapter.configure_thread("t".into(), Some("another-model".into()), None, None);
+            let mode = || adapter.configure_thread("t".into(), None, Some("full-access".into()), None, None);
+            let model = || adapter.configure_thread("t".into(), Some("another-model".into()), None, None, None);
             if running {
                 assert_eq!((mode().await.unwrap_err().as_str(), model().await.unwrap_err().as_str()), (MUSE_BUSY, MUSE_BUSY));
                 assert_eq!((record(), asked(dir.path())), (before, sets.clone()));
@@ -5424,7 +5426,7 @@ mod tests {
                     act(dir.path(), &adapter, "t", json!({ "type": "release-set-model" })).await;
                 };
                 if other == "change" {
-                    assert_eq!(tokio::join!(adapter.configure_thread("t".into(), None, Some("full-access".into()), None), released).0.unwrap_err(), MUSE_BUSY);
+                    assert_eq!(tokio::join!(adapter.configure_thread("t".into(), None, Some("full-access".into()), None, None), released).0.unwrap_err(), MUSE_BUSY);
                 } else {
                     let next = SendMessageRequest { model_id: Some("another-model".into()), ..full("m-3", dir.path()) };
                     assert_eq!(tokio::join!(adapter.send_message(next), released).0.unwrap_err(), MUSE_TURN_MODE_UNKNOWN);
@@ -5476,7 +5478,7 @@ mod tests {
             assert_eq!(frames(dir.path(), "session/start")[0]["params"]["approvalMode"], asked);
             turn_over(dir.path(), &adapter).await;
             for other in ["full-access", "approval-required", mode] {
-                adapter.configure_thread("t".into(), None, Some(other.into()), None).await.unwrap();
+                adapter.configure_thread("t".into(), None, Some(other.into()), None, None).await.unwrap();
             }
             assert_eq!(adapter.shared.records.lock().unwrap()["t"].runtime_mode.as_deref(), Some(mode));
             let session = adapter.shared.records.lock().unwrap()["t"].muse_session_id.clone();
@@ -5637,7 +5639,7 @@ mod tests {
         adapter.interrupt("t".into()).await.unwrap();
         assert!(!events_until(&mut events, |event| matches!(event, ProviderEvent::TurnCompleted { .. })).await.is_empty());
         adapter.compact("t".into()).await.unwrap();
-        adapter.configure_thread("t".into(), Some("another-model".into()), Some("auto".into()), None).await.unwrap();
+        adapter.configure_thread("t".into(), Some("another-model".into()), Some("auto".into()), None, None).await.unwrap();
         adapter.disconnect().await.unwrap();
         // This one's send puts the mode and the model back.
         adapter.send_message(send("t", "m-3", dir.path())).await.unwrap();

@@ -23,9 +23,11 @@ const olderThan = target => {
 // The user's own skills a session lists, each with the frontmatter its file sets past its name and description: one
 // that only keeps the model from running it, one that lets a tool run unasked while it runs, and one named as Devin's own `share`.
 const LISTED_SKILLS = { 'fixture-skill': 'disable-model-invocation: true\n', 'fixture-granting-skill': 'allowed-tools: Exec\n', share: '' }
-// Every process Sotto starts says what it is, so a test can count the processes a send costs.
+// Every process Sotto starts says what it is and the profile it was given, so a test can count the processes a send costs
+// and see what each one was allowed.
+const configArgument = process.argv.includes('--config') ? process.argv[process.argv.indexOf('--config') + 1] : undefined
 record({ method: 'fixture/spawn', params: { kind: process.argv.includes('--version') ? 'version' : process.argv.includes('plugins') ? 'plugins'
- : process.argv.includes('skills') ? 'skills' : process.argv.includes('mcp') ? 'mcp' : 'acp' } })
+ : process.argv.includes('skills') ? 'skills' : process.argv.includes('mcp') ? 'mcp' : 'acp', config: configArgument } })
 if (process.argv.includes('--version')) { process.stdout.write('devin ' + fakeVersion() + ' (7f4e64980e22)\n'); process.exit(0) }
 // `plugins` in integrations.json installs plugins: each brings one skill, `hooks` gives it a hook as well, and `grants`
 // gives its skill a frontmatter `permissions.allow`, which `skills show` does not print and only the skill's file says.
@@ -265,11 +267,11 @@ createInterface({ input: process.stdin }).on('line', line => {
    : p.configId === 'mode' && MODES.some(mode => mode.value === p.value)
   if (!session || owner(p.sessionId) !== process.pid || !known) { reject(frame.id); return }
   // A session switched to another model starts on that model's default level.
-  // `ignoreThinking` in the script answers a level change without making it.
-  if (p.configId === 'mode') session.mode = p.value; else if (p.configId === 'thought_level') { if (!script.ignoreThinking) session.thinking = p.value } else { session.model = p.value; delete session.thinking }
+  // `ignoreThinking` in the script answers a level change without making it, and `ignoreMode` a mode change.
+  if (p.configId === 'mode') { if (!script.ignoreMode) session.mode = p.value } else if (p.configId === 'thought_level') { if (!script.ignoreThinking) session.thinking = p.value } else { session.model = p.value; delete session.thinking }
   write(nativePath(p.sessionId), session)
   // Native 3000.10.31 announces a mode change before it answers the request that made it.
-  if (p.configId === 'mode') {
+  if (p.configId === 'mode' && !script.ignoreMode) {
    update(p.sessionId, { sessionUpdate: 'current_mode_update', currentModeId: p.value })
    update(p.sessionId, { sessionUpdate: 'config_option_update', configOptions: configOptions(session) })
   }

@@ -5,6 +5,7 @@ mod claude_side;
 pub mod claude_history;
 pub mod codex;
 mod codex_side;
+pub(crate) mod devin;
 pub(crate) mod grok_side;
 pub(crate) mod side_process;
 pub mod muse;
@@ -380,6 +381,7 @@ mod tests {
             model_id: Some("model-1".into()),
             reasoning_effort: None,
             runtime_mode: Some("approval-required".into()),
+            provider_mode: Some("bypass".into()),
             text: "Hello".into(),
             command_id: "c-1".into(),
             draft_id: "d-1".into(),
@@ -437,12 +439,15 @@ mod tests {
             for key in ["projectId", "title", "createdAt", "origins", "modelId", "cwd", flavor.session_id_field()] {
                 assert!(entry.get(key).is_some(), "{} record has no {key}: {entry}", flavor.threads_file());
             }
+            // Devin's record keeps the setting its session is opened in, which Node opens it in after a rollback.
+            let mode = (flavor == AcpFlavor::Devin).then(|| json!("bypass"));
+            assert_eq!(entry.get("providerMode"), mode.as_ref(), "{}", flavor.threads_file());
         }
     }
 
-    /// Only Claude Code, Codex, Muse and OpenCode put a session into a newly chosen permission mode (#2973). The others keep a
-    /// session's for good, and count one their own record names though Sotto never saw it start, as a first send that failed
-    /// leaves. A new thread is offered only on Grok Build, whose first start uses the mode.
+    /// Only Claude Code, Codex, Muse, OpenCode and Devin put a session into a newly chosen permission mode (#2973). The others
+    /// keep a session's for good, and count one their own record names though Sotto never saw it start, as a first send that
+    /// failed leaves. A new thread is offered only on Grok Build, whose first start uses the mode.
     #[test]
     fn each_provider_says_whether_a_session_keeps_its_permission_mode() {
         use crate::provider::{ProviderAdapter, SessionMode::{Follows, Keeps, NoSession}, MODE_IN_A_NEW_THREAD, MODE_ON_NODE};
@@ -453,10 +458,12 @@ mod tests {
         store("codex-threads.json", "codexThreadId");
         store("opencode-threads.json", "sessionId");
         let mut keeping: Vec<Box<dyn ProviderAdapter>> = Vec::new();
-        for flavor in [Grok, Devin, Cursor, Antigravity, Hermes] {
+        for flavor in [Grok, Cursor, Antigravity, Hermes] {
             store(flavor.threads_file(), flavor.session_id_field());
             keeping.push(Box::new(acp::AcpAdapter::new(acp::AcpAdapterConfig::native(flavor, data.clone()))));
         }
+        store(Devin.threads_file(), Devin.session_id_field());
+        let devin = acp::AcpAdapter::new(acp::AcpAdapterConfig::native(Devin, data.clone()));
         for adapter in keeping {
             // A session made in no chosen mode runs in what its adapter asks for then; the rest are never given one.
             let (runs_in, instead) = match adapter.id() {
@@ -480,7 +487,9 @@ mod tests {
         assert_eq!((codex.session_mode("begun", false, None), codex.session_mode("begun", true, Some("full-access"))), (Follows, Follows));
         let opencode = opencode::OpenCodeAdapter::new(opencode::OpenCodeAdapterConfig::native(data.clone()));
         assert_eq!(opencode.session_mode("begun", false, None), Follows);
-        for adapter in [&claude as &dyn ProviderAdapter, &codex, &muse, &opencode] {
+        // A Devin session's next action opens it on the profile and in the mode its thread shows.
+        assert_eq!((devin.session_mode("begun", false, None), devin.session_mode("begun", true, Some("full-access"))), (Follows, Follows));
+        for adapter in [&claude as &dyn ProviderAdapter, &codex, &muse, &opencode, &devin] {
             assert_eq!((adapter.session_mode("new", false, None), adapter.session_mode("new", true, None)), (NoSession, Follows), "{}", adapter.id());
         }
     }

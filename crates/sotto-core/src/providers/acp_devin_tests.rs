@@ -1,0 +1,334 @@
+//! A Devin thread on this host runs no wider than the setting it shows (#2973, ADR-0022), driven against
+//! `tests/fixtures/fakeDevinAgent.mjs` as Node's own Devin tests drive it.
+
+use super::*;
+
+const FAKE_DEVIN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/fakeDevinAgent.mjs");
+
+struct Fixture {
+    dir: tempfile::TempDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("data")).unwrap();
+        fs::create_dir_all(dir.path().join("work")).unwrap();
+        Self { dir }
+    }
+
+    fn data(&self) -> PathBuf {
+        self.dir.path().join("data")
+    }
+
+    fn folder(&self) -> PathBuf {
+        self.dir.path().join("work")
+    }
+
+    fn script(&self, script: Value) {
+        fs::write(self.data().join("script.json"), script.to_string()).unwrap();
+    }
+
+    fn adapter(&self) -> (AcpAdapter, mpsc::UnboundedReceiver<ProviderEvent>) {
+        let mut config = AcpAdapterConfig::fake(AcpFlavor::Devin, self.data(), FAKE_DEVIN.into());
+        // A send here waits on several fake processes in turn; under the whole suite's load one can miss five seconds.
+        config.request_timeout_ms = 30_000;
+        let adapter = AcpAdapter::new(config);
+        let (events, received) = mpsc::unbounded_channel();
+        *adapter.shared.events_tx.lock().unwrap() = Some(events);
+        (adapter, received)
+    }
+
+    /// Every frame the fake was sent, and every process it was started as, in order.
+    fn frames(&self) -> Vec<Value> {
+        fs::read_to_string(self.data().join("requests.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .collect()
+    }
+
+    /// The `--config` each Devin session process was started with, in order.
+    fn session_profiles(&self) -> Vec<String> {
+        self.frames()
+            .iter()
+            .filter(|frame| frame["method"] == "fixture/spawn" && frame["params"]["kind"] == "acp")
+            .map(|frame| frame["params"]["config"].as_str().unwrap_or("none").to_string())
+            .collect()
+    }
+
+    fn saved(&self) -> Value {
+        fs::read_to_string(self.data().join("devin-threads.json")).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or(Value::Null)
+    }
+
+    /// What the fake found Sotto doing that real Devin would refuse, as Node's Devin tests check it.
+    fn violations(&self) -> String {
+        fs::read_to_string(self.data().join("violations.jsonl")).unwrap_or_default()
+    }
+
+    fn control(&self, session: &str, command: Value) {
+        let mut command = command;
+        command["id"] = json!(Uuid::new_v4().to_string());
+        fs::write(self.data().join(format!("control-{session}.json")), command.to_string()).unwrap();
+    }
+
+    fn profile(&self, allows: devin::Allowance) -> String {
+        devin::policy_path(&self.data(), allows).to_string_lossy().into_owned()
+    }
+
+    fn sending(&self, message: &str, mode: &str, text: &str) -> SendMessageRequest {
+        SendMessageRequest {
+            thread_id: "t".into(),
+            record_seed: crate::provider::ThreadRecordSeed { project_id: "project-1".into(), title: "T".into(), created_at: "2026-12-01T10:00:00.000Z".into() },
+            // Devin takes a message's ID as its own and refuses one that is not a UUID, as Sotto's always are.
+            message_id: format!("00000000-0000-4000-8000-{:0>12}", message.trim_start_matches("m-")),
+            cwd: self.folder().to_string_lossy().into_owned(),
+            model_id: Some(public_provider_entity_id("devin", "model", "fixture-model")),
+            reasoning_effort: None,
+            runtime_mode: None,
+            provider_mode: Some(mode.into()),
+            text: text.into(),
+            command_id: format!("c-{message}"),
+            draft_id: format!("d-{message}"),
+            attachments: Vec::new(),
+            owlet_instructions: None,
+        }
+    }
+}
+
+/// Where in `frames` the first frame after `from` that `matches` sits.
+fn first_after(frames: &[Value], from: usize, matches: impl Fn(&Value) -> bool) -> Option<usize> {
+    frames.iter().enumerate().skip(from).find(|(_, frame)| matches(frame)).map(|(at, _)| at)
+}
+
+fn method(name: &'static str) -> impl Fn(&Value) -> bool {
+    move |frame: &Value| frame["method"] == name
+}
+
+fn mode_set(mode: &'static str) -> impl Fn(&Value) -> bool {
+    move |frame: &Value| frame["method"] == "session/set_config_option" && frame["params"]["configId"] == "mode" && frame["params"]["value"] == mode
+}
+
+/// Waits up to ten seconds for `ready`.
+async fn eventually(mut ready: impl FnMut() -> bool, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready() {
+        assert!(Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The frames once a prompt after `from` has reached the fake: a send returns once its prompt is queued, before Devin reads it.
+async fn prompted_after(fixture: &Fixture, from: usize) -> Vec<Value> {
+    eventually(|| first_after(&fixture.frames(), from, method("session/prompt")).is_some(), "no prompt reached Devin").await;
+    fixture.frames()
+}
+
+fn session_of(adapter: &AcpAdapter) -> String {
+    adapter.shared.records.lock().unwrap()["t"].session_id.clone()
+}
+
+async fn finish_turn(fixture: &Fixture, adapter: &AcpAdapter, text: &str) {
+    let session = session_of(adapter);
+    fixture.control(&session, json!({ "type": "complete", "text": text }));
+    eventually(|| !adapter.shared.active_turns.lock().unwrap().contains_key("t"), "the turn did not end").await;
+    // Each fake process remembers only the commands it ran, so a later process for this session would run it again.
+    let _ = fs::remove_file(fixture.data().join(format!("control-{session}.json")));
+}
+
+#[tokio::test]
+async fn a_devin_thread_starts_on_its_settings_profile_and_confirms_its_mode_before_any_prompt() {
+    let fixture = Fixture::new();
+    let (adapter, _events) = fixture.adapter();
+    adapter.send_message(fixture.sending("m-1", "bypass", "Hello")).await.unwrap();
+
+    // The session process was started on the profile Bypass permissions allows, written as Node writes it.
+    let everything = fixture.profile(devin::Allowance::Everything);
+    assert_eq!(fixture.session_profiles(), std::slice::from_ref(&everything));
+    assert_eq!(fs::read_to_string(&everything).unwrap(), devin::policy_text(devin::Allowance::Everything));
+    let frames = prompted_after(&fixture, 0).await;
+    // Its integrations were read under that profile before it started.
+    let spawned = first_after(&frames, 0, |frame| frame["method"] == "fixture/spawn" && frame["params"]["kind"] == "acp").unwrap();
+    for kind in ["plugins", "mcp"] {
+        let checked = first_after(&frames, 0, |frame| frame["method"] == "fixture/spawn" && frame["params"]["kind"] == kind).unwrap();
+        assert!(checked < spawned, "{kind} was not checked before the session process started");
+        assert_eq!(frames[checked]["params"]["config"], json!(everything));
+    }
+    // It read the profile back, the mode was set, and the profile was read back again, all before the prompt.
+    let read = first_after(&frames, spawned, method("_cognition.ai/config/read")).unwrap();
+    let made = first_after(&frames, read, method("session/new")).unwrap();
+    let mode = first_after(&frames, made, mode_set("bypass")).unwrap();
+    let again = first_after(&frames, mode, method("_cognition.ai/config/read")).unwrap();
+    let prompt = first_after(&frames, 0, method("session/prompt")).unwrap();
+    assert!(again < prompt, "the prompt went out before the checks: {frames:?}");
+    // The record keeps the setting the session runs in, for Node too.
+    assert_eq!(fixture.saved()["t"]["providerMode"], "bypass");
+    assert_eq!(fixture.violations(), "");
+    let _ = adapter.disconnect().await;
+}
+
+#[tokio::test]
+async fn a_start_whose_profile_or_mode_devin_does_not_confirm_sends_nothing_and_saves_nothing() {
+    // A profile Devin does not read back stops the start before any session is made; a mode it does not take, after.
+    let refusals = [
+        (json!({ "readback": { "permissions": { "allow": ["exec"], "deny": [], "ask": [] } } }), devin::PROFILE_UNCONFIRMED, false),
+        (json!({ "ignoreMode": true }), devin::MODE_UNCONFIRMED, true),
+    ];
+    for (script, words, made) in refusals {
+        let fixture = Fixture::new();
+        fixture.script(script.clone());
+        let (adapter, _events) = fixture.adapter();
+        assert_eq!(adapter.send_message(fixture.sending("m-1", "bypass", "Hello")).await.unwrap_err(), words, "{script}");
+        assert!(!fixture.frames().iter().any(method("session/prompt")), "{script}: a prompt was sent");
+        assert_eq!(fixture.frames().iter().any(method("session/new")), made, "{script}");
+        assert_eq!(fixture.saved().get("t"), None, "{script}: a record was saved");
+        assert!(adapter.shared.records.lock().unwrap().is_empty(), "{script}");
+        assert!(adapter.thread_procs.lock().await.is_empty(), "{script}: the process was kept");
+        assert_eq!(fixture.violations(), "", "{script}");
+        let _ = adapter.disconnect().await;
+    }
+}
+
+#[tokio::test]
+async fn narrowing_an_idle_thread_takes_effect_before_its_next_turn() {
+    let fixture = Fixture::new();
+    let (adapter, mut events) = fixture.adapter();
+    adapter.send_message(fixture.sending("m-1", "bypass", "Hello")).await.unwrap();
+    finish_turn(&fixture, &adapter, "Reply one").await;
+
+    adapter.configure_thread("t".into(), None, None, Some("ask-first".into()), None).await.unwrap();
+    // The new setting's profile is written, the record keeps it, and the process on the old one is stopped.
+    assert_eq!(fs::read_to_string(fixture.profile(devin::Allowance::Nothing)).unwrap(), devin::policy_text(devin::Allowance::Nothing));
+    assert_eq!(fixture.saved()["t"]["providerMode"], "ask-first");
+    assert!(!adapter.thread_procs.lock().await.contains_key("t"));
+
+    let before = fixture.frames().len();
+    adapter.send_message(fixture.sending("m-2", "ask-first", "Next")).await.unwrap();
+    assert_eq!(fixture.session_profiles(), [fixture.profile(devin::Allowance::Everything), fixture.profile(devin::Allowance::Nothing)]);
+    let frames = prompted_after(&fixture, before).await;
+    let loaded = first_after(&frames, before, method("session/load")).unwrap();
+    let mode = first_after(&frames, loaded, mode_set("accept-edits")).unwrap();
+    let prompt = first_after(&frames, before, method("session/prompt")).unwrap();
+    assert!(mode < prompt, "the next prompt went out before the mode was set: {frames:?}");
+    // The session's history the load replayed is not shown again: each turn's reply is its own message, once.
+    finish_turn(&fixture, &adapter, "Reply two").await;
+    let mut replies = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        match event {
+            ProviderEvent::MessageAdded { message, .. } => replies.push(format!("added {}", message.text)),
+            ProviderEvent::MessageReplaced { message, .. } => replies.push(format!("finished {}", message.text)),
+            _ => {}
+        }
+    }
+    assert_eq!(replies, ["added Repl", "finished Reply one", "added Repl", "finished Reply two"]);
+    assert_eq!(fixture.violations(), "");
+    let _ = adapter.disconnect().await;
+}
+
+#[tokio::test]
+async fn a_change_while_the_thread_works_or_of_its_model_is_refused_and_changes_nothing() {
+    let fixture = Fixture::new();
+    let (adapter, _events) = fixture.adapter();
+    adapter.send_message(fixture.sending("m-1", "bypass", "Hello")).await.unwrap();
+    let running = adapter.thread_procs.lock().await.get("t").cloned().unwrap();
+
+    assert_eq!(adapter.configure_thread("t".into(), None, None, Some("ask-first".into()), None).await.unwrap_err(), devin::WORKING_SETTING_UNCHANGED);
+    assert_eq!(fixture.saved()["t"]["providerMode"], "bypass");
+    assert!(Arc::ptr_eq(&running, adapter.thread_procs.lock().await.get("t").unwrap()), "the working process was stopped");
+
+    finish_turn(&fixture, &adapter, "Reply one").await;
+    let other = Some(public_provider_entity_id("devin", "model", "fixture-plain"));
+    assert_eq!(adapter.configure_thread("t".into(), other, None, Some("ask-first".into()), None).await.unwrap_err(), devin::ONLY_EFFORT_AND_PERMISSIONS);
+    assert_eq!(adapter.configure_thread("t".into(), None, Some("approval-required".into()), None, None).await.unwrap_err(), devin::ONLY_EFFORT_AND_PERMISSIONS);
+    assert_eq!(adapter.configure_thread("t".into(), None, None, Some("approval-required".into()), None).await.unwrap_err(), devin::MODE_UNOFFERED);
+    assert_eq!(fixture.saved()["t"]["providerMode"], "bypass");
+    // The same model and the setting it already has change nothing either, and stop nothing.
+    let same = Some(public_provider_entity_id("devin", "model", "fixture-model"));
+    adapter.configure_thread("t".into(), same, None, Some("bypass".into()), None).await.unwrap();
+    assert!(Arc::ptr_eq(&running, adapter.thread_procs.lock().await.get("t").unwrap()));
+    assert_eq!(fixture.violations(), "");
+    let _ = adapter.disconnect().await;
+}
+
+#[tokio::test]
+async fn devin_changing_its_own_mode_fails_the_turn_and_the_next_send_starts_again() {
+    let fixture = Fixture::new();
+    let (adapter, mut events) = fixture.adapter();
+    adapter.send_message(fixture.sending("m-1", "ask-first", "Hello")).await.unwrap();
+    let running = adapter.thread_procs.lock().await.get("t").cloned().unwrap();
+
+    fixture.control(&session_of(&adapter), json!({ "type": "mode", "mode": "bypass" }));
+    eventually(|| !adapter.shared.active_turns.lock().unwrap().contains_key("t"), "the turn did not end").await;
+    assert!(running.devin.as_ref().unwrap().closed(), "the process that changed its mode was kept");
+    let mut ended = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let ProviderEvent::TurnCompleted { status, .. } = event {
+            ended.push(status);
+        }
+    }
+    assert_eq!(ended, ["failed"]);
+
+    adapter.send_message(fixture.sending("m-2", "ask-first", "Again")).await.unwrap();
+    assert_eq!(fixture.session_profiles().len(), 2, "the next send did not start a process of its own");
+    assert_eq!(fixture.violations(), "");
+    let _ = adapter.disconnect().await;
+}
+
+#[tokio::test]
+async fn native_configuration_and_integrations_refuse_a_thread_before_its_process_starts() {
+    let fixture = Fixture::new();
+    fs::write(fixture.data().join("integrations.json"), json!({ "enabledMcp": true }).to_string()).unwrap();
+    let (adapter, _events) = fixture.adapter();
+    let refused = adapter.send_message(fixture.sending("m-1", "ask-first", "Hello")).await.unwrap_err();
+    assert!(refused.starts_with("Devin has enabled MCP servers"), "{refused}");
+    assert!(fixture.session_profiles().is_empty(), "a session process started");
+
+    fs::remove_file(fixture.data().join("integrations.json")).unwrap();
+    fs::create_dir_all(fixture.folder().join(".devin")).unwrap();
+    fs::write(fixture.folder().join(".devin").join("config.json"), "{}").unwrap();
+    let refused = adapter.send_message(fixture.sending("m-2", "ask-first", "Hello")).await.unwrap_err();
+    assert!(refused.starts_with("This folder or Devin installation has native configuration"), "{refused}");
+    assert!(fixture.session_profiles().is_empty(), "a session process started");
+    assert_eq!(fixture.violations(), "");
+    let _ = adapter.disconnect().await;
+}
+
+#[tokio::test]
+async fn a_slash_word_runs_only_for_a_listed_skill_that_grants_nothing() {
+    let fixture = Fixture::new();
+    let (adapter, _events) = fixture.adapter();
+    for (text, words) in [("/bypass now", devin::SLASH_REFUSED), ("/share", devin::SLASH_REFUSED), ("/fixture-granting-skill go", devin::SKILL_REFUSAL)] {
+        assert_eq!(adapter.send_message(fixture.sending("m-1", "ask-first", text)).await.unwrap_err(), words, "{text}");
+        assert!(!fixture.frames().iter().any(method("session/prompt")), "{text} was sent");
+    }
+    adapter.send_message(fixture.sending("m-1", "ask-first", "/fixture-skill go")).await.unwrap();
+    let frames = prompted_after(&fixture, 0).await;
+    assert_eq!(frames.iter().filter(|frame| method("session/prompt")(frame)).count(), 1);
+    assert_eq!(fixture.violations(), "");
+    let _ = adapter.disconnect().await;
+}
+
+#[tokio::test]
+async fn connecting_offers_devins_own_modes_from_a_catalog_on_the_asking_profile() {
+    let fixture = Fixture::new();
+    let (adapter, _events) = fixture.adapter();
+    let (events, _received) = mpsc::unbounded_channel();
+    adapter.connect(events).await.unwrap();
+    let models = adapter.models();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].runtime_modes, None);
+    let offered: Vec<_> = models[0].provider_modes.iter().flatten().map(|mode| (mode["id"].as_str().unwrap(), mode["allows"].as_str().unwrap())).collect();
+    assert_eq!(offered, [("ask-first", "nothing"), ("accept-edits", "edits"), ("smart", "edits"), ("plan", "nothing"), ("ask", "nothing"), ("bypass", "everything")]);
+    assert_eq!(adapter.status().version, "3000.14.30821 / ACP 1");
+    assert_eq!(fixture.session_profiles(), [fixture.profile(devin::Allowance::Nothing)]);
+    assert!(fixture.frames().iter().any(method("session/delete")));
+    assert_eq!(fixture.violations(), "");
+
+    // A CLI older than the one Sotto checked is refused before any session process starts.
+    let older = Fixture::new();
+    older.script(json!({ "cliVersion": "3000.13.1" }));
+    let (adapter, _events) = older.adapter();
+    let (events, _received) = mpsc::unbounded_channel();
+    assert_eq!(adapter.connect(events).await.unwrap_err(), devin::too_old());
+    assert!(older.session_profiles().is_empty());
+}

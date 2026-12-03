@@ -1994,6 +1994,7 @@ impl ProviderAdapter for OpenCodeAdapter {
         thread_id: String,
         model_id: Option<String>,
         runtime_mode: Option<String>,
+        _provider_mode: Option<String>,
         reasoning_effort: Option<String>,
     ) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
@@ -2860,6 +2861,7 @@ mod tests {
             model_id: Some("opencode/fixture-model".into()),
             reasoning_effort: None,
             runtime_mode: Some("approval-required".into()),
+            provider_mode: None,
             text: "Hello".into(),
             command_id: format!("c-{message_id}"),
             draft_id: format!("d-{message_id}"),
@@ -3007,7 +3009,7 @@ mod tests {
         adapter.connect(mpsc::unbounded_channel().0).await.unwrap();
         adapter.send_message(send_in("full-access", "m-1", &fake.folder())).await.unwrap();
         end_turn(&fake, &adapter, "a").await;
-        let change = |mode: &str| adapter.configure_thread("a".into(), None, Some(mode.into()), None);
+        let change = |mode: &str| adapter.configure_thread("a".into(), None, Some(mode.into()), None, None);
         assert_eq!(change("auto").await.unwrap_err(), MODE_UNSUPPORTED);
 
         change("approval-required").await.unwrap();
@@ -3030,7 +3032,7 @@ mod tests {
         adapter.connect(mpsc::unbounded_channel().0).await.unwrap();
         adapter.send_message(send_in("approval-required", "m-1", &fake.folder())).await.unwrap();
         end_turn(&fake, &adapter, "a").await;
-        let widen = || adapter.configure_thread("a".into(), None, Some("full-access".into()), None);
+        let widen = || adapter.configure_thread("a".into(), None, Some("full-access".into()), None, None);
 
         for (status, words) in [(400, MODE_REFUSED), (404, SESSION_GONE)] {
             fs::write(fake.data.join("script.json"), json!({ "refuse": { "session.update": status } }).to_string()).unwrap();
@@ -3060,7 +3062,7 @@ mod tests {
         let adapter = OpenCodeAdapter::new(fake.config());
         adapter.connect(mpsc::unbounded_channel().0).await.unwrap();
         adapter.send_message(send_in("full-access", "m-1", &fake.folder())).await.unwrap();
-        let mode = || adapter.configure_thread("a".into(), Some("opencode/text-only".into()), Some("approval-required".into()), None);
+        let mode = || adapter.configure_thread("a".into(), Some("opencode/text-only".into()), Some("approval-required".into()), None, None);
         assert_eq!(mode().await.unwrap_err(), THREAD_BUSY);
         fake.drive_taken(&session_of(&adapter, "a"), json!({ "type": "permission", "text": "Run build?" })).await;
         eventually(|| !adapter.shared.pending_requests.lock().unwrap().is_empty(), "the permission was shown").await;
@@ -3146,7 +3148,7 @@ mod tests {
             end_turn(&fake, &adapter, "a").await;
             let server = adapter.shared.servers.lock().unwrap()["a"].clone();
             let turn = server.rules_turn.lock().await;
-            let mut narrow = adapter.configure_thread("a".into(), Some("opencode/text-only".into()), Some("approval-required".into()), None);
+            let mut narrow = adapter.configure_thread("a".into(), Some("opencode/text-only".into()), Some("approval-required".into()), None, None);
             assert!(still_waits(&mut narrow).await, "the change waits for the rules");
 
             server.tools.lock().unwrap().actions = vec!["sotto_watcher_late".into()];
@@ -3253,7 +3255,7 @@ mod tests {
         let (store, aside) = (fake.data.join(OPENCODE_THREADS_FILE), fake.data.join("set-aside.json"));
         fs::rename(&store, &aside).unwrap();
         fs::create_dir(&store).unwrap();
-        adapter.configure_thread("a".into(), None, Some("approval-required".into()), None).await.unwrap();
+        adapter.configure_thread("a".into(), None, Some("approval-required".into()), None, None).await.unwrap();
         fs::remove_dir(&store).unwrap();
         fs::rename(&aside, &store).unwrap();
         let saved = || serde_json::from_slice::<Value>(&fs::read(&store).unwrap()).unwrap()["a"]["runtimeMode"].clone();
@@ -3273,7 +3275,7 @@ mod tests {
         adapter.send_message(send("a", "m-1", &fake.folder())).await.unwrap();
         end_turn(&fake, &adapter, "a").await;
         fs::write(fake.data.join("script.json"), json!({ "refuse": { "session.update": 400 } }).to_string()).unwrap();
-        let both = adapter.configure_thread("a".into(), Some("opencode/text-only".into()), Some("full-access".into()), None);
+        let both = adapter.configure_thread("a".into(), Some("opencode/text-only".into()), Some("full-access".into()), None, None);
         assert_eq!(both.await.unwrap_err(), MODE_REFUSED);
         adapter.send_message(send("a", "m-2", &fake.folder())).await.unwrap();
         let said = |record: &Value| record["params"]["model"]["id"].as_str().unwrap_or("prompt").to_string();
@@ -3310,7 +3312,7 @@ mod tests {
         adapter.send_message(send("a", "m-3", &fake.folder())).await.unwrap();
         assert_eq!(process_for(&fake, "session.prompt", &a), [server_a, server_a], "a thread keeps its server");
         adapter
-            .configure_thread("a".into(), Some("opencode/text-only".into()), None, None)
+            .configure_thread("a".into(), Some("opencode/text-only".into()), None, None, None)
             .await
             .unwrap();
         assert_eq!(process_for(&fake, "session.switchModel", &a), [server_a]);
@@ -3495,7 +3497,7 @@ mod tests {
         assert!(!adapter.shared.busy("a"), "nothing of the lost server holds the thread");
         assert_eq!(port_of(&adapter, "a"), None);
 
-        adapter.configure_thread("a".into(), Some("opencode/text-only".into()), None, None).await.unwrap();
+        adapter.configure_thread("a".into(), Some("opencode/text-only".into()), None, None, None).await.unwrap();
         let next = port_of(&adapter, "a").expect("a model change started a fresh server");
         assert_ne!(next, port);
         adapter.client_updated().await.unwrap();

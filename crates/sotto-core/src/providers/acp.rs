@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -12,8 +12,10 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 use uuid::Uuid;
+
+use super::devin;
 
 use crate::provider::{
     AnswerRequestInput, BoxFuture, ProviderAdapter, ProviderEvent, SendMessageAck,
@@ -112,7 +114,8 @@ impl AcpFlavor {
                 "--no-leader".into(),
                 "stdio".into(),
             ],
-            Self::Devin => vec!["acp".into()],
+            // A Devin process is started with its owned profile before `acp` (`AcpProcess::spawn`).
+            Self::Devin => Vec::new(),
             Self::Cursor => vec!["acp".into()],
             Self::Antigravity => vec!["acp".into()],
             Self::Hermes => vec!["acp".into()],
@@ -134,6 +137,9 @@ pub struct AcpAdapterConfig {
     pub use_cli_lookup: bool,
     /// How long a side call has (Node's `SIDE_WRITING_TIMEOUT_MS`); a test shortens it.
     pub side_writing_deadline: Duration,
+    /// The folder Devin reads its own user configuration from, which a test points at its own; `None` is Devin's
+    /// (`devin::native_config_directory`).
+    pub devin_native_config: Option<PathBuf>,
 }
 
 impl AcpAdapterConfig {
@@ -152,6 +158,7 @@ impl AcpAdapterConfig {
             request_timeout_ms: 30_000,
             use_cli_lookup: true,
             side_writing_deadline: crate::side_writing::SIDE_WRITING_DEADLINE,
+            devin_native_config: None,
         }
     }
 
@@ -161,6 +168,7 @@ impl AcpAdapterConfig {
             data_directory.to_string_lossy().into_owned(),
         ];
         let args = if matches!(flavor, AcpFlavor::Cursor | AcpFlavor::Antigravity) { vec!["acp".into()] } else { Vec::new() };
+        let devin_native_config = Some(data_directory.join("native-config"));
         Self {
             flavor,
             data_directory,
@@ -170,6 +178,7 @@ impl AcpAdapterConfig {
             request_timeout_ms: 5_000,
             use_cli_lookup: false,
             side_writing_deadline: crate::side_writing::SIDE_WRITING_DEADLINE,
+            devin_native_config,
         }
     }
 
@@ -202,24 +211,142 @@ struct AcpSessionState {
     effort_option: Option<String>,
 }
 
+/// What a Devin process was started under and has confirmed, as Node's `Connection` keeps it (ADR-0022).
+struct DevinProcessState {
+    /// The owned profile this process was started with, which decides what Devin may do unasked.
+    profile: devin::Profile,
+    /// The setting this process runs its thread's session in; none for the catalog process.
+    mode: Option<&'static devin::Mode>,
+    /// The session this process holds and the Devin mode it confirmed on it. Any other mode Devin announces for that
+    /// session after this is its own change.
+    confirmed: Mutex<Option<(String, String)>>,
+    /// The session is open on this process: settings applied, mode confirmed and the checks passed.
+    opened: AtomicBool,
+    /// A saved session is loading, and what it streams is its history, not new work.
+    replaying: AtomicBool,
+    /// The process has ended, or was stopped for changing its own mode.
+    closed: AtomicBool,
+    /// The skills this process listed, with the session it listed them for (Node's `Connection.skills`).
+    skills: Mutex<Option<(String, HashSet<String>)>>,
+    /// Wakes the sends waiting for the session to list its commands.
+    skills_listed: Notify,
+}
+
+/// What a Devin process's reader does with one notification.
+enum DevinFrame {
+    Pass,
+    /// History a loading session replays, which was shown when it was new.
+    Skip,
+    /// Devin announced a mode other than the one confirmed on this session.
+    ChangedMode(String),
+}
+
+impl DevinProcessState {
+    fn new(profile: devin::Profile, mode: Option<&'static devin::Mode>) -> Self {
+        Self {
+            profile,
+            mode,
+            confirmed: Mutex::new(None),
+            opened: AtomicBool::new(false),
+            replaying: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            skills: Mutex::new(None),
+            skills_listed: Notify::new(),
+        }
+    }
+
+    fn closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    /// The session this process opened, once it is open.
+    fn opened_session(&self) -> Option<String> {
+        if !self.opened.load(Ordering::SeqCst) {
+            return None;
+        }
+        self.confirmed.lock().unwrap().as_ref().map(|(session, _)| session.clone())
+    }
+
+    /// Node's `frame` for what it checks before anything is shown: the skills a session lists, a mode Devin changed by
+    /// itself, and history a load replays.
+    fn observe(&self, method: &str, params: &Value) -> DevinFrame {
+        if method != "session/update" {
+            return DevinFrame::Pass;
+        }
+        let session = params.get("sessionId").and_then(Value::as_str);
+        let update = params.get("update");
+        let kind = update.and_then(|update| update.get("sessionUpdate")).and_then(Value::as_str);
+        if kind == Some("available_commands_update") {
+            if let Some(session) = session {
+                let names = devin::listed_skills(update.and_then(|update| update.get("availableCommands")));
+                *self.skills.lock().unwrap() = Some((session.to_string(), names));
+                self.skills_listed.notify_waiters();
+            }
+            return DevinFrame::Pass;
+        }
+        if kind == Some("current_mode_update") {
+            let announced = update.and_then(|update| update.get("currentModeId")).and_then(Value::as_str);
+            let confirmed = self.confirmed.lock().unwrap().clone();
+            if let (Some((own, mode)), Some(session)) = (confirmed, session) {
+                if own == session && announced != Some(mode.as_str()) {
+                    return DevinFrame::ChangedMode(own);
+                }
+            }
+        }
+        if self.replaying.load(Ordering::SeqCst) {
+            return DevinFrame::Skip;
+        }
+        DevinFrame::Pass
+    }
+
+    fn skills_of(&self, session: &str) -> Option<HashSet<String>> {
+        self.skills.lock().unwrap().as_ref().filter(|(listed, _)| listed == session).map(|(_, names)| names.clone())
+    }
+
+    /// The skills the session listed, waiting up to `wait` for its list; a list for another session waits on.
+    async fn listed_skills(&self, session: &str, wait: Duration) -> Option<HashSet<String>> {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let notified = self.skills_listed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(names) = self.skills_of(session) {
+                return Some(names);
+            }
+            if self.closed() || tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return self.skills_of(session);
+            }
+        }
+    }
+}
+
 struct AcpProcess {
     stdin_tx: mpsc::UnboundedSender<String>,
     pending_outbound: PendingAcpMap,
     next_id: AtomicI64,
-    child: Mutex<Option<Child>>,
+    /// Shared with the reader, which stops a Devin process that changed its own mode.
+    child: Arc<Mutex<Option<Child>>>,
     /// The model, reasoning effort, and `thought_level` config option ID last seen or applied for each native session
     /// on this process instance, so a model switch saved while idle is still applied when a fresh process loads it.
     session_state: Mutex<HashMap<String, AcpSessionState>>,
     /// Whether this client said at `initialize` that it takes HTTP MCP servers (`acp_takes_http_servers`).
     http_tool_servers: Arc<AtomicBool>,
+    /// A Devin process's profile, mode and what it has confirmed; none for the other flavours.
+    devin: Option<Arc<DevinProcessState>>,
 }
 
 impl AcpProcess {
+    /// Starts the provider's client in `cwd`. A Devin process is started with the owned profile `devin` names, and only
+    /// with one: Node's `--config <profile> acp`.
     fn spawn(
         config: &AcpAdapterConfig,
         shared: Arc<AcpSharedState>,
         cwd: &Path,
+        devin: Option<Arc<DevinProcessState>>,
     ) -> Result<Arc<Self>, String> {
+        if (config.flavor == AcpFlavor::Devin) != devin.is_some() {
+            return Err(devin::PROFILE_UNCONFIRMED.into());
+        }
         let launch = config.launch().ok_or_else(|| {
             format!(
                 "Install {} and sign in before connecting this provider.",
@@ -238,13 +365,17 @@ impl AcpProcess {
             AcpFlavor::Antigravity => {
                 super::acp_side::antigravity_environment(&mut cmd, &config.data_directory);
             }
-            AcpFlavor::Devin | AcpFlavor::Hermes => {}
+            // Node's `devinEnvironment`, the few variables a Devin process may see.
+            AcpFlavor::Devin => devin::environment(&mut cmd),
+            AcpFlavor::Hermes => {}
         }
         cmd.args(&launch.prefix_args);
         launch.apply_tokio(&mut cmd);
-        cmd.args(&config.prefix_args)
-            .args(&config.args)
-            .current_dir(cwd)
+        cmd.args(&config.prefix_args).args(&config.args);
+        if let Some(state) = &devin {
+            cmd.arg("--config").arg(&state.profile.path).arg("acp");
+        }
+        cmd.current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -294,6 +425,9 @@ impl AcpProcess {
         let reader_stdin = stdin_tx.clone();
         let http_tool_servers = Arc::new(AtomicBool::new(false));
         let reader_http = Arc::clone(&http_tool_servers);
+        let child = Arc::new(Mutex::new(Some(child)));
+        let reader_child = Arc::clone(&child);
+        let reader_devin = devin.clone();
 
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
@@ -332,8 +466,32 @@ impl AcpProcess {
                 } else if has_method {
                     let method = val["method"].as_str().unwrap_or("");
                     let params = val.get("params").cloned().unwrap_or(Value::Null);
+                    if let Some(state) = reader_devin.as_deref() {
+                        match state.observe(method, &params) {
+                            DevinFrame::Pass => {}
+                            DevinFrame::Skip => continue,
+                            DevinFrame::ChangedMode(session) => {
+                                // Node's `frame` throws `Devin changed the session mode.`, which closes the process and
+                                // fails the turn it was running: nothing more runs under a mode the thread does not show.
+                                state.closed.store(true, Ordering::SeqCst);
+                                // Killed in place, not taken, so the stop that follows waits for it to exit before a
+                                // new process loads the session.
+                                if let Some(child) = reader_child.lock().unwrap().as_mut() {
+                                    let _ = child.start_kill();
+                                }
+                                if let Some(thread_id) = reader_shared.resolve_sotto_thread(&session) {
+                                    reader_shared.lose_thread(&thread_id);
+                                }
+                                break;
+                            }
+                        }
+                    }
                     reader_shared.handle_notification(method, params);
                 }
+            }
+            if let Some(state) = reader_devin.as_deref() {
+                state.closed.store(true, Ordering::SeqCst);
+                state.skills_listed.notify_waiters();
             }
 
             let drained: Vec<_> = reader_pending.lock().unwrap().drain().collect();
@@ -346,9 +504,10 @@ impl AcpProcess {
             stdin_tx,
             pending_outbound,
             next_id: AtomicI64::new(1),
-            child: Mutex::new(Some(child)),
+            child,
             session_state: Mutex::new(HashMap::new()),
             http_tool_servers,
+            devin,
         }))
     }
 
@@ -481,6 +640,9 @@ impl AcpProcess {
     }
 
     async fn shutdown(&self) {
+        if let Some(state) = &self.devin {
+            state.closed.store(true, Ordering::SeqCst);
+        }
         let child = self.child.lock().unwrap().take();
         if let Some(mut c) = child {
             let _ = c.kill().await;
@@ -494,6 +656,9 @@ pub(crate) struct AcpThreadRecord {
     cwd: String,
     model_id: Option<String>,
     reasoning_effort: Option<String>,
+    /// Devin's `providerMode`: the setting the thread's session was last opened in, or chosen for it while idle. Node reads
+    /// a missing or unknown one as Ask first (`devin::mode_of`).
+    provider_mode: Option<String>,
     /// The whole record as Node wrote it (`projectId`, `title`, `createdAt`, `origins` and the rest), which a save
     /// writes back with the fields above set, so a rollback to Node finds its record whole (ADR-0214).
     extra: Map<String, Value>,
@@ -510,6 +675,7 @@ impl AcpThreadRecord {
             cwd: text("cwd").unwrap_or_default(),
             model_id: text("modelId"),
             reasoning_effort: text("reasoningEffort"),
+            provider_mode: text("providerMode").filter(|_| flavor == AcpFlavor::Devin),
             extra: obj.clone(),
         })
     }
@@ -533,7 +699,9 @@ impl AcpThreadRecord {
             &req.record_seed,
             &flavor.node_record_defaults(requested_model, req.runtime_mode.as_deref()),
         );
-        Self { session_id, cwd: req.cwd.clone(), model_id: None, reasoning_effort: None, extra }
+        // The setting the session is opened in, set over whatever an earlier record on disk said: the session runs in it.
+        let provider_mode = (flavor == AcpFlavor::Devin).then(|| devin::mode_of(req.provider_mode.as_deref()).id.to_string());
+        Self { session_id, cwd: req.cwd.clone(), model_id: None, reasoning_effort: None, provider_mode, extra }
     }
 
     pub(crate) fn encode(&self, flavor: AcpFlavor) -> Value {
@@ -545,6 +713,9 @@ impl AcpThreadRecord {
         }
         if let Some(effort) = &self.reasoning_effort {
             entry.insert("reasoningEffort".into(), Value::String(effort.clone()));
+        }
+        if let Some(mode) = self.provider_mode.as_ref().filter(|_| flavor == AcpFlavor::Devin) {
+            entry.insert("providerMode".into(), Value::String(mode.clone()));
         }
         Value::Object(entry)
     }
@@ -580,6 +751,9 @@ struct AcpSharedState {
     thread_commands: Mutex<HashMap<String, Vec<Value>>>,
     /// The host's scoped tool servers, handed over once before any thread starts.
     thread_tools: Mutex<ThreadTools>,
+    /// Devin threads whose send is opening, checking or dispatching, which no permission change may cut under (Node's
+    /// `loading` and `dispatching`).
+    devin_sending: Mutex<HashSet<String>>,
 }
 
 impl AcpSharedState {
@@ -612,7 +786,32 @@ impl AcpSharedState {
             commands: Mutex::new(None),
             thread_commands: Mutex::new(HashMap::new()),
             thread_tools: Mutex::new(ThreadTools::default()),
+            devin_sending: Mutex::new(HashSet::new()),
         }
+    }
+
+    /// A thread whose process stopped under it, as Node's `lost` settles it: its requests can no longer be answered and
+    /// its turn failed.
+    fn lose_thread(&self, sotto_tid: &str) {
+        let cleared: Vec<String> = {
+            let mut pending = self.pending_requests.lock().unwrap();
+            let ids: Vec<String> = pending.iter().filter(|(_, request)| request.sotto_thread_id == sotto_tid).map(|(id, _)| id.clone()).collect();
+            for id in &ids {
+                pending.remove(id);
+            }
+            ids
+        };
+        for request_id in cleared {
+            self.emit(ProviderEvent::RequestCleared { thread_id: sotto_tid.to_string(), request_id });
+        }
+        self.finish_turn(sotto_tid, "error");
+    }
+
+    /// Whether a Devin thread is working: a turn running, a request waiting, or a send under way.
+    fn devin_working(&self, sotto_tid: &str) -> bool {
+        self.active_turns.lock().unwrap().contains_key(sotto_tid)
+            || self.pending_requests.lock().unwrap().values().any(|request| request.sotto_thread_id == sotto_tid)
+            || self.devin_sending.lock().unwrap().contains(sotto_tid)
     }
 
     fn emit(&self, ev: ProviderEvent) {
@@ -917,7 +1116,7 @@ impl AcpAdapter {
         if let Some(existing) = map.get(sotto_thread_id) {
             return Ok(Arc::clone(existing));
         }
-        let proc = AcpProcess::spawn(&self.config, Arc::clone(&self.shared), cwd)?;
+        let proc = AcpProcess::spawn(&self.config, Arc::clone(&self.shared), cwd, None)?;
         let init = proc
             .initialize(self.config.flavor, self.config.request_timeout_ms)
             .await?;
@@ -934,6 +1133,7 @@ impl AcpAdapter {
         session_id: &str,
         model_id: Option<&str>,
         reasoning_effort: Option<&str>,
+        persist: bool,
     ) -> Result<(), String> {
         let flavor = self.config.flavor;
         let raw_model = model_id.map(|m| {
@@ -1087,10 +1287,563 @@ impl AcpAdapter {
                 changed_record = true;
             }
         }
-        if changed_record {
+        if changed_record && persist {
             self.shared.save_records();
         }
         Ok(())
+    }
+
+    fn devin_cli<'a>(&'a self, launch: &'a crate::cli_lookup::ResolvedCli) -> devin::Cli<'a> {
+        devin::Cli { launch, prefix_args: &self.config.prefix_args }
+    }
+
+    fn devin_native_config(&self) -> PathBuf {
+        self.config.devin_native_config.clone().unwrap_or_else(devin::native_config_directory)
+    }
+
+    /// Node's `start`: the profile for `allows` written and checked, the integrations it would load checked before the
+    /// process exists, then the process started on that profile, signed in, and reading the profile back as Sotto wrote it.
+    async fn start_devin(&self, cwd: &Path, allows: devin::Allowance, mode: Option<&'static devin::Mode>) -> Result<Arc<AcpProcess>, String> {
+        let launch = self.config.launch().ok_or_else(|| devin::NOT_INSTALLED.to_string())?;
+        let profile = devin::prepare_profile(&self.config.data_directory, allows, Some(cwd), &self.devin_native_config())?;
+        self.devin_cli(&launch).integrations_allowed(&profile, cwd).await?;
+        let state = Arc::new(DevinProcessState::new(profile, mode));
+        let proc = AcpProcess::spawn(&self.config, Arc::clone(&self.shared), cwd, Some(Arc::clone(&state)))?;
+        let timeout = self.config.request_timeout_ms;
+        let checked = async {
+            let initialized = proc.initialize(AcpFlavor::Devin, timeout).await?;
+            devin::require_sign_in(&initialized)?;
+            proc.http_tool_servers.store(acp_takes_http_servers(AcpFlavor::Devin, &initialized), Ordering::SeqCst);
+            let readback = proc
+                .call("_cognition.ai/config/read", json!({}), timeout)
+                .await
+                .map_err(|_| devin::PROFILE_UNCONFIRMED.to_string())?;
+            devin::verify_readback(&readback, &state.profile)
+        }
+        .await;
+        if let Err(words) = checked {
+            proc.shutdown().await;
+            return Err(words);
+        }
+        Ok(proc)
+    }
+
+    /// Node's `revalidate`: the profile and the integrations confirmed again for a running process, side by side with its
+    /// own reading of the profile. Both must pass; the integrations are judged first, so a refusal reads the same.
+    async fn devin_revalidate(&self, proc: &AcpProcess, cwd: &Path) -> Result<(), String> {
+        let state = proc.devin.as_ref().ok_or_else(|| devin::PROFILE_UNCONFIRMED.to_string())?;
+        let launch = self.config.launch().ok_or_else(|| devin::NOT_INSTALLED.to_string())?;
+        let profile = devin::prepare_profile(&self.config.data_directory, state.profile.allows, Some(cwd), &self.devin_native_config())?;
+        let cli = self.devin_cli(&launch);
+        let (integrations, readback) = tokio::join!(
+            cli.integrations_allowed(&profile, cwd),
+            proc.call("_cognition.ai/config/read", json!({}), self.config.request_timeout_ms),
+        );
+        integrations?;
+        let readback = readback.map_err(|_| devin::PROFILE_UNCONFIRMED.to_string())?;
+        devin::verify_readback(&readback, &state.profile)
+    }
+
+    /// The thread's Devin process, on the profile `mode` allows. One started for another setting, or one that has ended, is
+    /// stopped and replaced, since a profile is chosen when a process starts (ADR-0022). Says whether it was started now.
+    async fn devin_process(&self, thread_id: &str, cwd: &Path, mode: &'static devin::Mode) -> Result<(Arc<AcpProcess>, bool), String> {
+        let stale = {
+            let mut procs = self.thread_procs.lock().await;
+            let runs = |proc: &Arc<AcpProcess>| proc.devin.as_ref().is_some_and(|state| !state.closed() && state.mode.is_some_and(|own| own.id == mode.id));
+            if let Some(proc) = procs.get(thread_id).filter(|proc| runs(proc)) {
+                return Ok((Arc::clone(proc), false));
+            }
+            procs.remove(thread_id)
+        };
+        if let Some(stale) = stale {
+            stale.shutdown().await;
+        }
+        let proc = self.start_devin(cwd, mode.allows, Some(mode)).await?;
+        let replaced = self.thread_procs.lock().await.insert(thread_id.to_string(), Arc::clone(&proc));
+        if let Some(replaced) = replaced {
+            replaced.shutdown().await;
+        }
+        Ok((proc, true))
+    }
+
+    /// Stops a thread's Devin process after a send it could not make, and lets go of a session that send made, which no
+    /// prompt ever reached and nothing saved: the next send makes its own.
+    async fn devin_abandon(&self, thread_id: &str, proc: &Arc<AcpProcess>, made: bool) {
+        {
+            let mut procs = self.thread_procs.lock().await;
+            if procs.get(thread_id).is_some_and(|current| Arc::ptr_eq(current, proc)) {
+                procs.remove(thread_id);
+            }
+        }
+        proc.shutdown().await;
+        if made {
+            if let Some(record) = self.shared.records.lock().unwrap().remove(thread_id) {
+                self.shared.native_to_sotto.lock().unwrap().remove(&record.session_id);
+            }
+        }
+    }
+
+    /// Node's `load`, and the session half of its `create-thread`: the thread's session made or loaded on this process,
+    /// its model and effort set back on it, the thread's mode set and echoed back by Devin, then the profile and
+    /// integrations checked again. Nothing is saved here, and nothing is sent.
+    async fn devin_open(
+        &self,
+        proc: &AcpProcess,
+        state: &DevinProcessState,
+        req: &SendMessageRequest,
+        mode: &'static devin::Mode,
+        record: Option<AcpThreadRecord>,
+    ) -> Result<String, String> {
+        let timeout = self.config.request_timeout_ms;
+        let session_id = match record {
+            None => {
+                let mut record = AcpThreadRecord::created(AcpFlavor::Devin, &self.shared.data_directory, req, String::new());
+                let servers = self.tool_servers(proc, &req.thread_id, false).await?;
+                let created = proc.call("session/new", json!({ "cwd": req.cwd, "mcpServers": servers }), timeout).await?;
+                let sid = created
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .filter(|sid| !sid.is_empty())
+                    .ok_or_else(|| "Devin session/new returned no sessionId.".to_string())?
+                    .to_string();
+                proc.record_session_config(&sid, &created);
+                record.session_id = sid.clone();
+                self.shared.records.lock().unwrap().insert(req.thread_id.clone(), record);
+                self.shared.native_to_sotto.lock().unwrap().insert(sid.clone(), req.thread_id.clone());
+                sid
+            }
+            Some(record) => {
+                let personal = record.extra.get("kind").and_then(Value::as_str) == Some("personal");
+                let servers = self.tool_servers(proc, &req.thread_id, personal).await?;
+                // Loading replays the session's history, which was shown when it was new.
+                state.replaying.store(true, Ordering::SeqCst);
+                let loaded = proc
+                    .call("session/load", json!({ "sessionId": record.session_id, "cwd": req.cwd, "mcpServers": servers }), timeout)
+                    .await;
+                state.replaying.store(false, Ordering::SeqCst);
+                let loaded = loaded.map_err(|_| devin::SESSION_NOT_OPENED.to_string())?;
+                proc.record_session_config(&record.session_id, &loaded);
+                record.session_id
+            }
+        };
+        self.apply_session_settings(proc, &req.thread_id, &session_id, req.model_id.as_deref(), req.reasoning_effort.as_deref(), false)
+            .await?;
+        // A session opens on Devin's own default mode, whether it was made or loaded, so the mode this thread shows is set
+        // on it before anything runs under it, and kept only once Devin says back that it is the one it runs.
+        let answered = proc
+            .call("session/set_config_option", json!({ "sessionId": session_id, "configId": "mode", "value": mode.devin_mode }), timeout)
+            .await
+            .map_err(|_| devin::MODE_UNCONFIRMED.to_string())?;
+        if devin::session_mode_config(&answered)?.current.as_deref() != Some(mode.devin_mode) {
+            return Err(devin::MODE_UNCONFIRMED.into());
+        }
+        *state.confirmed.lock().unwrap() = Some((session_id.clone(), mode.devin_mode.to_string()));
+        self.devin_revalidate(proc, Path::new(&req.cwd)).await?;
+        Ok(session_id)
+    }
+
+    /// Node's slash-word check: a word a prompt starts with runs only when it names a skill the session listed, and that
+    /// skill's frontmatter grants nothing (ADR-0017). Devin's own commands change its settings outside Sotto's.
+    async fn devin_slash_allowed(&self, state: &DevinProcessState, session_id: &str, word: &str, cwd: &Path) -> Result<(), String> {
+        let skills = state.listed_skills(session_id, devin::SKILLS_LISTED_WAIT).await.ok_or_else(|| devin::SKILLS_UNLISTED.to_string())?;
+        if !skills.contains(word) {
+            return Err(devin::SLASH_REFUSED.into());
+        }
+        let launch = self.config.launch().ok_or_else(|| devin::NOT_INSTALLED.to_string())?;
+        self.devin_cli(&launch).skill_grants_nothing(&state.profile, word, cwd).await
+    }
+
+    /// A Devin send, as Node's `open` and `send` make it: the thread's process on the profile its setting allows, its
+    /// session open in that setting, every check passed, and only then the prompt. A send that fails a check sends nothing.
+    async fn send_devin(&self, req: SendMessageRequest) -> Result<SendMessageAck, String> {
+        let started = Instant::now();
+        let _sending = DevinSending::hold(&self.shared, &req.thread_id).ok_or_else(|| devin::STILL_WORKING.to_string())?;
+        let mode = devin::mode_of(req.provider_mode.as_deref());
+        let record = self.shared.records.lock().unwrap().get(&req.thread_id).cloned();
+        let made = record.is_none();
+        let cwd = PathBuf::from(&req.cwd);
+        let (proc, _) = self.devin_process(&req.thread_id, &cwd, mode).await?;
+        let Some(state) = proc.devin.clone() else { return Err(devin::PROFILE_UNCONFIRMED.into()) };
+        let opened = match state.opened_session() {
+            Some(session) => Ok((session, false)),
+            None => self.devin_open(&proc, &state, &req, mode, record).await.map(|session| (session, true)),
+        };
+        let (session_id, fresh) = match opened {
+            Ok(opened) => opened,
+            Err(words) => {
+                self.devin_abandon(&req.thread_id, &proc, made).await;
+                return Err(words);
+            }
+        };
+        state.opened.store(true, Ordering::SeqCst);
+        let word = devin::leading_slash_word(&req.text);
+        // A refusal, and whether it stops the process: a check the process failed does, a word it was not asked for does not.
+        let mut refused: Option<(String, bool)> = None;
+        if let Some(word) = &word {
+            if let Err(words) = self.devin_slash_allowed(&state, &session_id, word, &cwd).await {
+                refused = Some((words, false));
+            }
+        }
+        // The profile and integrations are confirmed again before every prompt, unless opening the session for this send
+        // has just done it.
+        if refused.is_none() && !fresh {
+            if let Err(words) = self.devin_revalidate(&proc, &cwd).await {
+                refused = Some((words, true));
+            }
+        }
+        // Devin may list its commands again while the checks run; a skill it no longer lists is not sent.
+        if refused.is_none() && word.as_ref().is_some_and(|word| !state.skills_of(&session_id).is_some_and(|skills| skills.contains(word))) {
+            refused = Some((devin::SLASH_REFUSED.to_string(), false));
+        }
+        let working = self.shared.active_turns.lock().unwrap().contains_key(&req.thread_id)
+            || self.shared.pending_requests.lock().unwrap().values().any(|request| request.sotto_thread_id == req.thread_id);
+        if refused.is_none() && working {
+            refused = Some((devin::STILL_WORKING.to_string(), false));
+        }
+        if let Some((words, stop)) = refused {
+            if stop || made {
+                self.devin_abandon(&req.thread_id, &proc, made).await;
+            }
+            return Err(words);
+        }
+        // The record says the setting the session now runs in, so a Node host after this one opens it the same way.
+        let changed = self.shared.records.lock().unwrap().get_mut(&req.thread_id).is_some_and(|record| {
+            let changed = record.provider_mode.as_deref() != Some(mode.id);
+            record.provider_mode = Some(mode.id.to_string());
+            changed
+        });
+        if fresh || changed {
+            self.shared.save_records();
+        }
+        self.dispatch_prompt(&proc, &req, &session_id, started)
+    }
+
+    /// Node's `configure-thread` for Devin: only the effort and the permission setting change. A new setting's profile is
+    /// written and confirmed, the record keeps it, and the session's process is stopped, so the thread's next action opens
+    /// the session again under that profile. Never while the thread works.
+    async fn configure_devin(
+        &self,
+        thread_id: String,
+        model_id: Option<String>,
+        runtime_mode: Option<String>,
+        provider_mode: Option<String>,
+        reasoning_effort: Option<String>,
+    ) -> Result<(), String> {
+        // A thread with no session yet starts its first one in the setting it then shows.
+        let Some(record) = self.shared.records.lock().unwrap().get(&thread_id).cloned() else {
+            return Ok(());
+        };
+        let recorded_model = record.model_id.clone().or_else(|| record.extra.get("modelId").and_then(Value::as_str).map(ToString::to_string));
+        if model_id.as_deref().map(raw_model_id).is_some_and(|model| Some(model) != recorded_model) || runtime_mode.is_some() {
+            return Err(devin::ONLY_EFFORT_AND_PERMISSIONS.into());
+        }
+        if reasoning_effort.is_some() {
+            self.configure_settings(thread_id.clone(), None, reasoning_effort).await?;
+        }
+        let Some(chosen) = provider_mode else { return Ok(()) };
+        let mode = devin::find_mode(&chosen).ok_or_else(|| devin::MODE_UNOFFERED.to_string())?;
+        if devin::mode_of(record.provider_mode.as_deref()).id == mode.id {
+            return Ok(());
+        }
+        // A session being opened or sent to has chosen its profile already, so the change waits until the thread is quiet.
+        if self.shared.devin_working(&thread_id) {
+            return Err(devin::WORKING_SETTING_UNCHANGED.into());
+        }
+        let folder = Some(PathBuf::from(&record.cwd)).filter(|folder| !folder.as_os_str().is_empty());
+        devin::prepare_profile(&self.config.data_directory, mode.allows, folder.as_deref(), &self.devin_native_config())?;
+        {
+            let shared = &self.shared;
+            let mut records = shared.records.lock().unwrap();
+            let Some(entry) = records.get_mut(&thread_id) else { return Ok(()) };
+            let previous = entry.provider_mode.replace(mode.id.to_string());
+            let path = shared.data_directory.join(AcpFlavor::Devin.threads_file());
+            let parse = |value: &Value| AcpThreadRecord::parse(AcpFlavor::Devin, value);
+            if crate::providers::write_thread_records(&path, &records, parse, |record| record.encode(AcpFlavor::Devin)).is_err() {
+                if let Some(entry) = records.get_mut(&thread_id) {
+                    entry.provider_mode = previous;
+                }
+                return Err(devin::SETTING_NOT_SAVED.into());
+            }
+        }
+        let stopped = self.thread_procs.lock().await.remove(&thread_id);
+        if let Some(stopped) = stopped {
+            stopped.shutdown().await;
+        }
+        Ok(())
+    }
+
+    /// Node's `establish` for Devin: the CLI found and no older than the checked version, then a catalog process in Sotto's
+    /// own empty folder, on the asking profile, whose throwaway session reports the models and modes. Gives the version
+    /// the status shows and the models, each offering Devin's own modes with what each allows.
+    async fn devin_catalog(&self) -> Result<(String, Vec<AgentModel>), String> {
+        let catalog = self.config.data_directory.join("devin").join("catalog");
+        fs::create_dir_all(&catalog).map_err(|_| devin::CATALOG_FOLDER.to_string())?;
+        let launch = self.config.launch().ok_or_else(|| devin::NOT_INSTALLED.to_string())?;
+        let version = self.devin_cli(&launch).version().await?;
+        if crate::provider_clients::compare_client_versions(&version, devin::CLI_VERSION) == std::cmp::Ordering::Less {
+            return Err(devin::too_old());
+        }
+        let proc = self.start_devin(&catalog, devin::Allowance::Nothing, None).await?;
+        let read = async {
+            let created = proc
+                .call("session/new", json!({ "cwd": catalog.to_string_lossy(), "mcpServers": [] }), self.config.request_timeout_ms)
+                .await?;
+            let modes = devin::offered_modes(&devin::session_mode_config(&created)?);
+            let mut models = extract_config_option_models(AcpFlavor::Devin, &created);
+            for model in &mut models {
+                model.runtime_modes = None;
+                model.provider_modes = Some(modes.clone());
+            }
+            self.devin_revalidate(&proc, &catalog).await?;
+            // This empty session belongs only to discovery; no inference runs at connect.
+            if let Some(session) = created.get("sessionId").and_then(Value::as_str) {
+                proc.call("session/delete", json!({ "sessionId": session }), self.config.request_timeout_ms).await?;
+            }
+            if models.is_empty() {
+                return Err(devin::SIGNED_OUT.to_string());
+            }
+            Ok(models)
+        };
+        let models = read.await;
+        proc.shutdown().await;
+        Ok((format!("{version} / ACP 1"), models?))
+    }
+
+    /// Saves and applies a model or effort chosen for a thread: on its live process where it has one, and on its record
+    /// for the next send where it has none.
+    async fn configure_settings(&self, thread_id: String, model_id: Option<String>, reasoning_effort: Option<String>) -> Result<(), String> {
+        let sid = self
+            .shared
+            .records
+            .lock()
+            .unwrap()
+            .get(&thread_id)
+            .map(|r| r.session_id.clone());
+        let proc = {
+            let map = self.thread_procs.lock().await;
+            map.get(&thread_id).cloned()
+        };
+        if let Some(sid) = sid {
+            if let Some(proc) = proc {
+                self.apply_session_settings(
+                    &proc,
+                    &thread_id,
+                    &sid,
+                    model_id.as_deref(),
+                    reasoning_effort.as_deref(),
+                    true,
+                )
+                .await?;
+            } else {
+                // Persist model and effort switches even while no live thread process is running, matching Node;
+                // the next `send_message` starts a fresh process whose `applied_settings` is empty and applies them.
+                let raw_model = model_id.as_deref().map(|m| {
+                    crate::workspace::parse_public_provider_entity_id(m)
+                        .map(|(_, _, raw)| raw.to_string())
+                        .unwrap_or_else(|| m.to_string())
+                });
+                let raw_effort = reasoning_effort
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let mut changed = false;
+                if let Some(rec) = self.shared.records.lock().unwrap().get_mut(&thread_id) {
+                    if let Some(ref model) = raw_model {
+                        if self.config.flavor == AcpFlavor::Grok
+                            && rec.extra.get("nativeModelId").and_then(Value::as_str) != Some(model.as_str())
+                        {
+                            rec.extra.insert("nativeModelId".into(), Value::String(model.clone()));
+                            changed = true;
+                        }
+                        if rec.model_id.as_deref() != Some(model.as_str()) {
+                            rec.model_id = Some(model.clone());
+                            changed = true;
+                        }
+                    }
+                    if let Some(ref effort) = raw_effort {
+                        if rec.reasoning_effort.as_deref() != Some(effort.as_str()) {
+                            rec.reasoning_effort = Some(effort.clone());
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    self.shared.save_records();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Sends the prompt on a session that is ready for it and reports the turn, whose end arrives with the prompt's answer.
+    fn dispatch_prompt(&self, proc: &AcpProcess, req: &SendMessageRequest, session_id: &str, started: Instant) -> Result<SendMessageAck, String> {
+        let flavor = self.config.flavor;
+        let message_id = req.message_id.clone();
+        let turn_id = Uuid::new_v4().to_string();
+        let act = json!({
+            "id": acp_activity_id(flavor.id(), session_id, &turn_id),
+            "kind": "turn",
+            "sequence": 0,
+            "startedAt": now_iso(),
+            "status": "running",
+            "timingSource": "provider",
+            "title": "Working",
+            "turnId": turn_id,
+            "afterMessageId": message_id,
+        });
+        self.shared
+            .active_turns
+            .lock()
+            .unwrap()
+            .insert(req.thread_id.clone(), (turn_id.clone(), act.clone()));
+        self.shared.emit(ProviderEvent::TurnStarted {
+            thread_id: req.thread_id.clone(),
+            turn_id: turn_id.clone(),
+            after_message_id: Some(message_id.clone()),
+            activity: act,
+        });
+
+        let mut prompt_blocks = vec![json!({ "type": "text", "text": req.text })];
+        if flavor != AcpFlavor::Devin {
+            for att in &req.attachments {
+                if att.handle.is_image() && flavor.supports_images() {
+                    if let Ok(bytes) = fs::read(&att.path) {
+                        prompt_blocks.push(json!({
+                            "type": "image",
+                            "mimeType": att.handle.mime_type,
+                            "data": STANDARD.encode(bytes),
+                        }));
+                    }
+                } else if !att.handle.is_image() {
+                    prompt_blocks.push(json!({
+                        "type": "text",
+                        "text": format!("Attached file: {} ({})", att.handle.name, att.path.to_string_lossy()),
+                    }));
+                }
+            }
+        }
+
+        let mut prompt_params = json!({
+            "sessionId": session_id,
+            "prompt": prompt_blocks,
+        });
+        if flavor == AcpFlavor::Devin {
+            prompt_params.as_object_mut().unwrap().insert(
+                "_meta".into(),
+                json!({ "cognition.ai/clientMessageId": message_id }),
+            );
+        }
+
+        let prompt_rx = proc.send_async_call("session/prompt", prompt_params)?;
+        let shared_done = Arc::clone(&self.shared);
+        let tid_done = req.thread_id.clone();
+        tokio::spawn(async move {
+            match prompt_rx.await {
+                Ok(Ok(res)) => {
+                    let stop = res
+                        .get("stopReason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("end_turn");
+                    shared_done.finish_turn(&tid_done, stop);
+                }
+                Ok(Err(_)) | Err(_) => {
+                    shared_done.finish_turn(&tid_done, "error");
+                }
+            }
+        });
+
+        Ok(SendMessageAck {
+            message_id,
+            turn_id,
+            status: "accepted".into(),
+            provider_latency_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+}
+
+impl AcpAdapter {
+    /// What every flavour but Devin connects by: its client started in Sotto's data folder, asked for its version and
+    /// models, and stopped.
+    async fn probe_catalog(&self) -> Result<(String, Vec<AgentModel>), String> {
+        let flavor = self.config.flavor;
+        {
+            let probe = AcpProcess::spawn(
+                &self.config,
+                Arc::clone(&self.shared),
+                &self.config.data_directory,
+                None,
+            )?;
+            let init = probe
+                .initialize(flavor, self.config.request_timeout_ms)
+                .await;
+            let init = match init {
+                Ok(v) => v,
+                Err(e) => {
+                    probe.shutdown().await;
+                    return Err(e);
+                }
+            };
+
+            let version = init
+                .get("_meta")
+                .and_then(|m| m.get("agentVersion"))
+                .or_else(|| init.get("agentInfo").and_then(|a| a.get("version")))
+                .and_then(Value::as_str)
+                .unwrap_or("1.0.0")
+                .to_string();
+
+            let models = match flavor {
+                AcpFlavor::Grok => extract_grok_models(&init),
+                AcpFlavor::Cursor => {
+                    let res = probe
+                        .call(
+                            "cursor/list_available_models",
+                            json!({}),
+                            self.config.request_timeout_ms,
+                        )
+                        .await
+                        .unwrap_or_default();
+                    let (models, effort_options) = extract_cursor_models(&res);
+                    *self.shared.effort_options.lock().unwrap() = effort_options;
+                    models
+                }
+                AcpFlavor::Antigravity => {
+                    let created = probe
+                        .call(
+                            "session/new",
+                            json!({
+                                "cwd": self.config.data_directory.to_string_lossy(),
+                                "mcpServers": [],
+                            }),
+                            self.config.request_timeout_ms,
+                        )
+                        .await
+                        .unwrap_or_default();
+                    extract_config_option_models(flavor, &created)
+                }
+                // Devin connects by `devin_catalog`, never on a process without its profile.
+                AcpFlavor::Devin => Vec::new(),
+                AcpFlavor::Hermes => vec![AgentModel {
+                    id: public_provider_entity_id("hermes", "model", "default"),
+                    name: "Hermes Default".into(),
+                    provider: "Hermes".into(),
+                    provider_id: "hermes".into(),
+                    ready: true,
+                    default_reasoning_effort: None,
+                    reasoning_efforts: None,
+                    runtime_modes: Some(vec![
+                        "approval-required".into(),
+                        "auto-accept-edits".into(),
+                        "full-access".into(),
+                    ]),
+                    provider_modes: None,
+                    supports_images: Some(false),
+                }],
+            };
+            probe.shutdown().await;
+            Ok((version, models))
+        }
     }
 }
 
@@ -1156,78 +1909,12 @@ impl ProviderAdapter for AcpAdapter {
                 });
                 err
             };
-            let probe = AcpProcess::spawn(
-                &self.config,
-                Arc::clone(&self.shared),
-                &self.config.data_directory,
-            )
-            .map_err(record_err)?;
-            let init = probe
-                .initialize(flavor, self.config.request_timeout_ms)
-                .await;
-            let init = match init {
-                Ok(v) => v,
-                Err(e) => {
-                    probe.shutdown().await;
-                    return Err(record_err(e));
-                }
+            let (version, models) = if flavor == AcpFlavor::Devin {
+                // Devin is never started without its owned profile, not even to list its models (ADR-0022).
+                self.devin_catalog().await.map_err(record_err)?
+            } else {
+                self.probe_catalog().await.map_err(record_err)?
             };
-
-            let version = init
-                .get("_meta")
-                .and_then(|m| m.get("agentVersion"))
-                .or_else(|| init.get("agentInfo").and_then(|a| a.get("version")))
-                .and_then(Value::as_str)
-                .unwrap_or("1.0.0")
-                .to_string();
-
-            let models = match flavor {
-                AcpFlavor::Grok => extract_grok_models(&init),
-                AcpFlavor::Cursor => {
-                    let res = probe
-                        .call(
-                            "cursor/list_available_models",
-                            json!({}),
-                            self.config.request_timeout_ms,
-                        )
-                        .await
-                        .unwrap_or_default();
-                    let (models, effort_options) = extract_cursor_models(&res);
-                    *self.shared.effort_options.lock().unwrap() = effort_options;
-                    models
-                }
-                AcpFlavor::Devin | AcpFlavor::Antigravity => {
-                    let created = probe
-                        .call(
-                            "session/new",
-                            json!({
-                                "cwd": self.config.data_directory.to_string_lossy(),
-                                "mcpServers": [],
-                            }),
-                            self.config.request_timeout_ms,
-                        )
-                        .await
-                        .unwrap_or_default();
-                    extract_config_option_models(flavor, &created)
-                }
-                AcpFlavor::Hermes => vec![AgentModel {
-                    id: public_provider_entity_id("hermes", "model", "default"),
-                    name: "Hermes Default".into(),
-                    provider: "Hermes".into(),
-                    provider_id: "hermes".into(),
-                    ready: true,
-                    default_reasoning_effort: None,
-                    reasoning_efforts: None,
-                    runtime_modes: Some(vec![
-                        "approval-required".into(),
-                        "auto-accept-edits".into(),
-                        "full-access".into(),
-                    ]),
-                    provider_modes: None,
-                    supports_images: Some(false),
-                }],
-            };
-            probe.shutdown().await;
 
             let status = AgentProviderStatus {
                 id: flavor.id().into(),
@@ -1239,7 +1926,7 @@ impl ProviderAdapter for AcpAdapter {
             };
             let upd = ClientUpdateRow {
                 id: flavor.id().into(),
-                installed: version,
+                installed: installed_version(flavor, &version),
                 behind: false,
                 can_install: false,
                 channel: "unknown".into(),
@@ -1268,29 +1955,25 @@ impl ProviderAdapter for AcpAdapter {
                 return Ok(());
             }
             let label = flavor.name();
-            let probe = AcpProcess::spawn(
-                &self.config,
-                Arc::clone(&self.shared),
-                &self.config.data_directory,
-            )
-            .map_err(|_| {
-                format!("{label} was updated, but Sotto cannot find it now. Threads that are working carry on and nothing was lost. Check the {label} install, then connect {label} again.")
-            })?;
-            let init = probe
-                .initialize(flavor, self.config.request_timeout_ms)
-                .await;
-            probe.shutdown().await;
-            let init = init.map_err(|_| {
-                format!("{label} was updated, but the new version did not answer. Threads that are working carry on and nothing was lost. Connect {label} again to try the new version.")
-            })?;
-            let version = init
-                .get("_meta")
-                .and_then(|m| m.get("agentVersion"))
-                .or_else(|| init.get("agentInfo").and_then(|a| a.get("version")))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
+            let missing = format!("{label} was updated, but Sotto cannot find it now. Threads that are working carry on and nothing was lost. Check the {label} install, then connect {label} again.");
+            let silent = format!("{label} was updated, but the new version did not answer. Threads that are working carry on and nothing was lost. Connect {label} again to try the new version.");
+            let version = if flavor == AcpFlavor::Devin {
+                // Devin's version is read from its CLI, which never starts a session without the owned profile.
+                let launch = self.config.launch().ok_or(missing)?;
+                Some(self.devin_cli(&launch).version().await.map_err(|_| silent)?).map(|version| format!("{version} / ACP 1"))
+            } else {
+                let probe = AcpProcess::spawn(&self.config, Arc::clone(&self.shared), &self.config.data_directory, None).map_err(|_| missing)?;
+                let init = probe.initialize(flavor, self.config.request_timeout_ms).await;
+                probe.shutdown().await;
+                let init = init.map_err(|_| silent)?;
+                init.get("_meta")
+                    .and_then(|m| m.get("agentVersion"))
+                    .or_else(|| init.get("agentInfo").and_then(|a| a.get("version")))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            };
             let mut status_guard = self.shared.status.lock().unwrap();
             if status_guard.connection != "connected" {
                 return Ok(());
@@ -1298,7 +1981,7 @@ impl ProviderAdapter for AcpAdapter {
             if let Some(ref v) = version {
                 status_guard.version = v.clone();
                 if let Some(upd) = self.shared.client_update.lock().unwrap().as_mut() {
-                    upd.installed = v.clone();
+                    upd.installed = installed_version(flavor, v);
                 }
             }
             let status = status_guard.clone();
@@ -1335,11 +2018,16 @@ impl ProviderAdapter for AcpAdapter {
         })
     }
 
-    /// Only Grok Build is given a mode, as its session is made or loaded: the thread's, or Ask for approval where it has
-    /// none or one Grok has not, as a thread begun under another provider may (`grok_policy_meta`).
+    /// Grok Build is given a mode as its session is made or loaded: the thread's, or Ask for approval where it has none or
+    /// one Grok has not, as a thread begun under another provider may (`grok_policy_meta`). A Devin session's next action
+    /// runs in the setting the thread shows: its process is started on that setting's profile and the mode is set and
+    /// echoed back before any prompt (`send_devin`).
     fn session_mode(&self, thread_id: &str, started: bool, saved: Option<&str>) -> SessionMode {
         if !started && !self.shared.records.lock().unwrap().contains_key(thread_id) {
             return SessionMode::NoSession;
+        }
+        if self.config.flavor == AcpFlavor::Devin {
+            return SessionMode::Follows;
         }
         if self.config.flavor != AcpFlavor::Grok {
             return SessionMode::Keeps { runs_in: None, instead: MODE_ON_NODE };
@@ -1361,6 +2049,9 @@ impl ProviderAdapter for AcpAdapter {
 
     fn send_message(&self, req: SendMessageRequest) -> BoxFuture<'_, Result<SendMessageAck, String>> {
         Box::pin(async move {
+            if self.config.flavor == AcpFlavor::Devin {
+                return self.send_devin(req).await;
+            }
             let started = Instant::now();
             let flavor = self.config.flavor;
             let cwd_path = PathBuf::from(&req.cwd);
@@ -1454,89 +2145,10 @@ impl ProviderAdapter for AcpAdapter {
                 &session_id,
                 req.model_id.as_deref(),
                 req.reasoning_effort.as_deref(),
+                true,
             )
             .await?;
-
-            let message_id = req.message_id.clone();
-            let turn_id = Uuid::new_v4().to_string();
-            let act = json!({
-                "id": acp_activity_id(flavor.id(), &session_id, &turn_id),
-                "kind": "turn",
-                "sequence": 0,
-                "startedAt": now_iso(),
-                "status": "running",
-                "timingSource": "provider",
-                "title": "Working",
-                "turnId": turn_id,
-                "afterMessageId": message_id,
-            });
-            self.shared
-                .active_turns
-                .lock()
-                .unwrap()
-                .insert(req.thread_id.clone(), (turn_id.clone(), act.clone()));
-            self.shared.emit(ProviderEvent::TurnStarted {
-                thread_id: req.thread_id.clone(),
-                turn_id: turn_id.clone(),
-                after_message_id: Some(message_id.clone()),
-                activity: act,
-            });
-
-            let mut prompt_blocks = vec![json!({ "type": "text", "text": req.text })];
-            if flavor != AcpFlavor::Devin {
-                for att in &req.attachments {
-                    if att.handle.is_image() && flavor.supports_images() {
-                        if let Ok(bytes) = fs::read(&att.path) {
-                            prompt_blocks.push(json!({
-                                "type": "image",
-                                "mimeType": att.handle.mime_type,
-                                "data": STANDARD.encode(bytes),
-                            }));
-                        }
-                    } else if !att.handle.is_image() {
-                        prompt_blocks.push(json!({
-                            "type": "text",
-                            "text": format!("Attached file: {} ({})", att.handle.name, att.path.to_string_lossy()),
-                        }));
-                    }
-                }
-            }
-
-            let mut prompt_params = json!({
-                "sessionId": session_id,
-                "prompt": prompt_blocks,
-            });
-            if flavor == AcpFlavor::Devin {
-                prompt_params.as_object_mut().unwrap().insert(
-                    "_meta".into(),
-                    json!({ "cognition.ai/clientMessageId": message_id }),
-                );
-            }
-
-            let prompt_rx = proc.send_async_call("session/prompt", prompt_params)?;
-            let shared_done = Arc::clone(&self.shared);
-            let tid_done = req.thread_id.clone();
-            tokio::spawn(async move {
-                match prompt_rx.await {
-                    Ok(Ok(res)) => {
-                        let stop = res
-                            .get("stopReason")
-                            .and_then(Value::as_str)
-                            .unwrap_or("end_turn");
-                        shared_done.finish_turn(&tid_done, stop);
-                    }
-                    Ok(Err(_)) | Err(_) => {
-                        shared_done.finish_turn(&tid_done, "error");
-                    }
-                }
-            });
-
-            Ok(SendMessageAck {
-                message_id,
-                turn_id,
-                status: "accepted".into(),
-                provider_latency_ms: started.elapsed().as_millis() as u64,
-            })
+            self.dispatch_prompt(&proc, &req, &session_id, started)
         })
     }
 
@@ -1691,71 +2303,15 @@ impl ProviderAdapter for AcpAdapter {
         &self,
         thread_id: String,
         model_id: Option<String>,
-        _runtime_mode: Option<String>,
+        runtime_mode: Option<String>,
+        provider_mode: Option<String>,
         reasoning_effort: Option<String>,
     ) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
-            let sid = self
-                .shared
-                .records
-                .lock()
-                .unwrap()
-                .get(&thread_id)
-                .map(|r| r.session_id.clone());
-            let proc = {
-                let map = self.thread_procs.lock().await;
-                map.get(&thread_id).cloned()
-            };
-            if let Some(sid) = sid {
-                if let Some(proc) = proc {
-                    self.apply_session_settings(
-                        &proc,
-                        &thread_id,
-                        &sid,
-                        model_id.as_deref(),
-                        reasoning_effort.as_deref(),
-                    )
-                    .await?;
-                } else {
-                    // Persist model and effort switches even while no live thread process is running, matching Node;
-                    // the next `send_message` starts a fresh process whose `applied_settings` is empty and applies them.
-                    let raw_model = model_id.as_deref().map(|m| {
-                        crate::workspace::parse_public_provider_entity_id(m)
-                            .map(|(_, _, raw)| raw.to_string())
-                            .unwrap_or_else(|| m.to_string())
-                    });
-                    let raw_effort = reasoning_effort
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string);
-                    let mut changed = false;
-                    if let Some(rec) = self.shared.records.lock().unwrap().get_mut(&thread_id) {
-                        if let Some(ref model) = raw_model {
-                            if self.config.flavor == AcpFlavor::Grok
-                                && rec.extra.get("nativeModelId").and_then(Value::as_str) != Some(model.as_str())
-                            {
-                                rec.extra.insert("nativeModelId".into(), Value::String(model.clone()));
-                                changed = true;
-                            }
-                            if rec.model_id.as_deref() != Some(model.as_str()) {
-                                rec.model_id = Some(model.clone());
-                                changed = true;
-                            }
-                        }
-                        if let Some(ref effort) = raw_effort {
-                            if rec.reasoning_effort.as_deref() != Some(effort.as_str()) {
-                                rec.reasoning_effort = Some(effort.clone());
-                                changed = true;
-                            }
-                        }
-                    }
-                    if changed {
-                        self.shared.save_records();
-                    }
-                }
+            if self.config.flavor == AcpFlavor::Devin {
+                return self.configure_devin(thread_id, model_id, runtime_mode, provider_mode, reasoning_effort).await;
             }
-            Ok(())
+            self.configure_settings(thread_id, model_id, reasoning_effort).await
         })
     }
 
@@ -1817,6 +2373,38 @@ impl ProviderAdapter for AcpAdapter {
             }))
         })
     }
+}
+
+/// The version a provider's client update row says is installed: Devin's status adds its protocol, as Node's does.
+fn installed_version(flavor: AcpFlavor, version: &str) -> String {
+    match flavor {
+        AcpFlavor::Devin => version.strip_suffix(" / ACP 1").unwrap_or(version).to_string(),
+        _ => version.to_string(),
+    }
+}
+
+/// Marks a Devin thread's send as under way until it is dropped, however the send ends.
+struct DevinSending<'a> {
+    shared: &'a AcpSharedState,
+    thread_id: String,
+}
+
+impl<'a> DevinSending<'a> {
+    /// `None` where a send for the thread is under way already.
+    fn hold(shared: &'a AcpSharedState, thread_id: &str) -> Option<Self> {
+        shared.devin_sending.lock().unwrap().insert(thread_id.to_string()).then(|| Self { shared, thread_id: thread_id.to_string() })
+    }
+}
+
+impl Drop for DevinSending<'_> {
+    fn drop(&mut self) {
+        self.shared.devin_sending.lock().unwrap().remove(&self.thread_id);
+    }
+}
+
+/// A model's provider-native ID, from the public ID a thread names it by.
+fn raw_model_id(model: &str) -> String {
+    crate::workspace::parse_public_provider_entity_id(model).map(|(_, _, raw)| raw.to_string()).unwrap_or_else(|| model.to_string())
 }
 
 pub(crate) fn parse_acp_commands(provider_id: &str, commands: &[Value]) -> Vec<Value> {
@@ -2354,6 +2942,7 @@ mod tests {
             model_id: None,
             reasoning_effort: None,
             runtime_mode: Some("approval-required".into()),
+            provider_mode: None,
             text: "Hello".into(),
             command_id: format!("c-{message_id}"),
             draft_id: format!("d-{message_id}"),
@@ -2603,3 +3192,7 @@ mod tests {
         assert_eq!(catalog["skills"][1]["scope"], "system");
     }
 }
+
+#[cfg(test)]
+#[path = "acp_devin_tests.rs"]
+mod devin_tests;
