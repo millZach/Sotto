@@ -1651,7 +1651,10 @@ impl ProviderAdapter for CodexAdapter {
                     .or_else(|| model_id.as_deref().and_then(|chosen| self.default_effort(chosen)))
                     .or_else(|| record.reasoning_effort.clone())
                     .unwrap_or_else(|| DEFAULT_EFFORT.into()),
-                mode: runtime_mode.or_else(|| record.runtime_mode.clone()).unwrap_or_else(|| DEFAULT_RUNTIME_MODE.into()),
+                // One that names no mode loads the session as a send does, never wider than what a send loaded, or Ask for
+                // approval where none did: a client that may not approve can send it, and the record's mode may be wider than
+                // the thread shows while a change Node left is pending.
+                mode: runtime_mode.unwrap_or_else(|| resumed_mode(&record, loaded.as_ref().map(|loaded| loaded.mode.as_str()))),
                 // An owlet's, where this host has loaded it; a send that brings others loads the session again in those.
                 instructions: loaded.as_ref().and_then(|loaded| loaded.instructions.clone()),
             };
@@ -3741,6 +3744,13 @@ mod tests {
         let before = asked(&fake);
         fake.choose("approval-required").await.unwrap();
         assert_eq!((asked(&fake), &fake.saved()["runtimeMode"]), (before, &json!("approval-required")));
+
+        // One that names no mode never loads the session wider than a send did, though the record's mode is wider.
+        fake.left_by_node(Some("full-access"), json!({ "modelId": "another-model", "runtimeMode": "full-access" })).await;
+        fake.turn("approval-required").await;
+        fake.configure(None, None, Some("high")).await.unwrap();
+        assert_eq!(fake.session(), json!(["untrusted", "user", "read-only"]));
+        assert_eq!((fake.saved().get(PENDING_SETTINGS), &fake.saved()["runtimeMode"]), (None, &json!("approval-required")));
 
         // A model chosen with no effort takes its own default, as the thread then shows it.
         fake.adapter.shared.records.lock().unwrap().get_mut("t").unwrap().reasoning_effort = Some("high".into());

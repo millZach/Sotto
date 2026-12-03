@@ -392,7 +392,9 @@ restart where a narrower mode has to reach its role files (`releaseNarrowedRoles
   ends the hold too, once Codex confirms Ask. As on Node, a change taken here replaces all of `pendingSettings`, and only once
   Codex's reply names its mode, its model and any effort it names, as Node's settings check has it. So a model or an effort
   alone that replaces one goes at once rather than with the next send, and a session a send loaded, whose reply confirms only
-  the mode, is loaded again first. Nothing else touches `pendingSettings`: Node compares it with what Codex reports after a
+  the mode, is loaded again first. It loads the session in the mode a send loaded, or Ask for approval where none did, never
+  the record's: that can be wider than the thread shows while a change is pending, and a client that may not approve can
+  send it. Where the thread shows a wider mode than that, it runs narrower until the mode is chosen again. Nothing else touches `pendingSettings`: Node compares it with what Codex reports after a
   rollback. A send may run narrower than its record, so the record's mode stays too while a change is pending, or Node would
   see a hold nobody made. A mode Codex confirmed is saved on the record even where the session already ran in it.
 - **A session whose first message Codex refused** has no rollout to load again, so its record goes and the next send starts
