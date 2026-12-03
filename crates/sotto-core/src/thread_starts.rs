@@ -22,6 +22,9 @@ pub const AGENT_FORK_ARCHIVED: &str =
     "Codex has this agent’s conversation archived, so it can’t be forked, and nothing was made. Sotto leaves Codex’s archive as it is: unarchive the conversation in Codex, then try again.";
 pub const FORK_SOURCE_MISSING: &str =
     "Codex no longer has the conversation this one was forked from, so it can’t be forked, and nothing was made. What Sotto shows of it is unchanged.";
+/// What a forked thread says when Codex no longer has the conversation its own history points into.
+pub const FORKED_THREAD_SOURCE_MISSING: &str =
+    "Codex no longer has the conversation this thread was forked from, so it can’t open this thread. What Sotto shows here is kept. Start a new thread to carry on.";
 pub const AGENT_HANDOVER_UNAVAILABLE: &str =
     "Sotto no longer holds this agent’s task and result, so there is no handover to start from, and nothing was made.";
 pub const START_HANDOVER_UNREADABLE: &str =
