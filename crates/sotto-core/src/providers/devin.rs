@@ -299,15 +299,16 @@ const NATIVE_FILES: [&str; 5] = ["config.json", "config.local.json", "hooks.v1.j
 
 /// Where Devin keeps its own user configuration (Node's `nativeConfigDirectory`).
 pub(crate) fn native_config_directory() -> PathBuf {
-    native_config_in(&crate::cli_lookup::CliLookupOptions::from_process_env(), std::env::home_dir)
+    native_config_in(|name| std::env::var_os(name).map(PathBuf::from), std::env::home_dir)
 }
 
-/// The home folder as Node's `homedir()` finds it: `HOME` (`USERPROFILE` on Windows), and where that is unset, the account's
-/// own. One found nowhere leaves a relative path, which `assert_working_directory` refuses.
-fn native_config_in(options: &crate::cli_lookup::CliLookupOptions, account_home: impl FnOnce() -> Option<PathBuf>) -> PathBuf {
-    let home = options.home.clone().or_else(account_home).unwrap_or_default();
+/// The home folder as Node's `homedir()` finds it: the variable named exactly `HOME` (`USERPROFILE` on Windows), and where
+/// that is unset, the account's own (`std::env::home_dir` then asks the system, as libuv does). One found nowhere leaves a
+/// relative path, which `assert_working_directory` refuses.
+fn native_config_in(env: impl Fn(&str) -> Option<PathBuf>, account_home: impl FnOnce() -> Option<PathBuf>) -> PathBuf {
+    let home = env(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).or_else(account_home).unwrap_or_default();
     if cfg!(windows) {
-        let appdata = options.env.get("APPDATA").filter(|value| !value.is_empty()).map(PathBuf::from);
+        let appdata = env("APPDATA").filter(|value| !value.as_os_str().is_empty());
         appdata.unwrap_or_else(|| home.join("AppData").join("Roaming")).join("devin")
     } else {
         home.join(".config").join("devin")
@@ -1126,10 +1127,17 @@ mod tests {
     #[test]
     fn devins_own_folder_is_under_the_accounts_home_or_the_thread_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let unset = crate::cli_lookup::CliLookupOptions { env: std::collections::HashMap::new(), home: None, windows: cfg!(windows), macos: false, login_shell_path: None };
-        let found = native_config_in(&unset, || Some(dir.path().to_path_buf()));
+        let unset = |_: &str| None;
+        let found = native_config_in(unset, || Some(dir.path().to_path_buf()));
         assert!(found.is_absolute() && found.starts_with(dir.path()), "{found:?}");
-        let nowhere = native_config_in(&unset, || None);
+        // Only the variable's exact name counts: a lowercase `home` is some other setting, not the home folder.
+        let elsewhere = std::env::temp_dir().join("elsewhere");
+        let lowercase = native_config_in(|name: &str| (name == "home").then(|| elsewhere.clone()), || Some(dir.path().to_path_buf()));
+        assert!(lowercase.starts_with(dir.path()), "{lowercase:?}");
+        let named = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let set = native_config_in(|name: &str| (name == named).then(|| elsewhere.clone()), || Some(dir.path().to_path_buf()));
+        assert!(set.starts_with(&elsewhere), "{set:?}");
+        let nowhere = native_config_in(unset, || None);
         assert_eq!(assert_working_directory(Some(dir.path()), &nowhere), Err(NO_HOME.into()));
         assert_eq!(prepare_profile(dir.path(), Allowance::Nothing, Some(dir.path()), &nowhere), Err(NO_HOME.into()));
     }

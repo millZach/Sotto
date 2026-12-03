@@ -303,13 +303,10 @@ fn runtime_of_provider_mode(model: Option<&AgentModel>, provider_mode: &str) -> 
 /// sends run in: Ask first where it names none or one Sotto does not offer, which its first send then refuses. So a runtime
 /// mode named beside the setting never shows less than the thread runs in, whether or not Devin's catalog is loaded yet.
 /// Another provider's own setting shows what its catalog entry allows, and a thread without one the mode it was given.
-fn created_runtime_mode(models: &[AgentModel], model_id: &str, provider_mode: Option<&str>, runtime_mode: Option<String>) -> Option<String> {
+/// The thread is Devin's by the provider it was made on, which a command that names no model takes from its project.
+fn created_runtime_mode(models: &[AgentModel], provider_id: &str, model_id: &str, provider_mode: Option<&str>, runtime_mode: Option<String>) -> Option<String> {
     let model = resolve_model(models, model_id);
-    let devin = model.map_or_else(
-        || crate::workspace::parse_public_provider_entity_id(model_id).is_some_and(|(provider, _, _)| provider == "devin"),
-        |model| model.provider_id == "devin",
-    );
-    if devin {
+    if provider_id == "devin" || model.is_some_and(|model| model.provider_id == "devin") {
         let mode = crate::providers::devin::mode_of(provider_mode);
         return crate::providers::devin::runtime_of_allowance(mode.allows.id()).map(ToString::to_string);
     }
@@ -317,7 +314,7 @@ fn created_runtime_mode(models: &[AgentModel], model_id: &str, provider_mode: Op
 }
 
 /// What a settings change says when the provider took it but the host could not save it.
-const SETTINGS_NOT_SAVED: &str = "Sotto could not save this thread\u{2019}s settings. The thread runs in them until the host restarts, and may then show its earlier ones; a Devin thread runs in whichever of the two allows less. Check access to Sotto\u{2019}s data folder, then choose the settings again.";
+const SETTINGS_NOT_SAVED: &str = "Sotto could not save this thread\u{2019}s settings. After the host restarts, the thread may come back with its earlier ones; if it does, choose them again. Check access to Sotto\u{2019}s data folder.";
 
 /// The catalog's model for an ID, as Node's `resolveModel` finds it: the ID itself, or for a Claude long-context
 /// variant (`…[1m]`) the base model it is offered on.
@@ -6764,7 +6761,7 @@ impl CoordinatorActor {
         }
         // A thread made in a provider's own setting shows the runtime mode that setting allows, whatever runtime mode the
         // command also named, as Node's Devin adapter projects it: a thread never shows narrower than it runs.
-        let runtime_mode = created_runtime_mode(&self.models, &model_id, provider_mode.as_deref(), runtime_mode);
+        let runtime_mode = created_runtime_mode(&self.models, &provider_id, &model_id, provider_mode.as_deref(), runtime_mode);
 
         let (worktree, working_directory) = if let Some(move_id) = start_from_move {
             if !crate::branch_moves::is_valid_lowercase_uuid(&move_id) {
@@ -15901,7 +15898,8 @@ mod tests {
     }
 
     /// A Devin thread shows the runtime mode of the setting it runs in, before Devin's catalog is loaded too: the setting's
-    /// own where it names one, whatever runtime mode the command also named, and Ask first's where it names none.
+    /// own where it names one, whatever runtime mode the command also named, and Ask first's where it names none. A thread
+    /// made with no model is Devin's by its project, and shows the same.
     #[tokio::test]
     async fn a_devin_thread_shows_the_setting_it_runs_in_before_devin_connects() {
         let dir = tempdir().unwrap();
@@ -15913,12 +15911,14 @@ mod tests {
         let shell = run(json!({ "type": "create-project", "provider": "devin", "title": "Repo", "path": project.to_string_lossy(), "useExisting": true })).await.unwrap();
         let project_id = shell["host"]["projects"][0]["id"].clone();
         assert!(project_id.is_string(), "{}", shell["error"]);
+        let model = public_provider_entity_id("devin", "model", "fixture-model");
         for (thread_id, given, shown) in [
-            ("00000000-0000-4000-8000-000000000021", json!({ "runtimeMode": "approval-required", "providerMode": "bypass" }), json!("full-access")),
-            ("00000000-0000-4000-8000-000000000022", json!({ "runtimeMode": "full-access" }), json!("approval-required")),
+            ("00000000-0000-4000-8000-000000000021", json!({ "modelId": model, "runtimeMode": "approval-required", "providerMode": "bypass" }), json!("full-access")),
+            ("00000000-0000-4000-8000-000000000022", json!({ "modelId": model, "runtimeMode": "full-access" }), json!("approval-required")),
+            ("00000000-0000-4000-8000-000000000024", json!({ "runtimeMode": "approval-required", "providerMode": "bypass" }), json!("full-access")),
+            ("00000000-0000-4000-8000-000000000025", json!({ "runtimeMode": "full-access" }), json!("approval-required")),
         ] {
-            let mut command = json!({ "type": "create-thread", "threadId": thread_id, "projectId": project_id, "title": "Devin",
-                "modelId": public_provider_entity_id("devin", "model", "fixture-model"), "workingCopy": "shared" });
+            let mut command = json!({ "type": "create-thread", "threadId": thread_id, "projectId": project_id, "title": "Devin", "workingCopy": "shared" });
             command.as_object_mut().unwrap().extend(given.as_object().unwrap().clone());
             let made = run(command).await.unwrap();
             let thread = made["host"]["threads"].as_array().unwrap().iter().find(|t| t["id"] == thread_id).cloned().unwrap_or_else(|| panic!("{}", made["error"]));
