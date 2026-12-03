@@ -1773,22 +1773,6 @@ impl ProviderAdapter for OpenCodeAdapter {
                     sid
                 }
             };
-            // The prompt waits a moment for the server's tool servers, as Node's send does, and goes without them after.
-            tools_given(&server).await;
-            // It goes only to a provider session OpenCode says is in the mode the thread shows. One this server has not read,
-            // such as one an earlier build of this host made with no mode, is put in it first.
-            let _rules = server.rules_turn.lock().await;
-            self.put_mode(&req.thread_id, &server, mode)
-                .await
-                .map_err(|why| if why == RulesNotSet::Gone { SESSION_GONE } else { MODE_NOT_SET })?;
-
-            let message_id = req.message_id.clone();
-            self.shared
-                .last_user_msg
-                .lock()
-                .unwrap()
-                .insert(req.thread_id.clone(), message_id.clone());
-
             let mut files = Vec::new();
             for att in &req.attachments {
                 if let Ok(bytes) = fs::read(&att.path) {
@@ -1806,6 +1790,22 @@ impl ProviderAdapter for OpenCodeAdapter {
             if !files.is_empty() {
                 body.as_object_mut().unwrap().insert("files".into(), Value::Array(files));
             }
+
+            // The prompt waits a moment for the server's tool servers, as Node's send does, and goes without them after.
+            tools_given(&server).await;
+            // It goes only to a provider session OpenCode says is in the mode the thread shows. One this server has not read,
+            // such as one an earlier build of this host made with no mode, is put in it first.
+            let _rules = server.rules_turn.lock().await;
+            self.put_mode(&req.thread_id, &server, mode)
+                .await
+                .map_err(|why| if why == RulesNotSet::Gone { SESSION_GONE } else { MODE_NOT_SET })?;
+
+            let message_id = req.message_id.clone();
+            self.shared
+                .last_user_msg
+                .lock()
+                .unwrap()
+                .insert(req.thread_id.clone(), message_id.clone());
 
             let path = format!("/api/session/{native_sid}/prompt");
             // Until its run is seen, the prompt keeps the thread's server, so nothing stops it while OpenCode takes it.
