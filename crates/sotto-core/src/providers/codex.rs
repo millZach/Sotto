@@ -1615,6 +1615,7 @@ impl ProviderAdapter for CodexAdapter {
         thread_id: String,
         model_id: Option<String>,
         runtime_mode: Option<String>,
+        _provider_mode: Option<String>,
         reasoning_effort: Option<String>,
     ) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
@@ -3221,6 +3222,7 @@ mod tests {
             model_id: Some(model_id.clone()),
             reasoning_effort: Some("low".into()),
             runtime_mode: Some("approval-required".into()),
+            provider_mode: None,
             text: "Hello".into(),
             command_id: format!("c-{thread_id}"),
             draft_id: format!("d-{thread_id}"),
@@ -3301,6 +3303,7 @@ mod tests {
                 model_id: Some(model_id.clone()),
                 reasoning_effort: Some("low".into()),
                 runtime_mode: mode.map(str::to_string),
+                provider_mode: None,
                 text: "Hello".into(),
                 command_id: Uuid::new_v4().to_string(),
                 draft_id: Uuid::new_v4().to_string(),
@@ -3359,7 +3362,7 @@ mod tests {
         let before = std::fs::read_to_string(data.path().join("requests.jsonl")).unwrap().matches("thread/resume").count();
         adapter.shared.records.lock().unwrap().get_mut("none").unwrap().extra.insert("councilJudge".into(), Value::Bool(true));
         assert_eq!(send("none", None).await.unwrap_err(), "A stopped Climb judge cannot resume. Start a fresh assessment.");
-        assert_eq!(adapter.configure_thread("none".into(), None, Some("full-access".into()), None).await.unwrap_err(), "Climb judge settings cannot be changed.");
+        assert_eq!(adapter.configure_thread("none".into(), None, Some("full-access".into()), None, None).await.unwrap_err(), "Climb judge settings cannot be changed.");
         assert_eq!(std::fs::read_to_string(data.path().join("requests.jsonl")).unwrap().matches("thread/resume").count(), before);
         adapter.disconnect().await.unwrap();
     }
@@ -3406,6 +3409,7 @@ mod tests {
                 model_id: Some("fixture-model".into()),
                 reasoning_effort: Some("low".into()),
                 runtime_mode: Some(mode.into()),
+                provider_mode: None,
                 text: "Hello".into(),
                 command_id: Uuid::new_v4().to_string(),
                 draft_id: Uuid::new_v4().to_string(),
@@ -3440,7 +3444,7 @@ mod tests {
 
         async fn configure(&self, model: Option<&str>, mode: Option<&str>, effort: Option<&str>) -> Result<(), String> {
             let [model, mode, effort] = [model, mode, effort].map(|choice| choice.map(str::to_string));
-            self.adapter.configure_thread("t".into(), model, mode, effort).await
+            self.adapter.configure_thread("t".into(), model, mode, None, effort).await
         }
 
         /// The thread's app-server, once it owes an answer to more than its own start.

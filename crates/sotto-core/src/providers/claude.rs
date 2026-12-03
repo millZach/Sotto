@@ -1543,6 +1543,7 @@ impl ProviderAdapter for ClaudeAdapter {
         thread_id: String,
         model_id: Option<String>,
         runtime_mode: Option<String>,
+        _provider_mode: Option<String>,
         reasoning_effort: Option<String>,
     ) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {

@@ -34,7 +34,7 @@ const STORES: readonly { file: string; parse: (value: unknown) => unknown; store
     [THREAD]: { ...base, grokSessionId: SESSION },
     [WAITING]: { ...base, title: 'Not started yet' } } },
   { ...devin, store: {
-    [THREAD]: { ...base, devinSessionId: 'devin-1', settingsConfirmed: true, origins: [] },
+    [THREAD]: { ...base, devinSessionId: 'devin-1', settingsConfirmed: true, providerMode: 'bypass', origins: [] },
     [WAITING]: { ...base, title: 'Not started yet', settingsConfirmed: false, origins: [] } } },
   { ...cursor, store: {
     [THREAD]: { ...base, cursorSessionId: 'cursor-1', runtimeMode: 'full-access' },
