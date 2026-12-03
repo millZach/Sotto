@@ -182,24 +182,42 @@ struct SessionSettings {
     instructions: Option<String>,
 }
 
+/// Whether an app-server runs, and for a thread's own, the thread it runs.
+struct Life {
+    owner: Option<(Arc<CodexSharedState>, String)>,
+    /// Held while what the app-server says is taken and while its end is handled, so nothing of it is taken after its end,
+    /// and nobody sees it ended, and starts another, while its requests and turn are still the thread's.
+    alive: Mutex<bool>,
+}
+
+impl Life {
+    /// Handles the app-server's end, once.
+    fn end(&self) {
+        let mut alive = self.alive.lock().unwrap();
+        if std::mem::take(&mut *alive) {
+            if let Some((shared, thread_id)) = &self.owner {
+                shared.handle_thread_process_exit(thread_id);
+            }
+        }
+    }
+}
+
 struct RpcProcess {
     /// What the thread's session was loaded in here, once Codex confirmed its permission mode.
     session: Mutex<Option<SessionSettings>>,
-    /// The thread it runs, for a thread's own app-server.
-    owner: Option<(Arc<CodexSharedState>, String)>,
+    life: Arc<Life>,
     /// Holds its stdin.
     writer: tokio::task::AbortHandle,
     stdin_tx: mpsc::UnboundedSender<String>,
     pending_outbound: PendingRpcMap,
     next_id: AtomicI64,
-    alive: Arc<std::sync::atomic::AtomicBool>,
     client_revision: std::sync::atomic::AtomicU64,
     child: Mutex<Option<Child>>,
 }
 
 impl RpcProcess {
     fn is_alive(&self) -> bool {
-        self.alive.load(Ordering::SeqCst)
+        *self.life.alive.lock().unwrap()
     }
 
     fn spawn(
@@ -254,15 +272,13 @@ impl RpcProcess {
 
         let server_id = Uuid::new_v4().to_string();
         let pending_outbound: PendingRpcMap = Arc::new(Mutex::new(HashMap::new()));
-        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let life = Arc::new(Life { owner: owner_thread_id.map(|thread_id| (Arc::clone(&shared), thread_id)), alive: Mutex::new(true) });
 
         let reader_pending = Arc::clone(&pending_outbound);
         let reader_server_id = server_id.clone();
         let reader_stdin_tx = stdin_tx.clone();
-        let reader_shared = Arc::clone(&shared);
-        let reader_alive = Arc::clone(&alive);
-        let owner = owner_thread_id.map(|thread_id| (shared, thread_id));
-        let reader_owner = owner.clone();
+        let reader_shared = shared;
+        let reader_life = Arc::clone(&life);
 
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
@@ -274,6 +290,11 @@ impl RpcProcess {
                 let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
                     continue;
                 };
+                let alive = reader_life.alive.lock().unwrap();
+                if !*alive {
+                    // It was let go, and another may run its thread by now.
+                    continue;
+                }
                 let has_method = val.get("method").and_then(Value::as_str).is_some();
                 let has_id = val.get("id").is_some();
 
@@ -314,25 +335,21 @@ impl RpcProcess {
                 }
             }
 
-            // Mark process dead, fail pending RPC callers, clear pending requests, and fail any active turn.
-            let was_alive = reader_alive.swap(false, Ordering::SeqCst);
+            // Clear its requests and fail its turn before its callers wake, since one may try again on another app-server.
+            reader_life.end();
             let drained: Vec<_> = reader_pending.lock().unwrap().drain().collect();
             for (_, tx) in drained {
                 let _ = tx.send(Err("Codex exited before answering.".into()));
-            }
-            if let Some((shared, thread_id)) = reader_owner.filter(|_| was_alive) {
-                shared.handle_thread_process_exit(&thread_id);
             }
         });
 
         Ok(Arc::new(Self {
             session: Mutex::new(None),
-            owner,
+            life,
             writer,
             stdin_tx,
             pending_outbound,
             next_id: AtomicI64::new(1),
-            alive,
             client_revision: std::sync::atomic::AtomicU64::new(0),
             child: Mutex::new(Some(child)),
         }))
@@ -395,12 +412,7 @@ impl RpcProcess {
     }
 
     async fn shutdown(&self) {
-        // Its end is handled here and once. Its output may go on past this, by when another app-server may run the thread.
-        if self.alive.swap(false, Ordering::SeqCst) {
-            if let Some((shared, thread_id)) = &self.owner {
-                shared.handle_thread_process_exit(thread_id);
-            }
-        }
+        self.life.end();
         // A launcher, as npm's `codex` is, is all the kill below ends. Codex itself goes once its input closes.
         self.writer.abort();
         let child = self.child.lock().unwrap().take();
@@ -1076,7 +1088,8 @@ impl CodexAdapter {
     /// Lets this thread's own app-server go, as Node's `stopSession` does when a new thread's setup fails (#1133), rather
     /// than leave it for the reaper.
     async fn stop_thread_process(&self, sotto_thread_id: &str) {
-        let stopped = self.thread_procs.lock().await.remove(sotto_thread_id);
+        // Ended before another can take its place.
+        let stopped = self.thread_procs.lock().await.remove(sotto_thread_id).inspect(|proc| proc.life.end());
         if let Some(proc) = stopped {
             proc.shutdown().await;
         }
@@ -1113,6 +1126,7 @@ impl CodexAdapter {
                 .collect();
             for tid in outdated_ids {
                 if let Some(proc) = procs.remove(&tid) {
+                    proc.life.end();
                     to_stop.push(proc);
                 }
             }
@@ -1143,7 +1157,10 @@ impl CodexAdapter {
             Some(sotto_thread_id.to_string()),
         )?;
         proc.client_revision.store(current_rev, Ordering::SeqCst);
-        proc.initialize(self.config.request_timeout_ms).await.map_err(|_| SESSION_UNAVAILABLE)?;
+        if proc.initialize(self.config.request_timeout_ms).await.is_err() {
+            proc.shutdown().await;
+            return Err(SESSION_UNAVAILABLE.into());
+        }
         procs.insert(sotto_thread_id.to_string(), Arc::clone(&proc));
         Ok(proc)
     }
@@ -1532,8 +1549,8 @@ impl ProviderAdapter for CodexAdapter {
             if let Some(proc) = self.control_proc.lock().await.take() {
                 proc.shutdown().await;
             }
-            let procs: Vec<_> = self.thread_procs.lock().await.drain().collect();
-            for (_, proc) in procs {
+            let procs: Vec<_> = self.thread_procs.lock().await.drain().map(|(_, proc)| proc).inspect(|proc| proc.life.end()).collect();
+            for proc in procs {
                 proc.shutdown().await;
             }
             let mut status = self.shared.status.lock().unwrap().clone();
@@ -3451,30 +3468,92 @@ mod tests {
         fake.adapter.disconnect().await.unwrap();
     }
 
-    /// The app-server that had the session goes with a change of mode where a launcher started it, as npm's `codex` does. Its
-    /// output ending late, here once `hold` goes, ends nothing of the turn the next app-server runs.
+    /// The app-server that had the session goes with a change of mode where a launcher started it, as npm's `codex` does. What
+    /// its output still holds, here until `hold` goes, and its end add nothing to the turn the next app-server runs, and end
+    /// nothing of it.
     #[cfg(unix)]
     #[tokio::test]
     async fn the_app_server_a_launcher_started_goes_with_a_change_of_mode() {
         let mut fake = OnFake::launched_by(json!({ "reply": "Done" }), |config| {
             std::fs::write(config.data_directory.join("hold"), "").unwrap();
             let node = std::mem::replace(&mut config.executable, "sh".into());
-            let launcher = format!("while [ -e \"$1/hold\" ]; do sleep 0.01; done & {node} \"$0\" \"$@\"; exit");
+            let launcher = format!("(while [ -e \"$1/hold\" ]; do sleep 0.01; done; cat \"$1/late-$$\") & {node} \"$0\" \"$@\"; exit");
             config.prefix_args.splice(0..0, ["-c".to_string(), launcher]);
         })
         .await;
         fake.turn("full-access").await;
         // A request it still owes an answer fails when its output ends.
         let (owed, ended) = oneshot::channel();
-        fake.adapter.thread_procs.lock().await["t"].pending_outbound.lock().unwrap().insert(-1, owed);
+        let launcher = {
+            let procs = fake.adapter.thread_procs.lock().await;
+            procs["t"].pending_outbound.lock().unwrap().insert(-1, owed);
+            let child = procs["t"].child.lock().unwrap();
+            child.as_ref().unwrap().id().unwrap()
+        };
         fake.choose("approval-required").await.unwrap();
         fake.script(json!({}));
         fake.send("approval-required").await.unwrap();
+        let thread = fake.record().unwrap().codex_thread_id;
+        let turn = fake.adapter.shared.active_turns.lock().unwrap()["t"].clone();
+        let late = [
+            json!({ "id": 1, "method": "item/commandExecution/requestApproval", "params": { "threadId": thread, "turnId": turn, "itemId": "1", "command": "ls" } }),
+            json!({ "method": "turn/completed", "params": { "threadId": thread, "turn": { "id": turn, "status": "completed" } } }),
+        ];
+        std::fs::write(fake.data.path().join(format!("late-{launcher}")), late.map(|line| format!("{line}\n")).concat()).unwrap();
         std::fs::remove_file(fake.data.path().join("hold")).unwrap();
         assert!(tokio::time::timeout(Duration::from_secs(30), ended).await.expect("the old app-server still runs").unwrap().is_err());
-        assert!(fake.adapter.thread_is_busy("t"));
+        assert_eq!(fake.adapter.shared.active_turns.lock().unwrap().get("t"), Some(&turn));
+        assert!(fake.adapter.shared.pending_requests.lock().unwrap().is_empty());
         fake.adapter.disconnect().await.unwrap();
         assert!(!fake.adapter.thread_is_busy("t"));
+    }
+
+    /// A launcher's app-server that will not start goes too, rather than one more at each try.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_app_server_a_launcher_started_goes_where_it_would_not_start() {
+        let fake = OnFake::launched_by(json!({}), |config| {
+            let node = std::mem::replace(&mut config.executable, "sh".into());
+            let launcher = format!("exec 3<&0; ({node} \"$0\" \"$@\" <&3; [ -p \"$1/gone\" ] && echo > \"$1/gone\") & wait");
+            config.prefix_args.splice(0..0, ["-c".to_string(), launcher]);
+        })
+        .await;
+        let gone = fake.data.path().join("gone");
+        assert!(std::process::Command::new("mkfifo").arg(&gone).status().unwrap().success());
+        let (told, heard) = oneshot::channel();
+        let pipe = gone.clone();
+        std::thread::spawn(move || told.send(std::fs::read(pipe)));
+        fake.script(json!({ "reject": "initialize" }));
+        assert_eq!(fake.send("approval-required").await.unwrap_err(), SESSION_UNAVAILABLE);
+        tokio::time::timeout(Duration::from_secs(30), heard).await.expect("the app-server still runs").unwrap().unwrap();
+        std::fs::remove_file(gone).unwrap();
+        fake.adapter.disconnect().await.unwrap();
+    }
+
+    /// Where an app-server exits, what it left open is cleared before a caller it owed an answer wakes, since that caller may
+    /// try again at once on another app-server, whose requests are its own.
+    #[tokio::test]
+    async fn an_app_servers_turn_and_requests_end_before_its_callers_wake() {
+        struct OnWake<F>(F);
+        impl<F: Fn() + Send + Sync> std::task::Wake for OnWake<F> {
+            fn wake(self: Arc<Self>) {
+                (self.0)();
+            }
+        }
+        let fake = OnFake::new(json!({})).await;
+        fake.send("full-access").await.unwrap();
+        let (owed, mut answer) = oneshot::channel();
+        let (woken, mut busy) = mpsc::unbounded_channel();
+        let shared = Arc::clone(&fake.adapter.shared);
+        let waker = Arc::new(OnWake(move || woken.send(shared.active_turns.lock().unwrap().contains_key("t")).unwrap())).into();
+        assert!(std::future::Future::poll(std::pin::Pin::new(&mut answer), &mut std::task::Context::from_waker(&waker)).is_pending());
+        {
+            let procs = fake.adapter.thread_procs.lock().await;
+            procs["t"].pending_outbound.lock().unwrap().insert(-1, owed);
+            procs["t"].child.lock().unwrap().as_mut().unwrap().start_kill().unwrap();
+        }
+        assert_eq!(busy.recv().await, Some(false));
+        fake.adapter.disconnect().await.unwrap();
     }
 
     /// A start whose reply does not confirm what it asked for, or that Codex refuses, sends nothing, keeps no record of a

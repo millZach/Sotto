@@ -389,6 +389,7 @@ restart where a narrower mode has to reach its role files (`releaseNarrowedRoles
 - **A session whose first message Codex refused** has no rollout to load again, so its record goes and the next send starts
   another.
 - **Letting an app-server go closes its input too**, as Node's `end` does, since a kill ends only a launcher, as npm's `codex`
-  is. Its end is handled then and once, so its output ending late ends nothing of the next app-server's turn.
+  is, and so does one that would not start. Its end is handled once, before a caller it owed an answer wakes or another
+  app-server can take its place, and nothing it says after that is taken.
 
 None of this was run against a real Codex: the shapes are Node's schemas, and the fake app-server's.
