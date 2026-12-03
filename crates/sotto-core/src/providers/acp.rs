@@ -447,10 +447,10 @@ impl AcpProcess {
                 if writer_devin.as_deref().is_some_and(|state| state.changed_mode.load(Ordering::SeqCst)) {
                     break;
                 }
-                if stdin.write_all(line.as_bytes()).await.is_err() {
-                    break;
-                }
-                if stdin.write_all(b"\n").await.is_err() {
+                // One write per frame, so a frame is written whole after the check or not at all.
+                let mut frame = line;
+                frame.push('\n');
+                if stdin.write_all(frame.as_bytes()).await.is_err() {
                     break;
                 }
                 let _ = stdin.flush().await;
@@ -813,6 +813,10 @@ struct AcpSharedState {
     /// Devin threads whose first session is made but not yet confirmed in its setting: kept in `records` for this host,
     /// never saved, so a start that fails leaves nothing on disk.
     provisional: Mutex<HashSet<String>>,
+    /// Devin threads whose entry on disk a refused first send could not put back as it was: the entry each should have
+    /// (none for `None`), which the next save that writes puts back, so a whole-file save never drops a Node record this
+    /// host could read only as the refused send left it.
+    put_backs: Mutex<HashMap<String, Option<Value>>>,
 }
 
 impl AcpSharedState {
@@ -847,6 +851,7 @@ impl AcpSharedState {
             thread_tools: Mutex::new(ThreadTools::default()),
             devin_sending: Mutex::new(HashSet::new()),
             provisional: Mutex::new(HashSet::new()),
+            put_backs: Mutex::new(HashMap::new()),
         }
     }
 
@@ -904,17 +909,24 @@ impl AcpSharedState {
         let path = self.data_directory.join(flavor.threads_file());
         let parse = |value: &Value| AcpThreadRecord::parse(flavor, value);
         let mut provisional = self.provisional.lock().unwrap();
+        let mut put_backs = self.put_backs.lock().unwrap();
         let was_provisional = confirmed.is_some_and(|thread| provisional.remove(thread));
+        let encode = |record: &AcpThreadRecord| record.encode(flavor);
         let written = if provisional.is_empty() {
-            crate::providers::write_thread_records(&path, records, parse, |record| record.encode(flavor))
+            crate::providers::write_thread_records_putting_back(&path, records, &put_backs, parse, encode)
         } else {
             // Only while a Devin start is under way: the records without the sessions it has not confirmed.
             let kept: HashMap<String, AcpThreadRecord> =
                 records.iter().filter(|(thread, _)| !provisional.contains(*thread)).map(|(thread, record)| (thread.clone(), record.clone())).collect();
-            crate::providers::write_thread_records(&path, &kept, parse, |record| record.encode(flavor))
+            crate::providers::write_thread_records_putting_back(&path, &kept, &put_backs, parse, encode)
         };
-        if let (Err(_), Some(thread), true) = (&written, confirmed, was_provisional) {
-            provisional.insert(thread.to_string());
+        match (&written, confirmed, was_provisional) {
+            // Every entry owed is on disk now, or written over by the record of a thread held again.
+            (Ok(()), _, _) => put_backs.clear(),
+            (Err(_), Some(thread), true) => {
+                provisional.insert(thread.to_string());
+            }
+            _ => {}
         }
         written
     }
@@ -1660,8 +1672,14 @@ impl AcpAdapter {
             let mut records = self.shared.records.lock().unwrap();
             let previous = records.get_mut(&req.thread_id).map(|record| record.provider_mode.replace(mode.id.to_string()));
             let saving = fresh || previous.as_ref().is_some_and(|previous| previous.as_deref() != Some(mode.id));
-            let before = saving.then(|| crate::providers::thread_record_on_disk(&path, &req.thread_id));
-            let saved = saving.then(|| self.shared.write_held(&records, Some(&req.thread_id)).is_ok());
+            // An entry an earlier send could not put back is the one this thread's entry should be, not what is on disk.
+            let owed = self.shared.put_backs.lock().unwrap().get(&req.thread_id).cloned();
+            let before = saving.then(|| owed.map_or_else(|| crate::providers::thread_record_on_disk(&path, &req.thread_id), Ok));
+            // An entry that can't be read back can't be put back, so nothing is written over it.
+            let saved = saving.then(|| {
+                before.as_ref().is_some_and(Result::is_ok) && self.shared.write_held(&records, Some(&req.thread_id)).is_ok()
+            });
+            let before = before.and_then(Result::ok);
             if saved == Some(false) {
                 if let Some(record) = record.clone().filter(|_| !made) {
                     records.insert(req.thread_id.clone(), record);
@@ -1689,6 +1707,8 @@ impl AcpAdapter {
                 records.insert(req.thread_id.clone(), record);
             }
             if crate::providers::put_back_thread_record(&path, &req.thread_id, before.as_ref()).is_err() {
+                // Kept until a later save puts it back, so no save in between drops the entry it should have.
+                self.shared.put_backs.lock().unwrap().insert(req.thread_id.clone(), before);
                 words = devin::RECORD_NOT_PUT_BACK.to_string();
             }
         }
@@ -2066,6 +2086,7 @@ impl ProviderAdapter for AcpAdapter {
         let shared = &self.shared;
         let mut records = shared.records.lock().unwrap();
         records.remove(thread_id);
+        shared.put_backs.lock().unwrap().remove(thread_id);
         crate::providers::forget_thread_record(&shared.data_directory.join(shared.flavor.threads_file()), thread_id);
         drop(records);
         shared.native_to_sotto.lock().unwrap().retain(|_, sotto| sotto != thread_id);

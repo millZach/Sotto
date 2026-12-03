@@ -170,17 +170,36 @@ pub(crate) fn write_thread_records<T>(
     parse: impl Fn(&serde_json::Value) -> Option<T>,
     encode: impl Fn(&T) -> serde_json::Value,
 ) -> std::io::Result<()> {
+    write_thread_records_putting_back(path, records, &std::collections::HashMap::new(), parse, encode)
+}
+
+/// `write_thread_records`, also putting back the entries an earlier `put_back_thread_record` could not: each thread in
+/// `put_backs` this write does not hold gets that entry under its key on disk, exactly, or no entry for `None`, whatever
+/// the file holds for it now. A thread this write holds is written from its record instead.
+pub(crate) fn write_thread_records_putting_back<T>(
+    path: &std::path::Path,
+    records: &std::collections::HashMap<String, T>,
+    put_backs: &std::collections::HashMap<String, Option<serde_json::Value>>,
+    parse: impl Fn(&serde_json::Value) -> Option<T>,
+    encode: impl Fn(&T) -> serde_json::Value,
+) -> std::io::Result<()> {
     let keys = StoreKeys::of(path);
+    let owed = |sotto_id: &str| !records.contains_key(sotto_id) && put_backs.contains_key(sotto_id);
     let mut out = serde_json::Map::new();
     if let Ok(raw) = std::fs::read_to_string(path) {
         if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&raw) {
             for (disk_key, value) in map {
                 let sotto_id = keys.sotto(&disk_key);
                 let stray = keys.disk(sotto_id) != disk_key;
-                if stray || (!records.contains_key(sotto_id) && parse(&value).is_none()) {
+                if stray || (!records.contains_key(sotto_id) && !owed(sotto_id) && parse(&value).is_none()) {
                     out.insert(disk_key, value);
                 }
             }
+        }
+    }
+    for (sotto_id, entry) in put_backs {
+        if let (true, Some(entry)) = (owed(sotto_id), entry) {
+            out.insert(keys.disk(sotto_id).to_string(), entry.clone());
         }
     }
     for (sotto_id, record) in records {
@@ -190,11 +209,19 @@ pub(crate) fn write_thread_records<T>(
 }
 
 /// One thread's entry in a provider's `*-threads.json` as it is on disk, under its key there (`StoreKeys`), whether or not
-/// this build can read it. None where there is no entry or no file that reads as an object.
-pub(crate) fn thread_record_on_disk(path: &std::path::Path, sotto_id: &str) -> Option<serde_json::Value> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    let serde_json::Value::Object(mut map) = serde_json::from_str::<serde_json::Value>(&raw).ok()? else { return None };
-    map.remove(StoreKeys::of(path).disk(sotto_id))
+/// this build can read it. None where there is no file or no entry. A file that can't be read, or doesn't read as an
+/// object, is an error rather than an empty store: the caller can't tell what it would have to put back, so it saves
+/// nothing.
+pub(crate) fn thread_record_on_disk(path: &std::path::Path, sotto_id: &str) -> std::io::Result<Option<serde_json::Value>> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    match serde_json::from_str::<serde_json::Value>(&raw) {
+        Ok(serde_json::Value::Object(mut map)) => Ok(map.remove(StoreKeys::of(path).disk(sotto_id))),
+        _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "thread records are not an object")),
+    }
 }
 
 /// Puts one thread's entry in a provider's `*-threads.json` back as it was: `entry` under its key on disk, exactly, or no

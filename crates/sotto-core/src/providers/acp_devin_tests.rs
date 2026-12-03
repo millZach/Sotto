@@ -86,8 +86,7 @@ impl Fixture {
         SendMessageRequest {
             thread_id: thread.into(),
             record_seed: crate::provider::ThreadRecordSeed { project_id: "project-1".into(), title: "T".into(), created_at: "2026-12-01T10:00:00.000Z".into() },
-            // Devin takes a message's ID as its own and refuses one that is not a UUID, as Sotto's always are.
-            message_id: format!("00000000-0000-4000-8000-{:0>12}", message.trim_start_matches("m-")),
+            message_id: message_id(message),
             cwd: self.folder().to_string_lossy().into_owned(),
             model_id: Some(public_provider_entity_id("devin", "model", "fixture-model")),
             reasoning_effort: None,
@@ -100,6 +99,12 @@ impl Fixture {
             owlet_instructions: None,
         }
     }
+}
+
+/// The ID Sotto gives the message `m-<n>`: Devin takes a message's ID as its own and refuses one that is not a UUID, as
+/// Sotto's always are.
+fn message_id(message: &str) -> String {
+    format!("00000000-0000-4000-8000-{:0>12}", message.trim_start_matches("m-"))
 }
 
 /// Where in `frames` the first frame after `from` that `matches` sits.
@@ -157,7 +162,17 @@ fn session_of(adapter: &AcpAdapter) -> String {
     adapter.shared.records.lock().unwrap()["t"].session_id.clone()
 }
 
-async fn finish_turn(fixture: &Fixture, adapter: &AcpAdapter, text: &str) {
+/// Waits until Devin has taken `message`'s prompt. A send returns once its prompt is queued, before Devin reads it, and the
+/// fake runs each control once, so a control written before Devin has the prompt acts on no turn, and that turn never ends.
+async fn prompt_taken(fixture: &Fixture, message: &str) {
+    let id = message_id(message);
+    let taken = |frame: &Value| frame["method"] == "session/prompt" && frame["params"]["_meta"]["cognition.ai/clientMessageId"] == id.as_str();
+    eventually(|| fixture.frames().iter().any(taken), "the prompt never reached Devin").await;
+}
+
+/// Ends the turn `message` started, once Devin has its prompt.
+async fn finish_turn(fixture: &Fixture, adapter: &AcpAdapter, message: &str, text: &str) {
+    prompt_taken(fixture, message).await;
     let session = session_of(adapter);
     fixture.control(&session, json!({ "type": "complete", "text": text }));
     eventually(|| !adapter.shared.active_turns.lock().unwrap().contains_key("t"), "the turn did not end").await;
@@ -223,7 +238,7 @@ async fn narrowing_an_idle_thread_takes_effect_before_its_next_turn() {
     let fixture = Fixture::new();
     let (adapter, mut events) = fixture.adapter();
     adapter.send_message(fixture.sending("m-1", "bypass", "Hello")).await.unwrap();
-    finish_turn(&fixture, &adapter, "Reply one").await;
+    finish_turn(&fixture, &adapter, "m-1", "Reply one").await;
 
     adapter.configure_thread("t".into(), None, None, Some("ask-first".into()), None).await.unwrap();
     // The new setting's profile is written, the record keeps it, and the process on the old one is stopped.
@@ -240,7 +255,7 @@ async fn narrowing_an_idle_thread_takes_effect_before_its_next_turn() {
     let prompt = first_after(&frames, before, method("session/prompt")).unwrap();
     assert!(mode < prompt, "the next prompt went out before the mode was set: {:?}", asked(&frames, before));
     // The session's history the load replayed is not shown again: each turn's reply is its own message, once.
-    finish_turn(&fixture, &adapter, "Reply two").await;
+    finish_turn(&fixture, &adapter, "m-2", "Reply two").await;
     let mut replies = Vec::new();
     while let Ok(event) = events.try_recv() {
         match event {
@@ -265,7 +280,7 @@ async fn a_change_while_the_thread_works_or_of_its_model_is_refused_and_changes_
     assert_eq!(fixture.saved()["t"]["providerMode"], "bypass");
     assert!(Arc::ptr_eq(&running, adapter.thread_procs.lock().await.get("t").unwrap()), "the working process was stopped");
 
-    finish_turn(&fixture, &adapter, "Reply one").await;
+    finish_turn(&fixture, &adapter, "m-1", "Reply one").await;
     let other = Some(public_provider_entity_id("devin", "model", "fixture-plain"));
     assert_eq!(adapter.configure_thread("t".into(), other, None, Some("ask-first".into()), None).await.unwrap_err(), devin::ONLY_EFFORT_AND_PERMISSIONS);
     assert_eq!(adapter.configure_thread("t".into(), None, Some("approval-required".into()), None, None).await.unwrap_err(), devin::ONLY_EFFORT_AND_PERMISSIONS);
@@ -286,6 +301,8 @@ async fn devin_changing_its_own_mode_fails_the_turn_and_the_next_send_starts_aga
     adapter.send_message(fixture.sending("m-1", "ask-first", "Hello")).await.unwrap();
     let running = adapter.thread_procs.lock().await.get("t").cloned().unwrap();
 
+    // Devin changes its mode during the turn, once it has the prompt.
+    prompt_taken(&fixture, "m-1").await;
     let session = session_of(&adapter);
     fixture.control(&session, json!({ "type": "mode", "mode": "bypass" }));
     eventually(|| !adapter.shared.active_turns.lock().unwrap().contains_key("t"), "the turn did not end").await;
@@ -416,6 +433,20 @@ async fn a_send_whose_thread_cannot_be_saved_sends_nothing() {
     let _ = adapter.disconnect().await;
 }
 
+/// A records file this host can't read as a store is never written over by a first send: what it holds couldn't be put
+/// back if the send went no further.
+#[tokio::test]
+async fn a_send_never_writes_over_records_it_cannot_read() {
+    let fixture = Fixture::new();
+    let (adapter, _events) = fixture.adapter();
+    let path = fixture.data().join("devin-threads.json");
+    fs::write(&path, "not a store").unwrap();
+    assert_eq!(adapter.send_message(fixture.sending("m-1", "ask-first", "Hello")).await.unwrap_err(), devin::THREAD_NOT_SAVED);
+    assert!(!fixture.frames().iter().any(method("session/prompt")), "a prompt was sent");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "not a store", "the records file was written over");
+    let _ = adapter.disconnect().await;
+}
+
 /// What Devin says when it turns a request down is never shown; Sotto says what happened in its own words.
 #[tokio::test]
 async fn devins_own_error_text_never_reaches_the_user() {
@@ -447,7 +478,7 @@ async fn a_send_runs_in_the_narrower_of_the_shown_and_saved_settings() {
     let fixture = Fixture::new();
     let (adapter, _events) = fixture.adapter();
     adapter.send_message(fixture.sending("m-1", "bypass", "Hello")).await.unwrap();
-    finish_turn(&fixture, &adapter, "Reply one").await;
+    finish_turn(&fixture, &adapter, "m-1", "Reply one").await;
     adapter.configure_thread("t".into(), None, None, Some("ask-first".into()), None).await.unwrap();
 
     let before = fixture.frames().len();
@@ -608,12 +639,15 @@ async fn nothing_is_written_to_devin_once_it_has_changed_its_own_mode() {
     let fixture = Fixture::new();
     let (adapter, _events) = fixture.adapter();
     adapter.send_message(fixture.sending("m-1", "ask-first", "Hello")).await.unwrap();
-    finish_turn(&fixture, &adapter, "Reply one").await;
+    finish_turn(&fixture, &adapter, "m-1", "Reply one").await;
     let proc = adapter.thread_procs.lock().await.get("t").cloned().unwrap();
     // As the reader marks it, first, on reading Devin's own change.
     proc.devin.as_ref().unwrap().changed_mode.store(true, Ordering::SeqCst);
     let before = fixture.frames().len();
-    assert!(proc.call("_cognition.ai/config/read", json!({}), 30_000).await.is_err(), "Devin answered a frame sent after it changed its mode");
+    // The writer drops the frame and closes Devin's input, so Devin ends and the reader answers the call with the end of its
+    // output; the deadline only bounds a failure.
+    let answered = proc.call("_cognition.ai/config/read", json!({}), 30_000).await;
+    assert_eq!(answered, Err("ACP process exited before answering.".to_string()), "Devin answered, or its input stayed open");
     assert_eq!(first_after(&fixture.frames(), before, method("_cognition.ai/config/read")), None, "the frame reached Devin");
     let _ = adapter.disconnect().await;
 }
@@ -625,7 +659,7 @@ async fn the_reader_marks_a_mode_change_before_it_waits_on_a_prompt_being_queued
     let fixture = Fixture::new();
     let (adapter, _events) = fixture.adapter();
     adapter.send_message(fixture.sending("m-1", "ask-first", "Hello")).await.unwrap();
-    finish_turn(&fixture, &adapter, "Reply one").await;
+    finish_turn(&fixture, &adapter, "m-1", "Reply one").await;
     let state = adapter.thread_procs.lock().await.get("t").and_then(|proc| proc.devin.clone()).unwrap();
     let session = session_of(&adapter);
     // Holds the process as a prompt being queued holds it, and says whether the mark came while it held it.
@@ -658,7 +692,7 @@ async fn a_start_while_a_disconnect_stops_its_processes_keeps_nothing() {
     let (adapter, _events) = fixture.adapter();
     let adapter = Arc::new(adapter);
     adapter.send_message(fixture.sending("m-1", "ask-first", "Hello")).await.unwrap();
-    finish_turn(&fixture, &adapter, "Reply one").await;
+    finish_turn(&fixture, &adapter, "m-1", "Reply one").await;
     let state = adapter.thread_procs.lock().await.get("t").and_then(|proc| proc.devin.clone()).unwrap();
     // Holds the thread's process, so the disconnect waits on it once it has taken it, and meanwhile starts another thread on
     // a runtime of its own.
@@ -687,7 +721,7 @@ async fn a_prompt_that_is_not_sent_leaves_no_turn_working() {
     let fixture = Fixture::new();
     let (adapter, mut events) = fixture.adapter();
     adapter.send_message(fixture.sending("m-1", "ask-first", "Hello")).await.unwrap();
-    finish_turn(&fixture, &adapter, "Reply one").await;
+    finish_turn(&fixture, &adapter, "m-1", "Reply one").await;
     while events.try_recv().is_ok() {}
     let proc = adapter.thread_procs.lock().await.get("t").cloned().unwrap();
     proc.devin.as_ref().unwrap().changed_mode.store(true, Ordering::SeqCst);
@@ -700,11 +734,15 @@ async fn a_prompt_that_is_not_sent_leaves_no_turn_working() {
     let _ = adapter.disconnect().await;
 }
 
-/// Where the record a refused first send saved cannot be put back as it was, the send says so and what to do.
+/// Where the record a refused first send saved cannot be put back as it was, the send says so and what to do, and the next
+/// save of any thread puts it back: a Node record with no session yet is not lost after all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_record_that_cannot_be_put_back_is_said_so() {
+async fn a_record_that_cannot_be_put_back_is_said_so_and_the_next_save_puts_it_back() {
     let fixture = Fixture::new();
     fixture.script(json!({ "holdMode": true }));
+    let node_record = json!({ "projectId": "project-1", "title": "T", "createdAt": "2026-11-30T09:00:00.000Z", "origins": [],
+        "modelId": "fixture-model", "settingsConfirmed": false, "nodeOnly": { "kept": true } });
+    fs::write(fixture.data().join("devin-threads.json"), json!({ "t": node_record }).to_string()).unwrap();
     let (adapter, _events) = fixture.adapter();
     let adapter = Arc::new(adapter);
     let sending = tokio::task::spawn_blocking({
@@ -718,20 +756,27 @@ async fn a_record_that_cannot_be_put_back_is_said_so() {
     let session = frames.iter().find(|frame| mode_set("accept-edits")(frame)).unwrap()["params"]["sessionId"].as_str().unwrap().to_string();
     let state = adapter.thread_procs.lock().await.get("t").and_then(|proc| proc.devin.clone()).unwrap();
     let records = fixture.data().join("devin-threads.json");
+    let aside = fixture.data().join("devin-threads.json.aside");
     {
         // Held as a prompt being queued holds it, here and never across an await: the send saves its record and then waits
-        // to queue its prompt while Devin changes its mode and the record's file becomes one Sotto cannot write.
+        // to queue its prompt while Devin changes its mode and the record's file is set aside for one Sotto cannot write.
         let _queueing = state.running.lock().unwrap();
         fs::write(fixture.data().join("release-mode"), "").unwrap();
-        wait_for(|| fixture.saved().get("t").is_some(), "the send never saved its record");
+        wait_for(|| fixture.saved()["t"].get("devinSessionId").is_some(), "the send never saved its record");
         fixture.control(&session, json!({ "type": "mode", "mode": "bypass" }));
         wait_for(|| state.changed_mode.load(Ordering::SeqCst), "the change was never read");
-        fs::remove_file(&records).unwrap();
+        fs::rename(&records, &aside).unwrap();
         fs::create_dir(&records).unwrap();
     }
     assert_eq!(sending.await.unwrap().unwrap_err(), devin::RECORD_NOT_PUT_BACK);
-    fs::remove_dir(&records).unwrap();
     fs::remove_file(fixture.data().join(format!("control-{session}.json"))).unwrap();
     assert!(!fixture.frames().iter().any(method("session/prompt")), "a prompt was sent");
+    // The file comes back holding the session the send saved, an entry this host can read and no longer holds.
+    fs::remove_dir(&records).unwrap();
+    fs::rename(&aside, &records).unwrap();
+    assert!(fixture.saved()["t"].get("devinSessionId").is_some());
+    adapter.send_message(fixture.sending_for("u", "m-2", "ask-first", "Other")).await.unwrap();
+    assert!(fixture.saved().get("u").is_some(), "the other thread was not saved");
+    assert_eq!(fixture.saved().get("t"), Some(&node_record), "the next save did not put the Node record back");
     let _ = adapter.disconnect().await;
 }
