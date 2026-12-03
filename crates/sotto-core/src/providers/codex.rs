@@ -1192,6 +1192,12 @@ impl CodexAdapter {
     }
 
     /// The model of a thread that names none.
+    /// The default effort of a model in the catalog.
+    fn default_effort(&self, model: &str) -> Option<String> {
+        let model = raw_codex_model(model);
+        self.shared.models.lock().unwrap().iter().find(|known| raw_codex_model(&known.id) == model).and_then(|known| known.default_reasoning_effort.clone())
+    }
+
     fn first_model(&self) -> String {
         self.shared.models.lock().unwrap().first().map_or_else(|| "fixture-model".to_string(), |model| raw_codex_model(&model.id))
     }
@@ -1638,7 +1644,13 @@ impl ProviderAdapter for CodexAdapter {
             let loaded = self.thread_procs.lock().await.get(&thread_id).and_then(|proc| proc.session.lock().unwrap().clone());
             let settings = SessionSettings {
                 model: model_id.as_deref().map(raw_codex_model).or_else(|| record.model_id.clone()).unwrap_or_else(|| self.first_model()),
-                effort: reasoning_effort.clone().or_else(|| record.reasoning_effort.clone()).unwrap_or_else(|| DEFAULT_EFFORT.into()),
+                // A new model with no effort named takes that model's default, as the coordinator then shows it (Node's
+                // `effortAfterChange`).
+                effort: reasoning_effort
+                    .clone()
+                    .or_else(|| model_id.as_deref().and_then(|chosen| self.default_effort(chosen)))
+                    .or_else(|| record.reasoning_effort.clone())
+                    .unwrap_or_else(|| DEFAULT_EFFORT.into()),
                 mode: runtime_mode.or_else(|| record.runtime_mode.clone()).unwrap_or_else(|| DEFAULT_RUNTIME_MODE.into()),
                 // An owlet's, where this host has loaded it; a send that brings others loads the session again in those.
                 instructions: loaded.as_ref().and_then(|loaded| loaded.instructions.clone()),
@@ -3690,7 +3702,8 @@ mod tests {
     }
 
     /// A model or an effort that replaces a change Node left goes at once, and only once Codex confirms the whole of it, model
-    /// and named effort too. A mode chosen again where the thread already runs in it is saved, though nothing is asked.
+    /// and named effort too. A mode chosen again where the thread already runs in it is saved, though nothing is asked, and a
+    /// model chosen with no effort takes its own default.
     #[tokio::test]
     async fn a_change_that_replaces_one_node_left_is_confirmed_before_it_is_saved() {
         let mut fake = OnFake::new(json!({ "reply": "Done" })).await;
@@ -3728,6 +3741,11 @@ mod tests {
         let before = asked(&fake);
         fake.choose("approval-required").await.unwrap();
         assert_eq!((asked(&fake), &fake.saved()["runtimeMode"]), (before, &json!("approval-required")));
+
+        // A model chosen with no effort takes its own default, as the thread then shows it.
+        fake.adapter.shared.records.lock().unwrap().get_mut("t").unwrap().reasoning_effort = Some("high".into());
+        fake.configure(Some("fixture-model"), Some("auto-accept-edits"), None).await.unwrap();
+        assert_eq!(fake.saved()["reasoningEffort"], "low");
         fake.adapter.disconnect().await.unwrap();
     }
 
