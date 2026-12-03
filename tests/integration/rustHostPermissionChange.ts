@@ -9,6 +9,8 @@ import { expect } from 'vitest'
 const APPLIED: Readonly<Record<string, RegExp>> = {
   claude: /"method":"resume".*"--permission-mode","default"/u,
   codex: /"method":"thread\/resume".*"approvalPolicy":"untrusted".*"sandbox":"read-only"/u,
+  // Ask first runs on Devin's Accept edits mode under the profile that allows nothing, as Node runs it.
+  devin: /"method":"session\/set_config_option".*"configId":"mode".*"value":"accept-edits"/u,
   muse: /"method":"session\/setApprovalMode".*"mode":"promptUnmatched"/u,
   opencode: /"method":"session\.update".*"action":"shell","effect":"ask"/u,
 }
@@ -20,6 +22,16 @@ export interface PermissionThread {
   readonly ask: (client: 'desktop' | 'iphone', runtimeMode: string) => Promise<unknown>
   /** Waits until every client shows the thread in this mode. */
   readonly shown: (runtimeMode: string) => Promise<void>
+}
+
+/** Devin's own setting a client picks for each mode a test asks for; the thread then shows the mode its allowance runs in. */
+const DEVIN_SETTINGS: Readonly<Record<string, string>> = { 'full-access': 'bypass', 'approval-required': 'ask-first' }
+
+/** The command a client sends to ask for a mode: Devin's picker offers Devin's own settings, the others offer the modes. */
+export function permissionCommand(provider: string, threadId: string, runtimeMode: string): Record<string, unknown> {
+  return provider === 'devin'
+    ? { type: 'configure-thread', threadId, providerMode: DEVIN_SETTINGS[runtimeMode] }
+    : { type: 'configure-thread', threadId, runtimeMode }
 }
 
 const asked = ({ dataDir }: PermissionThread): Promise<string> => readFile(join(dataDir, 'requests.jsonl'), 'utf8')

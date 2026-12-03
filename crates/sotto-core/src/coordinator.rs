@@ -290,6 +290,32 @@ fn configure_shape(command: &Map<String, Value>) -> Result<(), CoordinatorError>
     Ok(())
 }
 
+/// The runtime mode a provider's own permission setting means, by the allowance the model's `providerModes` entry carries
+/// (Node's `RUNTIME_OF_ALLOWANCE`, which Devin's adapter projects onto its threads), so every surface that reads a thread's
+/// runtime mode still reads the truth.
+fn runtime_of_provider_mode(model: Option<&AgentModel>, provider_mode: &str) -> Option<String> {
+    let modes = model?.provider_modes.as_ref()?;
+    let entry = modes.iter().find(|mode| mode.get("id").and_then(Value::as_str) == Some(provider_mode))?;
+    crate::providers::devin::runtime_of_allowance(entry.get("allows")?.as_str()?).map(ToString::to_string)
+}
+
+/// The runtime mode a new thread shows. A Devin thread shows the one its own setting allows, which is the setting its
+/// sends run in: Ask first where it names none or one Sotto does not offer, which its first send then refuses. So a runtime
+/// mode named beside the setting never shows less than the thread runs in, whether or not Devin's catalog is loaded yet.
+/// Another provider's own setting shows what its catalog entry allows, and a thread without one the mode it was given.
+/// The thread is Devin's by the provider it was made on, which a command that names no model takes from its project.
+fn created_runtime_mode(models: &[AgentModel], provider_id: &str, model_id: &str, provider_mode: Option<&str>, runtime_mode: Option<String>) -> Option<String> {
+    let model = resolve_model(models, model_id);
+    if provider_id == "devin" || model.is_some_and(|model| model.provider_id == "devin") {
+        let mode = crate::providers::devin::mode_of(provider_mode);
+        return crate::providers::devin::runtime_of_allowance(mode.allows.id()).map(ToString::to_string);
+    }
+    provider_mode.and_then(|mode| runtime_of_provider_mode(model, mode)).or(runtime_mode)
+}
+
+/// What a settings change says when the provider took it but the host could not save it.
+const SETTINGS_NOT_SAVED: &str = "Sotto could not save this thread\u{2019}s settings. After the host restarts, the thread may come back with its earlier ones. Check access to Sotto\u{2019}s data folder, then choose the settings you wanted again.";
+
 /// The catalog's model for an ID, as Node's `resolveModel` finds it: the ID itself, or for a Claude long-context
 /// variant (`…[1m]`) the base model it is offered on.
 pub(crate) fn resolve_model<'a>(models: &'a [AgentModel], model_id: &str) -> Option<&'a AgentModel> {
@@ -4696,6 +4722,7 @@ impl CoordinatorActor {
                         tid.clone(),
                         model_id.clone(),
                         runtime_mode.clone(),
+                        provider_mode.clone(),
                         reasoning_effort.clone(),
                     )
                     .await
@@ -5034,6 +5061,7 @@ impl CoordinatorActor {
                     model_id: model_opt,
                     reasoning_effort: thread.reasoning_effort.clone(),
                     runtime_mode: thread.runtime_mode.clone(),
+                    provider_mode: thread.provider_mode.clone(),
                     text: text.clone(),
                     command_id: command_id.clone(),
                     draft_id: draft_id.clone(),
@@ -5345,6 +5373,11 @@ impl CoordinatorActor {
                 // A new model with no effort named takes that model's default, or none (`effortAfterChange`), and a thread
                 // with no session yet goes to the new model's provider.
                 let chosen = model_id.as_deref().and_then(|id| resolve_model(&self.models, id)).map(|m| (m.default_reasoning_effort.clone(), m.provider_id.clone()));
+                // A provider's own setting carries what it allows, and the thread's runtime mode says the same, as Node's
+                // Devin adapter projects it.
+                let current_model = self.threads.iter().find(|t| t.id == thread_id).map(|t| t.model_id.as_str()).unwrap_or_default();
+                let model = resolve_model(&self.models, model_id.as_deref().unwrap_or(current_model));
+                let runtime_mode = provider_mode.as_deref().and_then(|mode| runtime_of_provider_mode(model, mode)).or(runtime_mode);
                 if let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                     let started = session_started(thread);
                     if let Some(m) = model_id {
@@ -5368,7 +5401,11 @@ impl CoordinatorActor {
                         thread.provider_mode = Some(p);
                     }
                     thread.updated_at = now_iso();
-                    self.save_workspace();
+                    // The provider has the change; one the host could not save is not reported saved.
+                    if self.save_workspace_reporting().is_err() {
+                        self.command_refused(SETTINGS_NOT_SAVED.into());
+                        return Ok(self.build_shell(client.may_answer));
+                    }
                 }
                 self.notice = "Thread settings saved.".into();
             }
@@ -6722,6 +6759,9 @@ impl CoordinatorActor {
                 }
             }
         }
+        // A thread made in a provider's own setting shows the runtime mode that setting allows, whatever runtime mode the
+        // command also named, as Node's Devin adapter projects it: a thread never shows narrower than it runs.
+        let runtime_mode = created_runtime_mode(&self.models, &provider_id, &model_id, provider_mode.as_deref(), runtime_mode);
 
         let (worktree, working_directory) = if let Some(move_id) = start_from_move {
             if !crate::branch_moves::is_valid_lowercase_uuid(&move_id) {
@@ -12572,7 +12612,12 @@ impl CoordinatorActor {
     }
 
     fn save_workspace(&self) {
-        let _ = self.save_workspace_file();
+        let _ = self.save_workspace_reporting();
+    }
+
+    /// `save_workspace`, saying whether `workspace.json`, which holds each thread's settings, was written.
+    fn save_workspace_reporting(&self) -> Result<(), String> {
+        let saved = self.save_workspace_file();
 
         // Persist `threads.json` in TypeScript `ThreadRegistry` format (`{ bindings: [{ threadId, provider, sessionId, projectId, createdAt }] }`),
         // preserving all existing bindings (including bindings for other/unloaded providers).
@@ -12597,6 +12642,7 @@ impl CoordinatorActor {
         let _ = write_atomic_json(&self.data_directory.join("threads.json"), &registry);
 
         let _ = self.save_agents_file();
+        saved
     }
 
     fn save_workspace_file(&self) -> Result<(), String> {
@@ -15789,6 +15835,122 @@ mod tests {
         coord.shutdown().await;
     }
 
+    /// A Devin thread shows the runtime mode its own setting allows, whatever else a command names, and its sends carry the
+    /// setting it shows to the adapter, which sets that mode on Devin's session before the prompt (#2973, ADR-0022).
+    #[tokio::test]
+    async fn a_devin_thread_shows_and_sends_the_setting_it_was_given() {
+        use crate::providers::acp::{AcpAdapter, AcpAdapterConfig, AcpFlavor};
+        let dir = tempdir().unwrap();
+        let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/fakeDevinAgent.mjs");
+        let mut config = AcpAdapterConfig::fake(AcpFlavor::Devin, dir.path().to_path_buf(), fake.into());
+        config.request_timeout_ms = 30_000;
+        let devin = Arc::new(AcpAdapter::new(config));
+        let providers: BTreeMap<String, Arc<dyn ProviderAdapter>> = [("devin".to_string(), devin as Arc<dyn ProviderAdapter>)].into();
+        let coord = CoordinatorHandle::spawn(dir.path().to_path_buf(), "00000000-0000-4000-8000-000000000001".into(), true, providers).unwrap();
+        let client = ClientContext { client_id: "c1".into(), user: "Test Desktop".into(), may_answer: true };
+        let run = |command: Value| coord.run_command(client.clone(), command.as_object().unwrap().clone());
+        run(json!({ "type": "connect", "provider": "devin" })).await.unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let shell = run(json!({ "type": "create-project", "provider": "devin", "title": "Repo", "path": project.to_string_lossy(), "useExisting": true })).await.unwrap();
+        let thread_id = "00000000-0000-4000-8000-000000000020";
+        let shown = |shell: &Value| {
+            let thread = shell["host"]["threads"].as_array().unwrap().iter().find(|t| t["id"] == thread_id).cloned().unwrap_or_else(|| panic!("{}", shell["error"]));
+            (thread["providerMode"].clone(), thread["runtimeMode"].clone())
+        };
+        let made = run(json!({ "type": "create-thread", "threadId": thread_id, "projectId": shell["host"]["projects"][0]["id"], "title": "Devin",
+            "modelId": public_provider_entity_id("devin", "model", "fixture-model"), "workingCopy": "shared",
+            "runtimeMode": "approval-required", "providerMode": "bypass" })).await.unwrap();
+        assert_eq!(shown(&made), (json!("bypass"), json!("full-access")), "a thread that runs in Bypass permissions showed less");
+
+        let configure = |mode: &str| run(json!({ "type": "configure-thread", "threadId": thread_id, "providerMode": mode }));
+        let narrowed = configure("plan").await.unwrap();
+        assert_eq!((&narrowed["error"], shown(&narrowed)), (&Value::Null, (json!("plan"), json!("approval-required"))));
+        let widened = configure("bypass").await.unwrap();
+        assert_eq!((&widened["error"], shown(&widened)), (&Value::Null, (json!("bypass"), json!("full-access"))));
+        let sent = run(json!({ "type": "manual-send", "threadId": thread_id, "text": "Hello" })).await.unwrap();
+        assert_eq!(sent["error"], Value::Null);
+        let modes = || {
+            std::fs::read_to_string(dir.path().join("requests.jsonl")).unwrap_or_default().lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|frame| frame["method"] == "session/set_config_option" && frame["params"]["configId"] == "mode")
+                .map(|frame| frame["params"]["value"].clone())
+                .collect::<Vec<_>>()
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while modes().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("no mode was set on Devin's session");
+        assert_eq!(modes(), [json!("bypass")], "the send did not carry the setting the thread shows");
+        coord.shutdown().await;
+    }
+
+    /// A host on the fake Devin, whose data folder is the host's own, not yet connected.
+    fn devin_host(dir: &Path) -> CoordinatorHandle {
+        use crate::providers::acp::{AcpAdapter, AcpAdapterConfig, AcpFlavor};
+        let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/fakeDevinAgent.mjs");
+        let mut config = AcpAdapterConfig::fake(AcpFlavor::Devin, dir.to_path_buf(), fake.into());
+        config.request_timeout_ms = 30_000;
+        let devin = Arc::new(AcpAdapter::new(config));
+        let providers: BTreeMap<String, Arc<dyn ProviderAdapter>> = [("devin".to_string(), devin as Arc<dyn ProviderAdapter>)].into();
+        CoordinatorHandle::spawn(dir.to_path_buf(), "00000000-0000-4000-8000-000000000001".into(), true, providers).unwrap()
+    }
+
+    /// A Devin thread shows the runtime mode of the setting it runs in, before Devin's catalog is loaded too: the setting's
+    /// own where it names one, whatever runtime mode the command also named, and Ask first's where it names none. A thread
+    /// made with no model is Devin's by its project, and shows the same.
+    #[tokio::test]
+    async fn a_devin_thread_shows_the_setting_it_runs_in_before_devin_connects() {
+        let dir = tempdir().unwrap();
+        let coord = devin_host(dir.path());
+        let client = ClientContext { client_id: "c1".into(), user: "Test Desktop".into(), may_answer: true };
+        let run = |command: Value| coord.run_command(client.clone(), command.as_object().unwrap().clone());
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let shell = run(json!({ "type": "create-project", "provider": "devin", "title": "Repo", "path": project.to_string_lossy(), "useExisting": true })).await.unwrap();
+        let project_id = shell["host"]["projects"][0]["id"].clone();
+        assert!(project_id.is_string(), "{}", shell["error"]);
+        let model = public_provider_entity_id("devin", "model", "fixture-model");
+        for (thread_id, given, shown) in [
+            ("00000000-0000-4000-8000-000000000021", json!({ "modelId": model, "runtimeMode": "approval-required", "providerMode": "bypass" }), json!("full-access")),
+            ("00000000-0000-4000-8000-000000000022", json!({ "modelId": model, "runtimeMode": "full-access" }), json!("approval-required")),
+            ("00000000-0000-4000-8000-000000000024", json!({ "runtimeMode": "approval-required", "providerMode": "bypass" }), json!("full-access")),
+            ("00000000-0000-4000-8000-000000000025", json!({ "runtimeMode": "full-access" }), json!("approval-required")),
+        ] {
+            let mut command = json!({ "type": "create-thread", "threadId": thread_id, "projectId": project_id, "title": "Devin", "workingCopy": "shared" });
+            command.as_object_mut().unwrap().extend(given.as_object().unwrap().clone());
+            let made = run(command).await.unwrap();
+            let thread = made["host"]["threads"].as_array().unwrap().iter().find(|t| t["id"] == thread_id).cloned().unwrap_or_else(|| panic!("{}", made["error"]));
+            assert_eq!(thread["runtimeMode"], shown, "{given}");
+        }
+        coord.shutdown().await;
+    }
+
+    /// A settings change the provider took but the host could not save is not reported saved.
+    #[tokio::test]
+    async fn a_settings_change_the_host_cannot_save_is_not_reported_saved() {
+        let dir = tempdir().unwrap();
+        let coord = devin_host(dir.path());
+        let client = ClientContext { client_id: "c1".into(), user: "Test Desktop".into(), may_answer: true };
+        let run = |command: Value| coord.run_command(client.clone(), command.as_object().unwrap().clone());
+        run(json!({ "type": "connect", "provider": "devin" })).await.unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let shell = run(json!({ "type": "create-project", "provider": "devin", "title": "Repo", "path": project.to_string_lossy(), "useExisting": true })).await.unwrap();
+        let thread_id = "00000000-0000-4000-8000-000000000023";
+        run(json!({ "type": "create-thread", "threadId": thread_id, "projectId": shell["host"]["projects"][0]["id"], "title": "Devin",
+            "modelId": public_provider_entity_id("devin", "model", "fixture-model"), "workingCopy": "shared", "providerMode": "bypass" })).await.unwrap();
+        let workspace = dir.path().join("workspace.json");
+        std::fs::remove_file(&workspace).unwrap();
+        std::fs::create_dir(&workspace).unwrap();
+        let changed = run(json!({ "type": "configure-thread", "threadId": thread_id, "providerMode": "plan" })).await.unwrap();
+        assert_eq!(changed["error"], SETTINGS_NOT_SAVED);
+        assert_ne!(changed["notice"], "Thread settings saved.");
+        std::fs::remove_dir(&workspace).unwrap();
+        coord.shutdown().await;
+    }
+
     const CODEX_THREAD: &str = "00000000-0000-4000-8000-000000000010";
 
     /// A host on the fake Codex, whose data folder is the host's own.
@@ -16142,7 +16304,7 @@ mod tests {
                 self.inner.send_message(req).await
             })
         }
-        fn configure_thread(&self, _thread_id: String, _model_id: Option<String>, runtime_mode: Option<String>, reasoning_effort: Option<String>) -> BoxFuture<'_, Result<(), String>> {
+        fn configure_thread(&self, _thread_id: String, _model_id: Option<String>, runtime_mode: Option<String>, _provider_mode: Option<String>, reasoning_effort: Option<String>) -> BoxFuture<'_, Result<(), String>> {
             Box::pin(self.held(format!("set {}", runtime_mode.or(reasoning_effort).unwrap_or_default())))
         }
         fn answer_request(&self, input: AnswerRequestInput) -> BoxFuture<'_, Result<(), String>> { self.inner.answer_request(input) }

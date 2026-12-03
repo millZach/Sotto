@@ -172,7 +172,7 @@ fn cursor_drafts_on_the_model_configured_while_idle() {
     // Thread `t` starts on `gpt-fixture` with no live thread process; switching via `configure_thread` must persist
     // so the next commit draft runs on `claude-fixture` and its least effort (`low`).
     runtime
-        .block_on(adapter.configure_thread("t".into(), Some("claude-fixture".into()), None, Some("max".into())))
+        .block_on(adapter.configure_thread("t".into(), Some("claude-fixture".into()), None, None, Some("max".into())))
         .unwrap();
     commit(&fixture, &drafting(&fixture, &runtime, adapter, false), None);
     assert_eq!(fixture.last_commit(), "Fix the parser");
@@ -205,6 +205,7 @@ fn cursor_send_message_applies_per_model_effort_option_and_rejects_unknown_effor
         model_id: Some("native:cursor:model:gpt-fixture".into()),
         reasoning_effort: Some("high".into()),
         runtime_mode: Some("approval-required".into()),
+        provider_mode: None,
         text: "Hello".into(),
         command_id: "c-1".into(),
         draft_id: "d-1".into(),
@@ -250,6 +251,7 @@ fn cursor_send_message_applies_per_model_effort_option_and_rejects_unknown_effor
             "t-effort".into(),
             Some("native:cursor:model:claude-fixture".into()),
             None,
+            None,
             Some("max".into()),
         ))
         .unwrap();
@@ -268,6 +270,7 @@ fn cursor_send_message_applies_per_model_effort_option_and_rejects_unknown_effor
     let err = runtime.block_on(adapter.configure_thread(
         "t-effort".into(),
         Some("native:cursor:model:claude-fixture".into()),
+        None,
         None,
         Some("ultra".into()),
     ));
@@ -534,7 +537,7 @@ fn antigravity_drafts_on_the_model_configured_while_idle() {
     // Start on a non-Gemini model, then switch to `gemini-4-carbon` while idle before drafting.
     let adapter = antigravity(&fixture, &runtime, "claude-sonnet-5-5", json!({ "text": "Fix the parser" }), Duration::from_secs(60));
     runtime
-        .block_on(adapter.configure_thread("t".into(), Some("gemini-4-carbon".into()), None, Some("high".into())))
+        .block_on(adapter.configure_thread("t".into(), Some("gemini-4-carbon".into()), None, None, Some("high".into())))
         .unwrap();
     commit(&fixture, &drafting(&fixture, &runtime, adapter, false), None);
     assert_eq!(fixture.last_commit(), "Fix the parser");
@@ -729,6 +732,7 @@ fn opencode_drafts_on_a_configured_model_omits_default_variant_and_ignores_marke
         model_id: Some("native:opencode:model:opencode%2Ffixture-model".into()),
         reasoning_effort: Some("high".into()),
         runtime_mode: Some("approval-required".into()),
+        provider_mode: None,
         text: "Hello".into(),
         command_id: "c-1".into(),
         draft_id: "d-1".into(),
@@ -740,6 +744,7 @@ fn opencode_drafts_on_a_configured_model_omits_default_variant_and_ignores_marke
         .block_on(adapter.configure_thread(
             "t-created".into(),
             Some("native:opencode:model:opencode%2Fdefault-only".into()),
+            None,
             None,
             None,
         ))

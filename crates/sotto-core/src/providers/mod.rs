@@ -5,6 +5,7 @@ mod claude_side;
 pub mod claude_history;
 pub mod codex;
 mod codex_side;
+pub(crate) mod devin;
 pub(crate) mod grok_side;
 pub(crate) mod side_process;
 pub mod muse;
@@ -80,16 +81,25 @@ pub(crate) struct StoreKeys {
 
 impl StoreKeys {
     pub(crate) fn of(path: &std::path::Path) -> Self {
+        Self::read(path).unwrap_or_default()
+    }
+
+    /// `of`, for a caller that must not guess a key: an error where `threads.json` is there but can't be read or isn't a
+    /// JSON object, rather than no bindings.
+    pub(crate) fn read(path: &std::path::Path) -> std::io::Result<Self> {
         use serde_json::Value;
         let mut keys = Self::default();
         let Some(provider) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix("-threads.json")) else {
-            return keys;
+            return Ok(keys);
         };
-        let Some(registry) = std::fs::read_to_string(path.with_file_name("threads.json"))
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        else {
-            return keys;
+        let registry = match std::fs::read_to_string(path.with_file_name("threads.json")) {
+            Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+                // Node's registry schema requires a `bindings` array; anything else is a file it can't read either.
+                Ok(registry @ Value::Object(_)) if registry.get("bindings").is_some_and(Value::is_array) => registry,
+                _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "thread bindings are not a list")),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(keys),
+            Err(error) => return Err(error),
         };
         for binding in registry.get("bindings").and_then(Value::as_array).into_iter().flatten() {
             let text = |key: &str| binding.get(key).and_then(Value::as_str);
@@ -102,7 +112,7 @@ impl StoreKeys {
             keys.to_disk.insert(thread_id.to_string(), session_id.to_string());
             keys.to_sotto.insert(session_id.to_string(), thread_id.to_string());
         }
-        keys
+        Ok(keys)
     }
 
     /// The key a thread's record has on disk.
@@ -152,7 +162,8 @@ pub(crate) fn load_thread_records<T>(path: &std::path::Path, parse: impl Fn(&ser
 /// Writes a provider's `*-threads.json` whole: every record this host holds, under its key on disk (`StoreKeys`) and
 /// encoded with every field it read, and every entry on disk it could not read or does not write, as it was, so a Node
 /// record this build does not understand survives a Rust host and a rollback to Node (ADR-0214). A record it can read
-/// and no longer holds is one it removed, and is not written.
+/// and no longer holds is one it removed, and is not written. A file there that can't be read, or isn't a JSON object, is
+/// left as it is and nothing is written.
 pub(crate) fn save_thread_records<T>(
     path: &std::path::Path,
     records: &std::collections::HashMap<String, T>,
@@ -169,17 +180,43 @@ pub(crate) fn write_thread_records<T>(
     parse: impl Fn(&serde_json::Value) -> Option<T>,
     encode: impl Fn(&T) -> serde_json::Value,
 ) -> std::io::Result<()> {
-    let keys = StoreKeys::of(path);
+    write_thread_records_putting_back(path, records, &std::collections::HashMap::new(), parse, encode)
+}
+
+/// `write_thread_records`, also putting back the entries an earlier `put_back_thread_record` could not: each thread in
+/// `put_backs` this write does not hold gets that entry under its key on disk, exactly, or no entry for `None`, whatever
+/// the file holds for it now. A thread this write holds is written from its record instead.
+pub(crate) fn write_thread_records_putting_back<T>(
+    path: &std::path::Path,
+    records: &std::collections::HashMap<String, T>,
+    put_backs: &std::collections::HashMap<String, Option<serde_json::Value>>,
+    parse: impl Fn(&serde_json::Value) -> Option<T>,
+    encode: impl Fn(&T) -> serde_json::Value,
+) -> std::io::Result<()> {
+    // Bindings that can't be read would put a Node thread's record under the wrong key and drop the one under Node's.
+    let keys = StoreKeys::read(path)?;
+    let owed = |sotto_id: &str| !records.contains_key(sotto_id) && put_backs.contains_key(sotto_id);
     let mut out = serde_json::Map::new();
-    if let Ok(raw) = std::fs::read_to_string(path) {
-        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&raw) {
+    // Never written over with only what this host holds: what the file has would be lost.
+    match std::fs::read_to_string(path) {
+        Ok(raw) => {
+            let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "thread records are not an object"));
+            };
             for (disk_key, value) in map {
                 let sotto_id = keys.sotto(&disk_key);
                 let stray = keys.disk(sotto_id) != disk_key;
-                if stray || (!records.contains_key(sotto_id) && parse(&value).is_none()) {
+                if stray || (!records.contains_key(sotto_id) && !owed(sotto_id) && parse(&value).is_none()) {
                     out.insert(disk_key, value);
                 }
             }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    for (sotto_id, entry) in put_backs {
+        if let (true, Some(entry)) = (owed(sotto_id), entry) {
+            out.insert(keys.disk(sotto_id).to_string(), entry.clone());
         }
     }
     for (sotto_id, record) in records {
@@ -188,13 +225,54 @@ pub(crate) fn write_thread_records<T>(
     crate::workspace::write_atomic_json(path, &serde_json::Value::Object(out))
 }
 
+/// One thread's entry in a provider's `*-threads.json` as it is on disk, under its key there (`StoreKeys`), whether or not
+/// this build can read it. None where there is no file or no entry. A file that can't be read, or doesn't read as an
+/// object, is an error rather than an empty store, and so are bindings beside it that can't be read: the caller can't
+/// tell what it would have to put back, so it saves nothing.
+pub(crate) fn thread_record_on_disk(path: &std::path::Path, sotto_id: &str) -> std::io::Result<Option<serde_json::Value>> {
+    let keys = StoreKeys::read(path)?;
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    match serde_json::from_str::<serde_json::Value>(&raw) {
+        Ok(serde_json::Value::Object(mut map)) => Ok(map.remove(keys.disk(sotto_id))),
+        _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "thread records are not an object")),
+    }
+}
+
+/// Puts one thread's entry in a provider's `*-threads.json` back as it was: `entry` under its key on disk, exactly, or no
+/// entry where there was none. Every other entry stays as it is. A missing file with nothing to put back is left alone.
+pub(crate) fn put_back_thread_record(path: &std::path::Path, sotto_id: &str, entry: Option<&serde_json::Value>) -> std::io::Result<()> {
+    use serde_json::Value;
+    let mut map = match std::fs::read_to_string(path) {
+        Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+            Ok(Value::Object(map)) => map,
+            _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "thread records are not an object")),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && entry.is_none() => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+        Err(error) => return Err(error),
+    };
+    let key = StoreKeys::read(path)?.disk(sotto_id).to_string();
+    let changed = match entry {
+        Some(entry) => map.insert(key, entry.clone()).as_ref() != Some(entry),
+        None => map.remove(&key).is_some(),
+    };
+    if !changed {
+        return Ok(());
+    }
+    crate::workspace::write_atomic_json(path, &Value::Object(map))
+}
+
 /// Takes one thread's record out of a provider's `*-threads.json`, as Node's adapters' `forgetThread` delete its alias
 /// (ADR-0140 decision 4): the entry under its key on disk (`StoreKeys`) goes, whether or not this build can read it, and
 /// every other entry stays as it was. A file that is missing or is not an object is left alone.
 pub(crate) fn forget_thread_record(path: &std::path::Path, sotto_id: &str) {
     let Ok(raw) = std::fs::read_to_string(path) else { return };
     let Ok(serde_json::Value::Object(mut map)) = serde_json::from_str::<serde_json::Value>(&raw) else { return };
-    let keys = StoreKeys::of(path);
+    let Ok(keys) = StoreKeys::read(path) else { return };
     if map.remove(keys.disk(sotto_id)).is_some() {
         let _ = crate::workspace::write_atomic_json(path, &serde_json::Value::Object(map));
     }
@@ -226,11 +304,21 @@ pub(crate) fn node_record_fields(
 ) -> serde_json::Map<String, serde_json::Value> {
     use serde_json::Value;
     let keys = StoreKeys::of(path);
-    let mut fields = std::fs::read_to_string(path)
+    let entry = std::fs::read_to_string(path)
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|store| store.get(keys.disk(thread_id)).and_then(Value::as_object).cloned())
-        .unwrap_or_default();
+        .and_then(|mut store| store.get_mut(keys.disk(thread_id)).map(Value::take));
+    node_record_fields_over(entry.as_ref(), seed, defaults)
+}
+
+/// `node_record_fields` over `entry` rather than the thread's entry on disk.
+pub(crate) fn node_record_fields_over(
+    entry: Option<&serde_json::Value>,
+    seed: &crate::provider::ThreadRecordSeed,
+    defaults: &[(&str, serde_json::Value)],
+) -> serde_json::Map<String, serde_json::Value> {
+    use serde_json::Value;
+    let mut fields = entry.and_then(Value::as_object).cloned().unwrap_or_default();
     if fields.get("kind").and_then(Value::as_str) != Some("personal") && !seed.project_id.is_empty() {
         fields.entry("projectId").or_insert_with(|| Value::String(seed.project_id.clone()));
     }
@@ -380,6 +468,7 @@ mod tests {
             model_id: Some("model-1".into()),
             reasoning_effort: None,
             runtime_mode: Some("approval-required".into()),
+            provider_mode: Some("bypass".into()),
             text: "Hello".into(),
             command_id: "c-1".into(),
             draft_id: "d-1".into(),
@@ -437,12 +526,15 @@ mod tests {
             for key in ["projectId", "title", "createdAt", "origins", "modelId", "cwd", flavor.session_id_field()] {
                 assert!(entry.get(key).is_some(), "{} record has no {key}: {entry}", flavor.threads_file());
             }
+            // Devin's record keeps the setting its session is opened in, which Node opens it in after a rollback.
+            let mode = (flavor == AcpFlavor::Devin).then(|| json!("bypass"));
+            assert_eq!(entry.get("providerMode"), mode.as_ref(), "{}", flavor.threads_file());
         }
     }
 
-    /// Only Claude Code, Codex, Muse and OpenCode put a session into a newly chosen permission mode (#2973). The others keep a
-    /// session's for good, and count one their own record names though Sotto never saw it start, as a first send that failed
-    /// leaves. A new thread is offered only on Grok Build, whose first start uses the mode.
+    /// Only Claude Code, Codex, Muse, OpenCode and Devin put a session into a newly chosen permission mode (#2973). The others
+    /// keep a session's for good, and count one their own record names though Sotto never saw it start, as a first send that
+    /// failed leaves. A new thread is offered only on Grok Build, whose first start uses the mode.
     #[test]
     fn each_provider_says_whether_a_session_keeps_its_permission_mode() {
         use crate::provider::{ProviderAdapter, SessionMode::{Follows, Keeps, NoSession}, MODE_IN_A_NEW_THREAD, MODE_ON_NODE};
@@ -453,10 +545,12 @@ mod tests {
         store("codex-threads.json", "codexThreadId");
         store("opencode-threads.json", "sessionId");
         let mut keeping: Vec<Box<dyn ProviderAdapter>> = Vec::new();
-        for flavor in [Grok, Devin, Cursor, Antigravity, Hermes] {
+        for flavor in [Grok, Cursor, Antigravity, Hermes] {
             store(flavor.threads_file(), flavor.session_id_field());
             keeping.push(Box::new(acp::AcpAdapter::new(acp::AcpAdapterConfig::native(flavor, data.clone()))));
         }
+        store(Devin.threads_file(), Devin.session_id_field());
+        let devin = acp::AcpAdapter::new(acp::AcpAdapterConfig::native(Devin, data.clone()));
         for adapter in keeping {
             // A session made in no chosen mode runs in what its adapter asks for then; the rest are never given one.
             let (runs_in, instead) = match adapter.id() {
@@ -480,7 +574,9 @@ mod tests {
         assert_eq!((codex.session_mode("begun", false, None), codex.session_mode("begun", true, Some("full-access"))), (Follows, Follows));
         let opencode = opencode::OpenCodeAdapter::new(opencode::OpenCodeAdapterConfig::native(data.clone()));
         assert_eq!(opencode.session_mode("begun", false, None), Follows);
-        for adapter in [&claude as &dyn ProviderAdapter, &codex, &muse, &opencode] {
+        // A Devin session's next action opens it on the profile and in the mode its thread shows.
+        assert_eq!((devin.session_mode("begun", false, None), devin.session_mode("begun", true, Some("full-access"))), (Follows, Follows));
+        for adapter in [&claude as &dyn ProviderAdapter, &codex, &muse, &opencode, &devin] {
             assert_eq!((adapter.session_mode("new", false, None), adapter.session_mode("new", true, None)), (NoSession, Follows), "{}", adapter.id());
         }
     }
@@ -560,6 +656,42 @@ mod tests {
         let aside: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
         assert_eq!(aside.len(), 1);
         assert!(aside[0].starts_with("claude-threads.json.corrupt-"));
+    }
+
+    /// A store this host can't read is never written over with only what it holds: a save leaves it byte for byte, and one
+    /// that must know is told it was not written. A store that is not there is written fresh.
+    #[test]
+    fn a_store_that_cannot_be_read_is_left_as_it_is_by_a_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("codex-threads.json");
+        let records = std::collections::HashMap::from([("t".to_string(), json!({ "codexThreadId": "native-1", "cwd": "/w" }))]);
+        for unreadable in [&b"\xff\xfe not text"[..], b"{ not json", b"[1, 2]"] {
+            std::fs::write(&path, unreadable).unwrap();
+            save_thread_records(&path, &records, parse_serde_record::<Value>, encode_serde_record);
+            assert_eq!(std::fs::read(&path).unwrap(), unreadable, "a save wrote over a store it could not read");
+            assert!(write_thread_records(&path, &records, parse_serde_record::<Value>, encode_serde_record).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), unreadable, "a save wrote over a store it could not read");
+        }
+        std::fs::remove_file(&path).unwrap();
+        write_thread_records(&path, &records, parse_serde_record::<Value>, encode_serde_record).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&std::fs::read_to_string(&path).unwrap()).unwrap(), json!({ "t": records["t"] }));
+    }
+
+    #[test]
+    fn a_save_leaves_the_store_alone_while_its_bindings_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("codex-threads.json");
+        // A Node record under Node's own key, bound to Sotto thread "t" in threads.json.
+        let store = json!({ "native-1": { "codexThreadId": "native-1", "cwd": "/w" } }).to_string();
+        std::fs::write(&path, &store).unwrap();
+        let records = std::collections::HashMap::from([("u".to_string(), json!({ "codexThreadId": "native-2", "cwd": "/w" }))]);
+        for bindings in ["{ not json", r#"{ "bindings": null }"#, "{}"] {
+            std::fs::write(dir.path().join("threads.json"), bindings).unwrap();
+            assert!(write_thread_records(&path, &records, parse_serde_record::<Value>, encode_serde_record).is_err(), "{bindings}");
+            assert!(put_back_thread_record(&path, "t", None).is_err(), "{bindings}");
+            forget_thread_record(&path, "native-1");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), store, "a save changed a store whose bindings it could not read: {bindings}");
+        }
     }
 
     #[test]

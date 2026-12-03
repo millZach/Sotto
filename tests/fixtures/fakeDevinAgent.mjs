@@ -23,9 +23,11 @@ const olderThan = target => {
 // The user's own skills a session lists, each with the frontmatter its file sets past its name and description: one
 // that only keeps the model from running it, one that lets a tool run unasked while it runs, and one named as Devin's own `share`.
 const LISTED_SKILLS = { 'fixture-skill': 'disable-model-invocation: true\n', 'fixture-granting-skill': 'allowed-tools: Exec\n', share: '' }
-// Every process Sotto starts says what it is, so a test can count the processes a send costs.
+// Every process Sotto starts says what it is and the profile it was given, so a test can count the processes a send costs
+// and see what each one was allowed.
+const configArgument = process.argv.includes('--config') ? process.argv[process.argv.indexOf('--config') + 1] : undefined
 record({ method: 'fixture/spawn', params: { kind: process.argv.includes('--version') ? 'version' : process.argv.includes('plugins') ? 'plugins'
- : process.argv.includes('skills') ? 'skills' : process.argv.includes('mcp') ? 'mcp' : 'acp' } })
+ : process.argv.includes('skills') ? 'skills' : process.argv.includes('mcp') ? 'mcp' : 'acp', config: configArgument } })
 if (process.argv.includes('--version')) { process.stdout.write('devin ' + fakeVersion() + ' (7f4e64980e22)\n'); process.exit(0) }
 // `plugins` in integrations.json installs plugins: each brings one skill, `hooks` gives it a hook as well, and `grants`
 // gives its skill a frontmatter `permissions.allow`, which `skills show` does not print and only the skill's file says.
@@ -204,8 +206,10 @@ createInterface({ input: process.stdin }).on('line', line => {
     // 3000.11.1 and later attach servers passed on session/new and session/load; `noHttpMcp` answers as a client that cannot.
     ...(script.noHttpMcp ? {} : { mcpCapabilities: { http: !olderThan('3000.11.1'), sse: !olderThan('3000.11.1') } }) },
    authMethods: [{ id: 'devin-browser', name: 'Log in with browser' }] })
-  // A Devin that takes this long to answer its first start, as a cold CLI can; later starts answer at once.
-  if (script.delayInitialize) { write('script.json', { ...script, delayInitialize: 0 }); setTimeout(initialized, script.delayInitialize) } else initialized()
+  // A Devin that takes this long to answer its first start, as a cold CLI can; later starts answer at once. `holdInitialize`
+  // holds the first start's answer until the test writes `release-initialize`, so it can act while a start waits.
+  if (script.holdInitialize) { write('script.json', { ...script, holdInitialize: false }); void released('release-initialize').then(initialized) }
+  else if (script.delayInitialize) { write('script.json', { ...script, delayInitialize: 0 }); setTimeout(initialized, script.delayInitialize) } else initialized()
  } else if (frame.method === '_cognition.ai/config/read') {
   const configPath = process.argv[process.argv.indexOf('--config') + 1]
   let config = {}
@@ -259,21 +263,32 @@ createInterface({ input: process.stdin }).on('line', line => {
    if (script.delayLoad) setTimeout(loaded, script.delayLoad); else loaded()
   })()
  } else if (frame.method === 'session/set_config_option') {
-  const session = read(nativePath(p.sessionId), null)
-  const known = p.configId === 'model' ? offeredModels().some(model => model.value === p.value)
-   : p.configId === 'thought_level' ? levelsOf(session?.model).includes(p.value) && !script.refuseThinking
-   : p.configId === 'mode' && MODES.some(mode => mode.value === p.value)
-  if (!session || owner(p.sessionId) !== process.pid || !known) { reject(frame.id); return }
-  // A session switched to another model starts on that model's default level.
-  // `ignoreThinking` in the script answers a level change without making it.
-  if (p.configId === 'mode') session.mode = p.value; else if (p.configId === 'thought_level') { if (!script.ignoreThinking) session.thinking = p.value } else { session.model = p.value; delete session.thinking }
-  write(nativePath(p.sessionId), session)
-  // Native 3000.10.31 announces a mode change before it answers the request that made it.
-  if (p.configId === 'mode') {
-   update(p.sessionId, { sessionUpdate: 'current_mode_update', currentModeId: p.value })
-   update(p.sessionId, { sessionUpdate: 'config_option_update', configOptions: configOptions(session) })
-  }
-  result(frame.id, { configOptions: configOptions(session) })
+  // `holdMode` holds a mode change until the test writes `release-mode`, so it can act while Sotto waits on it.
+  const held = p.configId === 'mode' && script.holdMode === true
+  if (held) write('script.json', { ...script, holdMode: false })
+  void (async () => {
+   if (held) await released('release-mode')
+   const session = read(nativePath(p.sessionId), null)
+   const known = p.configId === 'model' ? offeredModels().some(model => model.value === p.value)
+    : p.configId === 'thought_level' ? levelsOf(session?.model).includes(p.value) && !script.refuseThinking
+    : p.configId === 'mode' && MODES.some(mode => mode.value === p.value)
+   if (!session || owner(p.sessionId) !== process.pid || !known) { reject(frame.id); return }
+   // A session switched to another model starts on that model's default level.
+   // `ignoreThinking` in the script answers a level change without making it, and `ignoreMode` a mode change.
+   if (p.configId === 'mode') { if (!script.ignoreMode) session.mode = p.value } else if (p.configId === 'thought_level') { if (!script.ignoreThinking) session.thinking = p.value } else { session.model = p.value; delete session.thinking }
+   write(nativePath(p.sessionId), session)
+   // `modeBeforeAnswer` has Devin announce another mode once the request reaches it and before it answers, as word of the
+   // mode a session was in can arrive late.
+   if (p.configId === 'mode' && script.modeBeforeAnswer) update(p.sessionId, { sessionUpdate: 'current_mode_update', currentModeId: script.modeBeforeAnswer })
+   // Native 3000.10.31 announces a mode change before it answers the request that made it.
+   if (p.configId === 'mode' && !script.ignoreMode) {
+    update(p.sessionId, { sessionUpdate: 'current_mode_update', currentModeId: p.value })
+    update(p.sessionId, { sessionUpdate: 'config_option_update', configOptions: configOptions(session) })
+   }
+   result(frame.id, { configOptions: configOptions(session) })
+   // `modeAfterAnswer` has Devin announce another mode right after it answers, in the same write.
+   if (p.configId === 'mode' && script.modeAfterAnswer) update(p.sessionId, { sessionUpdate: 'current_mode_update', currentModeId: script.modeAfterAnswer })
+  })()
  } else if (frame.method === 'session/prompt') {
   if (owner(p.sessionId) !== process.pid || active.has(p.sessionId)) { reject(frame.id, -32015); return }
   const id = p._meta?.['cognition.ai/clientMessageId']

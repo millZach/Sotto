@@ -25,6 +25,8 @@ pub struct SendMessageRequest {
     pub model_id: Option<String>,
     pub reasoning_effort: Option<String>,
     pub runtime_mode: Option<String>,
+    /// The provider's own permission setting the thread shows (`providerMode`), where its provider offers them, as Devin does.
+    pub provider_mode: Option<String>,
     pub text: String,
     pub command_id: String,
     pub draft_id: String,
@@ -188,11 +190,14 @@ pub trait ProviderAdapter: Send + Sync {
 
     fn compact(&self, thread_id: String) -> BoxFuture<'_, Result<(), String>>;
 
+    /// Changes a thread's settings. `provider_mode` is one of the provider's own permission settings (`providerModes`), for
+    /// a provider that offers them.
     fn configure_thread(
         &self,
         _thread_id: String,
         _model_id: Option<String>,
         _runtime_mode: Option<String>,
+        _provider_mode: Option<String>,
         _reasoning_effort: Option<String>,
     ) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async { Ok(()) })
