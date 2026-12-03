@@ -440,9 +440,9 @@ mod tests {
         }
     }
 
-    /// Only Claude Code, Codex and Muse put a session into a newly chosen permission mode (#2973). The others keep a session's
-    /// for good, and count one their own record names though Sotto never saw it start, as a first send that failed leaves. A
-    /// new thread is offered only on Grok Build, whose first start uses the mode.
+    /// Only Claude Code, Codex, Muse and OpenCode put a session into a newly chosen permission mode (#2973). The others keep a
+    /// session's for good, and count one their own record names though Sotto never saw it start, as a first send that failed
+    /// leaves. A new thread is offered only on Grok Build, whose first start uses the mode.
     #[test]
     fn each_provider_says_whether_a_session_keeps_its_permission_mode() {
         use crate::provider::{ProviderAdapter, SessionMode::{Follows, Keeps, NoSession}, MODE_IN_A_NEW_THREAD, MODE_ON_NODE};
@@ -452,9 +452,7 @@ mod tests {
         let store = |file: &str, field: &str| std::fs::write(data.join(file), json!({ "begun": { field: "native-1", "cwd": "/w" } }).to_string()).unwrap();
         store("codex-threads.json", "codexThreadId");
         store("opencode-threads.json", "sessionId");
-        let mut keeping: Vec<Box<dyn ProviderAdapter>> = vec![
-            Box::new(opencode::OpenCodeAdapter::new(opencode::OpenCodeAdapterConfig::native(data.clone()))),
-        ];
+        let mut keeping: Vec<Box<dyn ProviderAdapter>> = Vec::new();
         for flavor in [Grok, Devin, Cursor, Antigravity, Hermes] {
             store(flavor.threads_file(), flavor.session_id_field());
             keeping.push(Box::new(acp::AcpAdapter::new(acp::AcpAdapterConfig::native(flavor, data.clone()))));
@@ -480,7 +478,9 @@ mod tests {
         let muse = muse::MuseAdapter::new(muse::MuseAdapterConfig::native(data.clone()));
         let codex = codex::CodexAdapter::new(codex::CodexAdapterConfig::native(data.clone()));
         assert_eq!((codex.session_mode("begun", false, None), codex.session_mode("begun", true, Some("full-access"))), (Follows, Follows));
-        for adapter in [&claude as &dyn ProviderAdapter, &codex, &muse] {
+        let opencode = opencode::OpenCodeAdapter::new(opencode::OpenCodeAdapterConfig::native(data.clone()));
+        assert_eq!(opencode.session_mode("begun", false, None), Follows);
+        for adapter in [&claude as &dyn ProviderAdapter, &codex, &muse, &opencode] {
             assert_eq!((adapter.session_mode("new", false, None), adapter.session_mode("new", true, None)), (NoSession, Follows), "{}", adapter.id());
         }
     }

@@ -10,6 +10,7 @@ const APPLIED: Readonly<Record<string, RegExp>> = {
   claude: /"method":"resume".*"--permission-mode","default"/u,
   codex: /"method":"thread\/resume".*"approvalPolicy":"untrusted".*"sandbox":"read-only"/u,
   muse: /"method":"session\/setApprovalMode".*"mode":"promptUnmatched"/u,
+  opencode: /"method":"session\.update".*"action":"shell","effect":"ask"/u,
 }
 
 export interface PermissionThread {

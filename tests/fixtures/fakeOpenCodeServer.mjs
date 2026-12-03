@@ -11,6 +11,7 @@ import { URL } from 'node:url'
 // process of that version lists, as a newer client's catalog may differ), providers, delay by operation,
 // refuse by operation (the HTTP status the next such request is refused with, once, or `[status, times]` in a row, or
 // `[status, times, after]` once `after` have gone through),
+// holdCreateAnswer (a file in the root: a session made is answered, as it was made, once that file is there),
 // loseAnswer by operation (the next such request is done and its connection then cut, so its answer never arrives),
 // migrationMs, unavailable, printPassword, pageSize, eventStream: 'refuse' to answer the event stream with an error
 // before its first frame, heartbeatMs (how often the event streams carry a heartbeat comment, 15 seconds by default);
@@ -478,7 +479,9 @@ function handle(name, sessionId, itemId, body, query, request, response, send, f
       location: body.location, permissions: body.permissions ?? [], created: now(), messages: [] }
     sessions[session.id] = session; save(); hold(session.id)
     emit('session.created', { sessionID: session.id, location: session.location, title: session.title, permissions: session.permissions, model: session.model })
-    send(200, { data: info(session) }); return
+    const made = { data: info(session) }
+    const answer = file => { if (!file || existsSync(path(file))) send(200, made); else setTimeout(answer, 20, file) }
+    answer(script().holdCreateAnswer); return
   }
   const session = sessionId ? hold(sessionId) : undefined
   if (!session) { fail(404, 'SessionNotFoundError'); return }
