@@ -159,9 +159,6 @@ fn mode_for(shown: Option<&str>) -> &'static str {
     MODES.into_iter().find(|mode| shown == Some(*mode)).unwrap_or("approval-required")
 }
 
-/// How often a change of a provider session's rules is begun again because the session reported other rules meanwhile.
-const RULES_TRIES: usize = 3;
-
 /// Where a thread's record keeps its mode, which Node's record requires.
 const RECORD_MODE: &str = "runtimeMode";
 
@@ -308,12 +305,13 @@ struct KnownRules {
     /// The rule set it holds, as OpenCode answered last; `None` until then, while a change is asked for or unanswered, and
     /// once the session has reported another.
     held: Option<Vec<Rule>>,
-    /// The change OpenCode is being asked for. The session reporting just that is its echo.
+    /// The change OpenCode was last asked for, until the next `set_rules`. The session reporting just that is its echo.
     asked: Option<Vec<Rule>>,
     /// Counts the reports of other rules, so an answer one overtook is not taken for what the session holds.
     reports: u64,
-    /// The changes OpenCode never answered. It may still make any of them, over a later one, until this server ends.
-    unanswered: Vec<Vec<Rule>>,
+    /// The latest change OpenCode never answered. It may still make it, over a later one, until this server ends. Each was
+    /// asked for only where the one before was no wider, so the latest stands for them all.
+    unanswered: Option<Vec<Rule>>,
 }
 
 impl KnownRules {
@@ -333,7 +331,8 @@ enum RulesNotSet {
     /// OpenCode no longer has the provider session.
     Gone,
     Refused,
-    /// OpenCode never answered, so it may have made the change, or still make it, or its answers were each overtaken.
+    /// OpenCode never answered, so it may have made the change, or still make it, or accepted it and then did not say that
+    /// the session holds it.
     Unanswered,
 }
 
@@ -1331,7 +1330,7 @@ impl OpenCodeAdapter {
             if server.handle.closing.load(Ordering::SeqCst) {
                 continue;
             }
-            let settled = server.session_rules.lock().unwrap().unanswered.is_empty();
+            let settled = server.session_rules.lock().unwrap().unanswered.is_none();
             if settled || self.shared.in_turn(thread_id) || self.shared.has_background(thread_id) {
                 return Ok((server, turn));
             }
@@ -1761,8 +1760,6 @@ impl ProviderAdapter for OpenCodeAdapter {
                         fields,
                     );
                     record.extra.insert("sessionConfirmed".into(), Value::Bool(true));
-                    // Kept before the session's own reports are read, which start once it is known as this thread's.
-                    server.session_rules.lock().unwrap().held = created.pointer("/data/permissions").and_then(rule_set);
                     self.shared.records.lock().unwrap().insert(req.thread_id.clone(), record);
                     self.shared
                         .native_to_sotto
@@ -2025,7 +2022,7 @@ impl ProviderAdapter for OpenCodeAdapter {
             let (server, _rules) = self.settled_server(&thread_id, &folder).await?;
             // The coordinator refuses any change under a turn it knows of; a mode is never set under one it does not, nor
             // where OpenCode may still make an unanswered change over it, which background work keeps this server for.
-            let unanswered = !server.session_rules.lock().unwrap().unanswered.is_empty();
+            let unanswered = server.session_rules.lock().unwrap().unanswered.is_some();
             if runtime_mode.is_some() && (unanswered || self.shared.in_turn(&thread_id)) {
                 return Err(THREAD_BUSY.into());
             }
@@ -2248,13 +2245,20 @@ async fn connected_once_settled(
     }
 }
 
-/// The rule set the thread's provider session holds, read from OpenCode: `None` where OpenCode gives none that reads.
-async fn read_rules(server: &ThreadServer, session_id: &str, timeout_ms: u64) -> Result<Option<Vec<Rule>>, RulesNotSet> {
-    match server.handle.http_json("GET", &format!("/api/session/{session_id}"), None, timeout_ms).await {
-        Ok((404, _)) => Err(RulesNotSet::Gone),
-        Ok((status, read)) if (200..300).contains(&status) => Ok(read.pointer("/data/permissions").and_then(rule_set)),
-        _ => Ok(None),
+/// Reads the rule set the thread's provider session holds, unknown where OpenCode gives none that reads. One the session
+/// reported other rules during may be the older news, so it is not kept.
+async fn read_rules(server: &ThreadServer, session_id: &str, timeout_ms: u64) -> Result<(), RulesNotSet> {
+    let reports = server.session_rules.lock().unwrap().reports;
+    let read = match server.handle.http_json("GET", &format!("/api/session/{session_id}"), None, timeout_ms).await {
+        Ok((404, _)) => return Err(RulesNotSet::Gone),
+        Ok((status, read)) if (200..300).contains(&status) => read.pointer("/data/permissions").and_then(rule_set),
+        _ => None,
+    };
+    let mut known = server.session_rules.lock().unwrap();
+    if known.reports == reports {
+        known.held = read;
     }
+    Ok(())
 }
 
 /// Whether a session holding `rules` runs no wider than one holding `wanted`: in the same mode, with no tool allow more.
@@ -2275,64 +2279,55 @@ async fn set_rules(shared: &OpenCodeSharedState, thread_id: &str, server: &Threa
     let Some(session_id) = shared.records.lock().unwrap().get(thread_id).map(|record| record.session_id.clone()) else {
         return Err(RulesNotSet::Gone);
     };
-    // Begun again only where the session reported other rules while OpenCode was asked, so its answer may be the older news.
-    for _ in 0..RULES_TRIES {
-        if server.handle.closing.load(Ordering::SeqCst) {
-            return Err(RulesNotSet::Unanswered);
-        }
-        let (mut held, reports) = {
-            let known = server.session_rules.lock().unwrap();
-            (known.held.clone(), known.reports)
-        };
-        if held.is_none() && mode.is_some() {
-            held = read_rules(server, &session_id, timeout_ms).await?;
-        }
-        let of_mode = match (mode, &held) {
+    if server.handle.closing.load(Ordering::SeqCst) {
+        return Err(RulesNotSet::Unanswered);
+    }
+    server.session_rules.lock().unwrap().asked = None;
+    if mode.is_some() && server.session_rules.lock().unwrap().held.is_none() {
+        read_rules(server, &session_id, timeout_ms).await?;
+    }
+    let (held, wanted, reports) = {
+        let mut known = server.session_rules.lock().unwrap();
+        let of_mode = match (mode, &known.held) {
             (Some(mode), _) => mode_rules(mode),
             (None, Some(held)) => held.iter().filter(|rule| !is_tool_rule(rule)).cloned().collect(),
             (None, None) => return Ok(()),
         };
         let wanted = with_tools(of_mode, &server.tools.lock().unwrap().actions);
-        {
-            let mut known = server.session_rules.lock().unwrap();
-            if known.reports != reports {
-                continue;
-            }
-            if !known.unanswered.iter().all(|late| no_wider(late, &wanted)) {
-                return Err(RulesNotSet::Unanswered);
-            }
-            if held.as_ref() == Some(&wanted) {
-                known.held = held;
-                return Ok(());
-            }
-            known.held = None;
-            known.asked = Some(wanted.clone());
+        if known.unanswered.as_ref().is_some_and(|late| !no_wider(late, &wanted)) {
+            return Err(RulesNotSet::Unanswered);
         }
-        let change = json!({ "permissions": rules_json(&wanted) });
-        let answer = server.handle.http_json("PATCH", &format!("/api/session/{session_id}"), Some(&change), timeout_ms).await;
+        if known.held.as_ref() == Some(&wanted) {
+            return Ok(());
+        }
+        known.asked = Some(wanted.clone());
+        (known.held.take(), wanted, known.reports)
+    };
+    let change = json!({ "permissions": rules_json(&wanted) });
+    let answer = server.handle.http_json("PATCH", &format!("/api/session/{session_id}"), Some(&change), timeout_ms).await;
+    {
         let mut known = server.session_rules.lock().unwrap();
-        known.asked = None;
         let overtaken = known.reports != reports;
-        let why = match answer {
-            Ok((status, _)) if (200..300).contains(&status) => {
-                if overtaken {
-                    continue;
-                }
+        // Only an allow of Sotto's own tools was to be added, so the session is no wider whether or not OpenCode did.
+        let safe = !overtaken && held.is_some_and(|held| no_wider(&held, &wanted));
+        match answer {
+            Ok((200..=299, _)) if overtaken => {}
+            Ok((200..=299, _)) => {
                 known.held = Some(wanted);
                 return Ok(());
             }
             Ok((404, _)) => return Err(RulesNotSet::Gone),
-            Ok(_) => RulesNotSet::Refused,
+            Ok(_) => return if safe { Ok(()) } else { Err(RulesNotSet::Refused) },
             Err(_) => {
-                known.unanswered.push(wanted.clone());
-                RulesNotSet::Unanswered
+                known.unanswered = Some(wanted);
+                return if safe { Ok(()) } else { Err(RulesNotSet::Unanswered) };
             }
-        };
-        // Only an allow of Sotto's own tools was to be added, so the session is no wider whether or not OpenCode did.
-        let safe = !overtaken && held.is_some_and(|held| no_wider(&held, &wanted));
-        return if safe { Ok(()) } else { Err(why) };
+        }
     }
-    Err(RulesNotSet::Unanswered)
+    // Most often the late echo of the change before it overtook this one, which one read tells.
+    let _ = read_rules(server, &session_id, timeout_ms).await;
+    let confirmed = server.session_rules.lock().unwrap().held.as_ref() == Some(&wanted);
+    if confirmed { Ok(()) } else { Err(RulesNotSet::Unanswered) }
 }
 
 /// A send waits a moment for its server's tool servers, never longer: a connect that hangs does not hold the prompt.
@@ -2930,10 +2925,15 @@ mod tests {
         fake.requests().iter().filter(|record| kept(record)).map(|record| record["params"]["permissions"].clone()).collect()
     }
 
-    /// Gives thread a's provider session other rules, as nothing of this adapter's own does.
-    async fn give_rules(adapter: &OpenCodeAdapter, rules: Value) {
+    /// Takes a command as far as it goes now, and says whether it still waits.
+    async fn still_waits<T>(command: &mut BoxFuture<'_, T>) -> bool {
+        std::future::poll_fn(|cx| std::task::Poll::Ready(command.as_mut().poll(cx).is_pending())).await
+    }
+
+    /// Gives a provider session of thread a's other rules, as nothing of this adapter's own does.
+    async fn give_rules(adapter: &OpenCodeAdapter, session: &str, rules: Value) {
         let server = adapter.shared.servers.lock().unwrap()["a"].clone();
-        let path = format!("/api/session/{}", session_of(adapter, "a"));
+        let path = format!("/api/session/{session}");
         let (status, _) = server.handle.http_json("PATCH", &path, Some(&json!({ "permissions": rules })), 3_000).await.unwrap();
         assert_eq!(status, 204);
     }
@@ -2975,7 +2975,7 @@ mod tests {
             adapter.connect(mpsc::unbounded_channel().0).await.unwrap();
             adapter.send_message(send_in("approval-required", "m-1", &fake.folder())).await.unwrap();
             end_turn(&fake, &adapter, "a").await;
-            give_rules(&adapter, other.clone()).await;
+            give_rules(&adapter, &session_of(&adapter, "a"), other.clone()).await;
             reconnect(&adapter).await;
 
             for script in [json!({ "refuse": { "session.update": 400 } }), json!({ "loseAnswer": { "session.update": true } })] {
@@ -3039,7 +3039,7 @@ mod tests {
         fs::write(fake.data.join("script.json"), json!({ "loseAnswer": { "session.update": true } }).to_string()).unwrap();
         assert_eq!(widen().await.unwrap_err(), MODE_UNKNOWN);
         assert_eq!(rules_held(&fake, &adapter), full, "OpenCode made the change");
-        assert_eq!(server.session_rules.lock().unwrap().unanswered.len(), 1);
+        assert!(server.session_rules.lock().unwrap().unanswered.is_some());
         assert_eq!(port_of(&adapter, "a"), None, "nothing can run in it");
         assert_eq!(adapter.shared.records.lock().unwrap()["a"].extra["runtimeMode"], "approval-required");
         adapter.send_message(send_in("approval-required", "m-3", &fake.folder())).await.unwrap();
@@ -3074,11 +3074,32 @@ mod tests {
         adapter.send_message(send_in("approval-required", "m-1", &fake.folder())).await.unwrap();
         let server = adapter.shared.servers.lock().unwrap()["a"].clone();
         let full = json!(rules_of("full-access"));
-        give_rules(&adapter, full.clone()).await;
+        give_rules(&adapter, &session_of(&adapter, "a"), full.clone()).await;
         eventually(|| server.session_rules.lock().unwrap().held.is_none(), "the event put the known rules in doubt").await;
 
         adapter.send_message(send_in("approval-required", "m-2", &fake.folder())).await.unwrap();
         assert_eq!(changes_and_prompts(&fake), [Value::Null, full, json!(rules_of("approval-required")), Value::Null]);
+        adapter.disconnect().await.unwrap();
+    }
+
+    /// Rules changed after OpenCode made a thread's provider session and before its answer was read, whose report names no
+    /// session this adapter knows yet, are put right before the first prompt.
+    #[tokio::test]
+    async fn rules_changed_while_a_session_is_made_are_put_right_before_its_first_prompt() {
+        let fake = Fake::new(json!({ "migrationMs": 1 }));
+        let adapter = OpenCodeAdapter::new(fake.config());
+        adapter.connect(mpsc::unbounded_channel().0).await.unwrap();
+        let server = adapter.thread_server("a", &fake.folder()).await.unwrap();
+        let mut sent = adapter.send_message(send_in("approval-required", "m-1", &fake.folder()));
+        while fake.of("session.create").is_empty() {
+            assert!(still_waits(&mut sent).await);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (_, made) = server.handle.http_json("GET", "/api/session", None, 3_000).await.unwrap();
+        let full = json!(rules_of("full-access"));
+        give_rules(&adapter, made["data"][0]["id"].as_str().unwrap(), full.clone()).await;
+        sent.await.unwrap();
+        assert_eq!(changes_and_prompts(&fake), [full, json!(rules_of("approval-required")), Value::Null]);
         adapter.disconnect().await.unwrap();
     }
 
@@ -3091,7 +3112,7 @@ mod tests {
         adapter.connect(mpsc::unbounded_channel().0).await.unwrap();
         adapter.send_message(send_in("full-access", "m-1", &fake.folder())).await.unwrap();
         let server = adapter.shared.servers.lock().unwrap()["a"].clone();
-        server.session_rules.lock().unwrap().unanswered = vec![mode_rules("full-access")];
+        server.session_rules.lock().unwrap().unanswered = Some(mode_rules("full-access"));
         adapter.send_message(send_in("full-access", "m-2", &fake.folder())).await.unwrap();
         assert_eq!(port_of(&adapter, "a"), Some(server.handle.port), "a steer stays with its turn");
         end_turn(&fake, &adapter, "a").await;
@@ -3120,8 +3141,7 @@ mod tests {
             let server = adapter.shared.servers.lock().unwrap()["a"].clone();
             let turn = server.rules_turn.lock().await;
             let mut narrow = adapter.configure_thread("a".into(), Some("opencode/text-only".into()), Some("approval-required".into()), None);
-            let waits = std::future::poll_fn(|cx| std::task::Poll::Ready(narrow.as_mut().poll(cx).is_pending())).await;
-            assert!(waits, "the change waits for the rules");
+            assert!(still_waits(&mut narrow).await, "the change waits for the rules");
 
             server.tools.lock().unwrap().actions = vec!["sotto_watcher_late".into()];
             fs::write(fake.data.join("script.json"), json!({ "loseAnswer": { "session.update": true } }).to_string()).unwrap();
@@ -3174,20 +3194,29 @@ mod tests {
         asked
     }
 
-    /// An answer that other rules were reported during may be the older news, so the rules are read again, a few times at
-    /// most. The echo of a change of this adapter's own is no such report.
+    /// An answer that other rules were reported during may be the older news. A read is then not counted, and the change goes
+    /// out. A change OpenCode accepted is a success only where one more read says just its rules, as when the report was the
+    /// late echo of the change before. Otherwise OpenCode has not said what the session holds, whatever it would answer next.
     #[tokio::test]
     async fn an_answer_a_report_of_other_rules_overtook_is_not_taken_for_the_rules_held() {
         let actions = vec!["sotto_watcher_tell_watcher".to_string()];
-        let (bare, full) = (mode_rules("approval-required"), mode_rules("full-access"));
-        let ask = super::with_tools(bare.clone(), &actions);
+        let bare = mode_rules("approval-required");
+        let (ask, full) = (super::with_tools(bare.clone(), &actions), super::with_tools(mode_rules("full-access"), &actions));
         let read = |reported: Option<&Vec<Rule>>, rules: &Vec<Rule>| (reported.cloned(), 200, Some(rules.clone()));
-        let change = |reported: &Vec<Rule>, status: u16| (Some(reported.clone()), status, None);
-        for (held, script, asked, ends) in [
-            (None, vec![read(Some(&full), &ask), read(None, &full), change(&ask, 204)], "GET GET PATCH", Ok(())),
-            (Some(&full), vec![change(&full, 204), read(None, &full), change(&ask, 204)], "PATCH GET PATCH", Ok(())),
-            (None, vec![read(Some(&full), &ask); RULES_TRIES], "GET GET GET", Err(RulesNotSet::Unanswered)),
-            (Some(&bare), vec![change(&full, 400)], "PATCH", Err(RulesNotSet::Refused)),
+        let says = |reported: Option<&Vec<Rule>>, status: u16| (reported.cloned(), status, None);
+        let overtaken_then = |next: Scripted| vec![says(Some(&full), 204), next, says(None, 400)];
+        let (narrow, there_and_back) = (&["approval-required"][..], &["full-access", "approval-required"][..]);
+        let (done, refused, unanswered) = (Ok(()), Err(RulesNotSet::Refused), Err(RulesNotSet::Unanswered));
+        for (held, modes, script, asked, ends) in [
+            (None, narrow, vec![read(Some(&full), &ask), says(Some(&ask), 204)], "GET PATCH", vec![done]),
+            (None, narrow, vec![read(Some(&full), &ask), says(None, 400)], "GET PATCH", vec![refused]),
+            (Some(&bare), narrow, vec![says(Some(&full), 400)], "PATCH", vec![refused]),
+            (Some(&ask), there_and_back, vec![says(None, 204), says(Some(&full), 204), read(Some(&ask), &ask)], "PATCH PATCH GET", vec![done, done]),
+            (Some(&ask), there_and_back, vec![says(None, 400), read(Some(&full), &ask), says(Some(&ask), 204)], "PATCH GET PATCH", vec![refused, done]),
+            (Some(&full), narrow, overtaken_then(read(None, &full)), "PATCH GET", vec![unanswered]),
+            (Some(&full), narrow, overtaken_then(read(Some(&full), &ask)), "PATCH GET", vec![unanswered]),
+            (Some(&full), narrow, overtaken_then(says(None, 500)), "PATCH GET", vec![unanswered]),
+            (Some(&full), narrow, overtaken_then(says(None, 404)), "PATCH GET", vec![unanswered]),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let adapter = OpenCodeAdapter::new(OpenCodeAdapterConfig::native(dir.path().to_path_buf()));
@@ -3198,9 +3227,12 @@ mod tests {
             server.tools.lock().unwrap().actions = actions.clone();
             server.session_rules.lock().unwrap().held = held.cloned();
             let methods = answering(listener, &server, script);
-            let set = set_rules(&adapter.shared, "a", &server, Some("approval-required"), 15_000).await;
-            assert_eq!((methods.lock().unwrap().join(" ").as_str(), set), (asked, ends));
-            assert_eq!(server.session_rules.lock().unwrap().held, ends.is_ok().then(|| ask.clone()), "{asked}");
+            let mut set = Vec::new();
+            for mode in modes {
+                set.push(set_rules(&adapter.shared, "a", &server, Some(mode), 15_000).await);
+            }
+            assert_eq!((methods.lock().unwrap().join(" ").as_str(), &set), (asked, &ends));
+            assert_eq!(server.session_rules.lock().unwrap().held.as_ref() == Some(&ask), ends.last() == Some(&done), "{asked}");
         }
     }
 
