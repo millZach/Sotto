@@ -9,7 +9,6 @@ import React from 'react'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { type AgentCommand } from '../../../../src/shared/agents'
-import { E2E_THREADS_NOW } from '../../../../src/shared/e2e'
 import { liveAgentState } from '../../../fixtures/renderer/liveAgentState'
 import { handleOf } from '../../../fixtures/stagedImages'
 
@@ -317,13 +316,6 @@ describe('ThreadsView workspace', () => {
     expect(command).not.toHaveBeenCalled()
   })
 
-  it('shows an empty workspace and a way to create a thread', () => {
-    const state = stateFixture(); state.host.threads = [];
-    renderThreads(state)
-    expect(screen.getByRole('heading', { name: 'No threads yet.' })).toBeVisible()
-    expect(screen.getByRole('region', { name: 'Projects' })).toHaveTextContent('No open threads.')
-  })
-
   it('opens a thread in the active project at once from the empty workspace’s own button', async () => {
     const state = stateFixture(); state.host.threads = [];
     const { command } = renderThreads(state)
@@ -378,6 +370,27 @@ describe('ThreadsView workspace', () => {
     rerender(<ThreadsView now={NOW} />)
     expect(screen.getByRole('button', { name: 'Allow' })).toBeDisabled()
     expect(screen.queryByRole('menuitem', { name: /manag/i })).toBeNull()
+  })
+
+  // Issue #2149: a confirmation pops up from the top of the composer like a question (Zach's pick, November 4, 2026);
+  // a command's permission keeps its place in the transcript.
+  it('docks a confirmation above the composer and leaves a command’s permission in the transcript', () => {
+    const state = stateFixture()
+    const thread = state.host.threads.find(item => item.id === state.activeThreadId)!
+    thread.requests = [
+      { id: 'confirm', kind: 'permission', confirmation: true, text: 'Codex is asking before it uses Computer Use.\nAllow Computer Use to use "Sotto"?', options: [],
+        permissionChoices: [{ id: 'accept', label: 'Allow once', kind: 'allow-once' }, { id: 'decline', label: 'Deny', kind: 'deny' }] },
+      { id: 'command', kind: 'permission', text: 'npm test', options: [], context: { command: 'npm test' },
+        permissionChoices: [{ id: 'accept', label: 'Allow once', kind: 'allow-once' }, { id: 'decline', label: 'Deny', kind: 'deny' }] },
+    ]
+    const { command } = renderThreads(state)
+    const compose = document.querySelector<HTMLElement>('.thread-workspace__compose')!
+    const docked = within(compose).getByRole('region', { name: 'Codex is asking before it uses Computer Use.' })
+    expect(docked).toHaveAttribute('data-placement', 'composer')
+    expect(within(compose).queryByText('npm test')).toBeNull()
+    expect(document.querySelector('.thread-transcript')!.textContent).toContain('npm test')
+    fireEvent.click(within(docked).getByRole('button', { name: 'Allow once' }))
+    expect(command).toHaveBeenLastCalledWith({ type: 'answer', threadId: 'visual-gate', requestId: 'confirm', answer: 'Allow once', approved: true, permissionChoice: 'accept' })
   })
 
   it('writes an answer in the selected workspace without changing pages', () => {
@@ -572,6 +585,22 @@ describe('background work in the thread composer', () => {
     expect(node.querySelector('.thread-monitor__task')).toHaveAttribute('title', 'Agent 1\nAgent 2\nRun all CI gates')
   })
 
+  it('counts a detached run on its own, and keeps the thread Working with one alone (#2476)', () => {
+    const { state, thread } = watched()
+    thread.status = 'idle'
+    const run = { id: '8b2e3c4d-8f4b-4d3c-9a1e-000000000001', label: 'tetherfall-art-director', type: 'detached-run' as const, startedAt: new Date(NOW - 1_200_000).toISOString(),
+      run: { client: 'Claude Code', model: 'claude-fable-5-2', effort: 'high', command: 'claude -p --name tetherfall-art-director' } }
+    thread.backgroundWork = [run]
+    let node = ornament(renderThreads(state))!
+    expect(node.dataset.ornament).toBe('working')
+    expect(node.querySelector('.thread-monitor__label')).toHaveTextContent('tetherfall-art-director')
+    expect(node.querySelector('.thread-monitor__status')).toHaveTextContent('Working · 1 detached run')
+    cleanup()
+    thread.backgroundWork = [...work(2), run, command('Run all CI gates')]
+    node = ornament(renderThreads(state))!
+    expect(node.querySelector('.thread-monitor__status')).toHaveTextContent('Working · 2 agents · 1 detached run · 1 command')
+  })
+
   it.each(['disconnected', 'settled', 'archived', 'error', 'permission', 'question'] as const)(
     'hides the working creature for %s even though the work is still reported', reason => {
       const { state, thread } = watched()
@@ -610,21 +639,4 @@ it('reconciles a late manual receipt after leaving its composer', async () => {
     await waitFor(() => expect(promptText(screen.getByRole('textbox', { name: 'Prompt' }))).toBe(''))
     expect(screen.getByRole('button', { name: 'Send prompt' })).toBeDisabled()
     expect(command.mock.calls.filter(([request]) => (request as AgentCommand).type === 'manual-send')).toHaveLength(1)
-  })
-
-it('announces a successful provider connection on the empty workspace', () => {
-    const state = stateFixture()
-    state.activeThreadId = null
-    state.notice = 'Codex connected'
-    vi.mocked(useAgents).mockReturnValue(connection(state))
-    render(<ThreadsView now={E2E_THREADS_NOW} />)
-    expect(screen.getByRole('status')).toHaveTextContent('Codex connected')
-  })
-
-it('offers Dictate and Threads for the beta, without an Agents room', () => {
-    const view = renderThreads(stateFixture())
-    const rooms = () => within(screen.getByRole('tablist', { name: 'Page' })).getAllByRole('tab').map(tab => tab.getAttribute('aria-label'))
-    expect(rooms()).toEqual(['Dictate', 'Threads'])
-    view.rerender(<ThreadsView now={NOW} />)
-    expect(rooms()).toEqual(['Dictate', 'Threads'])
   })

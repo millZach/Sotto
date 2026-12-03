@@ -8,6 +8,34 @@ final class PhotoTests: XCTestCase {
                     dimensions: ImageDimensions(original: ImageSize(width: 4032, height: 3024), sent: ImageSize(width: 2576, height: 1932)))
     }
 
+    func testAStepCarriesItsPicturesByHandleAndATileAsksForOneByIt() throws {
+        let step = try decode(Activity.self, #"{"id":"claude-tool-shot","sequence":3,"kind":"tool","status":"completed","title":"Screenshot","media":[{"id":"m0","digest":"\#(String(repeating: "a", count: 64))","kind":"image","mimeType":"image/png","sizeBytes":480000,"width":1280,"height":800,"name":"picture-1.png","source":"tool"}]}"#)
+        XCTAssertEqual(step.media?.map(\.id), ["m0"])
+        XCTAssertEqual(step.media?.first?.width, 1280)
+        // A step from a computer that keeps no pictures decodes as before.
+        XCTAssertNil(try decode(Activity.self, #"{"id":"s","sequence":0,"kind":"tool","status":"completed","title":"Read"}"#).media)
+        let request = Photos.threadMedia(threadID: "t", activityID: "claude-tool-shot", mediaID: "m0")
+        XCTAssertEqual(request["op"], .string("thread-media"))
+        XCTAssertEqual(request["request"]?["activityId"], .string("claude-tool-shot"))
+        XCTAssertEqual(request["request"]?["mediaId"], .string("m0"))
+        XCTAssertEqual(request["request"]?["digest"], .null, "A tile names a handle, never the content")
+    }
+    func testATileAsksForAPictureAtItsEdgeAndTheViewerForTheWholeOne() {
+        // A tile, on a computer that lists `thread-media-edge`, names the longest edge it shows (ADR-0170, November 10 amendment).
+        let tile = Photos.threadMedia(threadID: "t", activityID: "claude-tool-shot", mediaID: "m0", edge: 640)
+        XCTAssertEqual(tile["request"], .object(["threadId": .string("t"), "activityId": .string("claude-tool-shot"), "mediaId": .string("m0"), "edge": .number(640)]))
+        let photo = Photos.preview(threadID: "t", messageID: "m", attachmentID: "a", edge: 640)
+        XCTAssertEqual(photo["request"]?["edge"], .number(640))
+        // The viewer, and a computer from before, are asked for the whole picture, with no edge at all.
+        XCTAssertEqual(Photos.threadMedia(threadID: "t", activityID: "claude-tool-shot", mediaID: "m0")["request"]?["edge"], .null)
+        XCTAssertEqual(Photos.preview(threadID: "t", messageID: "m", attachmentID: "a")["request"]?["edge"], .null)
+        // An edge the computer does not take is never sent: the picture comes whole rather than being refused.
+        XCTAssertEqual(Photos.threadMedia(threadID: "t", activityID: "claude-tool-shot", mediaID: "m0", edge: 600)["request"]?["edge"], .null)
+        XCTAssertEqual(Photos.edges, [320, 640, 1280])
+        guard case .array(let accepts)? = Wire.snapshotHello["accepts"] else { return XCTFail("Missing accepts") }
+        XCTAssertTrue(accepts.contains(.string(Photos.edgeFeature)))
+    }
+
     func testAReplyCarriesItsStagedPhotosByHandleAndNeedsNoWords() throws {
         let command = try Commands.prompt(threadID: "t", text: "", draftID: UUID().uuidString, images: [handle("one"), handle("two")])
         guard case .array(let images) = command["attachments"] else { return XCTFail("The reply carries no photos") }
@@ -149,5 +177,12 @@ final class PhotoTests: XCTestCase {
     func testAnImageGoingEitherWayGetsTwoMinutes() {
         XCTAssertEqual(LivenessProgress.requestTimeout(operation: "stage-attachment"), 120)
         XCTAssertEqual(LivenessProgress.requestTimeout(operation: "preview"), 120)
+    }
+    func testActivityMediaDecodesDigestWhenPresentAndDefaultsToNil() throws {
+        let digest = String(repeating: "a", count: 64)
+        let withDigest = try decode(Activity.Media.self, #"{"id":"m0","digest":"\#(digest)","kind":"image","mimeType":"image/png","sizeBytes":100,"name":"Shot","source":"tool"}"#)
+        XCTAssertEqual(withDigest.digest, digest)
+        let withoutDigest = try decode(Activity.Media.self, #"{"id":"m1","kind":"image","mimeType":"image/png","sizeBytes":100,"name":"Legacy","source":"tool"}"#)
+        XCTAssertNil(withoutDigest.digest)
     }
 }

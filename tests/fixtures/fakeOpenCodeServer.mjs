@@ -11,9 +11,10 @@ import { URL } from 'node:url'
 // process of that version lists, as a newer client's catalog may differ), providers, delay by operation,
 // refuse by operation (the HTTP status the next such request is refused with, once, or `[status, times]` in a row, or
 // `[status, times, after]` once `after` have gone through),
+// holdCreateAnswer (a file in the root: a session made is answered, as it was made, once that file is there),
 // loseAnswer by operation (the next such request is done and its connection then cut, so its answer never arrives),
 // migrationMs, unavailable, printPassword, pageSize, eventStream: 'refuse' to answer the event stream with an error
-// before its first frame;
+// before its first frame, heartbeatMs (how often the event streams carry a heartbeat comment, 15 seconds by default);
 // mcp and generate for the runtime MCP routes and the stateless generation route, below (a side call's words go to
 // side-calls.jsonl); integrations, sourceModels, oauth by `<integration>:<method>`, oauthExpiresMs and oauthUrl for the
 // sign-in routes),
@@ -72,7 +73,13 @@ const SOURCE_MODELS = startup.sourceModels ?? {
 }
 // The user's own model servers Sotto declares as provider blocks in OPENCODE_CONFIG_CONTENT (ADR-0124), listed as
 // OpenCode 2.1.4 lists a declared provider's models. A model the script lists itself is not listed twice.
-const declared = (() => { try { return JSON.parse(process.env.OPENCODE_CONFIG_CONTENT ?? '{}').providers ?? {} } catch { return {} } })()
+const declared = (() => {
+  try {
+    const file = process.env.OPENCODE_CONFIG ? JSON.parse(readFileSync(process.env.OPENCODE_CONFIG, 'utf8')).providers ?? {} : {}
+    const inline = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT ?? '{}').providers ?? {}
+    return Object.fromEntries([...new Set([...Object.keys(file), ...Object.keys(inline)])].map(id => [id, { ...file[id], ...inline[id] }]))
+  } catch { return {} }
+})()
 const DECLARED_PROVIDERS = Object.entries(declared).map(([id, block]) => ({ id, name: block.name ?? id, activation: 'enabled', package: block.package }))
 const DECLARED_MODELS = Object.entries(declared).flatMap(([providerID, block]) => Object.entries(block.models ?? {}).map(([id, model]) => ({ id, modelID: id, providerID,
   name: model.name ?? id, capabilities: { tools: true, input: model.capabilities?.input ?? ['text'], output: ['text'] },
@@ -139,9 +146,11 @@ let clock = 0
 const now = () => Date.UTC(2026, 9, 16, 12, 0, 0) + clock++ * 1000
 const id = prefix => `${prefix}_${(now() * 4096).toString(16).padStart(12, '0').slice(-12)}${randomBytes(7).toString('hex')}`
 const clients = new Set()
+/** Set by the `silent` driver action: the server stays up but writes nothing more on its event streams, as a hung one. */
+let silent = false
 function emit(type, eventData) {
   const frame = `data: ${JSON.stringify({ id: id('evt'), created: now(), type, data: eventData })}\n\n`
-  for (const client of clients) client.write(frame)
+  if (!silent) for (const client of clients) client.write(frame)
 }
 const info = session => ({ id: session.id, projectID: 'fixture-project', ...(session.model ? { model: session.model } : {}), cost: 0,
   tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, ...(session.outcome ? { outcome: session.outcome } : {}),
@@ -199,6 +208,46 @@ function tool(session, action) {
   save()
 }
 
+/**
+ * Work OpenCode 2.3.0 leaves in the background, shaped on its live frames (#2635). A subagent's `task` call or a shell
+ * call succeeds at once with `status: running`, naming the child session or the shell; `text` then ends the turn. Its end
+ * is the child's own run ending, or `shell.exited`; OpenCode then puts a `<subagent>` or `<shell>` report in the
+ * session's inbox and runs it, the way it wakes a session.
+ */
+function background(session, action) {
+  const assistantMessageID = id('msg'), callId = `call_${randomUUID()}`, started = now()
+  const child = action.kind === 'subagent' ? id('ses') : undefined, shell = action.kind === 'shell' ? id('sh') : undefined
+  const input = child ? { agent: 'general', description: action.description, prompt: action.description } : { command: action.command, background: true }
+  emit('session.step.started', { sessionID: session.id, agent: 'build', model: session.model, assistantMessageID, started })
+  emit('session.tool.input.started', { sessionID: session.id, assistantMessageID, id: callId, name: child ? 'task' : 'shell' })
+  emit('session.tool.called', { sessionID: session.id, assistantMessageID, id: callId, input, executed: false })
+  if (child) {
+    emit('session.created', { sessionID: child, parentID: session.id, title: action.description, agent: 'general', location: session.location })
+    emit('session.execution.started', { sessionID: child })
+  } else emit('shell.created', { info: { id: shell, status: 'running', command: action.command } })
+  // `endFirst`: a quick shell exits before its call is answered, so its end comes first and nothing is left to end.
+  if (action.endFirst && shell) emit('shell.exited', { id: shell, exit: 0, status: 'exited' })
+  emit('session.tool.success', { sessionID: session.id, assistantMessageID, id: callId, executed: false,
+    content: [{ type: 'text', text: child ? `The subagent is working in the background (sessionID: ${child}).` : `Command moved to the background (shell ID: ${shell}).` }],
+    metadata: child ? { sessionID: child, status: 'running' } : { status: 'running', truncated: false, shellID: shell } })
+  emit('session.step.ended', { sessionID: session.id, assistantMessageID, finish: 'tool-calls', cost: 0, tokens: { input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } }, snapshot: 'fixture-snapshot', files: [] })
+  if (!action.endFirst) { session.backgroundWork = [...session.backgroundWork ?? [], { child, shell, description: action.description ?? action.command }]; save() }
+  if (typeof action.text === 'string') { reply(session, action.text); finish(session, 'succeeded') }
+}
+function backgroundEnd(session, action) {
+  const work = (session.backgroundWork ?? []).shift(); save()
+  if (!work) return
+  if (work.child) emit(`session.execution.${action.outcome ?? 'succeeded'}`, { sessionID: work.child })
+  else emit('shell.exited', { id: work.shell, exit: action.exit ?? 0, status: 'exited' })
+  if (action.report === false) return
+  const source = work.child ? 'subagent' : 'shell', inboxID = id('msg')
+  const text = work.child ? `<subagent sessionID="${work.child}" state="completed" description="${work.description}">\ndone\n</subagent>` : `<shell id="${work.shell}" state="completed">\n(no output)\n</shell>`
+  emit('session.inbox.enqueued', { inboxID, sessionID: session.id, item: { type: 'synthetic', payload: { text, description: work.description, metadata: { source } } } })
+  if (!session.executing) { session.executing = true; delete session.outcome; emit('session.execution.started', { sessionID: session.id }) }
+  emit('session.inbox.delivered', { sessionID: session.id, inboxID })
+  reply(session, action.reply ?? 'It finished.'); finish(session, 'succeeded')
+}
+
 let seen
 function check() {
   const action = read('control.json', undefined)
@@ -220,7 +269,10 @@ function check() {
       error: { type: 'provider.transport', message: action.message ?? 'ECONNREFUSED: Unable to connect. Is the computer able to access the url?' } })
   }
   else if (action.type === 'tool') tool(session, action)
+  else if (action.type === 'background') background(session, action)
+  else if (action.type === 'background-end') backgroundEnd(session, action)
   else if (action.type === 'exit') process.exit(0)
+  else if (action.type === 'silent') silent = true
   else if (action.type === 'malformed') emit('session.text.delta', { sessionID: session.id, assistantMessageID: 7 })
   else if (action.type === 'child') {
     // A tool's process, as a shell call leaves one running under the server. OpenCode is not Node: nothing ends its tools
@@ -427,7 +479,9 @@ function handle(name, sessionId, itemId, body, query, request, response, send, f
       location: body.location, permissions: body.permissions ?? [], created: now(), messages: [] }
     sessions[session.id] = session; save(); hold(session.id)
     emit('session.created', { sessionID: session.id, location: session.location, title: session.title, permissions: session.permissions, model: session.model })
-    send(200, { data: info(session) }); return
+    const made = { data: info(session) }
+    const answer = file => { if (!file || existsSync(path(file))) send(200, made); else setTimeout(answer, 20, file) }
+    answer(script().holdCreateAnswer); return
   }
   const session = sessionId ? hold(sessionId) : undefined
   if (!session) { fail(404, 'SessionNotFoundError'); return }
@@ -531,7 +585,7 @@ function integration(name, integrationID, attemptID, body, query, send) {
   const status = attempt.status ?? (now() >= attempt.time.expires ? 'expired' : 'pending')
   send(200, { location, data: { status, time: attempt.time } })
 }
-const heartbeat = setInterval(() => { for (const client of clients) client.write(': heartbeat\n\n') }, 15_000)
+const heartbeat = setInterval(() => { if (!silent) for (const client of clients) client.write(': heartbeat\n\n') }, startup.heartbeatMs ?? 15_000)
 heartbeat.unref()
 const port = Number(/^--port=(\d+)$/u.exec(args.find(arg => arg.startsWith('--port=')) ?? '')?.[1] ?? 0)
 process.stderr.write('INFO  fixture diagnostics the adapter never reads\n')

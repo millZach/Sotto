@@ -1,19 +1,12 @@
 import type { OpenRouterKeyCheck } from '../../shared/contracts'
 import type { AppSettings } from '../../shared/settings'
+import { networkReason } from './networkReason'
 
 const KEY_URL = 'https://openrouter.ai/api/v1/key'
 
 export interface OpenRouterKeyCheckDependencies {
   readonly getSettings: () => Promise<AppSettings>
   readonly fetchFn?: typeof fetch
-}
-
-function networkReason(error: unknown, signal: AbortSignal): 'timeout' | 'network' {
-  const cause: unknown = signal.aborted ? signal.reason : error
-  // DOMException and AbortSignal reasons may come from a different runtime realm.
-  return typeof cause === 'object' && cause !== null && 'name' in cause && cause.name === 'TimeoutError'
-    ? 'timeout'
-    : 'network'
 }
 
 /**
@@ -23,7 +16,7 @@ function networkReason(error: unknown, signal: AbortSignal): 'timeout' | 'networ
 export async function checkOpenRouterKey(dependencies: OpenRouterKeyCheckDependencies): Promise<OpenRouterKeyCheck> {
   let settings: AppSettings
   try { settings = await dependencies.getSettings() }
-  catch { return { ok: false, reason: 'unconfigured' } }
+  catch { return { ok: false, reason: 'unreadable' } }
   if (!settings.llmApiKey.trim()) return { ok: false, reason: 'unconfigured' }
   const fetchFn = dependencies.fetchFn ?? globalThis.fetch.bind(globalThis)
   const signal = AbortSignal.timeout(5_000)

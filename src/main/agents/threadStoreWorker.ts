@@ -8,7 +8,7 @@ import type { MessagePort } from 'node:worker_threads'
 import { workerData } from 'node:worker_threads'
 import type { AgentActivity } from '../../shared/agentActivity'
 import { immutableActivities, ownBuiltActivity } from './activitySnapshots'
-import { CHECKPOINT, CONTROL, LIFE, READ_PIECE_RECORDS, type StoreWorkerData, type WireActivityEntry, type WireWrite, type WorkerAnswer, type WorkerReadAnswer, type WorkerRequest } from './storeWorkerProtocol'
+import { CHECKPOINT, CONTROL, LIFE, READ_PIECE_RECORDS, type StoreWorkerData, type WireActivityEntry, type WireWrite, type WorkerAnswer, type WorkerPromptsAnswer, type WorkerReadAnswer, type WorkerWindowAnswer, type WorkerWordsAnswer, type WorkerRequest } from './storeWorkerProtocol'
 import { ThreadStore } from './threadStore'
 import { applyWrite, writeThreads, type ActivityListEntry, type ThreadStoreWrite, type ThreadStoreWriteOutcome } from './threadStoreWriter'
 
@@ -32,7 +32,7 @@ process.on('exit', finish)
 let preserved: ReadonlySet<string> = new Set()
 const store = new ThreadStore(data.path, threadId => preserved.has(threadId), null)
 
-/** The list last committed for each thread, as sent: what the next list, sent as what changed, is rebuilt from. */
+/** The list last committed or read back for each thread: what the next list, sent as what changed, is rebuilt from. */
 const lists = new Map<string, { readonly version: number; readonly activities: readonly AgentActivity[] }>()
 
 class StaleList extends Error {
@@ -113,13 +113,15 @@ function apply(write: WireWrite): ThreadStoreWriteOutcome & { memory?: true } {
 const readsLeft = new Map<number, { readonly activities: readonly AgentActivity[]; readonly from: number }>()
 
 /**
- * A stored thread's records read back for a window: the query, the parse and the schema check run here, and main receives
- * the records a piece at a time. The store keeps them, as main's did, so the thread's next save compares with them; a
- * release lets them go.
+ * A stored thread's records read back: the query, the parse and the schema check run here, and main receives the records a
+ * piece at a time. The store keeps them, as main's did, so the thread's next save compares with them; a release lets them
+ * go. They are also the list main's next save of the thread is sent as changes to (#1645): what the store holds is the
+ * list main now holds, record for record.
  */
 function readBack(request: Extract<WorkerRequest, { kind: 'read-activities' }>): WorkerReadAnswer {
   let activities: readonly AgentActivity[]
   try { activities = store.readActivities(request.threadId, { shared: true }) } catch { return { read: request.read } }
+  lists.set(request.threadId, { version: request.version, activities })
   return piece(request.read, activities, 0)
 }
 
@@ -129,6 +131,35 @@ function piece(read: number, activities: readonly AgentActivity[], from: number)
   if (to < activities.length) readsLeft.set(read, { activities, from: to })
   else readsLeft.delete(read)
   return { read, activities: activities.slice(from, to), ...(to < activities.length ? { more: true as const } : {}) }
+}
+
+/**
+ * The message scrubber's read of the prompts above a pane's window, leaving out every wake-up: those main named, and those
+ * this store holds for the thread. One that fails answers with none, and main says so.
+ */
+function promptsRead(request: Extract<WorkerRequest, { kind: 'read-prompts' }>): WorkerPromptsAnswer {
+  try {
+    const skip = new Set([...request.wakeUps, ...store.wakeUps(request.threadId), ...store.hiddenWakeUps(request.threadId)])
+    return { promptsRead: request.read, answer: store.promptsBefore(request.threadId, request.beforeMessageId, skip) }
+  } catch { return { promptsRead: request.read } }
+}
+
+/** Search threads' read of what was said. One that fails answers with none, and main says so. */
+function wordsRead(request: Extract<WorkerRequest, { kind: 'read-words' }>): WorkerWordsAnswer {
+  try { return { wordsRead: request.read, answer: store.threadWords(request.query) } } catch { return { wordsRead: request.read } }
+}
+
+/** A pane's newest message window and store-held annotations, read off main (#2733). One that fails answers with none. */
+function windowRead(request: Extract<WorkerRequest, { kind: 'read-window' }>): WorkerWindowAnswer {
+  try {
+    const window = store.readMessages(request.threadId, { turns: request.turns })
+    const visuals = store.readVisuals(request.threadId)
+    const wakeUps = [...store.wakeUps(request.threadId)]
+    const wakeUpAsks = [...store.wakeUpAsks(request.threadId).entries()]
+    const hiddenWakeUps = [...store.hiddenWakeUps(request.threadId)]
+    const summary = window.earlierAvailable ? store.summaryMessages(request.threadId) : undefined
+    return { windowRead: request.read, answer: { window, visuals, wakeUps, wakeUpAsks, hiddenWakeUps, summary } }
+  } catch { return { windowRead: request.read } }
 }
 
 /** The next piece of a list main is receiving; one the worker does not hold answers as a read it could not make. */
@@ -202,6 +233,9 @@ if (Atomics.compareExchange(control, CONTROL.LIFE, STARTING, OPEN) === STARTING)
     // A read changes nothing and is not a write main may finish itself, so it leaves the write identities alone.
     if (request.kind === 'read-activities') { port.postMessage(readBack(request)); return }
     if (request.kind === 'read-more') { port.postMessage(readMore(request.read)); return }
+    if (request.kind === 'read-prompts') { port.postMessage(promptsRead(request)); return }
+    if (request.kind === 'read-words') { port.postMessage(wordsRead(request)); return }
+    if (request.kind === 'read-window') { port.postMessage(windowRead(request)); return }
     Atomics.store(control, APPLYING, request.id)
     let outcome: ThreadStoreWriteOutcome & { memory?: true }
     try { outcome = apply(request.write) } catch (error) { outcome = { failed: new Set(writeThreads(request.write as ThreadStoreWrite)), error } }

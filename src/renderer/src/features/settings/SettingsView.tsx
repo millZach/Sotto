@@ -1,8 +1,14 @@
+import { modPart } from '../../../../shared/modParts'
 import { HostsSettings } from './HostsSettings'
 import { PhonesSettings } from './PhonesSettings'
+import { TeamLinksOnHosts } from '../../watcher/TeamsPage'
+import { LocalAppsSettings } from './LocalAppsSettings'
+import { PluginsSettings } from './PluginsSettings'
+import { ModelsPage } from '../models3d/ModelsPage'
 import { DictationShortcuts } from './DictationShortcuts'
 import { LinuxDictationShortcuts } from './LinuxDictationShortcuts'
 import { ThreadShortcutsSettings } from './ThreadShortcutsSettings'
+import { PopupShortcutSetting } from './PopupShortcutSetting'
 import { useRevisionDraft } from './useRevisionDraft'
 import { shownWords, type LaterWords } from './laterWords'
 import { SettingsFindField, SettingsFindResults } from './SettingsFind'
@@ -11,10 +17,12 @@ import { describeSetting, findSettingControl, findSettings, isSettingsSection, r
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { msg, t as tNow } from '@lingui/core/macro'
 import { Trans, useLingui } from '@lingui/react/macro'
-import { AudioLines, ChevronRight, ClipboardPaste, Cloud, Command, Download, Eye, FolderGit2, Gauge, GitBranch, Globe, History, Keyboard, MessageSquareText, MessagesSquare, Mic, Palette, Power, RotateCcw, Server, Settings2, ShieldCheck, Shrink, Smartphone, Sparkles, Timer } from 'lucide-react'
+import { AppWindow, Network, Split, AudioLines, Box, ChevronRight, ClipboardPaste, Cloud, Command, Download, Eye, FolderGit2, Gauge, PanelLeft, GitBranch, Globe, History, Keyboard, Landmark, MessageSquareText, MessagesSquare, Mic, Palette, Plug, Power, RotateCcw, Server, Settings2, ShieldCheck, Shrink, Smartphone, Sparkles, Timer , Wand2, CalendarClock } from 'lucide-react'
 
 import {
   TRANSCRIPTION_PRIVACY_NOTICE,
+  CLOUD_TRANSCRIPTION_PRIVACY_NOTICE,
+  type CloudSpeechModelList as CloudSpeechModels,
   UPDATE_CHECK_PRIVACY_NOTICE,
   type DictationShortcutsChange,
   type DictationShortcutsResult,
@@ -39,7 +47,6 @@ import { useHeldProviders, useOwlFeature } from '../../state/owlFeature'
 import { RESTART_STOPPED_FEATURE } from '../../../../shared/limitRestart'
 import { requestUpdateAll } from '../updates/UpdateAllCard'
 import { Button } from '../../components/Button'
-import { OpenSystemSettingsButton } from '../../components/OpenSystemSettingsButton'
 import { Card } from '../../components/Card'
 import { ConfirmationDialog } from '../../components/ConfirmationDialog'
 import { Field } from '../../components/Field'
@@ -47,6 +54,8 @@ import { Select } from '../../components/Select'
 import { SegmentedControl } from '../../components/SegmentedControl'
 import { Toggle } from '../../components/Toggle'
 import { WatcherCompactionSetting } from './WatcherCompactionSetting'
+import { ModsSettings } from './ModsSettings'
+import { ScheduledTasksSettings } from './ScheduledTasksSettings'
 import { SettingsGroup } from './SettingsGroup'
 import { NotificationSettings } from './NotificationSettings'
 import { useDesktopNotifications } from '../../state/desktopNotifications'
@@ -55,33 +64,33 @@ import { type SpeechModelOption, type SpeechModelStatus } from '../../../../shar
 import { platformCopy } from '../../platformCopy'
 import { OpenRouterKeyField } from '../../components/OpenRouterKeyField'
 import { CleanupModelFields } from '../../components/CleanupModelFields'
-import { AgentSetupFields } from '../../agents/AgentAccountSettings'
-import { ProvidersSettings } from '../../agents/ProvidersSettings'
+import { CloudSpeechModelList } from './CloudSpeechModelList'
+import { AgentSetupFields } from './AgentAccountSettings'
+import { ProvidersSettings } from './ProvidersSettings'
 import { useOwnServersBridge } from '../../agents/OwnModelServers'
 import { SidebarFoot, SidebarTop } from '../../agents/SidebarFrame'
 import { useSidebarSize } from '../../agents/sidebarSize'
 import { PageWindowControls } from '../../components/WindowControls'
 import { AppearanceSettings } from './AppearanceSettings'
 import { CloudIphoneSettings } from './CloudIphoneSettings'
+import { RecordingLimitSetting } from './RecordingLimitSetting'
 import { GitSettings } from './GitSettings'
 import { ProjectThreadDefaults } from './ProjectThreadDefaults'
 import { ClearThreadsSettings } from './ClearThreadsSettings'
+import { DynamicThreadsSettings } from './DynamicThreadsSettings'
+import { ModelRouterSettings } from './ModelRouterSettings'
 import { WorkerRolesSettings } from './WorkerRolesSettings'
-import { WorkerMachineSettings } from './WorkerMachineSettings'
+import { CouncilSettings } from './CouncilSettings'
+import { WorkerCapacitySettings, WorkerMachineSettings } from './WorkerMachineSettings'
 import { PerformanceSettings } from '../performance/PerformanceSettings'
 import { WatcherOwl } from '../../watcher/WatcherOwl'
-import { VoiceWave } from '../../components/VoiceWave'
-import {
-  useAudioInputDevices,
-  type MediaDevicesAdapter,
-} from '../../audio/useAudioInputDevices'
-import {
-  MICROPHONE_HEARD_LEVEL,
-  WorkletMicrophoneTest,
-  type MicrophoneTestController,
-  type MicrophoneTestState,
-} from '../onboarding/microphoneTest'
+import type { MediaDevicesAdapter } from '../../audio/useAudioInputDevices'
+import type { MicrophoneTestController } from '../../audio/microphoneTest'
+import { MicrophoneSettings } from './MicrophoneSettings'
 
+
+/** No list without the bridge; the group shows only with it (ADR-0160). */
+const NO_CLOUD_SPEECH_MODELS = (): Promise<CloudSpeechModels> => Promise.resolve({ ok: false, reason: 'http' })
 export interface SettingsViewProps {
   readonly openRouterKeyMigrationFailed?: boolean
   readonly settings: AppSettings
@@ -104,6 +113,8 @@ export interface SettingsViewProps {
   readonly onCheckOpenRouterKey: () => Promise<OpenRouterKeyCheck>
   /** Owl `cleanup-model`: OpenRouter's text models for the cleanup model picker. */
   readonly onListOpenRouterModels: () => Promise<OpenRouterModelList>
+  /** OpenRouter's speech models, best first, for Transcribe with OpenRouter (Owl, ADR-0160). */
+  readonly onListCloudSpeechModels?: () => Promise<CloudSpeechModels>
   /** Where the speech model stands (ADR-0071); null until main answers. */
   readonly speechModel: SpeechModelStatus | null
   /** Starts the speech model download, or retries one that failed. */
@@ -131,10 +142,20 @@ const PAGE_ICONS: Record<SettingsPageId, RailIcon> = {
   'settings-git': GitBranch,
   // Watcher, an Owl feature: shown only while the Owl list turns it on. Worker roles (#1041) inside it follow their own.
   'settings-watcher': WatcherNavIcon,
+  // The Council (ADR-0177), an Owl feature: shown only while the Owl list turns `council` on.
+  'settings-council': Landmark,
+  // Scheduled tasks (ADR-0218), an Owl feature: shown only while the Owl list turns `scheduled-tasks` on.
+  'settings-scheduled-tasks': CalendarClock,
   'settings-providers': Command,
+  // Plugins (ADR-0205), an Owl feature: shown only while the Owl list turns `plugins` on.
+  'settings-plugins': Plug,
+  // 3D models (ADR-0141), with Plugins.
+  'settings-models': Box,
   'settings-hosts': Server,
   'settings-cloud-iphone': Cloud,
   'settings-appearance': Palette,
+  // Mods (ADR-0217), an Owl feature: shown only while the Owl list turns `mods` on.
+  'settings-mods': Wand2,
   'settings-privacy': Settings2,
   // Main's watch on itself (#1233), an Owl feature: shown only while the Owl list turns `main-freeze` on.
   'settings-performance': Gauge,
@@ -213,8 +234,8 @@ export function SettingsView({
   platform,
   statusText,
   updateStatus,
-  mediaDevices = typeof navigator === 'undefined' ? undefined : navigator.mediaDevices,
-  createMicrophoneTest = () => new WorkletMicrophoneTest(),
+  mediaDevices,
+  createMicrophoneTest,
   onUpdateSettings,
   onNotice,
   onReplaceHotkey,
@@ -224,6 +245,7 @@ export function SettingsView({
   onClearHistory,
   onCheckOpenRouterKey,
   onListOpenRouterModels,
+  onListCloudSpeechModels,
   speechModel,
   onDownloadSpeechModel,
   speechModels = null,
@@ -242,18 +264,6 @@ export function SettingsView({
     void window.sotto?.getStartup?.().then(state => { if (active) setLinuxStartupSupported(state.supported === true) }).catch(() => undefined)
     return () => { active = false }
   }, [platform])
-  const [microphoneId, setMicrophoneId] = useState(settings.microphoneId)
-  const [savedMicrophoneId, setSavedMicrophoneId] = useState(settings.microphoneId)
-  if (settings.microphoneId !== savedMicrophoneId) {
-    setSavedMicrophoneId(settings.microphoneId)
-    setMicrophoneId(settings.microphoneId)
-  }
-  const [microphoneState, setMicrophoneState] = useState<MicrophoneTestState | 'closed'>('idle')
-  const [microphoneLevel, setMicrophoneLevel] = useState(0)
-  const microphonePeakRef = useRef(0)
-  const microphoneTestRef = useRef<MicrophoneTestController | null>(null)
-  const microphoneTestGeneration = useRef(0)
-  const { devices: microphones, state: deviceState } = useAudioInputDevices(mediaDevices, microphoneState)
   const [pasteDelayError, setPasteDelayError] = useState<LaterWords | undefined>()
   const [successDurationError, setSuccessDurationError] = useState<LaterWords | undefined>()
   const [typingSpeedError, setTypingSpeedError] = useState<LaterWords | undefined>()
@@ -274,7 +284,6 @@ export function SettingsView({
   const [resetOpen, setResetOpen] = useState(false)
   const [clearOpen, setClearOpen] = useState(false)
   const saveSequenceRef = useRef(0)
-  const microphoneSaveRef = useRef(0)
   const motionSequenceRef = useRef(0)
   const settingsRef = useRef(settings)
   const headingRef = useRef<HTMLHeadingElement>(null)
@@ -289,81 +298,6 @@ export function SettingsView({
       : { text: msg`That setting could not be saved. Your previous setting is still active.`, error: true })
     return saved
   }, [onUpdateSettings])
-
-  // A result belongs to one input. A changed selection also invalidates pending permission.
-  useEffect(() => {
-    setMicrophoneState('idle')
-    microphonePeakRef.current = 0
-    setMicrophoneLevel(0)
-    return () => {
-      ++microphoneTestGeneration.current
-      const controller = microphoneTestRef.current
-      microphoneTestRef.current = null
-      if (controller !== null) void Promise.resolve(controller.stop()).catch(() => undefined)
-    }
-  }, [settings.microphoneId])
-
-  const stopMicrophoneTest = useCallback((): void => {
-    ++microphoneTestGeneration.current
-    const controller = microphoneTestRef.current
-    microphoneTestRef.current = null
-    if (controller !== null) void Promise.resolve(controller.stop()).catch(() => undefined)
-    setMicrophoneLevel(0)
-    setMicrophoneState(state => state === 'ready' ? 'closed' : state === 'requesting' ? 'idle' : state)
-  }, [])
-
-  useEffect(() => {
-    const onVisibilityChange = (): void => { if (document.hidden) stopMicrophoneTest() }
-    document.addEventListener('visibilitychange', onVisibilityChange)
-    const unsubscribe = window.sotto?.onWindowHidden?.(stopMicrophoneTest)
-    return () => {
-      document.removeEventListener('visibilitychange', onVisibilityChange)
-      unsubscribe?.()
-    }
-  }, [stopMicrophoneTest])
-
-  /**
-   * The same level test onboarding runs. A microphone that reports ready is
-   * proof one is set up, so it retires a skip made during setup; any other
-   * outcome leaves the skip alone and says what went wrong.
-   */
-  const runMicrophoneTest = async (): Promise<void> => {
-    const generation = ++microphoneTestGeneration.current
-    const previous = microphoneTestRef.current
-    microphoneTestRef.current = null
-    setMicrophoneLevel(0)
-    microphonePeakRef.current = 0
-    setMicrophoneState('requesting')
-    if (previous !== null) await Promise.resolve(previous.stop()).catch(() => undefined)
-    if (generation !== microphoneTestGeneration.current || document.hidden) return
-    let controller: MicrophoneTestController
-    try { controller = createMicrophoneTest() } catch {
-      setMicrophoneState('error')
-      return
-    }
-    microphoneTestRef.current = controller
-    const selectedDeviceId = microphoneId ?? undefined
-    const outcome = await controller.start((level) => {
-      if (microphoneTestRef.current !== controller) return
-      const safeLevel = Number.isFinite(level) ? Math.min(1, Math.max(0, level)) : 0
-      microphonePeakRef.current = Math.max(microphonePeakRef.current, safeLevel)
-      setMicrophoneLevel(safeLevel)
-    }, selectedDeviceId, () => {
-      if (microphoneTestRef.current !== controller) return
-      microphoneTestRef.current = null
-      setMicrophoneLevel(0)
-      setMicrophoneState('missing')
-    }).catch(() => 'error' as const)
-    if (microphoneTestRef.current !== controller) return
-    setMicrophoneState(outcome)
-    if (outcome !== 'ready') {
-      microphoneTestRef.current = null
-      setMicrophoneLevel(0)
-      await Promise.resolve(controller.stop()).catch(() => undefined)
-      return
-    }
-    if (settingsRef.current.microphoneSkipped) await onUpdateSettings({ microphoneSkipped: false }).catch(() => false)
-  }
 
   const dictionarySaveSequenceRef = useRef(0)
   const mountedRef = useRef(true)
@@ -417,7 +351,7 @@ export function SettingsView({
     draft.settle(submission, saved, true)
   }
   const savePasteDelay = (): Promise<void> => saveBoundedNumber(pasteDelayDraft, 'pasteDelayMs', 50, 1_000, setPasteDelayError, msg`Paste delay saved.`)
-  const saveSuccessDuration = (): Promise<void> => saveBoundedNumber(successDurationDraft, 'successDisplayMs', 500, 5_000, setSuccessDurationError, msg`Success duration saved.`)
+  const saveSuccessDuration = (): Promise<void> => saveBoundedNumber(successDurationDraft, 'successDisplayMs', 500, 5_000, setSuccessDurationError, msg`Copied message duration saved.`)
   const saveTypingSpeed = (): Promise<void> => saveBoundedNumber(typingSpeedDraft, 'typingSpeedWpm', TYPING_SPEED_MIN_WPM, TYPING_SPEED_MAX_WPM, setTypingSpeedError, msg`Typing speed saved.`)
 
   // One busy flag for all three: they are the same button row, and only one of
@@ -442,20 +376,38 @@ export function SettingsView({
   const [reveal, setReveal] = useState<{ readonly group: string | null; readonly settings: readonly string[]; readonly key: number } | null>(null)
   // Settings, under Watcher, exists only while the Owl list turns Watcher on; its worker roles, only while they are on too.
   const watcherOn = useOwlFeature('watcher'), workerRolesOn = useOwlFeature('worker-roles'), crossMachineOn = useOwlFeature('cross-machine-work')
+  const workerSwarmsOn = useOwlFeature('worker-swarms')
+  const workerSwarms = watcherOn && workerSwarmsOn
   const workerRoles = watcherOn && workerRolesOn
   // Where new workers start (#1032), part of the Owl feature Work across machines, inside Watcher's page.
   const workerMachine = watcherOn && crossMachineOn
   const performanceOn = useOwlFeature('main-freeze')
+  const councilOn = useOwlFeature('council')
+  const inlineMediaOn = useOwlFeature('inline-media')
+  const popupOn = useOwlFeature('popup') && window.sotto?.popup !== undefined
+  const localAppsOn = useOwlFeature('local-apps')
+  const pluginsOn = useOwlFeature('plugins')
+  const modsOn = useOwlFeature('mods') && window.sotto?.mods !== undefined
+  const scheduledTasksOn = useOwlFeature('scheduled-tasks') && window.sotto?.scheduledTasks !== undefined
   // Owl `dictation-off`: with dictation off, only the switch stays in Dictation, and its sections leave the rail.
   const dictationSwitch = useOwlFeature('dictation-off')
   const dictation = dictationOn(settings, dictationSwitch)
-  const sections = SETTINGS_PAGES.filter(section => (section.id !== 'settings-watcher' || watcherOn) && (section.id !== 'settings-performance' || performanceOn)
+  const sections = SETTINGS_PAGES.filter(section => (section.id !== 'settings-watcher' || watcherOn) && (section.id !== 'settings-performance' || performanceOn) && (section.id !== 'settings-council' || councilOn) && (section.id !== 'settings-plugins' || pluginsOn) && (section.id !== 'settings-models' || pluginsOn) && (section.id !== 'settings-mods' || modsOn) && (section.id !== 'settings-scheduled-tasks' || scheduledTasksOn)
     && (dictation || !DICTATION_ONLY_PAGES.has(section.id)))
   const museHeld = useHeldProviders().has('muse')
   const menuBarOwlOn = useOwlFeature('menu-bar-owl')
   const nightFallsOn = useOwlFeature('night-falls') && watcherOn
   const creatureToggle = useOwlFeature('creature-toggle')
+  const clickEffect = useOwlFeature('click-effect')
+  const usageOn = useOwlFeature('usage')
   const cleanupModelOn = useOwlFeature('cleanup-model')
+  // Transcribe with OpenRouter (ADR-0160): the switch while its Owl feature is on, and the list and key once it is on.
+  const cloudDictationOn = useOwlFeature('cloud-dictation')
+  const cloudTranscription = cloudDictationOn && settings.cloudTranscription
+  // Asked for once no key is saved, the key field stays through this visit, so a key just saved can still be verified.
+  const [cloudKeyAsked, setCloudKeyAsked] = useState(false)
+  const cloudKeyMissing = settings.llmApiKey.trim() === ''
+  useEffect(() => { if (cloudTranscription && cloudKeyMissing) setCloudKeyAsked(true) }, [cloudTranscription, cloudKeyMissing])
   const clearThreadsOn = useOwlFeature('clear-threads')
   const ownServersBridge = useOwnServersBridge()
   const ownServersOn = ownServersBridge !== undefined
@@ -464,7 +416,9 @@ export function SettingsView({
   const ownCleanup = ownServerCleanupOn && ownServersBridge ? window.sotto?.ownServerCleanup : undefined
   const keepMainCurrent = useOwlFeature('keep-main-current')
   const notificationsShown = useDesktopNotifications() !== undefined
-  const gates: Record<SettingGate, boolean> = { dictation, 'dictation-off': dictationSwitch, watcher: watcherOn, 'worker-roles': workerRoles, 'cross-machine-work': workerMachine, 'main-freeze': performanceOn, 'resume-after-restart': resumeAfterRestart && !restartStopped, 'restart-stopped-threads': restartStopped, babysitting: !restartStopped, 'next-prompt': nextPromptOn, muse: !museHeld, 'menu-bar-owl': menuBarOwlOn, 'night-falls': nightFallsOn, notifications: notificationsShown, 'creature-toggle': creatureToggle, 'cleanup-model': dictation && cleanupModelOn, 'own-model-servers': ownServersOn, 'keep-main-current': keepMainCurrent, 'clear-threads': clearThreadsOn }
+  const dynamicThreadsOn = useOwlFeature('dynamic-threads')
+  const modelRouterOn = useOwlFeature('model-router')
+  const gates: Record<SettingGate, boolean> = { 'dynamic-threads': dynamicThreadsOn, 'model-router': modelRouterOn, 'inline-media': inlineMediaOn, dictation, 'dictation-off': dictationSwitch, watcher: watcherOn, 'worker-roles': workerRoles, 'worker-swarms': workerSwarms, 'cross-machine-work': workerMachine, 'main-freeze': performanceOn, 'resume-after-restart': resumeAfterRestart && !restartStopped, 'restart-stopped-threads': restartStopped, babysitting: !restartStopped, 'next-prompt': nextPromptOn, muse: !museHeld, 'menu-bar-owl': menuBarOwlOn, 'night-falls': nightFallsOn, notifications: notificationsShown, 'creature-toggle': creatureToggle, 'cleanup-model': dictation && cleanupModelOn, 'cloud-dictation': dictation && cloudDictationOn, 'own-model-servers': ownServersOn, plugins: pluginsOn, 'keep-main-current': keepMainCurrent, 'clear-threads': clearThreadsOn, 'click-effect': clickEffect, usage: usageOn, council: councilOn, popup: popupOn, 'popup-shortcut': popupOn && settings.popupEnabled, 'local-apps': localAppsOn, mods: modsOn, 'scheduled-tasks': scheduledTasksOn }
   // Find a setting reaches only what the page shows now. While it holds text it reads the mounted pages: a setting
   // whose page is not showing it (Providers with the local host off, say) is left out, and what the page says about
   // each one is matched as well as its name.
@@ -477,7 +431,6 @@ export function SettingsView({
     return [{ ...entry, words: `${entry.words ?? ''} ${describeSetting(control)}` }]
   })
   if (!sections.some(section => section.id === activeSection)) setActiveSection('settings-capture')
-  useEffect(() => { if (!dictation) stopMicrophoneTest() }, [dictation, stopMicrophoneTest])
   // Panels stay mounted so account, key and theme drafts survive category changes.
   // Each visit starts at the heading; the sidebar keeps its own scroll position.
   useLayoutEffect(() => {
@@ -496,7 +449,6 @@ export function SettingsView({
     if (control) revealSetting(control)
     else if (group) group.scrollIntoView?.({ block: 'start' })
   }, [reveal, activeSection])
-  const microphoneKnown = settings.microphoneId === null || microphones.some(({ deviceId }) => deviceId === settings.microphoneId)
 
   const saveMotion = async (reducedMotion: ReducedMotion): Promise<void> => {
     const sequence = ++motionSequenceRef.current
@@ -507,16 +459,11 @@ export function SettingsView({
     }
   }
 
-  const selectSection = (id: SettingsPageId): void => {
-    if (id !== 'settings-capture') stopMicrophoneTest()
-    setActiveSection(id)
-  }
-
   /** Opens the page a section or setting is on, and brings the group or setting into view. */
   const openAt = (section: SettingsSectionId, settings: readonly string[] = []): void => {
     const home = settingsSectionHome(section)
     const page = sections.some(item => item.id === home.page) ? home.page : 'settings-capture'
-    selectSection(page)
+    setActiveSection(page)
     setReveal(previous => ({ group: page === home.page ? home.group : null, settings, key: (previous?.key ?? 0) + 1 }))
   }
   const openRequest = useRef<number | null>(null)
@@ -540,10 +487,11 @@ export function SettingsView({
   })
 
   return (
-    <div className="management-view settings-view">
+    <div className="management-view settings-view" data-part={modPart('settings')}>
       <SettingsLayout>
         {/* The rail wears the Threads sidebar's frame: its top row above the sections, its foot below them. */}
-        <aside className={platform === 'darwin' ? 'settings-sidebar thread-nav thread-nav--mac' : 'settings-sidebar thread-nav'}>
+        {/* Settings' two regions for F6 (ADR-0164): its column, entered at the open page's tab, and the page itself. */}
+        <aside className={platform === 'darwin' ? 'settings-sidebar thread-nav thread-nav--mac' : 'settings-sidebar thread-nav'} data-region="sidebar" data-part={modPart('sidebar')}>
           <SidebarTop platform={platform} />
           <div className="settings-sidebar__body">
           <h1 ref={headingRef} tabIndex={-1}><Trans comment="The Settings page's heading, at the top of its rail.">Settings</Trans></h1>
@@ -552,7 +500,7 @@ export function SettingsView({
             onEnterResults={() => findListRef.current?.querySelector('button')?.focus()} />
           {findQuery.trim() ? <SettingsFindResults query={findQuery} index={findIndex} pageOf={pageLabel} onOpen={openFound} listRef={findListRef}
             onLeave={clear => { if (clear) setFindQuery(''); findInputRef.current?.focus() }} /> : null}
-          <nav className="settings-subnav" aria-label={t`Settings sections`} role="tablist" aria-orientation="vertical" hidden={findQuery.trim() !== ''}>
+          <nav className="settings-subnav" aria-label={t`Settings sections`} role="tablist" aria-orientation="vertical" hidden={findQuery.trim() !== ''} data-region-entry="1">
             {sections.map((section, index) => {
               const Icon = PAGE_ICONS[section.id]
               return <button
@@ -566,7 +514,7 @@ export function SettingsView({
                 // A divider opens each run of pages after the first.
                 {...(index > 0 && sections[index - 1]!.run !== section.run ? { 'data-run-start': '' } : {})}
                 tabIndex={activeSection === section.id ? 0 : -1}
-                onClick={() => selectSection(section.id)}
+                onClick={() => setActiveSection(section.id)}
                 onKeyDown={(event) => {
                   let next: number
                   if (event.key === 'ArrowDown') next = (index + 1) % sections.length
@@ -576,7 +524,7 @@ export function SettingsView({
                   else return
                   event.preventDefault()
                   const category = sections[next]!
-                  selectSection(category.id)
+                  setActiveSection(category.id)
                   document.getElementById(`tab-${category.id}`)?.focus()
                 }}
               ><Icon size={17} strokeWidth={1.7} aria-hidden="true" /><span>{section.label}</span>{activeSection === section.id ? <ChevronRight size={15} aria-hidden="true" /> : null}</button>
@@ -585,7 +533,7 @@ export function SettingsView({
           </div>
           <SidebarFoot />
         </aside>
-        <div className="settings-detail">
+        <div className="settings-detail" data-region="room">
           {notice === null ? null : <div className="settings-feedback"><p className="settings-notice tt-paragraph" role={notice.error ? 'alert' : 'status'}>{shownWords(notice.text)}</p></div>}
           <div className="settings-scroll" ref={scrollRef}>
             <div className="settings-form">
@@ -594,49 +542,8 @@ export function SettingsView({
                 <SettingsGroup title={t`Microphone`} icon={Mic}>
                   {dictationSwitch ? <Toggle setting="dictation-enabled" label={t`Dictate with Sotto`} checked={settings.dictationEnabled} onCheckedChange={(checked) => void save({ dictationEnabled: checked })} description={t`Turn off if you use another dictation app. Sotto stops listening for the hotkey and unloads the speech model.`} /> : null}
                   {dictation ? null : <p className="settings-disclosure tt-paragraph"><Trans>Dictation is off. The hotkey is free for other apps and the Dictate room is hidden. Your transcripts, vocabulary and speech model are kept.</Trans></p>}
-                  {dictation ? <>
-                  <Field setting="microphone" label={t`Microphone`} {...(deviceState === 'error' ? { description: copy.settingsMicrophoneUnavailable } : {})}>
-                    <Select value={microphoneId ?? ''} onChange={(event) => {
-                      const next = event.currentTarget.value || null
-                      const sequence = ++microphoneSaveRef.current
-                      setMicrophoneId(next)
-                      void save({ microphoneId: next }).then((saved) => {
-                        // The notice says the previous setting is still active; show it.
-                        if (!saved && sequence === microphoneSaveRef.current) setMicrophoneId(settingsRef.current.microphoneId)
-                      })
-                    }}>
-                      <option value="">{copy.settingsMicrophoneDefaultOption}</option>
-                      {!microphoneKnown && settings.microphoneId !== null ? <option value={settings.microphoneId}>{t`Previous microphone (unavailable)`}</option> : null}
-                      {microphones.map((microphone, index) => {
-                        const number = index + 1
-                        return <option key={microphone.deviceId} value={microphone.deviceId}>{microphone.label || t`Microphone ${number}`}</option>
-                      })}
-                    </Select>
-                  </Field>
-                  <Field setting="microphone-test" label={t`Microphone test`} description={t`Check that Sotto can hear you. Access is asked for only while the test runs.`}>
-                    <div className="settings-microphone-test" data-state={microphoneState}>
-                      {/* The wave the widget and the Dictate room show; it listens for as long as the test's stream runs. */}
-                      <VoiceWave stage={microphoneState === 'requesting' || microphoneState === 'ready' ? 'listening' : 'idle'} value={microphoneLevel} label={t`Microphone level`} size="deck" holdSpeaking={microphoneState === 'ready'} />
-                      <p className="tt-paragraph" role="status">
-                        {microphoneState === 'ready' ? t`Listening. Say something.` : null}
-                        {microphoneState === 'closed' ? microphonePeakRef.current > MICROPHONE_HEARD_LEVEL ? t`Sotto heard you. The microphone is closed.` : t`Sotto did not hear anything. Check that the microphone is not muted.` : null}
-                        {microphoneState === 'requesting' ? t`Waiting for microphone permission...` : null}
-                        {microphoneState === 'idle' ? (settings.microphoneSkipped ? t`No microphone is set up. Run this test to set one up.` : t`Run a quick input-level test.`) : null}
-                        {microphoneState === 'denied' ? copy.settingsMicrophoneDenied : null}
-                        {microphoneState === 'missing' ? !microphoneKnown && microphones.length > 0 ? t`The chosen microphone is not connected. Plug it in or choose another.` : t`No microphone was found.` : null}
-                        {microphoneState === 'error' ? t`The microphone test could not start.` : null}
-                      </p>
-                      <Button
-                        variant={microphoneState === 'closed' ? 'secondary' : 'primary'}
-                        disabled={microphoneState === 'requesting'}
-                        onClick={() => microphoneState === 'ready' ? stopMicrophoneTest() : void runMicrophoneTest()}
-                      >
-                        {microphoneState === 'ready' ? t`Stop test` : microphoneState === 'closed' ? t`Test again` : t`Test microphone`}
-                      </Button>
-                      {microphoneState === 'denied' ? <OpenSystemSettingsButton platform={platform} pane="microphone" /> : null}
-                    </div>
-                  </Field>
-                  </> : null}
+                  <MicrophoneSettings settings={settings} platform={platform} enabled={dictation} visible={activeSection === 'settings-capture'}
+                    mediaDevices={mediaDevices} createMicrophoneTest={createMicrophoneTest} onSave={save} onUpdateSettings={onUpdateSettings} />
                 </SettingsGroup>
                 {dictation ? <>
                 <SettingsGroup title={t({ message: 'Shortcuts', comment: 'A group on Settings > Dictation: the keyboard shortcuts that start and stop dictation.' })} icon={Keyboard}>
@@ -645,12 +552,7 @@ export function SettingsView({
                     : <DictationShortcuts settings={settings} platform={platform} onReplaceHotkey={onReplaceHotkey} onReplaceDictationShortcuts={onReplaceDictationShortcuts} />}
                 </SettingsGroup>
                 <SettingsGroup title={t`While you dictate`} icon={Timer}>
-                  <Field label={t`Recording limit`}><SegmentedControl setting="recording-limit" label={t`Maximum recording time`} value={String(settings.maxRecordingSeconds)} onChange={value => void save({ maxRecordingSeconds: Number(value) as AppSettings['maxRecordingSeconds'] })} options={[
-                    { value: '30', label: t({ message: '30 s', comment: 'Thirty seconds, the shortest recording limit.' }) },
-                    { value: '60', label: t({ message: '1 min', comment: 'One minute, a recording limit.' }) },
-                    { value: '120', label: t({ message: '2 min', comment: 'Two minutes, a recording limit.' }) },
-                    { value: '300', label: t({ message: '5 min', comment: 'Five minutes, the longest recording limit.' }) },
-                  ]} /></Field>
+                  <RecordingLimitSetting value={settings.maxRecordingSeconds} onSave={save} />
                   <Toggle setting="sound-cues" label={t`Sound cues`} checked={settings.soundCues} onCheckedChange={(checked) => void save({ soundCues: checked })} description={t`A short sound when recording starts and stops.`} />
                   <div className="settings-input-action"><Field setting="typing-speed" label={t`Typing speed`} description={t`How fast you type, in words per minute (${slowest} to ${fastest}). The Dictate room counts the time dictation saves you against it.`} {...(typingSpeedError === undefined ? {} : { error: shownWords(typingSpeedError) })}><input className="tt-input" inputMode="numeric" value={typingSpeedDraft.value} onBlur={() => void saveTypingSpeed()} onChange={(event) => { typingSpeedDraft.edit(event.currentTarget.value) }} /></Field></div>
                   {/* While Omarchy's shell pill stands in for the widget, the switch would change nothing anyone can see. */}
@@ -660,23 +562,39 @@ export function SettingsView({
                       : { description: t`Keep the small dictation sliver on screen between sessions. Click it to dictate.` })} />
                 </SettingsGroup>
                 <SettingsGroup id="settings-transcription" title={t`Speech model`} icon={AudioLines}>
-                  <SpeechModelPicker
-                    models={speechModels}
-                    choice={settings.speechModel}
-                    status={speechModel}
-                    onChoose={onChooseSpeechModel}
-                    refused={speechModelRefused}
-                    onRetry={onDownloadSpeechModel}
-                    platform={platform}
-                  />
+                  {cloudDictationOn ? (
+                    <Toggle setting="cloud-transcription" label={t`Transcribe with OpenRouter`} checked={settings.cloudTranscription}
+                      onCheckedChange={(checked) => void save({ cloudTranscription: checked })}
+                      description={t`Sends your audio to the model you pick. Off, dictation is transcribed on this computer.`} />
+                  ) : null}
+                  {cloudTranscription ? <>
+                    {cloudKeyMissing || cloudKeyAsked ? (
+                      <OpenRouterKeyField setting="cloud-openrouter-key" migrationFailed={openRouterKeyMigrationFailed} apiKey={settings.llmApiKey}
+                        onUpdateSettings={onUpdateSettings} onCheckOpenRouterKey={onCheckOpenRouterKey}
+                        description={t`Transcribing with OpenRouter needs a key. It is the same key AI cleanup uses, kept in your system’s credential store. Until one is saved, dictation says so and records nothing.`} />
+                    ) : (
+                      <div className="cloud-models__saved-key"><p className="tt-paragraph">{t`Uses the OpenRouter key saved for AI cleanup. Change it in Settings → Cleanup.`}</p></div>
+                    )}
+                    <CloudSpeechModelList choice={settings.cloudSpeechModel} onChoose={(id) => void save({ cloudSpeechModel: id })} onList={onListCloudSpeechModels ?? NO_CLOUD_SPEECH_MODELS} />
+                  </> : (
+                    <SpeechModelPicker
+                      models={speechModels}
+                      choice={settings.speechModel}
+                      status={speechModel}
+                      onChoose={onChooseSpeechModel}
+                      refused={speechModelRefused}
+                      onRetry={onDownloadSpeechModel}
+                      platform={platform}
+                    />
+                  )}
                   <Toggle setting="whitespace-formatting" label={t`Whitespace formatting`} checked={settings.formatWhitespace} onCheckedChange={(checked) => void save({ formatWhitespace: checked })} description={t`Trims extra spaces without changing any words.`} />
-                  <p className="settings-disclosure tt-paragraph">{TRANSCRIPTION_PRIVACY_NOTICE}</p>
+                  <p className="settings-disclosure tt-paragraph">{cloudTranscription ? CLOUD_TRANSCRIPTION_PRIVACY_NOTICE : TRANSCRIPTION_PRIVACY_NOTICE}</p>
                 </SettingsGroup>
                 <SettingsGroup id="settings-output" title={t`After you dictate`} icon={ClipboardPaste}>
                   <Toggle setting="clipboard-copy" label={t`Automatic clipboard copy`} checked disabled onCheckedChange={() => undefined} description={t`Always on. Every successful transcript is copied.`} />
                   <Toggle setting="auto-paste" label={t`Automatic paste`} checked={settings.autoPaste} onCheckedChange={(checked) => void save({ autoPaste: checked })} description={copy.settingsAutoPasteDescription} />
                   <div className="settings-input-action"><Field setting="paste-delay" label={t`Paste delay`} description={t`How long to wait before pasting, in milliseconds (50 to 1000).`} {...(pasteDelayError === undefined ? {} : { error: shownWords(pasteDelayError) })}><input className="tt-input" inputMode="numeric" value={pasteDelayDraft.value} onBlur={() => void savePasteDelay()} onChange={(event) => { pasteDelayDraft.edit(event.currentTarget.value) }} /></Field></div>
-                  <div className="settings-input-action"><Field setting="success-duration" label={t`Success message duration`} description={t`How long the success message stays up, in milliseconds (500 to 5000).`} {...(successDurationError === undefined ? {} : { error: shownWords(successDurationError) })}><input className="tt-input" inputMode="numeric" value={successDurationDraft.value} onBlur={() => void saveSuccessDuration()} onChange={(event) => { successDurationDraft.edit(event.currentTarget.value) }} /></Field></div>
+                  <div className="settings-input-action"><Field setting="success-duration" label={t`Success message duration`} description={t`How long Copied stays up, in milliseconds (500 to 5000).`} {...(successDurationError === undefined ? {} : { error: shownWords(successDurationError) })}><input className="tt-input" inputMode="numeric" value={successDurationDraft.value} onBlur={() => void saveSuccessDuration()} onChange={(event) => { successDurationDraft.edit(event.currentTarget.value) }} /></Field></div>
                 </SettingsGroup>
                 </> : null}
               </Card>
@@ -685,7 +603,8 @@ export function SettingsView({
                 <div className="settings-section__heading"><h2><Trans>Cleanup</Trans></h2><p className="tt-paragraph"><Trans>AI cleanup through OpenRouter</Trans></p></div>
                 <div className="settings-rows">
                   <Toggle setting="ai-formatting" label={t`AI formatting`} checked={settings.llmFormatting} onCheckedChange={(checked) => void save({ llmFormatting: checked })} description={t`Sends the text, never audio, to OpenRouter to tidy it up. Offline, you get the raw transcript.`} />
-                  <OpenRouterKeyField migrationFailed={openRouterKeyMigrationFailed} apiKey={settings.llmApiKey} onUpdateSettings={onUpdateSettings} onCheckOpenRouterKey={onCheckOpenRouterKey} />
+                  <OpenRouterKeyField migrationFailed={openRouterKeyMigrationFailed} apiKey={settings.llmApiKey} onUpdateSettings={onUpdateSettings} onCheckOpenRouterKey={onCheckOpenRouterKey}
+                    {...(cloudTranscription ? { description: t`Used for AI cleanup and for transcribing with OpenRouter, and kept in your system’s credential store.` } : {})} />
                   {cleanupModelOn ? <CleanupModelFields settings={settings} onSave={save} onListModels={onListOpenRouterModels}
                     {...(ownCleanup ? { ownServers: ownServersBridge, ownCleanup } : {})} /> : null}
                   <div className="settings-input-action">
@@ -710,16 +629,25 @@ export function SettingsView({
               <Card className="settings-section" id="settings-agents" {...panelProps('settings-agents')}>
                 <div className="settings-section__heading"><h2><Trans>Threads</Trans></h2><p className="tt-paragraph"><Trans>New threads, replies, the browser &amp; visuals</Trans></p></div>
                 <AgentSetupFields />
+                {/* ADR-0201: status groups are the default; folders stay a choice. */}
+                <SettingsGroup title={t`Sidebar`} icon={PanelLeft}>
+                  <Field label={t`Group threads in the sidebar`} description={settings.threadListGrouping === 'status'
+                    ? t`Working now and Recent under Needs you, as on the iPhone. Each thread names its project.`
+                    : t`A folder for each project, with its threads inside.`}><SegmentedControl setting="thread-grouping" label={t`Group threads in the sidebar`} value={settings.threadListGrouping} onChange={value => void save({ threadListGrouping: value as AppSettings['threadListGrouping'] })} options={[{ value: 'status', label: t`By status` }, { value: 'project', label: t`By project` }]} /></Field>
+                </SettingsGroup>
                 <SettingsGroup title={t`Working copy`} icon={FolderGit2}>
                   <Field setting="thread-working-copy" label={t`New threads work in`} description={t`Project defaults below can override this. Existing threads keep their folder.`}><Select value={settings.threadWorkingCopyDefault} onChange={event => void save({ threadWorkingCopyDefault: event.currentTarget.value as AppSettings['threadWorkingCopyDefault'] })}><option value="shared">{t`Project folder`}</option><option value="independent">{t`New worktree`}</option></Select></Field>
                   <ProjectThreadDefaults settings={settings} onSave={save} />
                 </SettingsGroup>
+                {dynamicThreadsOn ? <SettingsGroup title={t`Dynamic threads`} icon={Network}><DynamicThreadsSettings settings={settings.dynamicThreads} onSave={save} /></SettingsGroup> : null}
+                {modelRouterOn ? <SettingsGroup title={t`Model routing`} icon={Split}><ModelRouterSettings settings={settings.modelRouter} onSave={save} /></SettingsGroup> : null}
                 <SettingsGroup title={t`In a thread`} icon={MessageSquareText}>
                   <Field label={t`Replies in threads`} description={t`Show replies as they are written or once finished. Commands and tool calls always show as they run.`}><SegmentedControl setting="reply-streaming" label={t`Replies in threads`} value={settings.responseStreaming} onChange={value => void save({ responseStreaming: value as AppSettings['responseStreaming'] })} options={[{ value: 'live', label: t`As written` }, { value: 'complete', label: t`When finished` }]} /></Field>
                   <Toggle setting="thread-titles" label={t`Generated thread titles`} checked={settings.threadTitles} onCheckedChange={(checked) => void save({ threadTitles: checked })} description={t`The thread's own model names new threads from their first exchange, and new worktree branches from their first prompt, while local history is on. Names you choose are kept.`} />
-                  {/* ADR-0132: an Owl feature; the switch is read for every turn. */}
-                  {nextPromptOn ? <Toggle setting="next-prompt" label={t`Suggest a next prompt after each turn`} checked={settings.nextPromptSuggestions} onCheckedChange={checked => void save({ nextPromptSuggestions: checked })}
-                    description={t`When a turn ends, the thread's own model suggests what to ask next. Each suggestion is one short request to the thread's provider. Press Tab or Up in an empty prompt to use one.`} /> : null}
+                  <Toggle setting="command-summaries" label={t`Generated command summaries`} checked={settings.commandSummaries} onCheckedChange={(checked) => void save({ commandSummaries: checked })} description={t`When a thread's model asks to run a command and sends no summary, Sotto asks that thread's own provider what the command does. It uses your subscription, and only that provider sees the command.`} />
+                  {/* ADR-0132, ADR-0173: an Owl feature; the switch is read for every ask, and told to connected hosts. */}
+                  {nextPromptOn ? <Toggle setting="next-prompt" label={t`Suggest a next prompt`} checked={settings.nextPromptSuggestions} onCheckedChange={checked => void save({ nextPromptSuggestions: checked })}
+                    description={t`When a turn ends, or you open a new thread, the thread's own model suggests what to ask next. For a new thread it reads the project's recent work and your latest thread titles there. Each suggestion is one short request to the thread's provider. Press Tab or Up in an empty prompt to use one.`} /> : null}
                   {/* ADR-0144: an Owl feature, read when Sotto next starts; in Resume threads after a restart's place. */}
                   {restartStopped ? <Toggle setting="restart-stopped-threads" label={t`Restart stopped threads`} checked={settings.restartStoppedThreads} onCheckedChange={checked => void save({ restartStoppedThreads: checked })}
                     description={settings.restartStoppedThreads
@@ -738,6 +666,8 @@ export function SettingsView({
                 <SettingsGroup title={t`What agents can do without asking`} icon={ShieldCheck}>
                   <Toggle setting="browser-without-asking" label={t`Let agents use the browser without asking`} checked={settings.browserWithoutAsking} onCheckedChange={checked => void save({ browserWithoutAsking: checked })} description={t`Agents can open pages, click and type in Sotto's browser, and see every page there, signed-in sites included. Stop it for a page or thread in Tools > Browser.`} />
                   <Toggle setting="visuals-in-threads" label={t`Let agents draw visuals in threads`} checked={settings.visualsInThreads} onCheckedChange={checked => void save({ visualsInThreads: checked })} description={t`Agents can draw diagrams and small interactive pages in a thread. Visuals are made on this computer and never go online.`} />
+                  {/* ADR-0170, part 7: behind the same Owl feature as the pictures themselves. */}
+                  {inlineMediaOn ? <Toggle setting="every-agent-picture" label={t`Show every picture and video an agent makes`} checked={settings.showEveryAgentPicture} onCheckedChange={checked => void save({ showEveryAgentPicture: checked })} description={t`Screenshots, pictures it looks at and picture and video files it writes show in the thread on their own. Off, you see only what you ask it to show you and images you ask it to make.`} /> : null}
                 </SettingsGroup>
                 {/* ADR-0140: an Owl feature. Last on the page, since what it does cannot be taken back. */}
                 {clearThreadsOn ? <ClearThreadsSettings settings={settings} onSave={save} onNotice={text => setNotice({ text, error: false })} /> : null}
@@ -745,7 +675,8 @@ export function SettingsView({
 
               <Card className="settings-section" id="settings-keyboard" {...panelProps('settings-keyboard')}>
                 <div className="settings-section__heading"><h2><Trans>Keyboard</Trans></h2><p className="tt-paragraph"><Trans>Every shortcut in Sotto, in one place</Trans></p></div>
-                <ThreadShortcutsSettings settings={settings} platform={platform} onUpdateSettings={onUpdateSettings} onOpenDictation={() => selectSection('settings-capture')} />
+                <ThreadShortcutsSettings settings={settings} platform={platform} onUpdateSettings={onUpdateSettings} onOpenDictation={() => setActiveSection('settings-capture')}
+                  before={<PopupShortcutSetting settings={settings} platform={platform} onSave={save} />} />
               </Card>
 
               <Card className="settings-section" id="settings-git" {...panelProps('settings-git')}>
@@ -758,18 +689,34 @@ export function SettingsView({
                   : workerMachine ? t`How Watcher looks after threads, and where new workers start`
                   : workerRoles ? t`How Watcher looks after threads, and what each kind of work runs on` : t`How Watcher looks after threads`}</p></div>
                 <SettingsGroup title={t`Watched threads`} icon={Eye}>
-                  <Toggle setting="watcher-settles" label={t`Settle finished threads`} checked={settings.watcherSettlesFinishedThreads} onCheckedChange={checked => void save({ watcherSettlesFinishedThreads: checked })}
-                    description={t`Watcher settles a thread it watches once its work is done: nothing running or waiting on you, and every pull request merged or closed. Then it stops watching it.`} />
+                  <Toggle setting="watcher-settles" label={t`Settle without asking`} checked={settings.watcherSettlesFinishedThreads} onCheckedChange={checked => void save({ watcherSettlesFinishedThreads: checked })}
+                    description={t`Watcher decides when a thread it watches is finished, then settles it and stops watching it. On, it settles without asking you. Off, it asks you first.`} />
                 </SettingsGroup>
                 <SettingsGroup title={t`Compaction`} icon={Shrink}>
                   <WatcherCompactionSetting value={settings.watcherCompactAtTokens} onSave={save} />
                 </SettingsGroup>
                 {workerMachine ? <WorkerMachineSettings settings={settings} onUpdateSettings={onUpdateSettings}
-                  onOpenHosts={() => { selectSection('settings-hosts'); document.getElementById('tab-settings-hosts')?.focus() }} /> : null}
+                  onOpenHosts={() => { setActiveSection('settings-hosts'); document.getElementById('tab-settings-hosts')?.focus() }} /> : null}
+                {workerSwarms ? <WorkerCapacitySettings settings={settings} onUpdateSettings={onUpdateSettings} /> : null}
                 {workerRoles ? <WorkerRolesSettings settings={settings} platform={platform} onUpdateSettings={onUpdateSettings}
-                  onOpenSection={id => { selectSection(id); document.getElementById(`tab-${id}`)?.focus() }} /> : null}</Card> : null}
+                  onOpenSection={id => { setActiveSection(id); document.getElementById(`tab-${id}`)?.focus() }} /> : null}</Card> : null}
+
+              {councilOn ? <Card className="settings-section" id="settings-council" {...panelProps('settings-council')}>
+                <div className="settings-section__heading"><h2><Trans>Council</Trans></h2></div>
+                <CouncilSettings settings={settings} onUpdateSettings={onUpdateSettings} /></Card> : null}
+
+              {scheduledTasksOn ? <Card className="settings-section" id="settings-scheduled-tasks" {...panelProps('settings-scheduled-tasks')}>
+                <ScheduledTasksSettings settings={settings} onUpdateSettings={onUpdateSettings} shown={activeSection === 'settings-scheduled-tasks'} /></Card> : null}
 
               <Card className="settings-section" id="settings-providers" {...panelProps('settings-providers')}><div className="settings-section__heading"><h2><Trans>Providers</Trans></h2><p className="tt-paragraph"><Trans>Accounts &amp; connections</Trans></p></div><ProvidersSettings compactIdle={{ checked: settings.compactIdleThreads, onChange: checked => void save({ compactIdleThreads: checked }) }} /></Card>
+
+              {pluginsOn ? <Card className="settings-section" id="settings-plugins" {...panelProps('settings-plugins')}>
+                <div className="settings-section__heading"><h2><Trans>Plugins</Trans></h2><p className="tt-paragraph"><Trans>Outside services your threads can use</Trans></p></div>
+                <PluginsSettings /></Card> : null}
+
+              {/* Every 3D model the threads made (ADR-0141). Only the open page reads the list and watches its files. */}
+              {pluginsOn ? <Card className="settings-section settings-models" id="settings-models" {...panelProps('settings-models')}>
+                <ModelsPage platform={platform} shown={activeSection === 'settings-models'} /></Card> : null}
 
               <Card className="settings-section" id="settings-hosts" {...panelProps('settings-hosts')}>
                 <div className="settings-section__heading"><h2><Trans>Hosts &amp; phones</Trans></h2><p className="tt-paragraph"><Trans>This computer, other computers, and your iPhone</Trans></p></div>
@@ -779,6 +726,10 @@ export function SettingsView({
                   <PhonesSettings phoneAccess={settings.phoneAccess} phoneAccessName={settings.phoneAccessName} onUpdateSettings={onUpdateSettings}
                     onOpenHosts={() => { const panel = document.getElementById('settings-hosts'); const control = panel && findSettingControl(panel, 'local-host'); if (control) revealSetting(control) }} />
                 </SettingsGroup>
+                <TeamLinksOnHosts />
+                {localAppsOn ? <SettingsGroup title={t`Apps on this computer`} icon={AppWindow} rows={false}>
+                  <LocalAppsSettings localApps={settings.localApps} onUpdateSettings={onUpdateSettings} />
+                </SettingsGroup> : null}
               </Card>
 
               <Card className="settings-section" id="settings-cloud-iphone" {...panelProps('settings-cloud-iphone')}><div className="settings-section__heading"><h2><Trans>Cloud iPhone</Trans></h2><p className="tt-paragraph"><Trans>Native iOS builds on a run.cloud simulator</Trans></p></div>
@@ -787,6 +738,10 @@ export function SettingsView({
               <div id="settings-appearance-panel" className="settings-category" {...panelProps('settings-appearance')}>
                 <AppearanceSettings settings={settings} platform={platform} onSave={save} getSettings={() => settingsRef.current} onSaveMotion={reducedMotion => void saveMotion(reducedMotion)} />
               </div>
+
+              {/* Mods (ADR-0217): only the open page reads the mods folder; the window's own looks are painted from App. */}
+              {modsOn ? <Card className="settings-section" id="settings-mods" {...panelProps('settings-mods')}>
+                <ModsSettings settings={settings} onUpdateSettings={onUpdateSettings} shown={activeSection === 'settings-mods'} /></Card> : null}
 
               <Card className="settings-section" id="settings-privacy" {...panelProps('settings-privacy')}>
                 <div className="settings-section__heading"><h2><Trans>Application</Trans></h2><p className="tt-paragraph"><Trans>Startup, history, updates &amp; reset</Trans></p></div>
@@ -848,10 +803,11 @@ export function SettingsView({
               </Card> : null}
             </div>
           </div>
+          {/* The footer status: the column's last line, in the room's bottom-right corner, so nothing scrolls under it (#1907). */}
+          {statusText ? <p className="page-status">{statusText}</p> : null}
         </div>
       </SettingsLayout>
       <PageWindowControls />
-      {statusText ? <p className="page-status">{statusText}</p> : null}
 
       {!clearOpen ? null : <ConfirmationDialog title={t`Clear history?`} description={t`This permanently removes every saved transcript, and the numbers the Dictate room counts. Settings are unchanged.`} cancelLabel={t`Keep history`} confirmLabel={t`Clear all transcripts`} failureMessage={shownWords(clearFailure) ?? t`History could not be cleared.`} fallbackFocusRef={headingRef} onCancel={() => setClearOpen(false)} onConfirm={async () => { setClearFailure(null); const cleared = await onClearHistory().catch(() => false); if (cleared) setNotice({ text: msg`Transcript history cleared.`, error: false }); else setClearFailure(msg`History could not be cleared. Your saved transcripts are unchanged.`); return cleared }} />}
       {!resetOpen ? null : <ConfirmationDialog title={t`Reset settings?`} description={t`Defaults will be restored and first-run setup will reopen. Your saved OpenRouter key, speech model and history are preserved.`} cancelLabel={t`Keep settings`} confirmLabel={t`Reset all settings`} failureMessage={shownWords(resetFailure) ?? t`Settings could not be reset.`} fallbackFocusRef={headingRef} onCancel={() => setResetOpen(false)} onConfirm={async () => { setResetFailure(null); const reset = await onResetSettings().catch(() => false); if (reset) setNotice({ text: msg`Settings reset to defaults.`, error: false }); else setResetFailure(msg`Settings could not be reset. Your current settings are unchanged.`); return reset }} />}

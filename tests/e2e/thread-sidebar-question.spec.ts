@@ -46,7 +46,8 @@ async function resize(app: ElectronApplication, page: Page, width: number, heigh
 }
 
 const state = (page: Page): Promise<AgentState> => agentState(page)
-const row = (page: Page, title: string): Locator => page.getByRole('complementary', { name: 'Thread sidebar' }).getByRole('button', { name: title, exact: true })
+// The first is the row; below a 1000 pixel window the rail's tile for it stands behind the sidebar over the thread.
+const row = (page: Page, title: string): Locator => page.getByRole('complementary', { name: 'Thread sidebar' }).getByRole('button', { name: title, exact: true }).first()
 const scopedThread = (snapshot: AgentState, threadId: string): string => snapshot.hostId ? hostEntityKey(snapshot.hostId, threadId) : threadId
 const pending = async (page: Page, threadId: string): Promise<string[] | undefined> => {
   const snapshot = await state(page)
@@ -57,6 +58,16 @@ async function emit(page: Page, threadId: string, request: AgentRequest): Promis
   await page.evaluate(async ([threadId, request]) => window.sottoE2E!.agentEvent!({ type: request.kind, threadId, text: request.text, request, status: 'running' }), [threadId, request] as const)
 }
 
+/**
+ * These rows say the need themselves, as they do while the Needs you card is off; on stable as on Owl the card is on since
+ * November 10, 2026 (ADR-0201), and the switch still turns it off for a run.
+ */
+async function launchWithoutNeedsYou(): Promise<LaunchedSotto> {
+  const previous = process.env['SOTTO_OWL_FEATURES']
+  process.env['SOTTO_OWL_FEATURES'] = 'needs-you-queue=0'
+  try { return await launchSotto() } finally { if (previous === undefined) delete process.env['SOTTO_OWL_FEATURES']; else process.env['SOTTO_OWL_FEATURES'] = previous }
+}
+
 async function open(page: Page, title: string): Promise<void> {
   await row(page, title).click()
   await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible()
@@ -64,6 +75,8 @@ async function open(page: Page, title: string): Promise<void> {
 
 /** The row, and the collapsed rail's button for it, both say what the thread waits on; the rail carries it in its title. */
 async function expectWaiting(page: Page, title: string, waiting: 'question' | 'approval', label: string, capture: string): Promise<void> {
+  // Below a 1000 pixel window the rail stands, and the rows are read in the sidebar Expand opens over the thread.
+  if (await page.evaluate(() => innerWidth < 1000)) await page.getByRole('button', { name: 'Expand sidebar', exact: true }).click()
   const status = row(page, title).locator('.thread-nav__status')
   // The visible words, after the provider's name that only a screen reader hears.
   await expect(status).toHaveAttribute('title', label)
@@ -83,6 +96,7 @@ async function expectWaiting(page: Page, title: string, waiting: 'question' | 'a
 }
 
 async function expectClear(page: Page, title: string): Promise<void> {
+  if (await page.evaluate(() => innerWidth < 1000 && document.querySelector('aside.thread-nav[data-over]') === null)) await page.getByRole('button', { name: 'Expand sidebar', exact: true }).click()
   const status = row(page, title).locator('.thread-nav__status')
   await expect(status).not.toHaveAttribute('data-state', 'needs')
   await expect(status).not.toHaveAttribute('data-waiting')
@@ -94,7 +108,7 @@ test.afterEach(async () => { if (launched) await closeSotto(launched); launched 
 
 test('shows a question on a thread you run in its sidebar row until you answer it', async () => {
   test.setTimeout(120_000)
-  launched = await launchSotto()
+  launched = await launchWithoutNeedsYou()
   const { page, app } = launched
   await prepare(page, 'dark')
   await resize(app, page, 1280, 800)
@@ -131,7 +145,7 @@ test('shows a question on a thread you run in its sidebar row until you answer i
 
 test('shows a permission the same way at the minimum window in light', async () => {
   test.setTimeout(120_000)
-  launched = await launchSotto()
+  launched = await launchWithoutNeedsYou()
   const { page, app } = launched
   await prepare(page, 'light')
   await resize(app, page, 820, 560)

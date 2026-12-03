@@ -21,6 +21,7 @@
  * copying it, and do work bounded by what changed rather than by the history. The budgets only tighten: a change that
  * needs a higher one says why in its pull request. docs/perf/2026-10-20-main-lag.md has the numbers and how to read them.
  */
+import { createHook } from 'node:async_hooks'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -166,10 +167,10 @@ vi.mock('../../src/shared/agents', async importOriginal => {
 // on each run. Git is asked about each project folder; none is a repository, and this stand-in says so at once, as Git
 // would, instead of a child process that exits whenever the machine lets it. A retry's or a recovery's wait runs on the
 // test's clock.
-vi.mock('../../src/main/agents/gitLauncher', async importOriginal => {
-  const original = await importOriginal<typeof import('../../src/main/agents/gitLauncher')>()
+vi.mock('../../src/main/agents/git/gitLauncher', async importOriginal => {
+  const original = await importOriginal<typeof import('../../src/main/agents/git/gitLauncher')>()
   const { EventEmitter } = await import('node:events')
-  const launchProcess = (): import('../../src/main/agents/gitLauncher').LaunchedProcess => {
+  const launchProcess = (): import('../../src/main/agents/git/gitLauncher').LaunchedProcess => {
     const output = () => Object.assign(new EventEmitter(), { setEncoding() { return this }, destroy: () => undefined })
     const child = Object.assign(new EventEmitter(), { pid: undefined as number | undefined, stdout: output(), stderr: output(), kill: () => true })
     queueMicrotask(() => {
@@ -198,12 +199,29 @@ const STEP_MS = 5
 /** Longer than the answer-recovery pass's interval (500 ms) and every publish window, so what work sets off is counted with it. */
 const SETTLE_MS = 1_000
 const turn = globalThis.setImmediate
-const fileWorkInFlight = (): boolean => process.getActiveResourcesInfo().some(name => /^(FSReq|FileHandle|CloseReq)/u.test(name))
-/** Until no file read or write has been in flight for three turns of the event loop. */
+/**
+ * Every file request in flight, as the runtime tells async_hooks of it: from the request's creation until its callback
+ * has run or it is gone. `process.getActiveResourcesInfo()` alone does not list them all. Under Node 26 the read inside
+ * `fs/promises`' `readFile` is a request it leaves out, so the clock moved on while a send's read of Watcher's record was
+ * still under way, and the send's last changes opened a publish window of their own: one router and one coordinator shell
+ * build more per send (#2402, and Bug Bot's L1 on #2598, which saw it at any count of quiet turns).
+ */
+const fileRequests = new Set<number>()
+const FILE_REQUEST = /^(FSREQ|FILEHANDLECLOSEREQ)/u
+const fileRequestHook = createHook({
+  init(id, type) { if (FILE_REQUEST.test(type)) fileRequests.add(id) },
+  after(id) { fileRequests.delete(id) },
+  destroy(id) { fileRequests.delete(id) },
+})
+const fileWorkInFlight = (): boolean => fileRequests.size > 0 || process.getActiveResourcesInfo().some(name => /^(FSReq|FileHandle|CloseReq)/u.test(name))
+/**
+ * Until no file request has been in flight for three turns of the event loop. The wait is on the requests themselves; the
+ * three turns only let the code that runs on one request's answer start the next.
+ */
 async function filesSettled(): Promise<void> {
   const started = process.hrtime.bigint()
   for (let quiet = 0; quiet < 3;) {
-    if (process.hrtime.bigint() - started > 60_000_000_000n) throw new Error(`File work was still in flight after a minute: ${process.getActiveResourcesInfo().join(', ')}.`)
+    if (process.hrtime.bigint() - started > 60_000_000_000n) throw new Error(`File work was still in flight after a minute: ${fileRequests.size} file requests, ${process.getActiveResourcesInfo().join(', ')}.`)
     await new Promise<void>(resolve => { turn(resolve) })
     quiet = fileWorkInFlight() ? 0 : quiet + 1
   }
@@ -262,7 +280,7 @@ async function measure(track: OwnerScaleTrack, shape: OwnerScale): Promise<Measu
     // A creation read while the workspace takes in an update; a save serializing every creation is not one.
     creationRead: () => { if (counter.accepting) bump('creationReads') } }))
   counter.wholeThreads = Math.min(pipeline.counts.threads, pipeline.counts.remoteThreads)
-  counter.record = () => pipeline.control.watcherRecordView()
+  counter.record = () => pipeline.control.watcherRecords.view()
   // Watcher's wake-up pass runs at most every 250 ms while threads stream. Here it runs on every update, as it does when
   // an update moves something it reacts to, so the counts are the most an update can do.
   if (pipeline.watcher) {
@@ -270,11 +288,11 @@ async function measure(track: OwnerScaleTrack, shape: OwnerScale): Promise<Measu
     Object.defineProperty(pipeline.watcher.wakes, 'observedAt', { get: () => -Infinity, set: () => undefined })
     // The pass asks `progress` for each thread it works through. It works through the threads Watcher watches and skips the
     // rest; working out news for every thread was #1062's cost.
-    const wakes = pipeline.watcher.wakes as unknown as { options?: { progress?: (target: WatcherThreadTarget) => string | undefined } }
+    const wakes = pipeline.watcher.wakes as unknown as { options?: { progress?: (target: WatcherThreadTarget, key: string) => string | undefined } }
     const progress = wakes.options?.progress
     if (!wakes.options || typeof progress !== 'function') throw new Error('Watcher\'s wake-up pass no longer asks options.progress for each thread it works through; count the threads it works through another way.')
-    const watched = (target: WatcherThreadTarget): boolean => pipeline.control.watcherRecordView().watches?.some(watch => watch.target.hostId === target.hostId && watch.target.threadId === target.threadId) === true
-    wakes.options.progress = target => { if (counter.measuring && !watched(target)) bump('unwatchedThreadPasses'); return progress(target) }
+    const watched = (target: WatcherThreadTarget): boolean => pipeline.control.watcherRecords.view().watches?.some(watch => watch.target.hostId === target.hostId && watch.target.threadId === target.threadId) === true
+    wakes.options.progress = (target, key) => { if (counter.measuring && !watched(target)) bump('unwatchedThreadPasses'); return progress(target, key) }
   }
   try {
     await pass(SETTLE_MS)
@@ -307,7 +325,7 @@ async function measure(track: OwnerScaleTrack, shape: OwnerScale): Promise<Measu
       const { counts, sites: from } = await count(pipeline, () => until(action()))
       scenarios[name as Scenario] = counts; sites[name as Scenario] = from
     }
-    return { threads: pipeline.counts.threads, counts: pipeline.counts, scenarios, sites, updates, threadChanges: pipeline.threadChanges() }
+    return { threads: pipeline.counts.threads, counts: { ...pipeline.counts, recalledWatcherOperations: pipeline.recalledWatcherOperations }, scenarios, sites, updates, threadChanges: pipeline.threadChanges() }
   } finally {
     counter.record = undefined; counter.wholeThreads = Number.POSITIVE_INFINITY
     await until(pipeline.stop())
@@ -351,6 +369,7 @@ const SCENARIOS = {
   typeInComposer: 'typing in a composer, per debounced save',
   openThread: 'opening a thread, per open',
   send: 'sending a message, per send',
+  watcherToolCall: 'one of Watcher\'s tool calls, per call',
 } as const
 type Scenario = keyof typeof SCENARIOS
 
@@ -374,7 +393,7 @@ const PER_THREAD: ReadonlySet<Kind> = new Set(['copies', 'copiedObjects', 'whole
 /**
  * Work that still grows with the history today (#1248), each with what it grows by along the history today, to a
  * thousandth. It may grow that far and no further, with none of the usual slack, and its budget is today's count
- * exactly, so one more fails and the failure names #1248. The pull request that fixes one removes its entry and lowers
+ * exactly, so one more fails and the failure names why. The pull request that fixes one removes its entry and lowers
  * its budget to the new count.
  *
  * October 22, 2026, with #1327 and #1326 together: Watcher's room no longer copies its records twice for each publish
@@ -439,20 +458,17 @@ const PER_THREAD: ReadonlySet<Kind> = new Set(['copies', 'copiedObjects', 'whole
  * it no longer lists the remote host's threads when an answer draft is saved. Owl's reads there grow by 30 along the
  * history, from 300 to 330, the answer-draft store asking the router which of the remote host's threads are Watcher's.
  * That is within the usual slack, and the entry goes.
+ *
+ * November 1, 2026 (#1248, Watcher's wake-up pass): a pass looks up only the watched threads that changed since the pass
+ * before, and builds no key or fingerprint again for one that did not, so both entries for the pass go. Its serializations
+ * no longer grow along the history anywhere, nor its look-ups but in the answer-draft save, from 4 to 8, which is not the
+ * pass reading threads that did not change. The save's count holds the working copies of two streamed threads read again
+ * 1.5 seconds after their turns ended (`WORKTREE_REFRESH_DELAY_MS`), past the fixture's one-second settle. With all of the
+ * history those threads are watched, and a pass reads each watched thread that changed, once. It is held at 2.
  */
 const KNOWN_HISTORY_GROWTH: readonly { readonly track: OwnerScaleTrack; readonly kind: Kind; readonly growth: Partial<Record<Scenario, number>>; readonly why: string }[] = [
-  { track: 'owl', kind: 'watcherHostLookups', growth: { '1 streaming': 3.4, '3 streaming': 3.4, saveAnswerDraft: 3.4, typeInComposer: 3.4, openThread: 3.4, send: 3.4 },
-    why: "Watcher's wake-up pass reading each watched thread on every pass, as the clock and the queue move without them; the fixture's standing watches are history" },
-  { track: 'owl', kind: 'copiedObjects', growth: { typeInComposer: 1.266, openThread: 1.132, send: 1.238 },
-    why: "a command copying Watcher's whole record" },
-  { track: 'owl', kind: 'stringifies', growth: { '1 streaming': 2.36, '3 streaming': 1.739, typeInComposer: 1.756, openThread: 2.326 },
-    why: "Watcher's wake-up pass building each watched thread's keys afresh, about eleven times on every update" },
-  { track: 'owl', kind: 'stringifies', growth: { saveAnswerDraft: 2.93 }, why: 'the answer-draft store building a key for every retirement on every save' },
-  { track: 'stable', kind: 'stringifies', growth: { saveAnswerDraft: 3.583 }, why: 'the answer-draft store building a key for every retirement on every save' },
-  { track: 'stable', kind: 'stringifies', growth: { typeInComposer: 1.429, openThread: 1.632 }, why: 'the answer-recovery pass building a key for every remote retirement' },
-  { track: 'owl', kind: 'stringifies', growth: { send: 1.783 }, why: "each save of agents.json checking Watcher's whole record" },
-  { track: 'stable', kind: 'stringifies', growth: { send: 2.083 }, why: "each save of agents.json checking Watcher's whole record" },
-  { track: 'owl', kind: 'watcherRecordObjects', growth: { typeInComposer: 3.885, openThread: 3.885, send: 3.885 }, why: "a command copying Watcher's whole record" },
+  { track: 'owl', kind: 'watcherHostLookups', growth: { saveAnswerDraft: 2 },
+    why: "the streamed threads' working copies read again during the save, which with all of the history are watched, and Watcher's wake-up pass reads each watched thread that changed" },
 ]
 const known = (track: OwnerScaleTrack, scenario: Scenario, kind: Kind) => KNOWN_HISTORY_GROWTH.find(entry => entry.track === track && entry.kind === kind && entry.growth[scenario] !== undefined)
 
@@ -627,23 +643,122 @@ const known = (track: OwnerScaleTrack, scenario: Scenario, kind: Kind) => KNOWN_
  * router hides the held providers' threads in a new host on every build, which carries no note, so it reads every host
  * whole and the broadcast walks every list, as before. Each Owl reads budget is lowered to the new count exactly. No
  * budget rises. The broadcast's checks in the verifying mode are left out of every count, as the coordinator's are.
+ *
+ * October 28, 2026 (#1759): Watcher reads its record without copying it wherever it only reads, which was every
+ * check a user command, a tool call and a dispatch made. The owner's record had grown to 1,255 requests and 1,126
+ * operations, 2.8 MB, so each command copied all of it several times. On Owl the copies of Watcher's whole record per
+ * debounced save, thread opened and send go from 3, 3 and 7 to none, and the objects copied from 2,898, 2,898 and 8,694
+ * to none. Owl's copies and copied objects per debounced save, thread opened and send are lowered to the new count with
+ * the usual tenth. The two entries that let a command's copy of the record grow with the history are gone, and a long
+ * Watcher thread is measured on its own (`longWatcher`). No budget rises.
+ * A Watcher tool call is a new scenario (`watcherToolCall`, a read of one of its receipts), budgeted at today's count with
+ * the usual tenth: it copies no part of Watcher's record, and its work is the same with the long record. Its reads of the
+ * watched threads' keys and of every host's threads grow with the watches, as every other scenario's do, and are held
+ * to today's count until #1248 stops it.
+ *
+ * October 28, 2026 (#1760): a window command no longer copies the whole state to answer. The router reads the host's
+ * active thread and project without a shell (`activeSelection`), reads a host's state in place to route a send and check
+ * a held provider, and answers with the publication it has just built from every host's live state, or with a build
+ * read in place, not with every host's shell copied and remade through `agentShell`. The coordinator answers a command
+ * with the shell a broadcast carries, not a copy of every thread. The fixture's remote host now hears the window's
+ * observed threads as a socket connection does, by its own call answered with no shell, where it answered every one with
+ * a copy of its state. At the owner's scale, before to after:
+ * - Owl, per debounced save: whole-state copies 4 to 0 (799 threads and 7,796 objects to none), copies 11 to 7, copied
+ *   objects 10,710 to 2,914, router builds 4 to 3, coordinator builds 6 to 4, reads of a thread 1,567 to 9,
+ *   serializations 116 to 110. Per thread opened: whole-state copies 10 to 0, copies 21 to 11, copied objects 21,639 to
+ *   2,921, router builds 6 to 5, coordinator builds 9 to 8, reads 3,590 to 566, serializations 127 to 115. Per send:
+ *   whole-state copies 10 to 3, copies 94 to 89, copied objects 34,334 to 20,296, router builds 7 to 6, coordinator
+ *   builds 12 to 9, reads 9,362 to 7,045, serializations 2,561 to 2,549.
+ * - Stable, per debounced save: whole-state copies 5 to 0, copies 10 to 5, copied objects 9,849 to 16, router builds 4 to
+ *   3, coordinator builds 7 to 5, reads 6,789 to 4,481, provider ID parses 16 to 12. Per thread opened: whole-state copies
+ *   11 to 0, copies 20 to 9, copied objects 20,741 to 23, router builds 6 to 5, coordinator builds 10 to 9, reads 9,803 to
+ *   7,277, parses 24 to 20. Per send: whole-state copies 11 to 3, copies 93 to 87, copied objects 41,475 to 25,425, router
+ *   builds 7 to 6, coordinator builds 13 to 10, reads 15,846 to 12,782, parses 28 to 24.
+ * A reply is read beside the broadcasts and does not move them on, so a change waiting in the publish window is listed
+ * by the reply and again by the broadcast that follows: six more reads of a thread per open and two more small copies
+ * (six objects) per send than a reply that took the change as listed, which left the next broadcast naming it only
+ * through the reply. The three whole copies left per send are the read before it (`refreshThread`). Every count lowered has its budget
+ * lowered to the new count with the usual room, or exactly where it was held exactly; the budgets for whole-state copies
+ * when typing and opening are 0, so one brought back fails. Nothing else moved, and no budget rises. Two of #1248's
+ * ratios rise only because what they are ratios of fell: Owl's copied objects are now almost all Watcher's record, and
+ * grow 3.825 times along the history per debounced save, 3.799 per open and 1.467 per send; Owl's serializations per send
+ * 1.789 times.
+ *
+ * October 28, 2026 (merging #1762 into #1760): with both, Owl copies per debounced save, thread opened and send go from
+ * main's 9, 19 and 88 to 5, 9 and 83, and the objects copied from 7,812, 18,741 and 25,640 to 16, 23 and 11,602, budgeted
+ * with the usual tenth now that no part of them is Watcher's record; the copied-objects entry the #1760 note raised is
+ * gone with #1762's, as the history no longer moves them. Every other #1760 count stands as given above, and stable's
+ * with it. A Watcher tool call does not move. One ratio rises only because what it is a ratio of fell: a send's
+ * serializations with the long Watcher thread, 5.52 times a short one's (14,069 to 2,549), from 5.5 (14,081 to 2,561).
+ *
+ * October 28, 2026 (#1759, item 2): Watcher keeps the newest 200 closed requests in its live record and moves older
+ * closed work to its archive, read back only for a conversation shown that far back, and its record's uniqueness checks
+ * join their keys rather than serialize each request. Each save of agents.json no longer checks or serializes Watcher's
+ * whole history: per send Owl's serializations go from 2,561 to 1,263 and stable's from 1,885 to 595, and Owl's per
+ * debounced save, answer-draft save and thread opened from 172, 961 and 193 to 114, 911 and 121. The two entries that let a
+ * send's serializations grow with the history go: stable's send is flat, and what is left of Owl's is the wake-up pass's
+ * keys, held with that entry at 1.137. A long Watcher thread (`longWatcher`, ten times the record and a conversation of
+ * 2,000 messages) is now the same as a short one on every count, a Watcher tool call included, so the entry that let it
+ * grow goes. Every Owl shape now shows Watcher's own conversation, as the open Watcher pane does, which the fixture had
+ * never done: that costs two serializations per streamed update (61.15 to 63.15 on one thread, 84.77 to 86.77 on three)
+ * and one walk of the threads per thread opened (3,590 to 3,841 reads). Those three budgets rise by exactly that, for work
+ * the owner's window always did; every other budget is unchanged or lower.
+ *
+ * October 29, 2026 (merging #1760 into #1759): each budget is the lower of the two, as each count is: #1760's copies and
+ * reads, #1759's serializations. Three rise from #1760's by what #1759 adds for showing Watcher's own conversation: two
+ * serializations per streamed update (61.15 to 63.15 on one thread, 84.77 to 86.77 on three) and 251 reads of a thread
+ * per thread opened (566 to 817), the same 251 as #1759's 3,590 to 3,841. With both, a send with the long Watcher thread
+ * serializes 1,263 times, as a short one does, so the entry #1760 left for it goes. No other budget rises.
+ *
+ * October 29, 2026 (#1248 item 2): an answer-draft save no longer builds a key for every answered question. The ledger's
+ * index and the kept owners' keys are made once, when the store loads and when a commit replaces them, not lazily by the
+ * first save after; and the file is written compact with the ledger's text made once for each ledger. Serializations per
+ * save fall from 911 to 140 on Owl and from 824 to 33 on stable, and both `KNOWN_HISTORY_GROWTH` entries for the save go:
+ * stable is flat along the history, and Owl's remaining 126 to 140 is Watcher's wake-up pass, within the usual slack.
+ * The same keys made once flatten stable's answer-recovery pass while the user types or opens a thread (it keyed every
+ * remote retirement's owner on each look-up): its entry goes too, and those budgets drop from 20 to 13 and 31 to 17.
+ *
+ * October 30, 2026: the provider switch hands a read, a connect and a settings result the activity lists and catalog it
+ * holds certified, shared, rather than a deep copy of every thread's. A read before a send had handed the workspace
+ * uncertified copies, which it merged again record by record and kept uncertified, so every later update and save worked
+ * through them too. Per send on Owl, copies fall from 83 to 33, copied objects from 11,925 to 8,507, thread visits from
+ * 7,045 to 4,146 and serializations from 1,263 to 793; per streamed update on three threads, copied objects from 101.5 to
+ * 20.2. Every budget whose count fell drops with it. Two `KNOWN_HISTORY_GROWTH` ratios for Watcher's wake-up pass are
+ * restated, Owl's three-thread stream from 1.71 to 2.02 and its send from 1.137 to 1.172: the pass adds the same 36 and
+ * 116 serializations as before, over a quarter-history count that fell from 50.77 to 35.31 and from 1,111 to 677. Three
+ * budgets rise, stable's thread records the adapter's, the wrapper's and the switch's changes carry per three-thread
+ * update, from 2.54 to 2.75: the same 33 records over 12 updates instead of 13.
+ *
+ * November 1, 2026 (#1248, Watcher's wake-up pass): a pass keeps what it looked up the pass before and looks up again only
+ * the threads the hosts' journal says changed since (`WatcherHosts.touchedSince`), a changed thread in its kept place, and
+ * keeps the threads under the watched threads while no thread's delegator changed. A thread's progress fingerprint is kept
+ * with the owned records it was made from, and each part's JSON with its record, so a thread an update left alone is not
+ * serialized again and one that streams serializes the message that grew; its observation and progress keys are the
+ * target keys already built. On Owl at the owner's scale, look-ups through Watcher's index fall from 34 to 2.92 per
+ * streamed update on one thread and from 34 to 4.62 on three, from 68 to 8 per answer-draft save, from 68 to 4 per
+ * debounced save and per thread opened, from 136 to 10 per send and from 87 to 6 per Watcher tool call. Serializations
+ * fall from 63.15 to 19, 71.31 to 28.69, 140 to 50, 114 to 24, 121 to 31, 793 to 613 and 433 to 11. Each of those budgets
+ * drops to the new count with the usual tenth, the save's look-ups to their count exactly (`KNOWN_HISTORY_GROWTH`).
+ * Nothing else moved, on Owl or on stable, and no budget rises.
  */
 const BUDGET: Record<OwnerScaleTrack, Record<Scenario, Counts>> = {
   owl: {
-    '1 streaming': { copies: 2.04, copiedObjects: 7.61, wholeStateCopies: 0, wholeCopyThreads: 0, wholeCopyObjects: 0, unsharedPublications: 0, routerShellBuilds: 2, coordinatorShellBuilds: 2, threadVisits: 218.23, watcherRecordCopies: 0, watcherRecordObjects: 0, watcherRecordComparisons: 0, unwatchedThreadPasses: 0, ownerLookups: 0, stringifies: 61.15, providerIdParses: 0, schemaErrors: 0, watcherRoomBuilds: 0.42, watcherRoomRecords: 0, threadRecordsTouched: 10.77, adapterChangeRecords: 0.85, wrapperChangeRecords: 0.85, switchChangeRecords: 0.85, workspaceChangeRecords: 0.92, creationReads: 2.69 , watcherHostLookups: 34 },
-    '3 streaming': { copies: 6.44, copiedObjects: 111.69, wholeStateCopies: 0, wholeCopyThreads: 0, wholeCopyObjects: 0, unsharedPublications: 0, routerShellBuilds: 2, coordinatorShellBuilds: 2, threadVisits: 232.46, watcherRecordCopies: 0, watcherRecordObjects: 0, watcherRecordComparisons: 0, unwatchedThreadPasses: 0, ownerLookups: 0, stringifies: 84.77, providerIdParses: 0, schemaErrors: 0, watcherRoomBuilds: 0.51, watcherRoomRecords: 0, threadRecordsTouched: 80.62, adapterChangeRecords: 2.54, wrapperChangeRecords: 2.54, switchChangeRecords: 2.54, workspaceChangeRecords: 6.46, creationReads: 23.38 , watcherHostLookups: 34 },
-    saveAnswerDraft: { copies: 9.9, copiedObjects: 57.2, wholeStateCopies: 0, wholeCopyThreads: 0, wholeCopyObjects: 0, unsharedPublications: 0, routerShellBuilds: 3, coordinatorShellBuilds: 3, threadVisits: 330, watcherRecordCopies: 0, watcherRecordObjects: 0, watcherRecordComparisons: 0, unwatchedThreadPasses: 0, ownerLookups: 5, stringifies: 961, providerIdParses: 0, schemaErrors: 0, watcherRoomBuilds: 2.2, watcherRoomRecords: 0, threadRecordsTouched: 4, adapterChangeRecords: 0, wrapperChangeRecords: 0, switchChangeRecords: 0, workspaceChangeRecords: 4, creationReads: 0 , watcherHostLookups: 68 },
-    typeInComposer: { copies: 12.1, copiedObjects: 10_710, wholeStateCopies: 5, wholeCopyThreads: 879, wholeCopyObjects: 8558, unsharedPublications: 0, routerShellBuilds: 5, coordinatorShellBuilds: 7, threadVisits: 1567, watcherRecordCopies: 3, watcherRecordObjects: 2898, watcherRecordComparisons: 0, unwatchedThreadPasses: 0, ownerLookups: 2, stringifies: 172, providerIdParses: 0, schemaErrors: 0, watcherRoomBuilds: 2.2, watcherRoomRecords: 0, threadRecordsTouched: 0, adapterChangeRecords: 0, wrapperChangeRecords: 0, switchChangeRecords: 0, workspaceChangeRecords: 0, creationReads: 0 , watcherHostLookups: 68 },
-    openThread: { copies: 23.1, copiedObjects: 21_639, wholeStateCopies: 11, wholeCopyThreads: 1846, wholeCopyObjects: 20545.8, unsharedPublications: 0, routerShellBuilds: 7, coordinatorShellBuilds: 10, threadVisits: 3590, watcherRecordCopies: 3, watcherRecordObjects: 2898, watcherRecordComparisons: 0, unwatchedThreadPasses: 0, ownerLookups: 3, stringifies: 193, providerIdParses: 0, schemaErrors: 0, watcherRoomBuilds: 2.2, watcherRoomRecords: 0, threadRecordsTouched: 0, adapterChangeRecords: 0, wrapperChangeRecords: 0, switchChangeRecords: 0, workspaceChangeRecords: 0, creationReads: 0 , watcherHostLookups: 68 },
-    send: { copies: 103.4, copiedObjects: 34_334, wholeStateCopies: 11, wholeCopyThreads: 2544.3, wholeCopyObjects: 26647.5, unsharedPublications: 0, routerShellBuilds: 8, coordinatorShellBuilds: 14, threadVisits: 9362, watcherRecordCopies: 7, watcherRecordObjects: 8694, watcherRecordComparisons: 0, unwatchedThreadPasses: 0, ownerLookups: 3, stringifies: 2561, providerIdParses: 0, schemaErrors: 0, watcherRoomBuilds: 3.3, watcherRoomRecords: 0, threadRecordsTouched: 2103, adapterChangeRecords: 2, wrapperChangeRecords: 2, switchChangeRecords: 2, workspaceChangeRecords: 54, creationReads: 525 , watcherHostLookups: 170 },
+    '1 streaming': { copies: 2.04, copiedObjects: 7.61, wholeStateCopies: 0, wholeCopyThreads: 0, wholeCopyObjects: 0, unsharedPublications: 0, routerShellBuilds: 2, coordinatorShellBuilds: 2, threadVisits: 218.23, watcherRecordCopies: 0, watcherRecordObjects: 0, watcherRecordComparisons: 0, unwatchedThreadPasses: 0, ownerLookups: 0, stringifies: 20.9, providerIdParses: 0, schemaErrors: 0, watcherRoomBuilds: 0.42, watcherRoomRecords: 0, threadRecordsTouched: 10.77, adapterChangeRecords: 0.85, wrapperChangeRecords: 0.85, switchChangeRecords: 0.85, workspaceChangeRecords: 0.92, creationReads: 2.69, watcherHostLookups: 3.21 },
+    '3 streaming': { copies: 2.2, copiedObjects: 22.25, wholeStateCopies: 0, wholeCopyThreads: 0, wholeCopyObjects: 0, unsharedPublications: 0, routerShellBuilds: 2, coordinatorShellBuilds: 2, threadVisits: 225.08, watcherRecordCopies: 0, watcherRecordObjects: 0, watcherRecordComparisons: 0, unwatchedThreadPasses: 0, ownerLookups: 0, stringifies: 31.56, providerIdParses: 0, schemaErrors: 0, watcherRoomBuilds: 0.51, watcherRoomRecords: 0, threadRecordsTouched: 73.23, adapterChangeRecords: 2.54, wrapperChangeRecords: 2.54, switchChangeRecords: 2.54, workspaceChangeRecords: 2.77, creationReads: 21.54, watcherHostLookups: 5.08 },
+    saveAnswerDraft: { copies: 9.9, copiedObjects: 57.2, wholeStateCopies: 0, wholeCopyThreads: 0, wholeCopyObjects: 0, unsharedPublications: 0, routerShellBuilds: 3, coordinatorShellBuilds: 3, threadVisits: 330, watcherRecordCopies: 0, watcherRecordObjects: 0, watcherRecordComparisons: 0, unwatchedThreadPasses: 0, ownerLookups: 5, stringifies: 55, providerIdParses: 0, schemaErrors: 0, watcherRoomBuilds: 2.2, watcherRoomRecords: 0, threadRecordsTouched: 4, adapterChangeRecords: 0, wrapperChangeRecords: 0, switchChangeRecords: 0, workspaceChangeRecords: 4, creationReads: 0, watcherHostLookups: 8 },
+    typeInComposer: { copies: 5.5, copiedObjects: 17.6, wholeStateCopies: 0, wholeCopyThreads: 0, wholeCopyObjects: 0, unsharedPublications: 0, routerShellBuilds: 3.3, coordinatorShellBuilds: 4.4, threadVisits: 9, watcherRecordCopies: 0, watcherRecordObjects: 0, watcherRecordComparisons: 0, unwatchedThreadPasses: 0, ownerLookups: 2, stringifies: 26.4, providerIdParses: 0, schemaErrors: 0, watcherRoomBuilds: 2.2, watcherRoomRecords: 0, threadRecordsTouched: 0, adapterChangeRecords: 0, wrapperChangeRecords: 0, switchChangeRecords: 0, workspaceChangeRecords: 0, creationReads: 0, watcherHostLookups: 4.4 },
+    openThread: { copies: 9.9, copiedObjects: 25.3, wholeStateCopies: 0, wholeCopyThreads: 0, wholeCopyObjects: 0, unsharedPublications: 0, routerShellBuilds: 5.5, coordinatorShellBuilds: 8.8, threadVisits: 817, watcherRecordCopies: 0, watcherRecordObjects: 0, watcherRecordComparisons: 0, unwatchedThreadPasses: 0, ownerLookups: 3, stringifies: 34.1, providerIdParses: 0, schemaErrors: 0, watcherRoomBuilds: 2.2, watcherRoomRecords: 0, threadRecordsTouched: 0, adapterChangeRecords: 0, wrapperChangeRecords: 0, switchChangeRecords: 0, workspaceChangeRecords: 0, creationReads: 0, watcherHostLookups: 4.4 },
+    send: { copies: 36.3, copiedObjects: 9357.7, wholeStateCopies: 3.3, wholeCopyThreads: 830.5, wholeCopyObjects: 8974.9, unsharedPublications: 0, routerShellBuilds: 5.5, coordinatorShellBuilds: 8.8, threadVisits: 4146, watcherRecordCopies: 0, watcherRecordObjects: 0, watcherRecordComparisons: 0, unwatchedThreadPasses: 0, ownerLookups: 3, stringifies: 674.3, providerIdParses: 0, schemaErrors: 0, watcherRoomBuilds: 2.2, watcherRoomRecords: 0, threadRecordsTouched: 1029, adapterChangeRecords: 2, wrapperChangeRecords: 2, switchChangeRecords: 2, workspaceChangeRecords: 7, creationReads: 254, watcherHostLookups: 11 },
+    watcherToolCall: { copies: 4.4, copiedObjects: 19.8, wholeStateCopies: 0, wholeCopyThreads: 0, wholeCopyObjects: 0, unsharedPublications: 0, routerShellBuilds: 2.2, coordinatorShellBuilds: 2.2, threadVisits: 845.9, watcherRecordCopies: 0, watcherRecordObjects: 0, watcherRecordComparisons: 0, unwatchedThreadPasses: 0, ownerLookups: 2.2, stringifies: 12.1, providerIdParses: 0, schemaErrors: 0, watcherRoomBuilds: 2.2, watcherRoomRecords: 0, threadRecordsTouched: 0, adapterChangeRecords: 0, wrapperChangeRecords: 0, switchChangeRecords: 0, workspaceChangeRecords: 0, creationReads: 0, watcherHostLookups: 6.6 },
   },
   stable: {
     '1 streaming': { copies: 2.39, copiedObjects: 301.12, wholeStateCopies: 0, wholeCopyThreads: 0, wholeCopyObjects: 0, unsharedPublications: 0, routerShellBuilds: 2, coordinatorShellBuilds: 2, threadVisits: 1571.75, watcherRecordCopies: 0, watcherRecordObjects: 0, watcherRecordComparisons: 0, unwatchedThreadPasses: 0, ownerLookups: 0, stringifies: 13.02, providerIdParses: 5, schemaErrors: 0, watcherRoomBuilds: 0, watcherRoomRecords: 0, threadRecordsTouched: 11.58, adapterChangeRecords: 0.92, wrapperChangeRecords: 0.92, switchChangeRecords: 0.92, workspaceChangeRecords: 1, creationReads: 2.92 , watcherHostLookups: 0 },
-    '3 streaming': { copies: 6.51, copiedObjects: 382.89, wholeStateCopies: 0, wholeCopyThreads: 0, wholeCopyObjects: 0, unsharedPublications: 0, routerShellBuilds: 2, coordinatorShellBuilds: 2, threadVisits: 1615.92, watcherRecordCopies: 0, watcherRecordObjects: 0, watcherRecordComparisons: 0, unwatchedThreadPasses: 0, ownerLookups: 0, stringifies: 26.32, providerIdParses: 5, schemaErrors: 0, watcherRoomBuilds: 0, watcherRoomRecords: 0, threadRecordsTouched: 80.15, adapterChangeRecords: 2.54, wrapperChangeRecords: 2.54, switchChangeRecords: 2.54, workspaceChangeRecords: 6.46, creationReads: 23.38 , watcherHostLookups: 0 },
-    saveAnswerDraft: { copies: 14.3, copiedObjects: 14149.3, wholeStateCopies: 0, wholeCopyThreads: 0, wholeCopyObjects: 0, unsharedPublications: 0, routerShellBuilds: 3, coordinatorShellBuilds: 3, threadVisits: 3660, watcherRecordCopies: 0, watcherRecordObjects: 0, watcherRecordComparisons: 0, unwatchedThreadPasses: 0, ownerLookups: 5, stringifies: 824, providerIdParses: 9, schemaErrors: 0, watcherRoomBuilds: 0, watcherRoomRecords: 0, threadRecordsTouched: 4, adapterChangeRecords: 0, wrapperChangeRecords: 0, switchChangeRecords: 0, workspaceChangeRecords: 4, creationReads: 0 , watcherHostLookups: 0 },
-    typeInComposer: { copies: 11, copiedObjects: 10811.9, wholeStateCopies: 6, wholeCopyThreads: 1153, wholeCopyObjects: 10794.3, unsharedPublications: 0, routerShellBuilds: 5, coordinatorShellBuilds: 8, threadVisits: 6789, watcherRecordCopies: 0, watcherRecordObjects: 0, watcherRecordComparisons: 0, unwatchedThreadPasses: 0, ownerLookups: 2, stringifies: 20, providerIdParses: 18, schemaErrors: 0, watcherRoomBuilds: 0, watcherRoomRecords: 0, threadRecordsTouched: 0, adapterChangeRecords: 0, wrapperChangeRecords: 0, switchChangeRecords: 0, workspaceChangeRecords: 0, creationReads: 0 , watcherHostLookups: 0 },
-    openThread: { copies: 22, copiedObjects: 22766.7, wholeStateCopies: 13, wholeCopyThreads: 2117, wholeCopyObjects: 22741.4, unsharedPublications: 0, routerShellBuilds: 7, coordinatorShellBuilds: 11, threadVisits: 9803, watcherRecordCopies: 0, watcherRecordObjects: 0, watcherRecordComparisons: 0, unwatchedThreadPasses: 0, ownerLookups: 3, stringifies: 31, providerIdParses: 27, schemaErrors: 0, watcherRoomBuilds: 0, watcherRoomRecords: 0, threadRecordsTouched: 0, adapterChangeRecords: 0, wrapperChangeRecords: 0, switchChangeRecords: 0, workspaceChangeRecords: 0, creationReads: 0 , watcherHostLookups: 0 },
-    send: { copies: 102.3, copiedObjects: 44210.1, wholeStateCopies: 12.1, wholeCopyThreads: 2813.8, wholeCopyObjects: 28846.4, unsharedPublications: 0, routerShellBuilds: 8, coordinatorShellBuilds: 15, threadVisits: 15_846, watcherRecordCopies: 0, watcherRecordObjects: 0, watcherRecordComparisons: 0, unwatchedThreadPasses: 0, ownerLookups: 3, stringifies: 1885, providerIdParses: 31, schemaErrors: 0, watcherRoomBuilds: 0, watcherRoomRecords: 0, threadRecordsTouched: 2097, adapterChangeRecords: 2, wrapperChangeRecords: 2, switchChangeRecords: 2, workspaceChangeRecords: 54, creationReads: 525 , watcherHostLookups: 0 },
+    '3 streaming': { copies: 2.48, copiedObjects: 341.09, wholeStateCopies: 0, wholeCopyThreads: 0, wholeCopyObjects: 0, unsharedPublications: 0, routerShellBuilds: 2, coordinatorShellBuilds: 2, threadVisits: 1609.25, watcherRecordCopies: 0, watcherRecordObjects: 0, watcherRecordComparisons: 0, unwatchedThreadPasses: 0, ownerLookups: 0, stringifies: 26.32, providerIdParses: 5, schemaErrors: 0, watcherRoomBuilds: 0, watcherRoomRecords: 0, threadRecordsTouched: 78.83, adapterChangeRecords: 2.75, wrapperChangeRecords: 2.75, switchChangeRecords: 2.75, workspaceChangeRecords: 3, creationReads: 23.33 , watcherHostLookups: 0 },
+    saveAnswerDraft: { copies: 14.3, copiedObjects: 14149.3, wholeStateCopies: 0, wholeCopyThreads: 0, wholeCopyObjects: 0, unsharedPublications: 0, routerShellBuilds: 3, coordinatorShellBuilds: 3, threadVisits: 3660, watcherRecordCopies: 0, watcherRecordObjects: 0, watcherRecordComparisons: 0, unwatchedThreadPasses: 0, ownerLookups: 5, stringifies: 36, providerIdParses: 9, schemaErrors: 0, watcherRoomBuilds: 0, watcherRoomRecords: 0, threadRecordsTouched: 4, adapterChangeRecords: 0, wrapperChangeRecords: 0, switchChangeRecords: 0, workspaceChangeRecords: 4, creationReads: 0 , watcherHostLookups: 0 },
+    typeInComposer: { copies: 5.5, copiedObjects: 17.6, wholeStateCopies: 0, wholeCopyThreads: 0, wholeCopyObjects: 0, unsharedPublications: 0, routerShellBuilds: 3.3, coordinatorShellBuilds: 5.5, threadVisits: 4481, watcherRecordCopies: 0, watcherRecordObjects: 0, watcherRecordComparisons: 0, unwatchedThreadPasses: 0, ownerLookups: 2, stringifies: 13, providerIdParses: 13.2, schemaErrors: 0, watcherRoomBuilds: 0, watcherRoomRecords: 0, threadRecordsTouched: 0, adapterChangeRecords: 0, wrapperChangeRecords: 0, switchChangeRecords: 0, workspaceChangeRecords: 0, creationReads: 0, watcherHostLookups: 0 },
+    openThread: { copies: 9.9, copiedObjects: 25.3, wholeStateCopies: 0, wholeCopyThreads: 0, wholeCopyObjects: 0, unsharedPublications: 0, routerShellBuilds: 5.5, coordinatorShellBuilds: 9.9, threadVisits: 7277, watcherRecordCopies: 0, watcherRecordObjects: 0, watcherRecordComparisons: 0, unwatchedThreadPasses: 0, ownerLookups: 3, stringifies: 17, providerIdParses: 22, schemaErrors: 0, watcherRoomBuilds: 0, watcherRoomRecords: 0, threadRecordsTouched: 0, adapterChangeRecords: 0, wrapperChangeRecords: 0, switchChangeRecords: 0, workspaceChangeRecords: 0, creationReads: 0, watcherHostLookups: 0 },
+    send: { copies: 39.6, copiedObjects: 20403.9, wholeStateCopies: 3.3, wholeCopyThreads: 829.4, wholeCopyObjects: 8607.5, unsharedPublications: 0, routerShellBuilds: 5.5, coordinatorShellBuilds: 9.9, threadVisits: 10122, watcherRecordCopies: 0, watcherRecordObjects: 0, watcherRecordComparisons: 0, unwatchedThreadPasses: 0, ownerLookups: 3, stringifies: 595, providerIdParses: 22, schemaErrors: 0, watcherRoomBuilds: 0, watcherRoomRecords: 0, threadRecordsTouched: 1027, adapterChangeRecords: 2, wrapperChangeRecords: 2, switchChangeRecords: 2, workspaceChangeRecords: 7, creationReads: 254, watcherHostLookups: 0 },
+    watcherToolCall: { copies: 0, copiedObjects: 0, wholeStateCopies: 0, wholeCopyThreads: 0, wholeCopyObjects: 0, unsharedPublications: 0, routerShellBuilds: 0, coordinatorShellBuilds: 0, threadVisits: 0, watcherRecordCopies: 0, watcherRecordObjects: 0, watcherRecordComparisons: 0, unwatchedThreadPasses: 0, ownerLookups: 0, stringifies: 0, providerIdParses: 0, schemaErrors: 0, watcherRoomBuilds: 0, watcherRoomRecords: 0, threadRecordsTouched: 0, adapterChangeRecords: 0, wrapperChangeRecords: 0, switchChangeRecords: 0, workspaceChangeRecords: 0, creationReads: 0, watcherHostLookups: 0 },
   },
 }
 
@@ -653,12 +768,22 @@ const SHAPES = {
   owner: { threads: 1, history: 1 },
   /** A quarter of the owner's threads, with all of their history. */
   quarterThreads: { threads: 0.25, history: 1 },
+  /**
+   * The owner's threads and history with a Watcher thread used for weeks, on Owl: ten times the requests and operations in
+   * Watcher's record, more than the owner's own record held on October 28, 2026 (1,255 requests, 1,126 operations). Work
+   * must not grow with how long a thread is, Watcher's included: copies of the record grew with every instruction until
+   * each command copied 2.8 MB of it. Its conversation is ten times as long too, 2,000 messages to the owner's 200, and
+   * the window shows it (#1759).
+   */
+  longWatcher: { threads: 1, history: 1, watcher: 10 },
 } as const satisfies Record<string, OwnerScale>
+/** The shapes each track measures: stable runs no Watcher, so a long Watcher thread is Owl's alone. */
+const SHAPES_OF = { owl: Object.keys(SHAPES), stable: ['quarterHistory', 'owner', 'quarterThreads'] } as const satisfies Record<OwnerScaleTrack, readonly string[]>
 const TRACKS = ['owl', 'stable'] as const satisfies readonly OwnerScaleTrack[]
 const measured = {} as Record<OwnerScaleTrack, Record<keyof typeof SHAPES, Measured>>
 
 const nativeClone = globalThis.structuredClone, nativeStringify = JSON.stringify
-const proto = { control: AgentControl.prototype as unknown as { shellOf(shareThreads: boolean): AgentState; shownSnapshot(snapshot: AgentHostSnapshot, gone?: Set<string>): AgentHostSnapshot
+const proto = { control: AgentControl.prototype as unknown as { shellOf(mode: 'copy' | 'broadcast' | 'reply'): AgentState; shownSnapshot(snapshot: AgentHostSnapshot, gone?: Set<string>): AgentHostSnapshot
     hostThreadList(list: AgentThread[]): AgentThread[]; verifyChanges(...args: unknown[]): void; verifyBroadcast(...args: unknown[]): void },
   router: DesktopHostRouter.prototype as unknown as { build(...args: unknown[]): AgentState }, watcher: WatcherService.prototype,
   // The window broadcast's checks in the verifying mode (#925 step 6).
@@ -683,9 +808,9 @@ beforeAll(async () => {
   // carry a counted thread list, as the adapter's and the remote host's do (`threadVisits.ts`).
   globalThis.structuredClone = ((value: unknown, options?: StructuredSerializeOptions) => { const copy = nativeClone(visits.uncounted(value), options); copied(value, copy); return copy }) as typeof structuredClone
   JSON.stringify = ((...args: Parameters<typeof JSON.stringify>) => { bump('stringifies'); return nativeStringify(...args) }) as typeof JSON.stringify
-  proto.control.shellOf = function (this: unknown, shareThreads: boolean) {
+  proto.control.shellOf = function (this: unknown, mode: 'copy' | 'broadcast' | 'reply') {
     bump('coordinatorShellBuilds')
-    const state = native.shellOf.call(this, shareThreads)
+    const state = native.shellOf.call(this, mode)
     state.host.threads = visits.countedThreads(state.host.threads)
     return state
   }
@@ -748,14 +873,16 @@ beforeAll(async () => {
   schemaError = z.config().customError as typeof schemaError
   z.config({ customError: issue => { bump('schemaErrors'); return schemaError?.(issue as never) as string | undefined } })
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date', 'performance'] })
+  fileRequestHook.enable()
   for (const track of TRACKS) {
     measured[track] = {} as Record<keyof typeof SHAPES, Measured>
-    for (const [name, shape] of Object.entries(SHAPES)) measured[track][name as keyof typeof SHAPES] = await measure(track, shape)
+    for (const name of SHAPES_OF[track] as readonly (keyof typeof SHAPES)[]) measured[track][name] = await measure(track, SHAPES[name])
   }
   if (process.env.SOTTO_PERF_BENCH === '1') console.log(`Owner-scale work budget: ${nativeStringify(measured)}`)
 }, 600_000)
 
 afterAll(async () => {
+  fileRequestHook.disable()
   vi.useRealTimers()
   globalThis.structuredClone = nativeClone; JSON.stringify = nativeStringify
   visits.threadVisits.visited = undefined
@@ -781,14 +908,21 @@ const LAYERS = ['adapter', 'identity wrapper', 'provider switch', 'workspace acc
 /** The workspace's accepted state and its activity publication, which the verifying mode also shadows through the shim. */
 const SHADOWED = ['workspace accept', 'workspace publication'] as const
 const LAYERS_RUN: Record<Scenario, readonly string[]> = { '1 streaming': LAYERS, '3 streaming': LAYERS, send: LAYERS,
-  saveAnswerDraft: ['workspace publication'], typeInComposer: [], openThread: [] }
+  saveAnswerDraft: ['workspace publication'], typeInComposer: [], openThread: [], watcherToolCall: [] }
 const WHERE = SITES ? '' : ' Run it with SOTTO_WORK_SITES=1 to see where the serializations, thread visits and copied objects that grew come from.'
 
+// The counts are the same under Node 24 and Node 26 (#2402): Node 26 read one publish more per send only while the test's
+// clock moved on during a send's file work, which it now waits for (`fileRequests`).
 describe.each(TRACKS)('main\'s work at the owner\'s scale on %s (#1232)', track => {
   it('builds the owner\'s world', () => {
     expect(measured[track].owner.counts).toMatchObject({ threads: 250, remoteThreads: 40, retirements: 256, remoteRetirements: 40, operations: 150, requests: 160, watches: 5, delegations: 40 })
     expect(measured[track].quarterHistory.counts).toMatchObject({ threads: 250, remoteThreads: 10, retirements: 64, operations: 38, requests: 40 })
     expect(measured[track].quarterThreads.counts).toMatchObject({ threads: 63, remoteThreads: 40, retirements: 256, operations: 150, requests: 160 })
+    if (track === 'owl') expect(measured[track].longWatcher.counts).toMatchObject({ threads: 250, retirements: 256, operations: 1_500, requests: 1_600, watches: 5 })
+    // The long Watcher thread is shown back into its archive, and a page of archived work is read back (#1759); the
+    // owner's is shown back to its first message, all of it live.
+    if (track === 'owl') expect(measured[track].longWatcher.counts.recalledWatcherOperations).toBeGreaterThan(0)
+    if (track === 'owl') expect(measured[track].owner.counts.recalledWatcherOperations).toBe(0)
   })
   // With SOTTO_VERIFY_THREAD_CHANGES=1, every layer's publications are worked into thread changes and applied to a shadow
   // map that is checked against the layer's whole snapshot after every change, through every scenario at every shape.
@@ -810,7 +944,7 @@ describe.each(TRACKS)('main\'s work at the owner\'s scale on %s (#1232)', track 
     const history = KINDS.flatMap(kind => {
       const held = known(track, scenario, kind), growth = held?.growth[scenario]
       if (all[kind] <= (growth === undefined ? few[kind] * SLACK.ratio + SLACK.plus : few[kind] * growth)) return []
-      return [`${NAMES[kind]} grew from ${few[kind]} to ${all[kind]}${held ? `, more than the ${growth} times #1248 holds it to for ${held.why}` : ''}${grewAt(kind, quarterHistory.sites[scenario], owner.sites[scenario])}`]
+      return [`${NAMES[kind]} grew from ${few[kind]} to ${all[kind]}${held ? `, more than the ${growth} times KNOWN_HISTORY_GROWTH holds it to for ${held.why}` : ''}${grewAt(kind, quarterHistory.sites[scenario], owner.sites[scenario])}`]
     })
     // All three checks report, so a failure names everything that grew, along either line and against the budget.
     expect.soft(history, `${what}, the work grew with the history (the owner's ${owner.threads} threads on this computer held, a quarter of their history ${show(few)}, all of it ${show(all)}): ${history.join('; ')}. Do work bounded by what changed, and read state without copying it.${WHERE}`).toEqual([])
@@ -824,7 +958,7 @@ describe.each(TRACKS)('main\'s work at the owner\'s scale on %s (#1232)', track 
     const budget = BUDGET[track]?.[scenario]
     const over = budget ? KINDS.filter(kind => all[kind] > budget[kind]).map(kind => {
       const held = known(track, scenario, kind)
-      return `${NAMES[kind]}: ${all[kind]}, budget ${budget[kind]}${held ? ` (today's count, held there until #1248 stops ${held.why})` : ''}`
+      return `${NAMES[kind]}: ${all[kind]}, budget ${budget[kind]}${held ? ` (today's count, held there for ${held.why})` : ''}`
     }) : ['no budget']
     expect.soft(over, `${what}, at the owner's scale the work is over its budget (${show(all)}): ${over.join('; ')}.`).toEqual([])
     for (const [shape, { sites }] of Object.entries(measured[track])) {
@@ -832,6 +966,19 @@ describe.each(TRACKS)('main\'s work at the owner\'s scale on %s (#1232)', track 
       expect.soft(ran, `${what} at ${shape}, the layers whose thread records were counted are not the ones this scenario runs. A hook that no longer runs reads as no work; count that layer where it now hands on its threads.`)
         .toEqual([...LAYERS_RUN[scenario]].sort())
     }
+  })
+})
+
+// Zach's bar (October 28, 2026): a thread may be as long as the user likes without the app slowing down, Watcher's own
+// included. The longest Watcher record measured here holds ten times the owner's history's requests and operations.
+describe('main\'s work with a long Watcher thread on Owl', () => {
+  it.each(Object.keys(SCENARIOS) as Scenario[])('%s: the same as with a short one', scenario => {
+    const short = measured.owl.owner.scenarios[scenario], long = measured.owl.longWatcher.scenarios[scenario]
+    const grew = KINDS.flatMap(kind => {
+      if (long[kind] <= short[kind] * SLACK.ratio + SLACK.plus) return []
+      return [`${NAMES[kind]} grew from ${short[kind]} to ${long[kind]}${grewAt(kind, measured.owl.owner.sites[scenario], measured.owl.longWatcher.sites[scenario])}`]
+    })
+    expect(grew, `On Owl, ${SCENARIOS[scenario]}, the work grew with the length of Watcher's thread (${measured.owl.owner.counts.requests} requests and ${measured.owl.owner.counts.operations} operations in its record ${show(short)}, ${measured.owl.longWatcher.counts.requests} and ${measured.owl.longWatcher.counts.operations} ${show(long)}): ${grew.join('; ')}. Read Watcher's record without copying it, and do work bounded by what changed.${WHERE}`).toEqual([])
   })
 })
 

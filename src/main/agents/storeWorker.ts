@@ -1,14 +1,14 @@
 import { existsSync } from 'node:fs'
-import { join } from 'node:path'
 import { MessageChannel, receiveMessageOnPort, Worker, type MessagePort } from 'node:worker_threads'
 import type { AgentActivity } from '../../shared/agentActivity'
+import { resolveBuiltWorkerPath } from '../builtWorkerPath'
 import { SAVE_SYNCHRONOUS } from '../storage/sqliteDurability'
 import { isImmutableActivities, isImmutableActivity, ownBuiltActivity } from './activitySnapshots'
-import type { ActivityListEntry, ActivityReadBack, ThreadStoreWrite, ThreadStoreWriteOutcome } from './threadStoreWriter'
-import { CONTROL, LIFE, type StoreWorkerData, type WireActivityEntry, type WireWrite, type WorkerAnswer, type WorkerMessage, type WorkerReadAnswer, type WorkerRequest } from './storeWorkerProtocol'
+import type { ActivityListEntry, ActivityReadBack, PromptsReadBack, ThreadStoreWrite, ThreadStoreWriteOutcome, WindowReadBack, WordsReadBack } from './threadStoreWriter'
+import { CONTROL, LIFE, type StoreWorkerData, type WireActivityEntry, type WireWrite, type WorkerAnswer, type WorkerMessage, type WorkerPromptsAnswer, type WorkerReadAnswer, type WorkerRequest, type WorkerWindowAnswer, type WorkerWordsAnswer } from './storeWorkerProtocol'
 
 export { CHECKPOINT, CONTROL, LIFE } from './storeWorkerProtocol'
-export type { StoreWorkerData, WireActivityEntry, WireWrite, WorkerAnswer, WorkerMessage, WorkerReadAnswer, WorkerRequest } from './storeWorkerProtocol'
+export type { StoreWorkerData, WireActivityEntry, WireWrite, WorkerAnswer, WorkerMessage, WorkerPromptsAnswer, WorkerReadAnswer, WorkerRequest } from './storeWorkerProtocol'
 
 /**
  * Main's side of the store worker (#1457, ADR-0016's October 26 amendment): the worker thread (`threadStoreWorker.ts`)
@@ -19,7 +19,7 @@ export type { StoreWorkerData, WireActivityEntry, WireWrite, WorkerAnswer, Worke
  * that failed to start), the store writes on main as it did before. A worker that goes without being stopped hands back
  * every write it had not answered, in order, saying whether it had begun it, so the store can finish them on main.
  */
-export const BUILT_STORE_WORKER = join(__dirname, 'threadStoreWorker.js')
+export const BUILT_STORE_WORKER = resolveBuiltWorkerPath('threadStoreWorker.js', __dirname)
 /** How long after its last checkpoint the worker runs a PASSIVE one, which takes no lock a read waits for. */
 export const CHECKPOINT_INTERVAL_MS = 500
 /**
@@ -64,15 +64,27 @@ interface Pending { readonly id: number; readonly write: ThreadStoreWrite; reado
 /** A write the worker went without answering, handed back in the order posted; `started` says whether it had begun it. */
 export interface UnansweredWrite { readonly write: ThreadStoreWrite; readonly started: boolean; readonly settle: (result: StoreWorkerResult) => void }
 
-/** The list last sent for one thread, so the next can go as what changed. */
+/** The list last sent for one thread, or read back from the worker, so the next can go as what changed. */
 interface SentList { readonly version: number; readonly list: readonly AgentActivity[]; readonly records: ReadonlyMap<string, AgentActivity> }
 
 export class StoreWorker {
   private readonly pending = new Map<number, Pending>()
   /** Stored threads' activity being read back, each heard once: its records, that they could not be read, or lost. */
-  private readonly reads = new Map<number, { readonly settle: (result: ActivityReadBack) => void; readonly records: AgentActivity[] }>()
+  private readonly reads = new Map<number, { readonly settle: (result: ActivityReadBack) => void; readonly records: AgentActivity[]; readonly threadId: string; readonly version: number }>()
   private nextRead = 1
+  /** The message scrubber's reads on their way, each heard once: its prompts, that they could not be read, or lost. */
+  private readonly promptReads = new Map<number, (result: PromptsReadBack) => void>()
+  /** Search threads' reads of what was said on their way, each heard once: what was found, that it could not be read, or lost. */
+  private readonly wordReads = new Map<number, (result: WordsReadBack) => void>()
+  /** Pane message-window reads on their way, each heard once: the window and annotations, unreadable, or lost. */
+  private readonly windowReads = new Map<number, (result: WindowReadBack) => void>()
   private readonly sent = new Map<string, SentList>()
+  /**
+   * The read whose list becomes each thread's last sent once it arrives whole (#1645). The worker keeps the list it read
+   * under the read's version; a write posted after the read that changes what the worker keeps for the thread lets the read
+   * go, so main never sends changes to a list the worker has replaced.
+   */
+  private readonly bases = new Map<string, number>()
   private nextId = 1
   private nextVersion = 1
   private gone = false
@@ -132,9 +144,48 @@ export class StoreWorker {
   read(threadId: string, settle: (result: ActivityReadBack) => void): void {
     if (this.gone || this.stopping) { settle({ lost: true }); return }
     const read = this.nextRead++
-    this.reads.set(read, { settle, records: [] })
+    const version = this.nextVersion++
+    this.reads.set(read, { settle, records: [], threadId, version })
+    this.bases.set(threadId, read)
     this.port.ref()
-    this.port.postMessage({ kind: 'read-activities', read, threadId } satisfies WorkerRequest)
+    this.port.postMessage({ kind: 'read-activities', read, threadId, version } satisfies WorkerRequest)
+  }
+
+  /**
+   * Reads the prompts above a pane's window on the worker (ADR-0109), behind every write posted before it, leaving out the
+   * wake-ups main names and those the worker's store holds; `settle` hears
+   * once what came back. A worker that goes or stops first answers it lost, and the caller reads on main.
+   */
+  readPrompts(threadId: string, beforeMessageId: string, wakeUps: ReadonlySet<string>, settle: (result: PromptsReadBack) => void): void {
+    if (this.gone || this.stopping) { settle({ lost: true }); return }
+    const read = this.nextRead++
+    this.promptReads.set(read, settle)
+    this.port.ref()
+    this.port.postMessage({ kind: 'read-prompts', read, threadId, beforeMessageId, wakeUps: [...wakeUps] } satisfies WorkerRequest)
+  }
+
+  /**
+   * Reads which threads' messages hold `query` on the worker, for Search threads, behind every write posted before it;
+   * `settle` hears once what came back. A worker that goes or stops first answers it lost, and the caller reads on main.
+   */
+  readWords(query: string, settle: (result: WordsReadBack) => void): void {
+    if (this.gone || this.stopping) { settle({ lost: true }); return }
+    const read = this.nextRead++
+    this.wordReads.set(read, settle)
+    this.port.ref()
+    this.port.postMessage({ kind: 'read-words', read, query } satisfies WorkerRequest)
+  }
+
+  /**
+   * Reads a thread's message window and store-held annotations on the worker (#2733), behind every write posted before it;
+   * `settle` hears once what came back. A worker that goes or stops first answers it lost, and the caller reads on main.
+   */
+  readWindow(threadId: string, turns: number, settle: (result: WindowReadBack) => void): void {
+    if (this.gone || this.stopping) { settle({ lost: true }); return }
+    const read = this.nextRead++
+    this.windowReads.set(read, settle)
+    this.port.ref()
+    this.port.postMessage({ kind: 'read-window', read, threadId, turns } satisfies WorkerRequest)
   }
 
   /** Whether the worker has begun this write, so what it commits may already show to main's reads. */
@@ -192,8 +243,35 @@ export class StoreWorker {
   async terminate(): Promise<void> { await this.worker.terminate() }
 
   private heard(message: WorkerMessage): void {
-    if ('read' in message) this.readAnswered(message)
+    if ('promptsRead' in message) this.promptsAnswered(message)
+    else if ('wordsRead' in message) this.wordsAnswered(message)
+    else if ('windowRead' in message) this.windowAnswered(message)
+    else if ('read' in message) this.readAnswered(message)
     else this.answered(message)
+  }
+
+  private promptsAnswered(answer: WorkerPromptsAnswer): void {
+    const settle = this.promptReads.get(answer.promptsRead)
+    if (!settle) return
+    this.promptReads.delete(answer.promptsRead)
+    this.unrefIfIdle()
+    settle(answer.answer === undefined ? { unreadable: true } : { prompts: answer.answer })
+  }
+
+  private wordsAnswered(answer: WorkerWordsAnswer): void {
+    const settle = this.wordReads.get(answer.wordsRead)
+    if (!settle) return
+    this.wordReads.delete(answer.wordsRead)
+    this.unrefIfIdle()
+    settle(answer.answer === undefined ? { unreadable: true } : { words: answer.answer })
+  }
+
+  private windowAnswered(answer: WorkerWindowAnswer): void {
+    const settle = this.windowReads.get(answer.windowRead)
+    if (!settle) return
+    this.windowReads.delete(answer.windowRead)
+    this.unrefIfIdle()
+    settle(answer.answer === undefined ? { unreadable: true } : { data: answer.answer })
   }
 
   private readAnswered(answer: WorkerReadAnswer): void {
@@ -210,6 +288,11 @@ export class StoreWorker {
     }
     this.reads.delete(answer.read)
     this.unrefIfIdle()
+    if (this.bases.get(read.threadId) === answer.read) {
+      this.bases.delete(read.threadId)
+      // The records main holds now are the worker's, copied: the next save sends the ones that changed (`list`).
+      if (answer.activities !== undefined) this.sent.set(read.threadId, { version: read.version, list: read.records, records: new Map(read.records.map(record => [record.id, record])) })
+    }
     read.settle(answer.activities === undefined ? { unreadable: true } : { activities: read.records })
   }
 
@@ -218,11 +301,20 @@ export class StoreWorker {
     const reads = [...this.reads.values()]
     this.reads.clear()
     for (const { settle } of reads) settle({ lost: true })
+    const prompts = [...this.promptReads.values()]
+    this.promptReads.clear()
+    for (const settle of prompts) settle({ lost: true })
+    const words = [...this.wordReads.values()]
+    this.wordReads.clear()
+    for (const settle of words) settle({ lost: true })
+    const windows = [...this.windowReads.values()]
+    this.windowReads.clear()
+    for (const settle of windows) settle({ lost: true })
   }
 
   /** Lets the port go once nothing waits for an answer, so an idle worker keeps nothing alive. */
   private unrefIfIdle(): void {
-    if (!this.pending.size && !this.reads.size && !this.gone) this.port.unref()
+    if (!this.pending.size && !this.reads.size && !this.promptReads.size && !this.wordReads.size && !this.windowReads.size && !this.gone) this.port.unref()
   }
 
   private answered(answer: WorkerAnswer): void {
@@ -232,8 +324,8 @@ export class StoreWorker {
     this.unrefIfIdle()
     const failed = new Set(answer.failed)
     // A list that did not commit is sent whole next time, so the worker never rebuilds from one it lacks.
-    for (const threadId of failed) this.sent.delete(threadId)
-    if (answer.error !== undefined && failed.size === 0) this.sent.clear()
+    for (const threadId of failed) this.sendWholeNext(threadId)
+    if (answer.error !== undefined && failed.size === 0) this.sendAllWholeNext()
     const error = answer.error === undefined ? undefined : Object.assign(new Error(answer.error.message), { name: answer.error.name })
     pending.settle({ outcome: { failed, ...(error === undefined ? {} : { error }), ...(answer.removed === undefined ? {} : { removed: answer.removed }), ...(answer.memory ? { memory: true } : {}) } })
   }
@@ -254,7 +346,7 @@ export class StoreWorker {
     const applying = Atomics.load(this.control, CONTROL.APPLYING)
     const unanswered = [...this.pending.values()].sort((a, b) => a.id - b.id)
     this.pending.clear()
-    this.sent.clear()
+    this.sendAllWholeNext()
     if (!wasGone) {
       try { this.port.close() } catch { /* Already closed. */ }
       void this.worker.terminate().catch(() => undefined)
@@ -265,15 +357,27 @@ export class StoreWorker {
     this.readsLost()
   }
 
+  /** This thread's next list goes whole: neither the list last sent nor a read on its way is a base for it any more. */
+  private sendWholeNext(threadId: string): void {
+    this.sent.delete(threadId)
+    this.bases.delete(threadId)
+  }
+
+  /** Every thread's next list goes whole. */
+  private sendAllWholeNext(): void {
+    this.sent.clear()
+    this.bases.clear()
+  }
+
   /** The write as it crosses: activity lists as what changed since the last sent. */
   private wire(write: ThreadStoreWrite, preserved: () => readonly string[]): WireWrite {
     switch (write.kind) {
       case 'activities': return { kind: 'activities', entries: write.entries.map(entry => this.list(entry)) }
       case 'activity-list': return { kind: 'activity-list', flushed: write.flushed, entry: this.list(write) }
-      case 'history-off': this.sent.clear(); return { ...write, preserved: preserved() }
-      case 'history-on': this.sent.clear(); return write
-      case 'activities-released': this.sent.delete(write.threadId); return write
-      case 'forget': for (const threadId of write.threadIds) this.sent.delete(threadId); return write
+      case 'history-off': this.sendAllWholeNext(); return { ...write, preserved: preserved() }
+      case 'history-on': this.sendAllWholeNext(); return write
+      case 'activities-released': this.sendWholeNext(write.threadId); return write
+      case 'forget': for (const threadId of write.threadIds) this.sendWholeNext(threadId); return write
       default: return write
     }
   }
@@ -281,6 +385,8 @@ export class StoreWorker {
   private list(entry: ActivityListEntry): WireActivityEntry {
     const { threadId, activities, epoch } = entry
     const version = this.nextVersion++
+    // The worker replaces what it holds for the thread with this list, so a read on its way is not a base any more.
+    this.bases.delete(threadId)
     const last = this.sent.get(threadId)
     // Only a certified list, frozen and owned whole, is known to be unchanged by being the same list: an array that is not
     // may have had records replaced, removed or reordered where it is, so it is read again each time.

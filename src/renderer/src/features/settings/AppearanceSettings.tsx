@@ -5,17 +5,19 @@ import { msg, plural } from '@lingui/core/macro'
 import { Trans, useLingui } from '@lingui/react/macro'
 
 import type { SottoPlatform } from '../../../../shared/platform'
-import type { InterfaceLanguageSetting } from '../../../../shared/interfaceLanguages'
+import { INTERFACE_LANGUAGE_SHOWN, type InterfaceLanguageSetting } from '../../../../shared/interfaceLanguages'
 import type { AppSettings, ReducedMotion, SettingsPatch } from '../../../../shared/settings'
 import { APPEARANCE_CONTRAST, type ThemeDefinition } from '../../../../shared/themes/library'
 import { Button } from '../../components/Button'
 import { Card } from '../../components/Card'
 import { Field } from '../../components/Field'
+import { Toggle } from '../../components/Toggle'
 import { Select } from '../../components/Select'
 import { platformCopy } from '../../platformCopy'
 import { appearancePreview, glassPaints, resolveAppearance, useAppearancePreviewVersion, useSystemPrefersDark, type AppearanceChoice } from '../../state/appearance'
 import { messageIn, useInterfaceLanguageState } from '../../state/interfaceLanguage'
 import { useOwlFeature } from '../../state/owlFeature'
+import { creatureShown, useLardoOffered } from '../../state/creature'
 import { LanguagePicker } from './LanguagePicker'
 import { shownWords, type LaterWords } from './laterWords'
 import { MenuBarOwlSettings } from './MenuBarOwlSettings'
@@ -77,8 +79,13 @@ export function AppearanceSettings({ settings, platform, onSave, getSettings, on
   const { t } = useLingui()
   const systemDark = useSystemPrefersDark()
   const menuBarOwl = useOwlFeature('menu-bar-owl') && platform === 'darwin'
+  const hideMenuBarIcon = useOwlFeature('hide-menu-bar-icon')
   const creatureToggle = useOwlFeature('creature-toggle')
-  const interfaceLanguage = useOwlFeature('interface-language')
+  // A creature this build holds (Lardo, outside Owl) shows and is marked as Sotto's own; the saved choice stays as it was.
+  const creature = creatureShown(settings.creature, useLardoOffered())
+  const clickEffect = useOwlFeature('click-effect')
+  // Hidden on Owl too until the desktop catalogs are drafted (#1684).
+  const interfaceLanguage = useOwlFeature('interface-language') && INTERFACE_LANGUAGE_SHOWN
   const watcherOn = useOwlFeature('watcher')
   const nightFalls = useOwlFeature('night-falls') && watcherOn
   const { system: computerLanguage } = useInterfaceLanguageState()
@@ -144,7 +151,7 @@ export function AppearanceSettings({ settings, platform, onSave, getSettings, on
 
   // Where the page is narrow the preview stands above the cards, so it comes first; beside them, it comes after.
   const preview = <AppearancePreview key="preview" shown={shown} systemDark={systemDark} system={system} still={settings.reducedMotion === 'on'}
-    creature={settings.creature} showCreature={!creatureToggle || settings.showCreature} watcher={watcherOn} place={settings.watcherScene} />
+    creature={creature} showCreature={!creatureToggle || settings.showCreature} watcher={watcherOn} place={settings.watcherScene} />
 
   const cards = (
     <div className="appearance-studio__cards" key="cards">
@@ -167,7 +174,7 @@ export function AppearanceSettings({ settings, platform, onSave, getSettings, on
         <h3 id={detailsId}>{t({ message: 'Details', comment: 'A card on Settings > Appearance: effort color, creature, contrast and language' })}</h3>
         <div className="settings-rows">
           <EffortColorChoice value={shown.effortColor} onChoose={effortColor => void choose({ effortColor }, msg`Effort color saved.`)} />
-          <CreatureChoice value={settings.creature} shown={!creatureToggle || settings.showCreature} onShow={creatureToggle ? showCreature => void onSave({ showCreature }, showCreature ? msg`Creature shown.` : msg`Creature hidden.`).catch(() => false) : undefined} onChoose={creature => void onSave({ creature }, msg`Creature saved.`).catch(() => false)} />
+          <CreatureChoice value={creature} shown={!creatureToggle || settings.showCreature} onShow={creatureToggle ? showCreature => void onSave({ showCreature }, showCreature ? msg`Creature shown.` : msg`Creature hidden.`).catch(() => false) : undefined} onChoose={creature => void onSave({ creature }, msg`Creature saved.`).catch(() => false)} />
           <WatcherSceneChoice value={settings.watcherScene} onChoose={watcherScene => onSave({ watcherScene }, msg`Watcher scene saved.`).catch(() => false)} />
           <AppearanceSlider
             label={t`Contrast`}
@@ -181,7 +188,9 @@ export function AppearanceSettings({ settings, platform, onSave, getSettings, on
           {interfaceLanguage
             ? <LanguagePicker value={settings.interfaceLanguage} onChoose={choice => void chooseLanguage(choice)} />
             : null}
-          {menuBarOwl ? <MenuBarOwlSettings body={settings.menuBarOwlBody} eyes={settings.menuBarOwlEyes} onChoose={(patch, text) => void onSave(patch, text).catch(() => false)} /> : null}
+          {menuBarOwl ? <MenuBarOwlSettings body={settings.menuBarOwlBody} eyes={settings.menuBarOwlEyes} shown={!hideMenuBarIcon || settings.showMenuBarIcon}
+            onChoose={(patch, text) => void onSave(patch, text).catch(() => false)}
+            onShow={hideMenuBarIcon ? showMenuBarIcon => void onSave({ showMenuBarIcon }, showMenuBarIcon ? msg`Menu bar icon shown.` : msg`Menu bar icon hidden.`).catch(() => false) : undefined} /> : null}
         </div>
       </section>
 
@@ -194,6 +203,8 @@ export function AppearanceSettings({ settings, platform, onSave, getSettings, on
               <option value="on">{t`Reduce motion`}</option>
             </Select>
           </Field>
+          {clickEffect ? <Toggle setting="click-effect" label={t`Click effect`} checked={settings.clickEffect} onCheckedChange={checked => void onSave({ clickEffect: checked }, checked ? msg`Click effect on.` : msg`Click effect off.`).catch(() => false)}
+            description={t`A press anywhere but the composer or the sidebar sends waves of 0s and 1s in the accent through the room behind it. They never cover what you pressed. Reduced motion turns them off.`} /> : null}
           {nightFalls ? <NightFallsSettings settings={settings} onSave={patch => onSave(patch).catch(() => false)} /> : null}
         </div>
       </section>

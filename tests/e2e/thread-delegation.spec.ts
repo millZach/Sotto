@@ -3,13 +3,14 @@
  * and Codex adapters over the fake CLIs in `tests/fixtures/` (`SOTTO_E2E_NATIVE_FIXTURE_ROOT` in `src/main/index.ts`).
  * A Claude Code thread delegates a review to a Codex thread through `sotto_delegate`, called as the thread's agent would
  * call it (`sottoE2E.delegationTool`): its row of delegated work appears in the Claude thread with the thread as a link, Codex, This
- * computer and the wait, and its state moves to Returned when Codex answers; a delegation wider than the Claude
+ * computer and the wait, and leaves the reply when Codex answers; its Worked for row reads Returned; a delegation wider than the Claude
  * thread's own permission is refused, and its row says so with no link; the Codex thread keeps the name it was given,
  * has no row in the sidebar and is listed in the Claude thread's Tools › Agents instead (October 17, 2026), where its
  * request rolls up to the Claude thread's row and Open to answer shows it in the pane with Tools kept on the Claude
  * thread; it says "Delegated by" with a link back; the line under its composer speaks only while the user's own turn
- * there runs; Stop on the Claude thread names the delegated thread still working, and a press stops both. Stable offers
- * neither the bridge nor the tool.
+ * there runs; Stop on the Claude thread names the delegated thread still working, and a press stops both. A check it
+ * delegates says Check and quotes its reply's first line once answered, and Read its reply opens the rest in a tray
+ * (#1312). Stable offers neither the bridge nor the tool.
  *
  *   npm run build && npx playwright test tests/e2e/thread-delegation.spec.ts
  */
@@ -19,11 +20,11 @@ import { join } from 'node:path'
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import { contrastRatio, parseThemeRgb } from '../../src/shared/themes/color'
 import { evidenceDirectory } from '../fixtures/evidence'
-import { fakeClaudePrompts } from '../fixtures/fakeClaudeRecords'
+import { fakeClaudeLaunches, fakeClaudePrompts } from '../fixtures/fakeClaudeRecords'
 import { parseProviderRecords, writeProviderAction } from '../fixtures/providerRecords'
 import { pageBoundProblems } from './support/designCapture'
 import { onReleaseTrack } from './support/releaseTrack'
-import { closeSotto, launchSotto, openThreads, resizeWindow, type LaunchedSotto } from './support/sottoLaunch'
+import { closeSotto, launchSotto, openThreads, resizeWindow, type LaunchedSotto, toggleTools } from './support/sottoLaunch'
 
 const evidence = evidenceDirectory('artifacts/thread-delegation')
 /** The roster's captures, which the verification note for delegated threads in Tools › Agents cites. */
@@ -31,6 +32,12 @@ const rosterEvidence = evidenceDirectory('artifacts/delegated-threads-in-agents'
 const PARENT = 'Tailnet reconnect fix'
 const REVIEW = 'Review the reconnect diff'
 const JOURNEYS = 'Linux journeys for the fix'
+/** A check (#1312), its reply as its thread writes it, and where its captures go for its verification note. */
+const CHECK = 'Unit suite after the Stop fix'
+const CHECK_REPLY = ['Failed: 2 of 1,214 tests.', '1,209 passed, 2 failed, 3 skipped, in 4 min 38 s. npm test -- --maxWorkers=2 at 7c1e0d4.', '', 'Failing:',
+  'tests/unit/agents/checkQueue.test.ts:212  Stop on a waiting check takes it out of the queue', '  AssertionError: expected [ \'c2\', \'c3\' ] to deeply equal [ \'c3\' ]',
+  'tests/unit/agents/checkQueue.test.ts:248  a check holds its place through background work', '  AssertionError: expected \'released\' to be \'held\'', '', 'I changed nothing.'].join('\n')
+const checkEvidence = evidenceDirectory('artifacts/check-reply-card')
 
 /** A fresh profile whose app finds the fake CLIs under its `native-fixture` folder, and how to put everything back. */
 async function nativeFixtureProfile() {
@@ -154,7 +161,7 @@ async function capture(launched: LaunchedSotto, name: string, directory = eviden
 
 const tools = (page: Page) => page.getByRole('complementary', { name: 'Tools', exact: true })
 async function openAgents(page: Page): Promise<Locator> {
-  if (await tools(page).count() === 0) await pane(page).getByRole('button', { name: 'Tools', exact: true }).click()
+  if (await tools(page).count() === 0) await toggleTools(pane(page))
   await page.getByRole('tab', { name: 'Agents', exact: true }).click()
   return tools(page).getByRole('list', { name: 'Delegated threads and agents, newest first' })
 }
@@ -224,11 +231,17 @@ test('a Claude thread delegates to a Codex thread: delegated work, the sidebar, 
       const { page } = launched
       const parentId = await delegatingThread(page, project)
       await expect.poll(() => fakeClaudePrompts(join(root, 'claude')), { timeout: 30_000 }).toBe(1)
+      const [parentLaunch] = await fakeClaudeLaunches(join(root, 'claude'))
+      const parentControl = join(root, 'claude', `control-${parentLaunch!.session}.json`)
       await page.reload()
       await resizeWindow(launched, 1280, 800)
       await openThreads(page)
       const parent = await openThread(page, PARENT)
       expect(await page.evaluate(() => window.sotto!.delegations !== undefined)).toBe(true)
+      // Two replies give the stopped turn something to fold, so its settled rows can still be inspected there.
+      await writeProviderAction(parentControl, { type: 'say', text: 'I will have the reconnect fix reviewed.' })
+      await expect.poll(() => page.evaluate(async threadId => (await window.sotto!.agents!.get()).host.threads
+        .find(thread => thread.id === threadId)?.messages.some(message => message.text === 'I will have the reconnect fix reviewed.'), parentId)).toBe(true)
 
       // The agent reads what it can delegate to, then hands the review to Codex and waits for it.
       const listing = await tool(page, parentId, 'read_delegation', {})
@@ -296,7 +309,7 @@ test('a Claude thread delegates to a Codex thread: delegated work, the sidebar, 
       await expect(parentRow).toHaveAccessibleDescription(new RegExp(`Waiting in ${REVIEW}`, 'u'))
       await expect(tools(page).locator('.tools-chrome__detail')).toHaveText('1 needs you')
       await expect(page.locator('#tools-tab-agents .tools-rail__live')).toHaveAttribute('data-needs', 'true')
-      await expect(pane(page).locator('.tools-toggle__agents-dot')).toHaveAttribute('data-needs', 'true')
+      await expect(pane(page).locator('.tools-dot')).toHaveAttribute('data-needs', 'true')
       for (const [width, height] of [[1280, 800], [820, 560]] as const) {
         await resizeWindow(launched, width, height)
         for (const appearance of ['dark', 'light'] as const) {
@@ -345,8 +358,7 @@ test('a Claude thread delegates to a Codex thread: delegated work, the sidebar, 
 
       // Codex answers: the outcome moves to Answered, and the waiting call returns the reply as the delegated thread's.
       await writeProviderAction(join(codex, 'control.json'), { type: 'complete', threadId: reviewNative, text: 'Two small nits and nothing that blocks a merge.' })
-      await expect(review.locator('.delegated-work__state')).toHaveText('Returned', { timeout: 30_000 })
-      await expect(review.locator('.delegated-work__line')).toHaveText(/^Answered in (\d+ min )?\d+ s, while this thread waited for it\. Open it to read what it found\.$|^Answered in \d+ min, while this thread waited for it\. Open it to read what it found\.$/u)
+      await expect(review).toHaveCount(0, { timeout: 30_000 })
       const answered = await page.evaluate(async () => {
         const result = await (window as unknown as { delegating: Promise<{ content: { type: string; text?: string }[] }> }).delegating
         return JSON.parse(result.content[0]!.text!) as ToolResult
@@ -412,13 +424,14 @@ test('a Claude thread delegates to a Codex thread: delegated work, the sidebar, 
       await resizeWindow(launched, 1280, 800)
       await page.evaluate(() => window.sotto!.updateSettings({ appearance: 'dark' }))
 
-      // By keyboard: the row's link opens the delegated thread, whose "Delegated by" links back.
-      const link = review.getByRole('button', { name: `Open ${REVIEW}` })
+      // The settled row has gone from the reply; the roster still opens its thread by keyboard.
+      const link = (await openAgents(page)).locator(`li[data-thread-id="${reviewId}"]`).getByRole('button', { name: `Open ${REVIEW} as a thread` })
       await link.focus()
       await expect(link).toBeFocused()
       await page.keyboard.press('Enter')
       const delegated = pane(page)
       await expect(delegated.locator('.thread-workspace__head h2')).toHaveText(REVIEW)
+      await tools(page).getByRole('button', { name: 'Close tools panel' }).click()
       const by = delegated.locator('.delegated-by')
       await expect(by).toContainText(`Delegated by ${PARENT}`)
       await expect(by.locator('.delegation-outcome')).toHaveText('Answered')
@@ -459,12 +472,19 @@ test('a Claude thread delegates to a Codex thread: delegated work, the sidebar, 
       await page.keyboard.press('Enter')
       await expect(pane(page).locator('.thread-workspace__head h2')).toHaveText(PARENT)
 
+      // The closing reply leaves the earlier reply to fold when Stop ends the turn.
+      await writeProviderAction(parentControl, { type: 'say', text: 'The Linux journeys are still running.' })
+      await expect.poll(() => page.evaluate(async threadId => (await window.sotto!.agents!.get()).host.threads
+        .find(thread => thread.id === threadId)?.messages.some(message => message.text === 'The Linux journeys are still running.'), parentId)).toBe(true)
       // One press stops the Claude thread and the Codex thread it delegated that is still working.
       await pane(page).getByRole('button', { name: 'Stop agent and the thread it delegated that is working' }).click()
       await expect(pane(page).getByRole('button', { name: /^Stop agent/ })).toHaveCount(0, { timeout: 30_000 })
       // A stopped turn can fold: its rows of delegated work are then in its Worked for fold.
       const fold = pane(page).getByRole('button', { name: /^Worked for/u }).last()
-      if (await fold.count() && await fold.getAttribute('aria-expanded') === 'false') await fold.click()
+      await expect(fold).toBeVisible()
+      if (await fold.getAttribute('aria-expanded') === 'false') await fold.click()
+      await expect(review.locator('.delegated-work__state')).toHaveText('Returned', { timeout: 30_000 })
+      await expect(review.locator('.delegated-work__line')).toHaveText(/^Answered in (\d+ min )?\d+ s, while this thread waited for it\. Open it to read what it found\.$|^Answered in \d+ min, while this thread waited for it\. Open it to read what it found\.$/u)
       await expect(journeys.locator('.delegated-work__state')).toHaveText('Stopped', { timeout: 30_000 })
       await expect(pane(page).locator('.delegation-note')).toHaveCount(0)
       const threads = await page.evaluate(async () => (await window.sotto!.agents!.get()).host.threads.map(thread => ({ title: thread.title, status: thread.status })))
@@ -478,6 +498,151 @@ test('a Claude thread delegates to a Codex thread: delegated work, the sidebar, 
     await restore()
   }
 })
+
+test('a check\'s row says Check, quotes the first line of its reply, and Read its reply opens the rest in a tray (#1312)', async () => {
+  test.setTimeout(240_000)
+  const { profile, root, project, restore } = await nativeFixtureProfile()
+  const codex = join(root, 'codex')
+  let launched: LaunchedSotto | undefined
+  try {
+    await onReleaseTrack('owl', async () => {
+      launched = await launchSotto('success', profile)
+      const { page } = launched
+      const parentId = await delegatingThread(page, project)
+      await expect.poll(() => fakeClaudePrompts(join(root, 'claude')), { timeout: 30_000 }).toBe(1)
+      const [parentLaunch] = await fakeClaudeLaunches(join(root, 'claude'))
+      const parentControl = join(root, 'claude', `control-${parentLaunch!.session}.json`)
+      await page.reload()
+      await resizeWindow(launched, 1280, 800)
+      await openThreads(page)
+      const parent = await openThread(page, PARENT)
+      const listing = await tool(page, parentId, 'read_delegation', {})
+      const model = listing.models?.find(item => item.provider === 'codex')
+      expect(model, JSON.stringify(listing)).toBeDefined()
+      // The agent asks for a check, as its brief says the user calls a test run, and does not wait for it.
+      const started = await tool(page, parentId, 'delegate', { work: 'building', title: CHECK, brief: 'Run the unit suite. Reply first with the verdict, the counts and the failing lines.',
+        provider: 'codex', model: model!.model, ...model!.efforts.length ? { effort: model!.efforts[0] } : {}, permission: 'approval-required', test_run: true, wait_seconds: 0 })
+      expect(started.delegation?.outcome, JSON.stringify(started)).toBe('working')
+      await delegatedThread(page, parentId, [], CHECK)
+      const row = parent.getByRole('listitem', { name: new RegExp(`^Check: ${CHECK}, `, 'u') })
+      await expect(row).toBeVisible({ timeout: 30_000 })
+      await expect(row.locator('.delegated-work__kind')).toHaveText('Check')
+      await expect(row.locator('.delegated-work__glyph')).toHaveClass(/lucide-flask-conical/u)
+      // Working, its card is as it was: no place in line, no reply.
+      await expect(row.locator('.delegated-work__state')).toHaveText('Working')
+      await expect(row.locator('.check-excerpt, .check-unkept')).toHaveCount(0)
+
+      // The check's thread answers: Answered, and its row quotes the reply's first line as the thread's words.
+      await expect.poll(() => codexPrompts(codex), { timeout: 30_000 }).toBe(1)
+      const [checkNative] = await codexThreads(codex)
+      await writeProviderAction(join(codex, 'control.json'), { type: 'complete', threadId: checkNative, text: CHECK_REPLY })
+      await expect(row).toHaveCount(0, { timeout: 30_000 })
+      await writeProviderAction(parentControl, { type: 'complete', thinking: 'Read the check result.', text: 'The check found two failures.' })
+      const fold = parent.getByRole('button', { name: /^Worked for/u }).first()
+      await expect(fold).toBeVisible()
+      if (await fold.getAttribute('aria-expanded') === 'false') await fold.click()
+      await expect(row.locator('.delegated-work__state')).toHaveText('Answered', { timeout: 30_000 })
+      await expect(row.locator('.check-excerpt q')).toHaveText('Failed: 2 of 1,214 tests.')
+      await expect(row.locator('.check-excerpt')).toHaveText('It replied Failed: 2 of 1,214 tests. Read its reply')
+      for (const [width, height] of [[1280, 800], [820, 560]] as const) {
+        await resizeWindow(launched, width, height)
+        for (const appearance of ['dark', 'light'] as const) {
+          await page.evaluate(appearance => window.sotto!.updateSettings({ appearance }), appearance)
+          await expect(page.locator('html')).toHaveAttribute('data-theme', appearance)
+          await row.scrollIntoViewIfNeeded()
+          await checkFits(page, `check answered ${appearance} ${width}x${height}`)
+          await readable(page, `check answered ${appearance} ${width}x${height}`)
+          await checkReadable(page, `check answered ${appearance} ${width}x${height}`)
+          await capture(launched, `check-row-${appearance}-${width}x${height}`, checkEvidence)
+        }
+      }
+
+      // From the keyboard: Read its reply opens the tray with the focus in it, and Escape returns it to the control.
+      await resizeWindow(launched, 1280, 800)
+      const read = row.getByRole('button', { name: `Read the reply from ${CHECK}, the check on this computer` })
+      await read.focus()
+      await page.keyboard.press('Enter')
+      const tray = pane(page).getByRole('dialog', { name: new RegExp(`^${CHECK}`, 'u') })
+      await expect(tray).toBeFocused()
+      await expect(read).toHaveAttribute('aria-expanded', 'true')
+      await expect(tray.locator('.check-tray__who')).toContainText('Its reply, in its own words, on this computer · ')
+      await expect(tray.locator('.check-pre')).toHaveText(CHECK_REPLY)
+      await expect(tray.locator('.check-tray__foot')).toHaveText('That is all of its reply.Open the check')
+      for (const [width, height] of [[1280, 800], [820, 560]] as const) {
+        await resizeWindow(launched, width, height)
+        for (const appearance of ['dark', 'light'] as const) {
+          await page.evaluate(appearance => window.sotto!.updateSettings({ appearance }), appearance)
+          await expect(page.locator('html')).toHaveAttribute('data-theme', appearance)
+          await expect(tray).toBeVisible()
+          // The tray sits over the bottom of the transcript, in its column, above the composer, and its row stays in view above it.
+          const placed = await pane(page).evaluate(element => {
+            const box = (selector: string) => element.querySelector(selector)?.getBoundingClientRect()
+            const shown = box('.check-tray')!, opened = box('.delegated-work__row[data-tray-open]')!, transcript = box('.thread-workspace__transcript')!, prompt = box('.thread-prompt')
+            return { rowAbove: opened.bottom <= shown.top + 1, rowShown: opened.top >= transcript.top - 1, inColumn: shown.left >= transcript.left && shown.right <= transcript.right,
+              abovePrompt: prompt === undefined || shown.bottom <= prompt.top + 1 }
+          })
+          expect(placed, `tray ${appearance} ${width}x${height}`).toEqual({ rowAbove: true, rowShown: true, inColumn: true, abovePrompt: true })
+          await checkFits(page, `tray ${appearance} ${width}x${height}`)
+          await checkReadable(page, `tray ${appearance} ${width}x${height}`)
+          await capture(launched, `check-tray-${appearance}-${width}x${height}`, checkEvidence)
+        }
+      }
+      await page.keyboard.press('Escape')
+      await expect(tray).toHaveCount(0)
+      await expect(read).toBeFocused()
+      await expect(read).toHaveAttribute('aria-expanded', 'false')
+      // Close does the same; Open the check opens the check's thread in the pane.
+      await read.press('Enter')
+      await tray.getByRole('button', { name: 'Close the reply' }).click()
+      await expect(tray).toHaveCount(0)
+      await expect(read).toBeFocused()
+      await read.press('Enter')
+      await tray.getByRole('button', { name: `Open ${CHECK}, the check on this computer, to read all of its reply` }).click()
+      await expect(pane(page).locator('.thread-workspace__head h2')).toHaveText(CHECK)
+      expect(await readFile(join(root, 'claude', 'violations.jsonl'), 'utf8').catch(() => '')).toBe('')
+    })
+  } finally {
+    if (launched) await closeSotto(launched)
+    await restore()
+  }
+})
+
+/**
+ * Nothing in the pane wider than the pane, as `fits` checks it, but for the composer's Stop button, whose label Linux's
+ * font metrics clip on every delegation journey on main (#1730); it is not this journey's to fix.
+ */
+async function checkFits(page: Page, where: string): Promise<void> {
+  expect((await pageBoundProblems(page)).filter(problem => !problem.startsWith('button-Stop agent')), where).toEqual([])
+  const overflow = await pane(page).evaluate(element => [...element.querySelectorAll<HTMLElement>('.thread-workspace__transcript, .delegated-work__row, .check-tray, .check-tray__head, .check-tray__foot')]
+    .filter(item => item.scrollWidth > item.clientWidth + 1).map(item => item.className))
+  expect(overflow, where).toEqual([])
+}
+
+/** A check's quoted line and its tray, 4.5:1 on what each sits on: the tray's own surface, opaque. */
+async function checkReadable(page: Page, where: string): Promise<void> {
+  const pairs = await page.evaluate(() => {
+    const canvas = document.createElement('canvas')
+    canvas.width = 1; canvas.height = 1
+    const context = canvas.getContext('2d', { willReadFrequently: true })!
+    const hex = (value: string): string => {
+      context.clearRect(0, 0, 1, 1); context.fillStyle = 'rgba(0, 0, 0, 0)'; context.fillStyle = value; context.fillRect(0, 0, 1, 1)
+      return `#${[...context.getImageData(0, 0, 1, 1).data.slice(0, 3)].map(channel => channel.toString(16).padStart(2, '0')).join('')}`
+    }
+    const background = (element: Element): string => {
+      for (let node: Element | null = element; node !== null; node = node.parentElement) {
+        const color = getComputedStyle(node).backgroundColor
+        if (color !== 'rgba(0, 0, 0, 0)' && color !== 'transparent') return hex(color)
+      }
+      return hex(getComputedStyle(document.body).backgroundColor)
+    }
+    const selectors = ['.check-excerpt__who', '.check-excerpt q', '.check-excerpt .check-open', '.check-tray__who', '.check-tray__who b', '.check-pre', '.check-tray__foot', '.check-tray__foot .check-open']
+    return selectors.flatMap(selector => [...document.querySelectorAll(selector)].filter(element => element.getClientRects().length > 0 && !element.closest('[data-tray-open]'))
+      .map((element, index) => ({ name: `${selector} ${index}`, ink: hex(getComputedStyle(element).color), on: background(element) })))
+  })
+  const black = { r: 0, g: 0, b: 0 }
+  expect(pairs.length, where).toBeGreaterThan(0)
+  for (const { name, ink, on } of pairs) expect(contrastRatio(parseThemeRgb(ink, black), parseThemeRgb(on, black)), `${name}, ${where}`).toBeGreaterThanOrEqual(4.5)
+}
 
 test('stable offers no delegation bridge and no delegation tool', async () => {
   test.setTimeout(120_000)

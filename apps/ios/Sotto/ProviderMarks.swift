@@ -20,7 +20,8 @@ struct ProviderLogo: View, Equatable {
     }
     private static let assets: [String: String] = [
         "codex": "ProviderCodex", "claude": "ProviderClaude", "grok": "ProviderGrok", "devin": "ProviderDevin",
-        "muse": "ProviderMuse", "opencode": "ProviderOpenCode", "cursor": "ProviderCursor"
+        "muse": "ProviderMuse", "opencode": "ProviderOpenCode", "cursor": "ProviderCursor",
+        "deepseek": "ProviderDeepSeek", "antigravity": "ProviderAntigravity"
     ]
     /// The logo's name in the asset catalog, for each provider that has one.
     static func asset(_ providerID: String?) -> String? {
@@ -71,14 +72,16 @@ struct PlaceLine: View, Equatable {
     let watched: Bool
     let text: String
     var tone: ThemeRole = Palette.muted
+    /// How many lines the words may take; the thread list lets them wrap at the accessibility text sizes.
+    var lines: Int? = 1
     static func == (a: Self, b: Self) -> Bool {
         a.providerID == b.providerID && a.watched == b.watched && a.text == b.text
-            && a.tone.name == b.tone.name && a.tone.amount == b.tone.amount
+            && a.tone.name == b.tone.name && a.tone.amount == b.tone.amount && a.lines == b.lines
     }
     var body: some View {
         HStack(spacing: 5) {
             ProviderMarks(providerID: providerID, watched: watched)
-            Text(text).lineLimit(1)
+            Text(text).lineLimit(lines)
         }
         .font(.sotto(.small))
         .foregroundStyle(tone)

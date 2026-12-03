@@ -11,6 +11,7 @@ import { WATCHER_ROLES_PROMPT, WATCHER_SYSTEM_PROMPT, watcherSystemPrompt } from
 import { WATCHER_COMPACTED_NOTE, watcherRequestLine, watcherRequestNote, watcherTextAsTyped } from '../../src/main/agents/watcherRequestNote'
 import { WATCHER_WAKE_UP_PROMPT } from '../../src/main/agents/watcherNews'
 import { questionInstructions } from '../../src/main/agents/questionInstructions'
+import { WATCHER_QUESTION_TOOL_CLOSED } from '../../src/main/agents/nativeRequests'
 import type { AgentHost, WatcherProfileTools } from '../../src/main/agents/host'
 import type { ScopedThreadTools } from '../../src/main/agents/threadToolServer'
 import type { AgentRuntimeMode, AgentThread } from '../../src/shared/agents'
@@ -27,6 +28,7 @@ import { cursorModeArguments } from '../../src/main/agents/cursorModels'
 import { cursorFixture } from '../fixtures/fakeCursorFixture'
 import { interruptWatcherLiveTurn, observeWatcherLivePermissionAnswers } from '../fixtures/watcherLiveInterrupt'
 import type { RecordedRpc } from '../fixtures/adapterFixture'
+import { heldProvidersOf } from '../../src/shared/heldProviders'
 
 const cleanups: (() => Promise<void>)[] = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
@@ -76,8 +78,13 @@ function assertConfiguration(provider: keyof typeof factories, records: Recorded
     for (const { params } of launches) {
       expect(params).toMatchObject({ developerInstructions: expect.stringContaining(WATCHER_SYSTEM_PROMPT) })
       expect(params!.developerInstructions).toContain('Synthetic project developer instructions')
+      // Watcher asks with Sotto's ask_user (#2228): request_user_input, which held its turn, is off for it.
+      expect(params!.developerInstructions).not.toContain(questionInstructions('request_user_input', true))
       const config = params!.config as { mcp_servers: Record<string, unknown> }
+      expect(config).toMatchObject({ 'features.default_mode_request_user_input': false })
       expect(config).not.toHaveProperty('windows.sandbox')
+      // Watcher's tools are chosen for it, so it is not given Codex's update_plan as threads are.
+      expect(config).not.toHaveProperty(['tools.update_plan.enabled'])
       expect(Object.keys(config.mcp_servers).sort()).toEqual([...names].sort())
       expect(config.mcp_servers.sotto_threads).toMatchObject({ enabled_tools: ['list_threads'], default_tools_approval_mode: 'prompt',
         tools: { list_threads: { approval_mode: 'approve' } } })
@@ -89,13 +96,18 @@ function assertConfiguration(provider: keyof typeof factories, records: Recorded
     for (const record of launches) {
       const args = (record.params!.frame as { args: string[] }).args
       if (args.includes('--no-session-persistence')) continue
-      expect(flag(args, '--append-system-prompt')).toBe(`${questionInstructions('AskUserQuestion', false)}\n\n${WATCHER_SYSTEM_PROMPT}`)
+      // Watcher asks with Sotto's ask_user (#2228): AskUserQuestion, which held its turn, is closed to it and never offered.
+      expect(flag(args, '--append-system-prompt')).toBe(WATCHER_SYSTEM_PROMPT)
+      expect(flag(args, '--disallowedTools')).toBe('AskUserQuestion')
+      expect(flag(args, '--append-system-prompt')).not.toContain(questionInstructions('AskUserQuestion', false))
       expect(['default', 'acceptEdits', 'auto', 'bypassPermissions']).toContain(flag(args, '--permission-mode'))
       expect(flag(args, '--permission-prompts')).toBe('host')
       expect(args).toContain('mcp__sotto_threads__list_threads')
       expect(args.some(arg => arg.includes('sotto_visual'))).toBe(false)
       expect(args).toContain('mcp__sotto_pull_requests__fixture_tool')
       for (const denied of ['--tools', '--safe-mode', '--restricted', '--strict-mcp-config', '--setting-sources']) expect(args).not.toContain(denied)
+      // Watcher's tools are chosen for it, so Sotto does not turn Claude Code's task tools on for it as for threads.
+      expect((record.params!.frame as { planTools: unknown }).planTools).toBeNull()
     }
     for (const record of records.filter(record => record.method === 'watcher-launch')) {
       expect((record.params!.frame as { serverNames: string[] }).serverNames.sort()).toEqual([...names].sort())
@@ -253,6 +265,8 @@ for (const provider of Object.keys(factories) as (keyof typeof factories)[]) des
     await f.clientUpdate!.install()
     await seedModels(f.root, provider, true)
     await f.host.clientUpdated!(provider)
+    // Muse's fake host saves its shared native sessions on exit, before the replacement resumes them.
+    if (provider === 'muse') await f.adapter.closed()
     await f.host.startThreadSession!(id)
     assertRuntimeConfiguration(provider, (await f.driver.requests()).slice(beforeReplacement), 'full-access')
     await f.driver.raisePermission(id, 'Synthetic edit or writing command')
@@ -596,8 +610,8 @@ for (const provider of ['codex', 'grok', 'muse'] as const) it(`${provider} refus
 for (const provider of ['codex', 'grok', 'muse'] as const) it(`${provider} keeps the workspace session and card after refusing a remembered grant`, async () => {
   const f = await factories[provider](); cleanups.push(f.cleanup)
   const native = new ConfiguredProviderHost({ directory: f.root, provider: () => provider, enabledProviders: () => [provider],
-    threadProvider: () => provider, hosts: { codex: new FakeProviderHost(), claude: new FakeProviderHost(), grok: new FakeProviderHost(), devin: new FakeProviderHost(), muse: new FakeProviderHost(), opencode: new FakeProviderHost(), cursor: new FakeProviderHost(), deepseek: new FakeProviderHost(), [provider]: f.host } })
-  const workspace = new WorkspaceHost(native, f.root, () => true, undefined, true, true)
+    threadProvider: () => provider, hosts: { codex: new FakeProviderHost(), claude: new FakeProviderHost(), grok: new FakeProviderHost(), devin: new FakeProviderHost(), muse: new FakeProviderHost(), opencode: new FakeProviderHost(), cursor: new FakeProviderHost(), deepseek: new FakeProviderHost(), antigravity: new FakeProviderHost(), hermes: new FakeProviderHost(), [provider]: f.host } })
+  const workspace = new WorkspaceHost(native, f.root, { historyEnabled: () => true, watcherEnabled: true, heldProviders: heldProvidersOf({ muse: true }) })
   cleanups.push(() => workspace.close())
   await workspace.initialize()
   await workspace.connect()
@@ -719,4 +733,57 @@ for (const provider of Object.keys(factories) as (keyof typeof factories)[]) it(
   })).toBe(false)
   expect((await f.host.snapshot()).threads.find(thread => thread.id === id)?.runtimeMode).toBe('approval-required')
   if (provider === 'codex') expect((f.adapter as unknown as { aliases: Record<string, { pendingSettings?: unknown }> }).aliases[id]!.pendingSettings).toBeUndefined()
+})
+for (const provider of ['claude', 'codex', 'cursor', 'grok', 'muse'] as const) it(`${provider} keeps an earlier Watcher conversation out of its provider error`, async () => {
+  const first = await factories[provider](); cleanups.push(first.cleanup)
+  const id = randomUUID(), hostId = randomUUID()
+  await attach(first.host, first.root, id, first.projectId, provider, hostId)
+  await seedModels(first.root, provider)
+  await first.host.connect()
+  await first.host.execute({ type: 'create-project', commandId: randomUUID(), projectId: first.projectId, title: 'Synthetic', path: first.root })
+  await first.host.startThreadSession!(id, { modelId: first.modelId, workingDirectory: first.root, runtimeMode: 'full-access' })
+  await first.host.execute({ type: 'create-thread', commandId: randomUUID(), threadId: id, projectId: first.projectId, title: 'Watcher', modelId: first.modelId, runtimeMode: 'full-access' })
+  await first.host.execute({ type: 'send', commandId: randomUUID(), threadId: id, messageId: randomUUID(), text: 'Synthetic first turn' })
+  await first.driver.completeTurn(id, 'Synthetic complete')
+  await expect.poll(async () => (await first.host.snapshot()).threads.find(thread => thread.id === id)?.status).toBe('idle')
+  // A send refused as history while its process still runs stops that process, and only that.
+  await first.host.profileRefusalHandler?.(id)?.('This earlier Watcher conversation is read only history. Open Watcher to continue.', true)
+  expect((await first.host.snapshot()).error).toBeUndefined()
+  // A new Watcher took over, so this conversation is history, and it is still open in a pane when Sotto starts again.
+  const f = await first.driver.restart(); cleanups.push(f.cleanup)
+  const record = emptyWatcherRecord()
+  record.history = [{ target: { hostId, threadId: id }, projectId: f.projectId, provider, creationOperationId: randomUUID(), createdAt: new Date().toISOString() }]
+  await writeFile(join(f.root, 'agents.json'), JSON.stringify({ watcher: record }))
+  const source = new WatcherLaunchProfiles(f.root, () => hostId, threadId => threadId === id ? {
+    id, hostId, projectId: f.projectId, providerId: provider, kind: 'watcher-history', title: 'Watcher', modelId: 'fixture-model', status: 'idle', messages: [], requests: [],
+  } as AgentThread : undefined, true)
+  source.useTools({ ...scoped('sotto_threads'), definitions: [{ name: 'list_threads', description: 'Synthetic', inputSchema: {} }], revoke: vi.fn() })
+  f.host.useLaunchProfiles!(source)
+  await seedModels(f.root, provider)
+  f.host.observeThreads!([id])
+  await f.host.connect()
+  // A send is still refused as history; by its answer the opening the view asked for has been refused the same way.
+  const sent = await f.host.execute({ type: 'send', commandId: randomUUID(), threadId: id, messageId: randomUUID(), text: 'Synthetic history send' })
+    .then(result => result.error ?? (result.accepted ? 'accepted' : 'refused'), (error: Error) => error.message)
+  expect(sent).toContain('earlier Watcher')
+  await expect.poll(async () => (await f.host.snapshot()).threads.find(thread => thread.id === id)?.status).toBe('error')
+  expect((await f.host.snapshot()).error).toBeUndefined()
+})
+
+// Watcher's own question tool is closed to it on every provider (#2228): Claude Code's and Codex's at launch, and on the
+// others the adapter refuses the question with words that send Watcher to ask_user. It reaches no one and shows no card.
+it.each(['grok', 'cursor', 'muse'] as const)('closes a %s Watcher’s own question tool: its question is cancelled and shows no card', async provider => {
+  const f = await factories[provider](); cleanups.push(f.cleanup)
+  const id = randomUUID()
+  await attach(f.host, f.root, id, f.projectId, provider)
+  await seedModels(f.root, provider)
+  await f.host.connect()
+  await f.host.execute({ type: 'create-project', commandId: randomUUID(), projectId: f.projectId, title: 'Synthetic', path: f.root })
+  await f.host.startThreadSession!(id, { modelId: f.modelId, workingDirectory: f.root, runtimeMode: 'approval-required' })
+  await f.host.execute({ type: 'create-thread', commandId: randomUUID(), threadId: id, projectId: f.projectId, title: 'Center', modelId: f.modelId, runtimeMode: 'approval-required' })
+  await f.host.execute({ type: 'send', commandId: randomUUID(), threadId: id, messageId: randomUUID(), text: 'Synthetic first turn' })
+  await f.driver.raiseQuestion(id, 'Synthetic Watcher question')
+  // Muse's cancel says why; Grok Build's and Cursor's own cancels carry no words.
+  await expect.poll(async () => JSON.stringify(await f.driver.requests())).toContain(provider === 'muse' ? WATCHER_QUESTION_TOOL_CLOSED : '"cancelled"')
+  expect((await f.host.snapshot()).threads.find(thread => thread.id === id)?.requests).toEqual([])
 })

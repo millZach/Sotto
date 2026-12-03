@@ -1,7 +1,8 @@
 import { useEffect, useSyncExternalStore } from 'react'
 import { t } from '@lingui/core/macro'
-import type { AgentQuestionAnswers, AgentRequest } from '../../../../shared/agents'
-import { requestDraftQuestions, requestDraftKey, requestDraftOwnerKey, requestDraftSchema, sameRequestQuestions, type RequestDraftBridge, type RequestDraftCheckResult, type RequestDraftOwner, type RequestDraftStatus, type RequestDraftTarget } from '../../../../shared/requestDrafts'
+import type { AgentAttachmentHandle, AgentQuestionAnswers, AgentRequest } from '../../../../shared/agents'
+import { requestDraftQuestions, requestDraftKey, requestDraftOwnerKey, requestDraftSchema, sameRequestQuestions, withoutSecretWords, type RequestDraftBridge, type RequestDraftCheckResult, type RequestDraftOwner, type RequestDraftStatus, type RequestDraftTarget } from '../../../../shared/requestDrafts'
+import { isWatcherQuestionRequest, watcherQuestionRequestId, type WatcherQuestion } from '../../../../shared/watcherQuestions'
 
 export type StructuredQuestion = NonNullable<AgentRequest['questions']>[number]
 export type PermissionChoice = NonNullable<AgentRequest['permissionChoices']>[number]
@@ -13,25 +14,44 @@ export interface RequestAnswer {
   readonly questionAnswers?: AgentQuestionAnswers
   readonly permissionChoice?: string
   readonly skipped?: true
+  /** Images dropped on the card, which go with the answer (ADR-0176). */
+  readonly attachments?: AgentAttachmentHandle[]
 }
 
 /** Skips a `skippable` question: the provider is told so and the turn goes on without an answer. */
 export const SKIP_ANSWER: RequestAnswer = { answer: '', skipped: true }
 
-/** One question's in-progress choice. `other` marks the free-text choice as picked. */
+/** One question's in-progress choice. `other` marks the free-text choice as picked; `skipped`, a question skipped on its own. */
 export interface QuestionSelection {
   readonly optionIds: readonly string[]
   readonly other: boolean
   readonly text: string
+  readonly skipped?: true | undefined
 }
 
 export const EMPTY_SELECTION: QuestionSelection = { optionIds: [], other: false, text: '' }
+/** A question the user skipped on its own (ADR-0135, November 6, 2026): nothing chosen, nothing written. */
+export const SKIPPED_SELECTION: QuestionSelection = { ...EMPTY_SELECTION, skipped: true }
+
+export function isSkipped(selection: QuestionSelection | undefined): boolean {
+  return selection?.skipped === true
+}
+
+/** Whether a card shows a Skip on each question: only where it has several, as one question's Skip is the card's own. */
+export function skipsEachQuestion(questions: readonly StructuredQuestion[], question: StructuredQuestion): boolean {
+  return questions.length > 1 && question.skippable === true && !isUnavailable(question)
+}
 
 /** How the card renders a request: its questions inline, the native choices, or the legacy composer answer. */
 export function requestMode(request: AgentRequest): 'structured' | 'permission' | 'legacy-options' | 'legacy-text' {
   if (request.kind === 'permission') return 'permission'
   if (request.questions && request.questions.length > 0) return 'structured'
   return request.options.length > 0 ? 'legacy-options' : 'legacy-text'
+}
+
+/** A question, or a **confirmation**: what pops up from the top of the composer rather than standing in the transcript (issue #2149). */
+export function docksAtComposer(request: AgentRequest): boolean {
+  return request.kind === 'question' || request.confirmation === true
 }
 
 /** Questions that only take text have no Other choice to pick: their text is the answer. */
@@ -69,7 +89,7 @@ export function pickOther(question: StructuredQuestion, selection: QuestionSelec
 export type AnswerProgress = 'empty' | 'partial' | 'complete'
 
 export function answerProgress(question: StructuredQuestion, selection: QuestionSelection | undefined): AnswerProgress {
-  if (!selection || isUnavailable(question)) return 'empty'
+  if (!selection || isUnavailable(question) || isSkipped(selection)) return 'empty'
   const text = selection.text.trim().length > 0
   if (textOnly(question)) return question.allowFreeText && text ? 'complete' : 'empty'
   // A picked Other with no text is incomplete even when options are also chosen.
@@ -84,16 +104,22 @@ export function isAnswered(question: StructuredQuestion, selection: QuestionSele
 
 /** Whether this question still stands between the form and sending. */
 export function blocksSending(question: StructuredQuestion, selection: QuestionSelection | undefined): boolean {
+  if (isSkipped(selection) && question.skippable === true) return false
   const progress = answerProgress(question, selection)
   return progress === 'partial' || (progress === 'empty' && isRequired(question))
 }
 
-/** Every required question answered by its own ID, optional ones only when answered; null until then. */
-export function buildQuestionAnswers(questions: readonly StructuredQuestion[], selections: Readonly<Record<string, QuestionSelection>>): AgentQuestionAnswers | null {
-  const answers: Record<string, { optionIds: string[]; text?: string }> = {}
+/**
+ * Every required question answered by its own ID, optional ones only when answered; null until then. `imagesIn` is the
+ * question images go in (ADR-0176): images answer it, so it never holds the form back, and main adds their note to it.
+ */
+export function buildQuestionAnswers(questions: readonly StructuredQuestion[], selections: Readonly<Record<string, QuestionSelection>>, imagesIn?: string): AgentQuestionAnswers | null {
+  const answers: Record<string, { optionIds: string[]; text?: string; skipped?: true }> = {}
   for (const question of questions) {
     const selection = selections[question.id]
-    if (blocksSending(question, selection)) return null
+    if (question.id !== imagesIn && blocksSending(question, selection)) return null
+    // Images answer the question they go in, even one the user had skipped (ADR-0176).
+    if (isSkipped(selection) && question.skippable === true && question.id !== imagesIn) { answers[question.id] = { optionIds: [], skipped: true }; continue }
     if (!isAnswered(question, selection)) continue
     const text = selection!.text.trim()
     const useText = question.allowFreeText && text.length > 0 && (textOnly(question) || selection!.other)
@@ -105,9 +131,27 @@ export function buildQuestionAnswers(questions: readonly StructuredQuestion[], s
   return answers
 }
 
-export function structuredAnswer(questions: readonly StructuredQuestion[], selections: Readonly<Record<string, QuestionSelection>>): RequestAnswer | null {
-  const questionAnswers = buildQuestionAnswers(questions, selections)
+/**
+ * The form's answer. Every question skipped is the card's own skip where the request takes one, so the provider hears the
+ * skip it already knows; a request without one, such as Grok Build's, sends each question skipped (ADR-0135).
+ */
+export function structuredAnswer(questions: readonly StructuredQuestion[], selections: Readonly<Record<string, QuestionSelection>>, imagesIn?: string, skippable?: boolean): RequestAnswer | null {
+  if (skippable && imagesIn === undefined && everySkipped(questions, selections)) return SKIP_ANSWER
+  const questionAnswers = buildQuestionAnswers(questions, selections, imagesIn)
   return questionAnswers === null ? null : { answer: '', questionAnswers }
+}
+
+/** Every question on the form skipped on its own. */
+export function everySkipped(questions: readonly StructuredQuestion[], selections: Readonly<Record<string, QuestionSelection>>): boolean {
+  return questions.length > 0 && questions.every(question => isSkipped(selections[question.id]))
+}
+
+/** The answer that skips every question: the card's own skip, or each question skipped where only that is offered. */
+export function skipAllAnswer(request: AgentRequest): RequestAnswer | null {
+  if (request.skippable) return SKIP_ANSWER
+  const questions = request.questions ?? []
+  if (!questions.length || !questions.every(question => question.skippable === true && !isUnavailable(question))) return null
+  return { answer: '', questionAnswers: Object.fromEntries(questions.map(question => [question.id, { optionIds: [], skipped: true as const }])) }
 }
 
 export function permissionAnswer(choice: PermissionChoice): RequestAnswer {
@@ -124,15 +168,19 @@ export function legacyPermissionAnswer(approved: boolean): RequestAnswer {
 }
 
 /** Title and body for a permission: the native tool context when present, otherwise the request text. */
-export function permissionSummary(request: AgentRequest): { readonly title: string; readonly command?: string; readonly cwd?: string; readonly details?: string } {
+export function permissionSummary(request: AgentRequest): { readonly title: string; readonly command?: string; readonly said?: string; readonly summary?: string; readonly summaryAsk?: 'waiting' | 'answered' | 'failed'; readonly target?: string; readonly cwd?: string; readonly details?: string } {
   const [first = '', ...rest] = request.text.split('\n')
   const context = request.context
   const restText = rest.join('\n').trim()
   const toolName = context?.toolName
-  const title = first.trim() || (toolName ? t({ message: `Use ${toolName}`, comment: 'A permission request\'s title: {toolName} is the tool the agent asks to use.' }) : t`Permission request`)
-  const command = context?.command ?? (restText && !context?.details ? restText : undefined)
+  const worded = context?.command ? t({ message: 'Run a command', comment: 'The heading of a card that asks to run a command.' }) : context?.action
+  const title = worded ?? (first.trim() || (toolName ? t({ message: `Use ${toolName}`, comment: 'A permission request\'s title: {toolName} is the tool the agent asks to use.' }) : t`Permission request`))
+  // A confirmation's words after its first line are the provider's question, read as words rather than run (issue #2149).
+  const said = request.confirmation && restText ? restText : undefined
+  const command = context?.command ?? (restText && !said && !context?.details && !context?.action ? restText : undefined)
   const details = context?.details && context.details.trim() !== command?.trim() ? context.details : undefined
-  return { title, ...(command ? { command } : {}), ...(context?.cwd ? { cwd: context.cwd } : {}), ...(details ? { details } : {}) }
+  return { title, ...(command ? { command } : {}), ...(said ? { said } : {}), ...(context?.summary ? { summary: context.summary } : {}), ...(context?.summaryAsk ? { summaryAsk: context.summaryAsk } : {}), ...(context?.target ? { target: context.target } : {}),
+    ...(context?.cwd ? { cwd: context.cwd } : {}), ...(details ? { details } : {}) }
 }
 
 /**
@@ -187,6 +235,8 @@ export class RequestAnswerStore {
   private readonly entries = new Map<string, RequestEntry>()
   private readonly listeners = new Set<() => void>()
   private readonly bindings = new Map<string, DraftBinding>()
+  /** How many open cards show each request's secret questions, and which questions those are (#2153). */
+  private readonly secretHolds = new Map<string, { count: number; readonly questionIds: readonly string[] }>()
   constructor(private readonly bridge: () => RequestDraftBridge | undefined = () => window.sotto?.requestDrafts) {}
 
   static key(ownerId: string, requestId: string): string { return `${ownerId}\0${requestId}` }
@@ -339,6 +389,25 @@ export class RequestAnswerStore {
       phase: 'sent', error: null, choice: null, save: 'saved', saveError: null })
   }
 
+  /**
+   * A card that shows secret questions holds their words here only while the user may still send them (#2153). They are
+   * never saved, so they are forgotten once the answer is sent or held unconfirmed, and once the last card showing the
+   * request closes; the field is empty when it opens again.
+   */
+  holdSecrets(ownerId: string, requestId: string, questionIds: readonly string[]): () => void {
+    const key = RequestAnswerStore.key(ownerId, requestId)
+    const held = this.secretHolds.get(key)
+    if (held) held.count++
+    else this.secretHolds.set(key, { count: 1, questionIds })
+    return () => {
+      const current = this.secretHolds.get(key)
+      if (current && --current.count > 0) return
+      this.secretHolds.delete(key)
+      const entry = this.entries.get(key)
+      if (entry) this.set(ownerId, requestId, entry, questionIds)
+    }
+  }
+
   select(ownerId: string, requestId: string, questionId: string, selection: QuestionSelection): void {
     const entry = this.get(ownerId, requestId)
     if (entry.phase === 'sending' || entry.phase === 'sent' || entry.phase === 'unconfirmed') return
@@ -358,8 +427,9 @@ export class RequestAnswerStore {
     }
     if (this.isAccepted(ownerId, requestId, binding)) return true
     const entry = this.get(ownerId, requestId)
+    // A secret answer's words stay in this window and go only with the answer (#2153).
     const parsed = requestDraftSchema.safeParse({ target: binding.target, revision: Math.max(1, entry.revision),
-      selections: Object.fromEntries(Object.entries(entry.selections).map(([id, selection]) => [id, { ...selection, optionIds: [...selection.optionIds] }])),
+      selections: withoutSecretWords(binding.target.questions, Object.fromEntries(Object.entries(entry.selections).map(([id, selection]) => [id, { ...selection, optionIds: [...selection.optionIds] }]))),
       held: entry.phase === 'sending' || entry.phase === 'sent' || entry.phase === 'unconfirmed' })
     if (!parsed.success) {
       this.set(ownerId, requestId, { ...entry, save: 'unsaved', saveError: t`This answer could not be saved. Use the offered choices and at most 24,000 characters per answer.` })
@@ -493,7 +563,8 @@ export class RequestAnswerStore {
     }
     // Checking delivery is not proof that newer local content was saved. A failed preflight can leave
     // only an older revision (or nothing) in main; retain the local edit and persist it after release.
-    const needsSave = !draft || draft.revision < current.revision || JSON.stringify(draft.selections) !== JSON.stringify(current.selections)
+    const needsSave = !draft || draft.revision < current.revision
+      || JSON.stringify(draft.selections) !== JSON.stringify(withoutSecretWords(draft.target.questions, current.selections))
     this.set(ownerId, requestId, { ...current, phase, error, choice: null,
       revision: needsSave ? Math.max(current.revision, draft?.revision ?? 0) + 1 : draft.revision,
       save: needsSave ? 'saving' : 'saved', saveError: null })
@@ -501,19 +572,38 @@ export class RequestAnswerStore {
     if (needsSave) await this.flush(ownerId, requestId)
   }
 
-  /** Forget answers for requests the owner no longer has. */
+  /**
+   * Forget answers for requests the owner no longer has. Watcher's own questions are not among its thread's requests but in
+   * its room, so they are kept here and forgotten by `pruneWatcherQuestions`: pruning them here wiped the user's choice on
+   * every agent state while any thread worked.
+   */
   prune(ownerId: string, live: readonly AgentRequest[]): void {
     const prefix = `${ownerId}\0`
     let changed = false
     for (const key of [...this.entries.keys()]) {
+      if (this.bindings.has(key) || !key.startsWith(prefix)) continue
+      const requestId = key.slice(prefix.length)
       // Renderer snapshots are not authoritative. Durable records are retired only by main.
-      if (!this.bindings.has(key) && key.startsWith(prefix) && !live.some(request => request.id === key.slice(prefix.length))) { this.entries.delete(key); changed = true }
+      if (!isWatcherQuestionRequest(requestId) && !live.some(request => request.id === requestId)) { this.entries.delete(key); changed = true }
     }
     for (const [key, binding] of this.bindings) {
       if (binding.target.kind !== 'thread' || binding.target.ownerId !== ownerId || binding.retiring
         || live.some(request => request.id === binding.target.requestId && sameRequestQuestions(requestDraftQuestions(request), binding.target.questions))) continue
       // A missing card alone retires nothing. Main must confirm that its saved draft is gone.
       binding.retiring = this.retire(key, binding).finally(() => { binding.retiring = null })
+    }
+    if (changed) this.emit()
+  }
+
+  /** Forget answers to Watcher's own questions that its room no longer holds open, whichever Watcher asked them. */
+  pruneWatcherQuestions(questions: readonly Pick<WatcherQuestion, 'id' | 'watcherThreadId' | 'state'>[]): void {
+    const open = new Set(questions.filter(question => question.state === 'open')
+      .map(question => RequestAnswerStore.key(question.watcherThreadId, watcherQuestionRequestId(question.id))))
+    let changed = false
+    for (const key of [...this.entries.keys()]) {
+      if (this.bindings.has(key) || open.has(key) || !isWatcherQuestionRequest(key.slice(key.lastIndexOf('\0') + 1))) continue
+      this.entries.delete(key)
+      changed = true
     }
     if (changed) this.emit()
   }
@@ -537,8 +627,19 @@ export class RequestAnswerStore {
     }
   }
 
-  private set(ownerId: string, requestId: string, entry: RequestEntry): void {
-    this.entries.set(RequestAnswerStore.key(ownerId, requestId), entry)
+  /** `forget` names secret questions whose words go now; a sent or unconfirmed answer forgets its held ones too (#2153). */
+  private set(ownerId: string, requestId: string, entry: RequestEntry, forget?: readonly string[]): void {
+    const key = RequestAnswerStore.key(ownerId, requestId)
+    const ids = forget ?? (entry.phase === 'sent' || entry.phase === 'unconfirmed' ? this.secretHolds.get(key)?.questionIds : undefined)
+    let kept = entry
+    if (ids?.some(id => entry.selections[id]?.text)) {
+      const selections = { ...entry.selections }
+      for (const id of ids) if (selections[id]?.text) selections[id] = { ...selections[id], text: '' }
+      // The saved revision already had no words for these questions, so forgetting them changes nothing that was saved.
+      kept = { ...entry, selections }
+    }
+    if (forget && kept === entry) return
+    this.entries.set(key, kept)
     this.emit()
   }
 

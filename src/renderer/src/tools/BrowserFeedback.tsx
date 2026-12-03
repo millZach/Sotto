@@ -3,7 +3,7 @@ import { i18n } from '@lingui/core'
 import { msg } from '@lingui/core/macro'
 import { Trans, useLingui } from '@lingui/react/macro'
 import type { BrowserBridge, BrowserCapture, BrowserPage } from '../../../shared/browser'
-import { AGENT_MAX_ATTACHMENT_BYTES, AGENT_MAX_ATTACHMENTS, AGENT_MAX_ATTACHMENTS_TOTAL_BYTES, agentAttachmentHandlesSchema, attachmentHandlesBytes, attachmentImagesBytes } from '../../../shared/agents'
+import { AGENT_MAX_ATTACHMENT_BYTES, AGENT_MAX_ATTACHMENTS, AGENT_MAX_ATTACHMENTS_TOTAL_BYTES, agentAttachmentHandlesSchema, attachmentBytesBesideVideos, attachmentImagesBytes } from '../../../shared/agents'
 import { dataUrlBlob, prepareScreenshot, wasResized, type PreparedScreenshot } from '../agents/screenshotResize'
 import type { ThreadDraftStore } from '../agents/threadDraftStore'
 import { STAGING_FAILED, stageImage } from '../agents/stagedImages'
@@ -18,7 +18,15 @@ const DOES_NOT_FIT = msg`This screenshot does not fit in the draft. Remove an at
  * added, or when `signal` was aborted meanwhile, in which case the draft is left as it is.
  */
 export async function appendBrowserFeedback(store: ThreadDraftStore, threadId: string, capture: BrowserCapture, comment: string, imagesSupported: boolean,
-  { prepare = prepareScreenshot, signal }: { readonly prepare?: (image: Blob) => Promise<PreparedScreenshot>; readonly signal?: AbortSignal } = {}): Promise<string | null> {
+  { prepare = prepareScreenshot, signal, pointed }: { readonly prepare?: (image: Blob) => Promise<PreparedScreenshot>; readonly signal?: AbortSignal
+    /**
+     * Point at something's feedback (ADR-0154): the picture is named after the element (`label`) and carries the
+     * comment and the context itself, as one draft item, instead of writing them into the draft's text. `box` is
+     * where the element is outlined in the picture, in the capture's pixels.
+     */
+    readonly pointed?: { readonly label: string; readonly box: { readonly x: number; readonly y: number; readonly width: number; readonly height: number } | null
+      /** The user drew on the picture (ADR-0222), which the agent is told, so it reads the marks as theirs. */
+      readonly drawn?: boolean } } = {}): Promise<string | null> {
   if (store.draft(threadId).requestId !== null) return i18n._(ANSWERING)
   if (!imagesSupported) return i18n._(msg`Choose a model with image support before adding a browser screenshot.`)
   // The capture is decoded from its data URL once; its size is then read from these bytes, and they are what is staged when nothing is scaled.
@@ -30,23 +38,34 @@ export async function appendBrowserFeedback(store: ThreadDraftStore, threadId: s
   const before = store.draft(threadId)
   // Images are held to their own total; attached files count only toward the whole (ADR-0131).
   if (before.attachments.length >= AGENT_MAX_ATTACHMENTS || attachmentImagesBytes(before.attachments) + prepared.blob.size > AGENT_MAX_ATTACHMENT_BYTES
-    || attachmentHandlesBytes(before.attachments) + prepared.blob.size > AGENT_MAX_ATTACHMENTS_TOTAL_BYTES) return i18n._(DOES_NOT_FIT)
+    || attachmentBytesBesideVideos(before.attachments) + prepared.blob.size > AGENT_MAX_ATTACHMENTS_TOTAL_BYTES) return i18n._(DOES_NOT_FIT)
   let image
-  try { image = await stageImage(threadId, { name: 'Browser feedback.png', mimeType: 'image/png', ...prepared }) }
+  try { image = await stageImage(threadId, { name: pointed?.label ?? 'Browser feedback.png', mimeType: 'image/png', ...prepared }) }
   catch (error) { return error instanceof Error ? error.message : STAGING_FAILED }
   if (signal?.aborted) return null
   const current = store.draft(threadId)
   if (current.requestId !== null) return i18n._(ANSWERING)
-  const attachments = agentAttachmentHandlesSchema.safeParse([...current.attachments, image])
-  if (!attachments.success) return i18n._(DOES_NOT_FIT)
   const element = capture.element
+  const box = pointed?.box
   // What the agent is told stays in English: it is the prompt, not the interface.
   // The agent is told the size of the image it receives, as well as the capture's own when they differ.
   const size = `Screenshot size: ${capture.width} x ${capture.height}${wasResized(dimensions) ? `, sent at ${dimensions.sent.width} x ${dimensions.sent.height}` : ''}`
-  const context = [`Browser feedback: ${capture.url}`, size,
-    ...(element ? [`Selected element: ${element.tag}${element.role ? ` (${element.role})` : ''}${element.name ? ` - ${element.name}` : ''}`, ...(element.selector ? [`Selector: ${element.selector}`] : []), ...(element.text ? [`Page text (reference only): ${element.text}`] : [])] : []), comment.trim()].filter(Boolean).join('\n')
-  if (current.text.length + context.length > 99_990) return i18n._(msg`The draft is full. Shorten it before adding browser feedback.`)
-  store.edit(threadId, { text: [current.text, context].filter(Boolean).join('\n\n'), attachments: attachments.data })
+  const context = [`Browser feedback: ${capture.url}`, size, ...(pointed?.drawn ? ['The user drew on this screenshot to show what they mean.'] : []),
+    ...(element ? [`Selected element: ${element.tag}${element.role ? ` (${element.role})` : ''}${element.name ? ` - ${element.name}` : ''}`, ...(element.selector ? [`Selector: ${element.selector}`] : []),
+      ...(box ? [`Outlined in the screenshot at ${Math.round(box.x)}, ${Math.round(box.y)}, ${Math.round(box.width)} x ${Math.round(box.height)}`] : []), ...(element.text ? [`Page text (reference only): ${element.text}`] : [])] : [])].join('\n')
+  if (pointed) {
+    // One removable item: the chip shows the picture, its name and the comment; the context goes when it is sent.
+    const item = { ...image, browserFeedback: { label: pointed.label, comment: comment.trim(), context: context.slice(0, 4000) } }
+    const attachments = agentAttachmentHandlesSchema.safeParse([...current.attachments, item])
+    if (!attachments.success) return i18n._(DOES_NOT_FIT)
+    store.edit(threadId, { attachments: attachments.data })
+    return null
+  }
+  const attachments = agentAttachmentHandlesSchema.safeParse([...current.attachments, image])
+  if (!attachments.success) return i18n._(DOES_NOT_FIT)
+  const text = [context, comment.trim()].filter(Boolean).join('\n')
+  if (current.text.length + text.length > 99_990) return i18n._(msg`The draft is full. Shorten it before adding browser feedback.`)
+  store.edit(threadId, { text: [current.text, text].filter(Boolean).join('\n\n'), attachments: attachments.data })
   return null
 }
 

@@ -21,8 +21,9 @@ import {
   type PaintOptions,
   type Rgba,
 } from '../../fixtures/renderer/themeTokenResolver'
-import { PAINTED_TEXT_PAIRS, paintedContrast, withPaintedLayers } from '../../fixtures/renderer/paintedTextPairs'
+import { PAINTED_TEXT_PAIRS, paintedContrast, placeholderApartFromText, withPaintedLayers } from '../../fixtures/renderer/paintedTextPairs'
 import { visionDistance } from '../../fixtures/renderer/colourVision'
+import { scaleSteps } from '../../fixtures/renderer/scaleSteps'
 
 const tokensCss = readFileSync(join(process.cwd(), 'src/renderer/src/styles/tokens.css'), 'utf8')
 const tokenBlocks = parseTokenBlocks(tokensCss)
@@ -64,10 +65,12 @@ describe('main-window theme tokens', () => {
   })
 
   it.each(combinations)('%s mode of %s keeps every text pair the window paints at 4.5:1', (mode, id) => {
-    const declarations = withPaintedLayers(rootDeclarations(mode, id, {}, tokenBlocks))
+    const declarations = withPaintedLayers(rootDeclarations(mode, id, {}, tokenBlocks), mode)
     for (const pair of PAINTED_TEXT_PAIRS) {
       expect(paintedContrast(declarations, pair), `${pair.ink} on ${pair.surface.join(' + ')} (${pair.where})`).toBeGreaterThanOrEqual(4.5)
     }
+    // The composer's placeholder reads as a hint: dimmer than typed text, not the same ink.
+    expect(placeholderApartFromText(declarations), 'placeholder against typed text').toBeGreaterThanOrEqual(1.2)
   })
 
   it.each(combinations)('%s mode of %s keeps the tinted effort word readable in every colourway', (mode, id) => {
@@ -119,6 +122,7 @@ describe('main-window theme tokens', () => {
     }
     expect(contrast(color('provider-ink'), color('provider-cursor-badge')), 'cursor badge').toBeGreaterThanOrEqual(4.5)
     expect(contrast(color('provider-ink'), color('provider-deepseek-badge')), 'deepseek badge').toBeGreaterThanOrEqual(4.5)
+    expect(contrast(color('provider-ink'), color('provider-antigravity-badge')), 'antigravity badge').toBeGreaterThanOrEqual(4.5)
   })
 
   it.each(combinations)('%s mode of %s draws Cursor’s mark at 3:1 wherever it sits', (mode, id) => {
@@ -126,6 +130,7 @@ describe('main-window theme tokens', () => {
     // Cursor's token is drawn straight in both modes, as OpenCode's is: the model menu's rail and chip, the sidebar and a host tile.
     for (const surface of ['canvas', 'surface', 'surface-elevated', 'sidebar', 'card', 'card-selected', 'selected'] as const) {
       expect(contrast(color('provider-cursor'), color(surface)), `Cursor's mark on ${surface}`).toBeGreaterThanOrEqual(3)
+      expect(contrast(color('provider-antigravity'), color(surface)), `Antigravity's mark on ${surface}`).toBeGreaterThanOrEqual(3)
     }
   })
 
@@ -252,7 +257,7 @@ describe('main-window theme tokens', () => {
     expect(css).not.toMatch(/data-accent/u)
     // The token block is also declared on a theme scope (the Appearance preview), which re-derives it from its own roles.
     const derived = tokenBlocks.find(block => block.selectors[0] === ':root' && block.selectors.every(selector => selector === ':root' || selector === '[data-theme-scope]') && block.declarations.has('--tt-canvas'))!
-    const constants = new Set(['--tt-success', '--tt-provider-codex', '--tt-provider-claude', '--tt-provider-grok', '--tt-provider-devin', '--tt-provider-opencode', '--tt-provider-cursor', '--tt-provider-muse', '--tt-provider-opencode-badge', '--tt-provider-cursor-badge', '--tt-provider-deepseek-badge', '--tt-provider-ink', ...CHART_SERIES.map(name => `--tt-${name}`), '--tt-chart-other', '--tt-backdrop', '--tt-shadow-sm', '--tt-shadow-lg', '--tt-shadow-overlay', '--tt-shadow-color'])
+    const constants = new Set(['--tt-success', '--tt-provider-codex', '--tt-provider-claude', '--tt-provider-grok', '--tt-provider-devin', '--tt-provider-opencode', '--tt-provider-cursor', '--tt-provider-muse', '--tt-provider-opencode-badge', '--tt-provider-cursor-badge', '--tt-provider-deepseek-badge', '--tt-provider-antigravity', '--tt-provider-antigravity-badge', '--tt-provider-ink', ...CHART_SERIES.map(name => `--tt-${name}`), '--tt-chart-other', '--tt-backdrop', '--tt-shadow-sm', '--tt-shadow-lg', '--tt-shadow-overlay', '--tt-shadow-color'])
     for (const [name, value] of derived.declarations) {
       // A relative colour from a theme role (`oklch(from var(…) …)`) is derived, not a literal.
       if (constants.has(name) || !/^(#|rgb\(|oklch\((?!from (var|color-mix)\())/u.test(value)) continue
@@ -269,18 +274,27 @@ describe('main-window theme tokens', () => {
   it('keeps raw colours out of the main-window stylesheets', () => {
     const owned = [
       'src/renderer/src/styles/seeThrough.css',
+      'src/renderer/src/features/settings/dynamicThreads.css',
+      'src/renderer/src/features/settings/mods.css',
+      'src/renderer/src/features/settings/scheduledTasks.css',
+      'src/renderer/src/features/owlets/owlets.css',
       'src/renderer/src/features/omarchy/omarchySetup.css',
-      'src/renderer/src/features/onboarding/onboarding.css',
-      'src/renderer/src/features/onboarding/threadsTour.css',
+      'src/renderer/src/features/setup/setupWalk.css',
       'src/renderer/src/features/starting/startingScreen.css',
       'src/renderer/src/agents/threadsChrome.css',
       'src/renderer/src/agents/workingThreadsLine.css',
       'src/renderer/src/agents/restartStopped.css',
+      'src/renderer/src/agents/settleUndo.css',
+      'src/renderer/src/agents/markup.css',
+      'src/renderer/src/agents/modelLine.css',
+      'src/renderer/src/agents/soundLine.css',
+      'src/renderer/src/features/models3d/models3d.css',
       'src/renderer/src/features/settings/hosts.css',
       'src/renderer/src/features/settings/hostDevices.css',
       'src/renderer/src/features/settings/gitSettings.css',
       'src/renderer/src/features/settings/notificationSettings.css',
       'src/renderer/src/features/settings/phones.css',
+      'src/renderer/src/features/settings/plugins.css',
       'src/renderer/src/features/settings/cloudIphone.css',
       'src/renderer/src/features/settings/hostSetup.css',
       'src/renderer/src/features/settings/hostBoot.css',
@@ -288,6 +302,7 @@ describe('main-window theme tokens', () => {
       'src/renderer/src/features/settings/workerRoles.css',
       'src/renderer/src/features/settings/workerMachine.css',
       'src/renderer/src/features/settings/watcherCompaction.css',
+      'src/renderer/src/features/settings/cloudSpeechModels.css',
       'src/renderer/src/features/settings/dictationShortcuts.css',
       'src/renderer/src/features/settings/threadShortcuts.css',
       'src/renderer/src/features/settings/menuBarOwl.css',
@@ -302,15 +317,21 @@ describe('main-window theme tokens', () => {
       'src/renderer/src/styles/glass.css',
       'src/renderer/src/agents/agents.css',
       'src/renderer/src/agents/modelPicker.css',
+      'src/renderer/src/agents/combinedPicker.css',
       'src/renderer/src/agents/effortPicker.css',
       'src/renderer/src/agents/effortTrace.css',
+      'src/renderer/src/agents/quietComposer.css',
       'src/renderer/src/agents/skillPill.css',
       'src/renderer/src/agents/threadMonitor.css',
+      'src/renderer/src/agents/lardo.css',
       'src/renderer/src/agents/threadChips.css',
       'src/renderer/src/agents/nextPrompt.css',
       'src/renderer/src/agents/owlSky.css',
       'src/renderer/src/watcher/watcher.css',
+      'src/renderer/src/watcher/teams.css',
       'src/renderer/src/watcher/nightScene.css',
+      'src/renderer/src/components/clickEffect.css',
+      'src/renderer/src/watcher/checkQueue.css',
       'src/renderer/src/agents/workingCopy.css',
       'src/renderer/src/agents/threadClear.css',
       'src/renderer/src/agents/branchToolbar.css',
@@ -319,9 +340,10 @@ describe('main-window theme tokens', () => {
       'src/renderer/src/agents/newThread.css',
       'src/renderer/src/agents/folderBrowser.css',
       'src/renderer/src/agents/providerRecovery.css',
-      'src/renderer/src/agents/providers.css',
+      'src/renderer/src/features/settings/providers.css',
       'src/renderer/src/agents/opencodeSources.css',
       'src/renderer/src/agents/ownServers.css',
+      'src/renderer/src/agents/serverMark.css',
       'src/renderer/src/agents/clientUpdates.css',
       'src/renderer/src/agents/hostUpdates.css',
       'src/renderer/src/features/updates/updateAll.css',
@@ -331,6 +353,7 @@ describe('main-window theme tokens', () => {
       'src/renderer/src/agents/runCommand.css',
       'src/renderer/src/agents/visualCard.css',
       'src/renderer/src/agents/delegation.css',
+      'src/renderer/src/agents/peerCoordination.css',
       'src/renderer/src/agents/messageScrubber.css',
       'src/renderer/src/agents/continueThread.css',
       'src/renderer/src/agents/threadStart.css',
@@ -339,11 +362,17 @@ describe('main-window theme tokens', () => {
       'src/renderer/src/components/listeningBars.css',
       'src/renderer/src/features/dictate/dictate.css',
       'src/renderer/src/features/usage/usage.css',
+    'src/renderer/src/features/council/council.css',
       'src/renderer/src/features/performance/mainActivity.css',
       'src/renderer/src/features/memory/memory.css',
       'src/renderer/src/tools/agentsSurface.css',
+      'src/renderer/src/tools/swarmSurface.css',
       'src/renderer/src/tools/browserPlayer.css',
       'src/renderer/src/tools/browserReview.css',
+      'src/renderer/src/tools/browserPane.css',
+      'src/renderer/src/tools/browserPoint.css',
+      'src/renderer/src/tools/browserParity.css',
+      'src/renderer/src/tools/browserDraw.css',
       'src/renderer/src/tools/changes.css',
       'src/renderer/src/tools/iphoneSurface.css',
       'src/renderer/src/tools/phonePlayer.css',
@@ -351,6 +380,7 @@ describe('main-window theme tokens', () => {
       'src/renderer/src/tools/tools.css',
       'src/renderer/src/tools/toolsRail.css',
       'src/renderer/src/tools/paneTerminal.css',
+      'src/renderer/src/popup/popup.css',
     ]
     for (const path of owned) {
       const css = readFileSync(join(process.cwd(), path), 'utf8').replace(/\/\*[\s\S]*?\*\//gu, '')
@@ -365,9 +395,15 @@ describe('main-window theme tokens', () => {
     expect(sheets.length).toBeGreaterThan(60)
     // The floating widget keeps its capsule until Zach decides its shape; it is the one sheet this rule leaves alone.
     const undecided = new Set([join(root, 'widget', 'widget.css')])
+    // Corners are written as steps of the scale (ADR-0169), so each is read at the size its step draws.
+    const steps = scaleSteps(tokensCss)
+    const drawn = (value: string): string => value.replace(/var\((--tt-radius-[a-z]+)\)/gu, (step, name: string) => {
+      const size = steps.get(name)
+      return size === undefined ? step : drawn(size)
+    })
     const capsules: string[] = []
     for (const path of sheets) {
-      const css = readFileSync(path, 'utf8').replace(/\/\*[\s\S]*?\*\//gu, '')
+      const css = drawn(readFileSync(path, 'utf8').replace(/\/\*[\s\S]*?\*\//gu, ''))
       expect(css.match(/\b9{3,}px|--tt-radius-pill/gu) ?? [], relative(process.cwd(), path)).toEqual([])
       if (undecided.has(path)) continue
       // A corner of 50 pixels or more, or a corner at least half a rule's own height on anything but a square, rounds
@@ -385,5 +421,36 @@ describe('main-window theme tokens', () => {
       }
     }
     expect(capsules).toEqual([])
+  })
+
+  it('writes labels in sentence case: no renderer stylesheet turns words into capitals', () => {
+    const root = join(process.cwd(), 'src/renderer/src')
+    const sheets = (readdirSync(root, { recursive: true }) as string[]).filter(name => name.endsWith('.css')).map(name => join(root, name))
+    const capitals = sheets.filter(path => /text-transform:\s*uppercase/u.test(readFileSync(path, 'utf8').replace(/\/\*[\s\S]*?\*\//gu, '')))
+    expect(capitals.map(path => relative(process.cwd(), path))).toEqual([])
+  })
+
+  it('draws no status edge down a card: its words and buttons say what it needs (ADR-0110, #1830)', () => {
+    const cards = [
+      ['src/renderer/src/agents/requests/requests.css', ['agent-request', 'prototype-ready', 'thread-questions']],
+      ['src/renderer/src/agents/requests/requestDraftRecovery.css', ['request-recovery']],
+      ['src/renderer/src/agents/activity.css', ['thread-lifted']],
+      ['src/renderer/src/agents/clientUpdates.css', ['client-updates']],
+      ['src/renderer/src/features/settings/providers.css', ['provider-detail__error']],
+      ['src/renderer/src/agents/agents.css', ['agent-error', 'agent-notice']],
+    ] as const
+    const edges: string[] = []
+    for (const [path, names] of cards) {
+      const css = readFileSync(join(process.cwd(), path), 'utf8').replace(/\/\*[\s\S]*?\*\//gu, '')
+      for (const [, selector = '', body = ''] of css.matchAll(/([^{}]+)\{([^{}]*)\}/gu)) {
+        // The rule's own subject is the card: its last compound selector names the class or a modifier of it, not a part.
+        const subjects = selector.split(',').map(part => part.trim().split(/\s+|>|\+|~/u).filter(Boolean).at(-1) ?? '')
+        if (!subjects.some(subject => names.some(name => new RegExp(`\\.${name}(?:--[\\w-]+)?(?![\\w-])`, 'u').test(subject)))) continue
+        if (/(?:^|[;\s])(?:border-left|border-inline-start)(?:-color|-width|-style)?\s*:/u.test(body) || /(?:^|[;\s])border-color\s*:/u.test(body)) {
+          edges.push(`${path}: ${selector.trim()}`)
+        }
+      }
+    }
+    expect(edges).toEqual([])
   })
 })

@@ -13,7 +13,11 @@ const evidence = evidenceDirectory('artifacts/cursor-provider')
 async function providerList(page: Page): Promise<Locator> {
   await page.getByRole('link', { name: 'Settings', exact: true }).click()
   await page.getByRole('tab', { name: 'Providers', exact: true }).click()
-  return page.getByRole('list', { name: 'Thread providers', exact: true })
+  const list = page.getByRole('list', { name: 'Thread providers', exact: true })
+  await expect(list).toBeVisible()
+  const disclosure = list.getByRole('button', { name: /^Disconnected providers/u, expanded: false })
+  if (await disclosure.isVisible()) await disclosure.click()
+  return list
 }
 
 /** Scrolls Cursor's row to the top of Settings, as someone reading it would, before a capture. */
@@ -28,7 +32,7 @@ async function clipped(page: Page, selector: string): Promise<string[]> {
     .map(element => `${element.tagName.toLowerCase()}.${[...element.classList].join('.')}`))
 }
 
-test('signs Cursor in from its row, groups its models by maker, offers its three modes, and stays out of stable', async () => {
+test('signs Cursor in from its row, groups its models by maker, offers its three modes, and stays out of a build that holds it', async () => {
   test.setTimeout(300_000)
   const profile = (await ownedE2EProfile({ prefix: 'sotto-e2e-cursor-' })).directory
   const root = join(profile, 'cursor-fixture')
@@ -54,17 +58,15 @@ test('signs Cursor in from its row, groups its models by maker, offers its three
     launched = await launchSotto('success', profile)
     const { page } = launched
     page.on('pageerror', error => pageErrors.push(error.message))
-    await page.evaluate(() => window.sotto!.updateSettings({ onboardingComplete: true, appearance: 'dark', reducedMotion: 'on' }))
+    await page.evaluate(() => window.sotto!.updateSettings({ onboardingComplete: true, threadListGrouping: 'project', appearance: 'dark', reducedMotion: 'on' }))
     await page.reload()
 
     // Settings > Providers > Cursor's row, signed out: one Sign in, and Sotto keeps no Cursor key.
     const list = await providerList(page)
     const row = list.getByRole('button', { name: 'Cursor', exact: true })
     const panel = page.getByRole('region', { name: 'Cursor details', exact: true })
-    // Every row starts closed; End from Codex's header goes to the last, Cursor's, and Enter opens it.
-    await list.getByRole('button', { name: 'Codex', exact: true }).focus()
-    await page.keyboard.press('End')
-    await expect(row).toBeFocused()
+    // Cursor starts closed. Enter on its header opens its settings.
+    await row.focus()
     await page.keyboard.press('Enter')
     await expect(row).toHaveAttribute('aria-expanded', 'true')
     // Sotto's cube for Cursor, in the shared ink on Cursor's own badge.
@@ -227,7 +229,7 @@ test('signs Cursor in from its row, groups its models by maker, offers its three
     await closeSotto(launched)
     launched = undefined
 
-    // Stable: Cursor's Owl feature is off, so nothing of Cursor shows, and its records are kept for Owl.
+    // A build that holds Cursor's Owl feature shows nothing of Cursor, and keeps its records for a build that runs it.
     process.env.SOTTO_OWL_FEATURES = 'cursor=0'
     launched = await launchSotto('success', profile)
     const stable = await providerList(launched.page)
@@ -236,7 +238,7 @@ test('signs Cursor in from its row, groups its models by maker, offers its three
     await expect(launched.page.getByRole('button', { name: 'Cursor', exact: true })).toHaveCount(0)
     await expect(launched.page.getByRole('switch', { name: 'Enable Cursor', exact: true })).toHaveCount(0)
     await expect(launched.page.getByText(/Cursor uses its install script|Cursor its install script/u)).toHaveCount(0)
-    // OpenCode's is the last row stable has: the capture shows the list's end, where Cursor's row would be, and the note after it.
+    // The capture shows OpenCode's row and the rows after it, where Cursor's row would be.
     await showRow(stable.getByRole('button', { name: 'OpenCode', exact: true }))
     await launched.page.screenshot({ animations: 'disabled', path: join(evidence, 'stable-providers.png') })
     expect(existsSync(join(profile, 'cursor-projects.json'))).toBe(true)

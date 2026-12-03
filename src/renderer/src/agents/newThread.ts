@@ -1,14 +1,18 @@
 import { msg } from '@lingui/core/macro'
 
 import { hostEntityKey, parseHostEntityKey, projectWorkingCopyDefaultKey } from '../../../shared/clientIdentity'
-import { defaultNewThreadModelId, hostForThread, type AgentModel, type AgentProject, type AgentState, type AgentThread } from '../../../shared/agents'
+import { defaultNewThreadModelId, hostForThread, type AgentCommand, type AgentHostSnapshot, type AgentModel, type AgentProject, type AgentState, type AgentThread } from '../../../shared/agents'
+import type { AppSettings } from '../../../shared/settings'
 import { resolveModel } from '../../../shared/modelCatalog'
+import { modelInForce } from '../../../shared/modelLineup'
+import { fitSpeed } from '../../../shared/workerRoles'
 import { hostNewThreadPermission, nearestReasoningEffort } from '../../../shared/newThreadDefaults'
+import { whyNotDynamic } from '../../../shared/dynamicThreads'
+import { whyNotRouted } from '../../../shared/modelRouter'
 import { isThreadClosed, isWorkspaceThreadSettled } from '../../../shared/threadActivity'
-import type { AgentConnection } from './AgentContext'
 import { draftThread, UNCONFIRMED_CREATION } from './draftThreads'
 import type { LaterWords } from './interfaceWords'
-import { pendingSettingsStore, unconfirmedKinds } from './pendingSettings'
+import { pendingSettingsStore, speedPatch, SPEED_STANDARD, threadSpeed, unconfirmedKinds } from './pendingSettings'
 
 /** A creation on its way, handed over the moment it is issued so the thread can be shown without waiting. */
 export interface ThreadCreationStart {
@@ -41,19 +45,23 @@ export const WORKING_COPY_READ_ERROR = msg`Could not read your working-copy defa
  * A project's saved working-copy default, read fresh for each creation; rejects when Settings cannot say,
  * so a thread is never opened in a working copy the user did not choose.
  */
-export async function projectWorkingCopy(state: AgentState, project: AgentProject): Promise<'independent' | 'shared'> {
-  if (!window.sotto?.getSettings) return 'shared'
-  const settings = await window.sotto.getSettings()
+export async function projectWorkingCopy(state: AgentState, project: AgentProject,
+  readSettings: (() => Promise<AppSettings>) | undefined = window.sotto?.getSettings): Promise<'independent' | 'shared'> {
+  if (!readSettings) return 'shared'
+  const settings = await readSettings()
   return settings.projectThreadWorkingCopyDefaults[projectWorkingCopyDefaultKey(state, project.id)] || settings.threadWorkingCopyDefault
 }
 
 /**
  * A thread the project already has that was opened and never used: still on its default title, nothing sent, at rest
  * and not settled, with the current new-thread defaults. New thread returns to it instead of leaving another
- * empty thread behind (#347), without reviving settled work or carrying older choices into new work.
+ * empty thread behind (#347), without reviving settled work or carrying older choices into new work. A prompt on its
+ * way counts as sent: the window's own submissions, then main's deliveries and receipts, cover the seconds before the
+ * provider echoes the first message, when the thread would otherwise still look unused and New thread would go nowhere.
  */
-export function unusedNewThread(state: AgentState, project: AgentProject): AgentThread | undefined {
-  const { modelId, selectedModel, reasoningEffort, permission } = newThreadOptions(state, project)
+export function unusedNewThread(state: AgentState, project: AgentProject, startsDynamic = false,
+  submitted: readonly { readonly threadId: string }[] = [], startsRouted = false): AgentThread | undefined {
+  const { modelId, selectedModel, reasoningEffort, speed, permission } = newThreadOptions(state, project)
   if (state.configuration.newThreadReasoningEffort && reasoningEffort === undefined) return undefined
   if (state.configuration.newThreadRuntimeMode && permission.runtimeMode === undefined && permission.providerMode === undefined) return undefined
   return state.host.threads.find(thread => thread.projectId === project.id && thread.titleSource === 'default' && thread.status === 'idle'
@@ -62,18 +70,23 @@ export function unusedNewThread(state: AgentState, project: AgentProject): Agent
     && thread.modelId === modelId && (reasoningEffort === undefined || (thread.reasoningEffort ?? selectedModel?.defaultReasoningEffort) === reasoningEffort)
     && (permission.runtimeMode === undefined || thread.runtimeMode === permission.runtimeMode)
     && (permission.providerMode === undefined || thread.providerMode === permission.providerMode)
-    // A new thread starts with fast mode off (ADR-0143), so one the user turned it on for is not reused as new.
-    && thread.fastMode !== true
-    && (thread.summary?.messageCount ?? thread.messages.length) === 0)
+    && threadSpeed(thread) === speed
+    && (thread.dynamic === true) === (startsDynamic && whyNotDynamic(thread) === undefined)
+    && (thread.routed === true) === (startsRouted && whyNotRouted(thread) === undefined)
+    && (thread.summary?.messageCount ?? thread.messages.length) === 0
+    && ![submitted, state.deliveries, state.deliveredDrafts].some(items => items?.some(item => item.threadId === thread.id)))
 }
 
 /**
- * The catalog the new-thread defaults are chosen from: this computer's own host's, where they are kept, or the
- * selected host's when no local host runs (ADR-0074).
+ * New-thread defaults and worker roles use this computer’s host, or the selected host when no local host runs (ADR-0074).
  */
-export function newThreadDefaultsCatalog(state: AgentState): AgentModel[] {
+export function newThreadDefaultsHost(state: AgentState): AgentHostSnapshot {
   const local = state.connections?.find(connection => connection.kind === 'local')?.hostId
-  return local === undefined ? state.host.models : hostForThread(state.host, { hostId: local }).models
+  return local === undefined ? state.host : hostForThread(state.host, { hostId: local })
+}
+
+export function newThreadDefaultsCatalog(state: AgentState): AgentModel[] {
+  return newThreadDefaultsHost(state).models
 }
 
 /**
@@ -84,7 +97,9 @@ export function newThreadDefaultsCatalog(state: AgentState): AgentModel[] {
 export function newThreadDefaultModelId(state: AgentState): string {
   const local = state.connections?.find(connection => connection.kind === 'local')?.hostId
   if (local !== undefined && state.hostId !== local) return state.configuration.newThreadModelId
-  return defaultNewThreadModelId(state.configuration, newThreadDefaultsCatalog(state), state.reasoningAccounts)
+  const catalog = newThreadDefaultsCatalog(state)
+  // A saved model its provider has retired starts new threads on the newest of its line (ADR-0171).
+  return modelInForce(catalog, defaultNewThreadModelId(state.configuration, catalog, state.reasoningAccounts))
 }
 
 /**
@@ -95,7 +110,7 @@ export function newThreadDefaultModelId(state: AgentState): string {
  */
 function startingModelId(chosen: string, models: readonly AgentModel[], remote: boolean): string {
   if (!remote || (chosen && resolveModel(models, chosen))) return chosen
-  const ready = models.filter(model => model.ready)
+  const ready = models.filter(model => model.ready && !model.hiddenFromMenu)
   return (ready.find(model => model.recommended) ?? ready[0])?.id ?? chosen
 }
 
@@ -123,7 +138,8 @@ export function newThreadOptionsOn(state: AgentState, hostId: string | undefined
   }
   const mayAnswer = !remote || state.host.clientHosts?.find(item => item.hostId === hostId)?.mayAnswer === true
   const permission = hostNewThreadPermission(selectedModel, configuration.newThreadRuntimeMode, mayAnswer)
-  return { modelId, selectedModel, sentEffort, reasoningEffort: sentEffort ?? selectedModel?.defaultReasoningEffort, permission }
+  const speed = fitSpeed(configuration.newThreadSpeed, selectedModel)
+  return { modelId, selectedModel, speed, sentEffort, reasoningEffort: sentEffort ?? selectedModel?.defaultReasoningEffort, permission }
 }
 function newThreadOptions(state: AgentState, project: AgentProject) { return newThreadOptionsOn(state, projectHostId(state, project)) }
 
@@ -133,24 +149,37 @@ function newThreadOptions(state: AgentState, project: AgentProject) { return new
  * mints the thread's ID here so the caller can show it before main answers; a refusal resolves `created`
  * with the reason. The draft uses the same option helpers as main, so its chips show the defaults immediately.
  */
-export async function beginNewThread(state: AgentState, command: AgentConnection['command'], project: AgentProject): Promise<ThreadCreationStart | { readonly error: LaterWords }> {
-  const { modelId, selectedModel, sentEffort, reasoningEffort, permission } = newThreadOptions(state, project)
+export async function beginNewThread(state: AgentState, command: (command: AgentCommand) => Promise<{ readonly error: string | null } | null>, project: AgentProject,
+  /** Settings for the working-copy default; the popup, which has no `window.sotto`, passes its own reader (ADR-0181). */
+  readSettings?: () => Promise<AppSettings>, modelRouterEnabled = false): Promise<ThreadCreationStart | { readonly error: LaterWords }> {
+  const { modelId, selectedModel, sentEffort, reasoningEffort, speed, permission } = newThreadOptions(state, project)
   if (!modelId) return { error: msg`No model is ready to start this thread. Connect a provider or choose one in Settings → Threads.` }
   let workingCopy: 'independent' | 'shared'
-  try { workingCopy = await projectWorkingCopy(state, project) }
-  catch { return { error: WORKING_COPY_READ_ERROR } }
+  let settings: AppSettings | undefined
+  try {
+    const read = readSettings ?? window.sotto?.getSettings
+    settings = await read?.()
+    workingCopy = await projectWorkingCopy(state, project, settings ? () => Promise.resolve(settings!) : undefined)
+  } catch { return { error: WORKING_COPY_READ_ERROR } }
   const worktreeChoices = workingCopy === 'independent' ? { startFromOrigin: true } : {}
   const threadId = hostEntityKey(projectHostId(state, project), crypto.randomUUID())
   // The title is the thread's own, saved and sent to main, so it stays in English as main writes it.
   const title = 'New thread'
-  const thread = draftThread({ id: threadId, projectId: project.id, title, modelId, workingCopy, ...worktreeChoices,
+  const draft = draftThread({ id: threadId, projectId: project.id, title, modelId, workingCopy, ...worktreeChoices,
     ...(selectedModel?.providerId ? { providerId: selectedModel.providerId } : {}),
-    reasoningEffort, runtimeMode: permission.runtimeMode, providerMode: permission.providerMode, host: draftHost(state, project) })
+    reasoningEffort, speed, runtimeMode: permission.runtimeMode, providerMode: permission.providerMode, host: draftHost(state, project) })
+  // Main drops the mark where the Owl feature is off, and a chip reads it through the same gate.
+  const dynamic = settings?.dynamicThreads?.newThreads === true && whyNotDynamic(draft) === undefined
+  const overseen = dynamic ? { ...draft, dynamic: true as const } : draft
+  // Dynamic wins where Settings asks for both: an overseer chooses its own models (ADR-0207).
+  const routed = modelRouterEnabled && settings?.modelRouter?.newThreads === true && whyNotRouted(overseen) === undefined
+  const thread = routed ? { ...overseen, routed: true as const } : overseen
   // The defaults go with the creation, since a remote host would otherwise start the thread on its own (ADR-0074).
   // A provider's own permission profiles (Devin) are left to the host, which starts on the first, as before.
-  const chosen = { ...(sentEffort !== undefined ? { reasoningEffort: sentEffort } : {}),
+  // A host with its own faster default must also hear this computer’s choice of Standard.
+  const chosen = { ...(selectedModel?.speeds?.length || selectedModel?.fastMode ? speedPatch(speed ?? SPEED_STANDARD, selectedModel) : {}), ...(sentEffort !== undefined ? { reasoningEffort: sentEffort } : {}),
     ...(state.configuration.newThreadRuntimeMode && permission.runtimeMode ? { runtimeMode: permission.runtimeMode } : {}) }
-  const created = command({ type: 'create-thread', threadId, projectId: project.id, title, modelId, titleSource: 'default', workingCopy, ...worktreeChoices, ...chosen })
+  const created = command({ type: 'create-thread', threadId, projectId: project.id, title, modelId, titleSource: 'default', workingCopy, ...worktreeChoices, ...chosen, ...(dynamic ? { dynamic: true as const } : {}), ...(routed ? { routed: true as const } : {}) })
     .then(result => result === null ? UNCONFIRMED_CREATION : result.error, () => UNCONFIRMED_CREATION)
   return { thread, created }
 }

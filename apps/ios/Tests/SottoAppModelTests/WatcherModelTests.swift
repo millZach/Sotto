@@ -16,7 +16,7 @@ private final class ReceiptPause: @unchecked Sendable {
 
 /// The Watcher tab on the real AppModel, against a scripted computer that runs Watcher (ADR-0073, amended October 11,
 /// 2026): only a computer that offers it gets a tab, the tab's dot and badge, answers that go to the thread that asked
-/// under Can answer, Stop all that asks first, the box's one draft ID per exact text, and Watcher's own alerts.
+/// under an answers grant, Stop all that asks first, the box's one draft ID per exact text, and Watcher's own alerts.
 final class WatcherModelTests: XCTestCase {
     private let laptop = "00000000-0000-4000-8000-000000000001"
     private let forge = "00000000-0000-4000-8000-000000000009"
@@ -57,6 +57,8 @@ final class WatcherModelTests: XCTestCase {
         var deliveries: [String: String] = [:]
         /// Watcher's answer so far, after its first reply.
         var answer: String?
+        /// The user's message from this iPhone, once Watcher's computer has put it in the conversation.
+        var sent: String?
         /// What Watcher may do without asking, as its computer keeps it for Watcher, and as the current Watcher has it.
         var runtimeMode: String?
         var currentMode: String?
@@ -72,6 +74,10 @@ final class WatcherModelTests: XCTestCase {
         var steers: Bool?
         /// The user's follow-ups waiting for Watcher, as (item, draft, words, status).
         var followups: [(String, String, String, String)] = []
+        /// Whether a handover of the last Watcher is offered to this one, from a computer that takes Watcher's box.
+        var handover = false
+        /// The choice the computer keeps for Watcher's next turn, as its page's `nextTurnOptions` JSON.
+        var nextTurn: String?
     }
     private static let workerRequest = #"{"id":"q1","kind":"question","text":"Which account?","options":[{"id":"a","label":"A fresh account"},{"id":"b","label":"The seeded user"}]}"#
     private static let ownRequest = #"{"id":"p1","kind":"permission","text":"Wants to run gh pr checks 845.","options":[]}"#
@@ -90,7 +96,8 @@ final class WatcherModelTests: XCTestCase {
             cards.append(#"{"target":{"hostId":"\#(laptop)","threadId":"w"},"title":"Watcher","provider":"codex","request":\#(Self.ownRequest),"connected":true,"mayAnswer":\#(spec.mayAnswer)}"#)
         }
         let deliveries = spec.deliveries.map { draft, status in #"{"draftId":"\#(draft)","status":"\#(status)"}"# }.joined(separator: ",")
-        let answer = spec.answer.map { #",{"id":"more","role":"assistant","text":"\#($0)","createdAt":"2026-10-11T08:02:00.000Z"}"# } ?? ""
+        let answer = (spec.answer.map { #",{"id":"more","role":"assistant","text":"\#($0)","createdAt":"2026-10-11T08:02:00.000Z"}"# } ?? "")
+            + (spec.sent.map { #",{"id":"sent","role":"user","text":"\#($0)","createdAt":"2026-10-11T08:03:00.000Z"}"# } ?? "")
         let currentMode = (spec.currentMode.map { #","runtimeMode":"\#($0)""# } ?? "") + (spec.steers.map { #","steers":\#($0)"# } ?? "")
         let paused = spec.paused ? #","paused":true"# : ""
         var extra = spec.runtimeMode.map { #","runtimeMode":"\#($0)""# } ?? ""
@@ -102,6 +109,8 @@ final class WatcherModelTests: XCTestCase {
             let rows = spec.followups.map { item, draft, text, status in #"{"itemId":"\#(item)","draftId":"\#(draft)","text":"\#(text)","status":"\#(status)"}"# }
             extra += #","followups":[\#(rows.joined(separator: ","))]"#
         }
+        if spec.handover { extra += #","handoverOffered":true,"replaced":true"# }
+        if let next = spec.nextTurn { extra += #","nextTurnOptions":\#(next)"# }
         if !spec.changed.isEmpty {
             let files = spec.changed.map { #""\#($0)""# }.joined(separator: ",")
             let reason = spec.reason.map { #""\#($0)""# } ?? "null"
@@ -281,9 +290,6 @@ final class WatcherModelTests: XCTestCase {
         await until { model.watcherTab == WatcherTabState(working: false, needs: 0) }
         XCTAssertEqual(model.watcherTab, WatcherTabState(working: false, needs: 0), "No dot once Watcher is idle, no badge once nothing waits")
         XCTAssertEqual(model.watcherTab.spoken, "")
-        // Fix login test, which Watcher started, still works: it says so on its own row, and lights no dot for Watcher.
-        let started = try XCTUnwrap(model.watcherPage(laptop)?.watchedThreads.first { $0.target.threadId == "t" })
-        XCTAssertEqual(WatcherWords.status(started), "Working")
         // A computer that can't be reached claims neither.
         try push(Spec(ownCard: true, observedAt: "2026-10-11T09:02:00.000Z"))
         await until { model.watcherTab.needs == 1 }
@@ -329,15 +335,13 @@ final class WatcherModelTests: XCTestCase {
 
     @MainActor func testAWatchedThreadCarriesTheOwlUntilItIsTakenOver() async throws {
         let model = try await fixture()
-        XCTAssertTrue(model.watchedByWatcher(worker), "Its reply box carries the takeover line and its rows the owl")
+        XCTAssertTrue(model.watchedByWatcher(worker), "Its Watch is lit and its rows carry the owl")
         XCTAssertEqual(model.watchedThreadIDs, [worker.id])
         XCTAssertEqual(WatchedWords.takeover, "Watched by Watcher. If you send here, Watcher stops sending to it.")
         XCTAssertEqual(WatchedWords.label, "Watched by Watcher")
         try push(Spec(watched: false, takenOver: true, observedAt: "2026-10-11T09:01:00.000Z"))
         await until { !model.watchedByWatcher(worker) }
         XCTAssertFalse(model.watchedByWatcher(worker), "A thread the user took over loses the owl and the line")
-        XCTAssertEqual(model.watcherPage(laptop)?.noLongerWatched.map(\.title), ["Fix login test"])
-        XCTAssertEqual(WatcherWords.left(try XCTUnwrap(model.watcherPage(laptop)?.noLongerWatched.first)), "You took it over")
         model.phase(.background)
     }
 
@@ -551,7 +555,7 @@ final class WatcherModelTests: XCTestCase {
         await model.confirmWatcherStop(next, on: laptop)
         XCTAssertEqual(stops.count, 2)
         XCTAssertNotEqual(stops[1], stops[0], "Each Stop all the user confirms has its own request ID")
-        XCTAssertEqual(model.feedback, "Stop all isn’t confirmed. Check Watched before you stop anything again.")
+        XCTAssertEqual(model.feedback, "Stopping Watcher’s threads isn’t confirmed. Check Threads before you stop anything again.")
         model.phase(.background)
     }
 
@@ -582,7 +586,7 @@ final class WatcherModelTests: XCTestCase {
         await two
         let reads = try connection.operations.filter { $0 == "receipt" }.count - firstReads
         XCTAssertEqual(reads, firstReads, "A second read of the same Stop all's receipt while one runs reads nothing")
-        XCTAssertEqual(model.feedback, "Stop all isn’t confirmed. Check Watched before you stop anything again.")
+        XCTAssertEqual(model.feedback, "Stopping Watcher’s threads isn’t confirmed. Check Threads before you stop anything again.")
         model.phase(.background)
     }
 
@@ -797,6 +801,41 @@ final class WatcherModelTests: XCTestCase {
         model.phase(.background)
     }
 
+    /// The computer puts the user's words in Watcher's conversation, or its queue, before it answers the send: from then
+    /// the conversation shows them, and the Sending bubble goes, while the box stays locked until the answer.
+    @MainActor func testWordsWatcherShowsBeforeItAnswersShowOnce() async throws {
+        let model = try await fixture(spec: Spec(workerCard: false))
+        var shownMidSend: [WatcherSending?] = []
+        var lockedMidSend: [Bool] = []
+        var step = 0
+        HostConnection.watcherHandler = { op, operation, _ in
+            guard op == "watcher-phone-send", let draft = operation["request"]?["draftId"].string else { return try self.ok(self.page(Spec(workerCard: false))) }
+            step += 1
+            XCTAssertNotNil(model.watcherSendingShown(self.laptop), "Until the page shows them, the words show as on their way")
+            if step == 1 {
+                try self.push(Spec(workerCard: false, observedAt: "2026-10-11T09:01:00.000Z", sent: "Check the release notes"))
+            } else {
+                try self.push(Spec(workerCard: false, observedAt: "2026-10-11T09:03:00.000Z", steers: true,
+                                   followups: [("q", draft, "And the webhook thread?", "queued")]))
+            }
+            await self.until { model.watcherSendingShown(self.laptop) == nil }
+            shownMidSend.append(model.watcherSendingShown(self.laptop))
+            lockedMidSend.append(model.watcherSending[self.laptop] != nil && !model.canSendToWatcher(self.laptop))
+            let answered = self.page(Spec(workerCard: false, observedAt: "2026-10-11T09:0\(step + 1):30.000Z"))
+            return try self.json(#"{"status":"ok","draftId":"\#(draft)","state":\#(answered)}"#)
+        }
+        let key = model.watcherDraftKey(laptop)
+        model.drafts[key] = "Check the release notes"
+        await model.sendToWatcher(laptop)
+        model.drafts[key] = "And the webhook thread?"
+        await model.sendToWatcher(laptop)
+        XCTAssertEqual(shownMidSend, [nil, nil], "In the conversation, or in Watcher's queue, the words show once")
+        XCTAssertEqual(lockedMidSend, [true, true], "The box stays locked until the computer answers")
+        XCTAssertNil(model.watcherSending[laptop])
+        XCTAssertEqual(model.drafts[key], "")
+        model.phase(.background)
+    }
+
     @MainActor func testUnconfirmedWordsKeepTheirDraftIDThroughOtherWords() async throws {
         let model = try await fixture(spec: Spec(workerCard: false))
         var requests: [JSONValue] = []
@@ -956,14 +995,25 @@ final class WatcherModelTests: XCTestCase {
         model.phase(.background)
     }
 
-    @MainActor func testWatcherWaitsForItsOwnRequestBeforeTakingMore() async throws {
-        let model = try await fixture(spec: Spec(ownCard: true))
-        model.drafts[model.watcherDraftKey(laptop)] = "And the webhook thread?"
-        XCTAssertEqual(model.watcherSendHeld(laptop), "Answer Watcher’s request first.")
-        XCTAssertFalse(model.canSendToWatcher(laptop))
+    @MainActor func testWatcherQueuesBehindItsOwnCardWithoutAnsweringIt() async throws {
+        let model = try await fixture(features: Self.steerFeatures, spec: Spec(ownCard: true))
+        let key = model.watcherDraftKey(laptop)
+        model.drafts[key] = "And the webhook thread?"
+        HostConnection.watcherHandler = { op, operation, _ in
+            guard op == "watcher-phone-send", let request = operation["request"] else { throw ClientError.invalidRequest }
+            let queued = self.page(Spec(ownCard: true, observedAt: "2026-10-11T09:03:00.000Z",
+                                       followups: [("q", request["draftId"].string ?? "", "And the webhook thread?", "queued")]))
+            return try self.json(#"{"status":"ok","draftId":"\#(request["draftId"].string ?? "")","state":\#(queued)}"#)
+        }
+        XCTAssertNil(model.watcherSendHeld(laptop))
+        XCTAssertTrue(model.canSendToWatcher(laptop))
         await model.sendToWatcher(laptop)
-        XCTAssertTrue(try connection.watcherCalls.isEmpty, "Nothing was sent")
-        XCTAssertEqual(model.drafts[model.watcherDraftKey(laptop)], "And the webhook thread?")
+        XCTAssertEqual(try calls("watcher-phone-send").count, 1)
+        XCTAssertEqual(model.drafts[key], "")
+        let page = try XCTUnwrap(model.watcherPage(laptop))
+        XCTAssertTrue(page.needsYou.contains { page.isOwn($0) }, "Only the card can answer the request")
+        XCTAssertEqual(page.followups?.map(\.text), ["And the webhook thread?"])
+        XCTAssertNil(WatcherWords.followupNote("queued", page: page, computer: "Laptop"))
         model.phase(.background)
     }
 
@@ -1175,8 +1225,6 @@ final class WatcherModelTests: XCTestCase {
         }
         XCTAssertEqual(order, ["g3 alone", "m1", "r1", "g1", "m2", "g2 alone", "r2"],
                        "A reply carries its own card; a group whose reply isn't shown stands alone by its time; an empty one shows nothing")
-        XCTAssertEqual(WatcherWords.meter(try decoded()), "1 of 4 watched")
-        XCTAssertEqual(WatcherWords.room(try decoded()), "3 more can start. A thread waiting on you still counts.")
     }
 
     // MARK: What Watcher may do without asking (control A)
@@ -1193,6 +1241,100 @@ final class WatcherModelTests: XCTestCase {
     }
     @MainActor private func calls(_ op: String) throws -> [(operation: [String: JSONValue], id: String)] {
         try connection.watcherCalls.filter { $0.operation["op"] == .string(op) }
+    }
+
+    /// Watcher's box (October 31, 2026): its model, effort and speed go through the computer's own Watcher open, New Watcher
+    /// and Stop name the current Watcher, a send carries the offered handover, and an older computer is sent none of it.
+    @MainActor func testWatchersBoxChangesWatcherThroughItsComputer() async throws {
+        catalog = #"[{"id":"m","name":"GPT-6.1 Sol","provider":"Codex","providerId":"codex","ready":true,"reasoningEfforts":["low","high"],"defaultReasoningEffort":"high","speeds":[{"id":"fast","name":"Fast"}]},{"id":"opus","name":"Opus 5.5","provider":"Claude Code","providerId":"claude","ready":true}]"#
+        defer { catalog = "" }
+        let old = try await fixture(features: Self.manageFeatures, spec: Spec(status: "idle"))
+        XCTAssertFalse(old.offersWatcherComposer(laptop))
+        await old.chooseWatcherSetting(.effort, "low", on: laptop)
+        await old.startNewWatcher(laptop)
+        XCTAssertTrue(try calls("watcher-phone-open").isEmpty && calls("watcher-phone-new").isEmpty, "An older computer is sent nothing of the box")
+        old.phase(.background)
+
+        let model = try await fixture(features: Self.manageFeatures + ["watcher-phone-composer"], spec: Spec(status: "idle"))
+        XCTAssertTrue(model.offersWatcherComposer(laptop))
+        XCTAssertEqual(model.watcherSettingValues(laptop), ThreadSettingValues(model: "m", effort: "high", permissions: "", speed: "standard"))
+        XCTAssertNil(model.watcherSettingsHeld(laptop))
+        XCTAssertNil(model.newWatcherUnavailable(laptop))
+        let idle = page(Spec(status: "idle"))
+        manage({ op, operation in
+            guard op == "watcher-phone-send" else { return try self.ok(idle) }
+            let draft = JSONValue.object(operation)["request"]["draftId"]
+            return try self.json(#"{"status":"ok","draftId":\#(String(decoding: try JSONEncoder().encode(draft), as: UTF8.self)),"state":\#(idle)}"#)
+        }, read: { idle })
+        await model.chooseWatcherSetting(.effort, "low", on: laptop)
+        let opened = try calls("watcher-phone-open")
+        XCTAssertEqual(opened.count, 1)
+        XCTAssertEqual(JSONValue.object(opened[0].operation)["request"]["reasoningEffort"], .string("low"))
+        XCTAssertEqual(JSONValue.object(opened[0].operation)["request"]["target"]["threadId"], .string("w"))
+        XCTAssertTrue(model.watcherSettingPicks.isEmpty && model.watcherManaging.isEmpty)
+        // Another provider's model goes through the same open, which starts a new Watcher there.
+        await model.chooseWatcherSetting(.model, "opus", on: laptop)
+        XCTAssertEqual(JSONValue.object(try calls("watcher-phone-open")[1].operation)["request"]["provider"], .string("claude"))
+        await model.startNewWatcher(laptop)
+        XCTAssertEqual(try calls("watcher-phone-new").count, 1)
+
+        // While Watcher's own turn runs, the chips and New Watcher wait, and Stop shows.
+        try push(Spec(status: "running", observedAt: "2026-10-11T09:01:00.000Z"))
+        await until { model.canStopWatcherTurn(laptop) }
+        XCTAssertEqual(model.watcherSettingsHeld(laptop), WatcherPermissions.fixedHint)
+        await model.chooseWatcherSetting(.speed, "fast", on: laptop)
+        XCTAssertEqual(try calls("watcher-phone-open").count, 2, "Nothing is sent while Watcher works")
+        await model.stopWatcherTurn(laptop)
+        XCTAssertEqual(JSONValue.object(try calls("watcher-phone-stop-turn")[0].operation)["request"]["target"]["threadId"], .string("w"))
+        // A refusal is said in the computer's own words.
+        manage({ _, _ in try self.json(#"{"status":"refused","code":"THREAD_BUSY","message":"Watcher is working. Stop its turn, then start a new Watcher. Nothing was changed.","retryable":true}"#) }, read: { idle })
+        try push(Spec(status: "idle", observedAt: "2026-10-11T09:02:00.000Z"))
+        await until { !model.canStopWatcherTurn(laptop) }
+        await model.startNewWatcher(laptop)
+        XCTAssertEqual(model.feedback, "Watcher is working. Stop its turn, then start a new Watcher. Nothing was changed.")
+
+        // With a handover offered, the strip stands, a send carries it, and X puts it away.
+        let offered = page(Spec(status: "idle", observedAt: "2026-10-11T09:03:00.000Z", handover: true))
+        manage({ op, operation in
+            guard op == "watcher-phone-send" else { return try self.ok(offered) }
+            let draft = JSONValue.object(operation)["request"]["draftId"]
+            return try self.json(#"{"status":"ok","draftId":\#(String(decoding: try JSONEncoder().encode(draft), as: UTF8.self)),"state":\#(offered)}"#)
+        }, read: { offered })
+        try push(Spec(status: "idle", observedAt: "2026-10-11T09:03:00.000Z", handover: true))
+        await until { model.watcherHandoverOffered(laptop) }
+        model.drafts[model.watcherDraftKey(laptop)] = "Carry on."
+        await model.sendToWatcher(laptop)
+        XCTAssertEqual(JSONValue.object(try XCTUnwrap(calls("watcher-phone-send").last).operation)["request"]["handover"], .bool(true))
+        await model.dismissWatcherHandover(laptop)
+        XCTAssertEqual(try calls("watcher-phone-dismiss-handover").count, 1)
+        model.phase(.background)
+    }
+
+    /// Watcher is busy nearly all the time, since news starts a turn every minute or two (November 1, 2026). A computer that
+    /// keeps a change for Watcher's next turn takes the box's model, effort and speed while Watcher works, a card of its own
+    /// waits or a message to it is on its way, and the chips show what waits until Watcher starts on it.
+    @MainActor func testWatchersBoxChangesWatcherWhileItWorksOnAComputerThatKeepsTheChoiceForItsNextTurn() async throws {
+        catalog = #"[{"id":"m","name":"GPT-6.1 Sol","provider":"Codex","providerId":"codex","ready":true,"reasoningEfforts":["low","high"],"defaultReasoningEffort":"high","speeds":[{"id":"fast","name":"Fast"}]}]"#
+        defer { catalog = "" }
+        let busy = Spec(status: "running", ownCard: true, deliveries: ["dddddddd-0000-4000-8000-000000000001": "submitting"])
+        let model = try await fixture(features: Self.manageFeatures + ["watcher-phone-composer", "watcher-phone-settings-later"], spec: busy)
+        await until { model.canStopWatcherTurn(laptop) }
+        XCTAssertNil(model.watcherSettingsHeld(laptop), "Watcher's work holds nothing back")
+        XCTAssertFalse(model.canChangeWatcherPermission(laptop), "Its permissions still wait for it")
+        var kept = busy
+        kept.observedAt = "2026-10-11T09:01:00.000Z"; kept.nextTurn = #"{"modelId":"m","reasoningEffort":"low"}"#
+        let keptPage = page(kept)
+        manage({ _, _ in try self.ok(keptPage) }, read: { keptPage })
+        await model.chooseWatcherSetting(.effort, "low", on: laptop)
+        let opened = try calls("watcher-phone-open")
+        XCTAssertEqual(opened.count, 1)
+        XCTAssertEqual(JSONValue.object(opened[0].operation)["request"]["reasoningEffort"], .string("low"))
+        // The chips show the kept choice until Watcher starts on it, and a later press goes with it.
+        XCTAssertEqual(model.watcherSettingValues(laptop), ThreadSettingValues(model: "m", effort: "low", permissions: "", speed: "standard"))
+        await model.chooseWatcherSetting(.speed, "fast", on: laptop)
+        let speed = JSONValue.object(try XCTUnwrap(calls("watcher-phone-open").last).operation)["request"]
+        XCTAssertEqual(speed["speed"], .string("fast")); XCTAssertEqual(speed["reasoningEffort"], .string("low"))
+        model.phase(.background)
     }
 
     @MainActor func testWatchersPermissionChangesThroughItsComputerAndSaysWhatIsStillInForce() async throws {
@@ -1232,7 +1374,6 @@ final class WatcherModelTests: XCTestCase {
         XCTAssertFalse(model.canChangeWatcherPermission(laptop))
         await model.setWatcherPermission("auto-accept-edits", on: laptop)
         XCTAssertTrue(try calls("watcher-phone-set-permission").isEmpty)
-        XCTAssertEqual(WatcherPermissions.fixed, "Fixed while Watcher works.")
         // Its turn over, a request of its own still waits on the user.
         try push(Spec(status: "idle", ownCard: true, observedAt: "2026-10-11T09:01:00.000Z", runtimeMode: "approval-required", currentMode: "approval-required"))
         await until { model.watcherPage(laptop)?.needsYou.contains { model.watcherPage(laptop)?.isOwn($0) == true } == true }
@@ -1269,10 +1410,10 @@ final class WatcherModelTests: XCTestCase {
         let model = try await fixture(features: Self.manageFeatures, spec: Spec(status: "idle", runtimeMode: "approval-required", currentMode: "approval-required"))
         let before = page(Spec(status: "idle"))
         manage({ _, _ in
-            try self.json(#"{"status":"refused","code":"PERMISSION_TOO_WIDE","message":"This phone needs Can answer to let Watcher act without asking. Nothing changed.","retryable":false}"#)
+            try self.json(#"{"status":"refused","code":"PERMISSION_TOO_WIDE","message":"This phone can’t answer on this computer, so Watcher keeps asking first. Nothing changed. Change Watcher’s permissions in Sotto on this computer.","retryable":false}"#)
         }, read: { before })
         await model.setWatcherPermission("auto-accept-edits", on: laptop)
-        XCTAssertEqual(model.feedback, "This phone needs Can answer to let Watcher act without asking. Nothing changed.",
+        XCTAssertEqual(model.feedback, "This phone can’t answer on this computer, so Watcher keeps asking first. Nothing changed. Change Watcher’s permissions in Sotto on this computer.",
                        "The computer's refusal, in its own words")
         XCTAssertEqual(model.watcherPermission(laptop), "approval-required", "The chip goes back")
         XCTAssertTrue(model.watcherManaging.isEmpty)
@@ -1312,10 +1453,11 @@ final class WatcherModelTests: XCTestCase {
         XCTAssertFalse(model.canChangeWatch(worker))
         await model.setWatched(worker, true)
         XCTAssertTrue(try connection.watcherCalls.isEmpty, "Nothing was asked of the computer")
-        // Its watched threads keep the takeover line it has always had.
+        // Its watched threads carry the owl after their logo. The reply box has no line (ADR-0073, October 31 amendment),
+        // and with no Watch here nothing reads out that a send takes it over.
         try push(Spec(observedAt: "2026-10-11T09:01:00.000Z"))
         await until { model.watchedByWatcher(worker) }
-        XCTAssertEqual(model.watchedLine(worker), WatchedWords.takeover)
+        XCTAssertEqual(model.watchFact(worker), WatchedWords.takeover)
         model.phase(.background)
     }
 
@@ -1328,7 +1470,6 @@ final class WatcherModelTests: XCTestCase {
         XCTAssertEqual(model.watchHost(for: worker), laptop)
         XCTAssertTrue(model.canChangeWatch(worker))
         XCTAssertNil(model.watchHost(for: ThreadRef(hostID: laptop, threadID: "w")), "Watcher's own thread is never offered")
-        XCTAssertEqual(model.watchableThreads.map(\.ref), [worker])
         var watched = false
         manage({ op, _ in
             watched = op == "watcher-phone-watch"
@@ -1340,12 +1481,10 @@ final class WatcherModelTests: XCTestCase {
         XCTAssertEqual(watch.count, 1)
         XCTAssertEqual(watch.first?.operation["request"], .object(["target": .object(["hostId": .string(laptop), "threadId": .string("t")])]))
         XCTAssertTrue(model.watchedByWatcher(worker), "The owl follows its logo now")
-        XCTAssertEqual(model.watchedLine(worker), WatchedWords.standing)
-        XCTAssertEqual(model.watchedLine(worker), "Watched by Watcher. It keeps this thread going and brings you its questions and permissions.")
+        XCTAssertNil(model.watchFact(worker), "A standing watch at rest is the lit owl's to say, with nothing over the reply box")
         let notice = try XCTUnwrap(model.watchNotice, "What the press did is said, with Undo")
         XCTAssertEqual(notice.words, "Watcher is watching Fix login test.")
         XCTAssertEqual(notice.undo, "Undo: stop watching Fix login test")
-        XCTAssertTrue(model.watchableThreads.isEmpty, "A watched thread isn't offered again")
         XCTAssertTrue(model.watcherManaging.isEmpty)
 
         // Undo is a press the other way.
@@ -1353,7 +1492,7 @@ final class WatcherModelTests: XCTestCase {
         XCTAssertEqual(try calls("watcher-phone-unwatch").first?.operation["request"],
                        .object(["target": .object(["hostId": .string(laptop), "threadId": .string("t")])]))
         XCTAssertFalse(model.watchedByWatcher(worker))
-        XCTAssertNil(model.watchedLine(worker))
+        XCTAssertNil(model.watchFact(worker))
         XCTAssertEqual(model.watchNotice?.words, "Watcher stopped watching Fix login test.")
         XCTAssertEqual(model.watchNotice?.undo, "Undo: watch Fix login test again")
         XCTAssertEqual(try calls("watcher-phone-watch").count, 1, "Nothing went twice")
@@ -1410,7 +1549,7 @@ final class WatcherModelTests: XCTestCase {
         manage({ _, _ in throw ClientError.uncertain }, read: { self.page(Spec(watched: false)) })
         await model.setWatched(worker, true)
         XCTAssertEqual(model.feedback, WatcherWords.watchUnconfirmed("Fix login test", watched: true, computer: "Laptop"))
-        XCTAssertEqual(model.feedback, "Laptop didn’t confirm that Watcher is watching Fix login test. Check Watched before you try again.")
+        XCTAssertEqual(model.feedback, "Laptop didn’t confirm that Watcher is watching Fix login test. Check the thread’s Watch before you try again.")
         XCTAssertEqual(try calls("watcher-phone-watch").count, 3, "One send for each press, never again on its own")
         model.phase(.background)
     }
@@ -1419,46 +1558,25 @@ final class WatcherModelTests: XCTestCase {
         // The computer keeps standing watches, but `t` is watched only because it takes part in Watcher's request.
         let model = try await fixture(features: Self.manageFeatures, spec: Spec(standing: false))
         XCTAssertTrue(model.watchedByWatcher(worker))
-        XCTAssertEqual(model.watchedLine(worker), WatchedWords.takeover)
-        XCTAssertEqual(model.watchedLine(worker), "Watched by Watcher. If you send here, Watcher stops sending to it.")
-        // Under a standing watch it is kept going until the user stops it.
+        XCTAssertEqual(model.watchFact(worker), WatchedWords.takeover, "Watch's hint says a send here takes it over")
+        XCTAssertEqual(model.watchFact(worker), "Watched by Watcher. If you send here, Watcher stops sending to it.")
+        // Under a standing watch it is kept going until the user stops it, which the lit owl says.
         try push(Spec(observedAt: "2026-10-11T09:01:00.000Z", standing: true))
-        await until { model.watchedLine(worker) == WatchedWords.standing }
-        XCTAssertEqual(model.watchedLine(worker), WatchedWords.standing)
-        XCTAssertEqual(WatcherWords.watchedLead(1, standing: 0),
-                       "Watcher keeps this thread going on its own and brings you its questions and permissions. It is watched for a request: if you send to it yourself, Watcher stops sending to it.")
-        XCTAssertEqual(WatcherWords.watchedLead(3, standing: 1),
-                       "Watcher keeps these 3 threads going on its own and brings you their questions and permissions. A thread you watch stays watched until you stop it. One watched for a request stops when you send to it yourself.")
+        await until { model.watchFact(worker) == nil }
+        XCTAssertTrue(model.watchedByWatcher(worker))
         model.phase(.background)
     }
 
-    @MainActor func testAWatchedThreadsReplyBoxSaysWatcherWaitsWhileTheUsersTurnRuns() async throws {
+    @MainActor func testAWatchedThreadsWatchSaysWatcherOnlySteersWhileTheUsersTurnRuns() async throws {
         let model = try await fixture(features: Self.manageFeatures, spec: Spec(standing: true, paused: true))
         XCTAssertTrue(model.watchedByWatcher(worker))
-        XCTAssertEqual(model.watchedLine(worker), WatchedWords.paused)
-        XCTAssertEqual(model.watchedLine(worker), "Watched by Watcher. While your own turn here runs, it can only steer that turn.")
+        XCTAssertEqual(model.watchFact(worker), WatchedWords.paused, "Watch's hint says Watcher only steers")
+        XCTAssertEqual(model.watchFact(worker), "Watched by Watcher. While your own turn here runs, it can only steer that turn.")
         XCTAssertEqual(model.watchHost(for: worker), laptop, "Stop watching goes to the computer that watches it")
         try push(Spec(observedAt: "2026-10-11T09:01:00.000Z", standing: true))
-        await until { model.watchedLine(worker) == WatchedWords.standing }
-        XCTAssertEqual(model.watchedLine(worker), WatchedWords.standing, "Once the turn ends, Watcher keeps it going")
+        await until { model.watchFact(worker) == nil }
+        XCTAssertTrue(model.watchedByWatcher(worker), "Once the turn ends, Watcher keeps it going, which the lit owl says")
         model.phase(.background)
-    }
-
-    func testWatchedSaysWhatWatcherLastDidAndWhatWatchingMeans() throws {
-        let started = try XCTUnwrap(try decoded(Spec(standing: true)).watched.first)
-        let at = try XCTUnwrap(WatcherWords.clock("2026-10-11T08:01:00.000Z"))
-        XCTAssertEqual(WatcherWords.doing(started, in: try decoded(Spec(standing: true))), "Watcher started it at \(at).",
-                       "From Watcher's own receipt for the thread")
-        let paused = try decoded(Spec(standing: true, paused: true))
-        XCTAssertEqual(WatcherWords.doing(try XCTUnwrap(paused.watched.first), in: paused), "You sent here yourself. Until that turn ends, Watcher can only steer it.")
-        // A thread watched with nothing sent yet says since when.
-        let json = page(Spec(standing: true)).replacingOccurrences(of: #""threadId":"t"},"title":"Fix login test","provider":"claude","action""#,
-                                                                   with: #""threadId":"other"},"title":"Other","provider":"claude","action""#)
-        let quiet = try JSONDecoder().decode(WatcherPage.self, from: Data(json.utf8))
-        XCTAssertEqual(WatcherWords.doing(try XCTUnwrap(quiet.watched.first), in: quiet), "Watching since \(at). Nothing sent yet.")
-        XCTAssertEqual(WatcherWords.watchedLead(0), "Watcher watches no threads yet. Watch one here or from its page, and Watcher keeps it going until you stop it.")
-        XCTAssertEqual(WatcherWords.watchedLead(1), "Watcher keeps this thread going on its own and brings you its questions and permissions. It stays watched until you stop it.")
-        XCTAssertEqual(WatcherWords.watchedLead(7), "Watcher keeps these 7 threads going on its own and brings you their questions and permissions. Each stays watched until you stop it.")
     }
 
     // MARK: What Watcher changed itself (mark B)
@@ -1568,46 +1686,63 @@ final class WatcherModelTests: XCTestCase {
         XCTAssertEqual(hidden, 0, accuracy: 0.0001)
     }
 
-    // MARK: The bar that slides away (#1278)
-
-    /// Watcher's bar slides away once the user has read down the page a little way, comes back once they have gone up a
-    /// little way, and always shows near the page's top. A move the user didn't make counts for neither.
-    func testWatchersBarSlidesAwayOnTheWayDownAndBackOnTheWayUp() {
-        var slide = WatcherBarSlide()
-        XCTAssertNil(slide.moved(to: 400, counts: true), "The first look only says where the page is")
-        XCTAssertNil(slide.moved(to: 410, counts: true), "Ten points down isn't enough")
-        XCTAssertEqual(slide.moved(to: 420, counts: true), true, "Twenty points down slides it away")
-        XCTAssertEqual(slide.moved(to: 500, counts: true), true)
-        XCTAssertNil(slide.moved(to: 490, counts: true), "Turning back starts the count again")
-        XCTAssertEqual(slide.moved(to: 480, counts: true), false, "Twenty points up brings it back")
-
-        // The page following Watcher's words, or changing height, moves it without the user.
-        XCTAssertNil(slide.moved(to: 900, counts: false))
-        XCTAssertNil(slide.moved(to: 910, counts: true), "A move that didn't count starts the count again")
-        XCTAssertEqual(slide.moved(to: 920, counts: true), true)
-
-        XCTAssertEqual(slide.moved(to: 6, counts: false), false, "Near the top it always shows")
-        XCTAssertEqual(slide.moved(to: -40, counts: true), false, "And past it, pulling to read the page again")
+    /// Following ends the newest words a gap above the box, not against the top of its frame.
+    func testFollowingEndsTheNewestWordsAGapAboveTheBox() throws {
+        // The header ends at 140 and the box starts at 600: `scrollTo` puts the zero-height mark under the newest words at
+        // 140 + anchor * 460.
+        let anchor = try XCTUnwrap(WatcherReaderPlace.newestAnchor(top: 140, dockTop: 600))
+        XCTAssertEqual(140 + anchor * 460, 600 - WatcherReaderPlace.newestGap, accuracy: 0.0001)
+        // The keyboard raised the box to 380: still the gap above it.
+        let raised = try XCTUnwrap(WatcherReaderPlace.newestAnchor(top: 140, dockTop: 380))
+        XCTAssertEqual(140 + raised * 240, 380 - WatcherReaderPlace.newestGap, accuracy: 0.0001)
+        XCTAssertNil(WatcherReaderPlace.newestAnchor(top: 140, dockTop: .greatestFiniteMagnitude), "Before the box is measured")
+        XCTAssertNil(WatcherReaderPlace.newestAnchor(top: 140, dockTop: 150), "No room for the gap")
     }
 
-    /// While a card waits on the user, the bar stays where it is however the page moves, and comes back if it was away
-    /// when the card arrived (#1288). Once no card waits, reading down slides it away again, counted from there.
-    func testTheBarStaysWhileACardWaits() {
-        var slide = WatcherBarSlide()
-        XCTAssertNil(slide.moved(to: 400, counts: true, pinned: true), "The first look only says where the page is")
-        XCTAssertEqual(slide.moved(to: 460, counts: true, pinned: true), false, "Reading down with a card waiting keeps the bar")
-        XCTAssertEqual(slide.moved(to: 520, counts: false, pinned: true), false, "So does the page moving for the card")
-        XCTAssertNil(slide.moved(to: 530, counts: true), "With the card answered, the count starts again")
-        XCTAssertEqual(slide.moved(to: 545, counts: true), true, "Twenty-five points down slides it away")
-        XCTAssertEqual(slide.moved(to: 545, counts: false, pinned: true), false, "A card arriving brings it back")
-        XCTAssertEqual(slide.moved(to: 400, counts: true, pinned: true), false, "Going up with a card waiting keeps it")
+    /// Following ends the page, with Watcher's working line and the user's follow-ups under the newest words, a gap above
+    /// the box at every height of the box, rather than leaving them under it. Only where what sits between the newest
+    /// words and the end is too tall to show with them does it end the newest words above the box, as it did before.
+    func testFollowingEndsThePageWithItsWorkingLineAGapAboveTheBox() throws {
+        // The page's top is at 140 and the box starts at 600: `scrollTo` puts a zero-height mark at 140 + y * 460. The
+        // working line and a follow-up take 90 points under the newest words.
+        let aim = try XCTUnwrap(WatcherReaderPlace.followAim(newest: 1000, end: 1090, top: 140, dockTop: 600))
+        XCTAssertEqual(aim.mark, .end, "The page's end, working line and all, is what following shows")
+        XCTAssertEqual(140 + aim.y * 460, 600 - WatcherReaderPlace.endGap, accuracy: 0.0001)
+        XCTAssertEqual(WatcherReaderPlace.endGap, 16, "As far from the box as other content")
+        // Five lines in the box and the keyboard raise its top to 300: the end, under a working line 60 points tall, is
+        // still the gap above it.
+        let tall = try XCTUnwrap(WatcherReaderPlace.followAim(newest: 1000, end: 1060, top: 140, dockTop: 300))
+        XCTAssertEqual(tall.mark, .end)
+        XCTAssertEqual(140 + tall.y * 160, 300 - WatcherReaderPlace.endGap, accuracy: 0.0001)
+        // With no words yet, the page's end.
+        XCTAssertEqual(WatcherReaderPlace.followAim(newest: nil, end: 700, top: 140, dockTop: 600)?.mark, .end)
+        // A card 500 points tall waits between the newest words and the end: the end would put the newest words under the
+        // page's top, so following ends the newest words above the box, and the card stays under it as before.
+        let card = try XCTUnwrap(WatcherReaderPlace.followAim(newest: 1000, end: 1590, top: 140, dockTop: 600))
+        XCTAssertEqual(card.mark, .newest)
+        XCTAssertEqual(card.y, try XCTUnwrap(WatcherReaderPlace.newestAnchor(top: 140, dockTop: 600)), accuracy: 0.0001)
+        // Where the newest words, `slack` of them, still show above what sits under them, the end wins.
+        let fits = 460 - WatcherReaderPlace.endGap - WatcherReaderPlace.slack
+        XCTAssertEqual(WatcherReaderPlace.followAim(newest: 1000, end: 1000 + fits, top: 140, dockTop: 600)?.mark, .end)
+        XCTAssertEqual(WatcherReaderPlace.followAim(newest: 1000, end: 1000 + fits + 1, top: 140, dockTop: 600)?.mark, .newest)
+        // On the Duo folded the end wins whenever what sits under the newest words shows whole above the box.
+        let whole = 460 - WatcherReaderPlace.endGap
+        XCTAssertEqual(WatcherReaderPlace.followAim(newest: 1000, end: 1000 + whole, top: 140, dockTop: 600, wordsShown: 0)?.mark, .end)
+        XCTAssertEqual(WatcherReaderPlace.followAim(newest: 1000, end: 1000 + whole + 1, top: 140, dockTop: 600, wordsShown: 0)?.mark, .newest)
+        XCTAssertNil(WatcherReaderPlace.followAim(newest: 1000, end: 1090, top: 140, dockTop: .greatestFiniteMagnitude), "Before the box is measured")
+        XCTAssertNil(WatcherReaderPlace.followAim(newest: 1000, end: 1090, top: 140, dockTop: 150), "No room for the gap")
     }
 
     func testWatcherPermissionWordsFollowTheiPhonesOwn() {
         XCTAssertEqual(WatcherPermissions.modes.map(WatcherPermissions.name), ["Ask before actions", "Allow edits", "Allow actions", "Full access"])
-        XCTAssertEqual(WatcherPermissions.line("auto", provider: "Codex", computer: "Laptop"), "Codex decides what to ask you about.")
-        XCTAssertEqual(WatcherPermissions.line("full-access", provider: "Codex", computer: "Laptop"),
+        XCTAssertEqual(WatcherPermissions.line("auto", provider: "Claude Code", computer: "Laptop"), "Claude Code decides what to ask you about.")
+        XCTAssertEqual(WatcherPermissions.line("full-access", provider: "Claude Code", computer: "Laptop"),
                        "Edits files and runs any command without asking, anywhere on Laptop.")
+        // A Codex Watcher reads a Codex thread's lines (#2161).
+        XCTAssertEqual(WatcherPermissions.line("auto-accept-edits", provider: "Codex", providerID: "codex", computer: "Laptop"),
+                       "Codex edits files and runs commands in the project without asking. It asks before going online, outside the project or committing.")
+        XCTAssertEqual(WatcherPermissions.line("auto", provider: "Codex", providerID: "codex", computer: "Laptop"),
+                       "As Allow edits, but Codex’s own reviewer, a model run by OpenAI, answers what would come to you.")
         XCTAssertEqual(WatcherPermissions.foot, "When Watcher asks, you can allow it once, not for good. Its instructions still tell it to hand changes to a thread.")
         XCTAssertFalse(WatcherPermissions.grants("approval-required"))
         XCTAssertTrue(WatcherPermissions.grants("auto-accept-edits"))
@@ -1650,13 +1785,10 @@ final class WatcherModelTests: XCTestCase {
         XCTAssertEqual(model.watcherMetaStore.meta(for: laptop)?.working, false)
     }
 
-    @MainActor func testWatcherStoreCachedConversationAndDoingMatchDirectHelpers() async throws {
+    @MainActor func testWatcherStoreCachedConversationMatchesDirectHelper() async throws {
         let model = try await fixture(spec: Spec(standing: true))
         let page = try XCTUnwrap(model.watcherPage(laptop))
         XCTAssertEqual(model.watcherStore.conversationItems(for: laptop), WatcherConversation.items(page))
-        for thread in page.watched {
-            XCTAssertEqual(model.watcherStore.doing(thread, on: laptop), WatcherWords.doing(thread, in: page))
-        }
         try push(Spec(observedAt: "2026-10-11T09:02:00.000Z", answer: "Updated reply", standing: true))
         let next = try XCTUnwrap(model.watcherPage(laptop))
         XCTAssertEqual(model.watcherStore.conversationItems(for: laptop), WatcherConversation.items(next))
@@ -1689,5 +1821,130 @@ final class WatcherModelTests: XCTestCase {
         XCTAssertEqual(model.watcherModel(laptop), "Codex · New Sol", "Model index must invalidate across connection generations even when revision and count match")
         XCTAssertEqual(model.watcherPermissionModes(laptop), ["approval-required", "full-access"])
         model.phase(.background)
+    }
+
+    func testWatcherConversationCacheMemoizesItemsAndDatesAndBoundsEagerTail() throws {
+        let laptop = self.laptop
+        func iso(_ seconds: Int) -> String {
+            let m = seconds / 60, s = seconds % 60
+            return String(format: "2026-10-11T08:%02d:%02d.000Z", m, s)
+        }
+        func makePage(turns: Int, revision: Int, looseCount: Int, lastSuffix: String = "") throws -> WatcherPage {
+            var messages: [String] = []
+            for i in 0..<turns {
+                let u = i * 2, a = i * 2 + 1
+                let suffix = i == turns - 1 ? lastSuffix : ""
+                messages.append(#"{"id":"u-\#(i)","role":"user","text":"Ask \#(i)","createdAt":"\#(iso(u))"}"#)
+                messages.append(#"{"id":"a-\#(i)","role":"assistant","text":"Reply \#(i)\#(suffix)","createdAt":"\#(iso(a))"}"#)
+            }
+            var groups: [String] = []
+            for i in 0..<60 {
+                let ts = iso(i * 2 + 1)
+                groups.append(#"{"replyMessageId":"a-\#(i)","requestId":"req-a-\#(i)","rows":[{"operationId":"op-a-\#(i)","target":{"hostId":"\#(laptop)","threadId":"t-\#(i)"},"title":"Thread \#(i)","provider":"claude","action":"send","deliveryState":"accepted","createdAt":"\#(ts)","updatedAt":"\#(ts)"}]}"#)
+            }
+            for i in 0..<looseCount {
+                let ts = iso(i * 2 + 1)
+                groups.append(#"{"replyMessageId":null,"requestId":"req-l-\#(i)","rows":[{"operationId":"op-l-\#(i)","target":{"hostId":"\#(laptop)","threadId":"tl-\#(i)"},"title":"Loose \#(i)","provider":"codex","action":"send","deliveryState":"accepted","createdAt":"\#(ts)","updatedAt":"\#(ts)"}]}"#)
+            }
+            let json = #"""
+            {"hostId":"\#(laptop)","current":{"target":{"hostId":"\#(laptop)","threadId":"w"},"provider":"codex","modelId":"m","reasoningEffort":"high","status":"running","connected":true},
+             "conversation":{"messages":[\#(messages.joined(separator: ","))],"earlierAvailable":true,"revision":\#(revision)},
+             "receiptGroups":[\#(groups.joined(separator: ","))],
+             "watchedThreads":[],"needsYou":[],"inFlight":0,"inFlightLimit":4,"working":true,"observedAt":"2026-10-11T09:00:00.000Z"}
+            """#
+            return try JSONDecoder().decode(WatcherPage.self, from: Data(json.utf8))
+        }
+
+        let cache = WatcherConversationCache()
+        let first = try makePage(turns: 100, revision: 200, looseCount: 60)
+        let items1 = cache.items(for: first, hostID: laptop)
+        XCTAssertEqual(cache.builds, 1)
+        XCTAssertEqual(items1.count, 320, "200 messages + 60 attached + 60 loose receipt groups")
+        XCTAssertGreaterThan(cache.latestTurnsStart, 0, "Long conversation splits older items into the lazy stack")
+        XCTAssertLessThanOrEqual(items1.count - cache.latestTurnsStart, WatcherConversationCache.maxTailItems,
+                                 "Eager tail stays bounded even on long conversations")
+        let parsesAfterFirst = cache.dateParses
+        XCTAssertGreaterThan(parsesAfterFirst, 0)
+
+        // Repeated reads with unchanged revision and receiptGroups hit the memoized cache with zero work.
+        let items2 = cache.items(for: first, hostID: laptop)
+        XCTAssertEqual(items2, items1)
+        XCTAssertEqual(cache.builds, 1)
+        XCTAssertEqual(cache.dateParses, parsesAfterFirst)
+
+        // Receipt card time formatting reuses cached dates and never re-parses on subsequent reads.
+        for group in first.receiptGroups { _ = cache.receiptTime(for: group) }
+        let parsesAfterTimes = cache.dateParses
+        for group in first.receiptGroups { _ = cache.receiptTime(for: group) }
+        XCTAssertEqual(cache.dateParses, parsesAfterTimes)
+
+        // Streaming a new chunk bumps revision and rebuilds the list, but reuses every cached timestamp.
+        let streamed = try makePage(turns: 100, revision: 201, looseCount: 60, lastSuffix: " more words")
+        let items3 = cache.items(for: streamed, hostID: laptop)
+        XCTAssertEqual(cache.builds, 2)
+        XCTAssertEqual(cache.dateParses, parsesAfterTimes, "Streaming reuses cached ISO dates instead of re-parsing 200+ timestamps")
+        if case .message(let last)? = items3.last { XCTAssertTrue(last.text.hasSuffix(" more words")) }
+        else { XCTFail("Expected streamed message at the end") }
+
+        // Holding the split while words are selected keeps the previous boundary when a new turn arrives.
+        let splitBeforeTurn = cache.latestTurnsStart
+        let nextTurn = try makePage(turns: 101, revision: 202, looseCount: 60)
+        _ = cache.items(for: nextTurn, hostID: laptop, holdSplit: true)
+        XCTAssertEqual(cache.latestTurnsStart, splitBeforeTurn, "Active text selection holds the lazy/eager boundary")
+
+        // When every receipt group attaches to a message, no message timestamps need parsing at all.
+        let attachedOnly = try makePage(turns: 100, revision: 200, looseCount: 0)
+        let attachedCache = WatcherConversationCache()
+        _ = attachedCache.items(for: attachedOnly, hostID: laptop)
+        XCTAssertEqual(attachedCache.dateParses, 0, "Attached-only receipts skip ISO date parsing for all messages")
+
+        // Receipt card models compare by value so equatable ReceiptCard skips unchanged redraws.
+        let receipt = try XCTUnwrap(first.receiptGroups.first?.rows.first)
+        let rowA = WatcherReceiptRowModel(row: receipt, place: "Claude Code · Sotto · Laptop", opens: true, threadState: .working, watched: true)
+        let rowB = WatcherReceiptRowModel(row: receipt, place: "Claude Code · Sotto · Laptop", opens: true, threadState: .done, watched: true)
+        XCTAssertEqual(WatcherReceiptCardModel(rows: [rowA], time: "8:01 AM"), WatcherReceiptCardModel(rows: [rowA], time: "8:01 AM"))
+        XCTAssertNotEqual(WatcherReceiptCardModel(rows: [rowA], time: "8:01 AM"), WatcherReceiptCardModel(rows: [rowB], time: "8:01 AM"))
+    }
+
+    @MainActor func testWatcherStoreStartReceiptsRevisionOnlyBumpsOnStartReceiptChanges() async throws {
+        let model = try await fixture(features: Self.watcherFeatures + [WatcherWire.machinesFeature, WatcherWire.machinesReadFeature], spec: Spec())
+        defer { model.phase(.background) }
+        XCTAssertEqual(model.watcherStore.startReceiptsRevision[laptop], 1)
+        XCTAssertEqual(model.watcherStore.startReceiptsKey[laptop], "bbbbbbbb-0000-4000-8000-000000000001")
+
+        var readCalls = 0
+        HostConnection.watcherHandler = { op, operation, _ in
+            if op == "watcher-phone-read", operation["machines"] == .bool(true) {
+                readCalls += 1
+                return try self.json(#"{"status":"ok","machines":{"rows":[]}}"#)
+            }
+            return try self.ok(self.page())
+        }
+        model.readWatcherMachinesAfterStarts(laptop)
+        await until { readCalls == 1 }
+        model.readWatcherMachinesAfterStarts(laptop)
+        await Task.yield()
+        XCTAssertEqual(readCalls, 1, "Same start receipt set does not trigger a second machines read")
+
+        // Pushing a page with an extra non-start ("send") receipt leaves startReceiptsRevision untouched.
+        let sendAdded = page(Spec(observedAt: "2026-10-11T09:01:00.000Z")).replacingOccurrences(
+            of: #""receiptGroups":["#,
+            with: #""receiptGroups":[{"replyMessageId":"started","requestId":"req-send","rows":[{"operationId":"op-send-1","target":{"hostId":"\#(laptop)","threadId":"t"},"title":"Fix login test","provider":"claude","action":"send","deliveryState":"accepted","createdAt":"2026-10-11T08:01:30.000Z","updatedAt":"2026-10-11T08:01:30.000Z"}]}, "#
+        )
+        try connection.push(.shell(try shell(sendAdded, mayAnswer: true).decode(Shell.self)))
+        await until { model.watcherPage(laptop)?.receiptGroups.count == 2 }
+        XCTAssertEqual(model.watcherStore.startReceiptsRevision[laptop], 1, "Non-start receipt updates do not bump startReceiptsRevision")
+
+        // Pushing a page with a new "start" receipt bumps startReceiptsRevision and triggers one machines read.
+        let startAdded = page(Spec(observedAt: "2026-10-11T09:02:00.000Z")).replacingOccurrences(
+            of: #""receiptGroups":["#,
+            with: #""receiptGroups":[{"replyMessageId":"started","requestId":"req-start-2","rows":[{"operationId":"op-start-2","target":{"hostId":"\#(laptop)","threadId":"t"},"title":"New worker","provider":"codex","action":"start","deliveryState":"accepted","createdAt":"2026-10-11T08:02:00.000Z","updatedAt":"2026-10-11T08:02:00.000Z"}]}, "#
+        )
+        try connection.push(.shell(try shell(startAdded, mayAnswer: true).decode(Shell.self)))
+        await until { model.watcherStore.startReceiptsRevision[laptop] == 2 }
+        XCTAssertEqual(model.watcherStore.startReceiptsKey[laptop], "op-start-2,bbbbbbbb-0000-4000-8000-000000000001")
+        model.readWatcherMachinesAfterStarts(laptop)
+        await until { readCalls == 2 }
+        XCTAssertEqual(readCalls, 2)
     }
 }

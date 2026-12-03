@@ -20,10 +20,14 @@ import { servePortOwner, TailscaleAccessDenied, type ServeConfig, type ServeResu
  * to a loopback port Sotto remembers. Anything else on those ports is left alone; when other apps hold both,
  * the Phones page says so. The setting is removed when phone access turns off and when Sotto quits, and put
  * back at the next start on the Serve port it was last on while that port is free, since phones keep its address.
+ * A setting of Sotto's that quitting could not remove is taken up as it stands at the next start, and one that already
+ * carries the listener is never written again: Tailscale refuses every change while it holds an entry this account may
+ * not change, such as a root-only path, and phone access must not go down for someone else's entry.
  *
  * Pairing codes are issued here, from the Phones page, and nowhere else. The listener's administrative
  * routes are off: the desktop administers it in-process, so no admin token exists on disk or on the wire.
- * A phone's answers count only after the owner turns on Can answer for it, which writes the policy record.
+ * Pairing a phone by a code the owner showed writes the policy record that lets its answers count, and each start writes
+ * it again for any paired phone without one; Remove revokes it (ADR-0004).
  *
  * A headless host runs the same phone access over its own host service (ADR-0050). It shares the host's pairing
  * store, so a phone and a desktop pair with one set of clients, and the desktop it is connected to administers it
@@ -32,14 +36,27 @@ import { servePortOwner, TailscaleAccessDenied, type ServeConfig, type ServeResu
  * On a headless host the listener is the host's tailnet listener, and carries desktops too (ADR-0053): it runs, and Serve
  * carries it, while phone access or the host's `tailnetConnections` setting is on. With phone access off and the listener
  * up for desktops, it takes no pairing, opens nothing for a client that is not a desktop, and shows no code.
+ *
+ * On the desktop and on a headless host alike, the listener compresses what it sends a phone that offers
+ * `permessage-deflate`, as a host does for a desktop (ADR-0025, November 10 amendment), unless the host was started with
+ * `SOTTO_HOST_COMPRESS_PHONES=0` (`phonesCompressed`).
  */
+
+/**
+ * Whether a host started with `env` compresses what it sends phones: yes, unless `SOTTO_HOST_COMPRESS_PHONES` is exactly
+ * `0`, which turns it off without a release should a phone misread compressed messages (#2394). A headless host and the
+ * desktop each read it once, at start.
+ */
+export function phonesCompressed(env: Readonly<Record<string, string | undefined>>): boolean {
+  return env.SOTTO_HOST_COMPRESS_PHONES !== '0'
+}
 
 /** What phone access logs: stable event names only, never a name, a code or an address. */
 export type PhoneAccessEvent =
   | 'phone-access-on' | 'phone-access-failed' | 'phone-access-start-failed' | 'phone-access-close-failed'
   | 'phone-access-record-unreadable' | 'phone-access-record-write-failed' | 'phone-access-pairing-unreadable'
   | 'phone-access-phones-unreadable' | 'phone-access-phones-write-failed'
-  | 'phone-access-listener-failed' | 'phone-access-listener-close-failed' | 'phone-access-policy-revoke-failed'
+  | 'phone-access-listener-failed' | 'phone-access-listener-close-failed' | 'phone-access-policy-grant-failed' | 'phone-access-policy-revoke-failed'
   | 'phone-access-serve-status-failed' | 'phone-access-serve-not-enabled' | 'phone-access-serve-denied' | 'phone-access-serve-failed' | 'phone-access-serve-remove-failed'
 
 export interface PhoneAccessTailscale {
@@ -51,6 +68,7 @@ export interface PhoneAccessTailscale {
 
 export interface PhoneAccessPolicy {
   mayGrant(client: ClientIdentity): { readonly allowed: boolean }
+  ensureRemoteAnswers(clientId: string, note: string): boolean
   setRemoteAnswers(clientId: string, allowed: boolean, note: string): void
 }
 
@@ -90,8 +108,9 @@ export interface PhoneAccessOptions {
   /**
    * What a headless host's tailnet listener takes beyond a phone listener's (ADR-0053): which clients are desktops, the
    * features only they are offered, the receipts it shares with the host's other listener, and what health and hello say.
+   * On any phone listener, `compressPhones: false` stops it compressing for phones, which it does otherwise (#2394).
    */
-  readonly listener?: Pick<SocketServerOptions, 'signIns' | 'opencodeSignIn' | 'watcherDesktops' | 'clientUpdates' | 'receipts' | 'about' | 'phoneAccess' | 'onRevoked' | 'sottoVersion' | 'hostUpdate' | 'delegation' | 'branchMoves'>
+  readonly listener?: Pick<SocketServerOptions, 'signIns' | 'opencodeSignIn' | 'watcherDesktops' | 'clientUpdates' | 'receipts' | 'pullRequestConfirmations' | 'about' | 'phoneAccess' | 'onRevoked' | 'sottoVersion' | 'hostUpdate' | 'delegation' | 'branchMoves' | 'compressPhones' | 'phoneModels' | 'phoneSends' | 'onDisconnect'>
     & { readonly desktops?: TailnetAdmission['desktops'] | undefined }
 }
 
@@ -110,6 +129,11 @@ const recordSchema = z.object({
   servePort: z.literal(10000).optional(),
 }).strict()
 type PhoneAccessRecord = z.infer<typeof recordSchema>
+/** Reads `phone-access.json`. Exported for the cross-engine rollback test, which proves a Rust host's save of it reads here (ADR-0214). */
+export const parsePhoneAccessRecord = (input: unknown): PhoneAccessRecord => recordSchema.parse(input)
+const phoneClientsSchema = z.array(z.string().min(1).max(512)).max(1000)
+/** Reads `phone-clients.json`. Exported for the cross-engine rollback test, which proves a Rust host's save of it reads here (ADR-0214). */
+export const parsePhoneClients = (input: unknown): string[] => phoneClientsSchema.parse(input)
 
 /** The Serve port a record's setting is on, or was last on. */
 const servePortOf = (record: PhoneAccessRecord): PhoneAccessServePort => record.servePort ?? 8443
@@ -117,7 +141,7 @@ const servePortOf = (record: PhoneAccessRecord): PhoneAccessServePort => record.
 const onPort = (record: Omit<PhoneAccessRecord, 'servePort'>, servePort: PhoneAccessServePort): PhoneAccessRecord =>
   servePort === 8443 ? record : { ...record, servePort }
 
-const ANSWERS_NOTE = 'The user turned on Can answer for this paired phone on the Phones page.'
+const ANSWERS_NOTE = 'The user paired this phone with a code from the Phones page, which lets it answer.'
 const WAITING = { status: 'waiting' } as const
 
 export class PhoneAccess {
@@ -155,7 +179,7 @@ export class PhoneAccess {
   constructor(private readonly options: PhoneAccessOptions) {
     this.pairing = options.pairing ?? new PairedClients(options.directory)
     this.pairingReady = options.pairing !== undefined
-    if (options.pairing) this.phoneStore = new AtomicJsonStore(join(options.directory, 'phone-clients.json'), z.array(z.string().min(1).max(512)).max(1000).parse, () => [])
+    if (options.pairing) this.phoneStore = new AtomicJsonStore(join(options.directory, 'phone-clients.json'), parsePhoneClients, () => [])
     this.store = new AtomicJsonStore(join(options.directory, 'phone-access.json'), recordSchema.parse, () => { this.recordUncertain = true; return { port: null, mapped: true } })
   }
 
@@ -178,6 +202,7 @@ export class PhoneAccess {
       try { this.phoneIds = new Set(await this.phoneStore.read()) }
       catch { this.phoneIds = new Set(); this.options.log?.('phone-access-phones-unreadable') }
     }
+    this.answerPairedPhones()
     this.settingsChanged()
     await this.queue
   }
@@ -185,6 +210,28 @@ export class PhoneAccess {
   /** The paired clients that are phones (see `phoneIds`). */
   private paired() {
     return this.pairing.list().filter(client => !this.phoneIds || this.phoneIds.has(client.clientId))
+  }
+
+  /** Whether this client paired through phone access: a phone, and not a desktop paired with the same host. */
+  isPhone(clientId: string): boolean {
+    // Until the phones' record is read, `paired()` counts every client, desktops too, so nothing is known to be a phone.
+    if (!this.pairingReady || (this.phoneStore && !this.phoneIds)) return false
+    return this.paired().some(client => client.clientId === clientId)
+  }
+
+  /**
+   * Gives every paired phone the record that lets it answer, where it has none: a phone paired before pairing granted
+   * answers, or one whose record was revoked when Can answer was a switch. Pairing is the grant now, and Remove the only
+   * revocation (ADR-0033), so this runs at every start and writes nothing for a phone already answering.
+   */
+  private answerPairedPhones(): void {
+    const policy = this.options.policy
+    if (!policy || !this.pairingReady || (this.phoneStore && !this.phoneIds)) return
+    for (const client of this.paired()) this.grantAnswers(policy, client.clientId)
+  }
+
+  private grantAnswers(policy: PhoneAccessPolicy, clientId: string): void {
+    try { policy.ensureRemoteAnswers(clientId, ANSWERS_NOTE) } catch { this.options.log?.('phone-access-policy-grant-failed') }
   }
 
   private async rememberPhones(): Promise<void> {
@@ -255,14 +302,6 @@ export class PhoneAccess {
       case 'cancel-code':
         this.cancelCode()
         break
-      case 'set-can-answer': {
-        const policy = this.options.policy
-        if (!policy) throw new Error('Permission policies are unavailable on this computer, so a phone cannot be allowed to answer. Nothing was changed.')
-        if (!this.paired().some(client => client.clientId === command.clientId)) throw new Error('That phone is no longer paired. Nothing was changed.')
-        policy.setRemoteAnswers(command.clientId, command.allowed, ANSWERS_NOTE)
-        this.listener?.refreshCapabilities()
-        break
-      }
       case 'remove':
         if (!this.pairingReady) throw new Error('Paired phones could not be read. Nothing was changed. Restart Sotto and try again.')
         // Only a phone: a desktop paired with the same host is removed from that desktop, by Forget.
@@ -320,6 +359,7 @@ export class PhoneAccess {
   private async loadPairing(): Promise<boolean> {
     if (this.pairingReady) return true
     try { await this.pairing.load(); this.pairingReady = true } catch { this.options.log?.('phone-access-pairing-unreadable') }
+    this.answerPairedPhones()
     return this.pairingReady
   }
 
@@ -364,8 +404,14 @@ export class PhoneAccess {
 
   /** How many paired clients hold an open socket on the listener now, phones and desktops alike. */
   peers(): number { return this.listenerStopped ? 0 : this.listener?.peers() ?? 0 }
+  /** Whether a desktop on the tailnet listener wants the host's next prompts now (ADR-0173). */
+  nextPromptsWanted(): boolean { return !this.listenerStopped && (this.listener?.nextPromptsWanted() ?? false) }
 
   private async reconcile(): Promise<void> {
+    // Pending cleanup of a setting the listener is wanted on again is taken up rather than removed first: turnOn reuses a
+    // setting of Sotto's as it stands. Removing it first meant a refused removal kept the port answering every phone
+    // with a reset until it went through. An unreadable record still cleans up first, since it cannot say what is Sotto's.
+    if (this.phase === 'cleanup-failed' && !this.listenerStopped && !this.recordUncertain && this.listenerWanted()) { await this.turnOn(); return }
     if (this.phase === 'cleanup-failed' || this.listenerStopped) {
       await this.turnOff()
       if (this.phase === 'cleanup-failed') return
@@ -394,8 +440,9 @@ export class PhoneAccess {
     this.tailscaleCheck = { status: 'ok', hostName: status.hostName, dnsName: status.dnsName }
     this.publish()
     let owners: { port: PhoneAccessServePort; owner: ReturnType<typeof servePortOwner> }[]
+    let config: ServeConfig
     try {
-      const config = await this.options.tailscale.serveStatus()
+      config = await this.options.tailscale.serveStatus()
       // The port phones last used comes first: they keep its address, so a restart must not move them while it is free.
       const last = servePortOf(this.record)
       const ports = [last, ...PHONE_ACCESS_SERVE_PORTS.filter(port => port !== last)]
@@ -411,6 +458,8 @@ export class PhoneAccess {
     if (!this.listener) {
       // Paired phones that cannot be read are never replaced: the listener stays shut until they can be.
       if (!await this.loadPairing()) { await this.failServe('listener'); return }
+      // The placeholder holding the saved port while cleanup was pending gives it back, so the listener can take it.
+      await this.releasePort()
       try { this.listener = await this.listen() }
       catch { this.options.log?.('phone-access-listener-failed'); await this.failServe('listener'); return }
     }
@@ -418,8 +467,14 @@ export class PhoneAccess {
     const port = this.listener.descriptor.port
     if (!await this.save(onPort({ port, mapped: true }, servePort))) { await this.failServe('record'); return }
     if (this.listenerStopped || !this.listenerWanted()) { await this.turnOff(); return }
-    let result: ServeResult
-    try { result = await this.options.tailscale.serve(servePort, port) } catch { result = { ok: false, reason: 'failed' } }
+    // A setting of Sotto's that already carries this listener is left as it is. Every Serve change writes Tailscale's whole
+    // setting, which it refuses while it holds an entry this account may not change, so an unneeded write could fail on
+    // someone else's entry.
+    const alreadyCarriesListener = owner === 'ours' && servePortOwner(config, servePort, [port]) === 'ours'
+    let result: ServeResult = { ok: true }
+    if (!alreadyCarriesListener) {
+      try { result = await this.options.tailscale.serve(servePort, port) } catch { result = { ok: false, reason: 'failed' } }
+    }
     if (!result.ok) {
       this.options.log?.(result.reason === 'not-enabled' ? 'phone-access-serve-not-enabled' : result.reason === 'denied' ? 'phone-access-serve-denied' : 'phone-access-serve-failed')
       this.enableUrl = result.reason === 'not-enabled' ? result.enableUrl : undefined
@@ -548,6 +603,8 @@ export class PhoneAccess {
     const { desktops, ...listener } = this.options.listener ?? {}
     const base = {
       ...listener,
+      // A phone that offers `permessage-deflate` is sent compressed messages, as a desktop is (ADR-0025, November 10 amendment).
+      compressPhones: listener.compressPhones !== false,
       ...(desktops ? { tailnet: { desktops, phonesAdmitted: () => this.phonesWanted() } } : {}),
       service: this.options.service!, pairing: this.pairing, admin: false,
       // Its own key: on a headless host the listener with the administrative routes observes threads over the same service.
@@ -555,6 +612,8 @@ export class PhoneAccess {
       name: () => this.computerName(),
       mayAnswer: (client: ClientIdentity) => this.options.policy?.mayGrant(client).allowed ?? false,
       onPaired: (clientId: string) => {
+        // In the same turn the pairing answer is written in, so the hello the phone opens with already says it may answer.
+        if (this.options.policy) this.grantAnswers(this.options.policy, clientId)
         this.cancelCode()
         if (this.phoneIds) { this.phoneIds.add(clientId); void this.rememberPhones() }
         this.publish()

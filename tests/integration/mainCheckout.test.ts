@@ -6,8 +6,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { GitActions } from '../../src/main/agents/gitActions'
-import { GitStatusReader } from '../../src/main/agents/gitStatus'
+import { GitActions } from '../../src/main/agents/git/gitActions'
+import { GitStatusReader } from '../../src/main/agents/git/gitStatus'
 import { MainCheckoutKeeper, type MainCheckoutHost } from '../../src/main/agents/mainCheckout'
 import { ownedGitRepository, runFixtureGit } from '../fixtures/gitRepository'
 
@@ -220,7 +220,9 @@ describe('Keep main up to date (ADR-0142)', () => {
     const repository = await behind()
     repository.git('remote', 'set-url', 'origin', 'https://github.com/millZach/Sotto.git')
     const { keeper } = await keeperFor(repository)
-    const request = vi.spyOn(keeper, 'request')
+    // Only the routing is checked. A real pass would fetch this repository from GitHub, and the clean-up's close()
+    // waits for that pass: on a Windows runner it ran past the 15 s hook deadline.
+    const request = vi.spyOn(keeper, 'request').mockResolvedValue(undefined)
     keeper.pullRequestMerged('https://github.com/millzach/sotto/pull/1406')
     keeper.pullRequestMerged('https://github.com/millzach/sotto/pull/1406')
     keeper.pullRequestMerged('https://github.com/someone/else/pull/2')

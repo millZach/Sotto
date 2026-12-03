@@ -32,11 +32,13 @@ class Host implements AgentHost {
   listeners = new Set<(s: AgentHostSnapshot) => void>()
   attempts: AgentHostCommand[] = []
   observed: string[][] = []
+  live: string[][] = []
   async connect() { this.state ??= await new E2EAgentHost().connect(); this.state.connected = true; return this.snapshot() }
   async snapshot() { return structuredClone(this.state) }
   subscribe(fn: (s: AgentHostSnapshot) => void) { this.listeners.add(fn); return () => this.listeners.delete(fn) }
   disconnect() { this.state.connected = false }
   observeThreads(ids: readonly string[]) { this.observed.push([...ids]) }
+  keepSessionsLive(ids: readonly string[]) { this.live.push([...ids]) }
   update(id: string, patch: Partial<AgentThread>) { Object.assign(this.state.threads.find(t => t.id === id)!, patch); this.emit() }
   emit() { for (const fn of this.listeners) fn(structuredClone(this.state)) }
   async execute(c: AgentHostCommand): Promise<AgentHostResult> {
@@ -130,12 +132,29 @@ describe('a wake-up', () => {
     const f = await fixture()
     for (const threadId of ['workshop', 'docs']) f.host.update(threadId, { requests: [{ id: `permit-${threadId}`, kind: 'permission', text: 'Allow?', options: [] }] })
     const without = await f.control.command({ type: 'manual-send', threadId: 'docs', draftId: randomUUID(), text: 'Do this instead.' })
-    expect(without.error).toContain('Answer the pending question or permission')
+    expect(without.error).toBeNull()
     await f.control.deliverWakeUp('workshop', news(1), { tool: true })
     const sent = await f.control.command({ type: 'manual-send', threadId: 'workshop', draftId: randomUUID(), text: 'Do this instead.' })
-    expect(sent.error).toBe(without.error)
-    expect(f.control.get().followups!.map(item => item.wakeUp ? 'wake-up' : item.text)).toEqual(['wake-up'])
+    expect(sent.error).toBeNull()
+    const queue = f.control.get().followups!
+    expect(queue.filter(item => item.threadId === 'docs').map(item => item.text)).toEqual(['Do this instead.'])
+    expect(queue.filter(item => item.threadId === 'workshop').map(item => item.wakeUp ? 'wake-up' : item.text)).toEqual(['Do this instead.', 'wake-up'])
+    expect(queue.every(item => item.status === 'queued')).toBe(true)
+    for (const threadId of ['workshop', 'docs']) expect(f.control.get().host.threads.find(thread => thread.id === threadId)!.requests).toEqual([
+      expect.objectContaining({ id: `permit-${threadId}`, kind: 'permission' }),
+    ])
     expect(f.host.attempts).toHaveLength(0)
+    for (const threadId of ['docs', 'workshop']) {
+      f.host.update(threadId, { requests: [], status: 'idle', lastTurn: { id: randomUUID(), status: 'completed' } })
+      await expect.poll(() => sends(f.host).filter(command => command.threadId === threadId)).toEqual([
+        expect.objectContaining({ text: 'Do this instead.' }),
+      ])
+    }
+    complete(f.host)
+    await expect.poll(() => sends(f.host).filter(command => command.threadId === 'workshop')).toEqual([
+      expect.objectContaining({ text: 'Do this instead.' }), expect.objectContaining({ wakeUp: true }),
+    ])
+    expect(f.host.attempts.every(command => command.type === 'send')).toBe(true)
   })
 
   it('is taken back, part by part, when babysitting ends quietly, and can be removed as the user\'s follow-ups can', async () => {
@@ -223,10 +242,23 @@ describe('a wake-up', () => {
     await f.control.deliverWakeUp('workshop', news(1), { tool: true })
     await f.control.command({ type: 'select-thread', threadId: 'docs' })
     expect(f.host.observed.at(-1) ?? []).not.toContain('workshop')
+    expect(f.host.live.at(-1) ?? []).not.toContain('workshop')
     expect(f.control.hasPendingThreadWork('workshop')).toBe(false)
     await f.control.command({ type: 'queue-followup', threadId: 'workshop', draftId: randomUUID(), text: 'mine' })
     expect(f.host.observed.at(-1)).toContain('workshop')
+    // The user's own follow-up keeps the thread's provider session live, so it can send without waiting for a start.
+    expect(f.host.live.at(-1)).toContain('workshop')
     expect(f.control.hasPendingThreadWork('workshop')).toBe(true)
+    // Delivered, the follow-up no longer keeps it live, so an idle CLI there is the reaper's again (ADR-0038).
+    // Each delivery starts a turn, so the next item waits for it to end.
+    const mineWaits = (): boolean => f.control.get().followups?.some(item => item.threadId === 'workshop' && item.text === 'mine') ?? false
+    for (let turn = 0; turn < 3 && mineWaits(); turn++) {
+      const sent = sends(f.host).length
+      complete(f.host)
+      await expect.poll(() => sends(f.host).length).toBeGreaterThan(sent)
+    }
+    await expect.poll(mineWaits).toBe(false)
+    await expect.poll(() => f.host.live.at(-1) ?? []).not.toContain('workshop')
   })
 
   it('folds later news of a pull request into that pull request\'s part, so one that merged is told once, as ended', async () => {

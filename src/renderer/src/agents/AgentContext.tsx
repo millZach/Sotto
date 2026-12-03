@@ -1,13 +1,16 @@
 import React, { createContext, startTransition, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { ResponseStreamingProvider } from './responseStreaming'
+import { flushSync } from 'react-dom'
 import { msg } from '@lingui/core/macro'
 
 import type { AgentBridge, AgentCommand, AgentState, AgentThread, AgentThreadDetail, AgentThreadDetailUpdate } from '../../../shared/agents'
 import { applyAgentThreadDetailDelta, isAgentThreadDetailDelta } from '../../../shared/agentThreadDetail'
 import { LANELESS_THREAD_COMMAND_TYPES, THREAD_SCOPED_COMMAND_TYPES } from '../../../shared/threadLanes'
-import { wrapAgentBridge } from './agentStateCatalogs'
+import { askedAtOf, onWholeRead, threadRevisionOf, wrapAgentBridge } from './agentStateCatalogs'
 import { clearShellCache, readShellCache, writeShellCache } from './shellCache'
 import type { AppSettings } from '../../../shared/settings'
 import { createStateSharing } from './stateSharing'
+import { ThreadSwitchClock } from './threadSwitchClock'
 import { ThreadDraftStore } from './threadDraftStore'
 import { approximateDetailBytes } from './detailCacheSize'
 import { requestAnswerStore } from './requests/requestAnswers'
@@ -27,7 +30,13 @@ export interface AgentConnection {
 /** How many threads' histories the window keeps once it stops looking at them. */
 const DETAIL_CACHE_LIMIT = 16
 /** At most one cache write per this long; the shell arrives as often as a provider streams. */
-const SHELL_CACHE_INTERVAL_MS = 2_000
+export const SHELL_CACHE_INTERVAL_MS = 2_000
+/**
+ * A shell found too large for the cache is serialized again only this long after, or at once when the window lists fewer
+ * threads. The cache is empty meanwhile, so nothing in it can go stale. On November 20, 2026 the owner's 4 MB shell was
+ * serialized every 2 s only to be thrown away, about 1 s of the window a minute (#2733).
+ */
+export const SHELL_CACHE_RETRY_MS = 60_000
 /** Commands that only ask what an action would do; their answers stay with the dialog that asked. */
 const PREVIEW_COMMANDS: ReadonlySet<AgentCommand['type']> = new Set(['preview-reclaim-thread-worktree', 'preview-delete-thread', 'preview-clear-threads'])
 /** Said when main gave no reason in words: a code, a schema failure or nothing at all. */
@@ -54,7 +63,9 @@ export function useAgentConnection(bridge: AgentBridge | undefined): AgentConnec
   watcherEnabledRef.current = watcherEnabled
   // A connection owns its command lane and draft durability knowledge. Neither page
   // navigation nor outstanding writes create a new store; a different bridge does.
-  const session = useMemo(() => ({ current: false, observed: 0, tail: Promise.resolve() as Promise<unknown>, share: createStateSharing(), requestOwners: new Set<string>() }), [bridge])
+  // `observed` counts the broadcasts that arrived; `newest` is the thread revision of the last numbered broadcast or reply that
+  // landed, and `read` where the newest whole read the subscription delivered since then was asked for (#306).
+  const session = useMemo(() => ({ current: false, observed: 0, newest: undefined as number | undefined, read: undefined as number | undefined, tail: Promise.resolve() as Promise<unknown>, share: createStateSharing(), requestOwners: new Set<string>() }), [bridge])
   /**
    * Main publishes every thread's state but only the history of the threads this window says it is
    * looking at, so the window holds those histories and splices them back into each arriving shell.
@@ -65,8 +76,27 @@ export function useAgentConnection(bridge: AgentBridge | undefined): AgentConnec
     viewed: new Set<string>(), shell: null as AgentState | null, clock: 0, hits: 0, misses: 0,
     pendingShell: null as AgentState | null, frame: 0,
     channel: bridge?.threadDetail !== undefined || bridge?.onThreadDetail !== undefined,
+    /**
+     * The threads the last commit held, in order, each with where its turn stands and the requests it shows (`threadsKey`), and
+     * whether a state arrived while hidden that is not committed yet.
+     */
+    committedThreads: '', committedHistory: undefined as boolean | undefined, heldWhileHidden: false,
+    /** Each state received, numbered in the order it arrived, the newest the draft store has been handed, and the newest drawn. */
+    received: 0, draftsFed: 0, drawn: 0,
   }), [bridge])
-  const [snapshot, setSnapshot] = useState<{ session: typeof session; state: AgentState } | null>(null)
+  /** The draft store the window's commits feed, which a state held while the window is hidden feeds directly. */
+  const draftsRef = useRef<ThreadDraftStore | null>(null)
+  const [snapshot, setSnapshot] = useState<{ session: typeof session; state: AgentState; received: number } | null>(null)
+  /** Times each switch to another thread and hands it to main to note (#2733); only the main window has the bridge for it. */
+  const switches = useMemo(() => {
+    const activity = window.sotto?.mainActivity
+    if (activity?.reportThreadSwitch === undefined) return null
+    return new ThreadSwitchClock({ now: () => performance.now(), frame: callback => { requestAnimationFrame(callback) },
+      later: callback => { setTimeout(callback, 0) },
+      shown: threadId => document.visibilityState === 'visible'
+        && document.querySelector(`.threads-view .thread-pane[data-thread-id="${CSS.escape(threadId)}"]:not([data-hidden])`) !== null,
+      report: timing => activity.reportThreadSwitch?.(timing) })
+  }, [])
   // Read when shown, so a change of language rewords it; the provider subscribes to the language for that alone.
   useInterfaceLanguageState()
   const [failure, setFailure] = useState<{ session: typeof session; error: LaterWords } | null>(null)
@@ -127,18 +157,42 @@ export function useAgentConnection(bridge: AgentBridge | undefined): AgentConnec
     // straight onto the selected thread, with no pane change to declare it viewed.
     if (next.stale !== true && next.activeThreadId !== null) ask.current(next.activeThreadId)
     const assembled = assemble(next)
+    // While the window is hidden nobody sees a commit, and each one drew the window again: about 8 ms for every update of
+    // every thread, all the time Sotto sat in the tray (#993). A broadcast's waits for the window to show, which commits
+    // the newest at once. What must not wait does not: request answers were pruned above, the draft store hears of drafts
+    // directly, a command's own reply (urgent) commits, and so does a state that adds or removes a thread, since the
+    // browser tools watch each thread's tasks from the threads committed (ADR-0029).
+    // Keep local history going off commits too, so the cached shell's excerpts are cleared at once (ADR-0016).
+    // So does a state in which a thread's turn starts, waits or ends, or a request comes, changes or goes. The page is read by
+    // more than eyes: a computer-use agent reading it while the system called the window hidden saw a question or an
+    // approval, and the turn after the answer, only once a visit to another page sent a command (#2156).
+    const received = ++detail.received
+    const threads = threadsKey(assembled.host.threads)
+    if (options.urgent !== true && next.stale !== true && windowHidden() && threads === detail.committedThreads
+      && next.historyEnabled === detail.committedHistory) {
+      detail.heldWhileHidden = true
+      // In arrival order with what commits hand it: a transition begun before the window hid can still commit after this.
+      if (received > detail.draftsFed) { detail.draftsFed = received; draftsRef.current?.receive(visibleWatcherState(assembled, watcherEnabledRef.current)) }
+      return
+    }
+    detail.heldWhileHidden = false
+    detail.committedThreads = threads
+    detail.committedHistory = next.historyEnabled
     // React's own update queue, not extra bookkeeping here, keeps this in order: a `useState` setter
     // called from a transition and one called urgently both enqueue on the same fiber, and whichever
     // priority renders first, React replays the whole queue in the order the setters were called
     // once every lane has rendered — so a call made after another's can never be overwritten by it.
     const commit = (): void => setSnapshot(current => {
       // The cached shell is replaced outright, never reconciled: its identities belong to the last run.
-      if (current?.session !== session || current.state.stale === true) return { session, state: assembled }
+      if (current?.session !== session || current.state.stale === true) return { session, state: assembled, received }
+      // While a switch is timed, what the sharing cost and what it had to walk count towards it (#2733).
+      const timed = switches?.timing() === true, started = timed ? performance.now() : 0
       const state = session.share(current.state, assembled)
-      return state === current.state ? current : { session, state }
+      if (timed) switches?.shared(performance.now() - started, current.state, state)
+      return state === current.state ? current : { session, state, received }
     })
     if (options.urgent === true) commit(); else startTransition(commit)
-  }, [session, assemble, detail])
+  }, [session, assemble, detail, switches])
   /** A shell held for its frame commits now: the detail that follows it lands in the same commit. */
   const commitPendingShell = useCallback((options: { urgent?: boolean } = {}): void => {
     if (detail.frame !== 0) { cancelAnimationFrame(detail.frame); detail.frame = 0 }
@@ -163,6 +217,7 @@ export function useAgentConnection(bridge: AgentBridge | undefined): AgentConnec
       next = update
     }
     detail.held.set(next.threadId, next)
+    switches?.historyHeld(next.threadId)
     // A history that arrives unasked, for work main wants this window to see land, starts as recent as its
     // arrival. After that only a look moves it: a streamed chunk is not the user coming back to a thread.
     if (!detail.used.has(next.threadId)) detail.used.set(next.threadId, ++detail.clock)
@@ -218,12 +273,16 @@ export function useAgentConnection(bridge: AgentBridge | undefined): AgentConnec
       if (!failures.length) return Promise.resolve(null)
       request = { ...request, failures }
     }
-    // Telling main which panes are open is also this window's own record of whose history it needs.
-    if (request.type === 'observe-threads') {
-      detail.viewed = new Set(request.threadIds)
-      for (const threadId of request.threadIds) requestDetail(threadId)
+    // Telling main which panes are open is also this window's own record of whose history it needs. The history is asked
+    // for once the command is on its way, so main is already observing a remote thread when the ask reaches it and answers
+    // from the copy the observation brings rather than reading the thread from its host again (#996).
+    if (request.type === 'observe-threads') detail.viewed = new Set(request.threadIds)
+    const asks = request.type === 'observe-threads' ? request.threadIds : request.type === 'select-thread' ? [request.threadId] : []
+    // A switch to another thread is timed from the press that asked for it, before anything else happens (#2733).
+    if (request.type === 'select-thread' && switches !== null) {
+      if (request.threadId === detail.shell?.activeThreadId) switches.cancel()
+      else switches.start(request.threadId, { held: detail.held.has(request.threadId), threads: detail.shell?.host.threads.length ?? 0 }, window.event)
     }
-    if (request.type === 'select-thread') requestDetail(request.threadId)
     const run = async (): Promise<AgentState | null> => {
       if (bridge === undefined || !session.current) return null
       const version = session.observed
@@ -240,7 +299,33 @@ export function useAgentConnection(bridge: AgentBridge | undefined): AgentConnec
           // threads that render took 60-70 ms, once per saved pause).
           const urgent = request.type !== 'save-thread-draft'
           // A preview's answer belongs to the dialog that asked, never to the shared state (ADR-0041, ADR-0140).
-          if (!PREVIEW_COMMANDS.has(request.type) && version === session.observed) { commitPendingShell({ urgent }); receiveState(next, { urgent }) }
+          // Main numbers a reply and the broadcasts from one counter, so where both carry a number the reply counts when it
+          // is newer than the last broadcast or reply that landed. Main sends a command's own broadcast just before its
+          // reply, so a broadcast reaching the window while the command ran is the usual case, and dropping the reply then
+          // left the caller acting on state the window had not drawn (#306). A reply a newer broadcast passed is dropped,
+          // and that broadcast commits as the reply would have, so the window has drawn at least the command's effect when
+          // the caller reads it. Without a number, any broadcast during the command drops the reply, as before.
+          // A whole read the subscription recovered with carries no number. It holds what main had when it answered, so a reply
+          // to a command asked after that read is newer than it; one asked before it may not be, and is dropped (askedAtOf).
+          const revision = threadRevisionOf(next)
+          const asked = askedAtOf(next)
+          const afterRead = session.read === undefined || (asked !== undefined && asked > session.read)
+          const current = revision !== undefined ? afterRead && (session.newest === undefined || revision > session.newest) : version === session.observed
+          if (!PREVIEW_COMMANDS.has(request.type)) {
+            const land = (): void => {
+              const held = detail.pendingShell !== null
+              commitPendingShell({ urgent })
+              if (current) { receiveState(next, { urgent }); if (revision !== undefined) { session.newest = revision; session.read = undefined } }
+              // A newer shell a thread's detail or its frame already handed to a transition is received but not drawn, and
+              // the dropped reply schedules nothing of its own, so that shell commits urgently here in the reply's place.
+              else if (urgent && !held && detail.shell !== null && detail.drawn < detail.received) receiveState(detail.shell, { urgent })
+            }
+            // A caller that reads the state or the page once the command answers finds what it committed drawn, not only
+            // queued (#306): the reply, or the newer state that landed in its place, commits before the answer goes back.
+            // A draft save's reply is background news and stays a transition.
+            if (urgent) flushSync(land); else land()
+            if (request.type === 'select-thread') switches?.replyDrawn(request.threadId)
+          }
         }
         return visibleWatcherState(next, watcherEnabledRef.current)
       } catch (error) {
@@ -263,12 +348,14 @@ export function useAgentConnection(bridge: AgentBridge | undefined): AgentConnec
     // their execution still shares main's global lane, so older saves cannot land after a Send.
     const threadCommand = THREAD_SCOPED_COMMAND_TYPES.has(request.type) || LANELESS_THREAD_COMMAND_TYPES.has(request.type)
     // Dismiss all is the window's record of what the user has seen, as telling main which panes are open is.
-    if (threadCommand || composerOperation || request.type === 'observe-threads' || request.type === 'dismiss-failures' || providerOperation) return run()
-    const operation = session.tail.then(run)
-    session.tail = operation
+    let operation: Promise<AgentState | null>
+    if (threadCommand || composerOperation || request.type === 'observe-threads' || request.type === 'dismiss-failures' || providerOperation) operation = run()
+    else { operation = session.tail.then(run); session.tail = operation }
+    for (const threadId of asks) requestDetail(threadId)
     return operation
-  }, [bridge, session, receiveState, commitPendingShell, detail, requestDetail])
+  }, [bridge, session, receiveState, commitPendingShell, detail, requestDetail, switches])
   const threadDrafts = useMemo(() => new ThreadDraftStore(command), [command])
+  draftsRef.current = threadDrafts
   const state = snapshot?.session === session ? snapshot.state : null
   const error = failure?.session === session ? shownWords(failure.error) : null
   const shownState = useMemo(() => visibleWatcherState(state, watcherEnabled), [state, watcherEnabled])
@@ -291,14 +378,24 @@ export function useAgentConnection(bridge: AgentBridge | undefined): AgentConnec
     const flushPendingShell = (): void => { if (active) commitPendingShell() }
     const unsubscribe = bridge?.onState(next => {
       ++session.observed
+      // A numbered broadcast was sent after any read main answered before it; a whole state with no number counts by when it
+      // was asked for, and one that was not asked for at all counts as newer than every reply.
+      const revision = threadRevisionOf(next)
+      if (revision !== undefined) { session.newest = revision; session.read = undefined }
+      else session.read = Math.max(session.read ?? 0, askedAtOf(next) ?? Infinity)
       if (!active) return
       if (detail.pendingShell !== null) commitPendingShell()
       if (!detail.channel || document.hidden) { receive(next); return }
       detail.pendingShell = next
       detail.frame = requestAnimationFrame(flushPendingShell)
     })
-    const visibilityChanged = (): void => { if (document.hidden) flushPendingShell() }
+    // Hidden, a shell held for its frame goes to the hold at once rather than wait for a frame that will not come; shown,
+    // the newest state held while hidden commits at once. Main's word that the window is visible again counts as well as
+    // the page's own, since a window started hidden or kept visible for a capture can leave the page's out of step.
+    const catchUp = (): void => { if (active && detail.heldWhileHidden && detail.shell !== null) receive(detail.shell, { urgent: true }) }
+    const visibilityChanged = (): void => { if (document.hidden) flushPendingShell(); else catchUp() }
     document.addEventListener('visibilitychange', visibilityChanged)
+    const unsubscribeVisible = window.sotto?.onWindowVisible?.(visible => { if (visible) catchUp() })
     const unsubscribeDetail = bridge?.onThreadDetail?.(next => { if (active) receiveDetail.current(next) })
     // The shell this window saw last time paints the page on the first frame, marked stale and
     // disconnected, and the first live shell replaces it. Both are urgent: there is nothing on
@@ -318,20 +415,28 @@ export function useAgentConnection(bridge: AgentBridge | undefined): AgentConnec
       if (detail.frame !== 0) { cancelAnimationFrame(detail.frame); detail.frame = 0 }
       detail.pendingShell = null
       active = false; session.current = false; unsubscribe?.(); unsubscribeDetail?.()
-      document.removeEventListener('visibilitychange', visibilityChanged)
+      document.removeEventListener('visibilitychange', visibilityChanged); unsubscribeVisible?.()
       window.removeEventListener('pagehide', flush)
       window.removeEventListener('beforeunload', flush)
     }
   }, [bridge, session, threadDrafts, receiveState, commitPendingShell, detail])
   // Keep the newest shell for the next start, at most once every couple of seconds. Nothing is kept
-  // while Keep local history is off, and a stale shell is never written back over itself.
+  // while Keep local history is off, and a stale shell is never written back over itself. A shell too large to keep is
+  // not serialized again until it might fit (`SHELL_CACHE_RETRY_MS`).
   const cached = useRef<number | null>(null)
+  const tooLarge = useRef<{ readonly threads: number; readonly at: number } | null>(null)
   useEffect(() => {
     if (state === null || state.stale === true) return
-    if (state.historyEnabled === false) { clearShellCache(); return }
-    const now = performance.now()
-    const write = (): void => { cached.current = performance.now(); writeShellCache(state) }
-    const remaining = cached.current === null ? 0 : SHELL_CACHE_INTERVAL_MS - (now - cached.current)
+    if (state.historyEnabled === false) { tooLarge.current = null; clearShellCache(); return }
+    const write = (): void => {
+      const at = performance.now()
+      cached.current = at
+      tooLarge.current = writeShellCache(state) === 'too-large' ? { threads: state.host.threads.length, at } : null
+    }
+    const big = tooLarge.current
+    const due = big !== null && state.host.threads.length >= big.threads ? big.at + SHELL_CACHE_RETRY_MS
+      : cached.current === null ? Number.NEGATIVE_INFINITY : cached.current + SHELL_CACHE_INTERVAL_MS
+    const remaining = due - performance.now()
     if (remaining <= 0) { write(); return }
     const timer = window.setTimeout(write, remaining)
     return () => window.clearTimeout(timer)
@@ -340,7 +445,18 @@ export function useAgentConnection(bridge: AgentBridge | undefined): AgentConnec
   // including while the Threads page is absent.
   // The cached shell carries no draft evidence and must not be read as any: what a previous run saw
   // says nothing about what is on disk now.
-  useLayoutEffect(() => { if (shownState !== null && shownState.stale !== true) threadDrafts.receive(shownState) }, [shownState, threadDrafts])
+  // In arrival order with what a hidden window hands the store directly: an older state committing late is not handed over.
+  const committedAt = snapshot?.session === session ? snapshot.received : 0
+  useLayoutEffect(() => { detail.drawn = committedAt }, [committedAt, detail])
+  // The whole reads the page asks main for count towards the switch being timed, by why (#2733).
+  useEffect(() => switches === null ? undefined : onWholeRead(cause => switches.wholeRead(cause)), [switches])
+  // A switch being timed ends at the frame painted after the commit that shows its thread with its history (#2733).
+  useLayoutEffect(() => { if (state !== null) switches?.committed(state) }, [state, switches])
+  useLayoutEffect(() => {
+    if (shownState === null || shownState.stale === true || committedAt < detail.draftsFed) return
+    detail.draftsFed = committedAt
+    threadDrafts.receive(shownState)
+  }, [shownState, threadDrafts, committedAt, detail])
   // What one state update costs this window, from the moment it arrived to the commit that shows it, in the
   // dev console at most once a second — the figure now includes whatever time a transition spent waiting
   // behind a higher-priority input. Development only: the production bundle drops the whole effect body.
@@ -367,6 +483,29 @@ interface AgentContextValue extends AgentConnection {
   readonly showBrowserPreviews: boolean
 }
 
+/**
+ * Whether nobody can see the window: its page is hidden, or main says the window is (`data-window-hidden`, which
+ * `startWindowVisibility` keeps), since a window started hidden or kept visible for a capture reports its page visible.
+ */
+const windowHidden = (): boolean => document.hidden || document.documentElement.hasAttribute('data-window-hidden')
+
+/**
+ * `threads` in order, each with what its row and its pane say of its turn (running, compacting, waiting on work it started,
+ * how its last turn ended, a failure seen) and the requests it shows, in one string that a window holding broadcasts while
+ * hidden compares (#2156). A request is written out whole, since a card shows more than its ID and some of it arrives later,
+ * such as a command summary Sotto asked for. Requests are empty in nearly every thread, so this reads a few fields of each
+ * thread and nothing of its history.
+ */
+function threadsKey(threads: readonly AgentThread[]): string {
+  let key = ''
+  for (const thread of threads) {
+    key += `${thread.id}\u0000${thread.status}\u0000${thread.compaction?.status ?? ''}\u0000${thread.lastTurn?.status ?? ''}\u0000${thread.backgroundWork?.length ?? 0}\u0000${thread.failureSeen === true ? 1 : 0}`
+    if (thread.requests.length > 0) key += `\u0000${JSON.stringify(thread.requests)}`
+    key += '\n'
+  }
+  return key
+}
+
 const AgentContext = createContext<AgentContextValue | null>(null)
 
 export function AgentProvider({ children, settings }: {
@@ -379,7 +518,7 @@ export function AgentProvider({ children, settings }: {
     ...connection,
     responseStreaming: settings?.responseStreaming ?? 'live',
     showBrowserPreviews: settings?.showBrowserPreviews ?? true,
-  }}>{children}</AgentContext.Provider>
+  }}><ResponseStreamingProvider value={settings?.responseStreaming ?? 'live'}>{children}</ResponseStreamingProvider></AgentContext.Provider>
 }
 
 export function useAgents(): AgentContextValue {

@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { expect, test, type Page } from '@playwright/test'
 import { closeSotto, launchSotto, type LaunchedSotto } from './support/sottoLaunch'
 import { evidenceDirectory } from '../fixtures/evidence'
+import { clickOrProbeHang, evaluateRecordingInput } from './support/hangProbe'
 
 const evidence = evidenceDirectory('artifacts/settings-index')
 const categories = ['Dictation', 'Cleanup', 'Threads', 'Keyboard', 'Git & worktrees', 'Providers', 'Hosts & phones', 'Cloud iPhone', 'Appearance', 'Application'] as const
@@ -144,7 +145,8 @@ test('Index settings: focused categories, real saves, failure feedback, themes a
     await expect.poll(async () => (await settings()).darkTheme).toBe('clay')
     await shot(page, 'appearance-clay-live')
     // A grid is one Tab stop: from the chosen theme, Tab leaves it rather than walking the others.
-    await expect(darkColumn.getByRole('radio')).toHaveCount(6)
+    // The six built-ins and Glass, which stable offers since Zach sent every Owl feature on November 17, 2026 (ADR-0150, ADR-0072).
+    await expect(darkColumn.getByRole('radio')).toHaveCount(7)
     await darkColumn.getByRole('radio', { name: 'Clay', exact: true }).focus()
     await page.keyboard.press('Tab')
     expect(await page.evaluate(() => document.activeElement?.closest('[data-half="dark"]') !== null)).toBe(false)
@@ -175,14 +177,24 @@ test('Index settings: focused categories, real saves, failure feedback, themes a
     await expect(importer).toBeHidden()
 
     await category(page, 'Threads')
-    const projects = page.getByRole('textbox', { name: 'Default projects directory', exact: true })
+    // The folder is chosen in the folder browser, which opens at the saved one: up one, then Use this folder.
     const projectsDirectory = join(launched.userData, 'projects')
-    await projects.fill(projectsDirectory)
-    await projects.press('Tab')
+    await mkdir(join(projectsDirectory, 'inner'), { recursive: true })
+    // Saving it also starts recording the page's input events, for the probe below.
+    await evaluateRecordingInput(page, async path => { await window.sotto!.agents!.command({ type: 'configure', patch: { projectsDirectory: path } }) }, join(projectsDirectory, 'inner'))
+    const projects = page.getByRole('button', { name: 'Change the default projects directory on this computer', exact: true })
+    // This click has hung on Windows CI with nothing saved to say why (#2051); a timeout records main, the renderer and the desktop.
+    await clickOrProbeHang(launched, projects)
+    const browser = page.getByRole('dialog', { name: /^Default projects directory on this computer/ })
+    await expect(browser.getByRole('button', { name: 'inner', exact: true })).toHaveAttribute('aria-current', 'location')
+    await page.keyboard.press('Backspace')
+    await expect(browser.getByRole('button', { name: 'projects', exact: true })).toHaveAttribute('aria-current', 'location')
+    await browser.getByRole('button', { name: 'Use this folder', exact: true }).click()
+    await expect(browser).toBeHidden()
     await expect.poll(() => page.evaluate(async () => (await window.sotto!.agents!.get()).configuration.projectsDirectory)).toBe(projectsDirectory)
     await category(page, 'Dictation')
     await category(page, 'Threads')
-    await expect(projects).toHaveValue(projectsDirectory)
+    await expect(page.getByText(projectsDirectory, { exact: true })).toBeVisible()
     await expect(page.getByRole('switch', { name: 'Spoken replies', exact: true })).toHaveCount(0)
     await expect(page.getByText('Advanced wake settings', { exact: true })).toHaveCount(0)
     await resize(launched, 820, 560)

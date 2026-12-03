@@ -19,7 +19,7 @@ const connected = (id: ProviderId, version: string): AgentProviderStatus => ({ i
 const PROVIDERS: AgentProviderStatus[] = [connected('claude', '2.1.281'), connected('codex', '0.155.1'), connected('grok', '1.0.41'),
   { id: 'devin', name: 'devin', version: '', connection: 'error', problem: 'not-installed', capabilities }]
 const reading = (id: ProviderId, patch: Partial<ProviderClientUpdate> = {}): ProviderClientUpdate => ({
-  id, installed: { claude: '2.1.281', codex: '0.155.1', grok: '1.0.41', devin: '', muse: '', opencode: '', cursor: '', deepseek: '' }[id], published: { claude: '2.1.284', codex: '0.158.0', grok: '1.0.43', devin: '', muse: '', opencode: '', cursor: '', deepseek: '' }[id],
+  id, installed: { claude: '2.1.281', codex: '0.155.1', grok: '1.0.41', devin: '', muse: '', opencode: '', cursor: '', deepseek: '', hermes: '', pi: '', antigravity: '' }[id], published: { claude: '2.1.284', codex: '0.158.0', grok: '1.0.43', devin: '', muse: '', opencode: '', cursor: '', deepseek: '', hermes: '', pi: '', antigravity: '' }[id],
   behind: true, channel: 'mise', command: `mise upgrade ${id === 'grok' ? 'npm:@xai-official/grok' : id}`, canInstall: true, checkedAt: '2026-09-29T12:00:00.000Z', state: 'idle',
   steps: id === 'grok' ? 2 : 1, ...patch,
 })
@@ -70,7 +70,7 @@ describe('the words', () => {
   })
 
   it('says under Details that mise’s list did not have the version, that nothing changed, and to try again later', () => {
-    expect(failedLong(reading('claude', { state: 'failed', failure: 'not-listed', step: 1 }), 'forge')).toBe('mise on forge does not list Claude Code 2.1.284 yet, even with its cache cleared, so Sotto did not install it. Nothing was changed: 2.1.281 is still installed, and your threads kept working. Try again later.')
+    expect(failedLong(reading('claude', { state: 'failed', failure: 'not-listed', step: 1 }), 'forge')).toBe('mise on forge does not list Claude Code 2.1.284 yet, so Sotto could not install it. Nothing was changed: 2.1.281 is still installed, and your threads kept working. Try again later.')
   })
 })
 
@@ -94,6 +94,21 @@ describe('a host’s tiles and chip', () => {
     expect(updateClients).toHaveBeenCalledWith({ id: HOST, action: 'update', providers: ['codex'] })
     // Update sits beside Disconnect.
     expect(within(tile('Codex')).getByRole('button', { name: 'Disconnect Codex on forge' })).toBeInTheDocument()
+  })
+
+  it('offers Update on a paired host’s Antigravity tile when standalone agy is behind (#2842)', async () => {
+    const user = userEvent.setup()
+    const { bridge, updateClients } = hosts()
+    const antigravityUpdate: ProviderClientUpdate = {
+      id: 'antigravity', installed: '1.5.14', published: '1.5.15', behind: true,
+      channel: 'self-update', command: 'agy update', byHand: ['agy update'], steps: 1,
+      canInstall: true, checkedAt: '2026-11-23T12:00:00.000Z', state: 'idle',
+    }
+    render(<div className="hosts-settings"><HostProviders host={forge} providers={[...PROVIDERS, connected('antigravity', '1.5.14 / ACP 1')]} bridge={bridge} updates={[antigravityUpdate]} /></div>)
+    await user.click(screen.getByRole('button', { name: 'Show providers on forge' }))
+    expect(within(tile('Antigravity')).getByText('1.5.15 available')).toBeInTheDocument()
+    await user.click(within(tile('Antigravity')).getByRole('button', { name: 'Update Antigravity on forge to 1.5.15' }))
+    expect(updateClients).toHaveBeenCalledWith({ id: HOST, action: 'update', providers: ['antigravity'] })
   })
 
   it('says what a waiting tile waits for, shows the step of Grok Build’s two, and lets a waiting one be cancelled', async () => {

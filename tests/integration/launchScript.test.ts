@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { collectLaunchScript as collect, launchScriptChild, type LaunchScriptOutcome as Outcome } from '../fixtures/launchScriptRunner'
+import { stopFakeSshHosts } from '../fixtures/fakeSshHostCleanup'
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -14,7 +15,7 @@ import { PairedClients } from '../../src/main/agents/pairing'
 const directories: string[] = [], children: ChildProcess[] = [], hosts: number[] = []
 afterEach(async () => {
   for (const child of children.splice(0)) if (child.exitCode === null) child.kill()
-  for (const pid of hosts.splice(0)) { try { process.kill(pid, 'SIGTERM') } catch { /* already exited */ } }
+  await stopFakeSshHosts(hosts.splice(0), directories.map(directory => join(directory, 'data')))
   for (const directory of directories.splice(0)) await rm(directory, { recursive: true, force: true })
 })
 const HOST_ID = '11111111-1111-4111-8111-111111111111'
@@ -157,6 +158,26 @@ it('records two desktops connecting at once, and keeps the desktops already reco
     const results = await Promise.all([run(configuration, operation), run(configuration, { ...operation, clientId: other.clientId }), run(configuration, operation)])
     for (const result of results) expect(result.messages.at(-1)).toEqual({ type: 'desktop-answers', hostId: HOST_ID })
     expect(new Set(await desktops(configuration) as string[])).toEqual(new Set(['laptop-recorded-earlier', clientId, other.clientId]))
+  } finally { memory.close() }
+})
+
+it('records desktop-identities.json over SSH without altering desktop-clients.json format, and ignores malformed desktopHostId (#2863)', async () => {
+  const { configuration, memory, clientId, operation } = await desktopPermissionFixture()
+  const DESKTOP_A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', DESKTOP_B = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+  try {
+    const pairing = new PairedClients(configuration.dataDirectory)
+    await pairing.load()
+    const second = await pairing.redeem(pairing.issuePairingCode().code, 'Desktop B')
+    const repaired = await pairing.redeem(pairing.issuePairingCode().code, 'Desktop A re-paired')
+    expect((await run(configuration, { ...operation, desktopHostId: DESKTOP_A })).messages.at(-1)).toEqual({ type: 'desktop-answers', hostId: HOST_ID })
+    expect((await run(configuration, { ...operation, clientId: second.clientId, desktopHostId: DESKTOP_B })).messages.at(-1)).toEqual({ type: 'desktop-answers', hostId: HOST_ID })
+    expect((await run(configuration, { ...operation, clientId: repaired.clientId, desktopHostId: DESKTOP_A })).messages.at(-1)).toEqual({ type: 'desktop-answers', hostId: HOST_ID })
+    expect(new Set(await desktops(configuration) as string[])).toEqual(new Set([clientId, second.clientId, repaired.clientId]))
+    const identities = JSON.parse(await readFile(join(configuration.dataDirectory, 'desktop-identities.json'), 'utf8'))
+    expect(identities).toEqual({ version: 1, desktops: { [clientId]: DESKTOP_A, [second.clientId]: DESKTOP_B, [repaired.clientId]: DESKTOP_A } })
+    // A malformed desktopHostId is refused and never written into desktop-identities.json.
+    expect((await run(configuration, { ...operation, clientId: repaired.clientId, desktopHostId: 'not-a-uuid' })).messages.at(-1)).toEqual({ type: 'failed' })
+    expect(JSON.parse(await readFile(join(configuration.dataDirectory, 'desktop-identities.json'), 'utf8'))).toEqual(identities)
   } finally { memory.close() }
 })
 

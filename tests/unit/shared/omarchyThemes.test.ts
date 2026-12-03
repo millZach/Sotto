@@ -12,7 +12,7 @@ import { BUILT_IN_THEMES, DEFAULT_THEME_ID, resolveThemeFor, parseCustomThemes }
 import { OMARCHY_THEME_ID, OMARCHY_TEXT_PAIRS, guardOmarchyColors, omarchySuccessText, parseOmarchyTheme, readableOmarchyMix } from '../../../src/shared/themes/omarchy'
 import { OMARCHY_CSS_TEXT_PAIRS, OMARCHY_GRAPHIC_COLOR_TOKENS } from '../../fixtures/renderer/omarchyTextSurfaces'
 import { parseTokenBlocks, rootDeclarations, resolveColor, contrast, over } from '../../fixtures/renderer/themeTokenResolver'
-import { PAINTED_TEXT_PAIRS, paintedContrast, withPaintedLayers } from '../../fixtures/renderer/paintedTextPairs'
+import { PAINTED_TEXT_PAIRS, paintedContrast, placeholderApartFromText, withPaintedLayers } from '../../fixtures/renderer/paintedTextPairs'
 
 const entries = Object.entries(fixtures.themes)
 const blocks = parseTokenBlocks(readFileSync('src/renderer/src/styles/tokens.css', 'utf8'))
@@ -73,11 +73,14 @@ describe('Omarchy M3 and readability check', () => {
     }
     expect(contrast(color('focus-ring'), color('canvas'))).toBeGreaterThanOrEqual(3)
     // The pairs the window really paints, which every built-in half meets too (themeTokens.test.ts).
-    const painted = withPaintedLayers(rootDeclarations(theme.appearance, DEFAULT_THEME_ID, { colors: theme.colors }, blocks))
+    const painted = withPaintedLayers(rootDeclarations(theme.appearance, DEFAULT_THEME_ID, { colors: theme.colors }, blocks), theme.appearance)
     painted.set('--tt-success', omarchySuccessText(theme.colors, theme.appearance))
     for (const pair of PAINTED_TEXT_PAIRS) {
       expect(paintedContrast(painted, pair), `${name}: ${pair.ink} on ${pair.surface.join(' + ')} (${pair.where})`).toBeGreaterThanOrEqual(4.5)
     }
+    // The muted foreground can be lifted to the body text for Changes, but the composer's placeholder still reads as a
+    // hint: dimmer than typed text, not the same ink.
+    expect(placeholderApartFromText(painted), `${name}: placeholder against typed text`).toBeGreaterThanOrEqual(1.2)
   })
   it.each(entries)('%s keeps widget status text readable through the widget token projection', (name, fixture) => {
     const theme = parseOmarchyTheme(fixture.rendered, name)
@@ -177,10 +180,31 @@ describe('Omarchy M3 and readability check', () => {
     // October 25 amendment), and when DeepSeek's mark got its badge colour, and when the effort trace's halo got its
     // strength for dark and light rooms (ADR-0019, October 26 amendment), and when the Appearance preview could paint a
     // half of its own (`[data-theme-scope]`), and when the Glass theme's see-through tokens and the card's
-    // solid colour arrived (ADR-0150); none of them changes a palette.
+    // solid colour arrived (ADR-0150), and when the collapsed rail's trays got their group colours (ADR-0146, October 28 amendment),
+    // and when text sizes and corners got their scale of `--tt-type-*` and `--tt-radius-*` steps (ADR-0169), and when the
+    // prompt's placeholder got its hint tier, `--tt-text-hint`, from the theme's Muted text role, mixed with the room on Glass
+    // (October 31, 2026), when High Contrast began lifting that hint at half strength (November 1, 2026), and when Mark up
+    // took its red and amber inks, `--tt-ink-red` and `--tt-ink-amber`, from the theme's error and warning colours at full
+    // strength (November 1, 2026), and when that hint moved to the theme's Placeholder role (November 2, 2026); none of
+    // them changes a palette, and when the desktop's Sotto halves got their softer room and reading inks and the transcript its
+    // muted tier (ADR-0024, November 4, 2026 amendment), which leaves the palettes as they were, and when secondary text and
+    // the sidebar's times lifted a quarter of the way to the text with the composer kept on its quiet tier (November 4,
+    // 2026), which derives tokens from the same roles, and when Sotto's dark room went soft warm ink with its sidebar and
+    // Tools below it, as Zach picked (ADR-0024, November 5, 2026 amendment), which sets the desktop's tokens and leaves the
+    // palettes as they were, and when the type scale's comments came to name what each step is used for now (November 5,
+    // 2026), which changes no value, and when a ready Merge's green wash, its edge and its hover and press moved into
+    // tokens, with a clearer tint by day (`--tt-success-wash`, November 5, 2026), derived from the status green, and when the
+    // caption step's comment came to name code in Changes (ADR-0169, November 5, 2026 amendment), which changes no value, and
+    // when a provider's mark drawn as a glyph took tokens of its own (`--tt-provider-codex-mark` and the rest, November 6,
+    // 2026), the badge colour by night and mixed halfway toward the text by day, which moves no palette, and when Antigravity's
+    // mark and badge took tokens of their own (ADR-0212, November 20, 2026), constants per mode as Cursor's are, and moved to Google's blue with its official arch (November 21, 2026), which moves no palette. The Sotto theme's
+    // card by day went from 4% to 7% of the text, with its composer kept on its own card and faint ink, small secondary
+    // words took a weight token, and Changes took the reading hairline by day (ADR-0110 and ADR-0024, November 7, 2026
+    // amendments): these are tokens.css's own derivations and move no palette.
     expect(createHash('sha256').update(JSON.stringify(BUILT_IN_THEMES)).digest('hex')).toBe('5e43d8dae0a93190f59afd80f75f3400076c21aa2cb023b1aec0f8348ca8aac1')
     const tokenText = readFileSync('src/renderer/src/styles/tokens.css', 'utf8').replace(/\r\n/gu, '\n')
-    expect(createHash('sha256').update(tokenText).digest('hex')).toBe('048cabb692cf6265a437f7931ca7779e88cea38021037fea9cf297f50b58d0df')
+    const tokenHash = createHash('sha256').update(tokenText).digest('hex')
+    expect(tokenHash, `tokens.css changed. If that was meant and no palette moved, update the pin to ${tokenHash} and say why above`).toBe('ae83f5cb4b9aae266f7649ad28b2f73d988a80c831ef094151de1d14d93a6bd7')
     // Existing Windows and macOS imports named Omarchy remain user themes.
     expect(parseCustomThemes([{ ...parseOmarchyTheme(fixtures.themes.hackerman.rendered), id: 'omarchy' }])[0]?.id).toBe('omarchy')
   })

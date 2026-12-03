@@ -1,8 +1,8 @@
-import { spawn } from 'node:child_process'
 import { open, readdir, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join, win32 } from 'node:path'
+import { basename, dirname, isAbsolute, join } from 'node:path'
 import { executableFile, findClis, newestFirst, type CliLookupOptions } from './cliLookup'
+import { resetWindowsPath } from './windowsPath'
 
 /**
  * Where Sotto looks for OpenCode 2 (ADR-0087): the shared CLI lookup (ADR-0036) with `~/.opencode/bin` first, taught
@@ -14,15 +14,19 @@ import { executableFile, findClis, newestFirst, type CliLookupOptions } from './
  * - npm's `@opencode/cli` package holds a stand-in program until its install script copies the real one over it.
  *   pnpm and bun skip that script by default, so the stand-in is never the client: the lookup goes on to the program
  *   package for this computer (`@opencode/cli-<os>-<arch>`), nested inside the package, beside it, or in pnpm's store.
- * - After the shared order: Windows' own PATH as it is now (an install made after Sotto started is on it), then bun,
- *   pnpm, yarn, scoop, WinGet, Chocolatey, the nix profiles, `/usr/bin` and `/usr/local/bin`.
+ * - After the shared order, which reads Windows' own PATH as it is now: bun, pnpm, yarn, scoop, WinGet, Chocolatey, the
+ *   nix profiles, `/usr/bin` and `/usr/local/bin`.
  *
  * Several OpenCodes can be on one computer, and winget, Chocolatey and nixpkgs give OpenCode 1: the candidates come
  * in order and connect takes the first that reports a supported OpenCode 2 (`chooseOpenCode`). Nothing here logs, and
  * nothing it reads is started: a path can name the user.
  */
 export interface OpenCodeLookupOptions extends Omit<CliLookupOptions, 'environment'> {
-  /** The folders on Windows' own PATH, the account's and the machine's, as they are now. Read from the registry by default. */
+  /**
+   * The folders on Windows' own PATH, the account's and the machine's, as they are now, which the shared order reads
+   * after PATH. Read from the registry by default for a lookup over this process's own environment, and never for an
+   * environment the lookup is given (ADR-0036).
+   */
   readonly registryPath?: () => Promise<readonly string[]>
   /** The processor a program package is chosen for. This process's by default. */
   readonly arch?: string
@@ -95,20 +99,6 @@ async function program(file: string, platform: NodeJS.Platform): Promise<string 
   return await isOpenCodeStandIn(executable) ? undefined : executable
 }
 
-/**
- * Windows' own way of naming a variable in a path, expanded, or undefined when one is unknown. A variable's value may
- * name another, as `PNPM_HOME`'s `%LOCALAPPDATA%\pnpm` does, and is expanded once more.
- */
-function expandWindows(value: string, lookup: (name: string) => string | undefined, depth = 0): string | undefined {
-  let unknown = false
-  const expanded = value.replace(/%([^%]+)%/gu, (_whole, name: string) => {
-    const raw = lookup(name)
-    const found = raw !== undefined && raw.includes('%') && depth < 1 ? expandWindows(raw, lookup, depth + 1) : raw
-    if (found === undefined) unknown = true
-    return found ?? ''
-  })
-  return unknown ? undefined : expanded
-}
 function variable(environment: NodeJS.ProcessEnv, name: string): string | undefined {
   return Object.entries(environment).find(([key]) => key.toLowerCase() === name.toLowerCase())?.[1]
 }
@@ -202,11 +192,10 @@ function alsoIn(windows: boolean) {
 }
 
 /** The places after the shared order, in the order they are tried. */
-export async function opencodeMorePlaces(environment: NodeJS.ProcessEnv, home: string, platform: NodeJS.Platform,
-  registryPath: () => Promise<readonly string[]>): Promise<string[]> {
+export async function opencodeMorePlaces(environment: NodeJS.ProcessEnv, home: string, platform: NodeJS.Platform): Promise<string[]> {
   const windows = platform === 'win32'
   const own = (name: string): string | undefined => absolute(variable(environment, name))
-  const folders: string[] = windows ? [...await registryPath().catch(() => [] as readonly string[])] : []
+  const folders: string[] = []
   const bun = own('BUN_INSTALL') ?? join(home, '.bun')
   folders.push(join(bun, 'bin'), join(bun, 'install', 'global', 'node_modules'))
   const local = own('LOCALAPPDATA')
@@ -245,10 +234,13 @@ export async function* opencodeCandidates(environment: NodeJS.ProcessEnv = proce
   const windows = platform === 'win32'
   const home = lookup.home ?? homedir()
   const arch = lookup.arch ?? process.arch
-  const registryPath = lookup.registryPath ?? (() => windowsPath(environment))
   const also = alsoIn(windows)
   const seen = new Set<string>()
-  const shared: CliLookupOptions = { environment, home, platform, ...lookup.loginShellPath ? { loginShellPath: lookup.loginShellPath } : {} }
+  // The shared lookup reads Windows' own PATH for this process's own environment only, OpenCode's included.
+  const shared: CliLookupOptions = {
+    environment, home, platform,
+    ...lookup.registryPath ? { registryPath: lookup.registryPath } : {}, ...lookup.loginShellPath ? { loginShellPath: lookup.loginShellPath } : {},
+  }
   /** The rest of what each accepted candidate leads to, which the shared lookup hands over after it only if asked. */
   const rest = new Map<string, AsyncGenerator<string, void, undefined>>()
   async function* more(executable: string): AsyncGenerator<string, void, undefined> {
@@ -266,7 +258,7 @@ export async function* opencodeCandidates(environment: NodeJS.ProcessEnv = proce
   for await (const executable of findClis({
     name: 'opencode',
     first: [join(home, '.opencode', 'bin')],
-    last: () => opencodeMorePlaces(environment, home, platform, registryPath),
+    last: () => opencodeMorePlaces(environment, home, platform),
     within: folder => also(folder),
     accept: async candidate => {
       const programs = programsOf(candidate, platform, arch)
@@ -281,70 +273,5 @@ export async function* opencodeCandidates(environment: NodeJS.ProcessEnv = proce
   }
 }
 
-const REGISTRY_TIMEOUT_MS = 5_000
-const REGISTRY_MAX_BYTES = 64 * 1024
-/** How long one reading of Windows' PATH answers for: long enough for one connect, short enough that the next sees a new install. */
-const REGISTRY_FRESH_MS = 15_000
-const ENVIRONMENT_KEYS = ['HKCU\\Environment', 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment']
-let registryReading: { readonly at: number; readonly folders: Promise<readonly string[]> } | undefined
-
-/**
- * The folders on the account's PATH and the machine's, as the registry holds them now. Sotto's own environment is the
- * one it was started with, so a client installed since is on these and not on it, and a variable such as `PNPM_HOME`
- * that the installer set since is in the registry too. Read with `reg.exe` and no shell, five seconds and 64 KiB at
- * most for each, and shared by lookups within fifteen seconds of each other. `reg.exe` writes in the console's code
- * page, so a folder written into PATH with letters outside it is missed; one named through a variable such as
- * `%USERPROFILE%`, the usual way, is expanded and found.
- */
-export function windowsPath(environment: NodeJS.ProcessEnv = process.env, now = Date.now()): Promise<readonly string[]> {
-  if (process.platform !== 'win32') return Promise.resolve([])
-  if (registryReading && now - registryReading.at < REGISTRY_FRESH_MS) return registryReading.folders
-  const root = absolute(variable(environment, 'SystemRoot')) ?? absolute(variable(environment, 'windir'))
-  const folders = root ? Promise.all(ENVIRONMENT_KEYS.map(key => readRegistryKey(join(root, 'System32', 'reg.exe'), key)))
-    .then(values => parseRegistryPath(values.filter((value): value is string => value !== undefined), environment)) : Promise.resolve([])
-  registryReading = { at: now, folders }
-  return folders
-}
-/** The string values of one `reg query` answer, by name in lower case. */
-function registryValues(answer: string): Map<string, string> {
-  const values = new Map<string, string>()
-  for (const line of answer.split(/\r?\n/u)) {
-    const match = /^\s+(\S.*?)\s+REG_(?:EXPAND_)?SZ(?:\s+(.*?))?\s*$/u.exec(line)
-    if (match) values.set(match[1]!.toLowerCase(), match[2] ?? '')
-  }
-  return values
-}
-/**
- * The PATH folders in `reg query` answers for the account's environment key and then the machine's, each folder's
- * `%VAR%` expanded from the registry's variables (the account's over the machine's) before Sotto's own, which is how a
- * new process would see them. Exported for its test.
- */
-export function parseRegistryPath(answers: readonly string[], environment: NodeJS.ProcessEnv): string[] {
-  const keys = answers.map(registryValues)
-  const variables = new Map(Object.entries(environment).map(([name, value]) => [name.toLowerCase(), value]))
-  for (const values of [...keys].reverse()) for (const [name, value] of values) if (name !== 'path') variables.set(name, value)
-  const lookup = (name: string): string | undefined => variables.get(name.toLowerCase())
-  return keys.flatMap(values => (values.get('path') ?? '').split(';').map(entry => expandWindows(entry.trim().replace(/^"|"$/gu, ''), lookup))
-    .filter((entry): entry is string => Boolean(entry) && win32.isAbsolute(entry!) && !/^[\\/]{2}/u.test(entry!)))
-}
-function readRegistryKey(reg: string, key: string): Promise<string | undefined> {
-  return new Promise(resolve => {
-    let child: ReturnType<typeof spawn>
-    try {
-      child = spawn(reg, ['query', key], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, shell: false })
-    } catch { resolve(undefined); return }
-    let output = ''
-    let settled = false
-    const finish = (value: string | undefined): void => { if (!settled) { settled = true; clearTimeout(timer); resolve(value) } }
-    const timer = setTimeout(() => { child.kill(); finish(undefined) }, REGISTRY_TIMEOUT_MS)
-    child.stdout?.on('data', (chunk: Buffer) => {
-      output += chunk.toString('utf8')
-      if (output.length > REGISTRY_MAX_BYTES) { child.kill(); finish(undefined) }
-    })
-    child.once('error', () => finish(undefined))
-    child.once('close', code => finish(code === 0 ? output : undefined))
-  })
-}
-
 /** Forgets the last reading of Windows' PATH, so a test starts clean. */
-export function resetOpenCodeLookup(): void { registryReading = undefined }
+export function resetOpenCodeLookup(): void { resetWindowsPath() }

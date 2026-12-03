@@ -67,12 +67,12 @@ describe('the sidebar frame in the stylesheets', () => {
     expect(room.get('flex')).toBeUndefined()
     const tile = styleOf(chrome, ".thread-nav__foot .thread-nav__seg [role='tab']")
     expect(tile.get('width')).toBe('30px')
-    expect(tile.get('border-radius')).toBe('8px')
+    expect(tile.get('border-radius')).toBe('var(--tt-radius-row)')
     const lit = styleOf(chrome, ".thread-nav__foot .thread-nav__seg [role='tab'][aria-selected='true']")
     expect(lit.get('background')).toBe('var(--foot-lit)')
     expect(lit.get('color')).toBe('var(--tt-text)')
     expect(styleOf(chrome, '.thread-nav__foot').get('--foot-lit')).toMatch(/^color-mix\(in srgb, var\(--tt-text\) /u)
-    expect(styleOf(chrome, '.thread-nav__foot .thread-nav__page').get('border-radius')).toBe('8px')
+    expect(styleOf(chrome, '.thread-nav__foot .thread-nav__page').get('border-radius')).toBe('var(--tt-radius-row)')
     expect(selectorsOf(settings).filter(selector => selector.includes('thread-nav__foot'))).toEqual([])
   })
 
@@ -87,5 +87,26 @@ describe('the sidebar frame in the stylesheets', () => {
     expect(styleOf(settings, '.settings-sidebar__body').get('margin-inline')).toBe('var(--thread-nav-inset)')
     // A container as the sidebar is, so its top row answers the container queries on the sidebar's width the same way.
     expect(styleOf(settings, '.settings-view .settings-sidebar').get('container')).toBe('thread-sidebar / inline-size')
+  })
+
+  it("keeps every thread row's name on one line, cut with an ellipsis, at every sidebar width", () => {
+    // Zach asked for one line on November 7, 2026: no rule, in any container query, lets a row's name wrap or clamp to two.
+    const titles = [...sidebar, ...chrome].filter(rule => rule.selectors.some(selector => selector.includes('.thread-nav__title')))
+    const wraps = titles.filter(rule => rule.declarations.get('white-space') === 'normal' || rule.declarations.has('-webkit-line-clamp')
+      || rule.declarations.has('line-clamp') || rule.declarations.has('overflow-wrap'))
+    expect(wraps.map(rule => rule.selectors.join(', '))).toEqual([])
+    const name = styleOf(sidebar, '.thread-nav__row--details .thread-nav__title')
+    expect([name.get('white-space'), name.get('overflow'), name.get('text-overflow')]).toEqual(['nowrap', 'hidden', 'ellipsis'])
+  })
+
+  // Zach's pick B2 (ADR-0201, November 11, 2026): a pointed-at row in a status group lets its word and Watcher's owl make
+  // way, since its line still names its project and computer. A row under a project folder (By project, the Settled
+  // shelf) has nothing else on that line, so hiding its word there would leave the line empty.
+  it("hides a pointed-at row's word and owl only where the line names its project", () => {
+    // Whole selector text: the helper splits on every comma, the ones inside :is() included.
+    const hides = sidebar.filter(rule => rule.declarations.get('display') === 'none').map(rule => rule.selectors.join(', '))
+      .filter(selector => selector.includes(':hover') && /\.thread-nav__status|\.watched-badge/u.test(selector))
+    expect(hides.length).toBeGreaterThan(0)
+    expect(hides.filter(selector => !selector.includes('.thread-nav__standing[data-placed] >'))).toEqual([])
   })
 })

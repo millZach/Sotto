@@ -1,5 +1,6 @@
 import type { WatcherPhoneOrigin } from '../../shared/watcherPhone'
-import type { AgentCommand, AgentHostSnapshot } from '../../shared/agents'
+import type { AgentCommand, AgentHostSnapshot, AgentSpeed } from '../../shared/agents'
+import type { WatcherNextTurnOptions } from '../../shared/watcherRoom'
 import type { AgentHostCommand } from './host'
 import type { WatcherEvent } from '../../shared/watcherNews'
 import type { CheckpointObservation, PullRequestObservation } from './watcherEvidence'
@@ -14,6 +15,8 @@ export interface WatcherCommandOrigin {
   readonly userAnswer?: true
   /** Setup the user asked for in Watcher's room, such as its model or permissions; it is not automation either. */
   readonly userSetup?: true
+  /** Watcher creation keeps a speed already validated or saved by its room. */
+  readonly keptSpeed?: true
   readonly guard: () => void
 }
 export type WatcherCommand = Extract<AgentCommand, { type: 'create-thread' | 'manual-send' | 'queue-followup' | 'steer' | 'interrupt' | 'settle-thread' }>
@@ -25,6 +28,10 @@ export interface WatcherControlHooks {
    * answer did not go.
    */
   requestAnswering?(threadId: string, requestId: string, by: 'user' | 'sotto'): () => void
+  /** Whether an answer names a card of Watcher's own question (#2228), which no provider holds. */
+  ownQuestion?(threadId: string, requestId: string): boolean
+  /** The user's answer on such a card, from this window or a phone: null when it went, else what to tell the user. */
+  answerOwnQuestion?(threadId: string, answer: Extract<AgentCommand, { type: 'answer' }>): Promise<string | null>
   beforeDispatch(command: AgentHostCommand, draftId: string | undefined, origin?: WatcherCommandOrigin): AgentHostCommand
   /** A provider accepted the persisted action, or could have written it. Never called for an unsaved intent. */
   dispatched?(command: AgentHostCommand): void
@@ -42,10 +49,27 @@ export interface WatcherControlHooks {
   queueFailed?(operationIds: ReadonlySet<string>): void
   guardOperation(operationId: string): void
   preserveUserQueue(threadId: string): boolean
+  /** The turn Watcher's own stop interrupted in this thread on this computer, while it may still be ending. */
+  stoppedTurn?(threadId: string): string | undefined
   watchedThreadIds?(): string[]
+  /** Whether Watcher started this thread. */
+  startedByWatcher?(hostId: string, threadId: string): boolean
   /** Whether each queued event may still go, answered in one pass that reads the snapshot and the record once. */
   wakeDueAll?(events: readonly WatcherEvent[]): boolean[]
   wakeReady?(): boolean
+  /**
+   * A desktop chip's change to Watcher's model, effort or speed, kept for Watcher's next turn while it works (watcher.ts).
+   * True when kept; `validate` throws the refusal of a choice that cannot be kept.
+   */
+  keepForNextTurnFromChip?(command: { readonly threadId: string; readonly modelId?: string | undefined; readonly reasoningEffort?: string | undefined
+    readonly speed?: AgentSpeed | null | undefined; readonly fastMode?: boolean | undefined }, validate: (wanted: WatcherNextTurnOptions) => void): boolean
+  /** Whether this thread's queue waits for Watcher's kept choice to go first. */
+  holdsQueue?(threadId: string): boolean
+  /**
+   * Whether Watcher's provider is limited or failing, so what is queued for Watcher's own thread waits (#2234): the user's
+   * message waits for the reset and goes first. A restart note never waits for it.
+   */
+  holdsWatcherQueue?(threadId: string): boolean
   /** Watcher's hidden wake-up left its queue with this outcome, holding these events (hiddenWakeUp.ts). */
   wakeUpSettled?(events: readonly WatcherEvent[], outcome: HiddenWakeUpOutcome): void
   pullRequestObserved?(read: PullRequestObservation): void

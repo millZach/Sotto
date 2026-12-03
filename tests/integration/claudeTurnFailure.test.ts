@@ -1,14 +1,14 @@
 // @vitest-environment node
 // A Claude turn that ends in error: the provider says what happened in plain words, for the thread that failed.
 import { afterEach, describe, expect, it } from 'vitest'
-import { CLAUDE_TURN_FAILED, claudeLimitStop, claudeTurnFailure } from '../../src/main/agents/claudeTurnFailure'
+import { CLAUDE_TURN_FAILED, claudeErrorReplyText, claudeLimitStop, claudeTurnFailure } from '../../src/main/agents/providers/claude/claudeTurnFailure'
 import { claudeFixture } from '../fixtures/claudeFixture'
 import type { AgentHostSnapshot } from '../../src/shared/agents'
 
 const fixtures: Awaited<ReturnType<typeof claudeFixture>>[] = []
 afterEach(async () => { for (const f of fixtures.splice(0)) await f.cleanup() })
-async function fixture() {
-  const f = await claudeFixture(undefined, 15_000)
+async function fixture(session: Parameters<typeof claudeFixture>[3] = {}) {
+  const f = await claudeFixture(undefined, 15_000, undefined, session)
   fixtures.push(f)
   await f.host.connect()
   await f.host.execute({ type: 'create-project', commandId: 'project', projectId: f.projectId, title: 'Failures', path: f.root })
@@ -45,7 +45,7 @@ describe('the error a failed Claude turn leaves', () => {
   })
   it.each([
     ['a usage limit with its reset time', failed({ result: 'You’ve hit your limit · resets 3pm (America/Chicago)' }), undefined, `${USAGE} Send again after it resets at 3pm (America/Chicago).`],
-    ['a usage limit with no reset time', failed({ result: 'API Error: 429 {"type":"rate_limit_error"}' }), 'rate_limit', `${USAGE} Send again once it resets; Claude Code shows when.`],
+    ['a usage limit with no reset time', failed({ result: 'API Error: 429 {"type":"rate_limit_error"}' }), 'rate_limit', `${USAGE} Claude Code didn’t say when its limit resets. Send again once it has.`],
     ['an overloaded API', failed({ result: 'API Error: 529 {"type":"overloaded_error","message":"Overloaded"}', api_error_status: 529 }), undefined, BUSY],
     ['a server error', failed({ result: 'API Error: 500 Internal server error' }), 'server_error', BUSY],
     ['no connection', failed({ result: 'API Error: Connection error. (getaddrinfo ENOTFOUND api.anthropic.com)', api_error_status: null }), 'unknown', OFFLINE],
@@ -82,6 +82,49 @@ describe('the error a failed Claude turn leaves', () => {
     expect(claudeLimitStop({ type: 'result', subtype: 'success', is_error: true, api_error_status: 429 }, undefined, now)).toEqual({})
   })
 
+  it('reads a reset Claude Code names on another day, as its weekly limit does (November 9, 2026)', () => {
+    const now = Date.parse('2026-11-08T19:09:28.000Z')
+    const weekly = 'You’ve hit your weekly limit · resets Nov 11, 5am (America/Los_Angeles)'
+    // 5am in Los Angeles on November 11 is 13:00 UTC, after the clocks went back.
+    expect(claudeLimitStop(failed({ result: weekly }), undefined, now)).toEqual({ resetsAt: '2026-11-11T13:00:00.000Z' })
+    expect(claudeTurnFailure(failed({ result: weekly }))).toBe(`${USAGE} Send again after it resets at 5am on Nov 11 (America/Los_Angeles).`)
+    // "at" before the time, as newer Claude Code writes it, and a day named in full.
+    expect(claudeLimitStop(failed({ result: 'You’ve hit your limit · resets at 10am (America/Los_Angeles)' }), undefined, now)).toEqual({ resetsAt: '2026-11-09T18:00:00.000Z' })
+    expect(claudeLimitStop(failed({ result: 'You’ve hit your limit · resets November 11, 5:30am (UTC)' }), undefined, now)).toEqual({ resetsAt: '2026-11-11T05:30:00.000Z' })
+    // A day early in January said at the end of December is next year's.
+    expect(claudeLimitStop(failed({ result: 'You’ve hit your limit · resets Jan 2, 9am (UTC)' }), undefined, Date.parse('2026-12-30T12:00:00.000Z'))).toEqual({ resetsAt: '2027-01-02T09:00:00.000Z' })
+    // Said in words alone, with no classification, a session or weekly limit is still a usage limit; a spending limit is not.
+    expect(claudeLimitStop(failed({ result: 'You’ve hit your session limit · resets 5:40pm (America/Los_Angeles)' }), undefined, now)).toEqual({ resetsAt: '2026-11-09T01:40:00.000Z' })
+    expect(claudeLimitStop(failed({ result: 'You’ve hit your monthly spend limit.' }), undefined, now)).toBeUndefined()
+    // A word that is no month says no time.
+    expect(claudeLimitStop(failed({ result: 'You’ve hit your limit · resets Someday 2, 9am (UTC)' }), undefined, now)).toEqual({})
+  })
+
+  it('reads the reset from the turn’s error reply when the result does not say it', () => {
+    const now = Date.parse('2026-11-09T02:22:50.000Z')
+    const frame = { type: 'result', subtype: 'error_during_execution', is_error: true, errors: [] }
+    const reply = claudeErrorReplyText({ type: 'assistant', error: 'rate_limit', message: { role: 'assistant', content: [{ type: 'text', text: 'You’ve hit your weekly limit · resets 10am (America/Los_Angeles)' }] } })
+    expect(reply).toBe('You’ve hit your weekly limit · resets 10am (America/Los_Angeles)')
+    expect(claudeLimitStop(frame, 'rate_limit', now)).toEqual({})
+    expect(claudeLimitStop(frame, 'rate_limit', now, reply)).toEqual({ resetsAt: '2026-11-09T18:00:00.000Z' })
+    expect(claudeTurnFailure(frame, 'rate_limit', reply)).toBe(`${USAGE} Send again after it resets at 10am (America/Los_Angeles).`)
+    // Only read for a usage limit: any other failure keeps its own sentence.
+    expect(claudeLimitStop(frame, 'overloaded', now, reply)).toBeUndefined()
+    // A classification Sotto does not know leaves the reason to the reply's own words.
+    expect(claudeLimitStop(frame, 'unknown', now, reply)).toEqual({ resetsAt: '2026-11-09T18:00:00.000Z' })
+  })
+
+  it('puts the reset its error reply named on the failed turn, when the result names none', async () => {
+    const f = await fixture({ limitStops: true })
+    await f.host.execute({ type: 'send', commandId: 'send', messageId: 'prompt', threadId: 'thread', text: 'Continue' })
+    await f.action('thread', { type: 'raw', frame: { type: 'assistant', error: 'rate_limit', message: { id: 'limit-reply', role: 'assistant', model: '<synthetic>',
+      content: [{ type: 'text', text: 'You’ve hit your weekly limit · resets Nov 11, 5am (America/Los_Angeles)' }] } } })
+    await f.action('thread', { type: 'raw', frame: { type: 'result', subtype: 'error_during_execution', is_error: true, errors: [] } })
+    const turn = async () => (await f.host.snapshot()).threads.find(thread => thread.id === 'thread')?.lastTurn
+    await expect.poll(async () => (await turn())?.status).toBe('failed')
+    expect((await turn())?.limitStop?.resetsAt).toMatch(/^\d{4}-11-11T13:00:00\.000Z$/u)
+  })
+
   it('reads a zone named on its own, such as UTC or GMT, in that zone and not on this computer’s clock', () => {
     const now = Date.parse('2026-10-26T18:30:00.000Z'), zone = process.env.TZ
     // A computer a long way from UTC, so reading the time on its own clock would give another instant.
@@ -111,11 +154,13 @@ describe('the error a failed Claude turn leaves', () => {
     const f = await fixture()
     await f.action('thread', { type: 'raw', frame: { type: 'assistant', error: 'rate_limit', message: { id: 'failure', role: 'assistant', content: [{ type: 'text', text: 'API Error: 429' }] } } })
     await f.action('thread', { type: 'raw', frame: failed({ result: 'API Error: 429 rate limited' }) })
-    await expect.poll(async () => error(f)).toBe(`${USAGE} Send again once it resets; Claude Code shows when.`)
+    await expect.poll(async () => error(f)).toBe(`${USAGE} Claude Code didn’t say when its limit resets. Send again once it has.`)
+    // The reply Claude Code made of the error is marked as the provider's, for Watcher's room to leave out (#2234).
+    expect((await f.host.snapshot()).threads.find(thread => thread.id === 'thread')?.messages.find(message => message.id === 'failure')).toMatchObject({ providerError: true })
     // Another thread finishing says nothing about this one.
     await f.driver.completeTurn('other', 'Finished elsewhere.')
     await expect.poll(async () => (await f.host.snapshot()).threads.find(thread => thread.id === 'other')?.messages.at(-1)?.text).toBe('Finished elsewhere.')
-    expect(await error(f)).toBe(`${USAGE} Send again once it resets; Claude Code shows when.`)
+    expect(await error(f)).toBe(`${USAGE} Claude Code didn’t say when its limit resets. Send again once it has.`)
     await f.driver.completeTurn('thread', 'Finished after all.')
     await expect.poll(async () => error(f)).toBeUndefined()
   })

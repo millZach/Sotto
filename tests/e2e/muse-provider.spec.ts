@@ -34,6 +34,10 @@ async function textContrast(locator: Locator): Promise<number> {
 async function providerPanel(page: Page): Promise<Locator> {
   await page.getByRole('link', { name: 'Settings', exact: true }).click()
   await page.getByRole('tab', { name: 'Providers', exact: true }).click()
+  const list = page.getByRole('list', { name: 'Thread providers', exact: true })
+  await expect(list).toBeVisible()
+  const disclosure = list.getByRole('button', { name: /^Disconnected providers/u, expanded: false })
+  if (await disclosure.isVisible()) await disclosure.click()
   return page.getByRole('region', { name: 'Muse details', exact: true })
 }
 
@@ -73,7 +77,7 @@ test('uses Muse in Owl, settles requests and steered activity, and preserves it 
   try {
     launched = await launch()
     const { page } = launched
-    await page.evaluate(() => window.sotto!.updateSettings({ onboardingComplete: true, appearance: 'dark', reducedMotion: 'on' }))
+    await page.evaluate(() => window.sotto!.updateSettings({ onboardingComplete: true, threadListGrouping: 'project', appearance: 'dark', reducedMotion: 'on' }))
     await page.reload()
     const panel = await providerPanel(page)
     await page.getByRole('button', { name: 'Muse', exact: true }).focus()
@@ -140,7 +144,7 @@ test('uses Muse in Owl, settles requests and steered activity, and preserves it 
     // An unsent thread is listed once its composer holds text, under that text.
     await page.getByRole('textbox', { name: 'Prompt' }).fill('Muse draft')
     await projects.getByRole('button', { name: 'Muse draft', exact: true }).hover()
-    await projects.getByRole('button', { name: 'Rename Muse draft', exact: true }).click()
+    await projects.getByRole('button', { name: 'Muse draft', exact: true }).locator('.thread-nav__title').dblclick()
     await page.getByLabel('Rename Muse draft').fill('Muse UI check')
     await page.keyboard.press('Enter')
     await expect(page.getByRole('heading', { name: 'Muse UI check', exact: true })).toBeVisible()
@@ -331,7 +335,7 @@ test('turns Muse’s shell sandbox off for this computer from the keyboard and a
     launched = await launchSotto('success', profile)
     const { page } = launched
     page.on('pageerror', error => pageErrors.push(error.message))
-    await page.evaluate(() => window.sotto!.updateSettings({ onboardingComplete: true, appearance: 'dark', reducedMotion: 'on' }))
+    await page.evaluate(() => window.sotto!.updateSettings({ onboardingComplete: true, threadListGrouping: 'project', appearance: 'dark', reducedMotion: 'on' }))
     // No client update card over the row: this journey is about the switch, not updates.
     await page.evaluate(() => window.sotto!.agents!.command({ type: 'configure', patch: { checkClientUpdates: false } }))
     await page.reload()

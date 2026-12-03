@@ -1,8 +1,8 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest'
-import { ClaudeMonitoring } from '../../../src/main/agents/claudeMonitoring'
+import { ClaudeMonitoring } from '../../../src/main/agents/providers/claude/claudeMonitoring'
 import { agentBackgroundWorkSchema, MAX_AGENT_MONITORS, MAX_BACKGROUND_WORK } from '../../../src/shared/agentMonitoring'
-import type { ClaudeFrame } from '../../../src/main/agents/claudeProtocol'
+import type { ClaudeFrame } from '../../../src/main/agents/providers/claude/claudeProtocol'
 
 /** Shaped like the CLI's own `task_started` emitter; the description is the only text it carries here. */
 const start = (patch: ClaudeFrame = {}): ClaudeFrame => ({ type: 'system', subtype: 'task_started', task_id: 'native-agent-id', task_type: 'local_agent',
@@ -109,6 +109,20 @@ describe('Claude background work', () => {
     work.apply({ type: 'system', subtype: 'task_progress', task_id: 'native-agent-id', description: 'Late progress' })
     work.apply(update({ status: 'running' }))
     expect(work.working).toEqual([])
+  })
+
+  it('says when a frame ends the thread’s own work or watch, once, as the CLI sends its end and then its notification', () => {
+    // Claude Code reports on ended work as soon as the thread is free, so idle compaction holds off just after (ADR-0127).
+    const work = new ClaudeMonitoring()
+    expect(work.apply(start())).toBe(false)
+    expect(work.apply(start({ task_id: 'watch', task_type: 'monitor', description: 'Watch the build' }))).toBe(false)
+    expect(work.apply(update({ description: 'Still going' }))).toBe(false)
+    expect(work.apply(update({ status: 'completed', end_time: 123 }))).toBe(true)
+    expect(work.apply(notification())).toBe(false)
+    expect(work.apply(notification('watch'))).toBe(true)
+    expect(work.apply(start({ parent_tool_use_id: 'child', task_id: 'nested' }))).toBe(false)
+    expect(work.apply(notification('nested'))).toBe(false)
+    expect(work.apply(notification('never-started'))).toBe(false)
   })
 
   it('pauses on a paused status and resumes only on an explicit running update', () => {

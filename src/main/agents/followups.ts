@@ -12,7 +12,7 @@ import { isResumeNoteText } from '../../shared/restartResume'
 import { isLimitRestartNoteText } from '../../shared/limitRestart'
 import { hiddenEvents } from './hiddenWakeUp'
 import type { WatcherEvent } from '../../shared/watcherNews'
-import { wakeUpNewsSchema, foldWakeUpNews, isAnyRestartNews, isBabysitNews, isDelegationNews, isDelegationOnlyWakeUp, isHiddenWakeUp, isWatcherNews, isWatcherOnlyWakeUp,
+import { wakeUpNewsSchema, foldWakeUpNews, isAnyRestartNews, isBabysitNews, isCoordinationNews, isCoordinationOnlyWakeUp, isDelegationNews, isDelegationOnlyWakeUp, isHiddenWakeUp, isWatcherNews, isWatcherOnlyWakeUp,
   WAKE_UP_NEWS_MAX, type WakeUpNews } from './wakeUp'
 
 /** Why a follow-up came back from a restart without an image it had, whatever the reason the image was not kept. */
@@ -37,6 +37,32 @@ const receiptsSchema = z.array(agentDeliveryReceiptsSchema.element.extend({ dige
 const queuedSchema = agentFollowupSchema.extend({ watcherOperationId: z.uuid().optional(), news: z.array(wakeUpNewsSchema).max(WAKE_UP_NEWS_MAX + 1).optional(),
   phoneOrigin: watcherPhoneOriginSchema.optional() })
 export type QueuedFollowup = z.infer<typeof queuedSchema>
+/**
+ * News an earlier build saved that no longer exists: the to-do list's (ADR-0188, reversed November 4, 2026), a checked-off
+ * to-do's or Watcher's news of one, and Watcher's news of a prototype waiting for review (ADR-0108, amended November 6,
+ * 2026). Left in, it would fail the schema, and the whole queue would be set aside as damaged. So that news goes as the
+ * file is read, with any wake-up that held nothing else.
+ */
+const RETIRED_WATCHER_KINDS: ReadonlySet<unknown> = new Set(['to-do-added', 'to-do-checked', 'prototype-ready', 'prototype-closed'])
+function withoutRetiredNews(input: unknown): unknown {
+  const stored = input as { items?: unknown } | null
+  if (!Array.isArray(stored?.items)) return input
+  const items = stored.items.flatMap((item: unknown) => {
+    const saved = item as { news?: unknown } | null
+    if (!Array.isArray(saved?.news)) return [item]
+    const news = saved.news.flatMap((part: unknown) => {
+      const value = part as { source?: unknown; events?: unknown; omitted?: unknown } | null
+      if (value?.source === 'to-do') return []
+      if (value?.source !== 'watcher' || !Array.isArray(value.events)) return [part]
+      const events = value.events.filter((event: { kind?: unknown } | null) => !RETIRED_WATCHER_KINDS.has(event?.kind))
+      if (events.length === value.events.length) return [part]
+      return events.length || value.omitted ? [{ ...value, events }] : []
+    })
+    if (news.length === saved.news.length && news.every((part, at) => part === (saved.news as unknown[])[at])) return [item]
+    return news.length ? [{ ...saved, news }] : []
+  })
+  return { ...stored, items }
+}
 type State = { items: QueuedFollowup[]; receipts: z.infer<typeof receiptsSchema> }
 /**
  * What the file may hold: a follow-up written before ADR-0031 kept its images inline. Each is read as it stands and
@@ -65,6 +91,10 @@ const leadsQueue = (item: QueuedFollowup, threadId: string): boolean => waitingW
 const WAKE_UP_NOT_EDITABLE = "A wake-up is Sotto's own message and cannot be edited. Remove it if the thread should not get it."
 
 type Stored = z.infer<typeof storedSchema>
+/** Reads `followups.json`. Exported for the cross-engine rollback test, which proves a Rust host's save of it reads here (ADR-0214). */
+export const parseFollowupStore = (input: unknown): Stored => storedSchema.parse(withoutRetiredNews(input))
+/** A message moved from a replaced Watcher's queue (#1735): its draft, when it was queued and whether it may have arrived. */
+export interface MovedPrompt { readonly draftId: string; readonly createdAt: string; readonly unconfirmed: boolean }
 /** The durable queue as it stands, for reading only. */
 export interface FollowupView {
   readonly items: readonly Readonly<QueuedFollowup>[]
@@ -80,7 +110,7 @@ export class FollowupStore {
   private tail: Promise<unknown> = Promise.resolve()
   private readonly store: AtomicJsonStore<Stored>
   constructor(private readonly directory: string, private readonly historyEnabled: () => boolean = () => true, private readonly isWatcherThread: (id: string) => boolean = () => false, private readonly watcherEnabled: () => boolean = () => true) {
-    this.store = new AtomicJsonStore<Stored>(join(directory, 'followups.json'), storedSchema.parse, () => ({ items: [], receipts: [] }))
+    this.store = new AtomicJsonStore<Stored>(join(directory, 'followups.json'), parseFollowupStore, () => ({ items: [], receipts: [] }))
   }
   /**
    * Reads the queue, staging any image an older version kept inline. `kept` says whether a follow-up's content is
@@ -144,7 +174,8 @@ export class FollowupStore {
     this.tail = task
     return task
   }
-  enqueue(input: Pick<AgentFollowup, 'threadId' | 'draftId' | 'text' | 'attachments' | 'skills' | 'files' | 'resumeAfterTurnId'> & { watcherOperationId?: string; messageId?: string | undefined; phoneOrigin?: QueuedFollowup['phoneOrigin'] }): Promise<void> {
+  /** `pastLimit`: words moved from a replaced Watcher's box (#1735), which may not stay behind for want of room. */
+  enqueue(input: Pick<AgentFollowup, 'threadId' | 'draftId' | 'text' | 'attachments' | 'skills' | 'files' | 'resumeAfterTurnId'> & { watcherOperationId?: string; messageId?: string | undefined; phoneOrigin?: QueuedFollowup['phoneOrigin'] }, pastLimit = false): Promise<void> {
     return this.change(state => {
       const receipt = state.receipts.find(r => r.threadId === input.threadId && r.draftId === input.draftId)
       const item = state.items.find(r => r.threadId === input.threadId && r.draftId === input.draftId)
@@ -153,14 +184,12 @@ export class FollowupStore {
         if ((receipt?.digest ?? (item ? followupDigest(item) : undefined)) !== digest) throw new Error('This revision already belongs to a submitted prompt. Use a new draft revision for different content.')
         return
       }
-      if (state.items.filter(item => item.threadId === input.threadId).length >= 100) throw new Error('This thread already has 100 follow-ups. Remove or send some first.')
+      if (!pastLimit && state.items.filter(item => item.threadId === input.threadId).length >= 100) throw new Error('This thread already has 100 follow-ups. Remove or send some first.')
       const now = new Date().toISOString()
       // The user's follow-ups go before a wake-up that waits, which goes when the queue would send the next one (decision 8).
       const wakeUp = state.items.findIndex(item => waitingWakeUp(item, input.threadId) && !leadsQueue(item, input.threadId))
       state.items.splice(wakeUp === -1 ? state.items.length : wakeUp, 0, queuedSchema.parse({ ...input, id: randomUUID(), status: 'queued', createdAt: now, updatedAt: now }))
-      const receipts = [...state.receipts, { threadId: input.threadId, draftId: input.draftId, digest }]
-      const ordinary = new Set(receipts.filter(receipt => this.active(receipt.threadId)).slice(-MAX_DELIVERED_DRAFTS))
-      state.receipts = receipts.filter(receipt => !this.active(receipt.threadId) || ordinary.has(receipt))
+      this.keepReceipts(state, [{ threadId: input.threadId, draftId: input.draftId, digest }])
     })
   }
   async privacyChanged(): Promise<void> { await this.change(() => undefined); await this.cleanPrivateCopies() }
@@ -252,11 +281,12 @@ export class FollowupStore {
       if (hidden && state.items.some(item => item.threadId === threadId && isWatcherOnlyWakeUp(item))) throw new Error('Watcher already has news on its way.')
       // News `apart` picks out may not go yet, so it never shares a wake-up with news that may: neither holds the other.
       const side = apart?.(news) ?? false
-      // A delegation's news waits in a hidden wake-up of its own, one a thread, and folds into nothing else, nor anything
-      // else into it (ADR-0081, October 19, 2026): only the thread's own turn holds it, so it shares no other wake-up's wait.
+      // A delegation's news or peer coordination's news waits in a hidden wake-up of its own, one a thread, and folds into nothing else.
       const delegation = isDelegationNews(news)
+      const coordination = isCoordinationNews(news)
       const waiting = hidden ? undefined : state.items.find(item => waitingWakeUp(item, threadId) && !isWatcherOnlyWakeUp(item)
-        && isDelegationOnlyWakeUp(item) === delegation && (!apart || (item.news ?? []).every(held => apart(held) === side)))
+        && isDelegationOnlyWakeUp(item) === delegation && isCoordinationOnlyWakeUp(item) === coordination
+        && (!apart || (item.news ?? []).every(held => apart(held) === side)))
       if (waiting) {
         const folded = foldWakeUpNews(waiting.news ?? [], wakeUpNewsSchema.parse(news))
         // Checked before it is saved: a queue file its own schema refuses would be set aside whole on the next start.
@@ -331,7 +361,7 @@ export class FollowupStore {
   requeueDelegationNews(id: string): Promise<void> {
     return this.change(state => {
       const item = state.items.find(candidate => candidate.id === id)
-      if (!item || !isDelegationOnlyWakeUp(item) || item.status === 'queued' || item.status === 'dispatching') return false
+      if (!item || !isDelegationOnlyWakeUp(item) && !isCoordinationOnlyWakeUp(item) || item.status === 'queued' || item.status === 'dispatching') return false
       item.status = 'queued'; item.updatedAt = new Date().toISOString()
       delete item.error; delete item.commandId; delete item.messageId
     })
@@ -406,11 +436,51 @@ export class FollowupStore {
       state.items = kept
     })
   }
-  /** Pauses the thread's queued follow-ups. A hidden wake-up never pauses: no one could resume it. */
-  pause(threadId: string, error: string, by?: 'watcher'): Promise<void> {
+  /**
+   * Moves the user's own follow-ups that have not gone from one thread's queue to the end of another's, paused, with
+   * `error` saying why: what a new Watcher takes from the one it replaced (#1735). One whose send was not confirmed says
+   * so with `unconfirmed`, since it may have arrived. Sotto's wake-ups, Watcher's sends and one already sending stay where
+   * they are. Says which drafts moved, when each was queued and whether it may have arrived. All move, even past the
+   * hundred a thread's queue takes from the user.
+   */
+  async moveUserPrompts(from: string, to: string, error: string, unconfirmed: string): Promise<MovedPrompt[]> {
+    let moved: MovedPrompt[] = []
+    await this.change(state => {
+      // All of them move, past the hundred a user may queue: none may stay with a Watcher that is gone.
+      const items = state.items.filter(item => item.threadId === from && !item.wakeUp && !item.watcherOperationId && item.status !== 'dispatching')
+      if (!items.length) return false
+      const now = new Date().toISOString()
+      const doubts = new Set<string>()
+      for (const item of items) {
+        // One that may have arrived says so wherever it moves, a second replacement included.
+        const sent = item.status === 'uncertain' || item.error === unconfirmed
+        if (sent) doubts.add(item.draftId)
+        Object.assign(item, { threadId: to, status: 'paused', error: sent ? unconfirmed : error, updatedAt: now })
+        delete item.pausedBy; delete item.commandId; delete item.resumeAfterTurnId
+      }
+      // Each is a revision the new thread now holds, kept as `enqueue` keeps receipts, so the file stays within its limit.
+      this.keepReceipts(state, items.map(item => ({ threadId: to, draftId: item.draftId, digest: followupDigest(item) })))
+      // Moved to the end of the new queue, in the order they had.
+      state.items = [...state.items.filter(item => !items.includes(item)), ...items]
+      moved = items.map(item => ({ draftId: item.draftId, createdAt: item.createdAt, unconfirmed: doubts.has(item.draftId) }))
+    })
+    return moved
+  }
+  /** Adds receipts and keeps the newest of the threads still open, as many as the saved file holds (`MAX_DELIVERED_DRAFTS`). */
+  private keepReceipts(state: State, added: State['receipts']): void {
+    const receipts = [...state.receipts, ...added]
+    const ordinary = new Set(receipts.filter(receipt => this.active(receipt.threadId)).slice(-MAX_DELIVERED_DRAFTS))
+    state.receipts = receipts.filter(receipt => !this.active(receipt.threadId) || ordinary.has(receipt))
+  }
+  /**
+   * Pauses the thread's queued follow-ups. A hidden wake-up never pauses: no one could resume it. Nor does Watcher's own
+   * send queued to follow `after`, the turn the queue pauses for, as one after Watcher's own stop (SBB-2950-L1).
+   */
+  pause(threadId: string, error: string, by?: 'watcher', after?: string): Promise<void> {
     return this.change(state => {
       // A Watcher stop's pause holds the user's queue and Sotto's news; Watcher's own sends are fenced by the stop itself.
-      for (const item of state.items) if (item.threadId === threadId && item.status === 'queued' && !isHiddenWakeUp(item) && !(by && item.watcherOperationId)) {
+      for (const item of state.items) if (item.threadId === threadId && item.status === 'queued' && !isHiddenWakeUp(item) && !(by && item.watcherOperationId)
+        && !(after !== undefined && item.watcherOperationId && item.resumeAfterTurnId === after)) {
         Object.assign(item, { status: 'paused', error, ...by ? { pausedBy: by } : {} })
       }
     })
@@ -484,6 +554,22 @@ export class FollowupStore {
       Object.assign(item, { news: kept, text: word(kept), status: 'failed', error, updatedAt: new Date().toISOString() })
       const last = state.items.findLastIndex(candidate => candidate.threadId === item.threadId)
       state.items.splice(last + 1, 0, item)
+    })
+  }
+  /**
+   * A message whose steer its turn ended without taking (#1408) goes back to the head of its thread's queue, behind only a
+   * leading resume note, ready to go as the next message. Only while it still holds `commandId`, the steer that was not
+   * taken: its next claim gives it a new command, so a second word of the same steer moves nothing and nothing is sent twice.
+   */
+  requeueAtHead(id: string, commandId: string): Promise<void> {
+    return this.change(state => {
+      const item = state.items.find(item => item.id === id)
+      if (!item || item.commandId !== commandId || item.status !== 'dispatching' && item.status !== 'uncertain') return false
+      state.items = state.items.filter(candidate => candidate !== item)
+      const head = state.items.findIndex(candidate => candidate.threadId === item.threadId && !leadsQueue(candidate, item.threadId))
+      Object.assign(item, { status: 'queued', updatedAt: new Date().toISOString() })
+      delete item.error
+      state.items.splice(head === -1 ? state.items.length : head, 0, item)
     })
   }
   settle(id: string, status: 'accepted' | 'uncertain' | 'failed', error?: string): Promise<void> {

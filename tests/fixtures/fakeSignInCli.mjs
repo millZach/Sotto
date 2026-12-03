@@ -13,6 +13,7 @@
 import { existsSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
+import { URL } from 'node:url'
 
 const [provider, ...args] = process.argv.slice(2)
 const directory = process.env.FAKE_SIGN_IN_DIR
@@ -45,6 +46,19 @@ if (provider === 'claude') {
     if (code === 'good-code' && state === 'fixture-state') { signedIn(); process.stdout.write('Login successful.\n'); process.exit(0) }
     process.stderr.write('Login failed: Invalid authorization code\n'); process.exit(1)
   })
+} else if (provider === 'antigravity') {
+  // As `agy acp --login` 1.5.12 printed it into a pipe on forge, November 20, 2026 (ADR-0212). It takes the code or the
+  // whole address of the antigravity.google page Google lands on, and exits 0 once signed in.
+  say('Open this link in a browser to log in with Google:\n\n')
+  say(`  ${page ?? 'https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=fixture&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&state=fixture-state'}\n\n`)
+  say('Then paste the authorization code, or the full URL of the page you land on, and press Enter:\n')
+  const lines = createInterface({ input: process.stdin })
+  lines.on('line', line => {
+    const text = line.trim()
+    const code = text.startsWith('https://antigravity.google/') ? new URL(text).searchParams.get('code') : text
+    if (code === 'good-code') { signedIn(); process.stdout.write('Logged in.\n'); process.exit(0) }
+    process.stderr.write('login failed: invalid authorization code\n'); process.exit(1)
+  })
 } else if (provider === 'cursor') {
   // As Cursor 2026.10.22-27dcf5f prints it into a pipe with NO_OPEN_BROWSER set.
   say('\nCursor Agent\n\nPress any key to sign in...\n')
@@ -54,8 +68,12 @@ if (provider === 'claude') {
     if (existsSync(file('denied'))) { process.stderr.write('Login failed\n'); process.exit(1) }
   }, 50)
 } else {
-  const code = provider === 'codex' ? 'WDJB-MJHTQ' : 'K7PX-2QRM'
-  if (provider === 'codex') {
+  const code = provider === 'codex' || provider === 'hermes' ? 'WDJB-MJHTQ' : 'K7PX-2QRM'
+  if (provider === 'hermes') {
+    say('To continue, follow these steps:\n\n  1. Open this URL in your browser:\n')
+    say(`     ${blue(page ?? 'https://auth.openai.com/codex/device')}\n\n  2. Enter this code:\n`)
+    say(`     ${blue(code)}\n\nWaiting for sign-in... (press Ctrl+C to cancel)\n`)
+  } else if (provider === 'codex') {
     say(`\nWelcome to Codex [v${grey('0.158.0')}]\n${grey("OpenAI's command-line coding agent")}\n\n`)
     say('Follow these steps to sign in with ChatGPT using device code authorization:\n\n')
     say(`1. Open this link in your browser and sign in to your account\n   ${blue(page ?? 'https://auth.openai.com/codex/device')}\n\n`)

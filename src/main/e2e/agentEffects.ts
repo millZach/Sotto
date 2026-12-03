@@ -7,11 +7,16 @@ import { resolveModel } from '../../shared/modelCatalog'
 import type { AgentHost, AgentHostCommand, AgentHostResult, AgentSkillScope, ThreadForkRequest } from '../agents/host'
 import type { AgentSkillCatalog } from '../../shared/agentSkills'
 import type { AgentReasoner } from '../agents/reasoning'
+import type { BrowserAgentTools } from '../agents/browserAgentServer'
 import { withUltracode } from '../../shared/ultracode'
 
 /** External provider effects only. The real controller, persistence, IPC and both renderers remain in the test. */
 export class E2EAgentHost implements AgentHost {
+  /** Sotto's browser tools as the coordinator gave them, so a journey can make the agent's browser calls it would make. */
+  browserTools: BrowserAgentTools | undefined
+  useBrowserTools(tools: BrowserAgentTools): void { this.browserTools = tools }
   private readonly checkpointFixture: boolean
+  private readonly climbFixture: boolean
   private readonly listeners = new Set<(snapshot: AgentHostSnapshot) => void>()
   private readonly commands = new Set<string>()
   private uncertain = false
@@ -35,7 +40,20 @@ export class E2EAgentHost implements AgentHost {
   }
   constructor(scenario: E2EScenario = 'success') {
     this.checkpointFixture = scenario === 'phase3-workspace' || scenario === 'queued-steering'
+    this.climbFixture = scenario === 'council-climb'
     if (scenario === 'queued-steering') this.state.capabilities.steer = true
+    if (scenario === 'composer-speed' || this.climbFixture) {
+      this.state.models = this.state.models.map(model => ({ ...model, providerId: 'claude',
+        ...(scenario === 'composer-speed' ? { speeds: [{ id: 'fast', name: 'Fast', description: 'Faster output at a higher price.' }] } : {}) }))
+      for (const thread of this.state.threads) thread.providerId = 'claude'
+    }
+    if (scenario === 'composer-speed') this.state.models.push({ ...this.state.models[0]!, id: 'codex:astra', providerId: 'codex',
+      provider: 'Codex', name: 'GPT-6.2-Astra', speeds: [{ id: 'fast', name: 'Fast' }, { id: 'ultrafast', name: 'Ultra fast' }] })
+    if (scenario === 'grok-fixed-effort') {
+      this.state.capabilities.configureThreadModel = false
+      this.state.models = this.state.models.map(model => ({ ...model, providerId: 'grok', provider: 'Grok Build', reasoningEfforts: ['low', 'medium', 'high', 'xhigh'], defaultReasoningEffort: 'high' }))
+      for (const thread of this.state.threads) Object.assign(thread, { providerId: 'grok', reasoningEffort: 'high', nativeSessionStarted: true })
+    }
     if (scenario === 'ultracode') this.state.models = this.state.models.map(model => ({ ...model, providerId: 'claude', reasoningEfforts: withUltracode(model.reasoningEfforts ?? []) }))
     if (scenario === 'design-threads' || scenario === 'design-threads-empty' || scenario === 'phase3-workspace') {
       const fixture = designThreadsFixture()
@@ -139,8 +157,9 @@ export class E2EAgentHost implements AgentHost {
     if (command.type === 'create-project') this.state.projects.push({ id: command.projectId, title: command.title, path: command.path })
     else if (command.type === 'create-thread') {
       const providerId = resolveModel(this.state.models, command.modelId)?.providerId
+      const speed = command.speed !== undefined ? command.speed : command.fastMode ? 'fast' : null
       this.state.threads.push({ id: command.threadId, title: command.title, projectId: command.projectId, modelId: command.modelId,
-        ...(providerId ? { providerId } : {}),
+        ...(providerId ? { providerId } : {}), ...(speed ? { speed } : {}), ...(speed === 'fast' ? { fastMode: true } : {}),
         runtimeMode: command.runtimeMode ?? 'approval-required', reasoningEffort: command.reasoningEffort ?? 'low', status: 'idle', messages: [], requests: [] })
     }
     else {
@@ -151,14 +170,19 @@ export class E2EAgentHost implements AgentHost {
         if (command.reasoningEffort !== undefined) thread.reasoningEffort = command.reasoningEffort
         if (command.runtimeMode !== undefined) thread.runtimeMode = command.runtimeMode
         if (command.providerMode !== undefined) thread.providerMode = command.providerMode
+        if (command.speed !== undefined) { if (command.speed === null) delete thread.speed; else thread.speed = command.speed }
       } else if (command.type === 'send' || command.type === 'steer') {
         if (command.expectedLastUserMessageId !== undefined && command.expectedLastUserMessageId !== (thread.messages.findLast(m => m.role === 'user')?.id ?? null)) return { accepted: false }
         thread.settledAt = null; thread.settledOverride = null; thread.updatedAt = new Date().toISOString()
-        if (this.checkpointFixture && command.type === 'send') thread.lastTurn = { id: randomUUID(), status: 'running' }
+        if (this.climbFixture && command.type === 'send') thread.lastTurn = { id: command.messageId, messageId: command.messageId, status: 'running' }
+        else if (this.checkpointFixture && command.type === 'send') thread.lastTurn = { id: randomUUID(), status: 'running' }
         thread.messages.push({ id: command.messageId, role: 'user', text: command.text, createdAt: new Date().toISOString(), commandId: command.commandId,
           ...(command.attachments?.length ? { attachments: attachmentReferences(command.attachments) } : {}) }); thread.status = 'running'
       } else if (command.type === 'answer') { thread.requests = thread.requests.filter(r => r.id !== command.requestId); thread.status = 'running' }
-      else thread.status = 'idle'
+      else {
+        thread.status = 'idle'
+        if (this.climbFixture && command.type === 'interrupt' && thread.lastTurn) thread.lastTurn.status = 'interrupted'
+      }
     }
     if (this.uncertain && command.type === 'send') { this.uncertain = false; return { accepted: false, uncertain: true } }
     this.emit()
@@ -216,10 +240,11 @@ export class E2EAgentHost implements AgentHost {
       if (request.kind !== event.type) throw new Error('E2E_REQUEST_KIND_MISMATCH')
       thread.requests.push(structuredClone(request))
     }
-    else thread.messages.push({ id: randomUUID(), role: event.type === 'manual' ? 'user' : 'assistant', text: event.text, createdAt: new Date().toISOString() })
+    else thread.messages.push({ id: randomUUID(), role: event.type === 'manual' ? 'user' : 'assistant', text: event.text, createdAt: new Date().toISOString(),
+      ...(this.climbFixture && event.type !== 'manual' && thread.lastTurn?.messageId ? { turnMessageId: thread.lastTurn.messageId } : {}) })
     if (event.activities) thread.activities = structuredClone(event.activities)
     thread.status = event.status ?? (event.type === 'manual' ? 'running' : event.type === 'failure' ? 'error' : 'idle')
-    if (this.checkpointFixture && thread.lastTurn && thread.status !== 'running') thread.lastTurn.status = event.type === 'failure' ? 'failed' : 'completed'
+    if ((this.checkpointFixture || this.climbFixture) && thread.lastTurn && thread.status !== 'running') thread.lastTurn.status = event.type === 'failure' ? 'failed' : 'completed'
     this.emit()
   }
 }

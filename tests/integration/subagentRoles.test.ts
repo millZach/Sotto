@@ -24,7 +24,7 @@ afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) awai
 const flag = (args: string[], name: string) => args[args.indexOf(name) + 1]
 const NAMES: Record<WorkerKind, string> = { building: 'Building', ui: 'UI', 'code-review': 'Code review', research: 'Research', 'computer-use': 'Computer use' }
 function role(kind: WorkerKind, provider: ProviderId, model: string, reasoningEffort: string | null, runtimeMode: AgentRuntimeMode | undefined): SubagentRole {
-  return { kind, name: NAMES[kind], what: 'Synthetic work.', provider, model, modelName: `Synthetic ${model}`, reasoningEffort, runtimeMode }
+  return { kind, name: NAMES[kind], what: 'Synthetic work.', provider, model, modelName: `Synthetic ${model}`, reasoningEffort, speed: null, runtimeMode }
 }
 /** `sotto_delegate` as main offers it to a thread that may delegate: a second-level delegated thread is offered none. */
 function delegateTool(offered = true): ScopedThreadTools {
@@ -65,9 +65,9 @@ describe('Claude Code threads', () => {
     expect(initialize!.agents!.sotto_research).not.toHaveProperty('effort')
     const prompt = flag((((await launches())[0]!.params!.frame) as { args: string[] }).args, '--append-system-prompt')!
     expect(prompt.startsWith(`${questionInstructions('AskUserQuestion', false)}\n\n`)).toBe(true)
-    expect(prompt).toContain('- Building (synthetic work): use the Agent tool with subagent_type "sotto_building" (Synthetic fixture-model at high effort).')
-    expect(prompt).toContain('- Research (synthetic work): use the Agent tool with subagent_type "sotto_research" (Synthetic fixture-second-model).')
-    expect(prompt).toContain('- Code review (synthetic work): Synthetic gpt-synthetic at xhigh effort on Codex, another provider: call delegate with work "code-review".')
+    expect(prompt).toContain('- Building (synthetic work): use the Agent tool with subagent_type "sotto_building" (Synthetic fixture-model at high effort, Standard speed).')
+    expect(prompt).toContain('- Research (synthetic work): use the Agent tool with subagent_type "sotto_research" (Synthetic fixture-second-model, Standard speed).')
+    expect(prompt).toContain('- Code review (synthetic work): Synthetic gpt-synthetic at xhigh effort, Standard speed on Codex, another provider: call delegate with work "code-review".')
   })
 
   it('starts the CLI again when the thread narrows below what its agents were given', async () => {
@@ -85,7 +85,7 @@ describe('Claude Code threads', () => {
   it('tells a thread that cannot delegate to do another provider\'s work itself', async () => {
     const { launches } = await claude(TABLE, false)
     const prompt = flag((((await launches())[0]!.params!.frame) as { args: string[] }).args, '--append-system-prompt')!
-    expect(prompt).toContain('- Code review (synthetic work): Synthetic gpt-synthetic at xhigh effort on Codex, which this thread cannot start: do that work yourself.')
+    expect(prompt).toContain('- Code review (synthetic work): Synthetic gpt-synthetic at xhigh effort, Standard speed on Codex, which this thread cannot start: do that work yourself.')
     expect(prompt).not.toContain('call delegate')
   })
 
@@ -94,6 +94,73 @@ describe('Claude Code threads', () => {
     expect((await initializes()).length).toBeGreaterThan(0)
     for (const request of await initializes()) expect(request).not.toHaveProperty('agents')
     expect(flag((((await launches())[0]!.params!.frame) as { args: string[] }).args, '--append-system-prompt')).toBe(questionInstructions('AskUserQuestion', false))
+  })
+})
+
+describe('A Dynamic thread\'s overseer on Claude Code (ADR-0191)', () => {
+  it('gets the overseer\'s instructions in place of the role table and agents when it starts, and a note with its next message after a change', async () => {
+    const f = await claudeFixture(undefined, 10_000); cleanups.push(f.cleanup)
+    await writeFile(join(f.root, 'models.json'), JSON.stringify([{ value: 'fixture-model', displayName: 'fixture-model', supportsEffort: true, supportedEffortLevels: ['low', 'high'] }]))
+    let told: string | undefined = 'Synthetic overseer words'
+    const source = new WorkerRoles(() => [role('building', 'claude', 'fixture-model', 'high', 'full-access')])
+    f.adapter.useWorkerRoles({ table: () => source.table(), onChange: listener => source.onChange(listener), overseer: () => told, overseerNote: () => undefined })
+    f.adapter.useThreadTools([delegateTool()])
+    await f.host.connect()
+    await f.host.execute({ type: 'create-project', commandId: randomUUID(), projectId: f.projectId, title: 'Synthetic', path: f.root })
+    const id = randomUUID()
+    await f.host.execute({ type: 'create-thread', commandId: randomUUID(), threadId: id, projectId: f.projectId, title: 'Synthetic', modelId: f.modelId, runtimeMode: 'auto' })
+    await f.host.execute({ type: 'send', commandId: randomUUID(), threadId: id, messageId: randomUUID(), text: 'Synthetic first turn' })
+    await f.driver.completeTurn(id, 'Synthetic complete')
+    await expect.poll(async () => (await f.host.snapshot()).threads.find(thread => thread.id === id)?.status).toBe('idle')
+    const launchArgs = async () => (await f.driver.requests()).filter(record => ['launch', 'resume'].includes(record.method ?? '')).map(record => (record.params!.frame as { args: string[] }).args).filter(args => args.includes('--append-system-prompt'))
+    const prompt = (args: string[]) => args[args.indexOf('--append-system-prompt') + 1]!
+    expect(prompt((await launchArgs()).at(-1)!)).toContain('Synthetic overseer words')
+    expect(prompt((await launchArgs()).at(-1)!)).not.toContain('sotto_building')
+    const initializes = (await f.driver.requests()).filter(record => record.method === 'initialize').map(record => (record.params!.frame as { request: { agents?: unknown } }).request)
+    expect(initializes.filter(request => request.agents)).toEqual([])
+    // A session keeps what it was created with, so a change goes by a note: the idle CLI goes, and the next one has the hook.
+    const note = 'Synthetic overseer note'
+    told = undefined
+    await f.adapter.threadInstructionsChanged(id)
+    await f.host.execute({ type: 'send', commandId: randomUUID(), threadId: id, messageId: randomUUID(), text: 'Synthetic second turn', overseerNote: note })
+    await expect.poll(async () => (await f.driver.requests()).filter(record => record.method === 'hook-context').map(record => (record.params!.frame as { additionalContext: string | null }).additionalContext).filter(context => context !== null), { timeout: 10_000 }).toEqual(['Synthetic overseer note'])
+    // Its role agents are back, and the message went as typed.
+    const after = (await f.driver.requests()).filter(record => record.method === 'initialize').map(record => (record.params!.frame as { request: { agents?: Record<string, unknown> } }).request).at(-1)!
+    expect(after.agents).toHaveProperty('sotto_building')
+    const written = (await f.driver.requests()).filter(record => record.method === 'user-message' || record.method === 'prompt').map(record => JSON.stringify(record.params))
+    expect(written.join()).not.toContain('Synthetic overseer note')
+  })
+})
+
+describe('A Dynamic thread\'s overseer on Codex (ADR-0191)', () => {
+  it('gets the overseer\'s instructions in place of the role table and role files when it starts, and a note with its next turn after a change', async () => {
+    const f = await codexFixture(undefined, false, 10_000, { logEvent: vi.fn() }); cleanups.push(f.cleanup)
+    await f.script({ version: 'codex/0.162.1', developerInstructions: 'Synthetic project developer instructions',
+      models: [{ id: 'fixture-model', model: 'fixture-model', displayName: 'fixture-model', isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }] })
+    let told: string | undefined = 'Synthetic overseer words'
+    const source = new WorkerRoles(() => [role('research', 'codex', 'fixture-model', 'high', 'approval-required')])
+    f.adapter.useWorkerRoles({ table: () => source.table(), onChange: listener => source.onChange(listener), overseer: () => told })
+    f.adapter.useThreadTools([delegateTool()])
+    await f.host.connect()
+    await f.host.execute({ type: 'create-project', commandId: randomUUID(), projectId: f.projectId, title: 'Synthetic', path: f.root })
+    const id = randomUUID()
+    await f.host.execute({ type: 'create-thread', commandId: randomUUID(), threadId: id, projectId: f.projectId, title: 'Synthetic', modelId: f.modelId, runtimeMode: 'auto' })
+    const loads = async () => (await f.driver.requests()).filter(record => ['thread/start', 'thread/resume'].includes(record.method ?? ''))
+    const [start] = await loads()
+    expect((start!.params as { developerInstructions: string }).developerInstructions).toContain('Synthetic overseer words')
+    expect((start!.params as { developerInstructions: string }).developerInstructions).toContain('Synthetic project developer instructions')
+    expect((start!.params!.config as { agents?: unknown }).agents).toBeUndefined()
+    // Later, the note goes with the turn as its context, never in the message; and its role files are back on the load.
+    told = undefined
+    await f.adapter.threadInstructionsChanged(id)
+    await f.host.execute({ type: 'send', commandId: randomUUID(), threadId: id, messageId: randomUUID(), text: 'Synthetic turn', overseerNote: 'Synthetic overseer note' })
+    await expect.poll(async () => (await loads()).length, { timeout: 10_000 }).toBeGreaterThan(1)
+    const resumed = (await loads()).at(-1)!
+    expect(resumed.method).toBe('thread/resume')
+    expect((resumed.params!.config as { agents?: Record<string, unknown> }).agents).toHaveProperty('sotto_research')
+    const turn = (await f.driver.requests()).filter(record => record.method === 'turn/start').at(-1)!
+    expect(turn.params!.additionalContext).toEqual({ sotto_overseer_note: { value: 'Synthetic overseer note', kind: 'application' } })
+    expect(JSON.stringify(turn.params!.input)).not.toContain('Synthetic overseer note')
   })
 })
 
@@ -129,11 +196,11 @@ describe('Codex threads', () => {
     expect(computerUse).not.toContain('Synthetic first')
     const instructions = start!.params!.developerInstructions as string
     expect(instructions.startsWith('Synthetic project developer instructions')).toBe(true)
-    expect(instructions).toContain('- Computer use (synthetic work): call spawn_agent with agent_type "sotto_computer_use" (Synthetic fixture-model at high effort).')
-    expect(instructions).toContain('- Code review (synthetic work): call spawn_agent with agent_type "sotto_code_review" (Synthetic fixture-second-model at low effort).')
-    expect(instructions).toContain('- Building (synthetic work): Synthetic opus at xhigh effort on Claude Code, another provider: call delegate with work "building".')
-    // A model Codex does not list as ready gets no role file; the thread is told the model to ask for instead.
-    expect(instructions).toContain('- Research (synthetic work): call spawn_agent with model "retired-model" and reasoning_effort "low".')
+    expect(instructions).toContain('- Computer use (synthetic work): call spawn_agent with agent_type "sotto_computer_use" (Synthetic fixture-model at high effort, Standard speed).')
+    expect(instructions).toContain('- Code review (synthetic work): call spawn_agent with agent_type "sotto_code_review" (Synthetic fixture-second-model at low effort, Standard speed).')
+    expect(instructions).toContain('- Building (synthetic work): Synthetic opus at xhigh effort, Standard speed on Claude Code, another provider: call delegate with work "building".')
+    // A model Codex does not list as ready gets no role file; delegation applies the role's speed independently.
+    expect(instructions).toContain('- Research (synthetic work): Synthetic retired-model at low effort, Standard speed: call delegate with work "research" so it starts at the role\'s speed.')
     expect(log).not.toHaveBeenCalled()
   })
 
@@ -273,11 +340,11 @@ describe('Codex threads', () => {
     await expect.poll(() => f.sessions.stopped(id)).toBe(true)
   })
 
-  it('tells a thread on a Codex too old for roles to name the model and effort instead', async () => {
+  it('tells a thread on a Codex too old for roles to delegate so the role\'s speed is applied', async () => {
     const { loads, agents } = await codex(TABLE, 'auto', { version: 'codex/0.161.0' })
     const [start] = await loads('thread/start')
     expect(agents(start!)).toBeUndefined()
-    expect(start!.params!.developerInstructions).toContain('- Computer use (synthetic work): call spawn_agent with model "fixture-model" and reasoning_effort "high".')
+    expect(start!.params!.developerInstructions).toContain('- Computer use (synthetic work): Synthetic fixture-model at high effort, Standard speed: call delegate with work "computer-use" so it starts at the role\'s speed.')
     expect(start!.params!.developerInstructions).not.toContain('agent_type')
   })
 
@@ -310,8 +377,8 @@ describe('Grok Build threads', () => {
     const start = (await f.driver.requests()).find(record => record.method === 'session/new' && (record.params!._meta as { rules?: string } | undefined)?.rules)!
     const rules = (start.params!._meta as { rules: string }).rules
     expect(rules.startsWith(`${questionInstructions('ask_user_question', false)}\n\n`)).toBe(true)
-    expect(rules).toContain('- Research (synthetic work): start your sub-agent on fixture-model at high effort when you can choose its model.')
-    expect(rules).toContain('- Building (synthetic work): Synthetic opus at xhigh effort on Claude Code, another provider: call delegate with work "building".')
+    expect(rules).toContain('- Research (synthetic work): Synthetic fixture-model at high effort, Standard speed: call delegate with work "research" so it starts at the role\'s speed.')
+    expect(rules).toContain('- Building (synthetic work): Synthetic opus at xhigh effort, Standard speed on Claude Code, another provider: call delegate with work "building".')
     expect(rules).not.toContain('agent_type')
   })
 })

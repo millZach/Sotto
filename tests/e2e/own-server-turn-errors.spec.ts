@@ -76,7 +76,7 @@ test('says what your own model server is doing to a turn, and offers Stop, Try a
     page.on('pageerror', error => pageErrors.push(error.message))
     // The window's clock runs on, but can be moved: the still-waiting line comes 30 seconds into a silent turn.
     await page.clock.install()
-    await page.evaluate(() => window.sotto!.updateSettings({ onboardingComplete: true, appearance: 'dark', reducedMotion: 'system' }))
+    await page.evaluate(() => window.sotto!.updateSettings({ onboardingComplete: true, threadListGrouping: 'project', appearance: 'dark', reducedMotion: 'system' }))
     await page.reload()
     await page.evaluate(async () => { await window.sotto!.agents!.command({ type: 'connect', provider: 'opencode' }) })
     await resizeWindow(app, 1280, 800)
@@ -102,7 +102,7 @@ test('says what your own model server is doing to a turn, and offers Stop, Try a
     const live = transcript.getByTestId('thread-activity-live')
     const stop = transcript.getByRole('button', { name: 'Stop agent', exact: true })
     const tryAgain = transcript.getByRole('button', { name: 'Try again, sending your last message to Sparks again', exact: true })
-    const openSettings = transcript.getByRole('button', { name: 'Open Settings at Your own model servers', exact: true })
+    const openSettings = transcript.getByRole('button', { name: 'Open Settings at APIs and your own model servers', exact: true })
 
     const send = async (text: string): Promise<void> => {
       await fillPrompt(prompt, text)
@@ -149,11 +149,13 @@ test('says what your own model server is doing to a turn, and offers Stop, Try a
     await page.clock.fastForward(31_000)
     await expect(live.getByRole('status')).toHaveText('Still waiting for Sparks to start answering.')
     await expect(live).toContainText('A long prompt can take a few minutes. The turn stops waiting at 5 minutes.')
+    // The server mark stands where the pulse would, a cell walking round while the server reads the prompt (ADR-0124, November 1).
+    await expect(live.locator('.server-mark')).toHaveAttribute('data-state', 'reading')
     await capture('waiting', live, { words: '[role="status"]', clock: '.thread-activity__clock', stop: '.thread-activity-live__stop', note: '.thread-activity-live__note' })
-    // The same, with reduced motion: the dot holds still.
+    // The same, with reduced motion: the mark holds still.
     await page.evaluate(() => window.sotto!.updateSettings({ reducedMotion: 'on' }))
     await expect(page.locator('html')).toHaveAttribute('data-reduced-motion', 'on')
-    expect(await live.locator('.thread-activity__pulse').evaluate(node => getComputedStyle(node).animationName)).toBe('none')
+    expect(await live.locator('.server-mark__cells > i').first().evaluate(node => getComputedStyle(node).animationName)).toBe('none')
     await page.screenshot({ path: join(evidence, 'waiting-1280-dark-reduced-motion.png') })
     await page.evaluate(() => window.sotto!.updateSettings({ reducedMotion: 'system' }))
 
@@ -170,13 +172,14 @@ test('says what your own model server is doing to a turn, and offers Stop, Try a
     // The window's clock back to the real time, so the next turns start where main says they do.
     await page.clock.setSystemTime(Date.now())
 
-    // 2. OpenCode tries the server again: the line counts the tries, in the attention colour, with Stop.
+    // 2. OpenCode tries the server again: the line counts the tries, its server mark hollow, with Stop.
     await send('Now the section on checking a server again.')
     await expect.poll(async () => (await thread()).status).toBe('running')
     await action('retry', { attempt: 2 })
     await expect(live.getByRole('status')).toHaveText('Sparks isn’t answering. Trying again (1 of 10).')
     await action('retry', { attempt: 4 })
     await expect(live.getByRole('status')).toHaveText('Sparks isn’t answering. Trying again (3 of 10).')
+    await expect(live.locator('.server-mark')).toHaveAttribute('data-state', 'not-answering')
     await expect(stop).toBeEnabled()
     await capture('retrying', live, { words: '[role="status"]', stop: '.thread-activity-live__stop' })
 
@@ -204,7 +207,7 @@ test('says what your own model server is doing to a turn, and offers Stop, Try a
     await send('Add the key section too.')
     await action('fail', { error: 'provider.auth', status: 401, message: 'Invalid API key.' })
     await expect(failure).toHaveAttribute('data-failure', 'key-refused')
-    await expect(failure).toContainText('Sparks turned down its key. Nothing in the thread was lost. In Settings › Providers › Your own model servers, remove Sparks and add it again with the right key, then try again.')
+    await expect(failure).toContainText('Sparks turned down its key. Nothing in the thread was lost. In Settings › Providers › APIs and your own model servers, replace the key for Sparks, then try again.')
     await expect(failure).not.toContainText('Invalid API key.')
     await capture('fail-key-refused', failure.locator('xpath=..'), { ...reason, 'Open Settings': 'button:first-child' })
     await openSettings.focus()
@@ -218,7 +221,7 @@ test('says what your own model server is doing to a turn, and offers Stop, Try a
     await page.keyboard.press('Shift+Tab')
     await expect(openSettings).toBeFocused()
     await page.keyboard.press('Enter')
-    const group = page.getByRole('region', { name: 'Your own model servers', exact: true })
+    const group = page.getByRole('region', { name: 'APIs and your own model servers', exact: true })
     await expect(page.getByRole('tab', { name: 'Providers', exact: true })).toHaveAttribute('aria-selected', 'true')
     await expect(group).toBeInViewport()
     expect(await group.evaluate(node => { const focused = document.activeElement; return focused !== null && (node.contains(focused) || focused.contains(node)) })).toBe(true)

@@ -4,13 +4,14 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import userEvent from '@testing-library/user-event'
 import { afterEach, expect, it, vi } from 'vitest'
 import { PhonesSettings } from '../../../src/renderer/src/features/settings/PhonesSettings'
+import type { HostsBridge } from '../../../src/shared/hosts'
 import type { PairedPhone, PhonesCommand, PhonesState } from '../../../src/shared/phones'
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks() })
 const DNS = 'laptop-russh2j5.tail5728ca.ts.net'
 const OFF: PhonesState = phonesState()
 const READY: PhonesState = { ...OFF, enabled: true, phase: 'on', tailscale: { status: 'ok', hostName: 'laptop-russh2j5', dnsName: DNS }, serve: { status: 'ok' }, servePort: 8443, address: `https://${DNS}:8443`, defaultName: 'laptop-russh2j5', computerName: 'laptop-russh2j5' }
-const PHONE: PairedPhone = { clientId: 'phone-1', name: 'Zach’s iPhone', pairedAt: '2026-09-26T10:00:00.000Z', connected: true, canAnswer: false }
+const PHONE: PairedPhone = { clientId: 'phone-1', name: 'Zach’s iPhone', pairedAt: '2026-09-26T10:00:00.000Z', connected: true, canAnswer: true }
 
 function fixture(initial: PhonesState, answer?: (command: PhonesCommand, state: PhonesState) => PhonesState) {
   const published = phonesBridgeFixture({ initial, ...(answer ? { answer } : {}) })
@@ -117,17 +118,15 @@ it('closes the code when a phone redeems it, and says the phone is paired', asyn
   expect(screen.getByRole('region', { name: 'Zach’s iPhone' })).toBeTruthy()
 })
 
-it('paired: a phone row with its date, whether it is connected, Can answer off at first, and Remove that asks first', async () => {
-  const { command } = show({ ...READY, phones: [PHONE] }, { answer: (input, state) => input.type === 'remove' ? { ...state, phones: [] } : input.type === 'set-can-answer' ? { ...state, phones: [{ ...PHONE, canAnswer: input.allowed }] } : state })
+it('paired: a phone row with its date, whether it is connected, that it can answer, and Remove that asks first', async () => {
+  const { command } = show({ ...READY, phones: [PHONE] }, { answer: (input, state) => input.type === 'remove' ? { ...state, phones: [] } : state })
   const row = await screen.findByRole('region', { name: 'Zach’s iPhone' })
   expect(within(row).getByText(/^Paired /u).textContent).toBe('Paired Sep 26 · Connected')
-  expect(within(row).getByText('Reads and replies. Can’t answer questions or permissions.')).toBeTruthy()
-  const answer = within(row).getByRole('switch', { name: 'Can answer: let Zach’s iPhone answer questions and permissions' })
-  expect(answer.getAttribute('aria-checked')).toBe('false')
+  expect(within(row).getByText('Reads and replies. Can answer questions and permissions.')).toBeTruthy()
+  // Pairing let it answer, so Remove is the row's one control (ADR-0033).
+  expect(within(row).queryByRole('switch')).toBeNull()
+  expect(within(row).getAllByRole('button').map(button => button.getAttribute('aria-label'))).toEqual(['Remove Zach’s iPhone'])
   const user = userEvent.setup()
-  await user.click(answer)
-  expect(command).toHaveBeenLastCalledWith({ type: 'set-can-answer', clientId: 'phone-1', allowed: true })
-  expect(await within(row).findByText('Reads and replies. Can answer questions and permissions.')).toBeTruthy()
   await user.click(within(row).getByRole('button', { name: 'Remove Zach’s iPhone' }))
   const dialog = screen.getByRole('dialog', { name: 'Remove Zach’s iPhone?' })
   expect(command).not.toHaveBeenCalledWith({ type: 'remove', clientId: 'phone-1' })
@@ -224,4 +223,93 @@ it('explains cleanup when the saved record could not be read', async () => {
 it('keeps pairing unavailable as soon as the setting turns off', async () => {
   show({ ...READY, enabled: false })
   expect(await screen.findByRole('button', { name: 'Show a pairing code' })).toBeDisabled()
+})
+
+it('opens the iPhone beta’s TestFlight page from the Phones card, and gives the address when the browser does not open (ADR-0200)', async () => {
+  const openExternalLink = vi.fn(async () => ({ ok: true as const }))
+  vi.stubGlobal('sotto', { openExternalLink })
+  const user = userEvent.setup()
+  const { bridge } = fixture(OFF)
+  const view = render(<PhonesSettings phoneAccess={false} phoneAccessName="" onUpdateSettings={vi.fn(async () => true)} onOpenHosts={vi.fn()} bridge={bridge} />)
+  await user.click(screen.getByRole('button', { name: 'Get the iPhone beta' }))
+  expect(openExternalLink).toHaveBeenCalledWith('https://testflight.apple.com/join/dJFTeyzp')
+  expect(await screen.findByText('Opened in your browser')).toBeInTheDocument()
+  view.unmount()
+  vi.stubGlobal('sotto', { openExternalLink: vi.fn(async () => ({ ok: false as const })) })
+  render(<PhonesSettings phoneAccess={false} phoneAccessName="" onUpdateSettings={vi.fn(async () => true)} onOpenHosts={vi.fn()} bridge={bridge} />)
+  await user.click(screen.getByRole('button', { name: 'Get the iPhone beta' }))
+  expect(await screen.findByText('Your browser did not open. On your iPhone, go to testflight.apple.com/join/dJFTeyzp instead.')).toBeInTheDocument()
+})
+
+const NEEDS_TAILSCALE = 'Phones reach this computer over Tailscale, which is not installed here, so this stayed off. Get Tailscale above, then turn it on.'
+
+it('Tailscale not installed, as the page already knows: Let phones connect stays off and says why (ADR-0200)', async () => {
+  const { bridge } = fixture(OFF)
+  const update = vi.fn(async () => true), user = userEvent.setup()
+  const hostsBridge = { tailscale: vi.fn(async () => ({ state: 'missing' as const })) } as unknown as HostsBridge
+  const { container } = render(<PhonesSettings phoneAccess={false} phoneAccessName="" onUpdateSettings={update} onOpenHosts={vi.fn()} bridge={bridge} hostsBridge={hostsBridge} />)
+  await waitFor(() => expect(hostsBridge.tailscale).toHaveBeenCalled())
+  const toggle = screen.getByRole('switch', { name: 'Let phones connect' })
+  await user.click(toggle)
+  expect(await within(container.querySelector('.phones-switch')!).findByRole('alert')).toHaveTextContent(NEEDS_TAILSCALE)
+  expect(toggle).toHaveAttribute('aria-checked', 'false')
+  expect(update).not.toHaveBeenCalled()
+})
+
+it('Tailscale not installed, found when phone access checks: the switch goes back off and says why (ADR-0200)', async () => {
+  const { bridge, push } = fixture(OFF)
+  const user = userEvent.setup()
+  const saved: boolean[] = []
+  function Page(): React.ReactNode {
+    const [on, setOn] = React.useState(false)
+    return <PhonesSettings phoneAccess={on} phoneAccessName="" onOpenHosts={vi.fn()} bridge={bridge}
+      onUpdateSettings={async patch => { if (patch.phoneAccess !== undefined) { saved.push(patch.phoneAccess); setOn(patch.phoneAccess) } return true }} />
+  }
+  const { container } = render(<Page />)
+  const toggle = screen.getByRole('switch', { name: 'Let phones connect' })
+  await user.click(toggle)
+  await waitFor(() => expect(toggle).toHaveAttribute('aria-checked', 'true'))
+  push({ enabled: true, phase: 'failed', tailscale: { status: 'failed', reason: 'missing' } })
+  await waitFor(() => expect(toggle).toHaveAttribute('aria-checked', 'false'))
+  expect(saved).toEqual([true, false])
+  expect(within(container.querySelector('.phones-switch')!).getByRole('alert')).toHaveTextContent(NEEDS_TAILSCALE)
+})
+
+it('asks Tailscale before saving when the page has not read it yet, so nothing is left on if the page closes (ADR-0200)', async () => {
+  const { bridge } = fixture(OFF)
+  const update = vi.fn(async () => true), user = userEvent.setup()
+  // The page's own read never answers; the press's read says Tailscale is not installed.
+  const tailscale = vi.fn<() => Promise<{ state: 'missing' }>>().mockImplementationOnce(() => new Promise(() => undefined)).mockResolvedValue({ state: 'missing' })
+  const { container } = render(<PhonesSettings phoneAccess={false} phoneAccessName="" onUpdateSettings={update} onOpenHosts={vi.fn()} bridge={bridge} hostsBridge={{ tailscale } as unknown as HostsBridge} />)
+  await user.click(screen.getByRole('switch', { name: 'Let phones connect' }))
+  expect(await within(container.querySelector('.phones-switch')!).findByRole('alert')).toHaveTextContent(NEEDS_TAILSCALE)
+  expect(update).not.toHaveBeenCalled()
+})
+
+it('does not say the switch stayed off when turning it back off could not be saved', async () => {
+  const { bridge, push } = fixture(OFF)
+  const user = userEvent.setup()
+  function Page(): React.ReactNode {
+    const [on, setOn] = React.useState(false)
+    return <PhonesSettings phoneAccess={on} phoneAccessName="" onOpenHosts={vi.fn()} bridge={bridge}
+      onUpdateSettings={async patch => { if (patch.phoneAccess === true) { setOn(true); return true } return false }} />
+  }
+  const { container } = render(<Page />)
+  const toggle = screen.getByRole('switch', { name: 'Let phones connect' })
+  await user.click(toggle)
+  await waitFor(() => expect(toggle).toHaveAttribute('aria-checked', 'true'))
+  push({ enabled: true, phase: 'failed', tailscale: { status: 'failed', reason: 'missing' } })
+  expect(await within(container.querySelector('.phones-switch')!).findByText('Phones reach this computer over Tailscale, which is not installed here, and Sotto could not turn this back off. Turn it off, get Tailscale above, then turn it on.')).toBeInTheDocument()
+  expect(toggle).toHaveAttribute('aria-checked', 'true')
+  expect(screen.queryByText(NEEDS_TAILSCALE)).toBeNull()
+})
+
+it('a switch that was already on when Tailscale went away is left on, with the failed step and Try again', async () => {
+  const { update } = show({ ...READY, phase: 'failed', tailscale: { status: 'failed', reason: 'missing' }, serve: { status: 'waiting' }, address: null })
+  await screen.findByRole('img', { name: 'Failed' })
+  expect(screen.getByRole('switch', { name: 'Let phones connect' })).toHaveAttribute('aria-checked', 'true')
+  expect(step('Tailscale is running')).toHaveTextContent('Tailscale isn’t installed on this computer.')
+  expect(within(step('Tailscale is running')).getByRole('button', { name: 'Try again' })).toBeInTheDocument()
+  expect(update).not.toHaveBeenCalled()
+  expect(screen.queryByText(NEEDS_TAILSCALE)).toBeNull()
 })

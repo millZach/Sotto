@@ -33,6 +33,12 @@ export interface HostUpdateCandidate {
 /** What an update needs of the saved hosts: `DesktopHosts`. */
 export interface HostUpdateHosts {
   candidates(): readonly HostUpdateCandidate[]
+  /** Whether a saved host ID is still saved. When absent, forgotten hosts are cleared through `forget()`. */
+  saved?(id: string): boolean
+  /** Whether a saved host is actively reconnecting with its threads held on screen, so its update offer stays listed. */
+  reconnecting?(id: string): boolean
+  /** Waits briefly for a reconnecting host to finish reconnecting before starting its update. */
+  waitWhileReconnecting?(id: string): Promise<void>
   /** One operation of the update, over the host's SSH connection. */
   run(id: string, operation: SshHostUpdateOperation, options?: SshHostUpdateOptions): Promise<SshHostUpdateResult>
   /**
@@ -79,6 +85,13 @@ export interface HostUpdatesOptions {
 }
 /** What the releases page said of a host archive and its checksum: not yet, both there, not both there, or no answer. */
 type ArchiveAnswer = 'checking' | 'published' | 'missing' | 'unknown'
+/**
+ * How soon the releases page is asked again about a host archive it did not have or gave no answer for, rather than at
+ * Sotto's next hourly update check: 4, 8 and then 16 minutes later while that version still waits, and after those only
+ * at the next check (ADR-0077, amended November 10, 2026). A release's host archives are uploaded just after the
+ * desktop's files, so a 404 right after a new version is found is ordinary.
+ */
+export const ARCHIVE_RETRY_DELAYS_MS: readonly number[] = Object.freeze([4 * 60 * 1000, 8 * 60 * 1000, 16 * 60 * 1000])
 interface Entry {
   id: string; name: string; hostId: string; from: string; owned: boolean; installPath: string; dataDirectory: string; boot?: boolean | undefined
   /** The version this update installs: set while it is offered, and kept from the moment it starts. */
@@ -195,6 +208,10 @@ export class HostUpdates {
   /** Each saved host's system as the archive name its download asked for says, `linux-x64`, when its launch did not say. */
   private readonly systems = new Map<string, string>()
   private readonly probing = new AbortController()
+  /** The next early ask of the releases page about archives it did not show, while one waits. */
+  private archiveRetry: ReturnType<typeof setTimeout> | undefined
+  /** How many early asks each archive of the waiting version has had while the page did not show it, by `<version> <system>`. */
+  private readonly archiveRetries = new Map<string, number>()
   /** Installed updates holding their restart for the host's client update line, each told on every change to look again. */
   private readonly restarts = new Set<() => void>()
   constructor(private readonly options: HostUpdatesOptions) {
@@ -212,6 +229,8 @@ export class HostUpdates {
     for (const [key, answer] of this.archives) if (answer === 'unknown' || answer === 'missing') this.archives.delete(key)
     const before = this.waiting
     this.waiting = version !== undefined && HOST_VERSION_PATTERN.test(version) && behind(this.options.version, version) ? version : undefined
+    // Early asks count for the waiting version only; another version starts with all of them.
+    for (const key of this.archiveRetries.keys()) if (this.waiting === undefined || !key.startsWith(`${this.waiting} `)) this.archiveRetries.delete(key)
     // The version this computer was downloading went away or changed: an update still downloading it stops, as Cancel
     // update would, and is offered again for the new target. One the host has begun to unpack finishes, and says so.
     if (before !== undefined && this.waiting !== before) {
@@ -247,6 +266,14 @@ export class HostUpdates {
     const entry = this.entries.get(id)
     return entry?.phase === 'updating' ? t`Sotto is updating the host on ${{ host: entry.name }}. Nothing was changed. Wait for the update to finish, then try again.` : undefined
   }
+  /** Drops any update entry, hidden mark and learned system for a saved host that has been forgotten. */
+  forget(id: string): void {
+    const entry = this.entries.get(id)
+    const hadNotNow = this.notNow.delete(id)
+    this.systems.delete(id)
+    if (entry) this.dropEntry(id, entry)
+    if (entry || hadNotNow) this.sync()
+  }
   /**
    * Why Sotto must not restart into its update now: a host update is under way, and the restart would close the SSH
    * connection it runs over. Undefined when none is.
@@ -276,17 +303,30 @@ export class HostUpdates {
     for (const off of this.off) off()
     for (const entry of this.entries.values()) if (!entry.installing) entry.run?.abort()
     this.probing.abort()
+    clearTimeout(this.archiveRetry)
+    this.archiveRetry = undefined
     this.restarts.clear()
     this.listeners.clear()
   }
 
   async command(id: string, action: HostUpdateAction): Promise<void> {
+    // Only yield when the host is actually reconnecting so synchronous state transitions on connected hosts stay immediate.
+    if ((action === 'update' || action === 'when-idle' || action === 'stop-threads')
+      && this.options.hosts.reconnecting?.(id) && this.options.hosts.waitWhileReconnecting) {
+      await this.options.hosts.waitWhileReconnecting(id)
+    }
     const entry = this.entries.get(id)
     if (!entry) throw new Error(t`This host no longer needs an update. Nothing was changed.`)
     delete entry.error
     try {
       if (action === 'update') this.update(entry)
-      else if (action === 'when-idle') { if (entry.phase === 'confirm') { if (whenIdle(this.workingNow(entry).length) === 'waiting' || this.clientsUpdating(entry)) entry.phase = 'waiting'; else this.begin(entry) } }
+      else if (action === 'when-idle') {
+        if (entry.phase === 'confirm') {
+          if (!this.options.hosts.candidates().some(item => item.id === entry.id)) entry.error = 'not-connected'
+          else if (whenIdle(this.workingNow(entry).length) === 'waiting' || this.clientsUpdating(entry)) entry.phase = 'waiting'
+          else this.begin(entry)
+        }
+      }
       else if (action === 'stop-threads') { if (entry.phase === 'confirm' || entry.phase === 'waiting') await this.stopThreadsAndUpdate(entry) }
       else if (action === 'cancel') this.cancel(entry)
       else if (action === 'not-now') {
@@ -313,8 +353,12 @@ export class HostUpdates {
     this.begin(entry)
   }
   private async stopThreadsAndUpdate(entry: Entry): Promise<void> {
+    if (!this.options.hosts.candidates().some(item => item.id === entry.id)) { entry.error = 'not-connected'; return }
     await stopWorkingThreads(this.options.threads, entry.hostId)
-    if (entry.phase === 'confirm' || entry.phase === 'waiting') this.begin(entry)
+    if (entry.phase === 'confirm' || entry.phase === 'waiting') {
+      if (!this.options.hosts.candidates().some(item => item.id === entry.id)) { entry.error = 'not-connected'; return }
+      this.begin(entry)
+    }
   }
   private cancel(entry: Entry): void {
     if (entry.phase === 'confirm' || entry.phase === 'waiting') { entry.phase = 'needs'; return }
@@ -576,8 +620,42 @@ export class HostUpdates {
     void this.archivePublished(version, system).then(found => {
       if (this.probing.signal.aborted || this.archives.get(key) !== 'checking') return
       this.archives.set(key, found === undefined ? 'unknown' : found ? 'published' : 'missing')
+      if (found) this.archiveRetries.delete(key)
+      else this.askAgainSoon()
       this.sync()
     })
+  }
+  /**
+   * The releases page is asked again about each archive of the waiting version it answered 404 for or gave no answer
+   * for, 4, 8 and then 16 minutes later, and after those at the next update check, within the hour. Each archive counts
+   * its own: the wait is the one owed to the archive with the most early asks left.
+   */
+  private askAgainSoon(): void {
+    if (this.archiveRetry !== undefined || this.probing.signal.aborted) return
+    let asked: number | undefined
+    for (const key of this.unshown()) {
+      const count = this.archiveRetries.get(key) ?? 0
+      if (count < ARCHIVE_RETRY_DELAYS_MS.length) asked = Math.min(asked ?? count, count)
+    }
+    if (asked === undefined) return
+    this.archiveRetry = setTimeout(() => {
+      this.archiveRetry = undefined
+      if (this.probing.signal.aborted) return
+      for (const key of [...this.unshown()]) {
+        const count = this.archiveRetries.get(key) ?? 0
+        if (count >= ARCHIVE_RETRY_DELAYS_MS.length) continue
+        this.archiveRetries.set(key, count + 1)
+        this.archives.delete(key)
+      }
+      this.sync()
+    }, ARCHIVE_RETRY_DELAYS_MS[asked])
+    this.archiveRetry.unref?.()
+  }
+  /** The archives of the waiting version the releases page did not show: a 404, or no answer. */
+  private *unshown(): Generator<string> {
+    const waiting = this.waiting
+    if (waiting === undefined) return
+    for (const [key, answer] of this.archives) if ((answer === 'missing' || answer === 'unknown') && key.startsWith(`${waiting} `)) yield key
   }
   private async archivePublished(version: string, system: string): Promise<boolean | undefined> {
     const probe = this.options.probe ?? probeHere, signal = this.probing.signal
@@ -596,6 +674,15 @@ export class HostUpdates {
     const order = compareToTarget(candidate.version, this.target(candidate))
     return order === -1 || order === 0 && this.options.requiresManagementUpdate?.(candidate.hostId) === true
   }
+  private dropEntry(id: string, entry: Entry): void {
+    const run = entry.run
+    delete entry.run
+    this.entries.delete(id)
+    this.notNow.delete(id)
+    this.systems.delete(id)
+    for (const look of [...this.restarts]) look()
+    run?.abort()
+  }
   /**
    * Follows the saved hosts and their threads: a host that answers with an older Sotto needs an update, one that no
    * longer does, or has gone, drops out unless its update is running or has something to say, and a host waiting for
@@ -606,11 +693,13 @@ export class HostUpdates {
     for (const look of [...this.restarts]) look()
     const candidates = this.options.hosts.candidates()
     const seen = new Set<string>()
+    const upToDateHostIds = new Set<string>()
     for (const candidate of candidates) {
       seen.add(candidate.id)
       // A host behind the waiting update is offered it once the releases page has its archive.
       if (this.waiting && behind(candidate.version, this.waiting)) this.checkArchive(this.waiting, candidate)
       const older = this.needsUpdate(candidate)
+      if (!older) upToDateHostIds.add(candidate.hostId)
       const entry = this.entries.get(candidate.id)
       if (!entry) {
         if (older) this.entries.set(candidate.id, { ...candidate, from: candidate.version, to: this.target(candidate), phase: 'needs' })
@@ -636,8 +725,19 @@ export class HostUpdates {
         else if (!this.workingNow(entry).length) { this.begin(entry); return }
       }
     }
+    const isSaved = this.options.hosts.saved
+    const isReconnecting = this.options.hosts.reconnecting
     for (const [id, entry] of this.entries) {
-      if (!seen.has(id) && (entry.phase === 'needs' || entry.phase === 'confirm' || entry.phase === 'waiting' || entry.held)) { entry.run?.abort(); this.entries.delete(id) }
+      if (seen.has(id)) continue
+      if (isSaved && !isSaved(id)) { this.dropEntry(id, entry); continue }
+      if ((entry.phase === 'failed' || entry.phase === 'done') && upToDateHostIds.has(entry.hostId)) { this.dropEntry(id, entry); continue }
+      // A host transiently reconnecting keeps its threads on screen and keeps its offered/waiting update until it reconnects or drops out.
+      if (isReconnecting?.(id)) continue
+      if (entry.phase === 'needs' || entry.phase === 'confirm' || entry.phase === 'waiting' || entry.held) { entry.run?.abort(); this.entries.delete(id) }
+    }
+    if (isSaved) {
+      for (const id of this.notNow) if (!isSaved(id)) this.notNow.delete(id)
+      for (const id of this.systems.keys()) if (!isSaved(id)) this.systems.delete(id)
     }
     const next = JSON.stringify([this.state(), this.checking()])
     if (!changed && next === this.published) return

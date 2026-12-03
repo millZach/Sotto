@@ -20,6 +20,7 @@ import { FakeProviderHost } from './fakeProviderHost'
 import { StreamingAdapter } from './streamingAdapter'
 import { syntheticModelCatalog } from './modelCatalog'
 import { testCredentials } from './testCredentials'
+import { heldProvidersOf } from '../../src/shared/heldProviders'
 
 function records(prefix: string, count: number): AgentActivity[] {
   return Array.from({ length: count }, (_, position): AgentActivity => ({ id: `${prefix}-a${position}`, turnId: `${prefix}-t${Math.floor(position / 4)}`,
@@ -27,6 +28,7 @@ function records(prefix: string, count: number): AgentActivity[] {
 }
 
 export interface CopyBudgetPipeline {
+  readonly workspace: WorkspaceHost
   readonly adapter: StreamingAdapter
   readonly control: AgentControl
   readonly streamIds: readonly string[]
@@ -70,11 +72,11 @@ export async function copyBudgetPipeline(root: string, threads: number, owl: boo
   const adapter = new StreamingAdapter(state)
   const native = new ConfiguredProviderHost({ directory: root, provider: () => 'claude', enabledProviders: () => ['claude'], threadProvider: id => registry.byThread(id)?.provider,
     hosts: { claude: new SottoThreadHost('claude', adapter, registry), codex: new FakeProviderHost(), grok: new FakeProviderHost(), devin: new FakeProviderHost(),
-      muse: new FakeProviderHost(structuredClone(EMPTY_AGENT_HOST)), opencode: new FakeProviderHost(structuredClone(EMPTY_AGENT_HOST)), cursor: new FakeProviderHost(structuredClone(EMPTY_AGENT_HOST)), deepseek: new FakeProviderHost(structuredClone(EMPTY_AGENT_HOST)) } })
-  const workspace = new WorkspaceHost(native, root, () => true, undefined, owl, owl, owl)
+      muse: new FakeProviderHost(structuredClone(EMPTY_AGENT_HOST)), opencode: new FakeProviderHost(structuredClone(EMPTY_AGENT_HOST)), cursor: new FakeProviderHost(structuredClone(EMPTY_AGENT_HOST)), deepseek: new FakeProviderHost(structuredClone(EMPTY_AGENT_HOST)), antigravity: new FakeProviderHost(structuredClone(EMPTY_AGENT_HOST)), hermes: new FakeProviderHost(structuredClone(EMPTY_AGENT_HOST)) } })
+  const workspace = new WorkspaceHost(native, root, { historyEnabled: () => true, watcherEnabled: owl, heldProviders: heldProvidersOf({ muse: owl }), streamingPublishCostEnabled: owl })
   await workspace.initialize()
   const credentials = await testCredentials(root, { mode: 'unavailable' })
-  const control = new AgentControl({ directory: root, host: workspace, credentials, reasoner: e2eAgentReasoner, watcherEnabled: owl, museEnabled: owl, streamingPublishCost: owl })
+  const control = new AgentControl({ directory: root, host: workspace, credentials, reasoner: e2eAgentReasoner, watcherEnabled: owl, heldProviders: heldProvidersOf({ muse: owl }), streamingPublishCost: owl })
   await control.start()
   await control.command({ type: 'connect' })
   const watcher = owl ? new WatcherService({ directory: root, control, host: workspace, historyEnabled: () => true, streamingPublishCost: true }) : undefined
@@ -83,10 +85,11 @@ export async function copyBudgetPipeline(root: string, threads: number, owl: boo
   // The window's Watcher room, as main wires it on Owl: it copies the room state for each Watcher publication.
   const room = createWatcherRoomDesktop({ watcherEnabled: owl, streamingPublishCost: owl, watcher, send: () => true })
   const service = new LocalHostService({ control, events: workspace, ...(watcher ? { watcher } : {}) })
-  const router = new DesktopHostRouter(() => emptyDesktopState(control.hostId()), { watcherEnabled: owl, museEnabled: owl, streamingPublishCost: owl })
-  router.add({ hostId: control.hostId()!, name: 'This computer', kind: 'local', service,
-    detail: id => control.threadDetail(id), preview: request => control.attachmentPreview(request), subscribeDetail: listener => control.subscribeThreadDetail(listener) })
+  // Made before the router, as main makes it, so each command reply is numbered as it is built (#306).
   const broadcaster = new AgentStateBroadcaster()
+  const router = new DesktopHostRouter(() => emptyDesktopState(control.hostId()), { replyBuilt: broadcaster.replyBuilt, watcherEnabled: owl, heldProviders: heldProvidersOf({ muse: owl }), streamingPublishCost: owl })
+  router.add({ hostId: control.hostId()!, name: 'This computer', kind: 'local', service,
+    detail: id => control.threadDetail(id), preview: request => control.attachmentPreview(request), subscribeDetail: listener => control.subscribeThreadDetail(listener, { appends: true }) })
   const statePublisher = coalesceAgentStatePublishes(next => { broadcaster.send(next, () => true) })
   const detailPublisher = coalesceAgentThreadDetailPublishes(() => undefined, { beforeOpening: () => statePublisher.flush() })
   const offState = router.subscribe(next => statePublisher.publish(next))
@@ -129,6 +132,7 @@ export async function copyBudgetPipeline(root: string, threads: number, owl: boo
     if (watched.status !== 'ok') throw new Error(`Watcher did not watch the thread: ${JSON.stringify(watched)}`)
   } catch (error) { await stop(); throw error }
   return {
+    workspace,
     adapter, control, streamIds, parentId,
     broadcasts: () => broadcasts,
     resetCounts: () => { broadcasts = 0 },

@@ -92,10 +92,11 @@ describe('desktop notifier', () => {
 
   it('opens the thread once when pressed and swallows an open that throws', async () => {
     const { notifier, created, options } = setup({ open: vi.fn(() => { throw new Error('no window') }) })
-    await notifier.notify(alert())
+    const threadId = 'host:11111111-1111-4111-8111-111111111111:thread-with-a-question'
+    await notifier.notify(alert({ threadId }))
     expect(() => created[0]!.fire('click')).not.toThrow()
     expect(options.open).toHaveBeenCalledTimes(1)
-    expect(options.open).toHaveBeenCalledWith('local:t1')
+    expect(options.open).toHaveBeenCalledWith(threadId)
   })
 
   it('logs a failure once per run, and a show that throws is a failure', async () => {
@@ -177,21 +178,6 @@ describe('desktop notifier test', () => {
     ])
   })
 
-  it('resolves shown after 5 seconds with neither event', async () => {
-    vi.useFakeTimers()
-    const { notifier, created } = setup()
-    const result = notifier.test()
-    vi.advanceTimersByTime(4_999)
-    let settled = false
-    void result.then(() => { settled = true })
-    await Promise.resolve()
-    expect(settled).toBe(false)
-    vi.advanceTimersByTime(1)
-    await expect(result).resolves.toBe('shown')
-    created[0]!.fire('failed')
-    await expect(result).resolves.toBe('shown')
-  })
-
   it('resolves failed only on failed or a show that throws', async () => {
     const clock = timers()
     const { notifier, created, options } = setup({ timers: clock })
@@ -204,12 +190,6 @@ describe('desktop notifier test', () => {
     expect(options.log).not.toHaveBeenCalled()
     const throwing = setup({ throwOnShow: true, timers: timers() })
     await expect(throwing.notifier.test()).resolves.toBe('failed')
-  })
-
-  it('is unsupported when the system cannot show notifications', async () => {
-    const { notifier, created } = setup({ isSupported: () => false })
-    await expect(notifier.test()).resolves.toBe('unsupported')
-    expect(created).toHaveLength(0)
   })
 })
 

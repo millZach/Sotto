@@ -11,7 +11,7 @@ import type {
   TranscribeOptions,
   TranscriptionResult
 } from '../../../src/renderer/src/transcription/localTranscriber'
-import { type WidgetSnapshot } from '../../../src/shared/dictation'
+import { type DictationState, type WidgetSnapshot } from '../../../src/shared/dictation'
 import { DEFAULT_SETTINGS, type AppSettings } from '../../../src/shared/settings'
 
 export { deferred } from '../deferred'
@@ -35,12 +35,17 @@ export type HarnessOptions = {
   readonly platform?: NonNullable<DictationControllerDependencies['platform']>
   /** Whether the speech model on this computer can transcribe now (ADR-0071); unset counts as ready. */
   readonly speechModelReady?: NonNullable<DictationControllerDependencies['speechModelReady']>
+  /** Whether OpenRouter transcribes with no key saved (ADR-0160); unset counts as no. */
+  readonly openRouterKeyMissing?: NonNullable<DictationControllerDependencies['openRouterKeyMissing']>
+  readonly transcribedWith?: NonNullable<DictationControllerDependencies['transcribedWith']>
+  /** The clock's own timers rather than the harness's manual ones, for a test that moves a fake clock. */
+  readonly clockTimers?: boolean
 }
 
 export function createHarness(options: HarnessOptions = {}) {
   const currentSettings = options.currentSettings ?? settings()
   const recorder: DictationRecorder = {
-    start: vi.fn(async () => undefined),
+    start: vi.fn(async (onReady: () => void) => { onReady() }),
     stop: vi.fn(async () => ({
       samples: new Float32Array([0.2]),
       sourceSampleRate: 16_000,
@@ -69,7 +74,12 @@ export function createHarness(options: HarnessOptions = {}) {
   )
   const addHistory = vi.fn(options.addHistory ?? (async () => []))
   const retainOutput = vi.fn()
-  const publishWidgetState = vi.fn(options.publishWidgetState ?? (() => undefined))
+  const publishedStates: DictationState[] = []
+  const publishWidgetState = vi.fn((snapshot: WidgetSnapshot) => {
+    publishedStates.push(controller.getState())
+    return options.publishWidgetState?.(snapshot)
+  })
+  const publishLevel = vi.fn<(level: number) => void>()
   const timers = new Map<number, () => void>()
   let nextTimer = 1
   const setTimer = vi.fn((callback: () => void) => {
@@ -89,20 +99,23 @@ export function createHarness(options: HarnessOptions = {}) {
     addHistory,
     retainOutput,
     publishWidgetState,
+    publishLevel,
     ...(polishTranscript === undefined ? {} : { polishTranscript }),
     ...(options.cuePlayer === undefined ? {} : { cuePlayer: options.cuePlayer }),
     ...(options.platform === undefined ? {} : { platform: options.platform }),
     ...(options.speechModelReady === undefined ? {} : { speechModelReady: options.speechModelReady }),
+    ...(options.openRouterKeyMissing === undefined ? {} : { openRouterKeyMissing: options.openRouterKeyMissing }),
+    ...(options.transcribedWith === undefined ? {} : { transcribedWith: options.transcribedWith }),
     now: options.now ?? (() => 1_000),
     createId: () => ids.shift() ?? 'later-session',
-    setTimer,
-    clearTimer,
+    ...(options.clockTimers === true ? {} : { setTimer, clearTimer }),
   }
+  const controller = new DictationController(dependencies)
   return {
     addHistory,
     retainOutput,
     clearTimer,
-    controller: new DictationController(dependencies),
+    controller,
     createRecorder,
     currentSettings,
     deliverOutput,
@@ -112,6 +125,8 @@ export function createHarness(options: HarnessOptions = {}) {
       for (const callback of pending) callback()
     },
     polishTranscript,
+    publishedStates,
+    publishLevel,
     publishWidgetState,
     recorder,
     recorders,

@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { PROVIDER_COUNT, PROVIDER_LABELS, providerIdSchema, type AgentProviderStatus, type ProviderId, type ProviderProblem } from './agents'
+import { PROVIDER_COUNT, PROVIDER_LABELS, providerIdSchema, type AgentProviderStatus, type ActiveProviderId, type ProviderId, type ProviderProblem } from './agents'
 import type { HeldProviders } from './heldProviders'
 import { OPENCODE_SIGN_IN_ANSWERS, OPENCODE_SIGN_IN_CALLS, signInAttemptRequestSchema, signInDoneSchema } from './opencodeSignIn'
 
@@ -13,17 +13,18 @@ import { OPENCODE_SIGN_IN_ANSWERS, OPENCODE_SIGN_IN_CALLS, signInAttemptRequestS
  * The providers a host offers from this computer: its tiles, their connect, sign-in and agent jobs, and the provider job
  * brief. OpenCode joined in #1107 and Cursor with ADR-0128; a host sends either one's provider row, models and threads only
  * to a client whose hello accepts its feature, `provider-opencode` or `provider-cursor` (`PROVIDER_HOST_FEATURES` in
- * `hostProtocol.ts`).
+ * `hostProtocol.ts`). DeepSeek is not one: its models come from this computer's own servers, which a host does
+ * not keep yet (ADR-0138), so a host holds it.
  */
-export const HOST_PROVIDERS = ['claude', 'codex', 'grok', 'devin', 'muse', 'opencode', 'cursor'] as const satisfies readonly ProviderId[]
+export const HOST_PROVIDERS = ['claude', 'codex', 'grok', 'devin', 'muse', 'opencode', 'cursor', 'hermes', 'antigravity'] as const satisfies readonly ProviderId[]
 export type HostProviderId = typeof HOST_PROVIDERS[number]
 export const hostProviderIdSchema = z.enum(HOST_PROVIDERS)
 /**
  * What a headless host holds on its run: the providers its Owl answers hold, and every provider hosts do not take yet,
  * whatever those answers are. A host starts no process for one, and its state names none of its providers, models or
- * threads, so a desktop or phone that does not know the provider never reads it there. Every provider is a host provider
- * since #1107, so this holds only what the Owl answers hold; a provider added to Sotto before hosts take it is held here
- * until it joins `HOST_PROVIDERS`, and is then sent only to peers that list its host feature.
+ * threads, so a desktop or phone that does not know the provider never reads it there. DeepSeek is the one
+ * provider hosts do not take yet (ADR-0138); a provider added to Sotto before hosts take it is held here until it joins
+ * `HOST_PROVIDERS`, and is then sent only to peers that list its host feature.
  */
 export function heldOnHost(held: HeldProviders): HeldProviders {
   const hosted: readonly ProviderId[] = HOST_PROVIDERS
@@ -56,7 +57,7 @@ export type ProviderSignInStage = z.infer<typeof providerSignInStageSchema>
  * the host's own OpenCode over the host connection (`opencode-sign-in`, #1107).
  */
 export const PROVIDER_SIGN_IN_SHAPES: Readonly<Record<ProviderId, ProviderSignInShape | null>> = {
-  codex: 'device-code', grok: 'device-code', claude: 'paste-code', devin: null, muse: null, opencode: null, cursor: 'page', deepseek: null,
+  codex: 'device-code', grok: 'device-code', claude: 'paste-code', devin: null, muse: null, opencode: null, cursor: 'page', deepseek: null, hermes: 'device-code', pi: null, antigravity: 'paste-code',
 }
 /** What Devin's tile says to run on the host: its sign-in for a machine reached over SSH, where a browser cannot come back to it. */
 export const DEVIN_SIGN_IN_COMMAND = 'devin auth login --force-manual-token-flow'
@@ -72,7 +73,7 @@ export const PROVIDER_SIGN_IN_COMMANDS: Readonly<Partial<Record<ProviderId, stri
  * (`src/main/hosts/hostProviderBrief.ts`). First-run setup opens one in the browser on a press, for a provider this
  * computer does not have or has too old.
  */
-export const PROVIDER_INSTALL_GUIDES: Readonly<Record<ProviderId, string>> = {
+export const PROVIDER_INSTALL_GUIDES: Readonly<Record<ActiveProviderId, string>> = {
   codex: 'https://github.com/openai/codex',
   claude: 'https://code.claude.com/docs/en/setup',
   grok: 'https://docs.x.ai/build/overview',
@@ -81,7 +82,9 @@ export const PROVIDER_INSTALL_GUIDES: Readonly<Record<ProviderId, string>> = {
   // OpenCode 2's guide: opencode.ai/docs installs OpenCode 1, which Sotto refuses (ADR-0087).
   opencode: 'https://opencode.ai/v2/docs/',
   cursor: 'https://cursor.com/docs/cli/installation',
+  hermes: 'https://github.com/NousResearch/hermes-agent',
   deepseek: 'https://github.com/deepseek-ai/deepseek-harness',
+  antigravity: 'https://antigravity.google/docs/cli',
 }
 
 /**
@@ -91,7 +94,7 @@ export const PROVIDER_INSTALL_GUIDES: Readonly<Record<ProviderId, string>> = {
  * versions printed on `claude.ai`, and Cursor's `https://cursor.com/loginDeepControl`. A page anywhere else is not opened, and the sign-in says to finish it on the host.
  */
 export const PROVIDER_SIGN_IN_PAGES: Readonly<Record<ProviderId, readonly string[]>> = {
-  codex: ['auth.openai.com'], grok: ['accounts.x.ai'], claude: ['claude.com', 'claude.ai'], devin: [], muse: [], opencode: [], cursor: ['cursor.com'], deepseek: [],
+  codex: ['auth.openai.com'], grok: ['accounts.x.ai'], claude: ['claude.com', 'claude.ai'], devin: [], muse: [], opencode: [], cursor: ['cursor.com'], deepseek: [], hermes: ['auth.openai.com'], pi: [], antigravity: ['accounts.google.com'],
 }
 export function isProviderSignInPage(provider: ProviderId, value: string): boolean {
   if (value.length > 4096 || /\s/u.test(value)) return false
@@ -115,7 +118,9 @@ export const hostSignInSchema = z.object({
 }).strict()
 export type HostSignIn = z.infer<typeof hostSignInSchema>
 /** What the window is given: the host's view without the page's address, which only main holds, and only to open it. */
-export type ProviderSignInView = Omit<HostSignIn, 'url'>
+export const providerSignInViewSchema = hostSignInSchema.omit({ url: true })
+export type ProviderSignInView = z.infer<typeof providerSignInViewSchema>
+export const providerSignInResultSchema = providerSignInViewSchema.nullable()
 
 /** The longest code Sotto hands a client. Claude Code's is a code and a state joined by `#`, well under this. */
 export const PASTED_CODE_MAX = 2048
@@ -126,9 +131,11 @@ export const hostProviderActionSchema = z.object({
 }).strict()
 export type HostProviderAction = z.infer<typeof hostProviderActionSchema>
 /** How a provider action went: nothing when the host took it, else the host's own sentence, naming the host. */
-export interface HostProviderActionResult { readonly error?: string }
+export const hostProviderActionResultSchema = z.object({ error: z.string().optional() }).strict()
+export type HostProviderActionResult = z.infer<typeof hostProviderActionResultSchema>
 
 export const hostSignInRequestSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('hermes-sign-out'), id: z.uuid() }).strict(),
   z.object({ type: z.literal('start'), id: z.uuid(), provider: hostProviderIdSchema }).strict(),
   z.object({ type: z.literal('read'), id: z.uuid(), signInId: z.uuid() }).strict(),
   z.object({ type: z.literal('code'), id: z.uuid(), signInId: z.uuid(), code: z.string().min(1).max(PASTED_CODE_MAX) }).strict(),
@@ -224,3 +231,10 @@ export type HostOpenCodeSignInRequest = z.infer<typeof hostOpenCodeSignInRequest
 /** What each of those calls is answered with: the desktop's own dialog's answers, and `reopen` as Open the page again's. */
 export const HOST_OPENCODE_ANSWERS = { ...OPENCODE_SIGN_IN_ANSWERS, reopen: signInDoneSchema } as const satisfies Record<HostOpenCodeCall['action'], z.ZodType>
 export type HostOpenCodeAnswer<A extends HostOpenCodeCall['action']> = z.infer<(typeof HOST_OPENCODE_ANSWERS)[A]>
+
+const hostOpenCodeAnswerSchemas: { readonly [A in HostOpenCodeCall['action']]: z.ZodType<HostOpenCodeAnswer<A>> } = HOST_OPENCODE_ANSWERS
+
+/** Keep the call and its answer paired when the action is generic at the preload boundary. */
+export function parseHostOpenCodeAnswer<A extends HostOpenCodeCall['action']>(action: A, value: unknown): HostOpenCodeAnswer<A> {
+  return hostOpenCodeAnswerSchemas[action].parse(value)
+}

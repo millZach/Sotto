@@ -1,13 +1,17 @@
+import { ANTIGRAVITY_SIGN_IN_METHODS } from './antigravity'
 import { scheduledRestartSchema, turnLimitStopSchema } from './limitRestart'
+import { agentOwletSchema, OWLET_NAME_MAX, OWLET_ROLE_MAX } from './owlets'
 import { watcherOwnChangeSchema, watcherObservedChangesSchema } from './watcherChanges'
 import { watcherAsksSchema } from './watcherAsks'
 import { z } from 'zod'
+import { boundedRecord } from './boundedRecord'
 import { everyProvider, providerIdSchema, type ProviderId } from './providerIds'
 import { providerProfile } from './providerProfile'
 import { subagentSummarySchema } from './subagents'
+import { secretRequestCardSchema } from './secretRequests'
 import { agentSkillCatalogSchema, agentSkillReferencesSchema } from './agentSkills'
 import { agentFileReferencesSchema } from './agentFiles'
-import { agentActivitySchema, MAX_AGENT_ACTIVITIES, type AgentActivity } from './agentActivity'
+import { agentActivitySchema, AGENT_VIDEO_MAX_BYTES, AGENT_VIDEO_MIME_TYPES, AGENT_VIDEO_PART_BYTES, AGENT_VIDEO_PARTS_MAX, MAX_AGENT_ACTIVITIES, type AgentActivity } from './agentActivity'
 import { threadUsageSchema } from './threadUsage'
 import { agentVisualSchema, VISUAL_MESSAGE_PREFIX, type AgentVisual } from './visuals'
 import { compactionSchema } from './compaction'
@@ -20,7 +24,7 @@ import { gitActionProgressSchema, gitStackedActionSchema } from './gitActions'
 import { bringBackAwaySchema, bringBackSchema, worktreeMadeFromSchema } from './bringChangesBack'
 import type { GitRefsPage, GitRefsRequest } from './gitRefs'
 import type { GitChangedFiles, GitChangedFilesRequest } from './gitChangedFiles'
-import { GIT_PULL_REQUEST_LINKS_MAX, gitPullRequestActionSchema, gitPullRequestLinkSchema, gitPullRequestMergeMethodSchema, gitPullRequestUrlSchema, type GitPullRequestRead, type GitPullRequestRequest } from './gitPullRequests'
+import { GIT_PULL_REQUEST_LINKS_MAX, gitCommitIdSchema, gitPullRequestActionSchema, gitPullRequestLinkSchema, gitPullRequestMergeMethodSchema, gitPullRequestUrlSchema, type GitPullRequestListRead, type GitPullRequestListRequest, type GitPullRequestRead, type GitPullRequestRequest } from './gitPullRequests'
 import type { HostFoldersClientRequest, HostFoldersResult } from './hostFolders'
 
 export const AGENT_GET = 'sotto:agents:get'
@@ -31,6 +35,8 @@ export const AGENT_E2E = 'sotto:e2e:agents'
 export const AGENT_ATTACHMENT_PREVIEW = 'sotto:agents:attachment-preview'
 /** The window stages an image's bytes once and gets its handle back, or reads a staged image back for a chip (ADR-0031). */
 export const AGENT_ATTACHMENT_STAGE = 'sotto:agents:stage-attachment'
+/** A video too large to hand over as bytes, staged from its path (ADR-0131, November 9 amendment). */
+export const AGENT_ATTACHMENT_STAGE_FILE = 'sotto:agents:stage-attachment-file'
 export const AGENT_ATTACHMENT_CONTENT = 'sotto:agents:attachment-content'
 /** Pushed per thread: the messages of a thread the window is actually looking at. */
 export const AGENT_THREAD_DETAIL = 'sotto:agents:thread-detail'
@@ -40,8 +46,9 @@ export const AGENT_THREAD_DETAIL_GET = 'sotto:agents:thread-detail-get'
 export const AGENT_START_HANDOVER = 'sotto:agents:start-handover'
 /** One activity record whole, for a remote row whose body its host sent cut (ADR-0025, October 18 amendment). */
 export const AGENT_ACTIVITY_BODY = 'sotto:agents:activity-body'
-export { everyProvider, providerIdSchema, type ProviderId } from './providerIds'
+export { ACTIVE_PROVIDERS, everyProvider, providerIdSchema, type ActiveProviderId, type ProviderId } from './providerIds'
 import type { AgentThreadPrompts, AgentThreadPromptsRequest } from './threadPrompts'
+import type { AgentThreadWords, AgentThreadWordsRequest } from './threadWords'
 /** How many thread providers Sotto has: the cap on every list that names each provider at most once. */
 export const PROVIDER_COUNT = providerIdSchema.options.length
 /** Absent on older live snapshots; ordinary threads have the project kind. */
@@ -58,8 +65,12 @@ export type ProviderProblem = z.infer<typeof providerProblemSchema>
 const providerAccountSchema = z.string().min(1).max(80)
 
 const id = z.string().min(1).max(512)
+/** A digest of a Dynamic thread's **your note**, as a session's record keeps it in place of the words (ADR-0191). */
+const dynamicNoteDigestSchema = z.string().regex(/^[0-9a-f]{16}$/u)
 /** How many of a thread's newest wake-ups its record names (`wakeUpMessageIds`). */
 export const WAKE_UP_MESSAGE_IDS_MAX = 50
+/** How many steers a thread names as not taken (#1408): enough to settle every one an outbox could still hold. */
+export const NOT_TAKEN_MESSAGE_IDS_MAX = 20
 // Scoped public model/project IDs include an encoded native identifier.
 const providerEntityId = z.string().min(1).max(6_144)
 /** The longest text a message, a prompt or a follow-up carries. */
@@ -78,10 +89,21 @@ export function isImageAttachment(mimeType: string): mimeType is AgentImageMimeT
 export const AGENT_GENERIC_FILE_MIME_TYPE = 'application/octet-stream'
 /** A well-formed MIME type, `type/subtype`, lowercase, at most 127 characters, with no parameters. */
 export const agentMimeTypeSchema = z.string().max(127).regex(/^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/u)
-/** The MIME type a file is staged under: the browser's own, lowercased and without parameters, or the generic one. */
-export function attachmentMimeType(browserType: string): string {
+/**
+ * The video types a file's extension names, for a video the browser gives no type: Chromium on Linux gives an `.MOV` none,
+ * and Windows none for a format it has no entry for. Without one a video would be held to a file's 25 MiB.
+ */
+const VIDEO_TYPES_BY_EXTENSION: Readonly<Record<string, string>> = { mov: 'video/quicktime', qt: 'video/quicktime', mp4: 'video/mp4', m4v: 'video/x-m4v',
+  webm: 'video/webm', mkv: 'video/x-matroska', avi: 'video/x-msvideo', '3gp': 'video/3gpp', mpg: 'video/mpeg', mpeg: 'video/mpeg', wmv: 'video/x-ms-wmv', ogv: 'video/ogg' }
+/**
+ * The MIME type a file is staged under: the browser's own, lowercased and without parameters; when it gives none, a video
+ * type its name's extension names; otherwise the generic one.
+ */
+export function attachmentMimeType(browserType: string, name = ''): string {
   const type = browserType.split(';')[0]!.trim().toLowerCase()
-  return agentMimeTypeSchema.safeParse(type).success ? type : AGENT_GENERIC_FILE_MIME_TYPE
+  if (agentMimeTypeSchema.safeParse(type).success && type !== AGENT_GENERIC_FILE_MIME_TYPE) return type
+  const extension = /\.([^./\\]+)$/u.exec(name)?.[1]?.toLowerCase() ?? ''
+  return VIDEO_TYPES_BY_EXTENSION[extension] ?? AGENT_GENERIC_FILE_MIME_TYPE
 }
 export const AGENT_MAX_ATTACHMENTS = 8
 /** The most threads one Dismiss all names; a window with more failed threads sends them in turn. */
@@ -91,11 +113,19 @@ export const AGENT_MAX_IMAGE_BYTES = 10 * 1024 * 1024
 export const AGENT_MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
 /** The most one attached file may hold (ADR-0131). */
 export const AGENT_MAX_FILE_BYTES = 25 * 1024 * 1024
-/** The most a set's images and files may hold between them (ADR-0131). */
+/** The most a set's images and files that are not videos may hold between them (ADR-0131). */
 export const AGENT_MAX_ATTACHMENTS_TOTAL_BYTES = 50 * 1024 * 1024
+/** The most one attached video may hold: the original file, never a smaller copy (ADR-0131, November 9 amendment). */
+export const AGENT_MAX_VIDEO_BYTES = 500 * 1024 * 1024
+/** The most a set's videos may hold between them, apart from the 50 MiB for everything else. */
+export const AGENT_MAX_VIDEOS_TOTAL_BYTES = 500 * 1024 * 1024
+/** Whether an attached file is a video: any `video/` type. A video is an attached file with a higher limit and its own total. */
+export function isVideoAttachment(mimeType: string): boolean {
+  return mimeType.startsWith('video/')
+}
 /** The most one attachment may hold, by what it is. */
 export function attachmentLimitBytes(mimeType: string): number {
-  return isImageAttachment(mimeType) ? AGENT_MAX_IMAGE_BYTES : AGENT_MAX_FILE_BYTES
+  return isImageAttachment(mimeType) ? AGENT_MAX_IMAGE_BYTES : isVideoAttachment(mimeType) ? AGENT_MAX_VIDEO_BYTES : AGENT_MAX_FILE_BYTES
 }
 // What a screenshot is refused with wherever it is checked: the composer before it reads a file, and staging after.
 // The guide gives these limits in MB, so the sentences do too.
@@ -110,6 +140,10 @@ export const ATTACHED_FILE_TOO_LARGE = 'Each file must be 25 MB or smaller. Noth
 export const ATTACHED_IMAGE_TOO_LARGE = 'Each image must be 10 MB or smaller. Nothing was attached. Choose a smaller image.'
 export const ATTACHED_IMAGES_TOO_LARGE_IN_TOTAL = 'Images must total 20 MB or less. Nothing was attached. Remove an image or choose smaller ones.'
 export const ATTACHMENTS_TOO_LARGE_IN_TOTAL = 'Attachments must total 50 MB or less. Nothing was attached. Remove a file or choose smaller ones.'
+export const VIDEO_TOO_LARGE = 'Each video must be 500 MB or smaller. Nothing was attached. Trim it, or choose a shorter one.'
+export const VIDEOS_TOO_LARGE_IN_TOTAL = 'Videos must total 500 MB or less. Nothing was attached. Send these first, or remove a video.'
+/** A video too large for the window that has no path to read it from, such as a pasted one. */
+export const VIDEO_HAS_NO_PATH = 'This video has no place on this computer to read it from. Nothing was attached. Save it to a folder, then attach it from there.'
 /** An image on a model that reads none, naming the image. Files go to every model. */
 export function imagesNotReadRefusal(name: string): string {
   return `This model does not read images. Choose a model with image support, or remove ${name}.`
@@ -144,6 +178,8 @@ export function nameHostInRefusal(message: string, name: string): string {
 export const HOST_CANNOT_STAGE_SCREENSHOTS = 'This host cannot keep screenshots. Update Sotto there, then attach them again. Nothing was attached.'
 /** What a host without `file-staging` is refused with when asked to keep a file that is not an image (ADR-0131). */
 export const HOST_CANNOT_STAGE_FILES = 'This host cannot keep files yet. Update Sotto there, then attach them again. Nothing was attached.'
+/** What a video over a file's 25 MiB is refused with on a host without `video-staging`. */
+export const HOST_CANNOT_STAGE_VIDEOS = 'This host cannot keep videos over 25 MB yet. Update Sotto there, then attach this one again. Nothing was attached.'
 /** What a file is refused with when the host that would keep it is not connected (ADR-0131). */
 export const HOST_DISCONNECTED_BEFORE_FILES = 'This host is disconnected. Connect again before attaching files. Nothing was attached.'
 /** A file part a host refuses as not the one its upload expects: out of order, from an upload it no longer holds, or too large. */
@@ -198,6 +234,13 @@ export function hasRasterImageSignature(attachment: Pick<AgentAttachment, 'mimeT
 export function bytesHaveRasterSignature(mimeType: string, bytes: Uint8Array): boolean {
   return rasterHeaderMatches(mimeType, String.fromCharCode(...bytes.subarray(0, 16)))
 }
+/**
+ * Point at something's feedback, carried by its picture's handle (ADR-0154): the element's `label` and the user's
+ * `comment`, which the composer's chip shows, and `context` (the page, the element and where it is outlined), which
+ * is written into the message for the provider only when it is sent. Removing the picture removes all of it.
+ */
+export const agentBrowserFeedbackSchema = z.object({ label: z.string().trim().min(1).max(600), comment: z.string().max(8000), context: z.string().max(4000) }).strict()
+export type AgentBrowserFeedback = z.infer<typeof agentBrowserFeedbackSchema>
 /** The SHA-256 of a staged image's bytes, as lowercase hex: the content a handle names. */
 export const attachmentDigestSchema = z.string().regex(/^[a-f0-9]{64}$/u)
 /**
@@ -206,23 +249,33 @@ export const attachmentDigestSchema = z.string().regex(/^[a-f0-9]{64}$/u)
  */
 export const agentAttachmentHandleSchema = z.object({
   id: z.string().min(1).max(128).regex(/^[a-z0-9_-]+$/iu), name: z.string().trim().min(1).max(255),
-  mimeType: agentMimeTypeSchema, sizeBytes: z.number().int().min(1).max(AGENT_MAX_FILE_BYTES), digest: attachmentDigestSchema,
+  mimeType: agentMimeTypeSchema, sizeBytes: z.number().int().min(1).max(AGENT_MAX_VIDEO_BYTES), digest: attachmentDigestSchema,
   /** The sizes the composer attached and staged it at, when it knew them (issue #321). */
   dimensions: agentAttachmentDimensionsSchema.optional(),
-}).strict().refine(handle => handle.sizeBytes <= attachmentLimitBytes(handle.mimeType), 'An image must be no larger than 10 MiB.')
+  /** Set when the image is Point at something's picture (ADR-0154): what travels with it until the message is sent. */
+  browserFeedback: agentBrowserFeedbackSchema.optional(),
+}).strict().refine(handle => handle.sizeBytes <= attachmentLimitBytes(handle.mimeType), 'An image must be no larger than 10 MiB, a video 500 MiB and any other file 25 MiB.')
 export type AgentAttachmentHandle = z.infer<typeof agentAttachmentHandleSchema>
-/** The bytes a set of staged attachments holds between them: what the 50 MiB total is measured on. */
-export function attachmentHandlesBytes(items: readonly Pick<AgentAttachmentHandle, 'sizeBytes'>[]): number {
-  return items.reduce((sum, item) => sum + item.sizeBytes, 0)
+/**
+ * The bytes a set's images and files that are not videos hold between them: what the 50 MiB total is measured on.
+ * Videos have their own total (`attachmentVideosBytes`).
+ */
+export function attachmentBytesBesideVideos(items: readonly Pick<AgentAttachmentHandle, 'sizeBytes' | 'mimeType'>[]): number {
+  return items.reduce((sum, item) => isVideoAttachment(item.mimeType) ? sum : sum + item.sizeBytes, 0)
+}
+/** The bytes a set's videos hold between them: what the 500 MiB video total is measured on. */
+export function attachmentVideosBytes(items: readonly Pick<AgentAttachmentHandle, 'sizeBytes' | 'mimeType'>[]): number {
+  return items.reduce((sum, item) => isVideoAttachment(item.mimeType) ? sum + item.sizeBytes : sum, 0)
 }
 /** The bytes a set's images hold between them: what the 20 MiB image total is measured on. */
 export function attachmentImagesBytes(items: readonly Pick<AgentAttachmentHandle, 'sizeBytes' | 'mimeType'>[]): number {
-  return attachmentHandlesBytes(items.filter(item => isImageAttachment(item.mimeType)))
+  return attachmentBytesBesideVideos(items.filter(item => isImageAttachment(item.mimeType)))
 }
 export const agentAttachmentHandlesSchema = z.array(agentAttachmentHandleSchema).max(AGENT_MAX_ATTACHMENTS)
   .refine(items => new Set(items.map(item => item.id)).size === items.length, 'Attachment IDs must be unique.')
   .refine(items => attachmentImagesBytes(items) <= AGENT_MAX_ATTACHMENT_BYTES, 'Images must total no more than 20 MiB.')
-  .refine(items => attachmentHandlesBytes(items) <= AGENT_MAX_ATTACHMENTS_TOTAL_BYTES, 'Attachments must total no more than 50 MiB.')
+  .refine(items => attachmentBytesBesideVideos(items) <= AGENT_MAX_ATTACHMENTS_TOTAL_BYTES, 'Attachments must total no more than 50 MiB.')
+  .refine(items => attachmentVideosBytes(items) <= AGENT_MAX_VIDEOS_TOTAL_BYTES, 'Videos must total no more than 500 MiB.')
 const imageBytes = (limit: number) => z.custom<Uint8Array>(value => value instanceof Uint8Array && value.byteLength > 0 && value.byteLength <= limit,
   'Choose a PNG, JPEG, GIF or WebP image no larger than 10 MiB.')
 const attachmentBytes = z.custom<Uint8Array>(value => value instanceof Uint8Array && value.byteLength > 0 && value.byteLength <= AGENT_MAX_FILE_BYTES,
@@ -238,6 +291,22 @@ export const agentAttachmentStageRequestSchema = z.object({
 export type AgentAttachmentStageRequest = z.infer<typeof agentAttachmentStageRequestSchema>
 /** What a host is handed to stage: the image without the thread the window routed it by. */
 export type AgentAttachmentUpload = Omit<AgentAttachmentStageRequest, 'threadId'>
+/**
+ * A video the window stages from where it is on this computer rather than as bytes: one too large to pass through the
+ * window (ADR-0131, November 9 amendment). The preload finds the path of the file the user dropped or chose; main reads
+ * it in a stream and checks its type and size, so a path names nothing it would not take.
+ */
+export const agentAttachmentStageFileRequestSchema = z.object({
+  threadId: id.nullable(), name: z.string().trim().min(1).max(255),
+  mimeType: agentMimeTypeSchema.refine(isVideoAttachment, 'Only a video is staged from its path.'), path: z.string().min(1).max(32_767),
+}).strict()
+export type AgentAttachmentStageFileRequest = z.infer<typeof agentAttachmentStageFileRequestSchema>
+/**
+ * A file staged from where it already is on the computer that keeps it, never read whole: a video (ADR-0131, November 9
+ * amendment). `checkedDigest` is set only for a host's own finished upload, whose size and digest it has just checked
+ * and which is moved into the store rather than copied.
+ */
+export interface AgentAttachmentFileUpload { readonly name: string; readonly mimeType: string; readonly path: string; readonly checkedDigest?: string }
 /** A staged image's bytes, for a composer restoring a chip it holds no copy of. A file draws no chip, so none is read. */
 export const agentAttachmentContentRequestSchema = z.object({ threadId: id.nullable(), digest: attachmentDigestSchema }).strict()
 export type AgentAttachmentContentRequest = z.infer<typeof agentAttachmentContentRequestSchema>
@@ -258,14 +327,52 @@ export const agentAttachmentPreviewRequestSchema = z.object({ threadId: id, mess
 export type AgentAttachmentPreviewRequest = z.infer<typeof agentAttachmentPreviewRequestSchema>
 export const agentAttachmentPreviewResultSchema = agentAttachmentPreviewDataSchema.nullable()
 export type AgentAttachmentPreviewResult = z.infer<typeof agentAttachmentPreviewResultSchema>
+/** One picture a thread's activity record names (ADR-0170), asked for when its tile comes into view. */
+export const AGENT_THREAD_MEDIA = 'sotto:agents:thread-media'
+export const agentThreadMediaRequestSchema = z.object({ threadId: id, activityId: id, mediaId: z.string().regex(/^m[0-7]$/u) }).strict()
+export type AgentThreadMediaRequest = z.infer<typeof agentThreadMediaRequestSchema>
+/**
+ * The scale a window's thumbnails are made at (ADR-0170): its device pixel ratio, to the hundredth above, from 1 to 4, so a
+ * tile is sharp on its screen and holds no more pixels than that screen shows. Below 1 a tile still gets its full size.
+ */
+export function mediaTileScale(devicePixelRatio: number): number {
+  return Math.min(4, Math.max(1, Math.ceil((Number.isFinite(devicePixelRatio) ? devicePixelRatio : 1) * 100 - 1e-6) / 100))
+}
+/**
+ * What a window asks for: the picture whole for the viewer, or a thumbnail at tile size, which main makes at the window's
+ * `scale`, or at 2 when it names none.
+ */
+export const agentThreadMediaWindowRequestSchema = agentThreadMediaRequestSchema.extend({ size: z.enum(['tile', 'full']),
+  scale: z.number().min(1).max(4).optional() }).strict()
+export type AgentThreadMediaWindowRequest = z.infer<typeof agentThreadMediaWindowRequestSchema>
+export const agentThreadMediaResultSchema = z.object({ dataUrl: z.string().max(14_000_000).regex(/^data:image\/(png|jpeg|gif|webp);base64,/u) }).strict().nullable()
+export type AgentThreadMediaResult = z.infer<typeof agentThreadMediaResultSchema>
+/**
+ * One part of a video an agent wrote (ADR-0170, part 4), by its record and handle: read from the file it names while that
+ * is still the file, for the iPhone to put together and the desktop's player to play from.
+ */
+export const agentThreadMediaPartRequestSchema = agentThreadMediaRequestSchema.extend({ part: z.number().int().min(0).max(AGENT_VIDEO_PARTS_MAX - 1) }).strict()
+export type AgentThreadMediaPartRequest = z.infer<typeof agentThreadMediaPartRequestSchema>
+/** A part's bytes in base64, with what the whole video is, so a client can check it once every part is in. */
+export const agentThreadMediaPartSchema = z.object({
+  name: z.string().min(1).max(200), mimeType: z.enum(AGENT_VIDEO_MIME_TYPES), sizeBytes: z.number().int().min(1).max(AGENT_VIDEO_MAX_BYTES),
+  digest: z.string().regex(/^[a-f0-9]{64}$/u), part: z.number().int().min(0).max(AGENT_VIDEO_PARTS_MAX - 1), parts: z.number().int().min(1).max(AGENT_VIDEO_PARTS_MAX),
+  data: z.string().min(1).max(Math.ceil(AGENT_VIDEO_PART_BYTES / 3) * 4).regex(/^[A-Za-z0-9+/]*={0,2}$/u),
+}).strict().nullable()
+export type AgentThreadMediaPart = z.infer<typeof agentThreadMediaPartSchema>
 export const agentAttachmentReferenceSchema = z.object({ id, name: z.string(), mimeType: z.string(), sizeBytes: z.number().int().nonnegative(),
   /** Supplied by Sotto for submitted images; never a filesystem path or a provider URL. */
   preview: agentAttachmentPreviewSchema.optional(),
+  /** Point at something's picture (ADR-0154), whose feedback went to the provider in a note Sotto reads back off. */
+  pointed: z.literal(true).optional(),
 })
 export type AgentAttachmentReference = z.infer<typeof agentAttachmentReferenceSchema>
-/** The references a message records for its attachments: each one's ID, name, type and size, and nothing more. */
-export function attachmentReferences(attachments: readonly Pick<AgentAttachmentReference, 'id' | 'name' | 'mimeType' | 'sizeBytes'>[]): AgentAttachmentReference[] {
-  return attachments.map(({ id, name, mimeType, sizeBytes }) => ({ id, name, mimeType, sizeBytes }))
+/**
+ * The references a message records for its attachments: each one's ID, name, type and size, whether it was Point at
+ * something's picture, and nothing more.
+ */
+export function attachmentReferences(attachments: readonly (Pick<AgentAttachmentReference, 'id' | 'name' | 'mimeType' | 'sizeBytes'> & { readonly browserFeedback?: unknown })[]): AgentAttachmentReference[] {
+  return attachments.map(({ id, name, mimeType, sizeBytes, browserFeedback }) => ({ id, name, mimeType, sizeBytes, ...(browserFeedback ? { pointed: true as const } : {}) }))
 }
 /**
  * A permission setting a provider names itself, for providers whose own modes are not Sotto's four. `name`
@@ -277,10 +384,26 @@ export function attachmentReferences(attachments: readonly Pick<AgentAttachmentR
 export const agentProviderModeSchema = z.object({ id: providerEntityId, name: id, description: text.optional(), asks: text.optional(),
   allows: z.enum(['nothing', 'edits', 'everything']).optional() }).strict()
 export type AgentProviderMode = z.infer<typeof agentProviderModeSchema>
+export const agentSpeedSchema = z.enum(['fast', 'ultrafast'])
+export type AgentSpeed = z.infer<typeof agentSpeedSchema>
+export const agentModelSpeedSchema = z.object({ id: agentSpeedSchema, name: z.string().min(1).max(100), description: z.string().max(300).optional() })
+export type AgentModelSpeed = z.infer<typeof agentModelSpeedSchema>
+/**
+ * What the window is told of one routed thread's last routing (ADR-0207), in memory only: never in a log, never on disk,
+ * the startup cache included. `failed`: the classifier did not answer. `unconfirmed`: the settings change did not come
+ * back accepted, so the record names no model or effort; the chips show what the thread runs on.
+ */
+export const routerPickSchema = z.object({
+  threadId: z.string().min(1).max(256), state: z.enum(['choosing', 'chose', 'kept', 'failed', 'unconfirmed']),
+  modelId: z.string().max(512).optional(), reasoningEffort: z.string().max(64).optional(), reason: z.string().max(120).optional(),
+})
+export type RouterPick = z.infer<typeof routerPickSchema>
 export const agentThreadOptionsSchema = z.object({ modelId: providerEntityId.optional(), reasoningEffort: z.string().min(1).max(64).optional(),
   runtimeMode: agentRuntimeModeSchema.optional(), providerMode: providerEntityId.optional(),
-  /** Fast mode on or off for this thread (ADR-0143): the user's choice, kept when the thread moves to a model without it. */
-  fastMode: z.boolean().optional() })
+  /** Compatibility alias for speed fast; an explicit speed takes precedence (ADR-0143). */
+  fastMode: z.boolean().optional(),
+  /** Null selects standard speed; fastMode is the compatibility alias for fast (ADR-0143). */
+  speed: agentSpeedSchema.nullable().optional() })
 export type AgentThreadOptions = z.infer<typeof agentThreadOptionsSchema>
 /**
  * A model's fast mode (ADR-0143): faster output at a higher price. Present only on a model whose provider offers it,
@@ -295,7 +418,12 @@ export const agentModelSchema = z.object({ id: providerEntityId, provider: id, p
    * The adapter puts them in that order (`orderReasoningEfforts`); a provider that lists them highest
    * first, as Grok does, is turned round there and nowhere else.
    */
-  reasoningEfforts: z.array(z.string()).optional(), defaultReasoningEffort: z.string().optional(),
+  ownServer: z.literal(true).optional(), hiddenFromMenu: z.literal(true).optional(), reasoningEfforts: z.array(z.string()).optional(), defaultReasoningEffort: z.string().optional(),
+  /**
+   * The provider said this model has no effort levels, so its effort chip is held and says so. Only Devin says it, once it
+   * has read the model's levels; a model with no levels and no mark, such as one not read yet, shows no chip.
+   */
+  noReasoningEfforts: z.literal(true).optional(),
   runtimeModes: z.array(agentRuntimeModeSchema).optional(), supportsImages: z.boolean().optional(),
   /**
    * Offered in place of `runtimeModes` by a provider whose permission modes are its own, not Sotto's four.
@@ -304,14 +432,21 @@ export const agentModelSchema = z.object({ id: providerEntityId, provider: id, p
   providerModes: z.array(agentProviderModeSchema).max(20).optional(),
   /** The provider names one of its own models as the one to reach for; the picker keeps it at the top. */
   recommended: z.boolean().optional(),
-  /** Present only when the model offers fast mode (ADR-0143); the composer draws its toggle only then. */
+  /** Compatibility metadata for Fast, retained for older clients (ADR-0143). */
   fastMode: agentModelFastModeSchema.optional(),
+  /** The offered speeds, in the provider's own names and descriptions; Standard is always available. */
+  speeds: z.array(agentModelSpeedSchema).max(2).optional(),
   /**
    * Where the model runs, for a provider that offers models from several companies under one sign-in: OpenCode's
    * **model source**, such as OpenCode Zen or Anthropic (ADR-0087). The picker may group by it; `provider` stays the
    * thread provider's own label, so a model from Anthropic on OpenCode never reads as Claude Code.
    */
   source: id.optional(),
+  /**
+   * A Claude Code or Codex model with a newer model of its line in the same catalog (ADR-0171). Menus list it under a closed
+   * Legacy section rather than with the newest. Set by the adapter from `markLegacyModels`; other providers never set it.
+   */
+  legacy: z.boolean().optional(),
 })
 /** The model source OpenCode's free models come from (ADR-0087); the model menu says so on its row. */
 export const OPENCODE_ZEN_SOURCE = 'OpenCode Zen'
@@ -343,9 +478,33 @@ export const agentRequestSchema = z.object({
    * The host adds it; no provider does. */
   linkMissing: z.literal(true).optional(),
   options: z.array(z.object({ id, label: text })).default([]),
-  questions: z.array(z.object({ id, question: text, header: text.optional(), options: z.array(z.object({ id, label: text, description: text.optional(), preview: text.optional() })), multiSelect: z.boolean(), allowFreeText: z.boolean(), required: z.boolean().optional(), unavailableReason: text.optional() })).max(100).optional(),
+  questions: z.array(z.object({ id, question: text, header: text.optional(), options: z.array(z.object({ id, label: text, description: text.optional(), preview: text.optional() })), multiSelect: z.boolean(), allowFreeText: z.boolean(), required: z.boolean().optional(), unavailableReason: text.optional(),
+    /** Its written answer reaches the agent as the user's own words, not as a value a form checks, so images may go in it
+     *  (ADR-0176). The adapter of an agent's own question tool sets it; a typed form field never has it. */
+    prose: z.literal(true).optional(),
+    /** Its written answer is a **secret answer** (#2153): the agent asked for it masked, as Codex's `isSecret` does. Every
+     *  client masks it, Sotto never saves its words, and it carries no images. Older clients drop the mark and show a
+     *  plain field. */
+    secret: z.literal(true).optional(),
+    /** This one question may be skipped while the others are answered (ADR-0135, November 6, 2026): its provider is told the
+     *  user skipped it, or it is left out where that is how the provider takes an unanswered question. The adapter adds it;
+     *  a host that predates it marks none, so no client offers a question's own Skip there. */
+    skippable: z.literal(true).optional() })).max(100).optional(),
   permissionChoices: z.array(z.object({ id, label: text, kind: z.enum(['allow-once', 'allow-session', 'allow-always', 'deny', 'cancel']), description: text.optional() })).optional(),
-  context: z.object({ toolName: text.optional(), toolCallId: id.optional(), command: text.optional(), cwd: text.optional(), details: text.optional(),
+  /** A **confirmation** (CONTEXT.md): a permission with nothing to fill in and nothing named to act on beyond its words, answered
+   * Allow once or Deny above the composer, the way a question is (issue #2149). The adapter adds it; a request without it,
+   * from any host that predates it, keeps the permission card's place. */
+  confirmation: z.literal(true).optional(),
+  context: z.object({ toolName: text.optional(), toolCallId: id.optional(), command: text.optional(), cwd: text.optional(),
+    /** The asking model's own words for what it asks (a **command summary**, ADR-0185). Absent when it gave none; Sotto never writes one. */
+    summary: text.optional(),
+    /** Set when Sotto asked the thread's own provider for the summary because the model sent none (ADR-0185): still waiting,
+     *  answered with `summary`, or failed. Absent when the summary is the model's own, or none was asked for. */
+    summaryAsk: z.enum(['waiting', 'answered', 'failed']).optional(),
+    /** What a request that is not a command does, and the path or address it acts on, for the card's head (ADR-0185). */
+    action: text.optional(), target: text.optional(),
+    /** The rest of what is asked, in readable lines: a setting beside a command in words, and otherwise every field and change. */
+    details: text.optional(),
     /** A plan the agent asks the user to accept, in its parts (Cursor's `cursor/create_plan`, ADR-0128); `steps` is Markdown. */
     plan: z.object({ name: text.optional(), overview: text.optional(), steps: text.optional() }).strict().optional() }).optional(),
   /** A question the user may skip: its provider takes a decline and the turn goes on (ADR-0135, October 27, 2026). The
@@ -353,11 +512,18 @@ export const agentRequestSchema = z.object({
   skippable: z.literal(true).optional(),
   delivery: z.literal('uncertain').optional(),
   answerRetryReady: z.literal(true).optional(),
+  /** A **secret request** (CONTEXT.md, ADR-0219): the card's fields by name and label, never a value. Sotto adds it to its
+   * own request; no provider does. A client that predates it shows the request's words and its one choice, Decline. */
+  secretRequest: secretRequestCardSchema.optional(),
   /** When the host's coordinator first showed this request (ADR-0135), so a client can say how long it has waited.
    * The host adds it; no provider does. Absent from hosts that predate it, which say no wait at all. */
   since: z.string().datetime().optional(),
 })
-export const agentQuestionAnswersSchema = z.record(id, z.object({ optionIds: z.array(id).max(100), text: text.optional() }).strict())
+/** At most this many questions answered in one answer: far more than any question card asks (#2273). */
+export const AGENT_QUESTION_ANSWERS_MAX = 1_000
+/** One question's answer: its choices and words, or `skipped` for a `skippable` question the user skipped, with neither. */
+export const agentQuestionAnswersSchema = boundedRecord(id, z.object({ optionIds: z.array(id).max(100), text: text.optional(), skipped: z.literal(true).optional() }).strict()
+  .refine(answer => !answer.skipped || (answer.optionIds.length === 0 && !answer.text), 'A skipped question takes no answer.'), AGENT_QUESTION_ANSWERS_MAX)
 export type AgentQuestionAnswers = z.infer<typeof agentQuestionAnswersSchema>
 const handoverCount = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER)
 /**
@@ -381,15 +547,24 @@ export const threadHandoverProofSchema = z.object({ prefixLength: z.number().int
   /** The first message's Sotto message ID, once its send said it: the only message a copy without the words may split. */
   messageId: id.optional() }).strict()
 export type ThreadHandoverProof = z.infer<typeof threadHandoverProofSchema>
+/** A thread Sotto moved off a model its provider stopped offering (ADR-0171): from and to by name, and when. */
+export const threadModelMovedSchema = z.object({ from: z.string().min(1).max(300), to: z.string().min(1).max(300), at: z.string().datetime() })
+export type ThreadModelMoved = z.infer<typeof threadModelMovedSchema>
 /**
  * The thread a **continued thread** continues (ADR-0089): its Sotto thread ID, its provider, when, and the proof of the
  * handover its first message carried, once that message was sent.
  */
 export const threadContinuedFromSchema = z.object({ threadId: id, provider: providerIdSchema, at: z.string().datetime(),
-  handover: threadHandoverProofSchema.optional() }).strict()
+  handover: threadHandoverProofSchema.optional(),
+  /** A thread moved here from another machine (#1178): that machine's host ID, as the desktop that moved it names it. Read leniently. */
+  host: z.string().min(1).max(512).optional().catch(undefined) }).strict()
 export type ThreadContinuedFrom = z.infer<typeof threadContinuedFromSchema>
-/** One thread that continues this one on another provider (ADR-0089): its Sotto thread ID, its provider and when. */
-export const threadContinuedInSchema = z.object({ threadId: id, provider: providerIdSchema, at: z.string().datetime() }).strict()
+/**
+ * One thread that continues this one on another provider (ADR-0089), or on another machine (#1178): its Sotto thread ID,
+ * its provider and when, and for a move the host ID of the machine it went to. `host` is read leniently.
+ */
+export const threadContinuedInSchema = z.object({ threadId: id, provider: providerIdSchema, at: z.string().datetime(),
+  host: z.string().min(1).max(512).optional().catch(undefined) }).strict()
 export type ThreadContinuedIn = z.infer<typeof threadContinuedInSchema>
 /** The most continuations a thread's record names, the newest kept, so a record cannot grow without end. */
 export const THREAD_CONTINUED_IN_MAX = 100
@@ -437,6 +612,12 @@ export const agentMessageSchema = z.object({
    */
   wakeUp: z.literal(true).optional().catch(undefined),
   /**
+   * Set on a reply the provider made of its own API error, such as Claude Code's "You've hit your limit" (#2234), from
+   * the provider's own marking of it, never from its text. Watcher's room shows no such reply while Restart stopped
+   * threads is on: the room's band is the one notice. An older reader drops the field and shows the reply.
+   */
+  providerError: z.literal(true).optional().catch(undefined),
+  /**
    * Set beside `wakeUp` on a wake-up that carried only news of the thread's delegations (ADR-0081, October 19, 2026), from
    * the host's own record of the send. The agent read it; no window or phone shows it. An older reader drops the field and
    * shows the wake-up as Sotto's.
@@ -475,9 +656,15 @@ const agentThreadSummarySchema = z.object({
   runningTurnStartedAt: z.string().optional(),
 }).strict()
 export type AgentThreadSummary = z.infer<typeof agentThreadSummarySchema>
+/**
+ * Of a submodule row's commits not on any remote, the ones its FETCH_HEAD says were fetched by their hash from
+ * `remote`, so they may already be there (#687). They stay in `unpushedCommitCount` and still need the tick.
+ */
+const fetchedByHashSchema = z.object({ remote: z.string(), commitCount: z.number().int().positive() })
 export const worktreeReclaimPreviewSchema = z.object({
   path: z.string(), branch: z.string().optional(), dirty: z.boolean(), ignored: z.array(z.string()),
-  repositories: z.array(z.object({ path: z.string(), changeCount: z.number().int().nonnegative(), unpushedCommitCount: z.number().int().nonnegative().optional(), kind: z.enum(['worktree', 'repository']) })),
+  repositories: z.array(z.object({ path: z.string(), changeCount: z.number().int().nonnegative(), unpushedCommitCount: z.number().int().nonnegative().optional(), kind: z.enum(['worktree', 'repository']),
+    fetchedByHash: fetchedByHashSchema.optional() })),
   items: z.array(z.object({ path: z.string(), bytes: z.number().nonnegative(), fileCount: z.number().int().nonnegative() })),
   untracked: z.array(z.string()),
   outsideLink: z.string().optional(),
@@ -508,6 +695,10 @@ export const agentWorktreeSchema = z.object({
   /** When Sotto reclaimed this worktree's folder. The branch and the thread stay; the next send puts
    * the folder back on that branch (ADR-0041). Absent while the folder is there. */
   reclaimedAt: z.string().optional(),
+  /** The commit a reclaimed folder had checked out on no branch, a detached HEAD a cleanup rule removed because a branch
+   * or remote branch has it; the next send puts the folder back on it, detached (ADR-0041). Absent while the folder is
+   * there, and for a folder that was on a branch. */
+  detachedCommit: z.string().optional(),
   /** The worktree checks `branch` out as it stands instead of cutting a new branch from the base: a pull request
    * checked out into a worktree of its own, whose branch the first send puts in the new folder. */
   checkoutBranch: z.boolean().optional(),
@@ -540,22 +731,44 @@ export const agentThreadSchema = z.object({
   /** Optional phone projection mark; absent unless the client accepts watcher-phone. */
   watchedByWatcher: z.boolean().optional(),
   hostLabel: z.string().max(80).optional(), remoteHost: z.boolean().optional(), clientConnected: z.boolean().optional(),
-  /** Set by the desktop while this thread's host restarts for an update and the desktop reconnects to it (ADR-0040). */
+  /** Set by the desktop while this thread's host connection is being re-established (ADR-0040, ADR-0053). */
   clientReconnecting: z.boolean().optional(),
+  /** Set alongside `clientReconnecting` only when the desktop asked the host to restart for an update (ADR-0040). */
+  clientRestartingForUpdate: z.boolean().optional(),
   hostId: z.uuid().optional(),
   id, providerId: providerIdSchema.optional(), projectId: providerEntityId, title: id, modelId: z.string(),
   kind: agentThreadKindSchema.optional(),
+  /** An owned Climb judge. Its provider must never offer tools or inherited customizations. */
+  councilJudge: z.literal(true).optional(),
   /**
    * The thread that delegated work to this one (ADR-0081), by its Sotto thread ID and nothing else. Sotto's record, kept on
    * the thread's own record so it survives a restart; absent on every thread no other thread started, and from older hosts.
    */
   delegatedBy: id.optional(),
+  /** The user turned Dynamic on for this thread (ADR-0191): Sotto's own record, read through `isDynamicThread`. */
+  dynamic: z.literal(true).optional().catch(undefined),
+  /** The user turned model routing on for this thread (ADR-0207): Sotto's own record, read through `isRoutedThread`. */
+  routed: z.literal(true).optional().catch(undefined),
+  /** The thread is an owlet (ADR-0213): its name and role, Sotto's own record. Absent on every other thread and from older hosts. */
+  owlet: agentOwletSchema.optional().catch(undefined),
+  /** What this thread's provider session has been told of Dynamic (ADR-0191), read through `overseerNoteFor`. */
+  dynamicSession: z.object({ created: z.boolean(), told: z.boolean(), createdNote: dynamicNoteDigestSchema.optional(), toldNote: dynamicNoteDigestSchema.optional(),
+    noteHeard: z.literal(true).optional(), noteOwed: z.literal(true).optional() }).strict().optional().catch(undefined),
+  /** Live swarm membership, supplied by its owner only while worker-swarms is on. */
+  swarm: z.object({ id, leadThreadId: id, index: z.number().int().nonnegative().optional(), count: z.number().int().positive(),
+    synthesisDone: z.boolean().optional(), synthesisFailed: z.enum(['failed', 'stopped']).optional(), stopped: z.boolean().optional(), done: z.number().int().nonnegative(), failed: z.number().int().nonnegative(), queued: z.number().int().nonnegative(),
+    state: z.enum(['planned', 'queued', 'working', 'background', 'answered', 'failed', 'stopped', 'paused', 'unknown', 'refused']).optional() }).strict().optional(),
   /**
    * The thread this one continues on another provider (ADR-0089), and the threads that continue this one, newest last.
    * Sotto's record, kept on each thread's own record so the links survive a restart; absent on every other thread, and
    * from older hosts. A value this build cannot read drops the link rather than the thread.
    */
   continuedFrom: threadContinuedFromSchema.optional().catch(undefined),
+  /**
+   * Sotto moved this thread off a model its provider stopped offering (ADR-0171): the two models' names and when. The
+   * thread's note follows the last message written before then. Present only when the names differ. Sotto's record.
+   */
+  modelMoved: threadModelMovedSchema.optional().catch(undefined),
   continuedIn: z.array(threadContinuedInSchema).max(THREAD_CONTINUED_IN_MAX).optional().catch(undefined),
   /**
    * The thread this one began from, when it was an agent continued as its own thread or a fork at a reply (#1028). Sotto's
@@ -575,10 +788,10 @@ export const agentThreadSchema = z.object({
   /** The provider's own permission mode this thread is set to, where the provider names its own. */
   providerMode: providerEntityId.optional(),
   /**
-   * The user turned fast mode on for this thread (ADR-0143). It is the choice, not what runs: on a model without fast
-   * mode the thread runs at normal speed and keeps the choice for a model that has it. Absent when off, and from older hosts.
+   * Compatibility alias for speed fast (ADR-0143). A named speed takes precedence; absent on older hosts and at Standard.
    */
   fastMode: z.boolean().optional(),
+  speed: agentSpeedSchema.nullable().optional(),
   status: z.enum(['idle', 'running', 'error']),
   workingDirectory: z.string().optional(), worktree: agentWorktreeSchema.optional(),
   /** The last stacked Git action run on this thread's folder, as it runs and once it is over (ADR-0027). */
@@ -614,6 +827,8 @@ export const agentThreadSchema = z.object({
   scheduledRestart: scheduledRestartSchema.optional().catch(undefined),
   /** Sotto organization only: does not close native work or suppress attention. */
   workspaceSettledAt: z.string().datetime().nullable().optional(),
+  /** Host-owned snooze (ADR-0175): null when awake, absent on older hosts and stable. */
+  snoozedUntil: z.string().datetime().nullable().optional(),
   /** False only before Sotto dispatches native creation. Unknown is conservatively locked. */
   nativeSessionStarted: z.boolean().optional(),
   /** The thread's provider session is open on its host now: its client is running and holds the session, so the next
@@ -682,6 +897,11 @@ export const agentThreadSchema = z.object({
   historySaveNotice: z.string().max(600).optional(),
   /** A native request refused because Sotto could not show it; never a pending request or an approval. */
   requestNotice: z.string().max(600).optional(),
+  /**
+   * Sotto's message IDs of the newest steers the provider admitted but never took, because the turn they were sent into
+   * ended first (#1408). Not sent, and never sent again: the coordinator settles each one's delivery from this. Newest last.
+   */
+  notTakenMessageIds: z.array(id).max(NOT_TAKEN_MESSAGE_IDS_MAX).optional().catch(undefined),
   /** Changes only on a confirmed native rewind; cached activity must not cross it. */
   historyEpoch: z.string().optional(),
 })
@@ -692,6 +912,8 @@ export const agentCapabilitiesSchema = z.object({
   configureThread: z.boolean().optional(), skills: z.boolean().optional(),
   /** False when a started thread can change only its permission mode, not its model or reasoning. */
   configureThreadModel: z.boolean().optional(),
+  /** True where a started thread keeps its model but can still change its effort, as a Devin thread can. */
+  configureThreadEffort: z.boolean().optional(),
   steer: z.boolean().optional(),
   compact: z.boolean().optional(),
 })
@@ -715,6 +937,8 @@ export type AgentProviderStatus = z.infer<typeof agentProviderStatusSchema>
  * is left waiting to reconcile, so a window may say that nothing changed; the option chips read this exact sentence.
  */
 export const PROVIDER_REJECTED_ACTION = 'The provider rejected this action. Check its current permissions and account status.'
+/** A steer the provider admitted whose turn ended before taking it (#1408): it was not sent. */
+export const STEER_NOT_TAKEN = 'The turn ended before it took this steer, so nothing was sent. Send it again as a new message.'
 /** What main answers when the provider did not say whether it took an action; Sotto keeps it and checks it later. */
 export const PROVIDER_RESULT_UNCONFIRMED = 'The provider did not confirm the result. Sotto will reconcile the existing action when reconnected; it will not resend it.'
 /** What main answers when a folder sent as existing is not there, so nothing was added and no folder was made. */
@@ -736,8 +960,8 @@ export type ClientChannel = z.infer<typeof clientChannelSchema>
 /**
  * Why an update did not finish, as a code the tile words for itself: `download` when the installer could not fetch the
  * new version, `install-step` when mise installed Grok Build but its package's own install step did not finish,
- * `not-listed` when mise's version list did not have the published version even after Sotto cleared mise's cache of it,
- * so nothing was installed, and `installer` for anything else the installer refused.
+ * `not-listed` when mise's version list did not have the published version even after Sotto cleared mise's cache of it
+ * and either held another build of it, so nothing was installed, or installing it anyway failed, and `installer` for anything else the installer refused.
  */
 export const clientUpdateFailureSchema = z.enum(['download', 'install-step', 'installer', 'not-listed'])
 export type ClientUpdateFailure = z.infer<typeof clientUpdateFailureSchema>
@@ -775,7 +999,10 @@ export const clientUpdateRunSchema = z.object({ total: z.number().int().min(1).m
   line: z.array(providerIdSchema).max(8).optional() })
 export type ClientUpdateRun = z.infer<typeof clientUpdateRunSchema>
 /** One connected host's catalog, as the desktop keeps it apart from the others when it combines threads. */
-export const agentClientHostSchema = z.object({ hostId: z.uuid(), connected: z.boolean(), models: z.array(agentModelSchema),
+export const agentClientHostSchema = z.object({ hostId: z.uuid(), connected: z.boolean(),
+  /** True while the host's connection dropped and Sotto holds its threads on screen while reconnecting. */
+  reconnecting: z.literal(true).optional(),
+  models: z.array(agentModelSchema),
   capabilities: agentCapabilitiesSchema, providers: z.array(agentProviderStatusSchema).optional(),
   /** The host's client updates and its update line, sent only from a host that offers `client-updates` (ADR-0042). */
   clientUpdates: z.array(providerClientUpdateSchema).max(PROVIDER_COUNT).optional(), clientUpdateRun: clientUpdateRunSchema.optional(),
@@ -857,6 +1084,7 @@ export const subscriptionAccountSchema = z.object({
     defaultReasoningEffort: z.string().optional(),
     /** As on `agentModelSchema.fastMode`: present only when the model offers fast mode. */
     fastMode: agentModelFastModeSchema.optional(),
+    speeds: z.array(agentModelSpeedSchema).max(2).optional(),
   })),
   defaultModelId: z.string().optional(), allowCustomModel: z.boolean().optional(),
 })
@@ -866,7 +1094,7 @@ export function isSubscriptionReasoning(provider: string): provider is Subscript
 }
 
 export const PROVIDER_LABELS: Readonly<Record<ProviderId, string>> = {
-  codex: 'Codex', claude: 'Claude Code', grok: 'Grok Build', devin: 'Devin', muse: 'Muse', opencode: 'OpenCode', cursor: 'Cursor', deepseek: 'DeepSeek Harness',
+  codex: 'Codex', claude: 'Claude Code', grok: 'Grok Build', devin: 'Devin', muse: 'Muse', opencode: 'OpenCode', cursor: 'Cursor', deepseek: 'DeepSeek', hermes: 'Hermes', pi: 'Pi', antigravity: 'Antigravity',
 }
 const THREAD_PROVIDERS_CONNECTED = 'Thread providers connected'
 /** The bounded success vocabulary old hosts use, including a default provider discovered during connect. */
@@ -880,6 +1108,8 @@ export function providerConnectionNotice(state: Pick<AgentState, 'host' | 'confi
 /** The provider a model's `provider` label names, by the provider's id or its name in any case; undefined for any other label. */
 export function providerIdOfLabel(label: string): ProviderId | undefined {
   const name = label.trim().toLowerCase()
+  // Older saved catalogs used the client's full name. Keep their provider identity after the display rename.
+  if (name === 'deepseek harness') return 'deepseek'
   return providerIdSchema.options.find(id => id === name || PROVIDER_LABELS[id].toLowerCase() === name)
 }
 export const agentConfigurationSchema = z.object({
@@ -906,10 +1136,20 @@ export const agentConfigurationSchema = z.object({
    */
   museDisableSandbox: z.boolean().default(false),
   /**
-   * The effort a Claude thread on Ultracode runs at on this machine (ADR-0148), Extra high unless changed in Settings →
+   * The effort a Claude thread on Ultracode runs at on this machine (ADR-0148), XHigh unless changed in Settings →
    * Providers → Claude Code. Read at every launch and every send, so a change reaches a thread with its next message.
    */
   claudeUltracodeEffort: z.enum(ULTRACODE_EFFORTS).default(DEFAULT_ULTRACODE_EFFORT),
+  /**
+   * How Antigravity signs in on this machine, as T3 Code offers it (ADR-0212): a Google account by default, Gemini
+   * Enterprise with a Google Cloud project and location, a Gemini API key, or Agent Platform (Vertex AI) with a key or a
+   * project and location. A key is never here: it is the credential store's `antigravity` slot. Read before every start.
+   */
+  antigravitySignInMethod: z.enum(ANTIGRAVITY_SIGN_IN_METHODS).default('oauth-personal'),
+  antigravityProject: z.string().max(256).default(''),
+  antigravityLocation: z.string().max(64).default(''),
+  /** The `agy` Settings names, as T3's Binary path: used in place of Sotto's download and `agy` on PATH. Empty for neither. */
+  antigravityBinaryPath: z.string().max(4_096).default(''),
   /**
    * What a new thread in a project starts on, apart from the coordinator's reasoning model and effort
    * (issue #347): the model a create-thread that leaves one unset takes, empty until chosen so an existing
@@ -921,6 +1161,8 @@ export const agentConfigurationSchema = z.object({
    */
   newThreadModelId: z.string().max(6_144),
   newThreadReasoningEffort: z.string().max(64).default(''),
+  /** The speed a person’s New thread opens at where its model offers it. Standard is null or absent. */
+  newThreadSpeed: agentSpeedSchema.nullable().optional(),
   newThreadRuntimeMode: agentRuntimeModeSchema.optional(),
 }).strict()
 export type AgentConfiguration = z.infer<typeof agentConfigurationSchema>
@@ -928,6 +1170,7 @@ export const defaultAgentConfiguration = (): AgentConfiguration => ({
   provider: 'codex',
   enabled: false, projectsDirectory: '', defaultModelId: '',
   reasoning: 'none', reasoningModel: '', reasoningEffort: '', checkClientUpdates: true, museDisableSandbox: false, claudeUltracodeEffort: DEFAULT_ULTRACODE_EFFORT,
+  antigravitySignInMethod: 'oauth-personal', antigravityProject: '', antigravityLocation: '', antigravityBinaryPath: '',
   newThreadModelId: '', newThreadReasoningEffort: '',
 })
 
@@ -978,8 +1221,23 @@ export const agentStateSchema = z.object({
   threadDeletePreview: threadDeletePreviewSchema.optional(),
   threadClearPreview: threadClearPreviewSchema.optional(),
   threadClearResult: threadClearResultSchema.optional(),
+  /**
+   * A refusal because the checkout guard is held (#1823), on that reply alone: present for every such refusal, with the
+   * thread holding the folder when a thread does, so the window offers to open it. Keyed for the window by the router.
+   */
+  checkoutHold: z.object({ threadId: z.string().min(1).optional() }).optional(),
   clientScoped: z.boolean().optional(),
-  connections: z.array(z.object({ hostId: z.uuid(), name: z.string(), kind: z.enum(['local', 'remote']), connected: z.boolean() })).optional(),
+  /**
+   * `browser`: present while the host offers Sotto's browser for its own threads to this computer (ADR-0198), numbering
+   * the connection it came on, so a page watched over an earlier connection is watched again over this one.
+   */
+  connections: z.array(z.object({ hostId: z.uuid(), name: z.string(), kind: z.enum(['local', 'remote']), connected: z.boolean(), browser: z.number().int().positive().optional(),
+    /** A paired host that shows its threads' 3D models here (`plugin-meshy-models`; the Meshy plan's ticket 6, part 2). */
+    models3d: z.literal(true).optional(),
+    /** The host makes owlets (`owlets`, ADR-0213), so it can be an owlet's home computer. */
+    owlets: z.literal(true).optional(),
+    /** A paired host that reads Antigravity swarm boards (`antigravity-swarm-board`, ADR-0223). */
+    swarmBoard: z.literal(true).optional() })).optional(),
   hostId: z.uuid().optional(),
   configuration: agentConfigurationSchema,
   skillCatalogs: z.array(agentSkillCatalogSchema).optional(),
@@ -1028,7 +1286,20 @@ export const agentStateSchema = z.object({
    * it or the provider says otherwise, and takes no other action on the thread meanwhile. Absent when there are none.
    */
   unconfirmedSettings: z.array(agentThreadOptionsSchema.extend({ threadId: id })).max(1_000).optional(),
-  credentials: z.object({ reasoning: z.boolean(), secure: z.boolean() }),
+  /**
+   * On the main window's whole read of the state: the number main gave the read, which the complete broadcast after it
+   * names to mark the records it repeats from it (`AgentThreadsBroadcast.repeats`, #2733). The page keeps it to itself.
+   */
+  readRevision: z.number().int().nonnegative().optional(),
+  /**
+   * The choice kept for each thread's next turn (CONTEXT.md **Next-turn choice**, ADR-0192): what the user pressed on its
+   * chips while it worked, only where it differs from what the thread runs on. Main sends it once the thread rests, before
+   * its queue sends anything, and nothing of it reaches the provider before. Absent when none waits.
+   */
+  nextTurnSettings: z.array(agentThreadOptionsSchema.extend({ threadId: id })).max(1_000).optional(),
+  /** Each routed thread's last routing (CONTEXT.md **Router pick**, ADR-0207), kept in memory only. Absent when there is none. */
+  routerPicks: z.array(routerPickSchema).max(1_000).optional(),
+  credentials: z.object({ reasoning: z.boolean(), secure: z.boolean(), /** Whether Antigravity's key is saved; the key itself never leaves main (ADR-0212). */ antigravity: z.boolean().optional() }),
   reasoningAccounts: z.array(subscriptionAccountSchema).default([]),
   /** Whether the user keeps local history; the window persists its startup shell only when true. */
   historyEnabled: z.boolean().optional(),
@@ -1072,17 +1343,36 @@ export interface AgentThreadsBroadcast {
   removed?: string[]
   /** Every thread's Sotto ID in order, when the order or the threads differ from `base`'s. Absent when they do not. */
   order?: string[]
+  /**
+   * On a complete list (`base` null) after the main window read the whole state: the read it follows (`readRevision`)
+   * and the positions in `changed` whose record is the same as that read's. A page holding that read keeps its own
+   * copies of those records rather than taking them in anew; one that does not takes the list as it is (#2733).
+   */
+  repeats?: { read: number; positions: number[] }
 }
-export type AgentHostSnapshotBroadcast = Omit<AgentHostSnapshot, 'models' | 'clientHosts' | 'threads'> & {
+/** A part of the shell a broadcast may keep: any field but its host (ADR-0028, October 30 kept parts). */
+export type KeptPart = Exclude<keyof AgentState, 'host'>
+/** A part of the shell's host a broadcast may keep: any field but its threads. */
+export type KeptHostPart = Exclude<keyof AgentHostSnapshot, 'threads'>
+type CompleteHostBroadcast = Omit<AgentHostSnapshot, 'models' | 'clientHosts' | 'threads'> & {
   models: AgentModelCatalogBroadcast
   clientHosts?: AgentClientHostBroadcast[]
   threads: AgentThreadsBroadcast
 }
+/** A broadcast after retained parts are restored, before catalogs and thread records are reassembled. */
+export type CompleteAgentStateBroadcast = Omit<AgentState, 'host'> & { host: CompleteHostBroadcast }
+export type AgentHostSnapshotBroadcast = Partial<Omit<CompleteHostBroadcast, 'threads'>> & {
+  threads: AgentThreadsBroadcast
+  /** The host's parts this broadcast left out, as the broadcast its threads are measured from had them (`kept`). */
+  kept?: KeptHostPart[]
+}
 /**
  * What actually crosses `sotto:agents:state`: `AgentState` with its catalogs replaced by `AgentModelCatalogBroadcast`
- * and its threads by `AgentThreadsBroadcast`.
+ * and its threads by `AgentThreadsBroadcast`. `kept` names the parts this broadcast left out, at the top and in `host`,
+ * because they hold what the broadcast its threads are measured from held (ADR-0028, October 30 kept parts): they are
+ * absent here, and the page puts them back before anything reads the state.
  */
-export type AgentStateBroadcast = Omit<AgentState, 'host'> & { host: AgentHostSnapshotBroadcast }
+export type AgentStateBroadcast = Partial<Omit<AgentState, 'host'>> & { host: AgentHostSnapshotBroadcast; kept?: KeptPart[] }
 
 const PRIMARY_CATALOG_KEY = '__primary__'
 
@@ -1124,6 +1414,25 @@ export const agentCommandReceiptSchema = agentStateSchema.extend({
 export type AgentCommandReceipt = z.infer<typeof agentCommandReceiptSchema>
 
 /**
+ * `host.threads` as a command's reply carries it to a page that asked for changed thread records (ADR-0028, October 30 amendment):
+ * the shape of a broadcast's (`AgentThreadsBroadcast`), measured from the last broadcast the window was sent and moving
+ * nothing, so the page puts the whole array back from the records it holds. Unlike a broadcast's, the preload checks it,
+ * each changed record against the thread schema, as it checked every record of a whole reply.
+ */
+export const agentChangedThreadRecordsSchema = z.object({ revision: z.number().int().nonnegative(), base: z.number().int().nonnegative().nullable(),
+  changed: z.array(agentThreadSchema), removed: z.array(z.string()).optional(), order: z.array(z.string()).optional(),
+  /** As on a broadcast's complete list after a whole read (`AgentThreadsBroadcast.repeats`, #2733). */
+  repeats: z.object({ read: z.number().int().nonnegative(), positions: z.array(z.number().int().nonnegative()) }).strict().optional() }).strict()
+export type AgentChangedThreadRecords = z.infer<typeof agentChangedThreadRecordsSchema>
+/** A command receipt whose threads are the changes since the window's last broadcast (`agentChangedThreadRecordsSchema`). */
+export const agentCommandChangedThreadRecordsReceiptSchema = agentCommandReceiptSchema.extend({
+  host: agentCommandReceiptSchema.shape.host.extend({ threads: agentChangedThreadRecordsSchema }),
+})
+export type AgentCommandChangedThreadRecordsReceipt = z.infer<typeof agentCommandChangedThreadRecordsReceiptSchema>
+/** What a page may ask of a command's reply, beside the command: `changedThreadRecords` for its threads as changed thread records. */
+export const agentCommandReplyOptionsSchema = z.object({ changedThreadRecords: z.literal(true) }).strict()
+
+/**
  * One viewed thread's history, pushed and fetched apart from the shell stream: its messages and the
  * activity beside them. Activity is the larger half by far — a working thread reports hundreds of
  * records — and, like the messages, only the open pane draws it.
@@ -1133,6 +1442,11 @@ export const agentThreadDetailSchema = z.object({
   activities: z.array(agentActivitySchema).max(MAX_AGENT_ACTIVITIES).optional(),
   /** True when older messages are still in the thread store; the pane offers Show earlier messages. */
   earlierAvailable: z.boolean().optional(),
+  /**
+   * The steps above a phone's **step window** (ADR-0194), as its host last cut it. Only a client that accepts
+   * `step-window` is sent it; no desktop is.
+   */
+  earlierSteps: z.number().int().nonnegative().optional(),
 }).strict()
 export type AgentThreadDetail = z.infer<typeof agentThreadDetailSchema>
 export const agentThreadDetailResultSchema = agentThreadDetailSchema.nullable()
@@ -1154,15 +1468,25 @@ export const agentActivityDeltaSchema = z.union([
   z.object({ record: agentActivitySchema }).strict(),
   z.object({ id: z.string(), removed: z.literal(true) }).strict(),
 ])
-export type AgentActivityDelta = z.infer<typeof agentActivityDeltaSchema>
+/**
+ * The text a running record's output, its text or both grew by at their end, when nothing else about it changed: a
+ * command streaming its output costs the new lines, not the record. Only the main window is sent it (`appends` on
+ * `subscribeThreadDetail`); every other reader, a socket client among them, is sent the record whole, so the host
+ * protocol's activity delta is still a record or a removal (`agentActivityDeltaSchema`).
+ */
+export type AgentActivityAppend = { id: string; appendOutput?: string; appendText?: string }
+export type AgentActivityDelta = z.infer<typeof agentActivityDeltaSchema> | AgentActivityAppend
 export const agentThreadDetailDeltaSchema = z.object({
   threadId: id, baseRevision: z.number().int().nonnegative(), revision: z.number().int().nonnegative(),
   messageDeltas: z.array(agentMessageDeltaSchema),
   activityDeltas: z.array(agentActivityDeltaSchema).max(MAX_AGENT_ACTIVITIES),
 }).strict()
-export type AgentThreadDetailDelta = z.infer<typeof agentThreadDetailDeltaSchema>
+export type AgentThreadDetailDelta = Omit<z.infer<typeof agentThreadDetailDeltaSchema>, 'activityDeltas'> & { activityDeltas: AgentActivityDelta[] }
 export const agentThreadDetailUpdateSchema = z.union([agentThreadDetailSchema, agentThreadDetailDeltaSchema])
-export type AgentThreadDetailUpdate = z.infer<typeof agentThreadDetailUpdateSchema>
+export type AgentThreadDetailUpdate = AgentThreadDetail | AgentThreadDetailDelta
+
+/** Whether a thread is Watcher's own: its conversation or the history it keeps. */
+export const isWatcherKind = (thread: Pick<AgentThread, 'kind'>): boolean => thread.kind === 'watcher' || thread.kind === 'watcher-history'
 
 /**
  * Whether a message is a visual an agent drew (ADR-0056): Sotto's own `visual:` message, carrying the visual. This is
@@ -1198,13 +1522,19 @@ export function summarizeThread(thread: { readonly messages: readonly AgentMessa
       lastMessageAt = message.createdAt
     }
   }
-  const running = activities.filter(record => record.kind === 'turn' && record.status === 'running')
-    .sort((first, second) => first.sequence - second.sequence).at(-1)
+  const runningTurnStartedAt = runningTurnStart(activities)
   return { messageCount: messages.length, activityCount: activities.length,
     ...(lastMessageAt === undefined ? {} : { lastMessageAt }),
     ...(lastUser === undefined ? {} : { lastUser: cut(lastUser) }),
     ...(lastAssistant === undefined ? {} : { lastAssistant: cut(lastAssistant) }),
-    ...(running?.startedAt === undefined ? {} : { runningTurnStartedAt: running.startedAt }) }
+    ...(runningTurnStartedAt === undefined ? {} : { runningTurnStartedAt }) }
+}
+/** When the turn a thread's activity records say is running began: the start of the latest running activity record of a turn, or none. */
+export function runningTurnStart(activities: readonly AgentActivity[] | undefined): string | undefined {
+  let running: AgentActivity | undefined
+  // The last of the highest sequence, as a stable sort by sequence would end.
+  for (const record of activities ?? []) if (record.kind === 'turn' && record.status === 'running' && (!running || record.sequence >= running.sequence)) running = record
+  return running?.startedAt
 }
 /**
  * Whether a thread's provider writes Sotto's short text for it: its title, its branch name and its Git
@@ -1253,14 +1583,31 @@ function threadShell(thread: AgentThread): AgentThread {
 export function agentShell(state: AgentState): AgentState {
   return { ...state, host: { ...state.host, threads: state.host.threads.map(threadShell) } }
 }
+/**
+ * At most this many ignored items, and nested repositories, in one removal's confirmation (#2273). Each list is the
+ * folder's own, sent back whole, so the caps sit far above real folders: 62 checkouts on the development machine had at
+ * most 90 ignored items (November 5, 2026).
+ */
+export const WORKTREE_CONFIRMED_ITEMS_MAX = 10_000
+export const WORKTREE_CONFIRMED_REPOSITORIES_MAX = 1_000
+/** What the user confirmed goes with a worktree folder (ADR-0041), as Remove worktree and Delete thread… send it. */
+const worktreeConfirmations = {
+  confirmedIgnored: z.array(z.string()).max(WORKTREE_CONFIRMED_ITEMS_MAX).optional(),
+  confirmedItems: z.array(z.object({ path: z.string(), fileCount: z.number().int().nonnegative() }).strict()).max(WORKTREE_CONFIRMED_ITEMS_MAX).optional(),
+  confirmedRepositories: z.array(z.object({ path: z.string(), changeCount: z.number().int().nonnegative(), unpushedCommitCount: z.number().int().nonnegative().optional(),
+    kind: z.enum(['worktree', 'repository']), fetchedByHash: fetchedByHashSchema.strict().optional() }).strict()).max(WORKTREE_CONFIRMED_REPOSITORIES_MAX).optional(),
+}
 export const agentCommandSchema = z.discriminatedUnion('type', [
   // Re-extend defaulted fields: Zod 4 applies defaults through partial(), resetting omitted settings.
   // `newThreadRuntimeMode: null` puts the default back to the provider's own: unlike undefined, JSON carries it to a host.
   // `hostId` is the desktop window's alone: the connected host whose own settings the patch changes, which the router
   // reads and never sends on (ADR-0074). Without it a patch goes to the selected host, and new-thread defaults to this computer.
   z.object({ type: z.literal('configure'), patch: agentConfigurationSchema.partial().extend({ provider: providerIdSchema.optional(), reasoningEffort: z.string().max(64).optional(), checkClientUpdates: z.boolean().optional(), museDisableSandbox: z.boolean().optional(), newThreadReasoningEffort: z.string().max(64).optional(),
-    claudeUltracodeEffort: z.enum(ULTRACODE_EFFORTS).optional(), newThreadRuntimeMode: agentRuntimeModeSchema.nullable().optional() }), hostId: z.uuid().optional() }).strict(),
-  z.object({ type: z.literal('credential'), slot: z.enum(['reasoning']), value: z.string().max(16_384) }).strict(),
+    claudeUltracodeEffort: z.enum(ULTRACODE_EFFORTS).optional(), newThreadRuntimeMode: agentRuntimeModeSchema.nullable().optional(),
+    // Antigravity's sign-in settings carry defaults, which a partial patch would otherwise fill in (ADR-0212).
+    antigravitySignInMethod: z.enum(ANTIGRAVITY_SIGN_IN_METHODS).optional(), antigravityProject: z.string().max(256).optional(), antigravityLocation: z.string().max(64).optional(),
+    antigravityBinaryPath: z.string().max(4_096).optional() }), hostId: z.uuid().optional() }).strict(),
+  z.object({ type: z.literal('credential'), slot: z.enum(['reasoning', 'antigravity']), value: z.string().max(16_384) }).strict(),
   // Setup and Settings show connection status themselves; this can only suppress the Threads notice.
   // `hostId` on a provider command is the desktop window's alone, like Update all's: Settings > Providers names this
   // computer, so its buttons never reach whichever host is selected for new work. The router reads it and never sends it on.
@@ -1301,7 +1648,11 @@ export const agentCommandSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('resume-followups'), threadId: id }).strict(),
   z.object({ type: z.literal('steer'), threadId: id, draftId: z.uuid(), text, attachments: agentAttachmentHandlesSchema.optional(), skills: agentSkillReferencesSchema.optional(), files: agentFileReferencesSchema.optional() }).strict(),
   z.object({ type: z.literal('cancel-draft') }).strict(),
-  z.object({ type: z.literal('create-project'), provider: providerIdSchema.optional(), title: id, path: z.string().max(4_096).optional(), useExisting: z.boolean().optional() }).strict(),
+  // `gitInit` runs `git init` in the folder the command makes, before the project is added: Watcher's add_project when the
+  // user asked for a repository (ADR-0073, November 12, 2026). Never with `useExisting`. A paired host takes it only when it
+  // lists `project-git-init`.
+  z.object({ type: z.literal('create-project'), provider: providerIdSchema.optional(), title: id, path: z.string().max(4_096).optional(), useExisting: z.boolean().optional(),
+    gitInit: z.literal(true).optional() }).strict(),
   z.object({ type: z.literal('select-project'), projectId: providerEntityId }).strict(),
   z.object({ type: z.literal('settle-project'), projectId: providerEntityId }).strict(),
   z.object({ type: z.literal('restore-project'), projectId: providerEntityId }).strict(),
@@ -1316,14 +1667,31 @@ export const agentCommandSchema = z.discriminatedUnion('type', [
    * to uncommitted changes: a thread whose worktree has them is kept (ADR-0140 decision 3).
    */
   z.object({ type: z.literal('preview-delete-thread'), threadId: id }).strict(),
-  z.object({ type: z.literal('delete-thread'), threadId: id, confirmedIgnored: z.array(z.string()).optional(), confirmedItems: z.array(z.object({ path: z.string(), fileCount: z.number().int().nonnegative() }).strict()).optional(), confirmedRepositories: z.array(z.object({ path: z.string(), changeCount: z.number().int().nonnegative(), unpushedCommitCount: z.number().int().nonnegative().optional(), kind: z.enum(['worktree', 'repository']) }).strict()).optional() }).strict(),
+  z.object({ type: z.literal('delete-thread'), threadId: id, ...worktreeConfirmations }).strict(),
   z.object({ type: z.literal('preview-clear-threads'), olderThanDays: clearThreadsAgeSchema }).strict(),
   z.object({ type: z.literal('clear-threads'), olderThanDays: clearThreadsAgeSchema, threadIds: z.array(id).min(1).max(THREAD_CLEAR_MAX) }).strict(),
   /** A pure Sotto-side edit of the thread's name; the trimmed title must not be empty. */
   z.object({ type: z.literal('rename-thread'), threadId: id, title: z.string().max(512) }).strict(),
+  /** Turn Dynamic on or off for a thread at rest (ADR-0191): a Sotto-side mark that its next send reads. */
+  z.object({ type: z.literal('set-thread-dynamic'), threadId: id, dynamic: z.boolean() }).strict(),
+  /** Turn model routing on or off for a thread (ADR-0207): a Sotto-side mark that its next send reads. */
+  z.object({ type: z.literal('set-thread-routed'), threadId: id, routed: z.boolean() }).strict(),
   /** Ask the thread's own provider for its name again, on the side, replacing a generated or stand-in one. */
   z.object({ type: z.literal('regenerate-thread-title'), threadId: id }).strict(),
+  /**
+   * A new owlet (ADR-0213), an Owl feature: its host makes its folder in its data folder, the project for that folder and
+   * the owlet's one thread there, which the window mints as `threadId`. Its provider must be one whose own memory Sotto
+   * turns off there. Nothing is sent to the provider until the user's first message.
+   */
+  z.object({ type: z.literal('create-owlet'), threadId: z.uuid(), name: z.string().max(OWLET_NAME_MAX * 2), role: z.string().max(OWLET_ROLE_MAX * 2), modelId: providerEntityId,
+    reasoningEffort: z.string().min(1).max(64).optional(), runtimeMode: agentRuntimeModeSchema.optional(), providerMode: providerEntityId.optional() }).strict(),
+  /** An owlet's new name, role or both (ADR-0213). Its folder keeps the name it was made with. */
+  z.object({ type: z.literal('set-owlet'), threadId: id, name: z.string().max(OWLET_NAME_MAX * 2).optional(), role: z.string().max(OWLET_ROLE_MAX * 2).optional() }).strict(),
   z.object({ type: z.literal('create-thread'), projectId: providerEntityId, title: id, modelId: providerEntityId,
+    /** The thread starts Dynamic (ADR-0191): a person's new thread, where Settings says new threads do. */
+    dynamic: z.literal(true).optional(),
+    /** The thread starts routed (ADR-0207): a person's new Claude Code thread, where Settings says new threads do. */
+    routed: z.literal(true).optional(),
     /** `user` when the title is the one the user typed, `default` when it is Sotto's stand-in name. */
     titleSource: z.enum(['user', 'default']).optional(),
     /** The Sotto thread ID the window already minted and is showing. Absent from older callers, which let main mint one. */
@@ -1339,7 +1707,8 @@ export const agentCommandSchema = z.discriminatedUnion('type', [
     /** A check its machine's queue started (#1312): a new worktree it gets is the machine's one check worktree for the
      * repository, moved to the check's commit. Watcher's and delegation's own starts only; a person's create-thread is refused. */
     check: z.literal(true).optional(),
-    reasoningEffort: z.string().min(1).max(64).optional(), runtimeMode: agentRuntimeModeSchema.optional(), providerMode: providerEntityId.optional() }).strict(),
+    reasoningEffort: z.string().min(1).max(64).optional(), runtimeMode: agentRuntimeModeSchema.optional(), providerMode: providerEntityId.optional(),
+    speed: agentSpeedSchema.nullable().optional(), fastMode: z.boolean().optional() }).strict(),
   /**
    * One of a thread's agents continued as a thread of its own (#1028). `threadId` is the agent's thread, so the command goes
    * to that thread's host, and `newThreadId` the thread to make, which the window mints. A Codex agent is forked by Codex
@@ -1366,7 +1735,7 @@ export const agentCommandSchema = z.discriminatedUnion('type', [
   /** Remove the thread's own worktree folder and keep its branch (ADR-0041). `withUncommittedChanges`
    * is the user's answer to the confirmation; without it a folder with uncommitted work is left alone. */
   z.object({ type: z.literal('preview-reclaim-thread-worktree'), threadId: id }).strict(),
-  z.object({ type: z.literal('reclaim-thread-worktree'), threadId: id, withUncommittedChanges: z.boolean().optional(), confirmedIgnored: z.array(z.string()).optional(), confirmedItems: z.array(z.object({ path: z.string(), fileCount: z.number().int().nonnegative() }).strict()).optional(), confirmedRepositories: z.array(z.object({ path: z.string(), changeCount: z.number().int().nonnegative(), unpushedCommitCount: z.number().int().nonnegative().optional(), kind: z.enum(['worktree', 'repository']) }).strict()).optional() }).strict(),
+  z.object({ type: z.literal('reclaim-thread-worktree'), threadId: id, afterSettle: z.literal(true).optional(), withUncommittedChanges: z.boolean().optional(), ...worktreeConfirmations }).strict(),
   agentWorkingCopySelectionSchema.extend({ type: z.literal('configure-thread-working-copy'), threadId: id }).strict(),
   /** T3's stacked Git action on the thread's folder: commit, push, create the pull request, or a prefix of the three (ADR-0027).
    * `filePaths` limits the commit to those files; `featureBranch` commits on a new `feature/` branch first; `allowDefaultBranch`
@@ -1397,7 +1766,23 @@ export const agentCommandSchema = z.discriminatedUnion('type', [
    * close or reopen, update the branch (`method` rebase for Update with rebase), or turn auto-merge on or off. Only for a
    * pull request the thread knows: its branch's own or one linked to it. */
   z.object({ type: z.literal('git-pull-request-action'), threadId: id, url: gitPullRequestUrlSchema, action: gitPullRequestActionSchema,
-    method: gitPullRequestMergeMethodSchema.optional() }).strict(),
+    method: gitPullRequestMergeMethodSchema.optional(),
+    /**
+     * From a paired client, the confirmation receipt its host gave for this very press (#1691): a merge, a close or an
+     * auto-merge without one is refused. The desktop's router asks for one after the user confirms in the window, and a
+     * window never names one itself.
+     */
+    confirmation: z.uuid().optional(),
+    /**
+     * From the desktop's window only: the read ID of the reading of the pull request the window showed when the user
+     * pressed, which its router names when it asks a paired host for a confirmation receipt, and never sends on (#1691).
+     */
+    readId: z.uuid().optional(),
+    /**
+     * Set only by the host's own socket server, from a receipt: the head commit the pull request must still be on, which
+     * `gh pr merge --match-head-commit` holds GitHub to. A paired client that sends it is refused.
+     */
+    matchHeadCommit: gitCommitIdSchema.optional() }).strict(),
   /** Link a pull request to the thread by a GitHub URL or `#42`, or take the link away again. */
   z.object({ type: z.literal('git-link-pull-request'), threadId: id, reference: z.string().min(1).max(2_048) }).strict(),
   z.object({ type: z.literal('git-unlink-pull-request'), threadId: id, url: gitPullRequestUrlSchema }).strict(),
@@ -1411,7 +1796,8 @@ export const agentCommandSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('git-checkout-pull-request'), threadId: id, reference: z.string().min(1).max(2_048), mode: z.enum(['local', 'worktree']) }).strict(),
   agentThreadOptionsSchema.extend({ type: z.literal('configure-thread'), threadId: id }).strict()
     .refine(value => value.modelId !== undefined || value.reasoningEffort !== undefined || value.runtimeMode !== undefined || value.providerMode !== undefined
-      || value.fastMode !== undefined, 'Choose a thread setting to change.'),
+      || value.fastMode !== undefined || value.speed !== undefined, 'Choose a thread setting to change.'),
+  z.object({ type: z.literal('snooze-thread'), threadId: id, until: z.string().datetime().nullable() }).strict(),
   z.object({ type: z.literal('select-thread'), threadId: id }).strict(),
   /** `shownThreadIds`: which of them the client shows now, where that is fewer; the socket server says so for the paired
    * desktops whose windows are behind another app (ADR-0092). Absent, every observed thread is shown. A paired client
@@ -1430,10 +1816,14 @@ export const agentCommandSchema = z.discriminatedUnion('type', [
    * prompt, and says nothing when it cannot start: the send reports its own error (#769). */
   z.object({ type: z.literal('start-thread-session'), threadId: id }).strict(),
   z.object({ type: z.literal('interrupt'), threadId: id }).strict(),
+  /** Stop one of the thread's detached runs (#2476), by the ID its background work names: the user's own press, which answers no request. */
+  z.object({ type: z.literal('stop-detached-run'), threadId: id, runId: z.string().uuid() }).strict(),
   z.object({ type: z.literal('compact-thread'), threadId: id }).strict(),
   z.object({ type: z.literal('answer'), threadId: id, requestId: id, answer: text, approved: z.boolean().optional(), questionAnswers: agentQuestionAnswersSchema.optional(), permissionChoice: id.optional(),
     /** The user skipped a `skippable` question: its provider is told so and the turn goes on without an answer. */
-    skipped: z.literal(true).optional() }).strict(),
+    skipped: z.literal(true).optional(),
+    /** Images dropped on a question card (ADR-0176): saved in the thread's folder and named in the answer's words. */
+    attachments: agentAttachmentHandlesSchema.optional() }).strict(),
 ])
 export type AgentCommand = z.infer<typeof agentCommandSchema>
 /** The desktop exposes host-qualified client keys here. The preload decodes them before host IPC. */
@@ -1445,14 +1835,23 @@ export interface AgentBridge {
   gitChangedFiles?(request: GitChangedFilesRequest): Promise<GitChangedFiles>
   /** One pull request of a thread's, with its checks and what the surface may do; null when the thread has none. */
   gitPullRequest?(request: GitPullRequestRequest): Promise<GitPullRequestRead>
+  /** The open pull requests of a thread's repository, read on a press; null where it has no GitHub remote. */
+  gitPullRequestList?(request: GitPullRequestListRequest): Promise<GitPullRequestListRead>
   /** One folder's subfolders on a named host, for the Add project dialog's folder browser. */
   hostFolders?(request: HostFoldersClientRequest): Promise<HostFoldersResult>
   chooseProjectDirectory?(): Promise<string | null>
   get(): Promise<AgentState>
   /** The bytes behind one published `preview: { available: true }` marker, or null when nothing is eligible. */
   attachmentPreview?(request: AgentAttachmentPreviewRequest): Promise<AgentAttachmentPreviewResult>
+  /** One picture a thread's activity record names, whole or at tile size; null when its host keeps no such picture (ADR-0170). */
+  threadMedia?(request: AgentThreadMediaWindowRequest): Promise<AgentThreadMediaResult>
   /** Stages an image once on the host that runs `threadId` (the selected host when null) and answers with its handle (ADR-0031). */
   stageAttachment?(request: AgentAttachmentStageRequest): Promise<AgentAttachmentHandle>
+  /**
+   * Stages a video from where it is on this computer, for one too large to read into the window (ADR-0131, November 9
+   * amendment). The preload finds the dropped or chosen file's path; it refuses a file with none, such as a pasted one.
+   */
+  stageAttachmentFile?(request: Omit<AgentAttachmentStageFileRequest, 'path'> & { readonly file: File }): Promise<AgentAttachmentHandle>
   /** A staged image's bytes, for a chip this window holds no copy of; null once its host no longer keeps it. */
   attachmentContent?(request: AgentAttachmentContentRequest): Promise<AgentAttachmentContent | null>
   command(command: AgentCommand): Promise<AgentState>
@@ -1463,6 +1862,8 @@ export interface AgentBridge {
   activityBody?(request: AgentActivityBodyRequest): Promise<AgentActivity | null>
   /** Every message the user sent above the window a pane holds, for the message scrubber (ADR-0109); null when the host cannot say. */
   threadPrompts?(request: AgentThreadPromptsRequest): Promise<AgentThreadPrompts | null>
+  /** The threads whose messages hold a search's words, on every computer, for Search threads. Null when none could say. */
+  threadWords?(request: AgentThreadWordsRequest): Promise<AgentThreadWords | null>
   /** Whole details and the deltas between them; a delta the window cannot apply sends it back to `threadDetail`. */
   onThreadDetail?(listener: (update: AgentThreadDetailUpdate) => void): () => void
   /**
@@ -1486,6 +1887,11 @@ export type AgentStartHandover = z.infer<typeof agentStartHandoverSchema>
  */
 export interface AgentWireBridge extends Omit<AgentBridge, 'command' | 'onState'> {
   command(command: AgentCommand): Promise<AgentCommandReceipt>
+  /**
+   * The command, answered with its threads as the changed thread records since the window's last broadcast, for a page that holds that
+   * broadcast's records and puts the whole array back (ADR-0028, October 30 amendment).
+   */
+  commandWithChangedThreadRecords?(command: AgentCommand): Promise<AgentCommandChangedThreadRecordsReceipt>
   onState(listener: (state: AgentStateBroadcast) => void): () => void
 }
 
@@ -1503,7 +1909,7 @@ export function hostForThread(host: AgentHostSnapshot, thread: Pick<AgentThread,
   const source = host.clientHosts?.find(item => item.hostId === thread.hostId)
   return source ? { ...host, ...source, providers: source.providers } : host
 }
-const INSTALLED_PROVIDER_ORDER = everyProvider(['codex', 'claude', 'grok', 'devin', 'muse', 'opencode', 'cursor', 'deepseek'])
+const INSTALLED_PROVIDER_ORDER = everyProvider(['codex', 'claude', 'grok', 'devin', 'muse', 'opencode', 'cursor', 'deepseek', 'hermes', 'antigravity'])
 /**
  * What Connect providers turns on: every thread client installed on this machine, Devin included, except one the user
  * turned off, added to the ones already on, as a headless host connects them all (ADR-0036). A client already on stays
@@ -1557,10 +1963,10 @@ export function defaultThreadModelId(configuration: AgentConfiguration, models: 
     const provider = configuration.reasoning
     const nativeModelId = configuration.reasoningModel || accounts.find(account => account.provider === provider)?.defaultModelId
     if (nativeModelId) return publicProviderEntityId(provider, 'model', nativeModelId)
-    const candidates = models.filter(model => model.providerId === provider)
+    const candidates = models.filter(model => model.providerId === provider && !model.hiddenFromMenu)
     return (candidates.find(model => model.ready) ?? candidates[0])?.id ?? ''
   }
-  const ready = models.filter(model => model.ready)
+  const ready = models.filter(model => model.ready && !model.hiddenFromMenu)
   return (ready.find(model => model.providerId === configuration.provider) ?? ready[0])?.id ?? ''
 }
 /**
@@ -1586,4 +1992,12 @@ export function isThreadProviderConnected(host: AgentHostSnapshot, thread: Agent
   if (thread.clientConnected !== undefined) return thread.clientConnected
   if (!host.providers || !thread.providerId) return host.connected
   return host.providers.some(provider => provider.id === thread.providerId && provider.connection === 'connected')
+}
+
+/**
+ * The question an answer's images are named in (ADR-0176): the last whose written answer reaches the agent as the user's
+ * own words. A typed form field is never one, so a number or a date never carries them, and nor is a secret answer.
+ */
+export function answerImageCarrier(request: Pick<AgentRequest, 'questions'> | undefined): NonNullable<AgentRequest['questions']>[number] | undefined {
+  return request?.questions?.findLast(question => question.prose === true && question.allowFreeText && !question.unavailableReason && question.secret !== true)
 }

@@ -129,13 +129,15 @@ describe('release contract', () => {
     expect(builderConfig.asarUnpack).toContain('node_modules/node-pty/**')
     // The speech engine's addon and its per-platform native package load outside ASAR too (ADR-0071).
     expect(builderConfig.asarUnpack).toEqual(expect.arrayContaining(['node_modules/sherpa-onnx-node/**', 'node_modules/sherpa-onnx-*/**']))
+    // The forked picture worker must execute from app.asar.unpacked in packaged builds (ADR-0203, ADR-0210).
+    expect(builderConfig.asarUnpack).toContain('out/main/pictureWorker.js')
     expect(packageManifest.scripts['package:dir:mac']).toContain('--config.npmRebuild=true')
     expect(stablePackagePlan('mac', stableVersion).config.npmRebuild).toBe(true)
     expect(stablePackagePlan('win', stableVersion).config.npmRebuild).toBeUndefined()
   })
 
   it('packages only runtime-external dependencies and verifies source and packaged resources', () => {
-    expect(packageManifest.dependencies).toEqual({ 'node-pty': '1.1.0', 'sherpa-onnx-node': '1.13.8', zod: '4.4.3' })
+    expect(packageManifest.dependencies).toEqual({ 'node-pty': '1.1.0', 'sherpa-onnx-node': '1.13.8', zod: '4.6.7' })
     expect(builderConfig.extraResources.some((resource) => resource.from === 'resources/runtime')).toBe(false)
     expect(builderConfig.extraResources.some((resource) => resource.from === 'resources/models')).toBe(false)
     expect(packageManifest.devDependencies['@electron/asar']).toBe('3.4.1')
@@ -150,6 +152,7 @@ describe('release contract', () => {
     expect(viteConfig).toContain("externalDependencyInventory('preload')")
     expect(verifier).toContain('out/main/external-dependencies.json')
     expect(verifier).toContain('out/preload/external-dependencies.json')
+    expect(verifier).toContain("join(resources, 'app.asar.unpacked', 'out', 'main', 'pictureWorker.js')")
     expect(verifier).not.toContain('scripts/probe-memory-store.mjs')
     expect(verifier).not.toContain("SOTTO_MEMORY_PROBE: '1'")
     expect(verifier).toContain('requireApp(join(app.getAppPath(), main))')
@@ -179,9 +182,10 @@ describe('release contract', () => {
 
   it('bundles the memory store into the runtime and closes it on quit', () => {
     const main = read('src/main/index.ts')
-    expect(main).toContain("from './memory/runtime'")
-    expect(main).toContain("openRuntimeMemory(join(userDataPath, 'memory.sqlite'), logOperational)")
-    expect(main).toContain('memoryStore?.close()')
+    const engine = read('src/main/engine/createDesktopEngine.ts')
+    expect(engine).toContain("from '../memory/runtime'")
+    expect(engine).toContain("openRuntimeMemory(join(userDataPath, 'memory.sqlite'), log)")
+    expect(engine).toContain('memoryStore?.close()')
     expect(main).toContain("from './memory/probe'")
   })
 

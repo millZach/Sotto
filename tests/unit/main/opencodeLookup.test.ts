@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { findCli, findClis, resetCliLookup, withCliPath } from '../../../src/main/agents/cliLookup'
-import { acceptOpenCode, isOpenCodeStandIn, opencodeMorePlaces, opencodeProgramPackages, parseRegistryPath, type OpenCodeLookupOptions } from '../../../src/main/agents/opencodeLookup'
+import { acceptOpenCode, isOpenCodeStandIn, opencodeMorePlaces, opencodeProgramPackages, type OpenCodeLookupOptions } from '../../../src/main/agents/opencodeLookup'
 import { chooseOpenCode, findOpenCodeExecutable, OPENCODE_VERSION_TIMEOUT_MS, rememberOpenCodeChoice, resetOpenCodeChoice } from '../../../src/main/agents/opencodeServer'
 import { detectClientInstall } from '../../../src/main/agents/providerClients'
 
@@ -179,12 +179,11 @@ describe('finding OpenCode 2 on Windows', () => {
     expect(await channel(found)).toEqual({ channel: 'unknown' })
   })
 
-  it('lists the places after the shared order: Windows\' PATH, bun, pnpm, yarn, scoop, WinGet, then Chocolatey', async () => {
+  it('lists the places after the shared order: bun, pnpm, yarn, scoop, WinGet, then Chocolatey', async () => {
     await mkdir(join(home, 'AppData', 'Local', 'pnpm', 'global', '5'), { recursive: true })
     const local = join(home, 'AppData', 'Local')
-    const places = await opencodeMorePlaces({ LOCALAPPDATA: local, ProgramData: join(root, 'ProgramData'), ProgramFiles: join(root, 'Program Files') }, home, 'win32', async () => [join(root, 'new')])
+    const places = await opencodeMorePlaces({ LOCALAPPDATA: local, ProgramData: join(root, 'ProgramData'), ProgramFiles: join(root, 'Program Files') }, home, 'win32')
     expect(places).toEqual([
-      join(root, 'new'),
       join(home, '.bun', 'bin'), join(home, '.bun', 'install', 'global', 'node_modules'),
       join(local, 'pnpm'), join(local, 'pnpm', 'global', '5', 'node_modules'),
       join(local, 'Yarn', 'bin'), join(local, 'Yarn', 'Data', 'global', 'node_modules'),
@@ -193,21 +192,6 @@ describe('finding OpenCode 2 on Windows', () => {
       join(local, 'Microsoft', 'WinGet', 'Links'), join(root, 'Program Files', 'WinGet', 'Links'),
       join(root, 'ProgramData', 'chocolatey', 'bin'),
     ])
-  })
-
-  it('reads Windows\' PATH from reg.exe\'s answer, expanding its variables and dropping what it cannot', () => {
-    const user = '\r\nHKEY_CURRENT_USER\\Environment\r\n    Path    REG_EXPAND_SZ    %USERPROFILE%\\.opencode\\bin;%APPDATA%\\npm;;%NOT_SET%\\bin;\\\\server\\share\\bin;"C:\\Quoted Folder"\r\n\r\n'
-    const machine = '\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment\r\n    Path    REG_SZ    C:\\Windows\\system32;relative\\folder\r\n'
-    const folders = parseRegistryPath([user, machine], { userprofile: 'C:\\Users\\me', APPDATA: 'C:\\Users\\me\\AppData\\Roaming' })
-    expect(folders).toEqual(['C:\\Users\\me\\.opencode\\bin', 'C:\\Users\\me\\AppData\\Roaming\\npm', 'C:\\Quoted Folder', 'C:\\Windows\\system32'])
-  })
-
-  it('expands Windows\' PATH with the variables the registry holds now, which an installer may have set since Sotto started', () => {
-    const user = '\r\nHKEY_CURRENT_USER\\Environment\r\n    PNPM_HOME    REG_EXPAND_SZ    %LOCALAPPDATA%\\pnpm\r\n    TOOLS    REG_SZ    D:\\New Tools\r\n    Path    REG_EXPAND_SZ    %PNPM_HOME%;%TOOLS%\\bin\r\n'
-    const machine = '\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment\r\n    TOOLS    REG_SZ    C:\\Machine Tools\r\n    Path    REG_EXPAND_SZ    %TOOLS%\\sbin\r\n'
-    // Sotto started before PNPM_HOME was set, and with an older TOOLS: the account's registry value wins over both.
-    const folders = parseRegistryPath([user, machine], { LOCALAPPDATA: 'C:\\Users\\me\\AppData\\Local', TOOLS: 'C:\\Old Tools' })
-    expect(folders).toEqual(['C:\\Users\\me\\AppData\\Local\\pnpm', 'D:\\New Tools\\bin', 'D:\\New Tools\\sbin'])
   })
 })
 
@@ -268,7 +252,7 @@ describe.skipIf(systemOpenCode)('finding OpenCode 2 on macOS and Linux', () => {
   })
 
   it('lists the places after the shared order: bun, pnpm, yarn, the nix profiles, then the system folders', async () => {
-    expect(await opencodeMorePlaces({ USER: 'me' }, home, 'linux', async () => { throw new Error('Not on Windows') })).toEqual([
+    expect(await opencodeMorePlaces({ USER: 'me' }, home, 'linux')).toEqual([
       join(home, '.bun', 'bin'), join(home, '.bun', 'install', 'global', 'node_modules'),
       join(home, 'Library', 'pnpm'), join(home, '.local', 'share', 'pnpm'),
       join(home, '.yarn', 'bin'), join(home, '.config', 'yarn', 'global', 'node_modules'),

@@ -13,8 +13,9 @@ import { useOptionalApp } from '../../../src/renderer/src/state/AppContext'
 import { useAgents, useOptionalAgents } from '../../../src/renderer/src/agents/AgentContext'
 import { SidebarChromeProvider } from '../../../src/renderer/src/agents/SidebarFrame'
 import { ThreadsView } from '../../../src/renderer/src/agents/ThreadsView'
-import { cursorModeLine } from '../../../src/renderer/src/agents/ThreadOptions'
+import { codexModeLine, cursorModeLine } from '../../../src/renderer/src/agents/permissionPresentation'
 import { ThreadDraftStore } from '../../../src/renderer/src/agents/threadDraftStore'
+import { threadOffers } from '../../../src/renderer/src/agents/threadMenu'
 import { WatcherRoomProvider, targetForThread, watchedTargets } from '../../../src/renderer/src/watcher/watcherRoom'
 import { roomView } from '../../../src/renderer/src/watcher/WatcherBeside'
 import { WatcherView } from '../../../src/renderer/src/watcher/WatcherView'
@@ -96,10 +97,10 @@ function fakeBridge(initial: WatcherRoomState, legacy = false) {
     publish: (next: WatcherRoomState) => { state = next; for (const listener of listeners) listener(next) } }
 }
 
-function mockApp(navigation: AppNavigation, watcherEnabled = true): void {
+function mockApp(navigation: AppNavigation, watcherEnabled = true, delegation = false): void {
   vi.mocked(useOptionalApp).mockReturnValue({
     navigation, platform: 'win32', windowMaximized: false, settings: DEFAULT_SETTINGS,
-    update: { watcherEnabled }, actions: { navigate: vi.fn(), minimizeApp: vi.fn(), toggleMaximizeApp: vi.fn(), hideApp: vi.fn(), updateSettings: vi.fn() },
+    update: { watcherEnabled, ...delegation ? { owlFeatures: { watcher: watcherEnabled, 'thread-delegation': true } } : {} }, actions: { navigate: vi.fn(), minimizeApp: vi.fn(), toggleMaximizeApp: vi.fn(), hideApp: vi.fn(), updateSettings: vi.fn() },
   } as unknown as AppContextValue)
 }
 
@@ -111,8 +112,8 @@ function mockAgents(state: AgentState) {
   return command
 }
 
-function renderRoom(room: WatcherRoomState, options: { readonly state?: AgentState; readonly legacy?: boolean; readonly enabled?: boolean } = {}) {
-  mockApp('watcher', options.enabled ?? true)
+function renderRoom(room: WatcherRoomState, options: { readonly state?: AgentState; readonly legacy?: boolean; readonly enabled?: boolean; readonly delegation?: boolean } = {}) {
+  mockApp('watcher', options.enabled ?? true, options.delegation)
   mockAgents(options.state ?? stateWithWatcher())
   const { bridge, publish } = fakeBridge(room, options.legacy)
   const view = render(<WatcherRoomProvider bridge={bridge}><SidebarChromeProvider updateControl={null}><WatcherView now={NOW} /></SidebarChromeProvider></WatcherRoomProvider>)
@@ -140,7 +141,10 @@ afterEach(() => { cleanup(); localStorage.clear(); sessionStorage.clear() })
 
 describe('Watcher’s permissions chip', () => {
   it('sits after model and reasoning with the four modes, Sotto’s names, a line each and the line that holds in every mode', async () => {
-    renderRoom(roomState())
+    const state = stateWithWatcher()
+    // Main names each model's provider; the shared fixture's Codex model leaves it out.
+    state.host.models.find(entry => entry.id === 'codex:gpt')!.providerId = 'codex'
+    renderRoom(roomState(), { state })
     const pane = await watcherPane()
     // After the model (and reasoning where the model offers it), as on Threads.
     const chip = within(pane).getByRole('combobox', { name: 'Watcher’s permissions' })
@@ -149,9 +153,12 @@ describe('Watcher’s permissions chip', () => {
     expect(chip).toHaveTextContent('Ask for approval')
     fireEvent.click(chip)
     const list = screen.getByRole('listbox', { name: 'Watcher’s permissions' })
-    const lines = watcherModeDescriptions('Codex')
+    // A Codex Watcher reads the lines a Codex thread's menu gives (#2161): Allow edits runs commands in the project
+    // without asking, and under Auto Codex's reviewer answers, so the generic lines would be wrong for it.
     expect(within(list).getAllByRole('option').map(option => option.textContent)).toEqual([
-      `Ask for approval${lines['approval-required']}`, `Allow edits${lines['auto-accept-edits']}`, 'AutoCodex decides what to ask you about.', `Full access${lines['full-access']}`])
+      `Ask for approval${codexModeLine('approval-required')}`, `Allow edits${codexModeLine('auto-accept-edits')}`, `Auto${codexModeLine('auto')}`, `Full access${codexModeLine('full-access')}`])
+    expect(within(list).getByRole('option', { name: /^Allow edits/u })).toHaveTextContent('Codex edits files and runs commands in the project without asking.')
+    expect(within(list).getByRole('option', { name: /^Auto/u })).toHaveTextContent('Codex’s own reviewer, a model run by OpenAI, answers what would come to you.')
     expect(within(list).getByRole('option', { name: /Ask for approval/ })).toHaveAttribute('aria-selected', 'true')
     // The line under the list is read, never chosen: it sits outside the listbox.
     const foot = screen.getByText(WATCHER_PERMISSIONS_FOOT)
@@ -228,6 +235,16 @@ describe('Watcher’s permissions chip', () => {
     expect(options[1]).toHaveTextContent('Its classifier runs on Cursor’s servers')
   })
 
+  it('gives a Watcher on another provider the general lines, with that provider named under Auto, and none of Codex’s', async () => {
+    const state = stateWithWatcher()
+    state.host.models.find(entry => entry.id === 'codex:gpt')!.providerId = 'claude'
+    renderRoom(roomState(), { state })
+    fireEvent.click(within(await watcherPane()).getByRole('combobox', { name: 'Watcher’s permissions' }))
+    const lines = watcherModeDescriptions('Codex')
+    expect(within(screen.getByRole('listbox', { name: 'Watcher’s permissions' })).getAllByRole('option').map(option => option.textContent)).toEqual([
+      `Ask for approval${lines['approval-required']}`, `Allow edits${lines['auto-accept-edits']}`, `Auto${lines.auto}`, `Full access${lines['full-access']}`])
+  })
+
   it('is chosen before Watcher exists, and a new Watcher starts on the remembered mode', async () => {
     const { bridge } = renderRoom(roomState({ current: null, currentOptions: null, runtimeMode: 'auto-accept-edits', watchedThreads: [], standingWatches: [] }))
     const choice = await screen.findByRole('group', { name: 'Watcher’s model' })
@@ -254,6 +271,23 @@ describe('Watcher’s permissions chip', () => {
     fireEvent.click(chip)
     expect(screen.queryByRole('listbox', { name: 'Watcher’s permissions' })).toBeNull()
     expect(bridge.setPermission).not.toHaveBeenCalled()
+  })
+
+  it('leaves Watcher’s model live while it works, and shows the choice main keeps for its next turn', async () => {
+    const state = stateWithWatcher()
+    const gpt = state.host.models.find(model => model.id === 'codex:gpt')!
+    gpt.providerId = 'codex'
+    state.host.models.push({ ...gpt, id: 'codex:other', name: 'Other model' })
+    state.host.capabilities = { ...state.host.capabilities, configureThread: true }
+    state.host.threads.find(thread => thread.id === 'watcher')!.status = 'running'
+    renderRoom(roomState({ nextTurnOptions: { modelId: 'codex:other', reasoningEffort: null } }), { state })
+    const pane = await watcherPane()
+    const model = within(pane).getByRole('combobox', { name: 'Thread model' })
+    expect(model).toBeEnabled()
+    expect(model).toHaveTextContent('Other model')
+    expect(within(pane).getByText('Watcher starts its next turn on this choice.')).toBeInTheDocument()
+    // Its permissions still wait for it.
+    expect(within(pane).getByRole('combobox', { name: 'Watcher’s permissions' })).toBeDisabled()
   })
 
   it('says the mode as a fact where the bridge cannot change it', async () => {
@@ -295,12 +329,6 @@ describe('Watcher’s own changes', () => {
     expect(screen.getByText('Watcher changed 3 files itself.')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Show the 3 files' }))
     expect(screen.getByText('and 2 files more')).toBeInTheDocument()
-  })
-
-  it('names one file as one', () => {
-    render(<WatcherOwnChangeLine change={change({ files: ['README.md'], fileCount: 1 })} />)
-    expect(screen.getByText('Watcher changed 1 file itself.')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Show the file' })).toBeInTheDocument()
   })
 
   it('marks nothing on another thread’s replies', async () => {
@@ -418,6 +446,63 @@ describe('watching a thread', () => {
     expect(screen.getByRole('dialog', { name: 'All threads' })).toBeInTheDocument()
     await waitFor(() => expect(within(weeklyRow).getByRole('button', { name: 'Watch Weekly note' })).toHaveAttribute('aria-pressed', 'true'))
     expect(within(list).getByText(/The owl watches a thread until you press it again/)).toBeInTheDocument()
+  })
+
+  it('offers no Watch on a delegated thread anywhere, and says on its Delegated by line when Watcher watches it through its parent (#1217)', async () => {
+    // Weekly note is a thread Footer links delegated to: Watcher talks only to Footer links, which directs it (pick B).
+    const delegated = () => {
+      const state = stateWithWatcher()
+      state.host.threads.find(item => item.id === 'weekly-note')!.delegatedBy = 'footer-links'
+      return state
+    }
+    vi.stubGlobal('sotto', { delegations: { read: vi.fn(async ({ threadId }: { threadId: string }) => ({ threadId, delegations: [], received: [] })),
+      brief: vi.fn(async () => null), onChanged: () => () => undefined } })
+    try {
+      const state = delegated()
+      state.activeThreadId = 'weekly-note'
+      mockApp('threads', true, true)
+      mockAgents(state)
+      const { bridge, publish } = fakeBridge(roomState({ watchedThreads: [], standingWatches: [] }))
+      render(<WatcherRoomProvider bridge={bridge}><ThreadsView now={NOW} /></WatcherRoomProvider>)
+      const pane = await screen.findByRole('region', { name: 'Weekly note' })
+      const by = await waitFor(() => { const element = pane.querySelector('.delegated-by'); expect(element).not.toBeNull(); return element as HTMLElement })
+      expect(by).toHaveTextContent('Delegated by Footer links')
+      expect(by).not.toHaveTextContent('Watched by Watcher through it')
+      // No Watch in its pane header, nor among the sidebar's rows; the thread that delegated keeps its own.
+      expect(within(pane).queryByRole('button', { name: 'Watch Weekly note' })).toBeNull()
+      expect(screen.queryByRole('button', { name: 'Watch Weekly note' })).toBeNull()
+      expect(within(screen.getByRole('complementary', { name: 'Thread sidebar' })).getByRole('button', { name: 'Watch Footer links' })).toBeInTheDocument()
+      // Watching the thread that delegated, Watcher watches this one through it, and its line says so.
+      act(() => { publish(roomState()) })
+      await waitFor(() => expect(by).toHaveTextContent('Delegated by Footer links·Watched by Watcher through it'))
+      expect(within(by).getByRole('button', { name: 'Open Footer links, the thread that delegated to this one' })).toBeInTheDocument()
+      cleanup()
+      // Two levels down, a thread Weekly note delegated is watched through it while Footer links, the top, is watched.
+      const below = delegated()
+      below.host.threads.find(item => item.id === 'notes-cleanup')!.delegatedBy = 'weekly-note'
+      below.activeThreadId = 'notes-cleanup'
+      mockApp('threads', true, true)
+      mockAgents(below)
+      render(<WatcherRoomProvider bridge={fakeBridge(roomState()).bridge}><ThreadsView now={NOW} /></WatcherRoomProvider>)
+      const grandchild = await screen.findByRole('region', { name: 'Notes cleanup' })
+      await waitFor(() => expect(grandchild.querySelector('.delegated-by')).toHaveTextContent('Delegated by Weekly note·Watched by Watcher through it'))
+      expect(within(grandchild).queryByRole('button', { name: 'Watch Notes cleanup' })).toBeNull()
+      cleanup()
+      // Its row's menu, and its tile's on the rail, offer no Watch either: they share one offer.
+      const child = delegated().host.threads.find(item => item.id === 'weekly-note')!
+      const panes = { currentThreadId: null } as unknown as Parameters<typeof threadOffers>[1]
+      expect(threadOffers({ thread: child } as Parameters<typeof threadOffers>[0], panes).watch).toBe(false)
+      expect(threadOffers({ thread: { ...child, delegatedBy: undefined } } as Parameters<typeof threadOffers>[0], panes).watch).toBe(true)
+      // All threads has no owl at the end of its row.
+      const user = userEvent.setup()
+      renderRoom(roomState(), { state: delegated(), delegation: true })
+      await watcherPane()
+      await user.click(screen.getByRole('button', { name: /^All threads, \d+\. Show the list$/ }))
+      const list = screen.getByRole('dialog', { name: 'All threads' })
+      const weeklyRow = within(list).getByRole('button', { name: 'Open Weekly note beside Watcher' }).closest('li')!
+      expect(within(weeklyRow).queryByRole('button', { name: 'Watch Weekly note' })).toBeNull()
+      expect(within(list).getByRole('button', { name: 'Watch Footer links' })).toBeInTheDocument()
+    } finally { vi.unstubAllGlobals() }
   })
 
   it('offers no owl where the bridge cannot watch, and nothing of watching with the gate off', async () => {

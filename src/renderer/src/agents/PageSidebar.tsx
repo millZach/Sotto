@@ -1,20 +1,22 @@
 import React, { useCallback, useMemo, useState, type ReactNode } from 'react'
+import { useThreadWords } from './useThreadWords'
 import { useLingui } from '@lingui/react/macro'
 import { useOwlFeature } from '../state/owlFeature'
 import { useListedRows } from './unsentThreads'
 import { useOptionalApp } from '../state/AppContext'
 import { useWatcherEnabled } from '../state/watcherFeature'
-import { visibleWatcherState, withoutRoomWatcher } from './watcherVisibility'
+import { threadsPageState } from './watcherVisibility'
 import { useRoomWatcherThreadId } from '../watcher/watcherRoom'
 import { useAgents } from './AgentContext'
-import { overlayDraftThreads, useDraftThreads } from './draftThreads'
+import { useDraftThreads } from './draftThreads'
 import { useClock } from './paneGrid'
 import { SidebarFoot, SidebarTop } from './SidebarFrame'
 import { useShared } from './stateSharing'
-import { describeThreads, EMPTY_NEEDS_YOU, organizeWorkspace } from './threadFacts'
+import { EMPTY_NEEDS_YOU, organizeWorkspace, threadDescriber, useWordsRevision } from './threadFacts'
 import { useContinueEnabled } from './continuations'
 import { setNewThreadIntent } from './threadIntent'
 import { ThreadSidebar } from './ThreadSidebar'
+import { useThreadSnoozes, useWakeWhenNeeded } from './threadSnooze'
 
 const NO_PANES: readonly string[] = []
 const noop = (): void => {}
@@ -30,7 +32,8 @@ export function PageSidebar({ now: fixedNow }: {
   /** A fixed clock for captures; the rows' times then hold still. */
   readonly now?: number | undefined
 }): ReactNode {
-  const { t, i18n: { locale } } = useLingui()
+  const { t } = useLingui()
+  const words = useWordsRevision()
   const agents = useAgents()
   const app = useOptionalApp()
   const watcherEnabled = useWatcherEnabled()
@@ -40,15 +43,23 @@ export function PageSidebar({ now: fixedNow }: {
   const published = agents.state
   // Watcher's room keeps the current Watcher; this page lists and selects only the other threads.
   const roomWatcher = useRoomWatcherThreadId()
-  const state = useMemo(() => withoutRoomWatcher(visibleWatcherState(overlayDraftThreads(published, drafts), watcherEnabled), watcherEnabled, roomWatcher),
+  const state = useMemo(() => threadsPageState(published, drafts, watcherEnabled, roomWatcher),
     [published, drafts, watcherEnabled, roomWatcher])
-  // Rows and folders carry words in the interface language, so a change of language describes them again.
+  // Rows and folders carry words in the interface language, so a change of language or of its messages describes them
+  // again. Otherwise the describer describes only the threads an update changed and hands back the rest as they were.
   const continued = useContinueEnabled()
-  const rows = useShared(useMemo(() => state === null ? [] : describeThreads(state, now, { continued }), [state, now, continued, locale]))
+  const [describeRows] = useState(threadDescriber)
+  const rows = useShared(useMemo(() => state === null ? [] : describeRows(state, now, { continued }), [state, now, continued, words]))
   // Delegated threads have no row of their own: they live in their delegating thread's Tools › Agents (ADR-0081; Owl only).
   const delegation = useOwlFeature('thread-delegation')
+  const swarms = useOwlFeature('worker-swarms')
   const sidebarRows = useListedRows(agents.threadDrafts, rows)
-  const organization = useShared(useMemo(() => state === null ? { open: [], settled: [], needsYou: EMPTY_NEEDS_YOU, matching: 0 } : organizeWorkspace(state, sidebarRows, query, state.activeProjectId, delegation, now), [state, sidebarRows, query, delegation, now, locale]))
+  // Snoozed threads (ADR-0175; Owl only) sit on their own shelf until they wake.
+  const snoozes = useThreadSnoozes(state?.host.threads)
+  useWakeWhenNeeded(rows, snoozes)
+  // Search threads also looks through what was said in each thread, on every computer, once typing pauses.
+  const threadWords = useThreadWords(query)
+  const organization = useShared(useMemo(() => state === null ? { open: [], settled: [], needsYou: EMPTY_NEEDS_YOU, matching: 0 } : organizeWorkspace(state, sidebarRows, query, state.activeProjectId, delegation, now, swarms, snoozes, threadWords?.matches), [state, sidebarRows, query, delegation, now, swarms, snoozes, words, threadWords]))
   const navigate = app?.actions.navigate
   const command = agents.command
   const openThread = useCallback((threadId: string): void => {
@@ -67,7 +78,7 @@ export function PageSidebar({ now: fixedNow }: {
       <SidebarFoot />
     </aside>
   }
-  return <ThreadSidebar state={state} command={command} organization={organization} query={query} liveClock={fixedNow === undefined} onQuery={setQuery}
+  return <ThreadSidebar state={state} command={command} organization={organization} query={query} threadWords={threadWords} liveClock={fixedNow === undefined} onQuery={setQuery}
     onOpen={openThread} onNewThread={startNewThread} currentThreadId={null} openThreadIds={NO_PANES} onOpenBeside={noop} onDragThread={noop} title={null}
     restartThreads={published?.host.threads} />
 }

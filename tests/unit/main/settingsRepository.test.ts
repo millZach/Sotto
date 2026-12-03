@@ -26,6 +26,26 @@ afterEach(async () => {
 })
 
 describe('SettingsRepository', () => {
+  it('carries a profile saved before every Owl feature went to stable over at its first read, and saves it so (November 17, 2026)', async () => {
+    const { filePath, repository } = await createRepository()
+    // As stable 0.1.42 saved it: Clear settled threads after and Restart stopped threads at their defaults, never shown.
+    const before: Record<string, unknown> = { ...DEFAULT_SETTINGS, clearSettledThreadsAfterDays: 30, restartStoppedThreads: true, resumeThreadsAfterRestart: false }
+    delete before.sentToStableCarried
+    await writeFile(filePath, JSON.stringify(before), 'utf8')
+    const carried = { clearSettledThreadsAfterDays: null, restartStoppedThreads: false, resumeThreadsAfterRestart: false, sentToStableCarried: true }
+    expect(await repository.get()).toMatchObject(carried)
+    // Main saves what it read at every start, so the carried answers are on disk before anything acts on them.
+    await repository.save(await repository.get())
+    expect(JSON.parse(await readFile(filePath, 'utf8'))).toMatchObject(carried)
+    expect(await new SettingsRepository(filePath).get()).toMatchObject(carried)
+    // What the user chooses afterwards is kept on every later start.
+    await repository.update({ restartStoppedThreads: true, clearSettledThreadsAfterDays: 30 })
+    expect(await new SettingsRepository(filePath).get()).toMatchObject({ restartStoppedThreads: true, clearSettledThreadsAfterDays: 30 })
+  })
+  it('starts a new install carried, on 30 days and Restart stopped threads on', async () => {
+    const { repository } = await createRepository()
+    expect(await repository.get()).toMatchObject({ clearSettledThreadsAfterDays: 30, restartStoppedThreads: true, sentToStableCarried: true })
+  })
   it('loads a settings file that still holds the Threads in flight limit and drops it at the next save (#1183)', async () => {
     const { filePath, repository } = await createRepository()
     await writeFile(filePath, JSON.stringify({ ...DEFAULT_SETTINGS, hotkey: 'Alt+D', watcherInFlightLimit: 6 }), 'utf8')
@@ -52,6 +72,38 @@ describe('SettingsRepository', () => {
     expect((await reopened.get()).workerRoles).toEqual(rows)
     expect((await reopened.update({ workerRoles: {} })).workerRoles).toEqual({})
   })
+  it('keeps Dynamic threads\' limits whole with the Owl feature off, and refuses a change to them', async () => {
+    const filePath = join(await mkdtemp(join(tmpdir(), 'sotto-dynamic-settings-')), 'settings.json')
+    const limits = { providers: ['claude' as const], highestEffort: 'high' as const, workersAtOnce: 2 }
+    await new SettingsRepository(filePath).update({ dynamicThreads: limits })
+    const stable = new SettingsRepository(filePath, { dynamicThreadsEnabled: false })
+    expect((await stable.save({ ...DEFAULT_SETTINGS, autoPaste: false })).dynamicThreads).toEqual(limits)
+    await expect(stable.update({ dynamicThreads: { highestEffort: 'max', workersAtOnce: 9 } })).rejects.toThrow('Sotto Owl')
+    expect((await stable.reset()).dynamicThreads).toEqual(limits)
+  })
+
+  it('keeps hidden swarm counts and machine ceilings through role edits, resets and whole saves', async () => {
+    const { filePath, repository: owl } = await createRepository()
+    const forge = '11111111-1111-4111-8111-111111111111'
+    const row: AppSettings['workerRoles']['building'] = { modelId: 'model', reasoningEffort: 'high', workers: { usual: 2, upTo: 5 } }
+    await owl.update({ workerRoles: { building: row }, workerCeiling: 6, workerMachineCeilings: { [forge]: 3 } })
+    const stable = new SettingsRepository(filePath, { workerRolesEnabled: true, workerSwarmsEnabled: false })
+    const whole = await stable.save({ ...DEFAULT_SETTINGS, autoPaste: false })
+    expect(whole).toMatchObject({ autoPaste: false, workerRoles: { building: row }, workerCeiling: 6, workerMachineCeilings: { [forge]: 3 } })
+    const edited = { modelId: 'another-model', reasoningEffort: null, workers: row.workers }
+    expect((await stable.update({ workerRoles: { building: { modelId: edited.modelId, reasoningEffort: null } } })).workerRoles.building).toEqual(edited)
+    // A row reset cannot discard counts the current build does not show; the counted row remains whole.
+    expect((await stable.update({ workerRoles: {} })).workerRoles.building).toEqual(edited)
+    const before = await readFile(filePath, 'utf8')
+    await expect(stable.update({ workerCeiling: 2 })).rejects.toThrow('Sotto Owl')
+    await expect(stable.update({ workerMachineCeilings: {} })).rejects.toThrow('Sotto Owl')
+    await expect(stable.update({ workerRoles: { building: { ...edited, workers: { usual: 1, upTo: 2 } } } })).rejects.toThrow('Sotto Owl')
+    expect(await readFile(filePath, 'utf8')).toBe(before)
+    expect(await stable.reset()).toMatchObject({ workerRoles: { building: edited }, workerCeiling: 6, workerMachineCeilings: { [forge]: 3 } })
+    const reopened = new SettingsRepository(filePath, { workerSwarmsEnabled: true })
+    expect((await reopened.get()).workerRoles.building).toEqual(edited)
+    expect(await reopened.reset()).toMatchObject({ workerRoles: {}, workerCeiling: DEFAULT_SETTINGS.workerCeiling, workerMachineCeilings: {} })
+  })
   it('keeps saved extra and hold dictation shortcuts whole through a build without them', async () => {
     const { filePath, repository: owl } = await createRepository()
     await owl.update({ pressShortcuts: ['Alt+Shift+D'], holdShortcuts: ['Fn'] })
@@ -63,6 +115,16 @@ describe('SettingsRepository', () => {
     const reopened = new SettingsRepository(filePath, { dictationHoldShortcutsEnabled: true })
     expect((await reopened.get()).pressShortcuts).toEqual(['Alt+Shift+D'])
     expect((await reopened.reset()).pressShortcuts).toEqual(DEFAULT_SETTINGS.pressShortcuts)
+  })
+  it('shows stable the main shortcut off standby and keeps the saved standby whole through a save, a patch and a reset', async () => {
+    const { filePath, repository: owl } = await createRepository()
+    await owl.update({ pressShortcuts: ['Fn+Space'], hotkeyStandby: true })
+    const stable = new SettingsRepository(filePath, { dictationHoldShortcutsEnabled: false })
+    expect((await stable.get()).hotkeyStandby).toBe(false)
+    await stable.update({ theme: 'dark' })
+    await stable.save({ ...DEFAULT_SETTINGS })
+    await stable.reset()
+    expect((await new SettingsRepository(filePath, { dictationHoldShortcutsEnabled: true }).get()).hotkeyStandby).toBe(true)
   })
   it('keeps a saved interface language whole through a build without it: a save, a patch and a reset leave it (ADR-0123)', async () => {
     const { filePath, repository: owl } = await createRepository()
@@ -335,21 +397,18 @@ describe('SettingsRepository', () => {
     await expect(repository.reset()).resolves.toEqual(defaults)
   })
 
-  it('keeps the Windows defaults when none are injected', async () => {
-    const { repository } = await createRepository()
-
-    await expect(repository.get()).resolves.toEqual(DEFAULT_SETTINGS)
-    expect(defaultSettings(platformProfile('win32').defaultHotkey)).toEqual(DEFAULT_SETTINGS)
-  })
-
   it('projects whether the shell pill is in use into reads and never saves it', async () => {
     const { filePath } = await createRepository()
     let inUse = false
-    const linux = new SettingsRepository(filePath, { shellPillInUse: () => inUse })
+    let projections = 0
+    const linux = new SettingsRepository(filePath, { shellPillInUse: () => { projections += 1; return inUse } })
     expect((await linux.get()).shellPillInUse).toBe(false)
+    expect(projections).toBe(1)
     inUse = true
     expect((await linux.get()).shellPillInUse).toBe(true)
+    expect(projections).toBe(2)
     expect((await linux.update({ showWidgetWhenIdle: false })).shellPillInUse).toBe(true)
+    expect(projections).toBe(3)
     // A rollback saves a projected snapshot back; the projection still stays out of the file.
     await linux.save({ ...(await linux.get()), shellPillInUse: true })
     expect(JSON.parse(await readFile(filePath, 'utf8'))).not.toHaveProperty('shellPillInUse')

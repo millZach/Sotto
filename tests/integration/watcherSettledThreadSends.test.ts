@@ -43,9 +43,20 @@ async function fixture() {
     workspace.adapters.codex.emit(); await f.control.commandShell({ type: 'refresh', provider: 'codex' })
   }
   const sent = (text: string) => workspace.adapters.codex.commands.filter(item => item.type === 'send' && item.text.includes(text)).length
-  const send = (delivery: 'now' | 'queue', text: string) => call('send_to_thread', { requestId, retryKey: randomUUID(), target, delivery, text })
+  // A send that says GO MERGE carries its mark (#2229); nothing here asks GitHub, so only the merge train could hold it.
+  const send = (delivery: 'now' | 'queue', text: string) => call('send_to_thread', { requestId, retryKey: randomUUID(), target, delivery, text,
+    ...text.includes('GO MERGE') ? { goMerge: { pullRequest: 'https://github.com/synthetic/project/pull/1' } } : {} })
   const settled = () => Boolean(f.control.watcherSnapshot().threads.find(item => item.id === target.threadId)!.workspaceSettledAt)
   await finish()
+  const prUrl = 'https://github.com/synthetic/project/pull/1', head = '1'.repeat(40)
+  const links = [{ url: prUrl, number: 1, title: 'Synthetic PR', state: 'open' as const, draft: false, source: 'linked' as const, linkedAt: new Date().toISOString() }]
+  const hostState = workspace.host as unknown as { state: { snapshot: { threads: { id: string; pullRequests?: unknown[] }[] } }; touch(id: string): void }
+  hostState.state.snapshot.threads.find(item => item.id === target.threadId)!.pullRequests = structuredClone(links)
+  hostState.touch(target.threadId)
+  const inside = f.control as unknown as { state: { host: { threads: { id: string; pullRequests?: unknown[] }[] } } }
+  inside.state.host = { ...inside.state.host, threads: inside.state.host.threads.map(item => item.id === target.threadId ? { ...item, pullRequests: structuredClone(links) } : item) }
+  service.pullRequestObserved({ url: prUrl, head, observedAt: new Date().toISOString(), availability: 'available', checks: 'passed', checkCount: 1, state: 'open' })
+  await service.threadReady(target, { pullRequest: prUrl, head })
   // Settled after its first turn, as Settle finished threads or the user settles a thread that is done.
   expect((await f.control.commandShell({ type: 'settle-thread', threadId: target.threadId })).error).toBeNull()
   expect(settled()).toBe(true)
@@ -111,7 +122,7 @@ it('unsettles a settled thread whose background work still runs, keeping its wat
   const native = f.native()
   native.backgroundWork = [{ id: randomUUID(), type: 'subagent', label: 'Synthetic agent' }]
   f.workspace.adapters.codex.emit(); await f.control.commandShell({ type: 'refresh', provider: 'codex' })
-  const watches = () => (f.control.watcherRecord().watches ?? []).filter(watch => watch.target.threadId === f.target.threadId).map(watch => watch.id)
+  const watches = () => (f.control.watcherRecords.copy().watches ?? []).filter(watch => watch.target.threadId === f.target.threadId).map(watch => watch.id)
   const watched = watches(), sends = f.workspace.adapters.codex.commands.filter(command => command.type === 'send').length
   expect(watched).toHaveLength(1)
   const requestId = f.service.state().requests.at(-1)!.id
@@ -157,7 +168,7 @@ it('answers an unsettle_thread retry as the first call did, restoring nothing ag
 
 it('restores only under the user’s own active request: not a standing watch’s, nor a thread the user stopped watching', async () => {
   const f = await fixture()
-  const watch = (f.control.watcherRecord().watches ?? []).find(item => item.target.threadId === f.target.threadId)!
+  const watch = (f.control.watcherRecords.copy().watches ?? []).find(item => item.target.threadId === f.target.threadId)!
   expect(await f.call('unsettle_thread', { requestId: watch.id, retryKey: randomUUID(), target: f.target })).toMatchObject({ status: 'refused', code: 'REQUEST_NOT_ACTIVE' })
   expect(await f.service.unwatchThread({ target: f.target })).toMatchObject({ status: 'ok' })
   const requestId = f.service.state().requests.at(-1)!.id

@@ -1,36 +1,38 @@
-import { useSyncExternalStore } from 'react'
+import { useState } from 'react'
 
 /**
- * Whether a turn's steps start open: the working line, the Worked for fold, the groups inside it and Watcher's news
- * work. Every one the user has not pressed follows the last one they did press, in every thread and after a restart.
+ * Whether a turn's steps are open: the working line, the Worked for fold and the work folded into a Watcher reply's
+ * header. Each starts folded and opens only on a press on its own line (Zach, November 15, 2026: only the one you click
+ * unfolds). What the user chose is kept by thread and turn for this window's life, so a turn keeps it when its thread is
+ * shown again, and a running turn's choice on its working line carries to its Worked for line or news header once it
+ * ends. A press, Escape and Show where it asked set it; nothing else does. A turn ID can stand in from its user message,
+ * so the thread is part of the key. A press on a group inside a turn is kept here too (`useGroupSteps`).
  */
-export const STEPS_OPEN_KEY = 'sotto.threads.stepsOpen'
-const listeners = new Set<() => void>()
-/** Running turns whose working line Escape folded, so their Worked for fold starts folded too, for this window's life. */
-export const foldedTurns = new Set<string>()
-/** What the user last chose when storage refused to keep it. */
-let unsaved: boolean | null = null
+export const stepsChoices = new Map<string, boolean>()
+const turnKey = (threadId: string | undefined, turnId: string): string => `${threadId ?? ''}\n${turnId}`
+/** Whether the user left this turn's steps open, folded when they never pressed it. */
+export const stepsOpen = (threadId: string | undefined, turnId: string): boolean => stepsChoices.get(turnKey(threadId, turnId)) ?? false
+export function chooseSteps(threadId: string | undefined, turnId: string, open: boolean): void { stepsChoices.set(turnKey(threadId, turnId), open) }
 
-function subscribe(listener: () => void): () => void {
-  listeners.add(listener)
-  window.addEventListener('storage', listener)
-  return () => { listeners.delete(listener); window.removeEventListener('storage', listener) }
-}
-function read(): boolean {
-  if (unsaved !== null) return unsaved
-  try { return localStorage.getItem(STEPS_OPEN_KEY) === 'true' } catch { return false }
+/** A press held while drawn and kept under `key` for the window's life; with no key, held only while drawn. */
+function useKeptChoice(key: string | undefined): readonly [boolean | undefined, (open: boolean) => void] {
+  const [pressed, setPressed] = useState<boolean | null>(null)
+  return [pressed ?? (key === undefined ? undefined : stepsChoices.get(key)), open => { setPressed(open); if (key !== undefined) stepsChoices.set(key, open) }]
 }
 
-export function useStepsOpen(): boolean {
-  return useSyncExternalStore(subscribe, read, () => false)
+/** A finished turn's line: open as the user left this turn, and a press kept for it. */
+export function useTurnSteps(threadId: string | undefined, turnId: string): readonly [boolean, (open: boolean) => void] {
+  const [open, choose] = useKeptChoice(turnKey(threadId, turnId))
+  return [open ?? false, choose]
 }
 
 /**
- * Called only from a press on a fold. Escape folds only the one it is in, since it is also how a pane beside Watcher is
- * put away, and a fold that opens itself sets nothing.
+ * A group of a turn's steps ("Ran 2 commands"), the work its turn did after one reply: as the user left it, or undefined
+ * when they never pressed it, so it starts as where it is drawn says. A press is kept by thread, turn and reply for the
+ * window's life, as a turn's is, so a group stays as it was left when the thread is shown again or its turn is drawn
+ * again, such as once an agent that went on working on its own stops, and when its oldest steps leave the thread's
+ * history. Without a thread a press holds only while the group is drawn.
  */
-export function setStepsOpen(open: boolean): void {
-  if (open === read()) return
-  try { localStorage.setItem(STEPS_OPEN_KEY, String(open)); unsaved = null } catch { unsaved = open }
-  for (const listener of listeners) listener()
+export function useGroupSteps(threadId: string | undefined, turnId: string, anchorMessageId: string | null): readonly [boolean | undefined, (open: boolean) => void] {
+  return useKeptChoice(threadId === undefined ? undefined : `${turnKey(threadId, turnId)}\ngroup\n${anchorMessageId ?? ''}`)
 }

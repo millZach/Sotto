@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { expect, it } from 'vitest'
-import { claudePending, claudeAnswer } from '../../../src/main/agents/claudeRequests'
-import { pendingRequest, answerRequest } from '../../../src/main/agents/codexRequests'
+import { claudePending, claudeAnswer } from '../../../src/main/agents/providers/claude/claudeRequests'
+import { pendingRequest, answerRequest } from '../../../src/main/agents/providers/codex/codexRequests'
 import { grokPending, grokAnswer } from '../../../src/main/agents/grokRequests'
 import { needsPerson } from '../../../src/main/agents/nativeRequests'
 
@@ -25,7 +25,7 @@ it('Claude takes a skipped question as a refusal that says the user skipped it, 
 it('Codex retains question ids and only offers actual decisions', () => {
   const pending = pendingRequest(3, 'item/tool/requestUserInput', { threadId: 't', questions: [{ id: 'q1', question: 'First?', options: [{ label: 'A', description: 'Detail' }] }, { id: 'q2', question: 'Second?', options: null }] }, 't')!
   expect(pending.request.questions?.map(q => q.id)).toEqual(['q1', 'q2'])
-  expect(answerRequest(pending, '', undefined, { q1: { optionIds: ['A'] }, q2: { optionIds: [], text: 'free' } })).toEqual({ answers: { q1: { answers: ['A'] }, q2: { answers: ['free'] } } })
+  expect(answerRequest(pending, '', undefined, { q1: { optionIds: ['A'] }, q2: { optionIds: [], text: 'free' } })).toEqual({ answers: { q1: { answers: ['A'] }, q2: { answers: ['user_note: free'] } } })
   const permission = pendingRequest(4, 'item/commandExecution/requestApproval', { threadId: 't', command: 'echo ok', availableDecisions: ['acceptForSession', 'cancel'] }, 't')!
   expect(permission.request.permissionChoices?.map(choice => choice.id)).toEqual(['acceptForSession', 'cancel'])
   expect(answerRequest(permission, '', true, undefined, 'acceptForSession')).toEqual({ decision: 'acceptForSession' })
@@ -60,7 +60,8 @@ it('Codex string elicitation exposes every field and preserves native enum value
 it('recognises a request only a person can answer across native naming styles, and nothing else', () => {
   for (const method of ['item/commandExecution/requestApproval', 'item/fileChange/requestApproval', 'item/commandExecution/v2/requestApproval',
     'item/tool/requestUserInput', 'item/permissions/requestApproval', 'mcpServer/elicitation/request',
-    'session/request_permission', 'session/v2/request_permission', 'x.ai/ask_user_question']) expect(needsPerson(method)).toBe(true)
+    'session/request_permission', 'session/v2/request_permission', 'x.ai/ask_user_question',
+    'elicitation/create', 'session/elicitation']) expect(needsPerson(method)).toBe(true)
   for (const method of ['session/update', 'item/tool/call', 'currentTime/read', 'attestation/generate', 'account/chatgptAuthTokens/refresh',
     'session/write_text_file', 'thread/started', 'turn/completed']) expect(needsPerson(method)).toBe(false)
 })

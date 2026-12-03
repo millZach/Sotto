@@ -7,9 +7,20 @@ import SottoCore
 /// thread's computer when the sheet opens and when it is pulled to refresh. Read only, but for babysitting.
 struct PullRequestSheet: View {
     @EnvironmentObject var model: AppModel
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismiss) private var systemDismiss
+    @Environment(\.sheetClose) private var sheetClose
+    /// Closes the sheet: Sotto's own over the page on the Duo held sideways, iOS's anywhere else.
+    private func dismiss() { if let sheetClose { sheetClose() } else { systemDismiss() } }
     @Environment(\.openURL) private var openURL
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.duoLayout) private var duo
+    /// Folded, the strip's width: what stands beside the clock keeps clear of it, and everything under it runs to the
+    /// sheet's own margin, as the question sheet does (Zach's pick A, November 9, 2026, round 5).
+    private var foldedStrip: CGFloat { if case .folded(let strip) = duo { return strip } else { return 0 } }
+    /// Folded, where the sheet's left edge stands on the screen, and so how far in from its right edge the strip
+    /// reaches: the state and actions row and the chips' divider end there (`DuoLayout.stripReach`).
+    @State private var sheetLeft: CGFloat = 0
+    private var stripReach: CGFloat { duo.stripReach(sheetLeft: sheetLeft) }
     let ref: ThreadRef
     let url: String
     let number: Int
@@ -24,16 +35,32 @@ struct PullRequestSheet: View {
     @State private var phase = Phase.reading
     @StateObject private var scrollBox = PullRequestScrollBox()
     @State private var toast: String?
+    /// The pull request's scroll view's height, for landing a folded jump below the clock.
+    @State private var viewport: CGFloat = 0
+    /// Folded, whether the page has scrolled from its top, which brings in the fade under the chips' line.
+    @State private var scrolled = false
+    /// Folded, how far under the chips' line a jump lands a part's top, so its heading and count clear the clock. The
+    /// chips' line stands `foldedTrim` higher than it did, so the landing reaches that much further to stay as clear.
+    private static let foldedLanding: CGFloat = Space.s6 + Space.s1 + foldedTrim
+    /// Folded, how much closer the state and actions row and the jump chips' row stand above, between and below: 8, 4
+    /// and 4 points, so the title starts 16 points higher, where the two rows took the top fifth of the screen. The
+    /// chips keep their full 44 points (Zach's round 8 pick A, November 10, 2026).
+    private static let foldedTrim: CGFloat = Space.s2 + Space.s1 + Space.s1
 
     var body: some View {
         ScrollViewReader { proxy in
             VStack(spacing: 0) {
-                header
+                header.padding(.trailing, max(0, stripReach - Space.s4))
                 if case .shown(let detail) = phase {
-                    PullRequestJumpBar(detail: detail, scrollBox: scrollBox, reduceMotion: reduceMotion, proxy: proxy)
+                    PullRequestJumpBar(detail: detail, scrollBox: scrollBox, duo: duo, isFolded: isFolded,
+                                       foldedLanding: Self.foldedLanding, viewport: viewport,
+                                       reduceMotion: reduceMotion, proxy: proxy)
+                        .padding(.trailing, stripReach)
                 }
                 content
             }
+            .ignoresSafeArea(.container, edges: foldedStrip > 0 ? .trailing : [])
+            .sheetLeft($sheetLeft)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: Space.s2) {
@@ -42,11 +69,16 @@ struct PullRequestSheet: View {
             }
             .padding(.horizontal, Space.s3)
             .padding(.bottom, Space.s2)
+            .ignoresSafeArea(.container, edges: foldedStrip > 0 ? .trailing : [])
+            // On the Duo the words fade out over a longer reach above Babysit, where a short one left half a line cut
+            // off over the dock (Zach's pick C, November 9, 2026).
+            .dockFade(reach: duo == .none ? Space.s4 : Space.s8) { SheetBackdrop(wash: false) }
         }
         .foregroundStyle(Palette.ink)
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
         .presentationBackground { SheetBackdrop(wash: false) }
+        .environment(\.sottoOnSheet, true)
         .presentationCornerRadius(Radius.xl)
         .toast($toast)
         .task { await load() }
@@ -56,27 +88,37 @@ struct PullRequestSheet: View {
 
     private var header: some View {
         HStack(spacing: Space.s2) {
+            // On the Duo the pull request's state and number stand in this row's empty start, so the title comes straight
+            // after the chips (Zach's pick B, November 9, 2026).
+            if duo != .none, case .shown(let detail) = phase {
+                HStack(spacing: Space.s2) {
+                    StatePill(state: detail.shownState)
+                    Text("#\(String(detail.number))").font(.sotto(.small, .semibold)).foregroundStyle(Palette.muted)
+                }
+                .accessibilityElement(children: .combine)
+            }
             Spacer(minLength: 0)
             if let page = PullRequests.openable(url) {
                 Button { openURL(page) } label: {
                     Image(systemName: "arrow.up.right.square").font(.system(size: 16, weight: .semibold))
                 }
-                .buttonStyle(GlassCircleStyle())
+                .buttonStyle(GlassCircleStyle(flatOnDuo: true))
                 .accessibilityLabel("Open #\(String(number)) on GitHub")
                 .accessibilityHint("Opens it in Safari.")
                 .accessibilityIdentifier("pull-request-github")
             }
-            Button { dismiss() } label: {
-                Image(systemName: "xmark").font(.system(size: 15, weight: .semibold))
-            }
-            .buttonStyle(GlassCircleStyle())
-            .keyboardShortcut(.cancelAction)
-            .accessibilityLabel("Close the pull request")
-            .accessibilityIdentifier("pull-request-close")
+            // Done, trailing, as every sheet that only shows things closes (#1860); Open on GitHub stays beside it.
+            Button("Done") { dismiss() }
+                .buttonStyle(PillButtonStyle(kind: .ghost, compact: true))
+                .keyboardShortcut(.cancelAction)
+                .accessibilityIdentifier("pull-request-done")
         }
         .padding(.horizontal, Space.s4)
-        .padding(.top, Space.s4)
+        .padding(.top, isFolded ? Space.s2 : Space.s4)
     }
+
+    /// On the Duo's cover screen, where four jump chips of the usual width cut the last at the strip.
+    private var isFolded: Bool { if case .folded = duo { return true } else { return false } }
 
     // MARK: Content
 
@@ -100,8 +142,33 @@ struct PullRequestSheet: View {
                     .padding(.horizontal, Space.s4)
                     .padding(.top, Space.s4)
                     .padding(.bottom, Space.s8)
+                    .onGeometryChange(for: Bool.self, of: { $0.frame(in: .named(PullRequestBody.space)).minY < -1 }) { scrolled = $0 }
             }
             .coordinateSpace(.named(PullRequestBody.space))
+            .overlay(alignment: .top) {
+                // Folded, a jump lands a part's top in the band under the chips' line, where the foot of the part
+                // before it showed. Once the page has scrolled, the sheet's fill covers that band and fades out at its
+                // foot, so a jump shows only the part it went to (the Duo design climb's round 6).
+                if isFolded {
+                    SheetBackdrop(wash: false)
+                        .mask {
+                            LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.6), .init(color: .clear, location: 1)],
+                                           startPoint: .top, endPoint: .bottom)
+                        }
+                        .frame(height: Self.foldedLanding)
+                        .opacity(scrolled ? 1 : 0)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: scrolled)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+            .background {
+                GeometryReader { box in
+                    Color.clear
+                        .onAppear { viewport = box.size.height }
+                        .onChange(of: box.size.height) { _, height in viewport = height }
+                }
+            }
             .refreshable { await load() }
         }
     }
@@ -199,10 +266,14 @@ enum PullRequestPart: String, CaseIterable, Identifiable {
         if next != part { part = next }
     }
 
-    func jump(to target: PullRequestPart, proxy: ScrollViewProxy, reduceMotion: Bool) {
+    func jump(to target: PullRequestPart, proxy: ScrollViewProxy, lift: CGFloat, reduceMotion: Bool) {
         part = target
         jumping = true
-        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.3)) { proxy.scrollTo(target, anchor: .top) }
+        // Folded, a part's heading would land level with the clock and its count run under it, so the jump lands it a
+        // step lower: what stands beside the clock keeps clear of the strip (Zach's round 5 pick A, November 9, 2026).
+        // scrollTo lines up the anchor's point on the target with the same point on the scroll view; the target is a
+        // mark with no height at the part's top, so that top lands `lift` of the scroll view's height below its top.
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.3)) { proxy.scrollTo(target, anchor: UnitPoint(x: 0, y: lift)) }
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 450_000_000)
             self?.jumping = false
@@ -213,6 +284,10 @@ enum PullRequestPart: String, CaseIterable, Identifiable {
 private struct PullRequestJumpBar: View {
     let detail: PullRequestDetail
     @ObservedObject var scrollBox: PullRequestScrollBox
+    let duo: DuoLayout
+    let isFolded: Bool
+    let foldedLanding: CGFloat
+    let viewport: CGFloat
     let reduceMotion: Bool
     let proxy: ScrollViewProxy
     var body: some View {
@@ -220,13 +295,19 @@ private struct PullRequestJumpBar: View {
             HStack(spacing: Space.s2) {
                 ForEach(PullRequestPart.allCases) { each in
                     let selected = scrollBox.part == each
-                    Button { scrollBox.jump(to: each, proxy: proxy, reduceMotion: reduceMotion) } label: {
+                    Button {
+                        let lift: CGFloat = isFolded && viewport > 0 ? foldedLanding / viewport : 0
+                        scrollBox.jump(to: each, proxy: proxy, lift: lift, reduceMotion: reduceMotion)
+                    } label: {
                         HStack(spacing: 6) {
                             Text(each.title)
-                            if each.flagged(detail) { Circle().fill(Palette.danger).frame(width: 7, height: 7).accessibilityHidden(true) }
+                            // On the Duo the chips carry no dots: red ones read as unread badges and repeated the status
+                            // lines just below. VoiceOver still names a part that failed (Zach's round 7 pick A, November
+                            // 10, 2026).
+                            if each.flagged(detail) && duo == .none { Circle().fill(Palette.danger).frame(width: 7, height: 7).accessibilityHidden(true) }
                         }
                     }
-                    .buttonStyle(ChipStyle(selected: selected))
+                    .buttonStyle(ChipStyle(selected: selected, tight: isFolded))
                     .accessibilityLabel(each.flagged(detail) ? each.flaggedTitle : each.title)
                     .accessibilityHint("Goes to this part of the pull request.")
                     .accessibilityAddTraits(selected ? .isSelected : [])
@@ -234,7 +315,7 @@ private struct PullRequestJumpBar: View {
                 }
             }
             .padding(.horizontal, Space.gutter)
-            .padding(.vertical, Space.s2)
+            .padding(.vertical, isFolded ? Space.s1 : Space.s2)
         }
         .overlay(alignment: .bottom) { Rectangle().fill(Palette.hairline).frame(height: 1) }
     }
@@ -245,6 +326,9 @@ private struct PullRequestJumpBar: View {
 /// The pull request as one page: its header, where it stands, then each part. Pre-sorts checks, reviews and files
 /// once per detail and conforms to `Equatable` so scroll-chip updates never re-evaluate the body.
 private struct PullRequestBody: View, Equatable {
+    @Environment(\.duoLayout) private var duo
+    private var foldedStrip: CGFloat { if case .folded(let strip) = duo { return strip } else { return 0 } }
+    @Environment(\.sottoTheme) private var theme
     static let space = "pull-request-sheet"
     let ref: ThreadRef
     let detail: PullRequestDetail
@@ -282,7 +366,9 @@ private struct PullRequestBody: View, Equatable {
     static func == (a: Self, b: Self) -> Bool { a.ref == b.ref && a.detail == b.detail }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Space.s5) {
+        // On the Duo the top sits closer and each status is one line, so Summary starts where it can be read without
+        // scrolling (Zach's pick C, November 9, 2026).
+        VStack(alignment: .leading, spacing: duo == .none ? Space.s5 : Space.s3) {
             heading
             standing
             part(.summary, aside: nil) { summary }
@@ -294,22 +380,27 @@ private struct PullRequestBody: View, Equatable {
     }
 
     private var heading: some View {
-        VStack(alignment: .leading, spacing: Space.s2) {
-            HStack(spacing: Space.s2) {
-                StatePill(state: detail.shownState)
-                Text("#\(String(detail.number))").font(.sotto(.small, .semibold)).foregroundStyle(Palette.muted)
+        VStack(alignment: .leading, spacing: duo == .none ? Space.s2 : Space.s1 + 2) {
+            // On the Duo the state and number stand in the sheet's top row instead.
+            if duo == .none {
+                HStack(spacing: Space.s2) {
+                    StatePill(state: detail.shownState)
+                    Text("#\(String(detail.number))").font(.sotto(.small, .semibold)).foregroundStyle(Palette.muted)
+                }
+                .accessibilityElement(children: .combine)
             }
-            .accessibilityElement(children: .combine)
             Text(verbatim: detail.title)
                 .font(.sotto(.title, .bold)).headingTracking(-0.4)
                 .foregroundStyle(Palette.ink)
                 .fixedSize(horizontal: false, vertical: true)
+                // Folded, the title stands beside the clock, so it keeps clear of the strip; what follows runs wide.
+                .padding(.trailing, foldedStrip)
                 .accessibilityAddTraits(.isHeader)
                 .accessibilityIdentifier("pull-request-title")
             if !detail.headBranch.isEmpty {
                 HStack(spacing: 6) {
-                    Image(systemName: "arrow.triangle.branch").font(.system(size: 11, weight: .semibold)).accessibilityHidden(true)
-                    BranchName(name: detail.headBranch)
+                    Image(systemName: "arrow.triangle.branch").iconFont(11, weight: .semibold).accessibilityHidden(true)
+                    BranchName(name: detail.headBranch, wraps: duo != .none)
                     Text("into", comment: "Between two branch names, as in: feature-branch into main.")
                     BranchName(name: detail.baseBranch)
                 }
@@ -328,14 +419,30 @@ private struct PullRequestBody: View, Equatable {
                 if index > 0 { Hairline() }
                 HStack(alignment: .top, spacing: Space.s3) {
                     ToneMark(tone: line.tone, size: 18)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(line.title).font(.sotto(.body, .semibold)).foregroundStyle(Palette.ink)
-                        Text(line.detail).font(.sotto(.small)).foregroundStyle(Palette.muted)
+                    if duo == .none {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(line.title).font(.sotto(.body, .semibold)).foregroundStyle(Palette.ink)
+                            Text(line.detail).font(.sotto(.small)).foregroundStyle(Palette.muted)
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        // One line while it fits; otherwise the detail drops whole to the next line rather than
+                        // breaking mid-phrase (Zach's pick B, November 9, 2026).
+                        ViewThatFits(in: .horizontal) {
+                            (Text(line.title).font(.sotto(.body, .semibold)).foregroundStyle(theme.color(.ink))
+                                + Text(verbatim: " · ").font(.sotto(.small)).foregroundStyle(theme.color(.muted))
+                                + Text(line.detail).font(.sotto(.small)).foregroundStyle(theme.color(.muted)))
+                                .lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(line.title).font(.sotto(.body, .semibold)).foregroundStyle(Palette.ink)
+                                Text(line.detail).font(.sotto(.small)).foregroundStyle(Palette.muted)
+                            }
+                            .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
-                    .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
                 }
-                .padding(.horizontal, Space.s4).padding(.vertical, Space.s3)
+                .padding(.horizontal, Space.s4).padding(.vertical, duo == .none ? Space.s3 : Space.s2)
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("pull-request-standing-\(index)")
             }
@@ -344,17 +451,28 @@ private struct PullRequestBody: View, Equatable {
     }
 
     private func part<Content: View>(_ which: PullRequestPart, aside: String?, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: Space.s2) {
-            HStack(alignment: .firstTextBaseline, spacing: Space.s2) {
-                Text(which.title).font(.sotto(.small, .semibold)).foregroundStyle(Palette.muted)
-                    .accessibilityAddTraits(.isHeader)
-                Spacer(minLength: Space.s2)
-                if let aside { Text(aside).font(.sotto(.caption)).foregroundStyle(Palette.muted).multilineTextAlignment(.trailing) }
+        VStack(alignment: .leading, spacing: 0) {
+            // A jump lands on this mark at the part's top. It has no height, so the jump's anchor places the part's top
+            // exactly, whatever the part's own height.
+            Color.clear.frame(height: 0).accessibilityHidden(true).id(which)
+            VStack(alignment: .leading, spacing: Space.s2) {
+                // On the Duo, Summary drops its grey heading and starts at its own words, where the chip, the heading and
+                // "What this does" stacked three headings over two lines of text. The other parts keep theirs (Zach's
+                // round 7 pick A, November 10, 2026).
+                if which != .summary || duo == .none {
+                    HStack(alignment: .firstTextBaseline, spacing: Space.s2) {
+                        Text(which.title).font(.sotto(.small, .semibold)).foregroundStyle(Palette.muted)
+                            .accessibilityAddTraits(.isHeader)
+                        Spacer(minLength: Space.s2)
+                        if let aside { Text(aside).font(.sotto(.caption)).foregroundStyle(Palette.muted).multilineTextAlignment(.trailing) }
+                    }
+                    .padding(.horizontal, Space.s1)
+                }
+                content()
             }
-            .padding(.horizontal, Space.s1)
-            content()
+            // A jump to this part leaves its heading room under the chips' line, on the Duo.
+            .padding(.top, duo == .none ? 0 : Space.s3)
         }
-        .id(which)
         .background(alignment: .top) {
             GeometryReader { proxy in
                 let top = proxy.frame(in: .named(Self.space)).minY
@@ -403,7 +521,7 @@ private struct PullRequestBody: View, Equatable {
                         showPassed.toggle()
                     } label: {
                         HStack(spacing: 6) {
-                            Image(systemName: showPassed ? "chevron.up" : "chevron.down").font(.system(size: 11, weight: .bold)).accessibilityHidden(true)
+                            Image(systemName: showPassed ? "chevron.up" : "chevron.down").iconFont(11, weight: .bold).accessibilityHidden(true)
                             (showPassed ? Text("Hide passed checks") : passed == 1 ? Text("Show 1 passed", comment: "Shows the one check that passed.") : Text("Show \(passed) passed", comment: "Shows the checks that passed; the number counts them."))
                         }
                         .font(.sotto(.small, .semibold))
@@ -504,7 +622,7 @@ private struct CheckRow: View, Equatable {
                 Text(duration).font(.sotto(.caption)).monospacedDigit().foregroundStyle(Palette.muted)
             }
             if link != nil {
-                Image(systemName: "chevron.right").font(.system(size: 11, weight: .bold)).foregroundStyle(Palette.muted).accessibilityHidden(true)
+                Image(systemName: "chevron.right").iconFont(11, weight: .bold).foregroundStyle(Palette.muted).accessibilityHidden(true)
             }
         }
         .padding(.horizontal, Space.s4).padding(.vertical, Space.s2)
@@ -543,7 +661,7 @@ private struct ReviewRow: View, Equatable {
             }
             Spacer(minLength: Space.s2)
             if link != nil {
-                Image(systemName: "chevron.right").font(.system(size: 11, weight: .bold)).foregroundStyle(Palette.muted).accessibilityHidden(true)
+                Image(systemName: "chevron.right").iconFont(11, weight: .bold).foregroundStyle(Palette.muted).accessibilityHidden(true)
             }
         }
         .padding(.horizontal, Space.s4).padding(.vertical, Space.s2)
@@ -566,7 +684,7 @@ private struct FileRow: View, Equatable {
     let file: PullRequestDetail.File
     var body: some View {
         HStack(spacing: Space.s3) {
-            Image(systemName: "doc").font(.system(size: 14, weight: .semibold)).foregroundStyle(Palette.muted).frame(width: 18).accessibilityHidden(true)
+            Image(systemName: "doc").iconFont(14, weight: .semibold).foregroundStyle(Palette.muted).frame(minWidth: 18).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(file.name).font(.system(.subheadline, design: .monospaced)).foregroundStyle(Palette.ink).lineLimit(1).truncationMode(.middle)
                 Text(file.folder ?? String(localized: "The top folder")).font(.sotto(.caption)).foregroundStyle(Palette.muted).lineLimit(1).truncationMode(.head)
@@ -637,7 +755,7 @@ private struct StatePill: View {
     @Environment(\.sottoTheme) private var theme
     var body: some View {
         HStack(spacing: 5) {
-            Image(systemName: state == "merged" ? "arrow.triangle.merge" : "arrow.triangle.pull").font(.system(size: 11, weight: .bold)).accessibilityHidden(true)
+            Image(systemName: state == "merged" ? "arrow.triangle.merge" : "arrow.triangle.pull").iconFont(11, weight: .bold).accessibilityHidden(true)
             Text(word)
         }
         .font(.sotto(.caption, .bold))
@@ -675,11 +793,15 @@ private struct StatePill: View {
 
 private struct BranchName: View {
     let name: String
+    /// On the Duo the head branch wraps after a slash, never at a hyphen, as the ••• card writes it, rather than being
+    /// cut in the middle of a word (round 5).
+    var wraps = false
     var body: some View {
-        Text(verbatim: name)
+        Text(verbatim: wraps ? ThreadMenu.breaksAtSlashes(name) : name)
             .font(.system(.caption, design: .monospaced))
             .foregroundStyle(Palette.ink)
-            .lineLimit(1).truncationMode(.middle)
+            .lineLimit(wraps ? 2 : 1).truncationMode(.middle)
+            .fixedSize(horizontal: false, vertical: wraps)
             .padding(.horizontal, 6).padding(.vertical, 2)
             .background(Palette.fillSoft, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
     }
@@ -712,14 +834,84 @@ private struct BabysitDock: View {
     let ref: ThreadRef
     let detail: PullRequestDetail
     @Binding var toast: String?
+    @Environment(\.duoLayout) private var duo
     @State private var pressing = false
+    @State private var presses = 0
+    /// On the Duo, whether the one row shows what babysitting does.
+    @State private var explaining = false
 
     var body: some View {
         if model.offersBabysitting(ref.hostID) {
             let marks = model.babysitting(ref)
             let state = PullRequests.babysitState(babysitting: marks.current, ended: marks.ended, detail: detail,
                                                   agent: Words.provider(model.thread(ref)?.providerId))
-            card(state)
+            if duo == .none { card(state) } else { oneRow(state) }
+        }
+    }
+
+    /// On the Duo the dock is one row, with its explanation behind ⓘ: as a card it covered the sheet's reading area on the
+    /// cover screen (Zach's pick A, November 8, 2026).
+    @ViewBuilder private func oneRow(_ state: PullRequests.BabysitState) -> some View {
+        let waiting = pressing || model.babysitPress(ref) != nil
+        VStack(alignment: .leading, spacing: Space.s2) {
+            if explaining {
+                Text(explanation(state)).font(.sotto(.small)).foregroundStyle(Palette.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .paragraphDirection()
+                    .accessibilityIdentifier("pull-request-babysit-words")
+            }
+            HStack(spacing: Space.s2) {
+                switch state {
+                case .babysitting(let title, _):
+                    Image(systemName: "alarm").iconFont(17, weight: .semibold).foregroundStyle(Palette.accentText).accessibilityHidden(true)
+                    Text(title).font(.sotto(.small, .semibold)).foregroundStyle(Palette.ink).lineLimit(2)
+                    Spacer(minLength: Space.s1)
+                    Button { press(false) } label: { waiting ? Text("Stopping…") : Text("Stop babysitting") }
+                        .buttonStyle(PillButtonStyle(kind: .soft, compact: true))
+                        .disabled(waiting || !model.canChangeBabysitting(ref))
+                        .accessibilityLabel("Stop babysitting #\(String(detail.number))")
+                        .accessibilityIdentifier("stop-babysitting")
+                case .offered:
+                    Button { press(true) } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "alarm").accessibilityHidden(true)
+                            (waiting ? Text("Starting…", comment: "Babysitting a pull request is starting.") : Text("Babysit pull request"))
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(PillButtonStyle(kind: .primary, wide: true))
+                    .disabled(waiting || !model.canChangeBabysitting(ref))
+                    .accessibilityLabel("Babysit pull request #\(String(detail.number))")
+                    .accessibilityIdentifier("babysit-pull-request")
+                case .finished(let title, _):
+                    Image(systemName: "alarm").iconFont(17, weight: .semibold).foregroundStyle(Palette.muted).accessibilityHidden(true)
+                    Text(title).font(.sotto(.small, .semibold)).foregroundStyle(Palette.ink).lineLimit(2)
+                    Spacer(minLength: Space.s1)
+                }
+                Button { explaining.toggle() } label: {
+                    Image(systemName: "info.circle").iconFont(17, weight: .medium).foregroundStyle(Palette.muted)
+                        .frame(width: 44, height: 44)
+                        .background(Palette.fillSoft, in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(PressStyle())
+                .accessibilityLabel("What babysitting does")
+                .accessibilityAddTraits(explaining ? .isSelected : [])
+                .accessibilityIdentifier("pull-request-babysit-info")
+            }
+        }
+        // With the dock's own margin, this lines up with the sheet's words.
+        .padding(.horizontal, Space.s2)
+        .sensoryFeedback(.impact(weight: .medium), trigger: presses)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("pull-request-babysit")
+    }
+
+    private func explanation(_ state: PullRequests.BabysitState) -> String {
+        switch state {
+        case .babysitting(_, let words): return words
+        case .offered(let words): return words
+        case .finished(_, let words): return words
         }
     }
 
@@ -754,13 +946,14 @@ private struct BabysitDock: View {
         }
         .padding(.horizontal, Space.s4).padding(.vertical, Space.s3)
         .glass(in: shape, strong: true)
+        .sensoryFeedback(.impact(weight: .medium), trigger: presses)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("pull-request-babysit")
     }
 
     private func line(icon: String, tone: PullRequests.Tone, title: String?, words: String) -> some View {
         HStack(alignment: .top, spacing: Space.s3) {
-            Image(systemName: icon).font(.system(size: 17, weight: .semibold))
+            Image(systemName: icon).iconFont(17, weight: .semibold)
                 .foregroundStyle(tone == .passed ? Palette.accentText : Palette.muted)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
@@ -776,6 +969,7 @@ private struct BabysitDock: View {
 
     private func press(_ on: Bool) {
         guard !pressing else { return }
+        presses += 1
         pressing = true
         Task {
             await model.setBabysitting(on, url: detail.url, in: ref)

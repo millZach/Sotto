@@ -1,3 +1,4 @@
+import { MODS_OFF_ACCELERATOR } from '../../shared/threadShortcuts'
 import { t } from '@lingui/core/macro'
 
 import type { SottoPlatform } from '../../shared/platform'
@@ -52,6 +53,10 @@ export interface ApplicationMenuTemplateOptions {
   /** Left out where Sotto cannot update itself, which drops the menu command. */
   readonly onCheckForUpdates?: () => void
   readonly onShowTurnRecords?: () => void
+  /** Turn off every mod (ADR-0217), only while the `mods` Owl feature is on. A key that answers even when a mod hides the controls. */
+  readonly onTurnOffMods?: () => void
+  /** True where a dictation shortcut already is Turn off every mod's keys: the item stays, without them. */
+  readonly modsOffKeysTaken?: boolean
 }
 
 function separator(): ApplicationMenuItem {
@@ -99,8 +104,9 @@ function editMenu(): ApplicationMenuItem {
   }
 }
 
-// Zoom and full screen match the View menu Electron gives the Windows build by default.
-function viewMenu(includeDeveloperTools: boolean, onShowTurnRecords?: () => void): ApplicationMenuItem {
+// A packaged build's View menu is zoom alone, with full screen on a Mac. Reload and developer tools come only with
+// `includeDeveloperTools`, which main sets for an unpackaged run, so no browser key reaches a shipped build.
+function viewMenu(includeDeveloperTools: boolean, fullScreen: boolean, onShowTurnRecords?: () => void, onTurnOffMods?: () => void, modsOffKeysTaken = false): ApplicationMenuItem {
   return {
     label: t`View`,
     submenu: [
@@ -117,8 +123,8 @@ function viewMenu(includeDeveloperTools: boolean, onShowTurnRecords?: () => void
       { role: 'resetZoom' },
       { role: 'zoomIn' },
       { role: 'zoomOut' },
-      separator(),
-      { role: 'togglefullscreen' },
+      ...(onTurnOffMods ? [separator(), { label: t`Turn off every mod`, ...(modsOffKeysTaken ? {} : { accelerator: MODS_OFF_ACCELERATOR }), click: onTurnOffMods }] : []),
+      ...(fullScreen ? [separator(), { role: 'togglefullscreen' as const }] : []),
     ],
   }
 }
@@ -136,22 +142,36 @@ function windowMenu(): ApplicationMenuItem {
 }
 
 /**
- * Builds macOS's application menu in the interface language shown now; main builds it again when that
- * changes (ADR-0123). Role items take their words from Electron and macOS, and the app menu keeps the
- * app's name. Windows and Linux return null so the caller retains Electron's default menu and its zoom
- * and developer-tool accelerators.
+ * Windows and Linux: a menu the frameless window never shows, there only for its keys (#1825). Electron's default
+ * menu, kept until then, answered Ctrl+R, Ctrl+Shift+R and Ctrl+Shift+I in a shipped build. This one keeps the zoom
+ * keys and Close on Ctrl+W, adds Settings on Ctrl+, as the Mac has it on Cmd+, and gives developer tools only to the
+ * same option the Mac's menu follows. Edit roles are left out: Chromium answers a text field's own keys off a Mac.
  */
-export function buildApplicationMenuTemplate(
-  options: ApplicationMenuTemplateOptions,
-): ApplicationMenuItem[] | null {
-  if (options.platform !== 'darwin') {
-    return null
-  }
+function hiddenMenu(options: ApplicationMenuTemplateOptions): ApplicationMenuItem[] {
+  return [
+    {
+      label: options.appName,
+      submenu: [
+        { label: t`Settings…`, accelerator: 'Control+,', click: options.onShowSettings },
+        separator(),
+        { role: 'close' },
+      ],
+    },
+    viewMenu(options.includeDeveloperTools, false, undefined, options.onTurnOffMods, options.modsOffKeysTaken),
+  ]
+}
 
+/**
+ * Builds the application menu in the interface language shown now; main builds it again when that changes
+ * (ADR-0123). Role items take their words from Electron and the system, and the first menu keeps the app's name.
+ * A Mac shows its menu; Windows and Linux get one only for its keys.
+ */
+export function buildApplicationMenuTemplate(options: ApplicationMenuTemplateOptions): ApplicationMenuItem[] {
+  if (options.platform !== 'darwin') return hiddenMenu(options)
   return [
     appMenu(options.appName, options.onShowSettings, options.onCheckForUpdates),
     editMenu(),
-    viewMenu(options.includeDeveloperTools, options.onShowTurnRecords),
+    viewMenu(options.includeDeveloperTools, true, options.onShowTurnRecords, options.onTurnOffMods, options.modsOffKeysTaken),
     windowMenu(),
   ]
 }

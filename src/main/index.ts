@@ -1,60 +1,40 @@
+import { modsOffKeysTaken } from '../shared/threadShortcuts'
+import { createDictationTiming } from './performance/dictationTiming'
+import { DICTATION_TIMING_ARGUMENT, dictationTimingNow, markDictationTiming } from '../shared/dictationTiming'
 import { t } from '@lingui/core/macro'
-import { cleanSettingsHistory } from './settings/privacyCleanup'
-import { RetiredChatHistory } from './settings/retiredChats'
 import { registerHostQuitDrain, type HostQuitHandles } from './app/hostQuitDrain'
-import { HOSTS_CHANGED } from '../shared/hosts'
-import { hostEntityKey, parseHostEntityKey } from '../shared/clientIdentity'
-import { DesktopHostRouter } from './hosts/desktopHostRouter'
+import { startShortcut } from '../shared/dictationShortcuts'
+import { parseHostEntityKey } from '../shared/clientIdentity'
+import { addressFromHost } from '../shared/hostBrowser'
+import { BROWSER_EVENT } from '../shared/browser'
 import { questionPageDestination } from './hosts/questionPageDestination'
-import { DesktopHosts } from './hosts/desktopHosts'
-import { HostSetup, hostSetupRequests } from './hosts/hostSetup'
-import { agentJobTools, HostSetupToolServer } from './hosts/hostSetupTools'
-import { VISUALIZE_TOOL, VisualToolServer } from './agents/visualTools'
-import { PullRequestToolServer } from './agents/pullRequestTools'
-import { DelegationToolServer } from './agents/delegationTools'
-import { DesktopDefaultsPush, followDesktopDefaults, type DesktopDefaultsEvent } from './hosts/desktopDefaults'
-import { registerDelegationIpc } from './agents/delegationIpc'
-import { registerContinueIpc } from './agents/continueThreadIpc'
-import { registerNextPromptIpc, windowNextPrompt } from './agents/nextPromptIpc'
-import { NEXT_PROMPT_CHANGED, NEXT_PROMPT_RENDERER_ARGUMENT } from '../shared/nextPrompt'
-import { desktopWindowClient } from './agents/hostService'
+import { NEXT_PROMPT_RENDERER_ARGUMENT } from '../shared/nextPrompt'
 import { DELEGATION_RENDERER_ARGUMENT } from '../shared/delegation'
+import { COORDINATION_RENDERER_ARGUMENT } from '../shared/threadCoordination'
+import { ANTIGRAVITY_SWARM_RENDERER_ARGUMENT } from '../shared/antigravitySwarm'
+import { MODS_ALL_OFF, MODS_RENDERER_ARGUMENT } from '../shared/mods'
+import { SECRET_REQUESTS_RENDERER_ARGUMENT } from '../shared/secretRequests'
+import { DYNAMIC_THREADS_RENDERER_ARGUMENT } from '../shared/dynamicThreads'
 import { CONTINUE_RENDERER_ARGUMENT } from '../shared/continueThread'
+import { COUNCIL_RENDERER_ARGUMENT } from '../shared/council'
+import { SCHEDULED_TASKS_RENDERER_ARGUMENT } from '../shared/scheduledTasks'
 import type { QuestionPageOpenResult } from '../shared/questionPageOpen'
 import { installVisualSandbox, type VisualContentsLike } from './agents/visualSandbox'
 import { startDeadProxy, VISUAL_SCHEME_PRIVILEGES } from './agents/visualSeal'
+import { THREAD_MEDIA_SCHEME_PRIVILEGES, threadVideoResponse } from './agents/threadMediaScheme'
+import { THREAD_MEDIA_SCHEME } from '../shared/threadVideoUrl'
 import { FIGTREE_FONT_FACES } from '../shared/figtreeFonts'
 import { VISUAL_PARTITION } from '../shared/visualPages'
-import { HostProviderJobs } from './hosts/hostProviderJob'
-import { HostUpdates } from './hosts/hostUpdate'
-import { routerBusyThreads } from './hosts/busyHost'
-import { HostBootChanges } from './hosts/hostBootStart'
-import { coordinatorSetupThreads } from './hosts/hostSetupThreads'
-import { inactiveLocalHost, emptyDesktopState, requireLocalHistoryCleanup } from './hosts/inactiveLocalHost'
-import { registerHostsIpc } from './hosts/ipc'
-import { PhoneAccess, type PhoneAccessEvent } from './phones/phoneAccess'
-import { TailscaleCli, tailscaleInvoker } from './phones/tailscale'
-import { HostTailscale } from './hosts/tailscale'
-import { registerPhonesIpc } from './phones/ipc'
-import { e2eTailscale } from './e2e/tailscale'
-import { e2eHostsTailscale } from './e2e/hostsTailscale'
-import { e2eSshStandIn } from './e2e/sshStandIn'
-import { e2eTailnetMap } from './e2e/tailnetStandIn'
-import { SshHostLauncher } from './hosts/sshLauncher'
-import { HostPhones } from './hosts/hostPhones'
-import { PHONES_CHANGED } from '../shared/phones'
-import { discoverSshHosts } from './hosts/sshSuggestions'
-import { detectInstalledProviders } from './agents/installedProviders'
-import { DevinAcpHost } from './agents/devin'
-import { MuseMspHost } from './agents/muse'
-import { OpenCodeHost } from './agents/opencode'
-import { CursorAcpHost } from './agents/cursor'
-import { connectCheckpoints } from './tools/checkpointIntegration'
-import { RequestDraftService } from './agents/requestDrafts'
-import { RetainedDraftStore } from './agents/retainedDraftStore'
-import { registerRequestDraftIpc } from './agents/requestDraftIpc'
-import { requestDraftOwnerState, requestDraftWatcherOwnerIds } from './agents/requestDraftOwners'
-import { REQUEST_DRAFT_CHANGED } from '../shared/requestDrafts'
+import { requireLocalHistoryCleanup } from './hosts/inactiveLocalHost'
+import { phonesCompressed } from './phones/phoneAccess'
+import { hostedTerminals } from './hosts/hostedTerminals'
+import { sshExecutable } from './hosts/sshProcess'
+import { createDesktopEngine } from './engine/createDesktopEngine'
+import { startOutOfProcessEngine } from './engine/remoteEngine'
+import { FilesBindingsMirror } from './engine/filesBindingsMirror'
+import type { DesktopEngine, DesktopEngineOptions, EngineShellBridge, GitChangesMethod } from './engine/types'
+import { chooseProjectDirectoryInElectron } from './agents/ipc'
+import { mediaThumbnailMaker } from './agents/mediaThumbnail'
 import { version as appVersion } from '../../package.json'
 import {
   app,
@@ -76,6 +56,7 @@ import {
   shell,
   systemPreferences,
   Tray,
+  utilityProcess,
   type Event as ElectronEvent,
   type MenuItemConstructorOptions,
   type WebContents,
@@ -83,10 +64,10 @@ import {
   type WebContentsWillNavigateEventParams,
   type WebContentsWillRedirectEventParams,
 } from 'electron'
-import { spawn } from 'node:child_process'
-import { appendFile, readFile, realpath, rename, stat, writeFile } from 'node:fs/promises'
+import { execFile, spawn } from 'node:child_process'
+import { appendFile, readFile, realpath, rename, stat } from 'node:fs/promises'
 import { homedir, release as osRelease } from 'node:os'
-import { isAbsolute, join } from 'node:path'
+import { basename, isAbsolute, join } from 'node:path'
 
 import {
   bootstrapSotto,
@@ -99,19 +80,21 @@ import {
   type SessionPermissionAdapter,
 } from './app/bootstrap'
 import { buildApplicationMenuTemplate } from './app/applicationMenu'
+import { editContextMenuTemplate } from './app/editContextMenu'
 import { installGuiPath } from './app/guiPath'
 import { NativeMessageDelivery } from './app/nativeMessageDelivery'
 import { NativeDictationLifecycle } from './app/nativeDictationLifecycle'
 import { HotkeyManager, syncEscapeForWidgetSnapshot } from './hotkeys/hotkeyManager'
 import { createDictationShortcutRouter, type DictationShortcutEvent } from './hotkeys/dictationShortcutRouter'
 import { holdCanStart } from './hotkeys/chordMatcher'
-import { createKeyListener } from './hotkeys/keyListener'
+import { createKeyListener, type KeyListener } from './hotkeys/keyListener'
+import { createKeyListenerPasteAdapter } from './hotkeys/keyListenerPaste'
 import { createDictationShortcutLifecycle, interruptOnLockAndSleep } from './hotkeys/dictationShortcutLifecycle'
 import { spawnKeyListenerHelper } from './hotkeys/keyListenerHelpers'
 import { parseDictationEdge } from './hotkeys/dictationCommand'
 import { LinuxDictationShell } from './hotkeys/linuxDictationShell'
 import { ShellWidgetMonitor } from './windows/shellWidgetMonitor'
-import { isAuthorizedIpcSender, registerIpc } from './ipc/registerIpc'
+import { findAuthorizedIpcSenderRole, isAuthorizedIpcSender, registerIpc } from './ipc/registerIpc'
 import { createMicrophoneAccessGate } from './media/microphoneAccess'
 import {
   createSpawnProcessAdapter,
@@ -130,18 +113,22 @@ import { createWaylandClipboard } from './output/waylandClipboard'
 import { createWarmPasteAdapter } from './output/pasteHelper'
 import { createHyprlandFocusedApp, createLsappinfoFocusedApp } from './output/focusedApp'
 import { createOsascriptPasteAdapter, type OsascriptPasteEvent } from './output/pasteOsascript'
+import { createPastePermissionRecovery } from './output/pastePermissionRecovery'
 import { createSystemSettingsOpener } from './app/systemSettings'
 import { TranscriptPolishService } from './llm/transcriptPolishService'
 import { LocalTranscriptionService } from './asr/localTranscriptionService'
-import { loadParakeetEngine } from './asr/speechEngine'
+import { CloudTranscriptionService } from './asr/cloudTranscriptionService'
+import { OpenRouterSpeechModels, type OpenRouterSpeechModelsEvent } from './llm/openRouterSpeechModels'
+import { defaultCloudSpeechModel } from '../shared/cloudSpeechModels'
+import { createParakeetEngineLoader } from './asr/parakeetEngine'
 import { SpeechModelStore } from './asr/speechModelStore'
 import { SpeechModelManager } from './asr/speechModelManager'
 import { createDictationGate } from './hotkeys/dictationGate'
 import { coreMlHelperAvailable, createCoreMlEngineLoader } from './asr/coreMlEngine'
 import { findFluidAudioModels, fluidAudioModelsRoot } from './asr/fluidAudioModels'
 import { checkOpenRouterKey } from './llm/openRouterKeyCheck'
-import { listOpenRouterModels } from './llm/openRouterModels'
-import { PARAKEET_V3, SOTTO_SPEECH_MODELS, sottoSpeechModel, sottoSpeechModelOption, type SpeechModelOption, type SpeechModelStatus } from '../shared/speechModel'
+import { listOpenRouterModels, type OpenRouterModelsEvent } from './llm/openRouterModels'
+import { PARAKEET_V3, SOTTO_SPEECH_MODELS, sottoSpeechModel, sottoSpeechModelOption, speechModelHere, type SpeechModelOption, type SpeechModelStatus } from '../shared/speechModel'
 import { createElectronUpdaterAdapter } from './updates/electronUpdaterAdapter'
 import { newVersionListener, UpdateService, waitingVersion } from './updates/updateService'
 import { e2eUpdater } from './updates/e2eUpdater'
@@ -150,7 +137,7 @@ import { registerGlassWindowIpc } from './windows/glassWindowIpc'
 import { readTransparencyEffects } from './windows/transparencyEffects'
 import { GLASS_WINDOW_CHANGED } from '../shared/glassWindow'
 import { GLASS_THEME_ID } from '../shared/themes/glass'
-import { RecoveryNoticeCenter } from './storage/recoveryNoticeCenter'
+import { RecoveryNoticeCenter, type RecoveryNoticeLogEvent } from './storage/recoveryNoticeCenter'
 import { createStorageRepositories } from './storage/repositories'
 import type { HistoryLogEvent } from './storage/historyRepository'
 import { migrateLegacyUserData } from './storage/migrateLegacyUserData'
@@ -171,7 +158,7 @@ import {
   createTrayResource,
   NativeTrayCreationError,
 } from './tray/trayIcon'
-import { menuBarOwlWanted, startMenuBarOwl, type MenuBarOwl } from './tray/menuBarOwl'
+import { menuBarIconShown, menuBarOwlWanted, startMenuBarOwl, type MenuBarOwl } from './tray/menuBarOwl'
 import { electronOwlEnvironment } from './tray/menuBarOwlElectron'
 import {
   parseDevelopmentRendererSources,
@@ -182,6 +169,7 @@ import {
   type RendererDiagnostic,
   type WebContentsLike,
   type WindowEventName,
+  type WindowRendererIdentity,
 } from './windows/windowManager'
 import {
   DICTATION_COMMAND,
@@ -191,24 +179,26 @@ import {
   RECOVERY_NOTICE,
   SETTINGS_CHANGED,
   UPDATE_CHECK_REQUESTED,
+  SETTINGS_OPEN_REQUESTED,
   UPDATE_STATUS,
   SPEECH_MODEL_STATUS,
 } from '../shared/channels'
 import { APP_ID, APP_NAME } from '../shared/constants'
 import { getReleaseTrack, releaseTrackName } from '../shared/releaseTrack'
-import { hostReleaseVersion, updateHostReleaseVersion } from './hosts/hostReleaseVersion'
-import { WATCHER_CHANGED, WATCHER_MACHINES_RENDERER_ARGUMENT, WATCHER_RENDERER_ARGUMENT } from '../shared/watcherRoom'
+import { updateHostReleaseVersion } from './hosts/hostReleaseVersion'
+import { WATCHER_MACHINES_RENDERER_ARGUMENT, WATCHER_RENDERER_ARGUMENT } from '../shared/watcherRoom'
 import { runningVersion, owlFeaturesForRun } from './runningVersion'
+import { MODEL_ROUTER_RENDERER_ARGUMENT } from '../shared/modelRouter'
 import { heldProvidersOf, releasesHeldProvider } from '../shared/heldProviders'
-import type { DictationCommand } from '../shared/contracts'
+import { LIVING_OWL_RENDERER_ARGUMENT, type DictationCommand, type TranscriptionRequest, type TranscriptionResult } from '../shared/contracts'
 import type { WidgetSnapshot } from '../shared/dictation'
 import { widgetPresentationFor } from '../shared/themeBranding'
 import { dockPainter, readDockCoverage } from './dock/dockIcon'
 import { resolvePlatform } from '../shared/platform'
 import { configurePasswordStore } from './app/passwordStore'
 import linuxTrayIconPath from '../../build/icon.png?asset'
-import { defaultSettings, dictationOn, type AppSettings } from '../shared/settings'
-import { blockSpellcheckDictionaryDownloads, disableDnsPrefetching, enableWasmThreadSupport } from './security'
+import { cloudTranscriptionOn, defaultSettings, dictationOn, type AppSettings } from '../shared/settings'
+import { blockSpellcheckDictionaryDownloads, disableChromiumFeatures, disableDnsPrefetching, enableWasmThreadSupport } from './security'
 import {
   createE2EClipboard,
   createE2EGlobalShortcuts,
@@ -219,49 +209,35 @@ import {
   isTrustedMainE2ESender,
   snapshotE2EState,
 } from './e2e/e2eBoundary'
-import { E2E_SNAPSHOT_CHANNEL, E2E_TRIGGER_SHORTCUT_CHANNEL, E2E_BROWSER_AGENT_CHANNEL, E2E_HOST_SETUP_TOOL_CHANNEL, E2E_VISUAL_TOOL_CHANNEL, E2E_DELEGATION_TOOL_CHANNEL, e2eBrowserAgentSchema, e2eHostSetupToolSchema, e2eVisualToolSchema, e2eDelegationToolSchema, e2eAgentEventSchema } from '../shared/e2e'
-import { AGENT_STATE, AGENT_E2E, AGENT_THREAD_DETAIL } from '../shared/agents'
+import { E2E_SNAPSHOT_CHANNEL, E2E_TRIGGER_SHORTCUT_CHANNEL, E2E_BROWSER_AGENT_CHANNEL, e2eBrowserAgentSchema } from '../shared/e2e'
+import { AGENT_CHOOSE_PROJECT_DIRECTORY } from '../shared/agents'
 import { AgentCredentials } from './agents/credentials'
 import { migrateDesktopKey } from './settings/migrateDesktopKey'
 import { SecureSettings } from './agents/secureSettings'
-import { registerSubagentIpc } from './agents/subagentIpc'
-import { registerUsageIpc } from './agents/usageIpc'
 import { MainActivityService, type MainActivityLogEvent } from './performance/mainActivityService'
 import { HangWatchdog, WindowHangWatch, type HangWatchdogLogEvent } from './performance/hangWatchdog'
 import { saveHangRecording, updateHangRecording } from './performance/hangRecording'
 import { registerMainActivityIpc } from './performance/mainActivityIpc'
-import { registerMainCheckoutIpc } from './agents/mainCheckoutIpc'
-import type { MainCheckoutEvent } from './agents/mainCheckout'
-import { MAIN_CHECKOUT_CHANGED, MAIN_CHECKOUT_RENDERER_ARGUMENT } from '../shared/mainCheckout'
+import { threadSwitchTimings } from './performance/threadSwitchTimings'
+import { MAIN_CHECKOUT_RENDERER_ARGUMENT } from '../shared/mainCheckout'
 import { fakeNotification } from './e2e/fakeNotification'
-import { createDesktopNotifier } from './notifications/desktopNotifier'
+import { createDesktopNotifier, type DesktopNotifier } from './notifications/desktopNotifier'
 import { registerNotificationIpc } from './notifications/notificationIpc'
-import { ThreadAlerts } from './notifications/threadAlerts'
 import { mainProcessProfiler, windowProfiler } from './performance/profilers'
 import { MAIN_ACTIVITY_CHANGED, MAIN_ACTIVITY_RENDERER_ARGUMENT } from '../shared/mainActivity'
 import { DESKTOP_NOTIFICATIONS_RENDERER_ARGUMENT, NOTIFICATION_OPENED } from '../shared/desktopNotifications'
+import { POPUP_RENDERER_ARGUMENT } from '../shared/popup'
+import { createPopup, type Popup } from './popup/popup'
+import { registerPopupIpc } from './popup/popupIpc'
 import { INTERFACE_LANGUAGE_CHANGED, interfaceLanguageArgument } from '../shared/interfaceLanguageBridge'
 import { MainInterfaceLanguage, preferredSystemLanguages } from './interfaceLanguage'
-import { interfaceClockTime } from './interfaceClock'
+import { INTERFACE_LANGUAGE_SHOWN } from '../shared/interfaceLanguages'
 import { USAGE_RENDERER_ARGUMENT } from '../shared/usageDashboard'
 import { OPENCODE_HOSTS_RENDERER_ARGUMENT, OPENCODE_RENDERER_ARGUMENT } from '../shared/opencodeSignIn'
-import { registerOpenCodeSignInIpc } from './agents/opencodeSignInIpc'
-import { registerCursorSignInIpc } from './agents/cursorSignInIpc'
 import { CURSOR_RENDERER_ARGUMENT } from '../shared/cursorSignIn'
 import { OWN_SERVERS_RENDERER_ARGUMENT } from '../shared/ownModelServers'
-import { OwnServers, type OwnServerEvent, type OwnServersOpenCode } from './ownModelServers/service'
-import { registerOwnServersIpc } from './ownModelServers/ipc'
-import { OwnCleanupMeasures, type OwnCleanupEvent } from './llm/ownServerCleanup'
-import { registerOwnServerCleanupIpc } from './llm/ownServerCleanupIpc'
 import { OWN_SERVER_CLEANUP_RENDERER_ARGUMENT, type OwnCleanupChoice } from '../shared/ownServerCleanup'
-import { SUBAGENTS_CHANGED } from '../shared/subagents'
-import { coalesceAgentStatePublishes, coalesceAgentThreadDetailPublishes } from './agents/control'
-import { createWatcherRoomDesktop } from './agents/watcherRoomDesktop'
-import { AgentStateBroadcaster } from './agents/agentStateBroadcast'
-import { registerAgentIpc } from './agents/ipc'
-import { createAgentRuntime } from './agents/runtime'
 import { loadHostIdentity } from './agents/hostIdentity'
-import { registerFilesIpc } from './files/ipc'
 import { FilesService } from './files/service'
 import { registerToolsIpc } from './tools/ipc'
 import { registerThemesIpc } from './themes/ipc'
@@ -275,38 +251,28 @@ import { TerminalService } from './tools/terminal'
 import { terminalTakesMenuShortcut } from './terminals/menuShortcuts'
 import { BrowserService } from './tools/browser'
 import { createBrowserAgentServer } from './tools/browserAgentTools'
-import { GitChangesService } from './tools/gitChanges'
+import { BrowserFiles } from './tools/browserFiles'
+import { BrowserProfiles } from './tools/browserProfiles'
+import { findImportSources, importCookies, sweepImportScratch, type CookieTarget } from './tools/browserImport'
 import { CloudIphoneService } from './tools/cloudIphone/service'
 import { CloudUsageLedger } from './tools/cloudIphone/usageLedger'
 import { RunCloudClient } from './tools/cloudIphone/runCloudClient'
 import { registerCloudIphoneIpc } from './tools/cloudIphoneIpc'
 import { CLOUD_IPHONE_EVENT } from '../shared/cloudIphone'
 import { TERMINAL_EVENT } from '../shared/terminal'
-import { githubOpenPullRequestBranches, githubPullRequestMerged, githubPullRequestState, type WorktreeCleanupEvent } from './agents/worktreeCleanup'
-import type { GitHubRateLimitEvent } from './agents/github'
-import type { BabysitEvent } from './agents/babysitting'
-import type { WatchedPullRequestEvent } from './agents/watchedPullRequests'
-import { ClaudeStreamJsonHost, type ClaudeAdapterEvent } from './agents/claude'
-import type { WatcherAutoSettleEvent } from './agents/watcher'
-import { CodexAppServerHost, type CodexAdapterEvent } from './agents/codex'
-import { BROWSER_EVENT } from '../shared/browser'
-import { GIT_CHANGES_EVENT } from '../shared/gitChanges'
 import { removeRetiredVoiceCache } from './agents/retiredVoiceCache'
-import { E2EAgentHost, e2eAgentReasoner } from './e2e/agentEffects'
-import { isImmutableActivities } from './agents/activitySnapshots'
-import type { AgentActivity } from '../shared/agentActivity'
-import { installRemoteHostE2E } from './e2e/remoteHost'
-import { installBabysitPassE2E } from './e2e/babysitPass'
-import { openRuntimeMemory } from './memory/runtime'
-import { PolicyStore } from './memory/policies'
-import { MemoryProfile } from './memory/profile'
-import { registerMemoryIpc } from './memory/ipc'
-import { MEMORY_CHANGED } from '../shared/memory'
+import { removeLegacyTelemetryFiles } from './storage/legacyTelemetryCleanup'
+import { exposeStartupMarksForE2E } from './e2e/startupMarks'
+import { markStartup } from './performance/startupMarks'
 import { probeMemoryStore } from './memory/probe'
 
 export { probeMemoryStore }
 
+// The first line of main that runs, once every import above has loaded.
+markStartup('main-bundle-evaluated')
+
 const e2eConfiguration = resolveE2EConfiguration(app.isPackaged, process.env)
+exposeStartupMarksForE2E(e2eConfiguration)
 if (e2eConfiguration === null) {
   delete process.env.SOTTO_E2E
   delete process.env.SOTTO_E2E_SCENARIO
@@ -315,6 +281,10 @@ if (e2eConfiguration === null) {
   app.setPath('userData', e2eConfiguration.userDataPath)
   failE2EOnUncaughtException(process, text => process.stderr.write(text), code => app.exit(code))
 }
+// Whether the phone listener compresses for phones (ADR-0025, November 10 amendment): read once, before any provider
+// starts, so no process Sotto starts inherits `SOTTO_HOST_COMPRESS_PHONES=0`, as a headless host reads it (#2394).
+const phoneCompression = phonesCompressed(process.env)
+delete process.env.SOTTO_HOST_COMPRESS_PHONES
 
 // The only read of process.platform in the application; every platform-varying
 // decision resolves through this profile.
@@ -323,7 +293,12 @@ const profile = platformProfile(platform)
 const platformDefaults = defaultSettings(profile.defaultHotkey, profile.defaultHoldShortcuts)
 
 type NativeDiagnostic =
+  | OpenRouterModelsEvent
+  | OpenRouterSpeechModelsEvent
+  | RecoveryNoticeLogEvent
   | 'omarchy-theme-missing'
+  | 'popup-load-failed'
+  | 'popup-renderer-gone'
   | 'omarchy-theme-invalid'
   | 'omarchy-theme-watch-failed'
   | 'omarchy-theme-refresh-failed'
@@ -335,6 +310,7 @@ type NativeDiagnostic =
   | NativeRuntimeDiagnostic
   | RendererDiagnostic
   | 'bootstrap-terminal-failed'
+  | 'host-terminals-end-failed'
   | 'native-main-send-failed'
   | 'native-widget-state-delivery-failed'
   | 'native-widget-show-failed'
@@ -342,32 +318,19 @@ type NativeDiagnostic =
   | 'native-dictation-pid-start-unavailable'
   | 'settings-update-failed'
   | 'secure-key-migration-unavailable'
-  | 'memory-store-open-failed'
   | HistoryLogEvent
   | 'delivered-app-unreadable'
-  | 'checkpoint-unavailable'
-  | WorktreeCleanupEvent
-  | WatcherAutoSettleEvent
-  | GitHubRateLimitEvent
-  | BabysitEvent
-  | WatchedPullRequestEvent
-  | ClaudeAdapterEvent
-  | CodexAdapterEvent
-  | PhoneAccessEvent
-  | 'host-phones-read-failed'
-  | 'host-phones-command-failed'
   | OsascriptPasteEvent
   | DictationShortcutEvent
   | 'dock-icon-unavailable'
   | 'dock-icon-failed'
   | 'owl-frames-unavailable'
   | 'owl-failed'
+  | 'menu-bar-icon-show-failed'
   | 'desktop-notification-failed'
-  | MainCheckoutEvent
-  | DesktopDefaultsEvent
-  | OwnServerEvent
-  | OwnCleanupEvent
   | 'interface-language-load-failed'
+  | 'phone-access-close-failed'
+  | (string & {})
 
 function logOperational(code: NativeDiagnostic): void {
   console.error(`[Sotto] ${code}`)
@@ -665,7 +628,11 @@ class ElectronBrowserWindowAdapter implements BrowserWindowLike {
  * Main's watch on itself (#1233). Development runs of the e2e suite may shorten the window and the recording; a packaged
  * build reads neither override.
  */
-function createMainActivity(userDataPath: string, version: string): MainActivityService {
+function createMainActivity(
+  userDataPath: string,
+  version: string,
+  getEngine: () => DesktopEngine | undefined,
+): MainActivityService {
   const windowSeconds = e2eOverride('SOTTO_E2E_MAIN_LOOP_WINDOW_SECONDS', 600)
   const durationMs = e2eOverride('SOTTO_E2E_ACTIVITY_RECORDING_MS', 600_000)
   const { directory, appRoots, devOrigins } = recordingPlaces(userDataPath)
@@ -674,6 +641,8 @@ function createMainActivity(userDataPath: string, version: string): MainActivity
     clock: { now: () => performance.now(), setInterval: (callback, ms) => setInterval(callback, ms), clearInterval: handle => clearInterval(handle as ReturnType<typeof setInterval>) },
     ...(windowSeconds ? { windowSeconds } : {}), ...(durationMs ? { durationMs } : {}),
     mainProfiler: mainProcessProfiler,
+    engineProfiler: () => getEngine()?.engineProfiler?.() ?? null,
+    engineLoopReading: () => getEngine()?.engineLoopReading?.() ?? Promise.resolve(null),
     appRoots,
     ...(devOrigins.length ? { devOrigins } : {}),
     sottoVersion: version, platform: process.platform,
@@ -695,14 +664,18 @@ function recordingPlaces(userDataPath: string): { directory: string; appRoots: s
     devOrigins: devOrigin ? [devOrigin] : [] }
 }
 
+/** Hang watch settings shared by main and the out-of-process desktop engine (#1581, #2733). */
+function hangWatchdogPlaces(userDataPath: string): { directory: string; appRoots: string[]; devOrigins: string[]; hangMs?: number; quitForceMs?: number } {
+  const hangMs = e2eOverride('SOTTO_E2E_MAIN_HANG_MS', 60_000), quitForceMs = e2eOverride('SOTTO_E2E_QUIT_FORCE_MS', 120_000)
+  return { ...recordingPlaces(userDataPath), ...(hangMs ? { hangMs } : {}), ...(quitForceMs ? { quitForceMs } : {}) }
+}
+
 /**
  * The watch on main from its own thread, and Quit's backstop (#1581): part of main-freeze, as the minute it extends is.
  * Development e2e runs may shorten its waits.
  */
 function startHangWatchdog(userDataPath: string, version: string): HangWatchdog | undefined {
-  const hangMs = e2eOverride('SOTTO_E2E_MAIN_HANG_MS', 60_000), quitForceMs = e2eOverride('SOTTO_E2E_QUIT_FORCE_MS', 120_000)
-  return HangWatchdog.start({ ...recordingPlaces(userDataPath), sottoVersion: version, platform: process.platform,
-    ...(hangMs ? { hangMs } : {}), ...(quitForceMs ? { quitForceMs } : {}) }, logOperational)
+  return HangWatchdog.start({ ...hangWatchdogPlaces(userDataPath), kind: 'main', sottoVersion: version, platform: process.platform }, logOperational)
 }
 
 function parseOrigin(url: string | undefined): string | undefined {
@@ -715,11 +688,10 @@ async function createRuntime(): Promise<NativeRuntimeController> {
   // Dock and Finder launch with the system PATH. Provider CLIs live in the user's login PATH.
   await installGuiPath()
   const userDataPath = app.getPath('userData')
-  const memoryStore = openRuntimeMemory(join(userDataPath, 'memory.sqlite'), logOperational)
-  const memoryProfile = memoryStore === undefined ? undefined : new MemoryProfile(memoryStore)
-  const authority = memoryStore === undefined ? undefined : new PolicyStore(memoryStore)
-  app.on('will-quit', () => memoryStore?.close())
+  const dictationTiming = process.env.SOTTO_DICTATION_TIMING === '1' || process.argv.includes('--dictation-timing')
+    ? createDictationTiming(userDataPath) : undefined
   await removeRetiredVoiceCache(userDataPath)
+  await removeLegacyTelemetryFiles(userDataPath)
   // Packaged builds get the brand icon stamped onto the executable by
   // electron-builder; an unpackaged run has to name the repository icon itself.
   const unpackagedIconPath = app.isPackaged
@@ -734,25 +706,36 @@ async function createRuntime(): Promise<NativeRuntimeController> {
   // Glass (ADR-0150) is an Owl feature: read once here, it decides whether the window may be see-through, whether the
   // window is told of Glass at all, and whether a half saved on Glass dresses the Dock and the widget in Glass or Sotto.
   const glassThemeEnabled = owlFeatures['glass-theme']
+  // The widget's living owl (ADR-0178): stable gives the widget no argument, so it shows the still owl.
+  const livingOwlEnabled = owlFeatures['living-widget-owl']
+  // The popup (ADR-0181): read once here. Made below once settings and shortcuts are; stable makes none.
+  const popupEnabled = owlFeatures.popup
+  let popup: Popup | null = null
   // The providers an Owl feature holds off this run (ADR-0072): every boundary asks this set, not a provider's own answer.
   const heldProviders = heldProvidersOf(owlFeatures)
   const usageEnabled = owlFeatures.usage
 const cleanupModelEnabled = owlFeatures['cleanup-model']
+const cloudDictationEnabled = owlFeatures['cloud-dictation']
   const delegationEnabled = owlFeatures['thread-delegation']
+  const parentCoordinationEnabled = owlFeatures['parent-thread-coordination']
+  // The Council (ADR-0177): stable builds no service, registers no bridge and shows no page. It runs on this computer's threads.
+  const councilEnabled = owlFeatures.council
   const workerRolesEnabled = owlFeatures['worker-roles']
-  const threadStartsEnabled = owlFeatures['continue-agent-thread']
-  // The iPhone's Agents view (ADR-0103): offered to a paired iPhone only when the Owl list turns it on.
-  const agentsViewEnabled = owlFeatures['iphone-agents-view']
+  // The interface language (ADR-0123) also waits on its catalogs (#1684): until they are drafted Owl is English, as stable is.
+  const interfaceLanguageEnabled = owlFeatures['interface-language'] && INTERFACE_LANGUAGE_SHOWN
   const continueEnabled = owlFeatures['continue-on-provider']
   // Work across machines (ADR-0082): where new workers start, a start's machine or system, and the machines a delegating
   // thread may list (#1032); this computer's live load and work placed but not started, and list_machines showing them
   // (#1311). Stable reads no setting for it, offers none of it, samples nothing and asks no host for its projects' origins.
   const crossMachineEnabled = owlFeatures['cross-machine-work']
+  // Sotto's browser for a paired host's own threads (ADR-0198), on this computer's answers for it and the pane it builds on.
+  const pairedHostBrowser = owlFeatures['paired-host-browser'] && owlFeatures['quiet-browser']
   // Next prompts (ADR-0132): stable builds none, asks no provider and gives the window no bridge.
   const nextPromptEnabled = owlFeatures['next-prompt']
   // Main watches its own event loop and can record a minute of itself (#1233, ADR-0098): an Owl feature, so stable
   // builds no service, starts no monitor and registers no bridge.
-  const mainActivity = owlFeatures['main-freeze'] ? createMainActivity(userDataPath, appRunningVersion) : null
+  let desktopEngine: DesktopEngine | undefined
+  const mainActivity = owlFeatures['main-freeze'] ? createMainActivity(userDataPath, appRunningVersion, () => desktopEngine) : null
   mainActivity?.start()
   app.on('will-quit', () => mainActivity?.dispose())
   const hangWatchdog = mainActivity ? startHangWatchdog(userDataPath, appRunningVersion) : undefined
@@ -762,7 +745,6 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
   // Notifications when a thread has finished everything or needs the user (ADR-0117): an Owl feature, on a Mac that can
   // show them. Anywhere else main builds nothing, passes no renderer argument and registers no channel.
   const desktopNotificationsEnabled = owlFeatures['desktop-notifications'] && profile.desktopNotifications && Notification.isSupported()
-  const hostVersion = hostReleaseVersion(appRunningVersion, appVersion, usageEnabled || releasesHeldProvider(heldProviders))
   // With Update all on, the host version the update this computer is downloading brings, which a host may run before
   // Sotto restarts (ADR-0077 decision 6). It stays undefined while Update all is held, when hosts follow the running version alone.
   let waitingAppVersion: string | undefined
@@ -775,14 +757,14 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
   app.on('will-quit', () => omarchyTheme.dispose())
   // Whether Omarchy's shell pill has taken the floating widget's place; Settings reads it to explain the idle widget row.
   let shellPillInUse = false
-  const recoveryNotices = new RecoveryNoticeCenter()
+  const recoveryNotices = new RecoveryNoticeCenter(logOperational)
   const { settings: plainSettings, history } = createStorageRepositories(
     userDataPath,
     recoveryNotices,
     Date.now,
     platformDefaults,
     logOperational,
-    { workerRolesEnabled, dictationHoldShortcutsEnabled: owlFeatures['dictation-hold-shortcuts'], interfaceLanguageEnabled: owlFeatures['interface-language'], ...(platform === 'linux' ? { omarchyTheme: () => omarchyTheme.get(), shellPillInUse: () => shellPillInUse } : {}) },
+    { workerRolesEnabled, dynamicThreadsEnabled: owlFeatures['dynamic-threads'], modelRouterEnabled: owlFeatures['model-router'], workerSwarmsEnabled: owlFeatures['worker-swarms'], dictationHoldShortcutsEnabled: owlFeatures['dictation-hold-shortcuts'], interfaceLanguageEnabled, ...(platform === 'linux' ? { omarchyTheme: () => omarchyTheme.get(), shellPillInUse: () => shellPillInUse } : {}) },
   )
   await initializeOmarchySelection(platform, omarchyTheme.get(), plainSettings)
   await history.initialize()
@@ -797,36 +779,23 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
   const startupSettings = await settings.get()
   // Keep main up to date (ADR-0142): this computer's projects only, so only where the local host runs, and never in a
   // design capture, whose fixture folders must look the same on every run.
-  // Restart stopped threads retires babysitting (ADR-0144): no tool, no Babysit control, no wake-ups, and the switch is not read.
-  const babysittingRetired = owlFeatures['restart-stopped-threads']
   const keepMainCurrentEnabled = owlFeatures['keep-main-current'] && startupSettings.localHostEnabled && process.env['SOTTO_DESIGN_CAPTURE'] !== '1'
   // The interface language (ADR-0123), read before the tray, the menu or a window shows a word. An end-to-end run reads
   // English as the computer's language, so every test and design capture reads English on any machine; the setting still
   // applies there, and SOTTO_E2E_SYSTEM_LANGUAGES stands in for the computer's list.
-  const interfaceLanguageEnabled = owlFeatures['interface-language']
+  const systemLanguages = e2eConfiguration === null ? preferredSystemLanguages(app) : (process.env.SOTTO_E2E_SYSTEM_LANGUAGES ?? 'en-US').split(',')
+  const languageOverride = app.isPackaged ? undefined : process.env.SOTTO_INTERFACE_LANGUAGE
   const interfaceLanguage = new MainInterfaceLanguage({
     enabled: interfaceLanguageEnabled,
-    systemLanguages: e2eConfiguration === null ? preferredSystemLanguages(app) : (process.env.SOTTO_E2E_SYSTEM_LANGUAGES ?? 'en-US').split(','),
-    override: app.isPackaged ? undefined : process.env.SOTTO_INTERFACE_LANGUAGE,
+    systemLanguages,
+    override: languageOverride,
   })
   // A catalog that cannot be read leaves Sotto in English, which every window can show.
   const applyInterfaceLanguage = (current: AppSettings): Promise<boolean> =>
     interfaceLanguage.apply(current).catch(() => { logOperational('interface-language-load-failed'); return false })
   await applyInterfaceLanguage(startupSettings)
-  // The user's own model servers (ADR-0124): an Owl feature run by this computer's OpenCode and DeepSeek Harness
-  // (ADR-0138), so it exists only while the Owl list turns it on, one of them is not held and the local host runs.
-  // Otherwise main keeps the record untouched, gives neither a server, passes no renderer argument and registers no channel.
-  const ownServers: OwnServers | undefined = owlFeatures['own-model-servers'] && (!heldProviders.has('opencode') || !heldProviders.has('deepseek')) && startupSettings.localHostEnabled
-    ? new OwnServers({ directory: userDataPath, openCode: (): OwnServersOpenCode | undefined => localRuntime?.ownServersOpenCode, deepSeek: () => localRuntime?.ownServersDeepSeek, log: event => { logOperational(event) } }) : undefined
-  // AI cleanup on the user's own servers (ADR-0136): its own Owl entry, and only where both the cleanup model and Your own
-  // model servers exist this run. Otherwise the cleanup pass is given no server, no channel is registered, and the saved
-  // choice and measures are kept. E2E runs never reach a server.
-  const ownServerCleanup: OwnCleanupMeasures | undefined = ownServers && cleanupModelEnabled && owlFeatures['own-server-cleanup']
-    ? new OwnCleanupMeasures({ directory: userDataPath, servers: () => ownServers.list(), log: event => { logOperational(event) },
-      ...(e2eConfiguration === null ? {} : { fetchFn: () => Promise.reject(new Error('E2E_NETWORK_DISABLED')) }) }) : undefined
   const omarchyResources = platform === 'linux' ? await findOmarchyResources(e2eConfiguration ? userDataPath : process.resourcesPath, join(__dirname, '../..')) : null
   let agentHistoryEnabled = startupSettings.historyEnabled
-  const retiredChatHistory = new RetiredChatHistory(userDataPath, () => agentHistoryEnabled)
   let workingCopySettings = startupSettings
   let e2eOpenAtLogin = false
   const startup = new StartupService(platform === 'linux' ? linuxAutostart({
@@ -891,24 +860,36 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
     } } : {}),
     createWindow: options => {
       const mainRenderer = options.webPreferences?.additionalArguments?.includes('--sotto-renderer-role=main')
-      const featureArguments = [...(interfaceLanguageEnabled ? [interfaceLanguageArgument(interfaceLanguage.current())] : []), ...(mainRenderer ? [...(watcherEnabled ? [WATCHER_RENDERER_ARGUMENT] : []), ...(usageEnabled ? [USAGE_RENDERER_ARGUMENT] : []),
-        ...(delegationEnabled ? [DELEGATION_RENDERER_ARGUMENT] : []), ...(continueEnabled ? [CONTINUE_RENDERER_ARGUMENT] : []),
-        ...(nextPromptEnabled && startupSettings.localHostEnabled ? [NEXT_PROMPT_RENDERER_ARGUMENT] : []),
+      const widgetRenderer = options.webPreferences?.additionalArguments?.includes('--sotto-renderer-role=widget')
+      const featureArguments = [...(dictationTiming && (mainRenderer || widgetRenderer) ? [DICTATION_TIMING_ARGUMENT] : []), ...(interfaceLanguageEnabled ? [interfaceLanguageArgument(interfaceLanguage.current())] : []),
+        ...(widgetRenderer && livingOwlEnabled ? [LIVING_OWL_RENDERER_ARGUMENT] : []), ...(mainRenderer ? [...(watcherEnabled ? [WATCHER_RENDERER_ARGUMENT] : []), ...(usageEnabled ? [USAGE_RENDERER_ARGUMENT] : []),
+        ...(delegationEnabled ? [DELEGATION_RENDERER_ARGUMENT] : []), ...(parentCoordinationEnabled ? [COORDINATION_RENDERER_ARGUMENT] : []), ...(owlFeatures['antigravity-swarm-board'] ? [ANTIGRAVITY_SWARM_RENDERER_ARGUMENT] : []), ...(owlFeatures.mods ? [MODS_RENDERER_ARGUMENT] : []), ...(owlFeatures['secret-requests'] && startupSettings.localHostEnabled ? [SECRET_REQUESTS_RENDERER_ARGUMENT] : []), ...(continueEnabled ? [CONTINUE_RENDERER_ARGUMENT] : []), ...(councilEnabled && startupSettings.localHostEnabled ? [COUNCIL_RENDERER_ARGUMENT] : []), ...(owlFeatures['scheduled-tasks'] ? [SCHEDULED_TASKS_RENDERER_ARGUMENT] : []),
+        // The window hears next prompts from its hosts as well as this computer's own (ADR-0173), so the local host's switch does not hide them.
+        ...(nextPromptEnabled ? [NEXT_PROMPT_RENDERER_ARGUMENT] : []),
+        // A Dynamic thread overseer's record and Give it to another model… (ADR-0191), only while its Owl feature is on.
+        ...(owlFeatures['dynamic-threads'] ? [DYNAMIC_THREADS_RENDERER_ARGUMENT] : []),
         ...(mainActivity ? [MAIN_ACTIVITY_RENDERER_ARGUMENT] : []),
         ...(keepMainCurrentEnabled ? [MAIN_CHECKOUT_RENDERER_ARGUMENT] : []),
         ...(desktopNotificationsEnabled ? [DESKTOP_NOTIFICATIONS_RENDERER_ARGUMENT] : []),
+        ...(popupEnabled ? [POPUP_RENDERER_ARGUMENT] : []),
         ...(watcherEnabled && crossMachineEnabled ? [WATCHER_MACHINES_RENDERER_ARGUMENT] : []),
         ...(!heldProviders.has('opencode') && startupSettings.localHostEnabled ? [OPENCODE_RENDERER_ARGUMENT] : []),
         ...(!heldProviders.has('opencode') ? [OPENCODE_HOSTS_RENDERER_ARGUMENT] : []),
         ...(!heldProviders.has('cursor') && startupSettings.localHostEnabled ? [CURSOR_RENDERER_ARGUMENT] : []),
-        ...(ownServers ? [OWN_SERVERS_RENDERER_ARGUMENT] : []),
-        ...(ownServerCleanup ? [OWN_SERVER_CLEANUP_RENDERER_ARGUMENT] : [])] : [])]
+        ...(desktopEngine?.metadata.hasOwnServers ? [OWN_SERVERS_RENDERER_ARGUMENT] : []),
+        ...(desktopEngine?.metadata.hasOwnServerCleanup ? [OWN_SERVER_CLEANUP_RENDERER_ARGUMENT] : [])] : [])]
       const window = new BrowserWindow(featureArguments.length
         ? { ...options, webPreferences: { ...options.webPreferences, additionalArguments: [...(options.webPreferences?.additionalArguments ?? []), ...featureArguments] } } : options)
       window.webContents.on('before-input-event', (_event, input) => {
         window.webContents.setIgnoreMenuShortcuts(terminalTakesMenuShortcut(input, terminalFocus.has(window.webContents), platform))
       })
       window.webContents.on('did-start-loading', () => terminalFocus.delete(window.webContents))
+      // Right-click in a text field or on selected words opens the edit menu a desktop app has (#1821). The window's own
+      // menus cancel the page's event, and Electron then reports nothing here, so they stay as they are.
+      window.webContents.on('context-menu', (_event, params) => {
+        const template = editContextMenuTemplate(params)
+        if (template !== null) Menu.buildFromTemplate(template).popup({ window })
+      })
       return new ElectronBrowserWindowAdapter(window)
     },
     display: screen,
@@ -931,252 +912,124 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
       linuxDictationShell?.place(placement.edge)
     },
   })
+  // The windows main trusts: its own, and the popup's while it has one (ADR-0181), which only its channels admit.
+  const trustedRenderers = (): readonly WindowRendererIdentity[] => {
+    const own = windows.getTrustedRenderers()
+    const shown = popup?.window.trustedRenderers() ?? []
+    return shown.length === 0 ? own : [...own, ...shown]
+  }
   if (readWindowsTransparency !== null) {
     windows.setGlassMaterialAvailable(transparencyAtStart)
     // Windows announces a change to its colour settings, Transparency effects among them, as a theme update.
     nativeTheme.on('updated', () => { void readWindowsTransparency().then(on => windows.setGlassMaterialAvailable(on)) })
   }
-  // This explicit development-only path drives the real adapter through a scripted ACP child.
-  const devinFixtureRoot = e2eConfiguration !== null && !app.isPackaged ? process.env['SOTTO_E2E_DEVIN_ROOT'] : undefined
-  const devinFixtureExecutable = process.env['SOTTO_E2E_DEVIN_EXECUTABLE']
-  if (devinFixtureRoot && (!isAbsolute(devinFixtureRoot) || !devinFixtureExecutable || !isAbsolute(devinFixtureExecutable))) {
-    throw new Error('The Devin test fixture requires absolute paths.')
-  }
-  const museFixtureRoot = e2eConfiguration !== null && !app.isPackaged ? process.env['SOTTO_E2E_MUSE_ROOT'] : undefined
-  const museFixtureExecutable = process.env['SOTTO_E2E_MUSE_EXECUTABLE']
-  if (museFixtureRoot && (!isAbsolute(museFixtureRoot) || !museFixtureExecutable || !isAbsolute(museFixtureExecutable))) {
-    throw new Error('The Muse test fixture requires absolute paths.')
-  }
-  // OpenCode's real adapter over the scripted server, the same way; its OpenCode folder is under the profile, as Sotto's is.
-  const opencodeFixtureRoot = e2eConfiguration !== null && !app.isPackaged ? process.env['SOTTO_E2E_OPENCODE_ROOT'] : undefined
-  const opencodeFixtureExecutable = process.env['SOTTO_E2E_OPENCODE_EXECUTABLE']
-  if (opencodeFixtureRoot && (!isAbsolute(opencodeFixtureRoot) || !opencodeFixtureExecutable || !isAbsolute(opencodeFixtureExecutable))) {
-    throw new Error('The OpenCode test fixture requires absolute paths.')
-  }
-  // Cursor's real adapter over the fake Cursor client, the same way; Sotto's Cursor folder is under the profile, as it is in use.
-  const cursorFixtureRoot = e2eConfiguration !== null && !app.isPackaged ? process.env['SOTTO_E2E_CURSOR_ROOT'] : undefined
-  const cursorFixtureExecutable = process.env['SOTTO_E2E_CURSOR_EXECUTABLE']
-  if (cursorFixtureRoot && (!isAbsolute(cursorFixtureRoot) || !cursorFixtureExecutable || !isAbsolute(cursorFixtureExecutable))) {
-    throw new Error('The Cursor test fixture requires absolute paths.')
-  }
-  // The same for Claude and Codex: the real adapters over the fake CLIs, so a benchmark measures what they hold.
-  const nativeFixtureRoot = e2eConfiguration !== null && !app.isPackaged && !devinFixtureRoot && !museFixtureRoot && !opencodeFixtureRoot && !cursorFixtureRoot ? process.env['SOTTO_E2E_NATIVE_FIXTURE_ROOT'] : undefined
-  const nativeFixtureExecutable = process.env['SOTTO_E2E_NATIVE_FIXTURE_EXECUTABLE']
-  if (nativeFixtureRoot && (!isAbsolute(nativeFixtureRoot) || !nativeFixtureExecutable || !isAbsolute(nativeFixtureExecutable))) {
-    throw new Error('The native test fixture requires absolute paths.')
-  }
-  const testAgentHost = e2eConfiguration === null || devinFixtureRoot || museFixtureRoot || opencodeFixtureRoot || cursorFixtureRoot || nativeFixtureRoot ? null : new E2EAgentHost(e2eConfiguration.scenario)
-  // A Playwright journey pushes to an owned remote and "creates" its pull request through a scripted gh; development only.
-  const ghStandInScript = e2eConfiguration !== null && !app.isPackaged ? process.env['SOTTO_E2E_GH_SCRIPT'] : undefined
-  const ghStandInExecutable = process.env['SOTTO_E2E_GH_EXECUTABLE']
-  if (ghStandInScript && (!isAbsolute(ghStandInScript) || !ghStandInExecutable || !isAbsolute(ghStandInExecutable))) throw new Error('The gh test stand-in requires absolute paths.')
-  const ghStandIn = ghStandInScript && ghStandInExecutable ? { executable: ghStandInExecutable, args: [ghStandInScript] } : undefined
-  // Static design fixtures include deliberately unavailable folders. Interactive E2E
-  // journeys need real, profile-owned folders and exercise the production cwd checks.
-  if (testAgentHost !== null && process.env['SOTTO_DESIGN_CAPTURE'] !== '1') {
-    await testAgentHost.initializeWorkingFolders(join(userDataPath, 'agent-workspaces'))
-  }
   let openedThreadFolder: string | null = null
-  // T3's rule for background Git reads: the window is showing and has the focus, or had it within the last 45 seconds.
-  let windowBlurredAt = 0
-  app.on('browser-window-focus', () => { windowBlurredAt = 0 })
-  app.on('browser-window-blur', () => { windowBlurredAt = Date.now() })
-  const showing = (window: BrowserWindow): boolean => window.getTitle() === buildName && window.isVisible() && !window.isMinimized()
-  const windowInFront = (): boolean => BrowserWindow.getAllWindows().some(window => showing(window)
-    && (window.isFocused() || (windowBlurredAt !== 0 && Date.now() - windowBlurredAt < 45_000)))
-  const windowShowing = (): boolean => BrowserWindow.getAllWindows().some(showing)
-  const localRuntime = startupSettings.localHostEnabled ? await createAgentRuntime({
-    directory: userDataPath, credentials, watcherEnabled, heldProviders, usageEnabled, resumeAfterRestart: owlFeatures['resume-after-restart'], restartStoppedThreads: owlFeatures['restart-stopped-threads'], streamingPublishCost: owlFeatures['streaming-publish-cost'],
-    delegationEnabled, workerRolesEnabled, continueEnabled, threadStartsEnabled, ...(keepMainCurrentEnabled ? { keepMainCurrent: { log: logOperational } } : {}), pullRequestViewEnabled: owlFeatures['iphone-pull-request-view'], agentsViewEnabled, crossMachineEnabled,
-    // A check's snapshot time, as this computer writes a time in the interface language (#1312, Zach, October 27).
-    clockTime: interfaceClockTime,
-    attachAnyFile: owlFeatures['attach-any-file'],
-    // Clearing settled threads (ADR-0140): Owl's answer, read once here. The log names the event and a count or a reason's code.
-    clearThreadsEnabled: owlFeatures['clear-threads'], clearLog: (event, detail) => { console.error(`[Sotto] ${event} ${detail}`) },
-    ...(ownServers ? { ownServers: () => ownServers.list() } : {}),
-    ...(nextPromptEnabled ? { nextPromptEnabled, nextPromptChanged: entry => { windows.sendToMain(NEXT_PROMPT_CHANGED, windowNextPrompt(localRuntime?.agentControl.hostId(), entry)) } } : {}),
-    ...(app.isPackaged ? { claudeHistoryModulePath: join(process.resourcesPath, 'claude-sdk', 'sdk.mjs') } : {}),
-    settings: () => workingCopySettings, writingSettings: () => settings.get(),
-    historyEnabled: () => agentHistoryEnabled,
-    gitStatus: { fetchIntervalMs: () => workingCopySettings.gitFetchIntervalSeconds * 1000, foreground: windowInFront, visible: windowShowing, ...(ghStandIn ? { ghStandIn } : {}), log: event => { logOperational(event) } },
-    babysitting: babysittingRetired ? { retired: true } : { agentTool: () => workingCopySettings.babysitPullRequests },
-    // A journey's Cursor sign-in page is written down for the spec to read, never opened in a browser.
-    openExternal: url => cursorFixtureRoot ? appendFile(join(cursorFixtureRoot, 'opened-pages.txt'), `${url}
-`, 'utf8') : shell.openExternal(url),
-    openThreadFolder: async path => {
-      if (e2eConfiguration !== null) { openedThreadFolder = path; return }
-      const error = await shell.openPath(path); if (error) throw new Error(error)
-    },
-    ...(authority === undefined ? {} : { authority }),
-    logFailure: (code, detail) => { console.error(`[Sotto] ${code} ${detail}`) },
-    bindRequestDraftDecision: (target, decisionId, answers) => requestDrafts.bindDecision(target, decisionId, answers),
-    ...(e2eConfiguration === null ? { installedProviders: () => detectInstalledProviders({ heldProviders }) } : {}),
-    ...(testAgentHost === null ? {} : { host: testAgentHost }),
-    ...(devinFixtureRoot ? { providers: {
-      codex: new E2EAgentHost(), claude: new E2EAgentHost(), grok: new E2EAgentHost(), opencode: new E2EAgentHost(), cursor: new E2EAgentHost(),
-      devin: new DevinAcpHost(userDataPath, {
-        executable: devinFixtureExecutable!, args: [join(__dirname, '../../tests/fixtures/fakeDevinAgent.mjs'), devinFixtureRoot],
-        nativeConfigDirectory: join(devinFixtureRoot, 'native-config'), pollIntervalMs: 50,
-      }),
-    } } : {}),
-    ...(museFixtureRoot ? { providers: {
-      codex: new E2EAgentHost(), claude: new E2EAgentHost(), grok: new E2EAgentHost(), devin: new E2EAgentHost(), opencode: new E2EAgentHost(), cursor: new E2EAgentHost(),
-      ...(!heldProviders.has('muse') ? { muse: new MuseMspHost(userDataPath, {
-        executable: museFixtureExecutable!, args: [join(__dirname, '../../tests/fixtures/fakeMuseAgent.mjs'), museFixtureRoot],
-        // Read at connect, as the runtime's own Muse reads it, so a journey proves the switch reaches the host it starts.
-        disableSandbox: (): boolean => localRuntime?.agentControl.configuration().museDisableSandbox === true,
-      }) } : {}),
-    } } : {}),
-    ...(opencodeFixtureRoot ? { providers: {
-      codex: new E2EAgentHost(), claude: new E2EAgentHost(), grok: new E2EAgentHost(), devin: new E2EAgentHost(), muse: new E2EAgentHost(), cursor: new E2EAgentHost(),
-      ...(!heldProviders.has('opencode') ? { opencode: new OpenCodeHost(userDataPath, {
-        executable: opencodeFixtureExecutable!, args: [join(__dirname, '../../tests/fixtures/fakeOpenCodeServer.mjs'), opencodeFixtureRoot], heldProviders,
-        ...(ownServers ? { ownServers: () => ownServers.list() } : {}),
-        // A journey's sign-in page is written down for the spec to read, never opened in a browser.
-        openExternal: url => appendFile(join(opencodeFixtureRoot, 'opened-pages.txt'), `${url}\n`, 'utf8'),
-      }) } : {}),
-    } } : {}),
-    ...(cursorFixtureRoot ? { providers: {
-      codex: new E2EAgentHost(), claude: new E2EAgentHost(), grok: new E2EAgentHost(), devin: new E2EAgentHost(), muse: new E2EAgentHost(), opencode: new E2EAgentHost(),
-      ...(!heldProviders.has('cursor') ? { cursor: new CursorAcpHost(userDataPath, {
-        program: { executable: cursorFixtureExecutable!, args: [join(__dirname, '../../tests/fixtures/fakeCursorAgent.mjs'), cursorFixtureRoot] },
-      }) } : {}),
-    } } : {}),
-    ...(nativeFixtureRoot ? { providers: {
-      claude: new ClaudeStreamJsonHost({ userDataPath, executable: nativeFixtureExecutable!,
-        args: [join(__dirname, '../../tests/fixtures/fakeClaudeThread.mjs'), join(nativeFixtureRoot, 'claude')], claudeHome: join(nativeFixtureRoot, 'claude', 'home'), limitStops: owlFeatures['restart-stopped-threads'] }),
-      codex: new CodexAppServerHost({ userDataPath, executable: nativeFixtureExecutable!,
-        args: [join(__dirname, '../../tests/fixtures/fakeCodexAppServer.mjs'), join(nativeFixtureRoot, 'codex')], codexHome: join(nativeFixtureRoot, 'codex', 'home'), limitStops: owlFeatures['restart-stopped-threads'] }),
-      grok: new E2EAgentHost(), devin: new E2EAgentHost(), opencode: new E2EAgentHost(), cursor: new E2EAgentHost(),
-    } } : {}),
-    ...(e2eConfiguration === null ? {} : { reasoner: e2eAgentReasoner }),
-    worktreeCleanup: { ...(e2eConfiguration === null ? { pullRequestMerged: githubPullRequestMerged, pullRequestState: githubPullRequestState, openPullRequestBranches: githubOpenPullRequestBranches } : {}), log: code => { logOperational(code) } },
-    watcherLog: event => { logOperational(event) },
-    claudeSettingsLog: event => { logOperational(event) },
-    codexLog: event => { logOperational(event) },
-  }) : await inactiveLocalHost(userDataPath)
-  const { agentHost, agentControl, threadRegistry, turns, hostService } = localRuntime
-  // A Playwright journey runs a babysitting pass when it asks, rather than waiting on the two-minute timer; development only.
-  if (e2eConfiguration !== null && !app.isPackaged && localRuntime.babysitter) installBabysitPassE2E(localRuntime.babysitter)
-  const quitHandles: HostQuitHandles = { localRuntime }
-  registerHostQuitDrain(app, quitHandles, () => console.error('[Sotto] host-shutdown-failed'), () => logOperational('phone-access-close-failed'), platform, powerMonitor)
+  let openedExternalLink: string | null = null
+  // What a journey's presses would have opened or shown in a folder: recorded, since a test opens nothing on its machine.
+  const e2eFiles = { opened: [] as string[], shown: [] as string[] }
+  // Late-bound shell services referenced by engine reverse-RPC callbacks.
+  let copyOutput: (text: string) => Promise<void> = async () => undefined
   let browserService: BrowserService | undefined
   let cloudIphoneService: CloudIphoneService | undefined
-  const browserAgentServer = createBrowserAgentServer(() => browserService, () => cloudIphoneService)
-  agentHost.useBrowserTools(browserAgentServer)
-  // The runtime builds the worktree cleanup (ADR-0041). Only the local host has worktrees on this
-  // computer; with it off the inactive host's cleanup does nothing, and no terminal check is wired.
-  const worktreeCleanup = startupSettings.localHostEnabled ? localRuntime.worktreeCleanup : null
-  const hostRouter = new DesktopHostRouter(() => emptyDesktopState(agentControl.hostId()), { watcherEnabled, heldProviders, streamingPublishCost: owlFeatures['streaming-publish-cost'],
-    ...babysittingRetired ? { babysittingRetired: true } : {},
-    attachAnyFile: owlFeatures['attach-any-file'],
-    bindRequestDraftDecision: (target, decisionId, answers) => requestDrafts.bindDecision(target, decisionId, answers),
-    // A paired host's deleted thread takes the answer drafts this computer kept for it (ADR-0140).
-    threadsDeleted: threadIds => { void requestDrafts.forgetThreads(new Set(threadIds)).catch(() => undefined) },
-  })
-  quitHandles.hostRouter = hostRouter
-  // The window's panes show their threads only while it has the focus (ADR-0046), on this computer's host and on every
-  // remote host that keeps what is shown (ADR-0092).
-  const windowFocusChanged = (): void => {
-    const focused = BrowserWindow.getFocusedWindow()
-    const shown = focused !== null && focused.webContents === windows.getMainWebContents()
-    hostService.setWindowFocused(shown)
-    hostRouter.setWindowFocused(shown)
+  let desktopNotifier: DesktopNotifier | null = null
+  const terminalServiceRef: { current?: TerminalService } = {}
+  // The full browser catalog (ADR-0220), read once at start like every Owl answer; Antigravity keeps the stable one.
+  const browserParity = owlFeatures['browser-parity']
+  const browserFiles = browserParity ? new BrowserFiles(join(userDataPath, 'browser-files')) : undefined
+  void browserFiles?.sweep()
+  // The user's browser profiles (ADR-0221); a removed one's data goes here, before any session can open it.
+  const browserProfiles = browserParity ? new BrowserProfiles(join(userDataPath, 'browser-profiles.json')) : undefined
+  void browserProfiles?.sweepPartitions(userDataPath)
+  // Under test, other browsers are looked for only in the test's own folder, never the tester's (ADR-0221).
+  const importRoot = e2eConfiguration !== null && !app.isPackaged ? process.env.SOTTO_E2E_IMPORT_ROOT : undefined
+  // Another browser's cookie file is copied into Sotto's own folder to be read; a copy an earlier run left goes now (ADR-0221).
+  const importScratch = join(userDataPath, 'browser-import')
+  if (browserParity) void sweepImportScratch(importScratch).catch(() => undefined)
+  const browserImport = e2eConfiguration !== null ? { sources: () => importRoot ? findImportSources([{ browser: 'Firefox' as const, folder: importRoot }]) : Promise.resolve([]), copy: (folder: string, target: CookieTarget) => importCookies(folder, target, importScratch) } : undefined
+  const browserAgentServer = createBrowserAgentServer(() => browserService, () => cloudIphoneService, browserParity)
+  const filesBindingsMirror = new FilesBindingsMirror()
+
+  const engineOptions: DesktopEngineOptions = {
+    userDataPath,
+    appRunningVersion,
+    appVersion,
+    isPackaged: app.isPackaged,
+    platform,
+    owlFeatures,
+    startupSettings,
+    phoneCompression,
+    desktopNotificationsEnabled,
+    e2eConfiguration,
+    ...(app.isPackaged ? { claudeHistoryModulePath: join(process.resourcesPath, 'claude-sdk', 'sdk.mjs') } : {}),
+    ...(mainActivity ? { hangWatchdog: hangWatchdogPlaces(userDataPath) } : {}),
+    env: process.env,
+    interfaceLanguage: { enabled: interfaceLanguageEnabled, systemLanguages, override: languageOverride },
   }
-  app.on('browser-window-focus', windowFocusChanged)
-  app.on('browser-window-blur', windowFocusChanged)
-  windowFocusChanged()
-  localRuntime.watcher?.useRemoteHosts(hostRouter.watcherHosts())
-  // The desktop relay (#1316): each host whose threads delegate to This computer through this desktop is heard from here.
-  const delegationRelay = 'delegationRelay' in localRuntime ? localRuntime.delegationRelay : undefined
-  delegationRelay?.useHosts(hostRouter)
-  // A child on another machine brings its changes back by moving its branch first (#1030), only while Work across machines is on.
-  if (localRuntime.branchMoves) hostRouter.useBranchMoves(localRuntime.branchMoves)
-  // Desktop defaults (#1310): this computer's new-thread default and, while worker roles are on, its worker roles, sent to
-  // each host whose own threads delegate there, when it connects and whenever either changes. Stable sends nothing.
-  const desktopDefaultsPush = crossMachineEnabled ? new DesktopDefaultsPush({ connections: () => hostRouter.remoteConnections(),
-    log: event => logOperational(event) }) : undefined
-  // The new-thread default is the one Settings applies, read from each state the router publishes, in place: this
-  // computer's while its host runs, the selected host's while it is off (ADR-0074). The roles are compared by identity.
-  const desktopDefaultsFollow = desktopDefaultsPush
-    ? followDesktopDefaults(desktopDefaultsPush, hostRouter, () => workerRolesEnabled ? workingCopySettings.workerRoles : undefined) : undefined
-  if (startupSettings.localHostEnabled) hostRouter.add({
-    hostId: agentControl.hostId()!, name: 'This computer', kind: 'local', service: hostService,
-    detail: id => agentControl.threadDetail(id), preview: request => agentControl.attachmentPreview(request),
-    stage: image => agentControl.stageAttachment(image), content: digest => agentControl.attachmentContent(digest),
-    gitRefs: request => agentControl.gitRefs(request), gitChangedFiles: request => agentControl.gitChangedFiles(request), gitPullRequest: request => agentControl.gitPullRequest(request),
-    offersBabysitting: () => hostService.supportsBabysitting === true,
-    hostFolders: request => hostService.hostFolders(request),
-    subscribeDetail: listener => agentControl.subscribeThreadDetail(listener),
-    questionPage: token => agentControl.questionPage(token),
-    questionPageOpened: token => agentControl.questionPageOpened(token),
+  const engineShellBridge: EngineShellBridge = {
+    openExternal: url => shell.openExternal(url),
+    openPath: path => shell.openPath(path),
+    revealInFolder: path => shell.showItemInFolder(path),
+    trashItem: path => shell.trashItem(path),
+    clipboardWrite: text => copyOutput(text),
+    credentials,
+    browserTools: browserAgentServer,
+    endHostTerminals: async hostId => { await terminalServiceRef.current?.endHost(hostId) },
+    sendToMain: (channel, payload) => windows.sendToMain(channel, payload),
+    sendToPopup: (channel, payload) => { popup?.window.send(channel, payload) },
+    notify: alert => { void desktopNotifier?.notify(alert) },
+    publishRecoveryNotice: notice => recoveryNotices.publish(notice),
+    // A thread that closed or went takes the downloads still asking in it with it (ADR-0222).
+    onFilesBindingsDelta: delta => { const ended = filesBindingsMirror.apply(delta); if (ended.length) browserService?.threadsEnded(ended) },
+    relaunchApp: () => { app.relaunch(); app.quit() },
+    downloadsFolder: () => e2eConfiguration !== null ? join(userDataPath, 'downloads') : app.getPath('downloads'),
+    log: code => logOperational(code),
+    readWritingSettings: () => settings.get(),
+    onE2EFileAction: (kind, path) => { if (kind === 'open') e2eFiles.opened.push(path); else e2eFiles.shown.push(path) },
+    onE2EExternalLink: url => { openedExternalLink = url },
+    onE2EThreadFolder: path => { openedThreadFolder = path },
+    onPopupObserved: threadIds => { popup?.feed.observe(threadIds) },
+    // Keep Electron's nativeImage thumbnailer and photo redraw across both modes so GIF tiles, EXIF JPEGs,
+    // and interlaced Meshy PNGs behave identically whether the engine runs in-process or out-of-process.
+    mediaThumbnail: mediaThumbnailMaker(url => nativeImage.createFromDataURL(url)),
+    redrawPhoto: async (bytes, kind) => {
+      const image = nativeImage.createFromBuffer(bytes)
+      if (image.isEmpty()) return null
+      const png = kind === 'image/png' ? image.toPNG() : undefined
+      return png && png.byteLength <= 20 * 1024 * 1024 ? { bytes: png, kind: 'image/png' } : { bytes: image.toJPEG(92), kind: 'image/jpeg' }
+    },
+  }
+  const quitHandles: HostQuitHandles = {}
+  registerHostQuitDrain(app, quitHandles, () => console.error('[Sotto] host-shutdown-failed'), () => logOperational('phone-access-close-failed'), platform, powerMonitor)
+  // Behind `out-of-process-engine` (ADR-0210), run the desktop engine in its own child process so coordinator,
+  // Watcher, router and store bursts never stall Electron's main UI/input thread.
+  const engine = desktopEngine = owlFeatures['out-of-process-engine']
+    ? await startOutOfProcessEngine(engineOptions, engineShellBridge)
+    : await createDesktopEngine(engineOptions, engineShellBridge)
+  quitHandles.localRuntime = {
+    close: () => engine.close(),
+    prepareForShutdown: () => { engine.prepareForShutdown(); return Promise.resolve() },
+  }
+
+  // The window's panes show their threads only while it has the focus (ADR-0046), and T3's background Git reads
+  // check whether the window is showing and focused (or was within the last 45 seconds).
+  let windowBlurredAt = 0
+  const showing = (window: BrowserWindow): boolean => window.getTitle() === buildName && window.isVisible() && !window.isMinimized()
+  const syncWindowFocus = (): void => {
+    const focusedWindow = BrowserWindow.getFocusedWindow()
+    const focused = focusedWindow !== null && focusedWindow.webContents === windows.getMainWebContents()
+    engine.setWindowFocus({ focused, showing: BrowserWindow.getAllWindows().some(showing), blurredAt: windowBlurredAt })
+  }
+  app.on('browser-window-focus', () => { windowBlurredAt = 0; syncWindowFocus() })
+  app.on('browser-window-blur', () => { windowBlurredAt = Date.now(); syncWindowFocus() })
+  app.on('browser-window-created', (_event, window) => {
+    window.on('show', syncWindowFocus)
+    window.on('hide', syncWindowFocus)
+    window.on('minimize', syncWindowFocus)
+    window.on('restore', syncWindowFocus)
   })
-  // A Playwright journey adds hosts through a scripted ssh; development only, like the gh stand-in.
-  const sshStandInScript = e2eConfiguration !== null && !app.isPackaged ? process.env['SOTTO_E2E_SSH_SCRIPT'] : undefined
-  const sshStandInExecutable = process.env['SOTTO_E2E_SSH_EXECUTABLE']
-  if (sshStandInScript && (!isAbsolute(sshStandInScript) || !sshStandInExecutable || !isAbsolute(sshStandInExecutable))) throw new Error('The ssh test stand-in requires absolute paths.')
-  const sshStandIn = sshStandInScript && sshStandInExecutable ? e2eSshStandIn(sshStandInExecutable, sshStandInScript) : undefined
-  // A Playwright journey stands a loopback proxy in for Tailscale Serve and maps one MagicDNS name to it; development only,
-  // like the ssh stand-in, and only ever to this computer (ADR-0053).
-  const tailnetStandIn = e2eConfiguration !== null && !app.isPackaged ? e2eTailnetMap(process.env['SOTTO_E2E_TAILNET_MAP']) : undefined
-  /** The last page an end-to-end run asked the browser to open, which it never opens. */
-  let openedExternalLink: string | null = null
-  const retainedDrafts = new RetainedDraftStore({ directory: userDataPath, watcherEnabled, heldProviders, historyEnabled: () => agentHistoryEnabled,
-    onRecovery: () => recoveryNotices.publish({ code: 'REMOTE_DRAFTS_UNREADABLE' }),
-    onWriteFailure: () => recoveryNotices.publish({ code: 'REMOTE_DRAFT_STORAGE_NOT_UPDATED' }) })
-  const desktopHosts = new DesktopHosts({ directory: userDataPath, credentials, router: hostRouter, retainedDrafts, watcherEnabled, crossMachineEnabled, relaysDelegation: delegationRelay !== undefined, heldProviders, streamingPublishCost: owlFeatures['streaming-publish-cost'], clientVersion: hostVersion,
-    waitingClientVersion: () => waitingHostVersion,
-    localHostRunning: startupSettings.localHostEnabled, localHostEnabled: () => workingCopySettings.localHostEnabled,
-    restart: () => { app.relaunch(); app.quit() },
-    ...(sshStandIn ? { launcher: () => new SshHostLauncher({ spawn: sshStandIn }) } : {}),
-    ...(tailnetStandIn ? { resolveTailnet: tailnetStandIn } : {}),
-    openExternal: async url => { if (e2eConfiguration === null) await shell.openExternal(url); else openedExternalLink = url },
-  })
-  quitHandles.desktopHosts = desktopHosts
-  await desktopHosts.start()
-  // Saved host identities filter recovery before disk drafts load. Unread originals stay untouched.
-  await retainedDrafts.load()
-  // Have my agent set this up (ADR-0035): a host setup thread on this computer, with the host setup tools while it
-  // runs. The thread reaches the device through this computer's SSH setup, so it needs the local host.
-  // Have my agent install it, update it or fix it on a host's provider tile runs the same way, in the same project, and
-  // one agent job runs at a time: a host setup or a provider job.
-  const agentJobThreads = coordinatorSetupThreads({ coordinator: agentControl, folder: join(userDataPath, 'host-setup'), localHostRunning: startupSettings.localHostEnabled })
-  const providerJobs: HostProviderJobs = new HostProviderJobs({ threads: agentJobThreads,
-    hosts: { host: id => desktopHosts.jobHost(id), provider: (id, provider) => desktopHosts.providerStatus(id, provider),
-      refresh: (id, provider) => desktopHosts.refreshProvider(id, provider),
-      subscribe: listener => { const off = [hostRouter.subscribeChanges(listener), desktopHosts.subscribe(() => listener())]; return () => { for (const item of off) item() } } },
-    busy: (): string | undefined => { const setup = hostSetup.state(); return setup && (setup.phase === 'starting' || setup.phase === 'running') ? t`An agent is setting up ${{ host: setup.name }} now. Stop that setup first. Nothing was started.` : undefined } })
-  const hostSetup: HostSetup = new HostSetup({ version: hostVersion,
-    hosts: { check: connection => desktopHosts.check(connection), add: connection => desktopHosts.setupAdd(connection), forget: id => desktopHosts.forgetSaved(id),
-      attempt: id => desktopHosts.attempt(id), attemptInEnglish: id => desktopHosts.attemptInEnglish(id), cancelAttempt: id => desktopHosts.cancelAttempt(id), savedAs: (target, port) => desktopHosts.savedAs(target, port) },
-    threads: agentJobThreads, busy: (): string | undefined => providerJobs.busySentence() })
-  const hostSetupTools = new HostSetupToolServer(agentJobTools(hostSetup, providerJobs))
-  quitHandles.providerJobs = providerJobs
-  quitHandles.hostSetup = hostSetup
-  quitHandles.hostSetupTools = hostSetupTools
-  hostSetup.useTools(threadId => hostSetupTools.revoke(threadId))
-  providerJobs.useTools(threadId => hostSetupTools.revoke(threadId))
-  // Let an agent draw a visual in its thread (ADR-0056): every admitted launch gets the tool while the switch is on, read live.
-  const visualTools = new VisualToolServer({ enabled: () => workingCopySettings.visualsInThreads,
-    admits: threadId => agentHost.admitsVisuals(threadId), add: (threadId, input) => agentHost.addVisual(threadId, input) })
-  quitHandles.visualTools = visualTools
-  // Let an agent babysit its pull requests (ADR-0061): every Claude Code, Codex and Grok Build launch on this computer gets
-  // the tool while the switch is on, read live; turned off, what agents started ends at once. Only the local host reads
-  // GitHub for this computer's threads, so with it off no thread is offered the tool. Off at start, the runtime has
-  // already ended what agents started, before its first pass.
-  // With Restart stopped threads on there is no such server at all (ADR-0144).
-  const pullRequestTools = babysittingRetired ? undefined : new PullRequestToolServer({ enabled: () => workingCopySettings.babysitPullRequests, host: agentHost,
-    babysitter: 'babysitter' in localRuntime ? localRuntime.babysitter : undefined, watcherEnabled })
-  if (pullRequestTools) quitHandles.pullRequestTools = pullRequestTools
-  // Let a thread delegate work to threads it starts (ADR-0081): an Owl feature, so stable offers no server and keeps its records.
-  const delegationService = 'delegation' in localRuntime ? localRuntime.delegation : undefined
-  // Continue a thread on another provider (ADR-0089): an Owl feature, so stable builds no service and registers no bridge.
-  const continueService = 'continuation' in localRuntime ? localRuntime.continuation : undefined
-  const delegationTools = delegationService ? new DelegationToolServer(delegationService, { roles: workerRolesEnabled, machines: crossMachineEnabled && watcherEnabled }) : undefined
-  if (delegationTools) quitHandles.delegationTools = delegationTools
-  agentHost.useThreadTools([hostSetupTools, visualTools, ...(pullRequestTools ? [pullRequestTools] : []), ...(delegationTools ? [delegationTools] : [])])
-  // An interactive visual runs in a sealed page (ADR-0060): main serves it from this store, once per address. The session
-  // and its proxy are set up the first time a page is asked for.
+  syncWindowFocus()
+
+  // An interactive visual runs in a sealed page (ADR-0060): main serves it from the engine, once per address.
   const disposeVisualSandbox = installVisualSandbox({
     ipc: ipcMain,
     contentsCreated: listener => {
@@ -1187,86 +1040,53 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
     session: () => session.fromPartition(VISUAL_PARTITION),
     startProxy: startDeadProxy,
   }, {
-    read: (threadId, visualId) => agentHost.visual(threadId, visualId),
-    localHostId: () => agentControl.hostId(),
+    read: (threadId, visualId) => engine.readVisual(threadId, visualId),
+    localHostId: () => engine.metadata.localHostId,
     mainWebContents: () => windows.getMainWebContents(), senders: () => windows.getTrustedRenderers(),
     preloadDirectory: join(__dirname, '../preload'), fontCss: FIGTREE_FONT_FACES,
   })
   app.on('will-quit', disposeVisualSandbox)
-  agentControl.useSottoRequests(hostSetupRequests(hostSetup))
-  desktopHosts.useSetup(hostSetup)
-  desktopHosts.useProviderJob(providerJobs)
-  const busyThreads = routerBusyThreads(hostRouter)
-  // Hosts that run an older Sotto than this computer, and their updates from the Threads page (ADR-0040). A development
-  // end-to-end run serves its own releases.
-  const releasesStandIn = e2eConfiguration !== null && !app.isPackaged ? process.env['SOTTO_E2E_HOST_RELEASES_URL'] : undefined
-  const hostUpdates = new HostUpdates({ version: hostVersion, ...(releasesStandIn ? { releasesUrl: releasesStandIn } : {}),
-    requiresManagementUpdate: hostId => hostRouter.requiresManagementUpdate(hostId),
-    hosts: { candidates: () => desktopHosts.updateCandidates(), run: (id, operation, options) => desktopHosts.runUpdate(id, operation, options),
-      restart: (id, version, options) => desktopHosts.restartForUpdate(id, version, options), subscribe: listener => desktopHosts.subscribe(() => listener()) },
-    threads: busyThreads,
-    // A host's own update waits for its client update line, read in place; the router's changes reach it through busyThreads.
-    clients: { updating: hostId => hostRouter.clientLineRunning(hostId) } })
-  desktopHosts.useUpdates(hostUpdates)
-  quitHandles.hostUpdates = hostUpdates
-  // Start at boot from Settings > Hosts & phones (ADR-0054), which asks the same busy-host question before it restarts a host.
-  const hostBoot = new HostBootChanges({ threads: busyThreads,
-    hosts: { candidate: id => desktopHosts.bootCandidate(id), keeps: id => desktopHosts.bootKeeps(id), setBootStart: (id, action) => desktopHosts.setBootStart(id, action), subscribe: listener => desktopHosts.subscribe(() => listener()) } })
-  desktopHosts.useBoot(hostBoot)
-  quitHandles.hostBoot = hostBoot
-  // Each remote host runs its own phone access; its Phones dialog reads and changes it over the host's SSH connection (ADR-0050).
-  const hostPhones = new HostPhones({
-    hosts: { links: () => desktopHosts.phonesLinks(), subscribe: listener => desktopHosts.subscribe(() => listener()) },
-    openExternal: async url => { if (e2eConfiguration === null) await shell.openExternal(url) },
-    log: logOperational,
-  })
-  desktopHosts.usePhones(hostPhones)
-  quitHandles.hostPhones = hostPhones
-  const remoteHostE2E = e2eConfiguration !== null && !app.isPackaged ? installRemoteHostE2E(hostRouter, retainedDrafts, watcherEnabled, heldProviders, crossMachineEnabled) : undefined
-  if (remoteHostE2E) quitHandles.desktopHosts = { close: async () => {
-    try { await desktopHosts.close() }
-    finally { try { await remoteHostE2E.close() } finally { await retainedDrafts.close() } }
-  } }
-  // Phone access serves the local host's own threads to paired phones over the tailnet (ADR-0033). Its
-  // Tailscale checks can take seconds, so they run beside startup rather than in front of the window.
-  const files = new FilesService({
-    resolveBinding: threadId => agentControl.filesBinding(threadId),
+
+  const sshStandInScript = e2eConfiguration !== null && !app.isPackaged ? process.env['SOTTO_E2E_SSH_SCRIPT'] : undefined
+  const sshStandInExecutable = process.env['SOTTO_E2E_SSH_EXECUTABLE']
+  if (sshStandInScript && (!isAbsolute(sshStandInScript) || !sshStandInExecutable || !isAbsolute(sshStandInExecutable))) throw new Error('The ssh test stand-in requires absolute paths.')
+  // Shell-local FilesService backed by the engine's cached FilesBindingsMirror (ADR-0210), so BrowserService,
+  // CloudIphoneService and TerminalService resolve thread folders locally without blocking round-trips.
+  const shellFiles = new FilesService({
+    resolveBinding: threadId => filesBindingsMirror.resolveBinding(threadId),
     copyPath: path => copyOutput(path),
-    reveal: path => shell.showItemInFolder(path),
+    reveal: path => { if (e2eConfiguration !== null) e2eFiles.shown.push(path); else shell.showItemInFolder(path) },
+    open: async path => {
+      if (e2eConfiguration !== null) { e2eFiles.opened.push(path); return }
+      const error = await shell.openPath(path); if (error) throw new Error('No app opened this file.')
+    },
   })
+  const runningTerminals = new Map<string, string>()
   // A pane drawer starts in the project folder, even for a thread with its own worktree.
-  const terminalService = new TerminalService({ files, directory: userDataPath,
-    projectFolder: projectId => agentControl.projects().find(project => project.id === projectId)?.path,
-    acquireStart: workspace => agentHost.acquireTerminalStart(workspace.workingDirectory),
+  const terminalService = terminalServiceRef.current = new TerminalService({
+    files: shellFiles,
+    directory: userDataPath,
+    // A thread on a paired host opens its terminal over the user's own SSH (ADR-0183; Owl only).
+    hosted: owlFeatures['paired-host-terminal'] ? hostedTerminals({
+      folders: threadId => filesBindingsMirror.hostedThreadFolders(threadId),
+      host: hostId => filesBindingsMirror.terminalHost(hostId),
+      ssh: sshStandInScript && sshStandInExecutable ? { file: sshStandInExecutable, args: [sshStandInScript] } : { file: sshExecutable(process.platform, process.env) },
+    }) : undefined,
+    projectFolder: projectId => filesBindingsMirror.projectFolder(projectId),
+    acquireStart: async workspace => {
+      const leaseId = await engine.acquireTerminalStart(workspace.workingDirectory)
+      return () => { engine.releaseTerminalStart(leaseId) }
+    },
     runCommandEnabled: owlFeatures['run-command'],
-    emit: event => { windows.sendToMain(TERMINAL_EVENT, event) } })
-  const phoneAccess = new PhoneAccess({ directory: userDataPath, listener: { sottoVersion: hostVersion, delegation: delegationEnabled },
-    service: startupSettings.localHostEnabled ? hostService : undefined,
-    tailscale: e2eConfiguration === null ? new TailscaleCli() : e2eTailscale(userDataPath),
-    settings: () => workingCopySettings, policy: authority,
-    openExternal: async url => { if (e2eConfiguration === null) await shell.openExternal(url) },
-    log: logOperational,
+    emit: event => {
+      windows.sendToMain(TERMINAL_EVENT, event)
+      if (event.type === 'session') {
+        if (event.session.status === 'running') runningTerminals.set(event.session.id, event.session.workspace.threadId)
+        else runningTerminals.delete(event.session.id)
+        engine.setRunningTerminals([...new Set(runningTerminals.values())])
+      }
+    },
   })
-  quitHandles.phoneAccess = phoneAccess
-  void phoneAccess.start().catch(() => logOperational('phone-access-start-failed'))
-  const requestDrafts: RequestDraftService = new RequestDraftService(userDataPath, owner => requestDraftOwnerState(owner, agentControl, hostRouter), async (target, decisionId) => {
-    if (target.kind !== 'thread') throw new Error(t`Standalone chats are no longer available.`)
-    const key = parseHostEntityKey(target.ownerId)
-    if (key && key.hostId !== agentControl.hostId()) await hostRouter.refreshRequestDraft(target, decisionId)
-    else await agentControl.refreshRequestDraft(key?.id ?? target.ownerId, target.requestId)
-  }, undefined, watcherEnabled && !heldProviders.size ? undefined : owner => {
-    if (owner.kind !== 'thread') return false
-    const key = parseHostEntityKey(owner.ownerId)
-    if (key && key.hostId !== agentControl.hostId()) return hostRouter.preservesDormantThread(owner.ownerId)
-    return localRuntime?.agentHost.dormantThreadIds?.().includes(key?.id ?? owner.ownerId) ?? false
-  }, () => requestDraftWatcherOwnerIds(agentControl, () => localRuntime?.agentHost.dormantThreadIds?.(), hostRouter))
-  await requestDrafts.start()
-  // This computer's deleted threads take their answer drafts too, under either name the window gave them (ADR-0140).
-  localRuntime?.agentControl.onThreadsDeleted(threadIds => {
-    const hostId = agentControl.hostId()
-    void requestDrafts.forgetThreads(new Set(threadIds.flatMap(id => [id, hostEntityKey(hostId, id)]))).catch(() => undefined)
-  })
-  const unsubscribeRequestDrafts = requestDrafts.onChanged(owner => windows.sendToMain(REQUEST_DRAFT_CHANGED, owner))
   mainActivity?.subscribe(state => { windows.sendToMain(MAIN_ACTIVITY_CHANGED, state) })
   // The watch on the main window (#1581): whether it stopped answering while main kept going.
   const windowHangMs = e2eOverride('SOTTO_E2E_WINDOW_HANG_MS', 60_000)
@@ -1289,49 +1109,11 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
   }) : null
   windowHangs?.start()
   app.on('will-quit', () => windowHangs?.stop())
-  const cleanRetiredHistory = async (): Promise<void> => {
-    const [chats, answers, remoteDrafts] = await Promise.allSettled([
-      Promise.resolve().then(() => retiredChatHistory.privacyChanged()),
-      Promise.resolve().then(() => requestDrafts.privacyChanged(agentHistoryEnabled)),
-      Promise.resolve().then(() => retainedDrafts.privacyChanged()),
-    ])
-    if (chats.status === 'rejected') recoveryNotices.publish({ code: 'RETIRED_CHAT_HISTORY_NOT_CLEARED' })
-    if (answers.status === 'rejected') recoveryNotices.publish({ code: 'ANSWER_HISTORY_NOT_CLEARED' })
-    if (remoteDrafts.status === 'rejected') recoveryNotices.publish({ code: 'REMOTE_DRAFT_STORAGE_NOT_UPDATED' })
-    if (chats.status === 'rejected') throw chats.reason
-    if (answers.status === 'rejected') throw answers.reason
-    if (remoteDrafts.status === 'rejected') throw remoteDrafts.reason
-  }
-  // Retired records never start a provider. Apply the saved privacy preference once,
-  // and keep startup available when inaccessible storage needs a later Settings retry.
-  await cleanRetiredHistory().catch(() => undefined)
-  await hostRouter.reconcileRequestDrafts(requestDrafts).catch(() => undefined)
-
-  // Only the threads the main window has declared viewed receive their messages.
-  const agentStateBroadcaster = new AgentStateBroadcaster()
-  const agentStatePublisher = coalesceAgentStatePublishes(state => {
-    // Every published state asks for answer recovery; the router runs one pass at a time, at most twice a second.
-    hostRouter.scheduleRequestDraftReconcile(requestDrafts)
-    // A window's model catalog rarely changes and most thread records do not change between broadcasts; each goes out
-    // again only when it changed since the window's last broadcast (issues #286 and #1330).
-    agentStateBroadcaster.send(state, payload => windows.sendToMain(AGENT_STATE, payload))
-  })
-  // A detail that opens a message goes out at once; the shell waiting in its window goes just ahead of it, so the
-  // window paints the two in one commit (issue #771).
-  const agentDetailPublisher = coalesceAgentThreadDetailPublishes(detail => windows.sendToMain(AGENT_THREAD_DETAIL, detail),
-    { beforeOpening: () => agentStatePublisher.flush() })
-  const unsubscribeAgents = hostRouter.subscribe(state => agentStatePublisher.publish(state))
-  const unsubscribeAgentDetail = hostRouter.subscribeThreadDetail(detail => agentDetailPublisher.publish(detail))
-  // Quitting drops the held state with its timer: the windows it would reach are going away.
-  quitHandles.stopPublishing = () => {
-    unsubscribeRequestDrafts(); unsubscribeAgents(); unsubscribeAgentDetail()
-    agentStatePublisher.dispose(); agentDetailPublisher.dispose()
-  }
   const showTurnRecords = (): void => {
     void (async () => {
-      await writeFile(turns.path(), '', { flag: 'wx' }).catch(() => undefined)
-      shell.showItemInFolder(turns.path())
-      console.log(`[Sotto] ${(await turns.recent(20)).length} recent turn records`)
+      const info = await engine.turnRecordsInfo()
+      shell.showItemInFolder(info.path)
+      console.log(`[Sotto] ${info.recentCount} recent turn records`)
     })().catch(() => console.error('[Sotto] turn-records-unavailable'))
   }
   // The window runs the check itself, so the macOS app menu and the tray share
@@ -1348,18 +1130,23 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
       platform,
       appName: APP_NAME,
       includeDeveloperTools: !app.isPackaged,
+      // Settings… (Cmd+, on a Mac, Ctrl+, elsewhere) brings the main window forward on Settings.
       onShowSettings: () => {
-        void windows.showMain().catch(() => logOperational('native-main-show-failed'))
+        void windows.showMain()
+          .then(() => { windows.sendToMain(SETTINGS_OPEN_REQUESTED, null) })
+          .catch(() => logOperational('native-main-show-failed'))
       },
       // Stable on a Mac cannot update itself, so its app menu leaves the command out; Owl's carries it.
       ...(inAppUpdates ? { onCheckForUpdates: requestUpdateCheck } : {}),
       onShowTurnRecords: showTurnRecords,
+      // Turn off every mod answers from the menu's key even when a mod's look hides the window's own controls.
+      ...(owlFeatures.mods ? { onTurnOffMods: () => { windows.sendToMain(MODS_ALL_OFF, null) },
+        // A dictation shortcut on the same keys keeps them: its global shortcut takes them first anyway.
+        modsOffKeysTaken: modsOffKeysTaken([startupSettings.hotkey, ...startupSettings.pressShortcuts, ...startupSettings.holdShortcuts], platform) } : {}),
     })
-    if (applicationMenuTemplate !== null) {
-      // Windows and Linux keep Electron's default menu: installing null would also drop the
-      // reload/devtools accelerators the app ships with today.
-      Menu.setApplicationMenu(Menu.buildFromTemplate(applicationMenuTemplate))
-    }
+    // Every platform installs Sotto's own menu, so Electron's default one, with its reload and developer-tool keys,
+    // never reaches a shipped build (#1825). The window on Windows and Linux never shows it; it is there for its keys.
+    Menu.setApplicationMenu(Menu.buildFromTemplate(applicationMenuTemplate))
   }
   installApplicationMenu()
   const e2eState = e2eConfiguration === null ? null : createE2ENativeState()
@@ -1367,6 +1154,8 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
     ? createWaylandClipboard(clipboard, () => recoveryNotices.publish({ code: 'DESKTOP_CLIPBOARD_UNAVAILABLE' }))
     : null
   const pasteCommands = createPasteCommands(platform)
+  // Assigned only by the existing shortcut lifecycle; paste never starts a listener.
+  let pasteKeyListener: KeyListener | null = null
   const warmPaste = e2eConfiguration === null && pasteCommands.helper !== null
     ? createWarmPasteAdapter({
         spawnHelper: (invocation) =>
@@ -1388,13 +1177,13 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
     ? warmPaste
       ?? (platform === 'darwin'
         // osascript's stderr says which permission refused the paste; it is read, never logged.
-        ? createOsascriptPasteAdapter({
+        ? createKeyListenerPasteAdapter(() => pasteKeyListener, createOsascriptPasteAdapter({
             spawn: (executable, args, options) => spawn(executable, [...args], { ...options, stdio: [...options.stdio] }),
             onDenied: denial => recoveryNotices.publish({
               code: denial === 'automation' ? 'AUTOMATION_PERMISSION_REQUIRED' : 'ACCESSIBILITY_PERMISSION_REQUIRED',
             }),
             log: logOperational,
-          })
+          }))
         : platform === 'linux'
           ? createHyprlandPasteAdapter(undefined, undefined, undefined, () => linuxClipboard!.copyToPrimary())
           : createSpawnProcessAdapter((executable, args, options) => spawn(executable, args, options)))
@@ -1408,6 +1197,12 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
     e2eConfiguration === null && profile.pasteRequiresAccessibilityTrust
       ? { isTrusted: (prompt) => systemPreferences.isTrustedAccessibilityClient(prompt) }
       : ALWAYS_TRUSTED_ACCESSIBILITY
+  const accessibilityGate = createAccessibilityGate(accessibilityTrust)
+  const pastePermissionRecovery = createPastePermissionRecovery(recoveryNotices, accessibilityGate, () => new Promise(resolve => {
+    // Read System Events' setting, without pasting, prompting for Accessibility or logging its output.
+    execFile('/usr/bin/osascript', ['-e', 'tell application "System Events" to get UI elements enabled'], { timeout: 5_000 }, error => resolve(error === null))
+  }))
+  app.on('browser-window-focus', () => { void pastePermissionRecovery.check() })
   const output = new OutputService({
     clipboard: e2eState === null
       ? linuxClipboard ?? clipboard
@@ -1419,12 +1214,13 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
         setTimeout(resolve, milliseconds)
       }),
     process: createAccessibilityGatedPasteAdapter({
-      gate: createAccessibilityGate(accessibilityTrust),
+      gate: accessibilityGate,
       inner: basePaste,
       onUntrusted: () => recoveryNotices.publish({ code: 'ACCESSIBILITY_PERMISSION_REQUIRED' }),
     }),
     buildPasteInvocation: pasteCommands.oneShot,
     keepWidgetVisibleDuringPaste: platform === 'linux',
+    onPasted: () => pastePermissionRecovery.pasted(),
     ...(platform === 'linux' ? { preparePasteText: sanitizeLinuxPasteText } : {}),
     // The delivered app (ADR-0100). A test run delivers into Sotto's own window.
     readFocusedApp: e2eConfiguration !== null
@@ -1454,7 +1250,7 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
     }),
   }
 
-  const copyOutput = async (text: string): Promise<void> => {
+  copyOutput = async (text: string): Promise<void> => {
     await output.deliver(text, { autoPaste: false, pasteDelayMs: 0 })
   }
 
@@ -1479,7 +1275,7 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
   const transcriptPolish = new TranscriptPolishService({
     getSettings: () => settings.forFormatting(),
     chosenModel: cleanupModelEnabled,
-    ...(ownServerCleanup ? { ownServer: (choice: OwnCleanupChoice) => ownServerCleanup.resolve(choice) } : {}),
+    ...(engine.metadata.hasOwnServerCleanup ? { ownServer: (choice: OwnCleanupChoice) => engine.resolveOwnCleanupServer(choice) } : {}),
     onDiagnostic: diagnosticsAppender('polish-diagnostics.jsonl'),
     ...(e2eConfiguration === null
       ? {}
@@ -1492,6 +1288,9 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
   // ready, and the renderer uses its fake transcriber. Each failed segment records why and how long it
   // was in the transcription diagnostics, never what was said.
   const transcriptionDiagnostics = diagnosticsAppender('transcription-diagnostics.jsonl')
+  // Sotto's own Parakeet models run in a utility process of their own, built beside main's bundle, so turning dictation
+  // off or switching models ends it and gives its memory back (#1787).
+  const loadParakeetEngine = createParakeetEngineLoader(join(__dirname, 'parakeetHelper.js'), (modulePath, args, options) => utilityProcess.fork(modulePath, args, options))
   const coreMlHelperPath = app.isPackaged
     ? join(process.resourcesPath, 'coreml-asr', 'sotto-coreml-asr')
     : join(__dirname, '../../native/coreml-asr/.build/sotto-coreml-asr')
@@ -1528,18 +1327,84 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
       SOTTO_SPEECH_MODELS.map((model) => sottoSpeechModelOption(model, model.id === PARAKEET_V3.id)),
     ),
     choose: async (id: string): Promise<boolean> => {
-      // Off, choosing would load the model; Settings hides the picker then (ADR-0107).
-      if (!dictationActive) return false
+      // Off, or while OpenRouter transcribes, choosing would load the model; Settings hides the picker then (ADR-0107, ADR-0160).
+      if (!dictationActive || cloudChosen) return false
       if (speechModelManager !== null) return speechModelManager.choose(id)
       if (sottoSpeechModel(id) === undefined) return false
       await saveSpeechModelChoice(id)
       return true
     },
   }
-  const transcription = new LocalTranscriptionService({
+  const localTranscription = new LocalTranscriptionService({
     engine: () => speechModelManager?.currentEngine() ?? null,
     onFailure: transcriptionDiagnostics,
   })
+  // Transcribe with OpenRouter (ADR-0160, Owl): an OpenRouter speech model transcribes every segment, with the key AI
+  // cleanup uses, and the speech model here is unloaded. The list of models is public and read without the key. E2E runs
+  // reach no network: the renderer draws a fixed list and transcribes with its fake. Failures record the model and why in
+  // the same diagnostics, never the audio.
+  let cloudChosen = cloudTranscriptionOn(startupSettings, cloudDictationEnabled)
+  const speechModelsReader = cloudDictationEnabled
+    ? new OpenRouterSpeechModels({ log: logOperational, ...(e2eConfiguration === null ? {} : { fetchFn: () => Promise.reject(new Error('E2E_NETWORK_DISABLED')) }) })
+    : null
+  const cloudTranscription = speechModelsReader === null ? null : new CloudTranscriptionService({
+    getSettings: () => settings.forFormatting(),
+    models: {
+      defaultModel: async () => {
+        const list = await speechModelsReader.list()
+        return list.ok ? defaultCloudSpeechModel(list.models) : null
+      },
+      zeroRetention: async (id) => {
+        await speechModelsReader.list()
+        return speechModelsReader.zeroRetention(id)
+      },
+    },
+    onFailure: transcriptionDiagnostics,
+    onRecovered: transcriptionDiagnostics,
+    ...(e2eConfiguration === null ? {} : { fetchFn: () => Promise.reject(new Error('E2E_NETWORK_DISABLED')) }),
+  })
+  // Every segment the speech model here is transcribing is counted, so OpenRouter taking over lets the model go only once
+  // none is left, even mid-dictation. Transcribe on this computer, for a kept recording OpenRouter turned away, loads the
+  // chosen model only if it is already here (a press must never start a 670 MB download), once for all its segments,
+  // since a second load would cancel the first; the model goes again when they are done.
+  let localInFlight = 0
+  let localLoading: Promise<void> | null = null
+  const releaseLocalIfIdle = (): void => {
+    if (cloudChosen && dictationActive && localInFlight === 0) void speechModelManager?.unload()
+  }
+  // The one way the model here is loaded while OpenRouter has, or had, it put away: a load already under way is shared
+  // and a ready model is kept, since a second start cancels the first and a restart would orphan the running helper.
+  const loadLocal = (): Promise<void> => {
+    if (speechModelManager === null || speechModelManager.currentEngine() !== null) return Promise.resolve()
+    localLoading ??= speechModelManager.start().finally(() => { localLoading = null })
+    return localLoading
+  }
+  const transcribeHere = async (request: TranscriptionRequest, load: boolean): Promise<TranscriptionResult> => {
+    localInFlight += 1
+    try {
+      if (load) await loadLocal()
+      return await localTranscription.transcribe(request)
+    } finally {
+      localInFlight -= 1
+      releaseLocalIfIdle()
+    }
+  }
+  const transcription = {
+    transcribe: async (request: TranscriptionRequest): Promise<TranscriptionResult> => {
+      if (!cloudChosen || cloudTranscription === null) return transcribeHere(request, false)
+      if (request.route !== 'local') return cloudTranscription.transcribe(request)
+      if (!speechModelHere(await speechModel.list(), workingCopySettings.speechModel)) return { ok: false, reason: 'model-not-ready' }
+      return transcribeHere(request, true)
+    },
+    cancel: (requestId: string): void => {
+      localTranscription.cancel(requestId)
+      cloudTranscription?.cancel(requestId)
+    },
+    dispose: (): void => {
+      localTranscription.dispose()
+      cloudTranscription?.dispose()
+    },
+  }
 
   // GitHub Releases is a real feed only for the packaged Windows app and the
   // packaged Mac Owl: stable's macOS disk image ships no update metadata, and a
@@ -1570,14 +1435,13 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
   // than after the restart (ADR-0077). Nothing waits for the answers, and on stable the client update card and each
   // host's tiles read the same readings sooner.
   const newSottoVersion = newVersionListener(() => {
-    void agentControl.checkClientsAfresh().catch(() => undefined)
-    void hostRouter.checkHostClientsAfresh()
+    engine.checkClientsAfresh()
   })
   const updates = new UpdateService({
     currentVersion: appRunningVersion, owlFeatures, watcherEnabled,
     getSettings: () => settings.get(),
     // With Update all on, the restart waits for a host update under way, which it would otherwise cut off (ADR-0077).
-    ...(owlFeatures['update-all'] ? { restartHold: () => hostUpdates.restartHold() } : {}),
+    ...(owlFeatures['update-all'] ? { restartHold: () => engine.restartHold() } : {}),
     // A refused install ends the restart Electron announced (`before-quit-for-update`, below): the window comes back with
     // the reason on its update card.
     restartRefused: () => {
@@ -1596,7 +1460,7 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
         waitingPhase = status.phase.phase
         waitingAppVersion = waitingVersion(status.phase, waitingAppVersion)
         waitingHostVersion = waitingAppVersion === undefined ? undefined : updateHostReleaseVersion(waitingAppVersion, usageEnabled || releasesHeldProvider(heldProviders))
-        hostUpdates.pending(waitingHostVersion)
+        engine.onAppUpdatePhaseChanged(waitingHostVersion)
       }
       newSottoVersion(status.phase)
     },
@@ -1611,8 +1475,20 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
 
   const messageDelivery = new NativeMessageDelivery(windows)
   let currentTrayState: TrayState = { dictating: false, autoPaste: true }
-  const dispatchDictation = (command: DictationCommand): void => {
+  let dictationTimingStartPending = false
+  const dispatchDictation = (command: DictationCommand, receivedAt?: number): void => {
     if (!dictationActive) return
+    if (dictationTiming) {
+      // A second press can arrive before the renderer publishes REQUESTED.
+      const status = dictationTimingStartPending ? 'requesting-permission' : widgetState.status
+      if ((command.type === 'start' || command.type === 'toggle') && !['listening', 'requesting-permission', 'processing'].includes(status)) {
+        dictationTimingStartPending = true
+        dictationTiming.begin(receivedAt)
+      } else if (command.type === 'stop' || (command.type === 'toggle' && ['listening', 'requesting-permission'].includes(status))) {
+        dictationTiming.mark({ event: 'stop-pressed', atMs: receivedAt ?? dictationTimingNow() })
+      }
+    }
+    markDictationTiming('dictation-command-sent')
     void messageDelivery.sendToMain(DICTATION_COMMAND, command).then((delivered) => {
       if (!delivered) {
         logOperational('native-main-send-failed')
@@ -1623,8 +1499,8 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
     if (!dictationActive) return
     void windows.showWidget().catch(() => logOperational('native-widget-show-failed'))
   }
-  const toggleDictation = (): void => {
-    dispatchDictation({ type: 'toggle' })
+  const toggleDictation = (receivedAt?: number): void => {
+    dispatchDictation({ type: 'toggle' }, receivedAt)
     showWidget()
   }
 
@@ -1636,9 +1512,10 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
   const hotkeys = new HotkeyManager(
     dictationGate.shortcuts,
     () => {
+      const receivedAt = dictationTiming ? dictationTimingNow() : undefined
       // A hold in progress no longer owns the session the primary shortcut toggled.
       dictationShortcuts?.pressToggled()
-      toggleDictation()
+      toggleDictation(receivedAt)
     },
     () => {
     hotkeys.cancelListening()
@@ -1660,23 +1537,30 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
   const dictationShortcuts = platform !== 'linux' && owlFeatures['dictation-hold-shortcuts']
     ? createDictationShortcutRouter({
         shortcuts: dictationGate.shortcuts,
-        createListener: handlers => dictationGate.listener(createKeyListener({
-          platform,
-          // The Windows helper can take long to start cold.
-          readyTimeoutMs: platform === 'win32' ? 30_000 : 5_000,
-          // An E2E run never spawns the helper, so it never asks for Input Monitoring.
-          spawnHelper: e2eConfiguration === null
-            ? () => spawnKeyListenerHelper(platform, { resourcesPath: process.resourcesPath, appPath: app.getAppPath(), packaged: app.isPackaged, log: event => logOperational(event as DictationShortcutEvent) })
-            : () => null,
-          log: event => logOperational(event as DictationShortcutEvent),
-          ...handlers,
-        })),
+        createListener: handlers => {
+          const listener = dictationGate.listener(createKeyListener({
+            platform,
+            // The Windows helper can take long to start cold.
+            readyTimeoutMs: platform === 'win32' ? 30_000 : 5_000,
+            // An E2E run never spawns the helper, so it never asks for Input Monitoring.
+            spawnHelper: e2eConfiguration === null
+              ? () => spawnKeyListenerHelper(platform, { resourcesPath: process.resourcesPath, appPath: app.getAppPath(), packaged: app.isPackaged, log: event => logOperational(event as DictationShortcutEvent) })
+              : () => null,
+            log: event => logOperational(event as DictationShortcutEvent),
+            ...handlers,
+          }))
+          pasteKeyListener = listener
+          return listener
+        },
         canStart: () => holdCanStart(widgetState),
         isFocused: mainWindowFocused,
         dispatch: dispatchDictation,
         showWidget,
         pushHeld: tokens => { windows.sendToMain(DICTATION_KEYS_HELD, tokens) },
-        pushPermission: permission => { windows.sendToMain(KEY_LISTENER_PERMISSION_CHANGED, permission) },
+        pushPermission: permission => {
+          windows.sendToMain(KEY_LISTENER_PERMISSION_CHANGED, permission)
+          syncHotkeyStandby()
+        },
         openInputMonitoring: () => e2eConfiguration === null
           ? createSystemSettingsOpener(platform, url => shell.openExternal(url))?.('input-monitoring')
           : undefined,
@@ -1684,6 +1568,10 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
         platform,
       })
     : null
+  // A main shortcut on standby registers again whenever the listener stops, as when Input Monitoring is turned off.
+  function syncHotkeyStandby(): void {
+    hotkeys.standby(workingCopySettings.hotkeyStandby && dictationShortcuts?.listening() === true)
+  }
   if (dictationShortcuts !== null) interruptOnLockAndSleep(powerMonitor, () => dictationShortcuts.interrupt())
   // Linux: while Settings records keys, Sotto's own Hyprland bindings start nothing. Hyprland keeps a bound key from the
   // page, so the recording is told whose it was instead.
@@ -1718,7 +1606,7 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
   BrowserWindow.getAllWindows().forEach(watchMainWindowFocus)
   app.on('browser-window-created', (_event, window) => watchMainWindowFocus(window))
 
-  const nativeTray = e2eConfiguration === null
+  const makeNativeTray = async () => e2eConfiguration === null
     ? await createTrayResource({
         source: profile.trayIcon,
         executablePath: process.execPath,
@@ -1740,16 +1628,36 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
     : { setContextMenu: () => undefined, destroy: () => undefined }
   // The menu bar owl (ADR-0114): on a Mac in an Owl build the tray's picture is swapped on a schedule. When its frames cannot
   // be read the one-tint template stays and the user loses only the animation.
-  const menuBarOwl: MenuBarOwl | null = menuBarOwlWanted(platform, owlFeatures, e2eConfiguration !== null) && 'setImage' in nativeTray
-    ? startMenuBarOwl(nativeTray, startupSettings, electronOwlEnvironment({ nativeImage, systemPreferences, powerMonitor }, resourceRoot, event => { if (event === 'owl-frames-unavailable' || event === 'owl-failed') logOperational(event) }))
-    : null
+  const startOwl = (tray: Awaited<ReturnType<typeof makeNativeTray>>, settings: AppSettings): MenuBarOwl | null =>
+    menuBarOwlWanted(platform, owlFeatures, e2eConfiguration !== null) && 'setImage' in tray
+      ? startMenuBarOwl(tray, settings, electronOwlEnvironment({ nativeImage, systemPreferences, powerMonitor }, resourceRoot, event => { if (event === 'owl-frames-unavailable' || event === 'owl-failed') logOperational(event) }))
+      : null
+  // A Mac's user may take the icon out of the menu bar (ADR-0114); the Dock icon still opens the window.
+  let nativeTray = menuBarIconShown(platform, owlFeatures, startupSettings) ? await makeNativeTray() : null
+  let menuBarOwl = nativeTray === null ? null : startOwl(nativeTray, startupSettings)
   try {
+  const showMenuBarIcon = async (settings: AppSettings): Promise<void> => {
+    if (!menuBarIconShown(platform, owlFeatures, settings)) {
+      menuBarOwl?.dispose()
+      nativeTray?.destroy()
+      menuBarOwl = null
+      nativeTray = null
+      return
+    }
+    if (nativeTray !== null) return
+    const made = await makeNativeTray().catch(() => { logOperational('menu-bar-icon-show-failed'); return null })
+    // A second press while the tray was being made has the last word.
+    if (made === null || nativeTray !== null || !menuBarIconShown(platform, owlFeatures, workingCopySettings)) { made?.destroy(); return }
+    nativeTray = made
+    menuBarOwl = startOwl(made, workingCopySettings)
+    trayController.update(currentTrayState)
+  }
   const trayAdapter: TrayAdapter = {
     setMenu(items): void {
-      nativeTray.setContextMenu(Menu.buildFromTemplate(items.map(toMenuTemplate)))
+      nativeTray?.setContextMenu(Menu.buildFromTemplate(items.map(toMenuTemplate)))
     },
     destroy(): void {
-      nativeTray.destroy()
+      nativeTray?.destroy()
     },
   }
   // Linux's keys are Hyprland bindings the Omarchy setup writes; it is built with the IPC, after this coordinator.
@@ -1770,37 +1678,30 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
     },
     async onSettingsChanged(settings): Promise<void> {
       const grantDefaultChanged = settings.browserWithoutAsking !== workingCopySettings.browserWithoutAsking
-      const babysittingChanged = !babysittingRetired && settings.babysitPullRequests !== workingCopySettings.babysitPullRequests
-      const workerRolesChanged = JSON.stringify(settings.workerRoles) !== JSON.stringify(workingCopySettings.workerRoles)
       const previous = workingCopySettings
       workingCopySettings = settings
-      menuBarOwl?.applySettings(settings)
+      syncHotkeyStandby()
+      if (menuBarIconShown(platform, owlFeatures, settings) === (nativeTray !== null)) menuBarOwl?.applySettings(settings)
+      else await showMenuBarIcon(settings)
+      popup?.settingsChanged(settings)
+      if (settings.popupEnabled !== previous.popupEnabled) trayController.update(currentTrayState)
       // A new interface language reaches the tray, the menu and both windows at once, with no restart (ADR-0123).
       if (await applyInterfaceLanguage(settings)) {
         trayController.update(currentTrayState)
         installApplicationMenu()
         windows.sendToMain(INTERFACE_LANGUAGE_CHANGED, interfaceLanguage.current())
         windows.sendToWidget(INTERFACE_LANGUAGE_CHANGED, interfaceLanguage.current())
-        // Main's long-lived words follow at once: a host's connect failure, a host update's failure and Add host's question.
-        desktopHosts.languageChanged()
-        hostUpdates.languageChanged()
-        hostSetup.languageChanged()
+        popup?.window.send(INTERFACE_LANGUAGE_CHANGED, interfaceLanguage.current())
+        await engine.onInterfaceLanguageChanged(settings)
       }
-      // Each provider's own sub-agents follow the worker roles (#1042): Codex's role files are written again for the
-      // threads' next loads. Only while that Owl feature is on does the runtime hold the table.
-      if (workerRolesChanged && 'workerRoles' in localRuntime) localRuntime.workerRoles?.changed()
-      // Hosts whose own threads delegate are told the new worker roles (#1310).
-      if (workerRolesChanged) desktopDefaultsFollow?.rolesChanged()
-      worktreeCleanup?.settingsChanged()
-      if (settings.keepMainCurrent !== previous.keepMainCurrent || JSON.stringify(settings.projectKeepMainCurrent) !== JSON.stringify(previous.projectKeepMainCurrent)) localRuntime.mainCheckout?.settingsChanged()
-      localRuntime.watcher?.settingsChanged()
-      phoneAccess.settingsChanged()
+      await engine.onSettingsChanged(settings, previous)
       if (grantDefaultChanged) browserService?.settingChanged()
-      if (babysittingChanged) void pullRequestTools?.settingChanged().catch(() => undefined)
       agentHistoryEnabled = settings.historyEnabled
       const dictationNow = dictationOn(settings, owlFeatures['dictation-off'])
       if (dictationNow !== dictationActive) applyDictation(dictationNow)
-      await cleanSettingsHistory(agentControl, async () => {
+      const cloudNow = cloudTranscriptionOn(settings, cloudDictationEnabled)
+      if (cloudNow !== cloudChosen) applyCloudTranscription(cloudNow)
+      await engine.cleanSettingsHistory(async () => {
         showWidgetWhenIdle = settings.showWidgetWhenIdle
         widgetPresentation = widgetPresentationFor(settings, glassThemeEnabled)
         dockSettings = settings
@@ -1818,43 +1719,58 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
         }
         const delivered = await messageDelivery.sendToMain(SETTINGS_CHANGED, settings)
         if (!delivered) logOperational('native-main-send-failed')
-      }, [cleanRetiredHistory])
+      })
     },
   })
   // Loads the chosen model now that a choice can be saved; an install whose own model is already here keeps it.
   saveSpeechModelChoice = async (id) => { await settingsCoordinator.updateSettings({ speechModel: id }) }
-  // Notifications (ADR-0117): the tracker reads each state the router publishes, which joins every host's threads, and the
-  // notifier shows what it finds. A press brings the window forward, selects the thread and shows Threads. An end-to-end
-  // run shows a stand-in, never the system's.
-  const desktopNotifier = desktopNotificationsEnabled ? createDesktopNotifier({
+  // Notifications (ADR-0117): the tracker runs in the engine and hands alerts to this notifier. A press brings the window
+  // forward and opens the thread's room. An end-to-end run shows a stand-in, never the system's.
+  desktopNotifier = desktopNotificationsEnabled ? createDesktopNotifier({
     create: options => e2eConfiguration === null ? new Notification(options) : fakeNotification(options),
     isSupported: () => Notification.isSupported(),
     switches: async () => { const current = await settingsCoordinator.getSettings(); return { needsYou: current.notifyNeedsYou, finished: current.notifyFinished } },
     open: threadId => {
       void windows.showMain()
-        .then(() => hostRouter.command({ type: 'select-thread', threadId }, desktopWindowClient()))
-        .then(() => { windows.sendToMain(NOTIFICATION_OPENED, null) })
+        .then(() => engine.openNotificationThread(threadId))
+        .then(opening => { windows.sendToMain(NOTIFICATION_OPENED, opening) })
         .catch(() => logOperational('native-main-show-failed'))
     },
     log: logOperational,
   }) : null
   if (desktopNotifier !== null) {
-    const alerts = new ThreadAlerts({
-      shows: threadId => hostRouter.windowShows(threadId),
-      // Watcher keeps a thread it watches going and settles it when done, so that thread's finish is not told (ADR-0117).
-      ...(localRuntime.watcher ? { watched: (threadId: string) => {
-        const key = parseHostEntityKey(threadId)
-        return key !== null && localRuntime.watcher?.watches({ hostId: key.hostId, threadId: key.id }) === true
-      } } : {}),
-      ...babysittingRetired ? { babysittingRetired: true } : {},
-      emit: alert => { void desktopNotifier.notify(alert) },
-    })
-    const stopAlerts = hostRouter.subscribe(state => alerts.track(state))
-    app.on('will-quit', () => { stopAlerts(); alerts.dispose(); desktopNotifier.dispose() })
+    const notifier = desktopNotifier
+    app.on('will-quit', () => { notifier.dispose() })
   }
-  if (dictationActive) void speechModelManager?.start()
+  if (dictationActive && !cloudChosen) void speechModelManager?.start()
+  // The popup (ADR-0181): its window, its global shortcut and what it is sent, only while the Owl feature is on.
+  if (popupEnabled) {
+    popup = createPopup({
+      window: {
+        create: options => new BrowserWindow(options),
+        workArea: () => screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea,
+        workAreas: () => screen.getAllDisplays().map(display => display.workArea),
+        platform, chrome: profile,
+        preloadPath: join(__dirname, '../preload/index.js'),
+        htmlPath: join(__dirname, '../renderer/popup.html'),
+        developmentUrl: app.isPackaged || process.env.ELECTRON_RENDERER_URL === undefined ? undefined : new URL('/popup.html', process.env.ELECTRON_RENDERER_URL),
+        isPackaged: app.isPackaged,
+        extraArguments: () => [...(interfaceLanguageEnabled ? [interfaceLanguageArgument(interfaceLanguage.current())] : []), ...(watcherEnabled ? [WATCHER_RENDERER_ARGUMENT] : []), ...(owlFeatures['model-router'] ? [MODEL_ROUTER_RENDERER_ARGUMENT] : [])],
+        log: logOperational,
+      },
+      shortcuts: e2eShortcuts ?? globalShortcut,
+      platform,
+      settings: settingsCoordinator,
+      command: (command, client) => engine.popupCommand(command, client),
+      showMain: () => windows.showMain(),
+      sendToMain: (channel, payload) => { windows.sendToMain(channel, payload) },
+      onVisible: visible => { engine.setPopupShown(visible) },
+    }, startupSettings)
+    app.on('will-quit', () => popup?.dispose())
+  }
   const trayController = new TrayController(trayAdapter, {
     ...(!app.isPackaged ? { showTurnRecords } : {}),
+    ...(popup !== null ? { showPopup: () => popup?.show(), popupOn: () => popup?.enabled() ?? false } : {}),
     toggleDictation,
     dictationOn: () => dictationActive,
     setAutoPaste(enabled): void {
@@ -1866,7 +1782,7 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
       void windows.showMain().catch(() => logOperational('native-main-show-failed'))
     },
     // Only where a check can answer, and only where the tray is the one menu: a Mac's app menu carries it instead.
-    ...(updatesSupported && profile.applicationMenu === 'none' ? { checkForUpdates: requestUpdateCheck } : {}),
+    ...(updatesSupported && profile.applicationMenu === 'hidden' ? { checkForUpdates: requestUpdateCheck } : {}),
     quit(): void {
       app.quit()
     },
@@ -1893,7 +1809,9 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
     },
     syncEscape: (state) => {
       widgetState = { status: state.status, kept: 'kept' in state && state.kept === true }
-      syncEscapeForWidgetSnapshot(hotkeys, state)
+      // Starting from a terminal state publishes RESET/idle before REQUESTED.
+      if (state.status !== 'idle') dictationTimingStartPending = false
+      return syncEscapeForWidgetSnapshot(hotkeys, state)
     },
     showWidgetWhenIdle: () => showWidgetWhenIdle,
     presentation: () => widgetPresentation,
@@ -1902,7 +1820,7 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
   handleRendererProcessGone = (kind) => {
     dictationLifecycle.rendererProcessGone(kind)
     // A crashed Settings can no longer end its recording, so the shortcuts come back now.
-    if (kind === 'main') shortcutLifecycle.rendererGone()
+    if (kind === 'main') { shortcutLifecycle.rendererGone(); popup?.suspendShortcut(false) }
   }
   // Set when dictation goes off mid-transcription: the model is let go once that dictation ends.
   let unloadWhenDone = false
@@ -1919,7 +1837,7 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
     await dictationLifecycle.publish({
       status: 'idle',
       ...widgetPresentationFor(current, glassThemeEnabled),
-      shortcut: current.hotkey,
+      shortcut: startShortcut(current),
       cancellable: false,
     })
   }
@@ -1943,12 +1861,22 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
     trayController.update(currentTrayState)
     unloadWhenDone = false
     if (on) {
-      void speechModelManager?.start()
+      if (!cloudChosen) void speechModelManager?.start()
     } else {
       windows.hideWidget()
       if (widgetState.status === 'processing') unloadWhenDone = true
       else void speechModelManager?.unload()
     }
+  }
+
+  // OpenRouter takes over transcribing, or gives it back (ADR-0160). On, the speech model here is let go once no segment
+  // is being transcribed with it; off, it loads again. With dictation off nothing loads either way. OpenRouter's list is
+  // read only when Settings opens it or a dictation needs it, never here.
+  const applyCloudTranscription = (on: boolean): void => {
+    cloudChosen = on
+    if (!dictationActive) return
+    if (on) releaseLocalIfIdle()
+    else void loadLocal()
   }
 
   const permissionAdapter = createPermissionAdapter()
@@ -1962,7 +1890,7 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
   // Off, nothing in Sotto may open the microphone: every ask answers no without asking the user (ADR-0107).
   const microphoneAccessWhileOn = microphoneAccess === null ? null : {
     ...microphoneAccess,
-    ensure: () => dictationActive ? microphoneAccess.ensure() : Promise.resolve(false),
+    ensure: (onWaiting?: (waiting: boolean) => void) => dictationActive ? microphoneAccess.ensure(onWaiting) : Promise.resolve(false),
     isGranted: () => dictationActive && microphoneAccess.isGranted(),
   }
   if (platform === 'linux') {
@@ -2023,59 +1951,61 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
         microphoneAccessWhileOn === null ? undefined : () => microphoneAccessWhileOn.isGranted(),
       ),
     registerIpc: () => {
-      const cleanupRequestDrafts = registerRequestDraftIpc(ipcMain, requestDrafts, () => windows.getTrustedRenderers())
-      // A thread on a paired host is read on that host (ADR-0025, October 5 amendment). Copy path copies the host's own
-      // path to this computer's clipboard, in the host's format; nothing on the host is opened or written.
-      const copyHostPath = async <T extends { ok: true; value: { absolutePath: string } } | { ok: false }>(result: T): Promise<T> => { if (result.ok) await copyOutput(result.value.absolutePath); return result }
-      const cleanupFiles = registerFilesIpc(ipcMain, files, () => windows.getTrustedRenderers(), {
-        list: request => hostRouter.threadFiles(request), preview: request => hostRouter.threadFilePreview(request),
-        copyPath: async request => copyHostPath(await hostRouter.threadFilePath(request)),
-      }, owlFeatures['reveal-linked-files'])
-      const cleanupSubagents = registerSubagentIpc(ipcMain, agentHost, () => windows.getTrustedRenderers(), change => windows.sendToMain(SUBAGENTS_CHANGED, change), hostRouter)
-      const cleanupUsage = registerUsageIpc(ipcMain, { read: query => hostRouter.usageRead(query),
-        refresh: query => hostRouter.usageRefresh(query), clear: query => hostRouter.usageClear(query) }, () => windows.getTrustedRenderers(), usageEnabled)
-      // The delegating thread's cards read delegation's own record (#1029); stable built no service, so nothing is registered.
-      // A thread on another machine is read on that machine where Work across machines is on (#1310); stable reads none.
-      const cleanupDelegations = registerDelegationIpc(ipcMain, delegationService, () => windows.getTrustedRenderers(), () => agentControl.hostId(),
-        (channel, payload) => { windows.sendToMain(channel, payload) }, crossMachineEnabled ? hostRouter : undefined)
-      const cleanupContinue = registerContinueIpc(ipcMain, continueService, () => windows.getTrustedRenderers())
-      const cleanupNextPrompts = registerNextPromptIpc(ipcMain, localRuntime.nextPrompts, () => agentControl.hostId(), () => windows.getTrustedRenderers())
+      // Relay every engine-owned IPC channel after authenticating the renderer role once at Electron's ipcMain (ADR-0210).
+      const engineChannels = engine.channels()
+      for (const channel of engineChannels) {
+        ipcMain.handle(channel, (event, ...args) => {
+          const role = findAuthorizedIpcSenderRole(event, trustedRenderers(), ['main', 'popup'])
+          if (role !== 'main' && role !== 'popup') throw new Error('ENGINE_SENDER_REJECTED')
+          return engine.invokeIpc(channel, role, args)
+        })
+      }
+      // Native folder picker for Add project stays in the Electron shell because it opens an OS dialog.
+      ipcMain.handle(AGENT_CHOOSE_PROJECT_DIRECTORY, async (event, ...args) => {
+        if (!isAuthorizedIpcSender(event, windows.getTrustedRenderers(), ['main'])) throw new Error('AGENT_MAIN_WINDOW_REQUIRED')
+        if (args.length > 1 || (args.length === 1 && args[0] !== undefined)) throw new Error('AGENT_INVALID_ARGUMENTS')
+        return chooseProjectDirectoryInElectron(event)
+      })
       const cleanupNotifications = registerNotificationIpc(ipcMain, desktopNotifier, () => windows.getTrustedRenderers())
-      // A recording profiles the main window that asked, through its own debugger (ADR-0098).
+      const cleanupPopup = popup === null ? () => undefined : registerPopupIpc(ipcMain, popup.ipc, () => trustedRenderers())
+      // A recording profiles the main window that asked, through its own debugger (ADR-0098). The window's thread switches
+      // are noted beside the recordings (#2733).
       const cleanupMainActivity = registerMainActivityIpc(ipcMain, mainActivity, () => windows.getTrustedRenderers(),
-        event => { const sender = BrowserWindow.getAllWindows().find(window => window.webContents === event.sender)?.webContents; return sender ? windowProfiler(sender.debugger) : null })
+        event => { const sender = BrowserWindow.getAllWindows().find(window => window.webContents === event.sender)?.webContents; return sender ? windowProfiler(sender.debugger) : null },
+        threadSwitchTimings(userDataPath))
       // The see-through window (ADR-0150): only while Glass's Owl feature is on, so stable registers nothing.
       const cleanupGlassWindow = registerGlassWindowIpc(ipcMain, glassThemeEnabled ? on => windows.setMainWindowSeeThrough(on) : null, () => windows.getTrustedRenderers())
-      // Keep main up to date (ADR-0142): only while its Owl feature is on, so stable registers nothing.
-      const cleanupMainCheckout = registerMainCheckoutIpc(ipcMain, localRuntime.mainCheckout, () => windows.getTrustedRenderers(),
-        async path => { const error = await shell.openPath(path); if (error) throw new Error('Sotto could not open that folder.') })
-      const unsubscribeMainCheckout = localRuntime.mainCheckout?.subscribe(state => { windows.sendToMain(MAIN_CHECKOUT_CHANGED, state) })
-      // OpenCode's sign-in (#1104): only while its Owl feature is on, so stable registers nothing.
-      const cleanupOpenCodeSignIn = registerOpenCodeSignInIpc(ipcMain, heldProviders.has('opencode') ? undefined : localRuntime.opencodeSignIn, () => windows.getTrustedRenderers())
-      // Cursor's sign-in from its tile (ADR-0128): only while its Owl feature is on, so stable registers nothing.
-      const cleanupCursorSignIn = registerCursorSignInIpc(ipcMain, heldProviders.has('cursor') ? undefined : localRuntime.cursorSignIn, () => windows.getTrustedRenderers())
-      // The user's own model servers (ADR-0124): only while their Owl feature is on, so stable registers nothing.
-      const cleanupOwnServers = registerOwnServersIpc(ipcMain, ownServers, () => windows.getTrustedRenderers())
-      // Measure for AI cleanup on the user's own servers (ADR-0136): only while its Owl feature runs.
-      const cleanupOwnServerCleanup = registerOwnServerCleanupIpc(ipcMain, ownServerCleanup, () => windows.getTrustedRenderers())
-      const checkpointIntegration = connectCheckpoints({ historyEnabled: () => agentHistoryEnabled, files, directory: userDataPath, host: agentHost, control: agentControl, registry: threadRegistry,
-        report: () => { logOperational('checkpoint-unavailable') } })
-      agentHost.setMutationGuard(checkpointIntegration.canMutate)
-      const gitChanges = new GitChangesService({ files, checkpoints: checkpointIntegration.checkpoints, canMutate: checkpointIntegration.canMutate,
-        acted: threadId => { void agentHost.gitActionFinished(threadId).catch(() => undefined) },
-        copyPath: copyOutput, reveal: path => shell.showItemInFolder(path), emit: event => { windows.sendToMain(GIT_CHANGES_EVENT, event) } })
-      browserService = new BrowserService({ files,
+      browserService = new BrowserService({ files: shellFiles,
         getWindow: () => BrowserWindow.getAllWindows().find(window => window.webContents === windows.getMainWebContents()) ?? null,
         emit: event => { windows.sendToMain(BROWSER_EVENT, event) },
         destination: async () => (await settingsCoordinator.getSettings()).webLinkDestination,
         openExternal: url => shell.openExternal(url),
         byDefault: () => workingCopySettings.browserWithoutAsking,
+        pointAtSomething: owlFeatures['quiet-browser'],
+        // A secret request's reference is typed from the engine that holds its value (ADR-0219).
+        ...(owlFeatures['secret-requests'] && engine.takeSecret ? { secret: (threadId: string, ref: string) => engine.takeSecret!(threadId, ref) } : {}),
+        ...(owlFeatures['secret-requests'] && engine.secretSite ? { secretSite: (threadId: string, ref: string) => engine.secretSite!(threadId, ref) } : {}),
+        ...(browserParity ? { parity: true, importScratch } : {}), ...(browserFiles ? { browserFiles } : {}), ...(browserProfiles ? { profiles: browserProfiles } : {}), ...(browserImport ? { browserImport } : {}),
+        // A page's download waits in Sotto's own folder until the user says where it goes (ADR-0222). Under test, nothing
+        // reaches the tester's Downloads, the Save dialog answers with the test's folder, and Open and Show are recorded.
+        ...(browserParity ? { downloads: {
+          pendingFolder: join(userDataPath, 'browser-downloads'),
+          downloadsFolder: () => e2eConfiguration !== null ? join(userDataPath, 'e2e-downloads') : app.getPath('downloads'),
+          chooseSavePath: async (suggested: string) => {
+            if (e2eConfiguration !== null) return join(!app.isPackaged && process.env.SOTTO_E2E_SAVE_AS_DIR ? process.env.SOTTO_E2E_SAVE_AS_DIR : join(userDataPath, 'e2e-saved'), basename(suggested))
+            const parent = BrowserWindow.getAllWindows().find(window => window.webContents === windows.getMainWebContents())
+            const result = parent ? await dialog.showSaveDialog(parent, { defaultPath: suggested }) : await dialog.showSaveDialog({ defaultPath: suggested })
+            return result.canceled || !result.filePath ? null : result.filePath
+          },
+          openPath: async (path: string) => { if (e2eConfiguration !== null) { e2eFiles.opened.push(path); return '' } return shell.openPath(path) },
+          showItemInFolder: (path: string) => { if (e2eConfiguration !== null) e2eFiles.shown.push(path); else shell.showItemInFolder(path) },
+        } } : {}),
       })
       cloudIphoneService = new CloudIphoneService({
-        files, credentials,
+        files: shellFiles, credentials,
         settings: () => ({ monthlyMinutes: workingCopySettings.cloudIphoneMonthlyMinutes, idleMinutes: workingCopySettings.cloudIphoneIdleMinutes }),
         ledger: cloudIphoneLedger,
-        threadTitle: threadId => agentControl.get().host.threads.find(thread => thread.id === threadId)?.title ?? threadId,
+        threadTitle: threadId => filesBindingsMirror.threadTitle(threadId),
         getWindow: () => BrowserWindow.getAllWindows().find(window => window.webContents === windows.getMainWebContents()) ?? null,
         emit: event => { windows.sendToMain(CLOUD_IPHONE_EVENT, event) },
         provider: key => new RunCloudClient(key),
@@ -2085,11 +2015,7 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
       quitHandles.cloudIphone = { close: () => cloudIphoneService?.dispose() ?? Promise.resolve() }
       // Resumes any release or deletion a previous run could not finish, using the key already in the credential store.
       void cloudIphoneService.resumeCleanup()
-      // A folder with a shell still running in it is not reclaimed under that shell.
-      if (worktreeCleanup) {
-        agentHost.setWorktreeInUse(threadId => terminalService.hasRunningTerminal(threadId))
-        worktreeCleanup.start()
-      }
+      const gitChangesCall = (method: GitChangesMethod) => (payload: unknown) => engine.gitChangesCall(method, payload)
       const cleanupTools = registerToolsIpc(ipcMain, {
         terminal: terminalService,
         onTerminalFocus: focused => {
@@ -2097,11 +2023,25 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
           if (main) { if (focused) terminalFocus.add(main); else terminalFocus.delete(main) }
         },
         browser: browserService,
-        gitChanges,
-        hostedGitChanges: {
-          list: request => hostRouter.gitChanges(request), review: request => hostRouter.gitReview(request),
-          copyPath: async request => copyHostPath(await hostRouter.gitChangesPath(request)),
+        gitChanges: {
+          list: gitChangesCall('list'), review: gitChangesCall('review'), copyPath: gitChangesCall('copyPath'),
+          reveal: gitChangesCall('reveal'), watch: gitChangesCall('watch'), checkpoints: gitChangesCall('checkpoints'),
+          inspectCheckpoint: gitChangesCall('inspectCheckpoint'), revertCheckpoint: gitChangesCall('revertCheckpoint'),
+          recoverCheckpoint: gitChangesCall('recoverCheckpoint'), dispose: () => undefined,
         },
+        hostedGitChanges: {
+          list: request => engine.hostedGitChangesCall('list', request) as never,
+          review: request => engine.hostedGitChangesCall('review', request) as never,
+          copyPath: request => engine.hostedGitChangesCall('copyPath', request) as never,
+        },
+        ...pairedHostBrowser ? { hostedBrowser: { request: request => engine.hostedBrowserCall(request),
+          openExternally: async ({ url, threadId }) => {
+            const hostId = parseHostEntityKey(threadId)?.hostId
+            const address = hostId ? await engine.hostedBrowserAddress(hostId) : undefined
+            try { await shell.openExternal(address ? addressFromHost(url, address) : url) }
+            catch { return { ok: false as const, error: { code: 'unavailable' as const, message: t`The system browser didn't open. Nothing was changed. Try again.` } } }
+            return { ok: true as const, value: { destination: 'external' as const } }
+          } } } : {},
       }, () => windows.getTrustedRenderers())
       repaintOmarchy = () => { void settingsCoordinator.republish().catch(() => logOperational('omarchy-theme-refresh-failed')) }
       omarchyTheme.start()
@@ -2132,29 +2072,17 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
         chooseExportPath: async defaultName => {
           if (e2eConfiguration !== null) return join(userDataPath, defaultName)
           const parent = BrowserWindow.getAllWindows().find(window => window.webContents === windows.getMainWebContents())
-          const options = { defaultPath: defaultName, filters: [{ name: t({ message: 'Theme', comment: 'The file type a theme is exported as, in the save dialog' }), extensions: ['json'] }]
- }
+          const options = { defaultPath: defaultName, filters: [{ name: t({ message: 'Theme', comment: 'The file type a theme is exported as, in the save dialog' }), extensions: ['json'] }] }
           const result = parent ? await dialog.showSaveDialog(parent, options) : await dialog.showSaveDialog(options)
           return result.canceled || !result.filePath ? null : result.filePath
         },
       }, () => windows.getTrustedRenderers())
-      const cleanupMemory = registerMemoryIpc(ipcMain, memoryProfile, () => windows.getTrustedRenderers(), snapshot => windows.sendToMain(MEMORY_CHANGED, snapshot))
-      // An end-to-end run reads a stand-in SSH folder and a recorded Tailscale status inside its own profile,
-      // never the machine's ~/.ssh or Tailscale, and opens no browser.
-      const hostTailscale = new HostTailscale({
-        ...(e2eConfiguration ? { invoke: tailscaleInvoker(e2eHostsTailscale(userDataPath), ['tailscale']) } : {}),
-        suggestions: () => discoverSshHosts(e2eConfiguration ? { home: join(userDataPath, 'e2e-home') } : {}),
-        openExternal: async url => { if (e2eConfiguration === null) await shell.openExternal(url) },
-      })
-      const cleanupHosts = registerHostsIpc(ipcMain, desktopHosts, () => windows.getTrustedRenderers(), state => windows.sendToMain(HOSTS_CHANGED, state), hostTailscale, { opencode: !heldProviders.has('opencode') })
-      const cleanupPhones = registerPhonesIpc(ipcMain, phoneAccess, () => windows.getTrustedRenderers(), state => windows.sendToMain(PHONES_CHANGED, state))
-      const cleanupAgents = registerAgentIpc(ipcMain, hostRouter, hostRouter, () => windows.getTrustedRenderers(), { encodeReceipt: agentStateBroadcaster.encodeReceipt, windowRead: agentStateBroadcaster.windowRead, workingCopyOptions: projectId => { const key = parseHostEntityKey(projectId); if (key && key.hostId !== agentControl.hostId()) throw new Error('Working-copy choices are on the host machine. Use the existing project folder or create its worktree there.'); return agentHost.workingCopyOptions(key?.id ?? projectId) } })
+      // The window plays a video an agent wrote from its thread's computer, a part at a time (ADR-0170, part 4).
+      if (owlFeatures['inline-media']) session.defaultSession.protocol.handle(THREAD_MEDIA_SCHEME, request => threadVideoResponse(request, part => engine.threadMediaPart(part)))
       // An E2E run never leaves the app for System Settings.
       const systemSettingsOpener = e2eConfiguration === null ? createSystemSettingsOpener(platform, url => shell.openExternal(url)) : null
-      const desktopWatcher = createWatcherRoomDesktop({ watcherEnabled, streamingPublishCost: owlFeatures['streaming-publish-cost'], machinesEnabled: crossMachineEnabled,
-        watcher: localRuntime?.watcher, send: state => windows.sendToMain(WATCHER_CHANGED, state) })
       const cleanup = registerIpc(ipcMain, {
-        ...(desktopWatcher ? { watcher: desktopWatcher.bridge } : {}),
+        ...(engine.watcherBridge ? { watcher: engine.watcherBridge } : {}),
         ...(interfaceLanguageEnabled ? { interfaceLanguage } : {}),
         settings: {
           get: () => settingsCoordinator.getSettings(),
@@ -2168,12 +2096,18 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
         },
         hotkeys: {
           current: () => settingsCoordinator.getHotkey(),
-          replace: (accelerator) => settingsCoordinator.replaceHotkey(accelerator),
+          // The popup lets go of keys dictation is taking (ADR-0181), so dictation is not told another app holds them.
+          replace: (accelerator) => popup ? popup.besideDictation([accelerator], () => settingsCoordinator.replaceHotkey(accelerator)) : settingsCoordinator.replaceHotkey(accelerator),
         },
         dictationShortcuts: {
-          replace: change => settingsCoordinator.replaceDictationShortcuts(change),
-          suspend: shortcutLifecycle.suspend,
-          record: shortcutLifecycle.record,
+          replace: change => popup ? popup.besideDictation([...change.press, ...change.hold], () => settingsCoordinator.replaceDictationShortcuts(change))
+            : settingsCoordinator.replaceDictationShortcuts(change),
+          // Recording keys in Settings stands the popup's shortcut aside too, so its keys are recorded rather than show it.
+          suspend: suspended => { popup?.suspendShortcut(suspended); shortcutLifecycle.suspend(suspended) },
+          record: async () => {
+            popup?.suspendShortcut(true)
+            try { return await shortcutLifecycle.record() } finally { popup?.suspendShortcut(false) }
+          },
           cancelRecord: () => dictationShortcuts?.cancelRecord(),
           permission: () => dictationShortcuts?.permission() ?? (platform === 'darwin' ? 'not-needed' : 'unsupported'),
           requestPermission: async () => dictationShortcuts === null
@@ -2191,23 +2125,24 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
             dictationLifecycle.rendererProcessGone('main')
             // A reloaded Settings can no longer end its recording, so the shortcuts come back now.
             shortcutLifecycle.rendererGone()
+            popup?.suspendShortcut(false)
             return windows.reloadMain()
           },
           toggleMaximize: () => windows.toggleMaximizeMain(),
           isMaximized: () => windows.isMainMaximized(),
           quit: () => app.quit(),
         },
-        trustedSenders: () => windows.getTrustedRenderers(),
+        trustedSenders: () => trustedRenderers(),
         openExternalLink: url => shell.openExternal(url),
         openQuestionPage: async input => {
-          const opening = hostRouter.questionPageOpening(input)
+          const opening = await engine.questionPageOpening(input)
           if (!opening) return { ok: false, reason: 'gone' }
           // Opening a page reviews the prototype it belongs to (ADR-0108); this computer's host hears it here, and a remote
           // host from its own page route.
-          const opened = (result: QuestionPageOpenResult): QuestionPageOpenResult => { if (result.ok) hostRouter.questionPageOpened(input); return result }
+          const opened = (result: QuestionPageOpenResult): QuestionPageOpenResult => { if (result.ok) void engine.questionPageOpened(input); return result }
           // Web links in threads chooses the browser (ADR-0108). Sotto's browser opens a file through the phone access
           // listener; a thread with no folder for that browser opens its page in the system browser, as its links do.
-          const destination = questionPageDestination(opening, (await settingsCoordinator.getSettings()).webLinkDestination, phoneAccess.pagePort())
+          const destination = questionPageDestination(opening, (await settingsCoordinator.getSettings()).webLinkDestination, (await engine.phoneAccessPagePort()) ?? undefined)
           if (destination.browser === 'sotto' && browserService) {
             const listing = await browserService.list({ threadId: input.threadId })
             if (listing.ok) {
@@ -2220,10 +2155,11 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
           // The file must still be the HTML file found when the question was asked, after links are followed: openPath runs
           // whatever it is handed, so a page since replaced by a link to a program is not opened.
           const real = await realpath(opening.file).catch(() => undefined)
-          if (real !== opening.file || !/\.html?$/iu.test(real) || !await stat(real).then(info => info.isFile(), () => false)) return { ok: false, reason: 'gone' }
+          if (real === undefined || real !== opening.file || !/\.html?$/iu.test(real) || !await stat(real).then(info => info.isFile(), () => false)) return { ok: false, reason: 'gone' }
           return await shell.openPath(real) === '' ? opened({ ok: true }) : { ok: false, reason: 'unavailable' }
         },
         ...(systemSettingsOpener === null ? {} : { openSystemSettings: systemSettingsOpener }),
+        ...(dictationTiming ? { dictationTiming } : {}),
         dictation: {
           request(command): void {
             dispatchDictation(command)
@@ -2250,8 +2186,13 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
             ...(e2eConfiguration === null ? {} : { fetchFn: () => Promise.reject(new Error('E2E_NETWORK_DISABLED')) }),
           }),
           ...(cleanupModelEnabled ? {
-            models: () => listOpenRouterModels(e2eConfiguration === null ? {} : { fetchFn: () => Promise.reject(new Error('E2E_NETWORK_DISABLED')) }),
+            models: () => listOpenRouterModels({
+              getApiKey: async () => settings.formattingKey(),
+              log: logOperational,
+              ...(e2eConfiguration === null ? {} : { fetchFn: () => Promise.reject(new Error('E2E_NETWORK_DISABLED')) }),
+            }),
           } : {}),
+          ...(speechModelsReader === null ? {} : { speechModels: () => speechModelsReader.list(true) }),
         },
         updates: {
           status: () => updates.status(),
@@ -2265,6 +2206,7 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
         },
         recoveryNotices: {
           list: () => recoveryNotices.list(),
+          dismissPastePermission: code => recoveryNotices.clear(code),
         },
         ...(microphoneAccessWhileOn === null ? {} : { microphoneAccess: microphoneAccessWhileOn }),
       })
@@ -2277,27 +2219,13 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
       // a renderer that is already able to receive it.
       updates.start()
       const cleanupNativeIpc = (): void => {
-        cleanupAgents()
-        cleanupHosts()
-        cleanupPhones()
-        checkpointIntegration.dispose()
-        cleanupRequestDrafts()
-        cleanupFiles()
-        cleanupSubagents()
-        cleanupUsage()
-        cleanupDelegations()
-        cleanupContinue()
-        cleanupNextPrompts()
+        for (const channel of engineChannels) ipcMain.removeHandler(channel)
+        ipcMain.removeHandler(AGENT_CHOOSE_PROJECT_DIRECTORY)
+        engine.disposeIpc()
         cleanupMainActivity()
         cleanupGlassWindow()
-        cleanupMainCheckout()
-        unsubscribeMainCheckout?.()
         cleanupNotifications()
-        cleanupOpenCodeSignIn()
-        cleanupCursorSignIn()
-        cleanupOwnServers()
-        cleanupOwnServerCleanup()
-        worktreeCleanup?.dispose()
+        cleanupPopup()
         cleanupTools()
         browserService = undefined
         // The quit drain already awaited this service's own dispose (ADR-0047); this just drops its IPC handlers.
@@ -2306,13 +2234,11 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
         void browserAgentServer.close()
         cleanupThemes()
         cleanupOmarchySetup()
-        cleanupMemory()
         unsubscribeRecoveryNotices()
         // No renderer is left to receive them, so drop what is still being transcribed.
         transcription.dispose()
         speechModelManager?.dispose()
         updates.dispose()
-        desktopWatcher?.dispose()
         cleanup()
       }
       if (e2eState === null) return cleanupNativeIpc
@@ -2321,53 +2247,15 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
         const request = e2eBrowserAgentSchema.parse(payload)
         return browserAgentServer.call(request.threadId, request.name, request.arguments)
       })
-      ipcMain.handle(E2E_HOST_SETUP_TOOL_CHANNEL, (event, payload: unknown) => {
-        if (!isAuthorizedIpcSender(event, windows.getTrustedRenderers(), ['main'])) throw new Error('E2E_SENDER_REJECTED')
-        const request = e2eHostSetupToolSchema.parse(payload)
-        return hostSetupTools.call(hostSetup.threadId() ?? providerJobs.threadId() ?? '', request.name, {})
-      })
-      ipcMain.handle(E2E_VISUAL_TOOL_CHANNEL, (event, payload: unknown) => {
-        if (!isAuthorizedIpcSender(event, windows.getTrustedRenderers(), ['main'])) throw new Error('E2E_SENDER_REJECTED')
-        const request = e2eVisualToolSchema.parse(payload)
-        // The window names a thread by its host-qualified ID; the tool hears the Sotto thread, as a provider's call does.
-        return visualTools.call(parseHostEntityKey(request.threadId)?.id ?? request.threadId, VISUALIZE_TOOL, request.arguments)
-      })
-      ipcMain.handle(E2E_DELEGATION_TOOL_CHANNEL, (event, payload: unknown) => {
-        if (!isAuthorizedIpcSender(event, windows.getTrustedRenderers(), ['main'])) throw new Error('E2E_SENDER_REJECTED')
-        const request = e2eDelegationToolSchema.parse(payload)
-        if (!delegationTools) throw new Error('Delegation is off in this build.')
-        // As a provider's call does, the tool hears the Sotto thread, never the window's host-qualified ID.
-        return delegationTools.call(parseHostEntityKey(request.threadId)?.id ?? request.threadId, request.name, request.arguments)
-      })
-      ipcMain.handle(AGENT_E2E, (event, payload: unknown) => {
-        if (!isTrustedMainE2ESender(event.sender, windows.getTrustedRenderers())) throw new Error('E2E_SENDER_REJECTED')
-        const parsed = e2eAgentEventSchema.parse(payload)
-        testAgentHost?.event(parsed)
-      })
-      const observedCertifiedDetails = new Map<string, readonly AgentActivity[]>()
-      ipcMain.handle(E2E_SNAPSHOT_CHANNEL, (event) => {
+      ipcMain.handle(E2E_SNAPSHOT_CHANNEL, async (event) => {
         if (!isTrustedMainE2ESender(event.sender, windows.getTrustedRenderers())) {
           throw new Error('E2E_SENDER_REJECTED')
         }
-        let certifiedDetail: { trackedThreads: number; ownedThreads: number; reusedRecords: number } | undefined
-        if (nativeFixtureRoot && process.env['SOTTO_E2E_CERTIFIED_DETAIL_OBSERVATION'] === '1') {
-          // The native test observes the real private tracker, never a renderer copy or a fixture
-          // certificate. No production accessor or diagnostic channel is introduced.
-          const tracked = (agentControl as unknown as { certifiedDetailRevisions: ReadonlyMap<string, { activities: readonly AgentActivity[] }> }).certifiedDetailRevisions
-          let ownedThreads = 0, reusedRecords = 0
-          for (const [threadId, detail] of tracked) {
-            if (isImmutableActivities(detail.activities)) ownedThreads++
-            const previous = new Set(observedCertifiedDetails.get(threadId))
-            reusedRecords += detail.activities.filter(record => previous.has(record)).length
-            observedCertifiedDetails.set(threadId, detail.activities)
-          }
-          for (const id of observedCertifiedDetails.keys()) if (!tracked.has(id)) observedCertifiedDetails.delete(id)
-          certifiedDetail = { trackedThreads: tracked.size, ownedThreads, reusedRecords }
-        }
+        const certifiedDetail = await engine.e2eCertifiedDetailObservation()
         return { ...snapshotE2EState(
           e2eState,
           BrowserWindow.getAllWindows().some((candidate) => candidate.getTitle() === buildName && candidate.isVisible()),
-        ), openedThreadFolder, openedExternalLink, ...(certifiedDetail ? { certifiedDetail } : {}) }
+        ), openedThreadFolder, openedExternalLink, openedFiles: [...e2eFiles.opened], shownFiles: [...e2eFiles.shown], ...(certifiedDetail ? { certifiedDetail } : {}) }
       })
       ipcMain.handle(E2E_TRIGGER_SHORTCUT_CHANNEL, (event) => {
         if (!isTrustedMainE2ESender(event.sender, windows.getTrustedRenderers())) {
@@ -2380,8 +2268,6 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
       })
       return () => {
         ipcMain.removeHandler(E2E_BROWSER_AGENT_CHANNEL)
-        ipcMain.removeHandler(E2E_HOST_SETUP_TOOL_CHANNEL)
-        ipcMain.removeHandler(AGENT_E2E)
         ipcMain.removeHandler(E2E_SNAPSHOT_CHANNEL)
         ipcMain.removeHandler(E2E_TRIGGER_SHORTCUT_CHANNEL)
         cleanupNativeIpc()
@@ -2392,7 +2278,7 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
   } catch {
     try {
       menuBarOwl?.dispose()
-      nativeTray.destroy()
+      nativeTray?.destroy()
     } catch {
       // Startup will report one finite failure even if native tray cleanup also fails.
     }
@@ -2400,17 +2286,12 @@ const cleanupModelEnabled = owlFeatures['cleanup-model']
   }
 }
 
-protocol.registerSchemesAsPrivileged([VISUAL_SCHEME_PRIVILEGES])
+protocol.registerSchemesAsPrivileged([VISUAL_SCHEME_PRIVILEGES, THREAD_MEDIA_SCHEME_PRIVILEGES])
 enableWasmThreadSupport(app.commandLine)
 disableDnsPrefetching(app.commandLine)
 configurePasswordStore(platform, app.commandLine, process.env.XDG_CURRENT_DESKTOP)
-// Hidden browser captures need a native surface on Windows (ADR-0020).
-// Preserve any caller-supplied feature switches; background throttling remains per-view.
-if (process.platform === 'win32') {
-  const disabled = new Set(app.commandLine.getSwitchValue('disable-features').split(',').filter(Boolean))
-  disabled.add('CalculateNativeWinOcclusion')
-  app.commandLine.appendSwitch('disable-features', [...disabled].join(','))
-}
+// Background throttling remains per-view.
+disableChromiumFeatures(app.commandLine, process.platform)
 
 app.setAppUserModelId(APP_ID)
 // Sotto lives in the tray/menu bar, so losing every window must not quit it —

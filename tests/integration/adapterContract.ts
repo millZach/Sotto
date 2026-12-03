@@ -74,8 +74,15 @@ export function watchThreadChanges(host: AgentHost, historyFromEvents: boolean, 
   }
 }
 
-/** New provider adapters must pass these behavioural checks with observable fake effects. */
-export function describeAdapterContract(name: string, factory: (session?: AdapterSessionOptions) => Promise<AdapterFixture>, skips: AdapterContractSkips): void {
+/**
+ * New provider adapters must pass these behavioural checks with observable fake effects. `cannotCross` names the cases a
+ * fixture that reaches its adapter only through a host's socket cannot run, by case name, each with its reason
+ * (`tests/referee/socketFixture.ts`); every other case runs as written.
+ */
+export function describeAdapterContract(name: string, factory: (session?: AdapterSessionOptions) => Promise<AdapterFixture>, skips: AdapterContractSkips,
+  cannotCross: Readonly<Record<string, string>> = {}): void {
+  /** Call first in each case's setup, before any fixture is made. */
+  const skipUncrossable = (context: TestContext): void => { const reason = cannotCross[context.task.name]; if (reason) context.skip(reason) }
   describe(`${name} thread interface contract`, () => {
     let f: AdapterFixture
     let sessionId: string
@@ -94,6 +101,7 @@ export function describeAdapterContract(name: string, factory: (session?: Adapte
       return record.result?.decision === 'accept' ? true : record.result?.decision === 'decline' ? false : undefined
     }
     beforeEach(async context => {
+      skipUncrossable(context)
       skipUnsupportedFixture(context)
       f = await factory(); await f.host.connect()
       await f.host.execute({ type: 'create-project', commandId: randomUUID(), projectId: f.projectId, title: 'Project', path: f.root })
@@ -119,6 +127,7 @@ export function describeAdapterContract(name: string, factory: (session?: Adapte
       expect(capabilities.compact === true).toBe(PROVIDER_PROFILES[f.providerId].compacts)
     })
     it('keeps ordinary permissions when main supplies no Watcher profile', async context => {
+      if (!(await f.host.snapshot()).capabilities.permissions) { context.skip('This provider has no permission cards.'); return }
       if (!f.host.useLaunchProfiles) { context.skip(); return }
       f.host.useLaunchProfiles({ profileFor: async () => undefined })
       const before = await thread()
@@ -131,7 +140,7 @@ export function describeAdapterContract(name: string, factory: (session?: Adapte
       expect((await thread()).runtimeMode).toBe(before.runtimeMode)
       await expect.poll(async () => (await f.driver.requests()).some(record => permissionDecision(record) === true)).toBe(true)
     })
-    it('observes provider takeover and rejects a reply based on stale user input', async () => {
+    it('observes provider takeover and rejects a reply based on stale user input', withFixtureSkip(skips.takeoverWhileHeld), async () => {
       await send()
       await f.driver.typeInProvider(sessionId, 'Typed in the provider')
       await expect.poll(async () => (await thread()).messages.some(m => m.role === 'user' && m.text === 'Typed in the provider' && m.commandId === undefined)).toBe(true)
@@ -206,10 +215,17 @@ export function describeAdapterContract(name: string, factory: (session?: Adapte
           for (const [index, form] of forms.entries()) expect(form.upserted(sessionId, since[index]!)).toBe(true)
         }
         await step(() => send(), () => shown()?.status === 'running' && shown()!.messages.some(m => m.id === 'own-message'))
-        // A provider with no question route (DeepSeek Harness) shows its one kind of request, a permission, instead.
-        await step(() => skips.questions ? f.driver.raisePermission(sessionId, 'Run build?') : f.driver.raiseQuestion(sessionId, 'Which color?'), () => shown()?.requests.length === 1)
-        const request = shown()!.requests[0]!
-        await step(() => f.host.execute({ type: 'answer', commandId: randomUUID(), threadId: sessionId, requestId: request.id, answer: skips.questions ? '' : 'Blue', ...(skips.questions ? { approved: false } : {}) }), () => shown()?.requests.length === 0)
+        if ((await f.host.snapshot()).capabilities.questions || (await f.host.snapshot()).capabilities.permissions) {
+          // A provider with no question route (DeepSeek) shows its one kind of request, a permission, instead.
+          await step(() => skips.questions ? f.driver.raisePermission(sessionId, 'Run build?') : f.driver.raiseQuestion(sessionId, 'Which color?'), () => shown()?.requests.length === 1)
+          const request = shown()!.requests[0]!
+          await step(() => f.host.execute({ type: 'answer', commandId: randomUUID(), threadId: sessionId, requestId: request.id, answer: skips.questions ? '' : 'Blue', ...(skips.questions ? { approved: false } : {}) }), () => shown()?.requests.length === 0)
+          // The adapter wrote its answer before the request left the thread, but a fake takes scripted actions on a timer and
+          // reads its input separately, so it can end the turn below before it reads that answer and then judge it an answer
+          // to a request its turn's end had cancelled. The turn ends once the fake has the answer.
+          await expect.poll(async () => skips.questions ? (await f.driver.requests()).some(record => permissionDecision(record) === false)
+            : JSON.stringify(await f.driver.requests()).includes('Blue')).toBe(true)
+        }
         await step(() => f.driver.completeTurn(sessionId, 'Completed reply'), () => shown()?.status === 'idle'
           && (shown(forms[1])?.summary?.lastAssistant?.text ?? '').includes('Completed reply'))
         for (const form of forms) {
@@ -233,8 +249,10 @@ export function describeAdapterContract(name: string, factory: (session?: Adapte
         // More publications, so a thread read differently the second time shows it. The question shows before the next
         // driver action is written: a fake reads one action at a time from one file, and an action written while one of its
         // hosts is still taking the question can be removed with it, so the turn below would never end.
-        await (skips.questions ? f.driver.raisePermission(sessionId, 'Another thread asks') : f.driver.raiseQuestion(sessionId, 'Another thread asks'))
-        await expect.poll(() => shown(forms[0], sessionId)?.requests.length).toBe(1)
+        if ((await f.host.snapshot()).capabilities.questions || (await f.host.snapshot()).capabilities.permissions) {
+          await (skips.questions ? f.driver.raisePermission(sessionId, 'Another thread asks') : f.driver.raiseQuestion(sessionId, 'Another thread asks'))
+          await expect.poll(() => shown(forms[0], sessionId)?.requests.length).toBe(1)
+        }
         f.host.observeThreads?.([sessionId, fresh])
         await f.host.execute({ type: 'send', threadId: fresh, commandId: randomUUID(), messageId: 'fresh-message', text: 'Synthetic prompt' })
         await expect.poll(() => shown()?.messages.some(m => m.id === 'fresh-message') === true).toBe(true)
@@ -409,7 +427,7 @@ export function describeAdapterContract(name: string, factory: (session?: Adapte
       expect((await thread()).requests).toEqual([])
       await expect.poll(async () => JSON.stringify(await f.driver.requests())).toContain('Blue')
     })
-    it.each([true, false])('delivers an explicit permission decision (%s)', async approved => {
+    it.skipIf(Boolean(skips.permissions)).each([true, false])('delivers an explicit permission decision (%s)', async approved => {
       await send(); await f.driver.raisePermission(sessionId, 'Run build?')
       await expect.poll(async () => (await thread()).requests.length).toBe(1)
       const request = (await thread()).requests[0]!
@@ -418,7 +436,8 @@ export function describeAdapterContract(name: string, factory: (session?: Adapte
       await expect.poll(async () => (await f.driver.requests()).some(r => permissionDecision(r) === approved)).toBe(true)
       expect((await thread()).requests).toEqual([])
     })
-    it('never approves a skipped permission when interrupted and disconnected', async () => {
+    it('never approves a skipped permission when interrupted and disconnected', async context => {
+      if (!(await f.host.snapshot()).capabilities.permissions) { context.skip('This provider has no permission cards.'); return }
       await send(); await f.driver.raisePermission(sessionId, 'Skipped permission')
       await expect.poll(async () => (await thread()).requests.length).toBe(1)
       await f.host.execute({ type: 'interrupt', commandId: randomUUID(), threadId: sessionId })
@@ -452,6 +471,7 @@ export function describeAdapterContract(name: string, factory: (session?: Adapte
   // Lazy provider sessions. Sotto is not managing threads in the beta (ADR-0012), so the watched set is
   // mostly the thread on screen; everything else waits for an action.
   describe(`${name} lazy provider sessions`, () => {
+    beforeEach(skipUncrossable)
     let f: AdapterFixture
     let sessionId: string
     // Short enough to watch a sweep happen, and asserted on the stop itself rather than on elapsed time.
@@ -612,6 +632,7 @@ export function describeAdapterContract(name: string, factory: (session?: Adapte
   // refuses it falls back to starting the session again; a lost answer is left for the coordinator's saved
   // intent to reconcile. Runs where the fixture offers `liveSettings`.
   describe(`${name} settings on a live session`, () => {
+    beforeEach(skipUncrossable)
     let f: AdapterFixture
     let sessionId: string
     type Change = { reasoningEffort?: string; runtimeMode?: AgentRuntimeMode }
@@ -725,7 +746,7 @@ export function describeAdapterContract(name: string, factory: (session?: Adapte
       await f.host.execute({ type: 'create-thread', commandId: randomUUID(), threadId: sessionId, projectId: f.projectId, modelId: f.modelId, title: 'Settings thread' })
       f.host.observeThreads?.([sessionId])
     }
-    beforeEach(async context => { skipUnsupportedFixture(context); f = await factory() })
+    beforeEach(async context => { skipUncrossable(context); skipUnsupportedFixture(context); f = await factory() })
     afterEach(async () => { const previous = f; f = undefined!; await previous?.cleanup() })
     /** A permission setting this thread is not on: the provider's own mode where it names its own, otherwise one of Sotto's. */
     const change = async (): Promise<Partial<Settings> | undefined> => {
@@ -787,6 +808,7 @@ export function describeAdapterContract(name: string, factory: (session?: Adapte
   // the adapter reads the new version and moves each thread to the new client as it goes idle. Runs where the
   // adapter takes the news and the fixture can install a newer client.
   describe(`${name} client update`, () => {
+    beforeEach(skipUncrossable)
     let f: AdapterFixture
     let sessionId: string
     const thread = async () => (await f.host.snapshot()).threads.find(t => t.id === sessionId)!

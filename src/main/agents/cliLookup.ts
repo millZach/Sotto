@@ -1,8 +1,9 @@
 import { spawn } from 'node:child_process'
 import { constants } from 'node:fs'
-import { access, open, readdir, readFile, realpath, stat } from 'node:fs/promises'
+import { access, lstat, open, readdir, readFile, readlink, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { basename, delimiter, dirname, isAbsolute, join } from 'node:path'
+import { basename, delimiter, dirname, isAbsolute, join, parse, relative, resolve } from 'node:path'
+import { resetWindowsPath, windowsPath } from './windowsPath'
 
 /**
  * The CLI lookup: where Sotto looks for a provider's command-line client, the same way for Claude Code, Codex,
@@ -12,9 +13,11 @@ import { basename, delimiter, dirname, isAbsolute, join } from 'node:path'
  *
  * 1. the provider's own install folder, when it has one it prefers (Grok Build's `~/.grok/bin`);
  * 2. PATH;
- * 3. the login shell's PATH (`$SHELL -l -c`, once per process, bounded), not on Windows;
+ * 3. the PATH a new login would get: the login shell's (`$SHELL -l -c`, once per process, bounded), and on Windows the
+ *    account's and the machine's as the registry holds them now, so a client installed after Sotto started is found;
  * 4. `~/.local/bin`;
- * 5. the version managers: mise's `installs/<tool>/latest`, asdf, nvm, fnm, Volta and Homebrew (Linuxbrew too);
+ * 5. the version managers: mise's `installs/<tool>/latest`, asdf, nvm, fnm, Volta and Homebrew (Linuxbrew too), and on
+ *    Windows mise, fnm and nvm-windows;
  * 6. the npm global prefix;
  * 7. the provider's other install folders (Codex's `~/.codex/bin`, the Devin app).
  *
@@ -23,6 +26,10 @@ import { basename, delimiter, dirname, isAbsolute, join } from 'node:path'
  * real path is one of them is passed over, and the mise and asdf shim folders are not searched at all. Nor is a script
  * that runs its command through a manager (forge's `~/.local/bin/claude` runs `mise use -g` and then `mise x`): the
  * lookup goes on to the install that script would have run.
+ *
+ * On Windows a client whose npm package ships it as a program (Claude Code's `bin/claude.exe`) has only a `.cmd`
+ * launcher in npm's folder, which Sotto never starts, since Windows runs one only through a shell. The lookup reads
+ * that launcher and takes the program it names, when that is a real Windows program inside the client's own package.
  *
  * Nothing here logs: a path can name the user.
  */
@@ -33,8 +40,14 @@ export interface CliLookupOptions {
   readonly home?: string
   /** Decides the file name (`.exe` on Windows) and the POSIX-only places. The running platform by default. */
   readonly platform?: NodeJS.Platform
-  /** The login shell's PATH. By default the shell is asked once per process; a test answers for it. */
+  /** The login shell's PATH. By default the shell is asked once per process; a test answers for it. Not asked on Windows. */
   readonly loginShellPath?: () => Promise<string | undefined>
+  /**
+   * On Windows, the folders on the account's and the machine's PATH as the registry holds them now. By default they
+   * are read with `reg.exe` for a lookup over this process's own environment, and none for a lookup over an
+   * environment it is given, so a test never reads the computer's registry unless it answers for it.
+   */
+  readonly registryPath?: () => Promise<readonly string[]>
 }
 
 export interface CliSpec {
@@ -56,6 +69,12 @@ export interface CliSpec {
    * found in the same folder as it: OpenCode's other builds of one package.
    */
   readonly more?: (executable: string) => AsyncIterable<string>
+  /**
+   * The npm packages whose `bin` is this client's own Windows program, as Claude Code's `bin/claude.exe` is. npm, pnpm
+   * and Yarn put only a `.cmd` launcher for it in their folder; on Windows the lookup follows `<folder>\<name>.cmd` to
+   * the program it starts, and takes it only inside one of these packages (`launchedPrograms`).
+   */
+  readonly packages?: readonly string[]
 }
 
 /** Manager binaries a shim resolves to. Started by that path they run the manager, not the tool. */
@@ -71,11 +90,27 @@ const pathValue = (environment: NodeJS.ProcessEnv): string | undefined =>
   Object.entries(environment).find(([key]) => key.toLowerCase() === 'path')?.[1]
 const entries = (value: string | undefined): string[] =>
   (value ?? '').split(delimiter).map(entry => entry.trim().replace(/^"|"$/gu, '')).filter(entry => entry && isAbsolute(entry))
-const sameFolder = (windows: boolean) => (a: string, b: string): boolean => {
-  const clean = (value: string): string => value.replace(/[\\/]+$/u, '')
-  return windows ? clean(a).toLowerCase() === clean(b).toLowerCase() : clean(a) === clean(b)
+/**
+ * A folder as it is compared, without a trailing separator. Windows reads `/` as `\` and ignores case, and Git Bash and
+ * MSYS2 write PATH with forward slashes, so there both are made one.
+ */
+const folderKey = (windows: boolean) => (folder: string): string => {
+  const clean = folder.replace(/[\\/]+$/u, '')
+  return windows ? clean.replaceAll('/', '\\').toLowerCase() : clean
+}
+const sameFolder = (windows: boolean) => {
+  const key = folderKey(windows)
+  return (a: string, b: string): boolean => key(a) === key(b)
 }
 const absolute = (value: string | undefined): string | undefined => value && isAbsolute(value) ? value : undefined
+/**
+ * The absolute folder a variable names, by its name in any case. Windows matches variable names that way and so does
+ * process.env there, but an environment built as a plain object keeps the spelling it came with (`LocalAppData`).
+ */
+export function environmentFolder(environment: NodeJS.ProcessEnv, name: string): string | undefined {
+  const value = environment[name] ?? Object.entries(environment).find(([key]) => key.toLowerCase() === name.toLowerCase())?.[1]
+  return absolute(value)
+}
 
 async function list(directory: string): Promise<string[]> {
   try { return (await readdir(directory, { withFileTypes: true })).filter(entry => entry.isDirectory() || entry.isSymbolicLink()).map(entry => entry.name) }
@@ -118,7 +153,7 @@ export function miseDataFolder(environment: NodeJS.ProcessEnv, home: string, win
   const own = absolute(environment.MISE_DATA_DIR)
   if (own) return own
   if (!windows) return join(absolute(environment.XDG_DATA_HOME) ?? join(home, '.local', 'share'), 'mise')
-  const local = absolute(environment.LOCALAPPDATA)
+  const local = environmentFolder(environment, 'LOCALAPPDATA')
   return local ? join(local, 'mise') : undefined
 }
 
@@ -132,9 +167,13 @@ async function managerFolders(name: string, environment: NodeJS.ProcessEnv, home
     for (const tool of namedFirst(await list(join(miseData, 'installs')), name)) {
       const latest = join(miseData, 'installs', tool, 'latest')
       folders.push(join(latest, 'bin'), latest, join(latest, 'node_modules', '.bin'))
+      // A GitHub release unpacks into a folder of its own: forge's gh is `installs/gh/latest/gh_2.102.0_linux_amd64/bin/gh`,
+      // which a host whose gh is a `mise x` wrapper reached nowhere else, so it linked no pull request (#2430's fix
+      // found nothing there). Only the command's own tool is listed one level down, so a lookup reads one more folder.
+      if (tool === name) for (const unpacked of await list(latest)) if (unpacked !== 'bin' && unpacked !== 'node_modules') folders.push(join(latest, unpacked, 'bin'), join(latest, unpacked))
     }
   }
-  if (windows) return folders
+  if (windows) return [...folders, ...await windowsNodeFolders(environment)]
   const asdf = absolute(environment.ASDF_DATA_DIR) ?? join(home, '.asdf')
   for (const tool of namedFirst(await list(join(asdf, 'installs')), name)) {
     for (const version of newestFirst(await list(join(asdf, 'installs', tool)))) folders.push(join(asdf, 'installs', tool, version, 'bin'))
@@ -159,10 +198,34 @@ async function managerFolders(name: string, environment: NodeJS.ProcessEnv, home
   return folders
 }
 
+/**
+ * The Node folders Windows' version managers keep, in which npm installs a global package under that Node: the Node
+ * they unpack is Node's `.zip`, whose npm names no prefix of its own (the installer's says `%APPDATA%\npm`), so npm's
+ * prefix is the Node folder itself, its launchers there and its packages in `node_modules` beside them. A Sotto started
+ * from the Start menu has none of them on PATH: fnm's is a folder made for each shell. fnm's default alias, then its
+ * versions newest first (`%FNM_DIR%`, else `%APPDATA%\fnm`); then nvm-windows' link to its current Node
+ * (`%NVM_SYMLINK%`) and its versions newest first (`%NVM_HOME%`).
+ */
+async function windowsNodeFolders(environment: NodeJS.ProcessEnv): Promise<string[]> {
+  const variable = (name: string): string | undefined => environmentFolder(environment, name)
+  const folders: string[] = []
+  const appData = variable('APPDATA')
+  const fnm = variable('FNM_DIR') ?? (appData ? join(appData, 'fnm') : undefined)
+  if (fnm) {
+    folders.push(join(fnm, 'aliases', 'default'))
+    for (const version of newestFirst(await list(join(fnm, 'node-versions')))) folders.push(join(fnm, 'node-versions', version, 'installation'))
+  }
+  const nvmLink = variable('NVM_SYMLINK'), nvmHome = variable('NVM_HOME')
+  if (nvmLink) folders.push(nvmLink)
+  if (nvmHome) for (const version of newestFirst((await list(nvmHome)).filter(entry => /^v\d/u.test(entry)))) folders.push(join(nvmHome, version))
+  return folders
+}
+
 async function npmFolders(environment: NodeJS.ProcessEnv, home: string, windows: boolean): Promise<string[]> {
   const prefixes = await npmPrefixes(environment, home)
   // npm puts a global command in the prefix itself on Windows and in its `bin` elsewhere.
-  if (windows) return [...prefixes, ...(absolute(environment.APPDATA) ? [join(environment.APPDATA!, 'npm')] : [])]
+  const appData = windows ? environmentFolder(environment, 'APPDATA') : undefined
+  if (windows) return [...prefixes, ...(appData ? [join(appData, 'npm')] : [])]
   return [...prefixes.map(prefix => join(prefix, 'bin')), join(home, '.npm-global', 'bin'), join(home, '.local', 'share', 'npm', 'bin')]
 }
 
@@ -247,6 +310,119 @@ export function isDispatcher(real: string): boolean {
   return DISPATCHERS.has(basename(real).replace(/\.exe$/iu, '').toLowerCase())
 }
 
+/** How much of a `.cmd` launcher is read for the program it starts. npm's is under 400 bytes, pnpm's about 1 KiB. */
+const LAUNCHER_READ_BYTES = 8 * 1024
+/** A launcher's path relative to its own folder: npm writes `%dp0%\…`, pnpm and Yarn `%~dp0\…`. */
+const FROM_LAUNCHER = /^%~?dp0%?[\\/]*(.*)$/iu
+/** A network path, `\\server\share` or `\\?\UNC\…`: opening anything there can sign in to the server. */
+const NETWORK = /^[\\/]{2}/u
+/** The folder a package manager keeps its packages' own launchers in. */
+const BIN_FOLDER = /[\\/]node_modules[\\/]\.bin$/iu
+/** How many links one path may lead through before the lookup gives up on it. */
+const MAX_LINKS = 16
+
+/** Whether a path lies below a folder, by its words alone: `..` that climbs out of the folder does not. */
+function below(folder: string, path: string): boolean {
+  const rest = relative(folder, path)
+  return rest !== '' && !isAbsolute(rest) && rest.split(/[\\/]+/u)[0] !== '..'
+}
+/**
+ * The real path of a path below `folder`, found by reading each link on the way with `lstat` and `readlink` rather
+ * than following it, or undefined when one leads to a network path, a part is missing or the links go on too long.
+ * Nothing a link leads to is opened before its target is known to be on this computer.
+ */
+async function realPathBelow(folder: string, path: string, links = { left: MAX_LINKS }): Promise<string | undefined> {
+  let current = folder
+  for (const part of relative(folder, path).split(/[\\/]+/u).filter(Boolean)) {
+    const next = join(current, part)
+    const info = await lstat(next).catch(() => undefined)
+    if (!info) return undefined
+    if (!info.isSymbolicLink()) { current = next; continue }
+    if (--links.left < 0) return undefined
+    const target = await readlink(next).catch(() => undefined)
+    if (target === undefined || NETWORK.test(target)) return undefined
+    const resolved = resolve(dirname(next), target)
+    // The target's own folders may be links too, so it is read the same way from its root.
+    const real = await realPathBelow(parse(resolved).root, resolved, links)
+    if (!real) return undefined
+    current = real
+  }
+  return current
+}
+
+/** Whether a path lies inside one of these npm packages, in a `node_modules` folder, with the file somewhere below it. */
+function insidePackage(path: string, packages: readonly string[]): boolean {
+  const parts = path.split(/[\\/]+/u).map(part => part.toLowerCase())
+  return packages.some(name => {
+    const wanted = name.toLowerCase().split('/')
+    return parts.some((part, index) => part === 'node_modules' && index + wanted.length + 1 < parts.length
+      && wanted.every((piece, offset) => parts[index + 1 + offset] === piece))
+  })
+}
+
+/**
+ * The programs a Windows `.cmd` launcher in this folder starts for the client, read and never run. npm writes
+ * `"%dp0%\node_modules\@anthropic-ai\claude-code\bin\claude.exe"   %*` and pnpm `"%~dp0\global\5\node_modules\…"`, each
+ * relative to the launcher's own folder. Yarn 1's starts the launcher of the same name in its global
+ * `node_modules\.bin` (`"%~dp0\..\Data\global\node_modules\.bin\claude.cmd"`), which names the program, so one such
+ * step into a `node_modules\.bin` is followed and read the same way.
+ *
+ * Each path stays where its manager lays its packages out: a program below the launcher's own folder, or for a
+ * launcher in a `node_modules\.bin` below that `node_modules`; Yarn's step below the folder that holds the launcher's
+ * folder, Yarn's own, and never a drive's root. A program is taken only when it is named for the client, lies inside
+ * one of the client's packages both by the path the launcher gives and by its real path, and is a Windows program: an
+ * install whose scripts did not run leaves Claude Code's text placeholder where its program goes, and another app's
+ * launcher of the same name (an editor's `antigravity.cmd`) names no package of the client's. The launcher and the
+ * program are opened only once their real paths are known to be on this computer.
+ */
+async function launchedPrograms(given: string, file: string, packages: readonly string[], steps = 1): Promise<string[]> {
+  if (!packages.length || NETWORK.test(given)) return []
+  // PATH may name the folder with a trailing separator, `…\node_modules\.bin\`; a drive's root keeps its own.
+  const folder = given.replace(/(?<=[^\\/:])[\\/]+$/u, '')
+  const name = `${file.replace(/\.exe$/iu, '')}.cmd`
+  const launcher = await realPathBelow(folder, join(folder, name))
+  if (!launcher || NETWORK.test(launcher)) return []
+  let text: string
+  try {
+    const info = await stat(launcher)
+    if (!info.isFile() || info.size > LAUNCHER_READ_BYTES) return []
+    text = await readFile(launcher, 'utf8')
+  } catch { return [] }
+  const own = BIN_FOLDER.test(folder) ? dirname(folder) : folder
+  const programs: string[] = []
+  for (const [, quoted] of text.matchAll(/"([^"\r\n]+)"/gu)) {
+    const named = FROM_LAUNCHER.exec(quoted!)?.[1]
+    if (!named || named.includes('%')) continue
+    const program = join(folder, ...named.split(/[\\/]+/u))
+    if (steps > 0 && basename(program).toLowerCase() === name.toLowerCase() && BIN_FOLDER.test(dirname(program))) {
+      const manager = dirname(folder)
+      if (manager === dirname(manager) || !below(manager, program)) continue
+      const next = await realPathBelow(manager, program)
+      if (!next || NETWORK.test(next) || !BIN_FOLDER.test(dirname(next))) continue
+      // Read on from the path the launcher names, not the real one, so a global folder Yarn reaches through a link is
+      // still named as Yarn's and the update check leaves it to Yarn; its real path was checked above.
+      for (const found of await launchedPrograms(dirname(program), file, packages, steps - 1)) if (!programs.includes(found)) programs.push(found)
+      continue
+    }
+    if (basename(program).toLowerCase() !== file.toLowerCase() || programs.includes(program) || !below(own, program) || !insidePackage(program, packages)) continue
+    const real = await realPathBelow(own, program)
+    if (real && !NETWORK.test(real) && insidePackage(real, packages) && await windowsProgram(real)) programs.push(program)
+  }
+  return programs
+}
+/** A regular file that starts as a Windows program does (`MZ`), not a script or a placeholder given an `.exe` name. */
+async function windowsProgram(file: string): Promise<boolean> {
+  try {
+    if (!(await stat(file)).isFile()) return false
+    const handle = await open(file, 'r')
+    try {
+      const head = Buffer.alloc(2)
+      const { bytesRead } = await handle.read(head, 0, 2, 0)
+      return bytesRead === 2 && head.toString('latin1') === 'MZ'
+    } finally { await handle.close() }
+  } catch { return false }
+}
+
 /**
  * Where a found client came from, for the PATH its process gets: the folders the lookup found outside the
  * inherited PATH, which go ahead of it, and the login shell's folders the inherited PATH lacks, which follow it.
@@ -271,17 +447,22 @@ export async function* findClis(spec: CliSpec, options: CliLookupOptions = {}): 
   const windows = platform === 'win32'
   const home = options.home ?? homedir()
   const file = windows ? `${spec.name}.exe` : spec.name
-  const same = sameFolder(windows)
+  const same = sameFolder(windows), keyOf = folderKey(windows)
   const inherited = entries(pathValue(environment))
   const miseData = miseDataFolder(environment, home, windows)
   const shimFolders = [...(miseData ? [join(miseData, 'shims')] : []), join(absolute(environment.ASDF_DATA_DIR) ?? join(home, '.asdf'), 'shims')]
-  const login = (): Promise<string | undefined> => windows ? Promise.resolve(undefined) : (options.loginShellPath ?? (() => loginShellPath(environment)))()
+  const shared: LookupContext = {
+    environment, platform, home,
+    loginShellPath: options.loginShellPath ?? (() => loginShellPath(environment)),
+    // The registry is this computer's, so it stands for this process's own environment and no other.
+    registryPath: options.registryPath ?? (environment === process.env ? windowsPath : async () => []),
+  }
   const accept = spec.accept ?? ((candidate: string) => executableFile(candidate, platform))
   const tried = new Set<string>()
   const stages: (() => Promise<readonly string[]>)[] = [
     async () => spec.first ?? [],
     async () => inherited,
-    async () => entries(await login()),
+    async () => newLoginPath(shared),
     async () => [join(home, '.local', 'bin')],
     async () => managerFolders(spec.name, environment, home, windows),
     async () => npmFolders(environment, home, windows),
@@ -289,17 +470,19 @@ export async function* findClis(spec: CliSpec, options: CliLookupOptions = {}): 
   ]
   for (const stage of stages) {
     for (const folder of await stage()) {
-      const key = windows ? folder.toLowerCase() : folder
+      const key = keyOf(folder)
       if (tried.has(key) || shimFolders.some(shims => same(shims, folder))) continue
       tried.add(key)
-      for (const candidate of [join(folder, file), ...(spec.within?.(folder, file) ?? [])]) {
+      const launched = windows && spec.packages ? await launchedPrograms(folder, file, spec.packages) : []
+      for (const candidate of [join(folder, file), ...(spec.within?.(folder, file) ?? []), ...launched]) {
         const executable = await accept(candidate)
         if (!executable) continue
-        // The folder it was found in, which for a followed link is not the client's own folder.
-        await rememberClientPath(executable, folder, spec.name, { environment, platform, home, loginShellPath: login }, inherited)
+        // The path it was found at and the folder it was found in, which for a followed link or launcher is not the
+        // client's own folder.
+        await rememberClientPath(executable, candidate, folder, spec.name, shared, inherited)
         yield executable
         for await (const next of spec.more?.(executable) ?? []) {
-          await rememberClientPath(next, folder, spec.name, { environment, platform, home, loginShellPath: login }, inherited)
+          await rememberClientPath(next, next, folder, spec.name, shared, inherited)
           yield next
         }
       }
@@ -307,22 +490,32 @@ export async function* findClis(spec: CliSpec, options: CliLookupOptions = {}): 
   }
 }
 
+/** What one lookup reads besides its folders, handed on to the Node lookup a found client's PATH needs. */
+type LookupContext = Required<Pick<CliLookupOptions, 'environment' | 'platform' | 'home' | 'loginShellPath' | 'registryPath'>>
+/** Stage 3: the folders a new login would have on PATH, the login shell's or, on Windows, the registry's. */
+async function newLoginPath(context: LookupContext): Promise<readonly string[]> {
+  return context.platform === 'win32' ? context.registryPath() : entries(await context.loginShellPath())
+}
+
 /**
  * A client found outside the inherited PATH can still need what its manager puts on PATH: an npm-installed
- * client runs `#!/usr/bin/env node`. Its own folder and Node's go ahead of the inherited PATH, and the login
- * shell's other folders after it. A client found on the inherited PATH is left with that PATH as it is.
+ * client runs `#!/usr/bin/env node`. Its own folder and Node's go ahead of the inherited PATH, and the other folders
+ * a new login would have (the login shell's, or on Windows the registry's) after it. A client found on the inherited
+ * PATH is left with that PATH as it is. Its own folder is the one it was found at: a client whose check hands back the
+ * file a link leads to, as Cursor's does, gets the link's folder, never the program folder behind it, where Cursor's own
+ * `node` and `rg` would go ahead of the user's.
  */
-async function rememberClientPath(executable: string, foundIn: string, name: string, options: Required<Pick<CliLookupOptions, 'environment' | 'platform' | 'home' | 'loginShellPath'>>, inherited: readonly string[]): Promise<void> {
-  const same = sameFolder(options.platform === 'win32')
+async function rememberClientPath(executable: string, foundAt: string, foundIn: string, name: string, context: LookupContext, inherited: readonly string[]): Promise<void> {
+  const same = sameFolder(context.platform === 'win32')
   const onPath = (folder: string): boolean => inherited.some(entry => same(entry, folder))
-  const folder = dirname(executable)
+  const folder = dirname(foundAt)
   if (onPath(foundIn)) { clientPaths.delete(executable); return }
   const ahead = [folder]
   if (name !== 'node') {
-    const node = await findCli({ name: 'node' }, options)
+    const node = await findCli({ name: 'node' }, context)
     if (node && !onPath(dirname(node)) && !same(dirname(node), folder)) ahead.push(dirname(node))
   }
-  const after = entries(await options.loginShellPath()).filter(entry => !onPath(entry) && !ahead.some(value => same(value, entry)))
+  const after = (await newLoginPath(context)).filter(entry => !onPath(entry) && !ahead.some(value => same(value, entry)))
   clientPaths.set(executable, { ahead, after: [...new Set(after)] })
 }
 
@@ -344,4 +537,5 @@ export function withCliPath(environment: NodeJS.ProcessEnv, executable: string):
 export function resetCliLookup(): void {
   clientPaths.clear()
   loginPaths.clear()
+  resetWindowsPath()
 }

@@ -1,21 +1,31 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { owletFolderLabel } from '../../../shared/owlets'
 import { Trans, useLingui } from '@lingui/react/macro'
 import { useMark } from '../components/marks'
-import { Archive, ArchiveRestore, Columns2, CornerDownRight, Pencil, Plug, Shrink, Sparkles, X } from 'lucide-react'
-import { capabilitiesForThread, isThreadBusy, providerWritesShortText, type AgentState } from '../../../shared/agents'
-import { isThreadArchived, isThreadClosed, threadOrnamentAllowed } from '../../../shared/threadActivity'
+import { Archive, ArchiveRestore, ArrowRightLeft, Columns2, CornerDownRight, FolderGit2, GitFork, Pencil, Plug, Shrink, X } from 'lucide-react'
+import { capabilitiesForThread, isThreadBusy, type AgentState } from '../../../shared/agents'
+import { isThreadArchived, isThreadClosed, isThreadTurnRunning, threadOrnamentAllowed } from '../../../shared/threadActivity'
 import { continueThreadRefusal } from '../../../shared/continueThread'
 import { ThreadNameField } from './ThreadName'
 import type { AgentConnection } from './AgentContext'
+import { useMailGrantMenu } from './mailGrantMenu'
 import { PaneMenu, type PaneMenuItem } from './PaneMenu'
-import { GitActionButton } from './GitActionButton'
+import { PaneCouncilToggle, PaneTerminalOnHost, PaneTerminalToggle } from '../tools/PaneTerminalToggle'
+import { ToolsToggle } from '../tools/ToolsToggle'
+import { useToolsPanelStore } from '../tools/toolsPanelStore'
+import type { PaneChrome, PaneClose } from './ThreadPanes'
+import { GitActionButton, type GitActionHandle } from './GitActionButton'
+import { quickAction } from './gitActionButton.logic'
+import { claimedThreadChord, threadChordLabel } from './threadShortcuts'
+import { useOptionalApp } from '../state/AppContext'
 import { ProviderMark } from './ProviderMark'
+import { useWhereFit } from './headerWhereFit'
 import { AgentRequestCard } from './requests/AgentRequestCard'
 import { messageLinks } from './requests/messageLinks'
 import { CloudIphoneRequest } from './requests/CloudIphoneRequest'
 import { PrototypeReady } from './requests/PrototypeReady'
 import { RequestDraftRecovery } from './requests/RequestDraftRecovery'
-import { requestAnswerOwnerKey, requestAnswerStore } from './requests/requestAnswers'
+import { docksAtComposer, requestAnswerOwnerKey, requestAnswerStore } from './requests/requestAnswers'
 import { threadRequestBlocked, threadRequestCheck, threadRequestOwner, threadRequestSubmit } from './requests/threadRequests'
 
 export { checkedOnConnectedHost } from './requests/threadRequests'
@@ -28,24 +38,40 @@ import { usePendingSettings } from './pendingSettings'
 import { hasDraftContent, submissionStatus, useSubmissions, type ThreadDraftStore } from './threadDraftStore'
 import { ThreadBranchNotice, useSettleThread } from './ThreadWorkingCopy'
 import { useDeleteThread } from './DeleteThread'
-import type { ThreadRow } from './threadFacts'
+import { describeThread, type ThreadRow } from './threadFacts'
 import { ThreadTranscript } from './ThreadTranscript'
+import { ReplyAttachContext, useReplyAttachSlot } from './replyAttach'
 import { ThreadWebLinks } from '../tools/webLinks'
 import { RunCommands } from '../tools/runCommand'
+import { threadMachineName } from '../tools/TerminalSurface'
 import { ThreadBabysitting, ThreadMonitor, ThreadHeld, ThreadWaitingCommand, ThreadWorking, useHeldAction } from './ThreadMonitor'
 import { ornamentPose } from './threadActivityView'
+import { LardoTurns } from './Lardo'
+import { useCreature } from '../state/creature'
 import { compactionBusy, compactionOffered, ThreadCompaction } from './ThreadCompaction'
 import { useWatchedThread } from '../watcher/watcherRoom'
 import { WatchedBadge } from '../watcher/WatcherOwl'
 import { WatchHeaderToggle, WatchToast } from '../watcher/WatchControls'
 import { prefersReducedMotion } from '../state/reducedMotion'
 import { DelegatedBy, DelegationComposerNote } from './DelegatedWork'
+import { PeerCoordinationHeaderBadge } from './PeerCoordination'
+import { SwarmHeaderBadge } from '../tools/SwarmHeaderBadge'
+import { useDelegationsEnabled } from './delegations'
+import { openDelegatedThread } from '../tools/delegatedRoster'
+import { delegatedThreadsBelow } from '../../../shared/delegation'
 import { ContinueComposerNote, ContinueNow } from './ContinueThread'
 import { continueChoiceFor, continueModels, continueStore, providerDefaults, useContinueEnabled } from './continuations'
 import { useOwlFeature } from '../state/owlFeature'
 import { composerSlim, slimMoving, useSlimMotion } from './slimComposer'
+import { isPutAway, moveSheetStore, useMoveMachines, useMovesOffered } from '../watcher/MoveThreads'
+import { useHeaderFocusName } from './RailFocusName'
 
 type Command = AgentConnection['command']
+
+/** A press inside the title that belongs to a control there, not to the pane's handle. */
+const INSIDE_CONTROL = 'button, input, textarea, select, a, [contenteditable], [role="menu"]'
+/** A pane outside the Threads workspace's pane area: no layout rows, no close of its own, no handle. */
+const NO_CHROME: PaneChrome = { layout: [] }
 
 /** How long a send may take to empty the greeting and still carry the composer down with it. */
 const LIFT_WINDOW_MS = 2_000
@@ -105,8 +131,8 @@ function shownHeight(compose: HTMLElement): number {
 }
 
 /**
- * The composer floats over the transcript's foot: the pane learns its height, so the transcript scrolls under it and
- * keeps room to bring its last line clear of the card. While the composer is slim (ADR-0125) it keeps that room, so the
+ * The composer floats over the transcript's foot: the pane learns its height, so the transcript keeps a steady scroll
+ * box, scrolls on under the card and keeps room to bring its last line clear of it. While the composer is slim (ADR-0125) it keeps that room, so the
  * transcript neither moves nor changes size; the pane learns how much of it shows, for the Jump button, and keeps the
  * card's full height, which Watcher's night scene lays out by. While the card moves between the two the composer keeps
  * that room too (slimComposer.ts), and nothing is read until the card has settled.
@@ -117,20 +143,33 @@ function useComposerFloat(compose: React.RefObject<HTMLDivElement | null>, slim:
     const element = compose.current
     const pane = element?.parentElement
     if (!element || !pane || typeof ResizeObserver === 'undefined') return
+    // Only a value that changed is written, since writing the same one still marks the page's layout as needing to be redone;
+    // the answer says whether it was.
+    const write = (name: string, value: string): boolean => {
+      if (pane.style.getPropertyValue(name) === value) return false
+      pane.style.setProperty(name, value)
+      return true
+    }
     measure.current = () => {
       const card = element.querySelector<HTMLElement>(':scope > .thread-prompt')
       if (card != null && slimMoving(card)) return
       // The composer's height to the fraction of a pixel, as it is laid out. The transcript fills what the composer's room
       // leaves, so a room rounded up past the composer, as whole pixels at 150% display scaling can be, runs the transcript
       // past the pane's foot and gives the pane a scroll bar of its own.
-      pane.style.setProperty('--thread-compose-measured', `${element.getBoundingClientRect().height}px`)
-      pane.style.setProperty('--thread-compose-shown', `${shownHeight(element)}px`)
-      if (card != null && !element.hasAttribute('data-slim')) {
-        // The full card's height and how far its foot stands above the composer's, to the fraction of a pixel, so
-        // Watcher's night scene keeps the card's place exactly while it is slim, whatever the row under it does.
-        const box = card.getBoundingClientRect()
-        pane.style.setProperty('--thread-prompt-full', `${box.height}px`)
-        pane.style.setProperty('--thread-prompt-foot', `${element.getBoundingClientRect().bottom - box.bottom}px`)
+      const laid = element.getBoundingClientRect()
+      // The room the composer floats in follows that height, and can change the composer's own layout, as a tall draft beside
+      // a tall Terminal drawer does; so what follows is read from the layout after it, once, and from this one when the
+      // height stood. Reading after each write, as this did before, laid the whole page out three times in a switch's
+      // commit (#2733).
+      const composer = write('--thread-compose-measured', `${laid.height}px`) ? element.getBoundingClientRect() : laid
+      const shown = shownHeight(element)
+      // The full card's height and how far its foot stands above the composer's, to the fraction of a pixel, so
+      // Watcher's night scene keeps the card's place exactly while it is slim, whatever the row under it does.
+      const box = card != null && !element.hasAttribute('data-slim') ? card.getBoundingClientRect() : null
+      write('--thread-compose-shown', `${shown}px`)
+      if (box !== null) {
+        write('--thread-prompt-full', `${box.height}px`)
+        write('--thread-prompt-foot', `${composer.bottom - box.bottom}px`)
       }
     }
     const observer = new ResizeObserver(() => measure.current())
@@ -142,33 +181,66 @@ function useComposerFloat(compose: React.RefObject<HTMLDivElement | null>, slim:
       for (const name of ['--thread-compose-measured', '--thread-compose-shown', '--thread-prompt-full', '--thread-prompt-foot']) pane.style.removeProperty(name)
     }
   }, [compose])
-  // Slim or full, the composer's own box keeps its height; what shows of it changes.
-  useLayoutEffect(() => { measure.current() }, [slim])
+  // Slim or full, the composer's own box keeps its height; what shows of it changes, so a change of it is measured here. A
+  // pane just drawn, as for a switch to another thread, is measured by the observer's first report, after the frame's own
+  // layout and before it paints, rather than here mid-commit.
+  const measuredSlim = useRef(slim)
+  useLayoutEffect(() => {
+    if (measuredSlim.current === slim) return
+    measuredSlim.current = slim
+    measure.current()
+  }, [slim])
   return useCallback(() => measure.current(), [])
 }
 
 /**
  * The thread's pending requests, each answered by its own ID through the one store every surface sends by
  * (ADR-0135). A plain question points at the composer; everything the provider structured is answered in place.
+ * Questions and confirmations dock above the composer; every other permission stands in the transcript (issue #2149).
+ * The requests of the delegated threads below it that wait follow, each under a line naming its thread (ADR-0081,
+ * November 2, 2026 amendment). Each is that thread's own card: it answers that thread's request, shares its answer with
+ * that thread's pane, and a question with no choices is written in that thread.
  */
-function ThreadRequests({ row, state, command, onAnswer, kind }: {
-  readonly row: ThreadRow; readonly state: AgentState; readonly command: Command; readonly onAnswer: () => void; readonly kind: 'question' | 'permission'
+function ThreadRequests({ row, below, state, command, onAnswer, place }: {
+  readonly row: ThreadRow; readonly below: readonly ThreadRow[]; readonly state: AgentState; readonly command: Command; readonly onAnswer: () => void; readonly place: 'composer' | 'transcript'
 }): ReactNode {
+  const { t } = useLingui()
+  const app = useOptionalApp()
+  const toolsStore = useToolsPanelStore()
   // What this window answered is kept for Watcher's lines alone, so only where Watcher is on (ADR-0072).
   const watcherOn = useWatcherEnabled()
   const thread = row.thread
-  const requests = thread.requests.filter(request => request.kind === kind)
-  const shown = !isThreadClosed(thread) && requests.length > 0
-  useMark('questions', kind === 'question' && shown)
+  const asks = [...(isThreadClosed(thread) ? [] : [row]), ...below]
+    .flatMap(owner => owner.thread.requests.filter(request => docksAtComposer(request) === (place === 'composer')).map(request => ({ owner, request })))
+  const shown = asks.length > 0
+  useMark('questions', place === 'composer' && shown)
   if (!shown) return null
-  const blocked = threadRequestBlocked(row, state)
-  return <div className={kind === 'question' ? 'thread-questions' : undefined}>{requests.map(request => {
-    return <AgentRequestCard placement={kind === 'question' ? 'composer' : undefined} key={request.id} ownerId={thread.id} ownerTitle={thread.title} request={request} blocked={blocked}
-      messageLinks={kind === 'question' ? messageLinks(thread.messages) : []}
-      draftOwner={threadRequestOwner(row, state)}
-      onWriteAnswer={onAnswer}
-      onSubmit={threadRequestSubmit(command, thread, request, watcherOn)}
-      onCheck={() => threadRequestCheck(command, thread.id)} />
+  return <div className={place === 'composer' ? 'thread-questions' : undefined}>{asks.map(({ owner, request }) => {
+    const asking = owner.thread
+    const own = owner === row
+    const kind = request.kind
+    const open = (): void => openDelegatedThread(command, asking.id, asking.delegatedBy ?? thread.id, toolsStore,
+      { fromOwlet: thread.owlet !== undefined, openThreads: () => app?.actions.navigate('threads') })
+    const card = <AgentRequestCard placement={place === 'composer' ? 'composer' : undefined} key={request.id} ownerId={asking.id} ownerTitle={asking.title} request={request} providerId={owner.providerId}
+      blocked={threadRequestBlocked(owner, state)}
+      messageLinks={kind === 'question' ? messageLinks(asking.messages) : []}
+      draftOwner={threadRequestOwner(owner, state)}
+      onWriteAnswer={own ? onAnswer : open}
+      {...kind === 'question' ? { imagesSupported: owner.model?.supportsImages === true } : {}}
+      onSubmit={threadRequestSubmit(command, asking, request, watcherOn)}
+      onCheck={() => threadRequestCheck(command, asking.id)} />
+    if (own) return card
+    // Named for its thread, as Watcher names the cards in its conversation, since several threads' cards may stand here.
+    const title = asking.title, threadTitle = title
+    return <section key={`${asking.id}\0${request.id}`} className="delegated-ask" data-kind={request.kind}
+      aria-label={request.kind === 'permission' ? t`Permission request from ${title}` : t`Question from ${title}`}>
+      <p className="delegated-ask__from">
+        <GitFork size={13} aria-hidden="true" />
+        <button type="button" className="delegation-link tt-focusable" aria-label={t`Open ${threadTitle}`} title={threadTitle} onClick={open}>{threadTitle}</button>
+        <span className="delegated-ask__provider"><ProviderMark provider={owner.providerId} name={owner.provider} size={12} />{owner.provider}</span>
+      </p>
+      {card}
+    </section>
   })}</div>
 }
 
@@ -184,11 +256,20 @@ export interface ThreadPaneProps {
   readonly promptId: string
   /** The latest command error, passed only to the focused pane. */
   readonly error: string | null
-  /** Present in a split: closes this view only. */
+  /** Present beside Watcher: closes this view only. In the Threads workspace, a split's close comes with `chrome`. */
   readonly onClose?: (() => void) | undefined
+  /**
+   * What the Threads workspace's pane area hands the header (ADR-0163): Zoom pane, the arrangement and Move pane for the
+   * ··· menu, the close in a split, and the title as the handle that moves the pane. Absent beside Watcher.
+   */
+  readonly chrome?: PaneChrome | undefined
+  /** The header carries the Tools symbol, and a thread on a paired host says where its terminal is: the Threads workspace. */
+  readonly tools?: boolean | undefined
+  /** The pane has its own Terminal drawer, and its header the symbol that shows and hides it. */
+  readonly terminal?: boolean | undefined
   /** The working-copy control, placed after the project title in the header. */
   readonly workingCopy?: ReactNode
-  /** Placed at the end of the header actions. */
+  /** Placed after Watch, before the ··· menu: beside Watcher, Open in Threads. */
   readonly actions?: ReactNode
   /** Placed directly above the composer. */
   readonly notice?: ReactNode
@@ -211,8 +292,9 @@ export interface ThreadPaneProps {
  * One thread's view: header and controls, its own transcript position and its own composer.
  * Everything here acts on `row.thread.id`; a split workspace mounts one per open thread.
  */
-export function ThreadPane({ row, state, command, store, focused, promptId, error, onClose, onOpenBeside, workingCopy, actions, notice, drawer, now, watcherHeader, watcherEmpty }: ThreadPaneProps): ReactNode {
+export function ThreadPane({ row, state, command, store, focused, promptId, error, onClose, chrome, tools = false, terminal = false, onOpenBeside, workingCopy, actions, notice, drawer, now, watcherHeader, watcherEmpty }: ThreadPaneProps): ReactNode {
   const { t } = useLingui()
+  const app = useOptionalApp()
   const [followSignal, setFollowSignal] = useState(0)
   const [renaming, setRenaming] = useState(false)
   const renameReturn = useRef<HTMLElement | null>(null)
@@ -226,6 +308,9 @@ export function ThreadPane({ row, state, command, store, focused, promptId, erro
   const [gitExplained, setGitExplained] = useState<string | null>(null)
   /** Where the Git action draws its notice: above the composer, in the pane's own flow. */
   const [gitNoticeSlot, setGitNoticeSlot] = useState<HTMLElement | null>(null)
+  const [branchSlot, setBranchSlot] = useState<HTMLSpanElement | null>(null)
+  // The project leaves the header before the branch's name is cut (ADR-0182).
+  const whereFit = useWhereFit()
   /** Where a new thread's greeting stands, directly above the composer. */
   const [greetingSlot, setGreetingSlot] = useState<HTMLElement | null>(null)
   const compose = useRef<HTMLDivElement>(null)
@@ -242,9 +327,35 @@ export function ThreadPane({ row, state, command, store, focused, promptId, erro
   const watcherOn = useWatcherEnabled()
   const slimOn = useOwlFeature('composer-shrink') && (watcherOn || !ownPane)
   const [readingBack, setReadingBack] = useState(false)
-  const [composeFocused, setComposeFocused] = useState(false)
-  const slim = composerSlim({ enabled: slimOn, readingBack, focused: composeFocused, draft: paneHasDraft,
-    questionWaits: !isThreadClosed(thread) && thread.requests.some(request => request.kind === 'question') })
+  const [composeHeld, setComposeHeld] = useState(false)
+  useLayoutEffect(() => {
+    setRenaming(false)
+    restoreRenameFocus.current = false
+    setReadingBack(false)
+    setComposeHeld(false)
+    setToolbarExplained(null)
+    setGitExplained(null)
+  }, [thread.id])
+  // Every scroll the reader makes away from the end slims an empty composer, even one that came back full with the caret
+  // resting in its prompt, as it is after a send, on opening a thread or after a click on the slim card. Only an open
+  // picker or menu keeps it full. Focus left on one of its other controls, such as a picker's trigger once the picker
+  // closed, moves to the prompt, since the slim line hides that control.
+  const readBack = useCallback((reading: boolean): void => {
+    setReadingBack(reading)
+    const element = compose.current
+    if (!reading || element === null || element.querySelector('[aria-expanded="true"]') !== null) return
+    const prompt = document.getElementById(promptId), active = document.activeElement
+    if (prompt !== null && active !== prompt && active !== null && element.contains(active)) prompt.focus({ preventScroll: true })
+    setComposeHeld(false)
+  }, [promptId])
+  // The open delegated threads below this one that wait on the user: their cards stand here too (ADR-0081, November 2,
+  // 2026 amendment). One pass over the threads, and the walk down the links only when one waits.
+  const delegation = useDelegationsEnabled()
+  const waiting = delegation && !ownPane ? state.host.threads.filter(item => item.delegatedBy !== undefined && item.requests.length > 0 && !isThreadClosed(item)) : []
+  const belowIds = waiting.length > 0 ? new Set(delegatedThreadsBelow(state.host.threads, thread.id)) : undefined
+  const below = belowIds === undefined ? [] : waiting.filter(item => belowIds.has(item.id)).map(item => describeThread(state, item, now ?? Date.now()))
+  const slim = composerSlim({ enabled: slimOn, readingBack, held: composeHeld, draft: paneHasDraft,
+    questionWaits: [...(isThreadClosed(thread) ? [] : [thread]), ...below.map(item => item.thread)].some(item => item.requests.some(docksAtComposer)) })
   // The pane wears the slim composer as a mark, for the Jump button above it.
   useMark('slim', slim)
   // The pane measures the composer's new shape before the card starts moving to it.
@@ -268,12 +379,15 @@ export function ThreadPane({ row, state, command, store, focused, promptId, erro
   const babysitShown = !useRestartStopped()
   const pose = ornamentPose({ monitoring: liveMonitors.length > 0, agents: liveWork.length > liveCommands.length, held: held !== undefined,
     commands: liveCommands.length > 0, babysitting: babysitShown && ornamentAllowed && (thread.babysitting?.length ?? 0) > 0, running: thread.status === 'running' })
-  const ornament = pose === 'monitoring' ? <ThreadMonitor key={`monitor:${thread.id}`} tasks={liveMonitors} />
+  const staged = pose === 'monitoring' ? <ThreadMonitor key={`monitor:${thread.id}`} tasks={liveMonitors} />
     : pose === 'working' ? <ThreadWorking key={`working:${thread.id}`} work={liveWork} />
     : pose === 'held' && held !== undefined ? <ThreadHeld key={`held:${thread.id}`} action={held} now={now} />
     : pose === 'waiting' ? <ThreadWaitingCommand key={`command:${thread.id}`} commands={liveCommands} now={now} />
     : pose === 'babysitting' ? <ThreadBabysitting key={`babysitting:${thread.id}`} thread={thread} now={now} />
     : undefined
+  // Lardo flexes when a turn finishes while he is up; only he is wrapped to hear it, and only where the build offers him.
+  const lardo = useCreature() === 'lardo'
+  const ornament = staged !== undefined && lardo ? <LardoTurns running={isThreadTurnRunning(thread)}>{staged}</LardoTurns> : staged
   const composing = paneHasDraft
   const capabilities = capabilitiesForThread(state.host, thread)
   /** This thread's own lane. Work on another thread leaves every control here live. */
@@ -282,10 +396,11 @@ export function ThreadPane({ row, state, command, store, focused, promptId, erro
   // A send that failed or went unconfirmed is already told by its pending message in this thread; other errors still show.
   const deliveryExplains = error !== null && submissions.some(item => item.threadId === thread.id && item.error === error
     && ['failed', 'uncertain'].includes(submissionStatus(item, state).status))
-  // A refused answer is told in its request card, where it can be answered again; the banner would say it twice.
+  // A refused answer is told in its request card, where it can be answered again; the banner would say it twice. That holds
+  // for the cards of the delegated threads below this one too.
   const answerExplains = useSyncExternalStore(requestAnswerStore.subscribe,
-    () => error !== null && thread.requests.some(request => requestAnswerStore.get(requestAnswerOwnerKey(thread.id, request,
-      threadRequestOwner(row, state)), request.id).error === error))
+    () => error !== null && [row, ...below].some(owner => owner.thread.requests.some(request => requestAnswerStore.get(requestAnswerOwnerKey(owner.thread.id, request,
+      threadRequestOwner(owner, state)), request.id).error === error)))
   // A settings change the provider refused or never answered is told under the option chips; the banner would say it twice.
   const settings = usePendingSettings(thread.id)
   const settingsExplains = error !== null && (Object.values(settings.refusals).some(refusal => refusal?.error === error)
@@ -316,21 +431,38 @@ export function ThreadPane({ row, state, command, store, focused, promptId, erro
   }, [worktreeReady, thread.id, command])
   const { settle: settleThread, dialog: settleDialog } = useSettleThread(command)
   /* Renaming is Sotto's own record of the thread: it neither waits for a running turn nor tells the provider. */
+  // An owlet's folder is named as Sotto made it (ADR-0213); any other thread's crumb is its project, or its provider.
+  const crumb = thread.owlet !== undefined ? owletFolderLabel(row.project?.title ?? thread.owlet.name) : row.project?.title ?? row.provider
   const naming: PaneMenuItem[] = [
-    ...(!isThreadArchived(thread) && !renaming ? [{ id: 'rename', label: t({ message: 'Rename', comment: 'Rename the thread.' }), icon: <Pencil size={15} aria-hidden="true" />, run: () => { renameReturn.current = document.activeElement instanceof HTMLElement ? document.activeElement : null; setRenaming(true) } }] : []),
-    // The thread's own provider writes the name from its first exchange (ADR-0026); a name typed by hand is left
-    // alone and offers no rewrite, and neither does a Devin thread, whose provider writes nothing.
-    ...(!isThreadArchived(thread) && !renaming && thread.titleSource !== 'user' && providerWritesShortText(thread.providerId)
-      ? [{ id: 'regenerate', label: t`Regenerate title`, icon: <Sparkles size={15} aria-hidden="true" />, disabled: threadBusy, run: () => void command({ type: 'regenerate-thread-title', threadId: thread.id }) }] : []),
-    ...(onOpenBeside ? [{ id: 'beside', label: t`Open beside`, icon: <Columns2 size={15} aria-hidden="true" />, run: onOpenBeside }] : []),
+    // An owlet's name is its owlet's, changed with Edit owlet (ADR-0213).
+    ...(!isThreadArchived(thread) && !renaming && thread.owlet === undefined ? [{ id: 'rename', label: t({ message: 'Rename', comment: 'Rename the thread.' }), icon: <Pencil size={15} aria-hidden="true" />, run: () => { renameReturn.current = document.activeElement instanceof HTMLElement ? document.activeElement : null; setRenaming(true) } }] : []),
   ]
+  // Open beside leads the layout rows; the pane area's rows follow it.
+  const beside: PaneMenuItem | undefined = onOpenBeside ? { id: 'beside', label: t`Open beside`, icon: <Columns2 size={15} aria-hidden="true" />, run: onOpenBeside } : undefined
+  // Initialize Git, for a folder the host read as no repository: the ··· menu's row, pressed on the Git action so its
+  // notice is the Git action's (ADR-0163). It was the Git action's button, and the only one-time control in the header.
+  const gitAction = useRef<GitActionHandle>(null)
+  const initialize: PaneMenuItem[] = !closed && quickAction(thread.worktree?.git)?.kind === 'init'
+    ? [{ id: 'git-init', label: t`Initialize Git`, icon: <FolderGit2 size={15} aria-hidden="true" />, run: () => gitAction.current?.initialize() }] : []
+  // Settle and Restore answer their keys for the focused thread wherever the Threads page has it; beside Watcher they do not.
+  const platform = app?.platform ?? 'win32'
+  const chordShown = (id: 'settle' | 'restore'): PaneMenuItem['shortcut'] => {
+    const chord = chrome ? claimedThreadChord(app?.settings, id, platform) : null
+    if (chord === null) return undefined
+    const label = threadChordLabel(chord, platform)
+    return { plain: label.plain, keys: label.keys }
+  }
   // Compaction is offered where it can run: the banner under the composer only ever recommends it.
   const context: PaneMenuItem[] = compactionOffered(capabilities, thread) && rowConnected && !closed && !compactionBusy(thread, threadBusy)
     ? [{ id: 'compact', label: t`Compact context`, icon: <Shrink size={15} aria-hidden="true" />, run: () => void command({ type: 'compact-thread', threadId: thread.id }) }] : []
+  // Ask before this thread reads a mail account (ADR-0205, decision 8; Owl only): there while the thread holds a
+  // grant for it, and for a thread on this computer, whose grants this computer keeps.
+  // Watcher's own pane has no ··· menu here: its room's strip holds the rows, and says so when one could not be ended (#2563).
+  const mailGrantMenu = useMailGrantMenu(thread.id, !thread.remoteHost && !ownPane)
   const shelf: PaneMenuItem[] = row.settledBy === null
-    ? [{ id: 'settle', label: t({ message: 'Settle', comment: 'Settle the thread: put it away on the Settled shelf.' }), icon: <Archive size={15} aria-hidden="true" />, disabled: threadBusy, run: () => void settleThread(thread, row.project) }]
+    ? [{ id: 'settle', label: t({ message: 'Settle', comment: 'Settle the thread: put it away on the Settled shelf.' }), icon: <Archive size={15} aria-hidden="true" />, disabled: threadBusy, shortcut: chordShown('settle'), run: () => void settleThread(thread, row.project) }]
     : row.settledBy === 'thread'
-      ? [{ id: 'restore', label: t({ message: 'Restore', comment: 'Restore a settled thread to open work.' }), icon: <ArchiveRestore size={15} aria-hidden="true" />, disabled: threadBusy, run: () => void command({ type: 'restore-thread', threadId: thread.id }) }] : []
+      ? [{ id: 'restore', label: t({ message: 'Restore', comment: 'Restore a settled thread to open work.' }), icon: <ArchiveRestore size={15} aria-hidden="true" />, disabled: threadBusy, shortcut: chordShown('restore'), run: () => void command({ type: 'restore-thread', threadId: thread.id }) }] : []
   // Continue on another provider (ADR-0089; Owl only): the composer begins it, with the model picker open on the other providers.
   const continueOn = useContinueEnabled() && !ownPane && thread.nativeSessionStarted !== false && thread.remoteHost !== true && !isThreadArchived(thread)
     && thread.kind !== 'watcher' && thread.kind !== 'watcher-history'
@@ -339,13 +471,32 @@ export function ThreadPane({ row, state, command, store, focused, promptId, erro
   const continuing: PaneMenuItem[] = continueTargets.length > 0 ? [{ id: 'continue', label: t`Continue on another provider…`, icon: <CornerDownRight size={15} aria-hidden="true" />,
     disabled: continueRefusal !== null, ...(continueRefusal !== null ? { hint: continueRefusal } : {}),
     run: () => { continueStore.set(thread.id, { ...continueChoiceFor(state, thread, continueTargets[0]!.id, continueStore.get(thread.id)), pick: true }) } }] : []
+  // Continue on another machine… (#1178, Zach, October 29, 2026; Owl Work across machines), while Watcher runs: This
+  // computer's threads while another machine is connected, and a connected host's, which can always come here (part 3).
+  // It opens Move threads' sheet for this one thread.
+  const moves = useMovesOffered()
+  const remote = thread.remoteHost === true
+  const moveOffered = moves !== undefined && !ownPane && !isPutAway(thread, row.project) && thread.kind !== 'watcher' && thread.kind !== 'watcher-history' && thread.owlet === undefined && (!remote || thread.clientConnected !== false)
+  const moveMachines = useMoveMachines(moveOffered)
+  const moving: PaneMenuItem[] = moveOffered && (remote || moveMachines.some(machine => machine.connected))
+    ? [{ id: 'move', label: t`Continue on another machine…`, icon: <ArrowRightLeft size={15} aria-hidden="true" />,
+      run: () => { moveSheetStore.open({ kind: 'one', threadId: thread.id, title: thread.title, ...remote && thread.hostId ? { hostId: thread.hostId } : {} }) } }] : []
   const recovery: PaneMenuItem[] = [
     ...(!rowConnected ? [{ id: 'reconnect', label: t`Reconnect`, icon: <Plug size={15} aria-hidden="true" />, disabled: state.connection === 'connecting', run: () => void command({ type: 'connect', ...reconnect }) }] : []),
   ]
   // Delete thread… (ADR-0140; Owl only): a settled thread's last item, after its own rule, since it cannot be taken back.
   const { items: removal, dialog: deleteDialog } = useDeleteThread(row, state, command, { ownPane })
+  // A picture marked up in this pane goes into this pane's reply box (ADR-0170, part 5). With inline-media off the pane
+  // offers no slot, so its reply box registers nothing.
+  const replySlot = useReplyAttachSlot()
+  const markUpOn = useOwlFeature('inline-media')
   const focusAnswerComposer = (): void => { document.getElementById(promptId)?.focus() }
   const title = thread.title, provider = row.provider
+  const paneChrome = chrome ?? NO_CHROME
+  const handle = paneChrome.handle
+  const pressedControl = useRef(false)
+  const headerName = useHeaderFocusName()
+  const close: PaneClose | undefined = paneChrome.close ?? (onClose ? { label: t({ message: `Close ${title} pane`, comment: '{title} is a thread\'s title.' }), title: t`Close pane`, keys: undefined, run: onClose } : undefined)
   // A key typed in the transcript is the start of a message: the composer takes it, and comes back full to show it.
   const typeAhead = slimOn ? focusAnswerComposer : undefined
   // Slim, the disc is pressed where it stands: focus would bring the composer back full and move the disc from under the
@@ -353,33 +504,61 @@ export function ThreadPane({ row, state, command, store, focused, promptId, erro
   const pressSlim = (event: React.MouseEvent): void => {
     const target = event.target as Element
     if (target.closest('.thread-prompt__actions button') !== null) { event.preventDefault(); return }
-    if (target.closest('.thread-prompt') === null || target.closest('button, a, [contenteditable]') !== null) return
+    if (target.closest('.thread-prompt') === null) return
+    // The caret may already rest in the prompt, so focus alone would not bring the composer back full.
+    setComposeHeld(true)
+    if (target.closest('button, a, [contenteditable]') !== null) return
     event.preventDefault()
     focusAnswerComposer()
   }
-  return <>
-    {ownPane ? watcherHeader : <header className="thread-workspace__head">
-      <div className="thread-workspace__title">
+  return <ReplyAttachContext.Provider value={markUpOn ? replySlot : null}>
+    {/* The header says the pane has its own Terminal drawer, for the drawer's keys to find it (paneTerminalShortcut.ts). */}
+    {ownPane ? watcherHeader : <header className="thread-workspace__head" data-terminal-drawer={terminal || undefined}>
+      {/* The title, project and folder; while panes stand side by side it is the handle that moves the pane (ADR-0163).
+          A press on a control inside it, such as the working copy, stays that control's. The name is served first and
+          what stands beside it takes what is left (ADR-0182, November 4 amendment). */}
+      <div className="thread-workspace__title" data-pane-handle={handle ? '' : undefined} draggable={handle && !renaming ? true : undefined}
+        onPointerDown={handle ? event => { pressedControl.current = (event.target as Element).closest(INSIDE_CONTROL) !== null } : undefined}
+        onDragStart={handle ? event => { if (pressedControl.current || renaming) { event.preventDefault(); return } handle.start(event) } : undefined}
+        onDragEnd={handle ? () => handle.end() : undefined}>
         <ProviderMark provider={row.providerId} name={row.provider} size={16} />
         {watched ? <WatchedBadge size={16} /> : null}
         {renaming
           ? <h2><ThreadNameField title={thread.title} label={t`Rename ${title}`} className="thread-workspace__rename tt-focusable"
             onRename={next => void command({ type: 'rename-thread', threadId: thread.id, title: next })} onDone={restore => { restoreRenameFocus.current = restore; setRenaming(false) }} /></h2>
-          : <h2>{thread.title}</h2>}
-        <span className="thread-workspace__crumb" data-has-working-copy={Boolean(workingCopy) || undefined}><span>{row.project?.title ?? row.provider}</span>{workingCopy}
+          : <h2 title={thread.title}>{thread.title}</h2>}
+        {/* What is left of the row after the name: the project and the working copy, then the branch controls, each giving way whole as this box narrows. */}
+        <span className="thread-workspace__where" ref={whereFit}>
+        <span className="thread-workspace__crumb" data-has-working-copy={Boolean(workingCopy) || undefined}><span title={crumb}>{crumb}</span>{workingCopy}
           {row.settledBy === 'thread' || row.settledBy === 'project' ? <span className="thread-workspace__tag"><Trans>Settled</Trans></span> : null}
-          {!rowConnected ? <span className="thread-workspace__tag" data-tone="warning">{t({ message: `${provider} disconnected`, comment: '{provider} is the provider\'s name, such as Codex.' })}</span> : null}
+          {!rowConnected ? <span className="thread-workspace__tag" data-tone="warning">{row.reconnecting ? t`Reconnecting` : t({ message: `${provider} disconnected`, comment: '{provider} is the provider\'s name, such as Codex.' })}</span> : null}
+        </span>
+        <span className="thread-workspace__branches" ref={setBranchSlot} />
         </span>
       </div>
-      <div className="thread-workspace__actions">
-        {/* Watch, pressed while Watcher watches this thread (Owl only; nothing without Watcher's bridge). */}
-        {thread.kind === 'watcher' || thread.kind === 'watcher-history' ? null : <WatchHeaderToggle threadId={thread.id} title={thread.title} />}
+      {/* Pinned to the right in a fixed order, so nothing here moves as the pane narrows or takes focus: the Git action (once
+          the host has read a repository's status), Watch, the Council (Owl only), Tools, the Terminal drawer, the ··· menu
+          and, in a split, close (ADR-0163, ADR-0182, ADR-0177). */}
+      {/* A symbol the keys reach is named under the header, as the pointer's tooltip names it. */}
+      <div className="thread-workspace__actions" onFocus={headerName.onFocus} onBlur={headerName.onBlur} onKeyDown={headerName.onKeyDown}>
         {/* T3's Git action: the quick action its status decides, the chevron with the rest (ADR-0027). */}
-        {!closed ? <GitActionButton thread={thread} state={state} command={command} noticeSlot={gitNoticeSlot} onExplainedError={setGitExplained} /> : null}
+        {!closed ? <GitActionButton key={`git:${thread.id}`} ref={gitAction} thread={thread} state={state} command={command} noticeSlot={gitNoticeSlot} onExplainedError={setGitExplained} /> : null}
+        {/* Watch, pressed while Watcher watches this thread (Owl only; nothing without Watcher's bridge). */}
+        {thread.kind === 'watcher' || thread.kind === 'watcher-history' || thread.delegatedBy !== undefined || thread.owlet !== undefined ? null : <WatchHeaderToggle threadId={thread.id} title={thread.title} />}
+        {/* The Council, in this pane's drawer, for a thread on this computer (ADR-0177; Owl only). */}
+        {terminal && !thread.remoteHost ? <PaneCouncilToggle threadId={thread.id} /> : null}
+        {/* Active/queued peer parent-thread coordination indicator (ADR-0216, Slices 2 & 3; Owl only). */}
+        {tools && thread.delegatedBy === undefined && thread.owlet === undefined ? <PeerCoordinationHeaderBadge threadId={thread.id} /> : null}
+        {/* Antigravity native `/swarm` header badge (ADR-0223; Owl only). */}
+        {tools && thread.providerId === 'antigravity' ? <SwarmHeaderBadge thread={{ id: thread.id, providerId: thread.providerId, status: thread.status, lastTurn: thread.lastTurn, activityCount: thread.activities?.length ?? 0 }} /> : null}
+        {tools ? <ToolsToggle threadId={thread.id} focused={focused} state={state} /> : null}
+        {terminal ? <PaneTerminalToggle threadId={thread.id} /> : tools && thread.remoteHost ? <PaneTerminalOnHost host={threadMachineName(state, thread)} /> : null}
         {actions}
-        <PaneMenu groups={[naming, continuing, context, shelf, recovery, removal]} />
+        <PaneMenu groups={[[...(beside ? [beside] : []), ...paneChrome.layout], initialize, naming, [...continuing, ...moving], context, mailGrantMenu.items, shelf, recovery, removal]} />
+        {close ? <button type="button" className="pane-action thread-pane__close tt-focusable" data-pane-chrome data-pane-close aria-label={close.label}
+          aria-keyshortcuts={close.keys} title={close.title} onClick={close.run}><X size={16} aria-hidden="true" /></button> : null}
+        {headerName.name}
       </div>
-      {onClose ? <button type="button" className="pane-action thread-pane__close tt-focusable" data-pane-close aria-label={t({ message: `Close ${title} pane`, comment: '{title} is a thread\'s title.' })} title={t`Close pane`} onClick={onClose}><X size={16} aria-hidden="true" /></button> : null}
     </header>}
     {/* Delegated by the thread that started this one, a link back (ADR-0081; Owl only). */}
     {ownPane ? null : <DelegatedBy thread={thread} state={state} command={command} />}
@@ -387,10 +566,11 @@ export function ThreadPane({ row, state, command, store, focused, promptId, erro
     {deleteDialog}
     {thread.historySaveNotice ? <p className="agent-error thread-workspace__error" role="alert">{thread.historySaveNotice}</p> : null}
     {thread.requestNotice ? <p className="agent-error thread-workspace__error" role="alert">{thread.requestNotice}</p> : null}
+    {mailGrantMenu.problem ? <p className="agent-error thread-workspace__error" role="alert">{mailGrantMenu.problem}</p> : null}
     {error && error !== thread.requestNotice && !deliveryExplains && !answerExplains && !settingsExplains && !turnExplains && error !== toolbarExplained && error !== gitExplained ? <p className="agent-error thread-workspace__error" role="alert">{error}</p> : null}
-    <ThreadWebLinks threadId={thread.id} threadTitle={thread.title} focused={focused}>{/* A reply's commands run only in a pane with its own Terminal drawer, never a paired host's thread (ADR-0139; Owl only). */}<RunCommands threadId={thread.id} offered={drawer != null && !thread.remoteHost}><ThreadTranscript row={row} state={state} command={command} store={store} followSignal={followSignal} watcher={ownPane} greetingSlot={greetingSlot} emptyNote={ownPane ? watcherEmpty : undefined}
-      onReadingBack={slimOn ? setReadingBack : undefined} onTypeAhead={typeAhead} onQuoted={focusAnswerComposer}>
-      <ThreadRequests kind="permission" row={row} state={state} command={command} onAnswer={focusAnswerComposer} />
+    <ThreadWebLinks threadId={thread.id} threadTitle={thread.title} focused={focused} onPairedHost={remote}>{/* A reply's commands run only in a pane with its own Terminal drawer, never a paired host's thread (ADR-0139; Owl only). */}<RunCommands threadId={thread.id} offered={drawer != null && !thread.remoteHost}><ThreadTranscript key={thread.id} row={row} state={state} command={command} store={store} followSignal={followSignal} watcher={ownPane} greetingSlot={greetingSlot} emptyNote={ownPane ? watcherEmpty : undefined}
+      onReadingBack={slimOn ? readBack : undefined} onTypeAhead={typeAhead} onQuoted={focusAnswerComposer}>
+      <ThreadRequests place="transcript" row={row} below={below} state={state} command={command} onAnswer={focusAnswerComposer} />
       {/* A turn stopped at its limit offers the other providers to continue on (ADR-0089; Owl only). */}
       {ownPane ? null : <ContinueNow thread={thread} state={state} onStart={focusAnswerComposer} />}
       {!isThreadClosed(thread) && !thread.remoteHost && !ownPane ? <CloudIphoneRequest threadId={thread.id} threadTitle={thread.title} onAnswer={focusAnswerComposer} /> : null}
@@ -400,9 +580,10 @@ export function ThreadPane({ row, state, command, store, focused, promptId, erro
         observation={state.connection === 'connecting' ? 'loading' : !rowConnected ? 'disconnected' : thread.historyStatus === 'loading' ? 'loading' : thread.historyStatus === 'error' ? 'unavailable' : 'ready'}
         observed={JSON.stringify([rowConnected, state.connection, thread.historyStatus, thread.status, closed, thread.requests.map(request => [request.id, request.delivery, request.questions])])} />
     </ThreadTranscript></RunCommands></ThreadWebLinks>
-    <div className="thread-greeting-slot" ref={setGreetingSlot} />
-    <div className="thread-workspace__compose" ref={compose} data-slim={slim || undefined} onMouseDown={slim ? pressSlim : undefined}
-      onFocus={() => setComposeFocused(true)} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setComposeFocused(false) }}>
+    <div className="thread-greeting-slot" data-room-backdrop="" ref={setGreetingSlot} />
+    {/* F6's stop after the transcript (ADR-0164), entered at the prompt. */}
+    <div className="thread-workspace__compose" data-room-backdrop="" data-region="composer" ref={compose} data-slim={slim || undefined} onMouseDown={slim ? pressSlim : undefined}
+      onFocus={() => setComposeHeld(true)} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setComposeHeld(false) }}>
       {/* What a Watch or Stop watching press did, just above the focused pane's composer (Owl only). */}
       {focused ? <WatchToast /> : null}
       {notice}
@@ -410,25 +591,24 @@ export function ThreadPane({ row, state, command, store, focused, promptId, erro
       <div className="git-action-notice-slot" ref={setGitNoticeSlot} />
       {/* The branch under this thread moved since its last send. Nothing is refused; the notice waits for a draft to continue. */}
       {/* Watcher keeps to its own folder; it switches no working copy (ADR-0073). */}
-      {ownPane ? null : <ThreadBranchNotice thread={thread} project={row.project} command={command} composing={composing} />}
+      {ownPane ? null : <ThreadBranchNotice key={`branch-notice:${thread.id}`} thread={thread} project={row.project} command={command} composing={composing} />}
       {/* A prototype waiting for review, with its pages to open (ADR-0108); a waiting question's card carries them instead. */}
       {ownPane ? null : <PrototypeReady thread={thread} />}
-      <ThreadRequests kind="question" row={row} state={state} command={command} onAnswer={focusAnswerComposer} />
-      <ThreadComposer key={thread.id} ornament={ornament} row={row} state={state} command={command} store={store} composerId={promptId} focused={focused} onExplainedError={setToolbarExplained} onSend={() => { liftComposer(); setFollowSignal(signal => signal + 1) }}
-        watcher={ownPane} />
-      {/* The row under the composer is compaction's alone. Side by side it keeps one line even when compaction has
-          nothing to say, so panes keep their composers at the same height whether or not one has been compacted. */}
-      <div className="thread-pane__meta">
-        {/* What Stop also stops, or what a turn here does to the thread that delegated (ADR-0081; Owl only). */}
-        {ownPane ? null : <DelegationComposerNote thread={thread} state={state} />}
-        {/* Just continued elsewhere: this thread can still be sent to (ADR-0089; Owl only). */}
-        {ownPane ? null : <ContinueComposerNote thread={thread} />}
-        <ThreadCompaction thread={thread} supported={compactionOffered(capabilities, thread)}
-          connected={rowConnected && !closed} blocked={threadBusy} command={command} />
-      </div>
+      <ThreadRequests place="composer" row={row} below={below} state={state} command={command} onAnswer={focusAnswerComposer} />
+      <ThreadComposer ornament={ornament} row={row} state={state} command={command} store={store} composerId={promptId} focused={focused} onExplainedError={setToolbarExplained} onSend={() => { liftComposer(); setFollowSignal(signal => signal + 1) }}
+        watcher={ownPane} toolbarSlot={branchSlot}>
+        {quiet => <div className="thread-pane__meta">
+          {/* What Stop also stops, or what a turn here does to the thread that delegated (ADR-0081; Owl only). */}
+          {ownPane ? null : <DelegationComposerNote thread={thread} state={state} hideStop={quiet} />}
+          {/* Just continued elsewhere: this thread can still be sent to (ADR-0089; Owl only). */}
+          {ownPane ? null : <ContinueComposerNote thread={thread} />}
+          <ThreadCompaction key={`compaction:${thread.id}`} thread={thread} supported={compactionOffered(capabilities, thread)}
+            connected={rowConnected && !closed} blocked={threadBusy} command={command} />
+        </div>}
+      </ThreadComposer>
     </div>
     {/* Under a greeting, the room below the composer matches the room above, so the two sit in the middle. */}
-    <div className="thread-pane__balance" aria-hidden="true" />
+    <div className="thread-pane__balance" data-room-backdrop="" aria-hidden="true" />
     {drawer}
-  </>
+  </ReplyAttachContext.Provider>
 }

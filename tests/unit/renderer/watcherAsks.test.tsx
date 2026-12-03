@@ -1,5 +1,5 @@
 import React from 'react'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { AgentCommand, AgentRequest, AgentState, AgentThread } from '../../../src/shared/agents'
@@ -10,17 +10,19 @@ import type { WatcherIdentity } from '../../../src/shared/watcher'
 import type { WatcherBridge, WatcherRoomResult, WatcherRoomState } from '../../../src/shared/watcherRoom'
 import type { AppContextValue } from '../../../src/renderer/src/state/AppContext'
 import { useOptionalApp } from '../../../src/renderer/src/state/AppContext'
+import { receiptRow } from '../../../src/renderer/src/watcher/WatcherAsks'
 import { useAgents, useOptionalAgents } from '../../../src/renderer/src/agents/AgentContext'
 import { SidebarChromeProvider } from '../../../src/renderer/src/agents/SidebarFrame'
 import { ThreadDraftStore } from '../../../src/renderer/src/agents/threadDraftStore'
 import { WatcherRoomProvider } from '../../../src/renderer/src/watcher/watcherRoom'
 import { roomView } from '../../../src/renderer/src/watcher/WatcherBeside'
 import { WatcherView } from '../../../src/renderer/src/watcher/WatcherView'
-import { WatcherAfterMessage } from '../../../src/renderer/src/watcher/WatcherReceipts'
 import { placeAsks, receiptWords, type WatcherAskPlacement } from '../../../src/renderer/src/watcher/WatcherAsks'
 import { answeredChoices, answerWords, chosenWords, OWN_WORDS } from '../../../src/renderer/src/agents/requests/answeredChoices'
 import { requestAnswerOwnerKey, requestAnswerStore } from '../../../src/renderer/src/agents/requests/requestAnswers'
 import { firstMessage } from '../../../src/renderer/src/watcher/watcherFirstMessage'
+import { placeQuestions } from '../../../src/renderer/src/watcher/WatcherQuestions'
+import { watcherQuestionRequestId, WATCHER_QUESTION_FIELD, type WatcherQuestion } from '../../../src/shared/watcherQuestions'
 import { agentContextFixture } from '../../fixtures/agentContext'
 import { threadsStateFixture } from '../../fixtures/agentState'
 import { openSidebarFolders } from '../../fixtures/renderer/liveAgentState'
@@ -86,9 +88,9 @@ function fakeBridge(state: WatcherRoomState): { bridge: WatcherBridge; publish: 
   return { bridge, publish: next => { current = next; for (const listener of listeners) listener(next) } }
 }
 
-function renderRoom(room: WatcherRoomState, state: AgentState) {
+function renderRoom(room: WatcherRoomState, state: AgentState, owlFeatures?: Readonly<Record<string, boolean>>) {
   vi.mocked(useOptionalApp).mockReturnValue({ navigation: 'watcher', platform: 'win32', windowMaximized: false, settings: DEFAULT_SETTINGS,
-    update: { watcherEnabled: true }, actions: { navigate: vi.fn(), minimizeApp: vi.fn(), toggleMaximizeApp: vi.fn(), hideApp: vi.fn(), updateSettings: vi.fn() } } as unknown as AppContextValue)
+    update: owlFeatures ? { watcherEnabled: true, owlFeatures: { watcher: true, ...owlFeatures } } : { watcherEnabled: true }, actions: { navigate: vi.fn(), minimizeApp: vi.fn(), toggleMaximizeApp: vi.fn(), hideApp: vi.fn(), updateSettings: vi.fn() } } as unknown as AppContextValue)
   const command = vi.fn<(request: AgentCommand) => Promise<AgentState | null>>(async () => ({ ...state, error: null }))
   const use = (next: AgentState): void => {
     const connection = agentContextFixture(next, command, { threadDrafts: new ThreadDraftStore(command) })
@@ -203,6 +205,27 @@ describe('a watched thread’s request in Watcher’s conversation', () => {
     await waitFor(() => expect(view.command).toHaveBeenCalledWith(expect.objectContaining({ type: 'answer', threadId: far, requestId: id, permissionChoice: 'once' })))
   })
 
+  it('shows a watched thread’s secret request as its words and Decline alone, with nowhere to type a value (ADR-0219)', async () => {
+    const id = `sotto:secret:ask-${sequence}`
+    const asked: AgentRequest = { id, kind: 'permission', text: 'Stripe test key: To run checkout tests.\nThe agent asks for a value it will not see.', options: [],
+      permissionChoices: [{ id: 'decline', label: 'Decline', kind: 'deny' }], context: { toolName: 'Sotto', action: 'Stripe test key' },
+      secretRequest: { label: 'Stripe test key', reason: 'To run checkout tests.', fields: [{ name: 'value', label: 'Stripe test key', secret: true }], delivery: 'secretRef', expiresAt: NOW + 600_000 } }
+    // The main window has the card's channel and the Owl feature is on: Watcher still takes no value.
+    const answer = vi.fn(async () => ({ ok: true as const }))
+    Object.defineProperty(window, 'sotto', { configurable: true, value: { secretRequests: { answer } } })
+    try {
+      const view = renderRoom(roomState([place(id, 'watcher-2', { kind: 'permission' })]), agentState([asked]), { 'secret-requests': true })
+      const card = await askCard('Permission request from Footer links')
+      // The words the popup and a phone show for it, and nothing that takes one.
+      expect(card).toHaveTextContent('Stripe test key')
+      expect(card.querySelector('input, textarea')).toBeNull()
+      expect(within(card).queryByRole('button', { name: 'Save securely' })).toBeNull()
+      fireEvent.click(within(card).getByRole('button', { name: 'Decline' }))
+      await waitFor(() => expect(view.command).toHaveBeenCalledWith(expect.objectContaining({ type: 'answer', threadId: 'footer-links', requestId: id, permissionChoice: 'decline' })))
+      expect(answer).not.toHaveBeenCalled()
+    } finally { Reflect.deleteProperty(window, 'sotto') }
+  })
+
   it('shows one card for a request two wake-ups named, under the newer', async () => {
     const id = `ask-${sequence}`
     renderRoom(roomState([place(id, 'watcher-1'), place(id, 'watcher-2')]), agentState([question(id)]))
@@ -293,11 +316,6 @@ describe('a watched thread’s request in Watcher’s conversation', () => {
     await waitFor(() => expect(document.querySelector('[data-message-id="watcher-2"]')).not.toBeNull())
     expect(screen.queryByRole('region', { name: 'Question from Footer links' })).toBeNull()
   })
-
-  it('draws nothing outside Watcher’s own pane', () => {
-    const { container } = render(<WatcherAfterMessage message={watcherThread().messages[1]!} />)
-    expect(container).toBeEmptyDOMElement()
-  })
 })
 
 describe('the needs-you line', () => {
@@ -305,6 +323,7 @@ describe('the needs-you line', () => {
     const id = `ask-${sequence}`
     renderRoom(roomState([place(id)]), agentState([question(id)]))
     const card = await askCard('Question from Footer links')
+    fireEvent.click(await screen.findByRole('button', { name: /^Show \d+ threads? that needs? you$/ }))
     const name = await screen.findByRole('button', { name: 'Go to the question from Footer links in this conversation' })
     fireEvent.click(name)
     expect(card).toHaveFocus()
@@ -315,6 +334,7 @@ describe('the needs-you line', () => {
     const id = `ask-${sequence}`
     renderRoom(roomState([]), agentState([question(id)]))
     await paneReady()
+    fireEvent.click(await screen.findByRole('button', { name: /^Show \d+ threads? that needs? you$/ }))
     fireEvent.click(await screen.findByRole('button', { name: 'Open Footer links to answer its question' }))
     await waitFor(() => expect(roomView.get().besideId).toBe('footer-links'))
   })
@@ -331,13 +351,140 @@ describe('what a receipt says was chosen', () => {
     expect(answerWords(permission('p'), { answer: 'Deny', approved: false, permissionChoice: 'no' })).toBe('Deny')
     expect(receiptWords('Footer links', OWN_WORDS)).toBe('You answered Footer links in your own words.')
     expect(receiptWords('Footer links', undefined)).toBe('Footer links no longer waits on you.')
+    expect(receiptWords('Fix login on staging', 'Wait for the rewrite, and skipped 2')).toBe('You answered Fix login on staging: Wait for the rewrite, and skipped 2.')
     // A title named from a first message keeps its full stop; the line does not say it twice.
     expect(receiptWords('Pick the badge colour.', 'Blue')).toBe('You answered Pick the badge colour: Blue.')
     expect(receiptWords('Pick the badge colour.', undefined)).toBe('Pick the badge colour no longer waits on you.')
   })
 
+  it('says the answer in one row: who answered which thread, then the one choice, the user’s own words or how many choices', () => {
+    expect(receiptRow('Crash Sim', 'Free real recordings, Engines per vehicle, Crashes, Explosions and fire, Arena background, Record the game’s sound', 6))
+      .toEqual({ lead: 'You answered Crash Sim', detail: '6 choices', answered: true })
+    expect(receiptRow('Visual gate flake', 'Allow once', 1)).toEqual({ lead: 'You answered Visual gate flake', detail: 'Allow once', answered: true })
+    // Sent from a place that did not count the choices: the words, which the row shortens if it must.
+    expect(receiptRow('Footer links', 'Blue', undefined)).toEqual({ lead: 'You answered Footer links', detail: 'Blue', answered: true })
+    expect(receiptRow('Footer links', OWN_WORDS, 1)).toEqual({ lead: 'You answered Footer links', detail: 'in your own words', answered: true })
+    expect(receiptRow('Footer links', null, undefined)).toEqual({ lead: 'You answered Footer links', detail: null, answered: true })
+    expect(receiptRow('Pick the badge colour.', undefined, undefined)).toEqual({ lead: 'Pick the badge colour no longer waits on you', detail: null, answered: false })
+  })
+
   it('places each request once, under the newest wake-up that named it', () => {
     const placed = placeAsks([place('a', 'm1'), place('b', 'm1'), place('a', 'm2')])
     expect([...placed].map(([message, asks]) => [message, asks.map(ask => ask.requestCardId)])).toEqual([['m1', ['b']], ['m2', ['a']]])
+  })
+})
+
+/**
+ * Watcher's own question (#2228, Zach's pick A): Sotto's card where Watcher asked, which never holds Watcher. It counts in
+ * Needs you, and once answered one line in its own words takes its place.
+ */
+describe('Watcher’s own question in its conversation', () => {
+  const asked = (patch: Partial<WatcherQuestion> = {}): WatcherQuestion => ({ id: '3f1a6c2e-5b7d-4e8f-9a0b-1c2d3e4f5a6b', watcherThreadId: 'watcher',
+    question: 'Settle Footer links? Its pull request merged.', options: [{ label: 'Settle it', description: 'Stop watching it.' }, { label: 'Keep watching' }],
+    state: 'open', at: new Date(NOW - 20_000).toISOString(), ...patch })
+  /** Watcher kept working after it asked: a news reply came after the question. */
+  const carriedOn = (): AgentState => {
+    const state = agentState()
+    state.host.threads.find(thread => thread.id === 'watcher')!.messages.push({ id: 'watcher-3', role: 'assistant', text: 'Council separation is green. Sent GO MERGE.', createdAt: new Date(NOW - 10_000).toISOString() })
+    return state
+  }
+
+  it('puts the card where Watcher asked, with news after it, and sends the user’s choice as the answer to Watcher’s card', async () => {
+    const question = asked()
+    const view = renderRoom({ ...roomState([]), questions: [question] }, carriedOn())
+    const card = await screen.findByRole('region', { name: 'Question from Watcher' })
+    expect(card).toHaveTextContent('Watcher asks')
+    expect(card).toHaveTextContent('Watcher keeps working while this waits')
+    const before = document.querySelector('[data-message-id="watcher-2"]')!, after = document.querySelector('[data-message-id="watcher-3"]')!
+    expect(before.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(card.compareDocumentPosition(after) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    fireEvent.click(within(card).getByRole('radio', { name: /Settle it/ }))
+    fireEvent.click(within(card).getByRole('button', { name: 'Send answer' }))
+    await waitFor(() => expect(view.command).toHaveBeenCalledWith(expect.objectContaining({ type: 'answer', threadId: 'watcher',
+      requestId: watcherQuestionRequestId(question.id), questionAnswers: { [WATCHER_QUESTION_FIELD]: { optionIds: ['choice-1'] } } })))
+  })
+
+  it('offers the Skip a thread’s card does, and sends the card’s own skip to Watcher’s card (#2477)', async () => {
+    // Its own ID: the card's answer store keeps the earlier test's answer to the first.
+    const question = asked({ id: '5c3d8e4a-7d9f-4a0b-9c2d-3e4f5a6b7c8d' })
+    const view = renderRoom({ ...roomState([]), questions: [question] }, carriedOn())
+    const card = await screen.findByRole('region', { name: 'Question from Watcher' })
+    fireEvent.click(within(card).getByRole('button', { name: 'Skip question' }))
+    await waitFor(() => expect(view.command).toHaveBeenCalledWith(expect.objectContaining({ type: 'answer', threadId: 'watcher',
+      requestId: watcherQuestionRequestId(question.id), answer: '', skipped: true })))
+  })
+
+  it('gives way to one line saying the user skipped it (#2477)', async () => {
+    renderRoom({ ...roomState([]), questions: [asked({ state: 'skipped', endedAt: new Date(NOW).toISOString() })] }, carriedOn())
+    expect(await screen.findByText('You skipped this question.')).toBeInTheDocument()
+    expect(screen.queryByRole('region', { name: 'Question from Watcher' })).toBeNull()
+    expect(screen.queryByText(/You answered/)).toBeNull()
+  })
+
+  it('gives way to one line with the user’s choice once answered', async () => {
+    renderRoom({ ...roomState([]), questions: [asked({ state: 'answered', choice: 'Settle it' })] }, carriedOn())
+    expect(await screen.findByText('You answered: Settle it.')).toBeInTheDocument()
+    expect(screen.queryByRole('region', { name: 'Question from Watcher' })).toBeNull()
+  })
+
+  it('counts in Needs you, where its row says Watcher asks and goes to the card', async () => {
+    renderRoom({ ...roomState([]), questions: [asked()] }, carriedOn())
+    const card = await screen.findByRole('region', { name: 'Question from Watcher' })
+    fireEvent.click(await screen.findByRole('button', { name: /^Show (what needs you|the \d+ things that need you)$/ }))
+    const row = await screen.findByRole('button', { name: 'Go to Watcher’s question in this conversation: Settle Footer links? Its pull request merged.' })
+    expect(row).toHaveTextContent('Watcher asks')
+    fireEvent.click(row)
+    expect(card).toHaveFocus()
+  })
+
+  it('gives every waiting question of Watcher’s its own row, however many wait', async () => {
+    const ids = ['1', '2', '3', '4', '5', '6'].map(n => `${n}f1a6c2e-5b7d-4e8f-9a0b-1c2d3e4f5a6b`)
+    renderRoom({ ...roomState([]), questions: ids.map((id, index) => asked({ id, question: `Question ${index + 1}?` })) }, carriedOn())
+    await screen.findAllByRole('region', { name: 'Question from Watcher' })
+    fireEvent.click(await screen.findByRole('button', { name: /^Show the \d+ things that need you$/ }))
+    for (const index of [1, 2, 3, 4, 5, 6]) expect(await screen.findByRole('button', { name: `Go to Watcher’s question in this conversation: Question ${index}?` })).toBeInTheDocument()
+  })
+
+  it('keeps the user’s choice and Send answer through agent states, which hold no request of Watcher’s, until the room closes it', async () => {
+    const question = asked({ id: '6d4e9f5b-8e0a-4b1c-8d3e-4f5a6b7c8d9e' })
+    const view = renderRoom({ ...roomState([]), questions: [question] }, carriedOn())
+    const card = await screen.findByRole('region', { name: 'Question from Watcher' })
+    fireEvent.click(within(card).getByRole('radio', { name: /Settle it/ }))
+    // What every agent state does for the Watcher thread, whose requests never hold Watcher's own question.
+    act(() => { for (let broadcast = 0; broadcast < 3; broadcast++) requestAnswerStore.prune('watcher', []) })
+    expect(within(card).getByRole('radio', { name: /Settle it/ })).toBeChecked()
+    expect(within(card).getByRole('button', { name: 'Send answer' })).toBeEnabled()
+    act(() => { view.publish({ ...roomState([]), questions: [{ ...question, state: 'answered', choice: 'Settle it' }] }) })
+    expect(await screen.findByText('You answered: Settle it.')).toBeInTheDocument()
+    expect(requestAnswerStore.get('watcher', watcherQuestionRequestId(question.id)).selections).toEqual({})
+  })
+
+  it('draws a question from before the window under the first message shown, not a silent NO_REPLY ahead of it', async () => {
+    const state = carriedOn()
+    // Main hands a silent reply over with its words taken off, and the transcript draws nothing for it.
+    state.host.threads.find(thread => thread.id === 'watcher')!.messages.unshift({ id: 'watcher-0', role: 'assistant', text: '', createdAt: new Date(NOW - 80_000).toISOString() })
+    renderRoom({ ...roomState([]), questions: [asked({ id: '7e5f0a6c-9f1b-4c2d-9e4f-5a6b7c8d9e0f', at: new Date(NOW - 120_000).toISOString() })] }, state)
+    const card = await screen.findByRole('region', { name: 'Question from Watcher' })
+    expect(document.querySelector('[data-message-id="watcher-1"]')!.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  })
+
+  it('places a question from before every message shown under the first shown, past a silent NO_REPLY', () => {
+    const messages = carriedOn().host.threads.find(thread => thread.id === 'watcher')!.messages
+    const early = asked({ at: new Date(NOW - 120_000).toISOString() })
+    for (const text of ['', 'NO_REPLY']) {
+      const silent = { id: 'watcher-0', role: 'assistant' as const, text, createdAt: new Date(NOW - 80_000).toISOString() }
+      expect([...placeQuestions([silent, ...messages], [early]).keys()]).toEqual(['watcher-1'])
+    }
+    // Nor under a provider error's reply, which Restart stopped threads keeps off the transcript.
+    const failed = { id: 'watcher-0', role: 'assistant' as const, text: 'The provider stopped.', providerError: true as const, createdAt: new Date(NOW - 80_000).toISOString() }
+    expect([...placeQuestions([failed, ...messages], [early]).keys()]).toEqual(['watcher-1'])
+    // Nothing shown at all: nowhere a card would be drawn.
+    expect(placeQuestions([{ id: 'watcher-0', role: 'assistant', text: 'NO_REPLY', createdAt: new Date(NOW - 80_000).toISOString() }], [early]).size).toBe(0)
+  })
+
+  it('places each question after the last message shown from before Watcher asked', () => {
+    const messages = carriedOn().host.threads.find(thread => thread.id === 'watcher')!.messages
+    const placed = placeQuestions(messages, [asked(), asked({ id: '4e2b7d3f-6c8e-4f9a-8b1c-2d3e4f5a6b7c', at: new Date(NOW - 90_000).toISOString() })])
+    expect([...placed].map(([message, questions]) => [message, questions.length])).toEqual([['watcher-2', 1], ['watcher-1', 1]])
   })
 })

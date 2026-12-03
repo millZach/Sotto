@@ -82,7 +82,8 @@ held stands in, or the one the last `get()` listed, until the next broadcast. A 
 never sent that catalog, so main recorded none as sent to it and the next broadcast carries it in full; until
 then that host has no models, which is what the window already showed. Where the reply is committed against broadcasts is
 unchanged: `AgentContext` still drops a reply that a broadcast overtook. The catalog revision orders only
-catalogs. Issue #306 is open; if it gives the state its own revision, the receipt carries that revision too.
+catalogs. The November 5 amendment below orders replies against broadcasts by the thread revision instead, and stops an
+older reply moving the catalog counter.
 
 Two sentences of the Decision above no longer hold. The page's cache no longer "lives exactly as long as the
 subscription does": it lives as long as the page, and every `onState` listener and every command share it, so
@@ -99,7 +100,8 @@ widget included, although the widget never saw the receipt: to main the catalog 
 reaches the screen, because the
 recovery answers with main's current catalog. Naming the old content by its old revision instead was
 considered and not done: main cannot tell that reply from a catalog that really went back to what it was,
-such as a provider that reconnects, and a window holding the newer revision would then keep showing it.
+such as a provider that reconnects, and a window holding the newer revision would then keep showing it. The November 5
+amendment removes this cost for a reply main numbered as it was built: it can now tell that reply is older.
 
 `AGENT_GET` is unchanged and still answers whole: it is the one recovery path for both. The remote host socket
 protocol is untouched. A content comparison now serves every key that holds the same array: `host.models` and
@@ -208,3 +210,339 @@ This is not the October 13 envelope again. That one sat behind the `streaming-pu
 Measured on the owner-scale pipeline (291 threads, three streaming, `node:v8` serialization standing in for Electron's, medians of 51 streaming broadcasts): a broadcast fell from 260,910 bytes to 12,525. Main's encode and serialize fell from 1.31 ms to 1.02 ms per broadcast: the comparison costs about 0.3 ms, because the snapshot layers still rebuild each thread's summary, requests and usage on every publish (#925, #1326); with those shared, it is identities only. The page's read, reassembly and state sharing fell from 5.7 ms to 0.47 ms. On stable (290 threads) the same run measured 258,845 bytes to 11,496, main 1.22 ms to 0.90 ms and the page 3.8 ms to 0.24 ms.
 
 The catalog comparison hits its identity shortcut on a broadcast where the catalog did not change. `ModelCatalogRevisions` now keeps the array it last found equal as the one its revision stands for, with its length, so a shell that hands over one array from publish to publish meets it by identity. Before, the stored array stayed the first one seen, and with more than one host the single remembered comparison was the other host's, so the 608-model catalog went through `isDeepStrictEqual` on every publish.
+
+## October 29, 2026: the desktop's host client reads a held catalog once (#996)
+
+The October 16 amendment had the desktop's client put the catalog it holds back into every shell naming its revision and
+then read the shell, catalog and all. So every push read the catalog into a new array, and every comparison downstream,
+the window's broadcast among them, compared it by content again.
+
+A shell naming a revision the connection holds is now read without its catalog. The first shell that carries or names a
+revision is read whole, and that reading is frozen and kept with the revision; every later shell naming it, a push, a
+command's answer or a `shell` read, is read with an empty catalog and handed that same array. A revision names one
+content, so a catalog carried whole again under the same revision keeps the reading. The client also hands the listeners
+of its pushes its state as read, without a copy, as a local host's broadcast is handed: the router, the only listener,
+reads a few fields of it and builds what it publishes from its own read.
+
+On the owner-scale benchmark (`tests/perf/dataTransfer.perf.test.ts`, a host thread streaming), the client's time per
+push fell from 10.2 ms to 5.2 ms and the window broadcast's catalog comparison from 29.2 ms to 0.9 ms over 60 pushes
+(`docs/perf/2026-10-29-data-transfer.md`).
+
+## October 30, 2026: a command's reply carries only the thread records that changed
+
+The October 22 section left command receipts carrying every thread whole. Every command the window sends answers with
+one: a draft save at each pause in typing, Refresh on every pane at every window focus, selecting a pane, telling main
+which panes are open. At the owner's scale (293 threads) a draft save's reply was 272,706 bytes. The window spent about
+6.5 ms on each: 1.4 ms receiving it, 3.1 to 3.3 ms in the preload checking every record against the thread schema, and
+1.9 to 2.1 ms in state sharing walking every record, all fresh objects, before contextBridge copied them once more.
+
+**The main window's page asks for a reply's threads as the changed thread records since its last broadcast.** The preload gives the
+page a second command method, `commandWithChangedThreadRecords`, which sends `{ changedThreadRecords: true }` beside the command.
+Main answers it with `encodeChangedThreadRecordsReceipt`. That is `encodeReceipt`'s receipt with `host.threads` in a
+broadcast's shape (`AgentThreadsBroadcast`), measured by the same `ThreadRecordsBroadcast` from the last broadcast the
+window was delivered, and recording nothing as sent. The next broadcast is measured from the same base and carries the
+same changes. A reply before any broadcast, or after the window read the whole state, lists every record with a null
+base. Only the main window may send a command, and only it is broadcast to, so the base is always its own.
+
+**The preload still checks what crosses.** The changed records are parsed against the thread schema, as every record of
+a whole reply was, and the base, revision, removals and order structurally (`agentCommandChangedThreadRecordsReceiptSchema`).
+Superseded by the November 20, 2026 amendment below: the answer is checked for its shape, and its catalogs by their schema.
+
+**The page puts the threads back from the broadcast it holds, and moves nothing it holds.** The subscription's
+reassembly (`createThreadReassembly`) reads the reply's changed records against its held records with `peek` and keeps them
+held, so a reply never changes what the next broadcast is applied to. A thread the reply did not change is the record the
+broadcast gave, so state sharing meets it by identity. A reply that overtook the broadcast it was measured from waits for
+it (October 31, #1939): main sent that broadcast first, but the two cross separately and a busy computer can deliver the
+reply first. When the reply names a newer base than the one held, `peekOnArrival` puts it back from that broadcast the
+moment it is held, before a later one replaces it, for up to a second. A reply measured from a broadcast the window does
+not hold, an older one or one that did not come in time, reads the whole state through `AGENT_GET`. That read is begun
+for the reply alone, after it arrived, so
+it holds the reply's own command; a catalog's recovery may be shared, since its revision only advances. The next
+broadcast then lists every record. When that read fails twice, the reply carries the whole list the window was last
+broadcast, never its changed records alone, and the next broadcast carries the change. In a real window the command
+receipt journey (`tests/e2e/command-receipt.spec.ts`) types into a composer and counts no whole-state read while the
+draft saves. A page with no subscription yet asks for the whole reply. Every other caller of the preload's `command`,
+the e2e specs included, still gets every thread whole.
+
+Measured with the data-transfer benchmark at the owner's scale, a draft save's reply, three runs each: 272,706 bytes to
+11,462. The window's work fell from 1.38-1.39 ms receiving it, 3.12-3.25 ms checking it and 1.86-2.11 ms sharing it to
+0.10-0.11 ms, 0.31-0.33 ms and 0.19-0.20 ms, with 0.08-0.10 ms more to put the threads back: about 6.5 ms to 0.7 ms per
+reply (`docs/perf/2026-10-30-command-reply-threads.md`).
+
+## October 30, 2026: a paired host's shell pushes carry only the thread records that changed (#996)
+
+The October 22 section left the socket protocol untouched, so a paired host still pushed every thread record whole in
+every shell push. While a thread on the host streams, it pushes the shell up to twenty times a second to each connected
+client. On the owner-scale benchmark (`tests/perf/dataTransfer.perf.test.ts`, about 290 threads on the host) each push to
+a desktop was 232,942 bytes, about 11 KB deflated, for a change to one thread's record. The desktop's host client then
+parsed every record against the thread schema, and the router compared every one, all fresh objects, before the window's
+broadcast found the one that changed.
+
+**A host lists a new feature, `changed-thread-records`, and the protocol stays v1** (ADR-0025). Every listener lists it,
+to desktops and phones alike. A client that accepts it in hello is sent each shell push with `threads`, the changed
+thread records since the last shell push written to that connection, in the window's broadcast shape
+(`AgentChangedThreadRecords`), and with `state.host.threads` empty. The host keeps one `ThreadRecordsBroadcast` per such
+connection and encodes each push's thread list with it. A push becomes the base only once it is written. A push that
+repeats the last one, is held for Watcher's writing window or goes as a `too_large` error moves nothing. A push whose only
+news is a thread record is written, though the rest of its state repeats the last. Hello, a `shell` read and a command's
+answer still carry every record and move nothing. A `shell` read drops the base, so the push after it lists every
+record.
+
+**The desktop's host client accepts the feature wherever the host lists it, and puts each push's list back before
+anything reads it.** It keeps the records the last push carried with the page's reassembly, moved from the renderer to
+`src/shared/threadReassembly.ts` so main and the page share one. A thread that did not change is the record the client
+already holds, so the router and the window's broadcast meet it by identity. A push measured from records it does not
+hold, which should not happen on one ordered connection, is not shown. The client reads the shell whole instead, and
+the host's next push lists every record. A new connection starts with nothing held on either side.
+
+**The iPhone accepts it too, and puts each push's list back the same way** (`ThreadRecordsCache` in SottoCore, ported
+from `threadReassembly.ts`). The connection holds the records beside the catalog it holds, in socket order, and a push
+it cannot put back starts the connection again, as a catalog revision it does not hold does. The new connection's hello
+lists every record. An earlier iPhone build, the Android client and any other client that does not accept the feature
+are sent every record in every push.
+
+On the benchmark, three runs before and after on forge, with one host thread streaming for 60 pushes: a desktop push
+fell from 232,942 bytes to 11,929-11,950 (about 11,100 to about 1,970 deflated). The first push of a connection, and
+the first after a `shell` read, lists every record (205 KB). The desktop client's work on its pushes fell from
+295-303 ms to 67-73 ms, about 5 ms to 1.2 ms a push. The host's shell sends to its three clients fell from 287-293 ms to
+236-248 ms. The whole process, host, clients, router and window together, used 889-945 ms of CPU against 1,490-1,532 ms.
+The window was broadcast the same thread records as before. For a phone, a shell push after a send on the open thread
+fell from 220,462 bytes to 6,946, and reading one push on a Mac test runner from 3.88-4.44 ms for every record to 0.68 ms for
+one changed record put back (`docs/perf/2026-10-30-host-shell-thread-records.md`).
+
+## October 30, 2026: a broadcast keeps the parts that did not change
+
+The October 22 section left every field of the shell but the threads whole on every broadcast. That is the drafts, the
+receipt lists, the deliveries, the projects, the providers, the paired hosts and the settings, and nearly none of it
+changes while a reply streams. On the owner-scale benchmark a broadcast with one thread streaming was 14,580 bytes, about
+2.7 KB of it the record that changed, up to seventeen times a second. With full receipt lists the audit estimated about
+80 KB a broadcast. The page then walked every one of those parts again in state sharing, all fresh objects.
+
+**A broadcast leaves out each part that holds what the broadcast its threads are measured from held, and names it in
+`kept`** (`withKeptParts` in `agentStateBroadcast.ts`). The parts are the shell's top-level fields and its `host` fields,
+but the threads; a catalog's encoding (a revision, or the catalog whole) is a part like any other. Main keeps the parts of
+the last broadcast the window was delivered, under its thread revision, and compares each with `samePlainData`, identity
+first. It keeps nothing when the threads list every record, as after the window read the whole state: `windowRead`
+drops the parts with the threads' base, and a delivery a read voided leaves neither.
+
+**The page puts each kept part back from the broadcast it applied, before anything reads the state.** It holds the last
+broadcast whose threads it applied, as it crossed with its kept parts put back. A broadcast measured from it gets each
+kept part back as that very object, so state sharing meets it by identity. One measured from a broadcast the page does not
+hold, or naming a part it does not hold, is read whole through `AGENT_GET`, as a broadcast whose threads cannot be
+applied is. Command receipts keep carrying every part.
+
+On the owner-scale benchmark, three runs each on Owl, a broadcast with one thread streaming fell from 14,580 bytes to
+2,680, with three from 18,818 to 6,918, and a draft save's from 12,600 to 1,452. In `windowChangedThreads.perf.test.ts`
+(291 threads, three streaming) a streaming broadcast fell from 13,624-13,635 bytes to 4,358-4,410 on Owl and from 12,574
+to 4,466 on stable. The page's work per broadcast fell from 0.212-0.216 ms to 0.126-0.127 on Owl and from 0.189-0.194 to
+0.128-0.136 on stable, and main's from 0.076-0.079 to 0.062-0.065 and 0.120-0.129 to 0.113-0.118
+(`docs/perf/2026-10-30-window-kept-parts.md`).
+
+## November 1, 2026: a phone's connect lists the threads once and each provider's modes once
+
+The owner's iPhone took 10 to 30 seconds to connect to the laptop on a slow network, and under a second to forge. The
+network, the TLS and the host were not the difference: the laptop answered hello in 79 ms. The bytes were. On the
+laptop, with 632 threads and a catalog of 942 models, a connect sent the phone 4.5 to 5.7 MB, and 8.3 to 9.2 MB when the
+phone checked its deliveries with a `shell` read; forge, with 67 threads and 48 models, sent 0.23 to 0.78 MB. Phones are
+not sent compressed messages (ADR-0025, October 18 amendment).
+
+Two parts of that were sent twice. The first shell push after hello listed every thread record again (1.7 MB), because
+the October 30 amendment measured a connection's first push from nothing, and so did the push after a `shell` read. And
+every model carried its provider's modes: Devin's 846 models each carried the same 962-byte list, 814 KB of a 1 MB
+catalog.
+
+**A hello and a `shell` read name the revision of the records they list, and the next push is measured from them**, to a
+client that accepts `reply-thread-records` beside `changed-thread-records`. The listener seeds the connection's
+`ThreadRecordsBroadcast` with the records the answer lists and makes them its base once the answer is written; a send
+that had not become the base by then is voided, as a reset voids it. The answer carries `threadRecordsRevision` on its
+shell. The iPhone holds those records with the answer's envelope, in socket order, as it holds a catalog an answer
+carries: an answer's caller reads it after later pushes have been handled, so holding them there would be too late for
+the push that follows. A command's answer names nothing and moves nothing.
+
+**A catalog lists each distinct list of provider modes once, and each model names its list by its place**, to a client
+that accepts `provider-mode-lists`. Places rather than a list per provider, so a provider that ever gives two of its models
+different modes still reads exactly, and a model without modes is sent as it is, so it is never mistaken for one that
+names a list. The iPhone puts each list back before anything reads the catalog.
+
+Both are opt-ins: the desktop's own host client, the Android client and every earlier iPhone build are sent exactly what
+they were. Compressing phones' messages, the larger cut, stays a later change with its own device verification, and so
+does sending a phone only the threads it shows first.
+
+Replaying the laptop's captured hello through the listener, a phone connect fell from 4,510 KB to 2,257 KB, and from
+7,994 KB to 4,277 KB with a `shell` read; hello from 2,768 KB to 1,978 KB and the first push from 1,742 KB to 279 KB. The
+replay's before matched the installed laptop's within 1% (`docs/perf/2026-11-01-phone-connect-size.md`).
+
+### Part 2: a phone is sent only threads that are not settled, and reads the Settled shelf when asked
+
+After the first part, hello still listed every thread record: 1.48 MB of the laptop's 1,978 KB, for 632 threads of which
+625 were settled. The iPhone shows a settled thread only on its Settled shelf, folded until opened. The owner first chose,
+from three mock-ups (tag `prototype/ios-settled-shelf`, variant C), to keep the threads settled in the last seven days on
+the phone and read older ones when asked. Measured, the week was 122 of the laptop's settled threads, 256 KB of a 785 KB
+hello at about 2.1 KB a record, and the owner settles well over 50 a week, so he dropped it the same day: **only threads
+that are not settled are sent on connect**. The shelf and Threads' search read settled threads from the computer.
+
+**To a phone that accepts `settled-threads-on-request`, every shell holds back its settled threads**, and says how many
+in `settledHeldBack` (`heldBackSettled.ts`). What stays is what the phone needs to read correctly: a thread that asks the
+user something, and every thread above it in its delegation, so Needs you reads as before; one the phone observes or has
+selected, so a thread opened from the shelf stays in its list while it is open; and **every thread its list has carried
+since hello**, so a thread settled while the phone is connected, from the phone or anywhere else, stays where Settle's
+Undo puts it straight back, until the phone connects again. **`settled-threads` reads the held-back threads a page at a
+time**, newest settled first, matching a search when it names one. The settled time is the latest any settlement names,
+as the iPhone's `isSettled` reads settlement.
+
+The iPhone's shelf keeps its count, which the computer's `settledHeldBack` makes whole. Opened, it reads the first 30
+from each computer, shows them with any settled thread its lists carry as one list, newest settled first, and **Show 30
+more** reads the next. Threads' search asks each computer for the settled threads that match, a moment after typing
+stops. The iPhone keeps what it read beside its lists, so a thread opened from them is open before its computer lists
+it, and a new connection reads them afresh but for the one open.
+
+On the laptop's replayed shell, the list keeps 7 of 632 records and holds back 625. Against the week kept, measured the
+same hour: hello fell from 785 KB to 529 KB, a connect from 1,062 KB to 806 KB, and with a `shell` read from 1,887 KB to
+1,376 KB.
+
+**What was left of the hello was mostly the model catalog**, and most of that was models the phone could not use. The
+desktop keeps every model a provider has listed, marked not ready once it stops listing it, so an old thread's model
+still resolves. Devin, no longer connected on the owner's laptop, had left 846 such models; with the rest, 858 of the 942
+models were not ready, and only 5 of them were named by a thread. The iPhone's menus offer only ready models. The owner
+had part 2 carry the fix: **to a phone that accepts `usable-models`, the catalog carries ready models and any model that
+is not ready only while something names it** (`usableModels.ts`): a thread, held back or not, so one opened from the
+Settled shelf still names its model; the new-thread default; and Watcher's model now and for its next turn. The cut
+catalog counts its own revisions, so a phone sent it and a desktop sent the whole one never move one counter back and
+forth.
+
+On the laptop's replayed shell the catalog fell from 234 KB to 27 KB, 89 models, and hello from 529 KB to 321 KB; a
+connect from 806 KB to 598 KB, and with a `shell` read from 1,376 KB to 1,168 KB. From before either part, a connect fell
+from 4,510 KB to 598 KB, about an eighth (`docs/perf/2026-11-01-phone-connect-size.md`).
+
+## November 2, 2026 amendment: a command's answer to an iPhone carries only the changed thread records
+
+After #2031 an answer from the iPhone made one whole-shell trip, the command's own reply. The November 1 amendment left that
+reply listing every record the phone's list holds, though the same connection already held them all. #1897 had made the
+same cut for the window's command replies.
+
+**To a client that accepts `command-changed-thread-records` beside `changed-thread-records`, a command's answer has an empty
+`host.threads` and carries `threadRecords`**, in the shape a push's `threads` has. It is measured from the last shell push
+or seeded answer written to that connection, just before the answer is written, so `base` names what the client holds at
+that place in the socket. It moves nothing, as #1897's reply does: the next push is measured from the same records and
+carries the same changes.
+
+Unlike the window, which sends a reply and a broadcast on separate channels and so must wait when one overtakes the other
+(#1939), a socket has one order. The iPhone keeps a copy of the records it held as each reply arrives, beside the model
+catalog it keeps there for the same reason, and puts the list back from that copy when the reply's caller reads it. An answer
+it cannot put back should not happen; the connection then starts again, as for a push, and the command is never sent again.
+
+It is a new feature because protocol v1 is frozen. An earlier iPhone build, the Android client and the desktop's own host
+client are sent every record, as before.
+
+Measured on the listener with the phone's connect cuts, a reply fell from 27 KB to 4 KB on synthetic records. On real
+shells the rest of the reply is the larger part: on forge it fell from 119 KB to 84 KB, and on the laptop, worked out from
+the November 1 replay, from about 295 KB to about 279 KB (`docs/perf/2026-11-02-iphone-command-reply-threads.md`). That note
+also records what compressing phones' messages would save, which stays a later change as the November 1 amendment says.
+
+## November 5, 2026 amendment: a reply the window was broadcast ahead of still lands (#306)
+
+The router publishes a command's effect before it answers, and when no broadcast is waiting out its publish window that
+broadcast goes at once, so it reaches the window while the command is still out. `AgentContext` dropped any reply a
+broadcast arrived during, and the broadcast waited for its frame. A caller that read the state or the page after the
+command read what was there before it.
+
+**Main numbers a reply when the router builds it.** The main window's broadcasts and its replies' changed thread records
+already shared one counter in `ThreadRecordsBroadcast` (October 30 amendment), but a reply took its number as it was
+encoded, a few microtasks after it was built, and a broadcast sent in between could hold a newer state under a lower
+number. The router now tells the broadcaster each state it builds to answer a command (`replyBuilt`), and the reply takes
+the next revision then. The revision is held beside the reply, by its `host`, which the router's top-level additions leave
+in place: one counter step and one weak entry per reply, nothing read from or copied out of the state. An answer that
+remakes its `host` after it is built, as clearing threads does when it drops their history, is numbered once remade. A broadcast is
+still numbered as it is sent. That is never too early: the broadcast a command sets off holds at least the state its
+reply was built from, because only the newest state waits out a publish window. Nothing on the wire changed.
+
+**The page keeps the newest and draws it before the command answers.** `wrapAgentBridge` notes the thread revision each
+state it puts back crossed under, beside the state rather than in it, so state sharing still finds an unchanged broadcast
+unchanged (`threadRevisionOf`). `AgentContext` keeps the revision of the last broadcast that arrived or reply that landed,
+and commits a reply when its revision is higher, after the held shell, as it commits any reply. A reply a newer broadcast
+passed is still dropped, and the newer state commits in its place: the held shell, or, when a thread's detail or its
+frame already handed that shell to a transition, the newest shell received, urgently, since a queued transition is not
+drawn yet. Both commit inside `flushSync`, so React has drawn them
+by the time the command's promise resolves and a caller that reads the state or the page in its continuation finds the
+command's effect. A draft save's reply stays a transition: the composer does not watch it land. A recovery read through
+`AGENT_GET` carries no thread revision, so the page orders it by when it asked: main answers a read at once and builds a
+command's reply only once the command has run, so a reply to a command asked after the read is newer than it and lands,
+and one asked before it is dropped, since the read may hold the command's effect too (`askedAtOf`). An unnumbered state
+the page did not ask for counts as newer than every reply. A reply with no thread revision (a page with no subscription
+yet, a test bridge) is ordered as before: any broadcast during the command drops the reply.
+
+**A reply older than the window's state no longer moves the catalog counter.** The September 26 amendment recorded that a
+reply built before a catalog change and encoded after that change's broadcast took a catalog revision of its own for the
+old content, so the window made one `AGENT_GET` and the next broadcast resent the catalog in full. Two commands that run
+at once can do the same with no broadcast between them, when the later-built reply is encoded first. A reply numbered
+below the newest the window was sent, the last broadcast delivered or a reply encoded after it, is older than the
+window's state, and the window drops it. `encodeReceipt` now
+names such a reply's catalogs by the revisions they hold now, without comparing or storing its content, and the window
+resolves the newer catalog it holds. A receipt nobody numbered as it was built, such as one a test encodes directly, is
+encoded as before.
+
+## November 10, 2026: a paired host's shell pushes keep the parts that did not change (#2393)
+
+The October 30 kept parts section gave the window its kept parts and left the socket alone, so a paired host still sent
+every part of its state whole in every shell push but the thread records and the catalog. The November 10 audit measured
+it on forge's host: about 200 KB of JSON to the laptop a push, 60 KB compressed, and 209 KB to a phone, for about 4 KB of
+changed thread records. #2392 then left out of a phone's shell the five parts no phone reads, which brought a phone's push
+to about 73 KB. What was left did not change in any push the audit saw: the deliveries, the draft and follow-up receipts,
+the skill lists to a desktop, the projects, the providers and the settings.
+
+**A host lists a new feature, `kept-parts`, and the protocol stays v1** (ADR-0025). Every listener lists it, to desktops
+and phones alike. To a client whose hello accepts it beside `changed-thread-records`, a shell push leaves out each part,
+at the state's top and in its `host`, that holds what the last push written to that connection held, and names it in
+`kept` and `host.kept`, as the window's broadcast does. It is made by the window's own `withKeptParts`, told that the
+host's `threads`, `models`, `modelsRevision` and `providerModeLists` always go as made, since the threads go as changed
+thread records and the catalog by its revision. A part that changed goes whole in the push that carries the change.
+
+**Only pushes count, and the parts move with the thread records.** A push keeps parts only when its thread records are
+measured from the push before it, and the host holds each written push's parts, by reference, under that push's thread
+records' revision, on the connection's own record, so they go when the connection does. Hello, a `shell` read and a
+command's answer carry every part, as before, and give neither side parts to measure from. So the first push after a hello
+or a `shell` read, whose thread records list every record or are measured from the records the answer listed
+(`reply-thread-records`), keeps nothing, and the push after it keeps what it can. Making answers count, as
+`reply-thread-records` did for records, would have saved one whole push after each connect and each `shell` read, and
+would have had the iPhone read the answer's shell whole in socket order, a second reading of the hello that the thread
+records avoid by reading only the records; the measure is bytes per push, and pushes are what a working thread sends.
+
+**The comparison is the window's.** `samePlainData` answers by identity first. A listener reads a copy of the host's state
+for each publish, so every part is a new object and is walked, but only for a push that goes, and nothing is copied. On
+the data-transfer benchmark the process that runs the host, its clients and the window together used less CPU than
+before: what a desktop's push saves in compressing and reading is more than the walk costs.
+
+**The repeat check and Watcher's writing window read the whole state, as before.** A push whose state is byte for byte the
+last one pushed, with no events and no changed record, is not written, and moves neither the records nor the parts it
+would be measured from. A phone's push whose only news is Watcher's conversation still waits out its window. Kept parts
+are left out only once a push is going, after both checks. Watcher's page on a phone's shell carries the time it was read,
+which is new on every read, so to a phone running Watcher the page is never kept.
+
+**The clients put the parts back before anything reads the shell.** The desktop's client of a paired host puts them back
+from the push it applied last with the window's own code, moved to `src/shared/keptParts.ts`, before it reads the catalog
+or checks the shell against its schema, and holds the parts of each push it applies with its thread records. The iPhone
+(`KeptPartsCache` in SottoCore) reads which parts a push kept and carried beside its state, puts each back from the push it
+applied last, and holds the parts under the push's thread records' revision, in socket order. A push that keeps parts
+measured from another push, or names a part the push held did not have, should not happen: the desktop reads the shell
+whole with `shell`, and the host's next push keeps nothing, and the iPhone drops the connection and connects again, as
+each does for thread records it cannot place. The Android client, earlier iPhone builds and earlier desktops do not
+accept the feature and are sent every part, exactly as before.
+
+On the data-transfer benchmark at forge's size, one host thread streaming for 60 pushes, three runs before and after on
+forge: a push to a desktop fell from 200,099 bytes to 2,922 (48,290 to 48,343 deflated, to 1,127 to 1,128), and to a phone
+from 73,305 bytes to 1,882. With three threads streaming, from 204,323 to 7,146 and from 75,664 to 4,241. The parts of a
+push as the push before had them fell from 44 to 7 to a desktop and from 41 to 7 to a phone. The window was broadcast the
+same bytes as before, so the desktop's client put back the same state. The host's process used 1,409 to 1,565 ms of CPU
+for the stretch against 1,929 to 2,471 ms (`docs/perf/2026-11-10-socket-kept-parts.md`).
+
+## November 20, 2026 amendment: the preload checks a command's answer for its shape (#2733)
+
+The preload no longer parses a command's answer, a thread's history the window asks for, or a whole read of the state, with their whole schemas. Both are the state channels' own payloads, which already reach the window checked for their shape alone (`trustedState`, `src/preload/index.ts`), and parsing them cost the owner's window about 2 s a minute while they switched threads on November 20: up to 8 ms in Node for one history of 2,000 activity records, much more in the window. An answer and a whole read must still be objects with a `host`, a history one with a `threadId` or null, and each model catalog in an answer is still parsed by `agentModelCatalogRevisionSchema`, so an answer carrying a catalog whole rather than its revision is refused as before (`tests/unit/preload/agentStateForwarding.test.ts`). What a paired host sends is parsed in main, where it arrives (`socketHostService.ts`), before any of it reaches a window.
+
+## November 20, 2026 amendment: the complete list after a whole read marks what it repeats (#2733)
+
+On November 20 the owner's window read the whole state 26 times in a minute of switching threads, and the broadcast after each listed every one of their 1,070 thread records, which the page took in anew: two heavy commits for every read. The main window's read now has a number of its own (`readRevision`, `AgentStateBroadcaster.readWhole`), which the page keeps to itself with the records it handed on. The broadcast after the read still lists every record with a null base, as before, so the window can take it in whatever order it and the read's answer arrive in, but it marks the positions whose record has the same content as the read's (`AgentThreadsBroadcast.repeats`, compared with `samePlainData`). A page holding that read keeps its own copies of those records, which its sharing meets by identity; a page that does not, because the list reached it first, or the read was another caller's, takes the list as it is. A command's answer listing every record after a read is marked the same way. A recovery's read used to take every broadcast kept while it was on its way as older than its answer, since main answers `get()` in order with its broadcasts; Electron does not promise that order reaches the window, so a newer one kept then could leave the window on the older answer until the next broadcast. A kept broadcast whose thread revision is past the read's number is now taken in and shown after the answer, in the order they landed; one before it still only lends its catalogs. A read whose answer names no number is handled as before. Only the first complete list delivered after a read is marked. An earlier version of this change made the read the next broadcast's base, which depends on Electron delivering a reply before the broadcasts sent after it, which it does not promise, and was not merged. On main at the owner's thread count, a missed broadcast's whole read left two commits taking in 1,111 records anew, about 10 to 14 ms each in Node; it now leaves one, and the list after it no longer ranks among the three slowest commits (`tests/perf/threadSwitchSharing.perf.test.ts`).
+
+## November 20, 2026 amendment: Watcher's page is kept when only its time moved (#2755)
+
+The November 10 amendment said Watcher's page on a phone's shell carries the time it was read, new on every read, so to a phone running Watcher the page is never kept. That held, and it cost the most: every shell a phone was pushed, for news of any thread, carried Watcher's whole page again, its 200 newest messages and up to 500 receipts, and on the owner's laptop that was most of the 50 to 120 KB/s it sent the iPhone while it lagged. A phone's push now carries the page under the time it carried when the page last changed, so a page with nothing new is the part the phone holds and is kept like any other; one that changed goes whole, under its new read time. ADR-0025's November 20 amendment says how the listener chooses the time and keeps the phone's check that a page is not older than the one it shows. No field is added and no client changes: the iPhone already puts a kept `watcher` part back, and Android is not sent the page.

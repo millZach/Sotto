@@ -73,6 +73,12 @@ describe('SettingsView', () => {
     expect(update).toHaveBeenCalledWith({ browserWithoutAsking: false })
   })
 
+  it('has no picture switch on a build without inline media (ADR-0170, part 7)', async () => {
+    render(<SettingsView {...baseProps()} />)
+    await selectCategory('Threads')
+    expect(screen.queryByRole('switch', { name: 'Show every picture and video an agent makes' })).toBeNull()
+  })
+
   it('turns letting agents draw visuals in threads off through the ordinary patch flow (ADR-0056)', async () => {
     const user = userEvent.setup()
     const update = vi.fn(async () => true)
@@ -232,7 +238,9 @@ describe('SettingsView', () => {
     await selectCategory('Appearance')
     await user.selectOptions(screen.getByRole('combobox', { name: 'Reduced motion' }), 'on')
     await selectCategory('Dictation')
-    await user.click(screen.getByRole('radio', { name: '2 min' }))
+    const limit = screen.getByRole('slider', { name: 'Recording limit' })
+    fireEvent.change(limit, { target: { value: '6' } })
+    fireEvent.pointerUp(limit)
     await user.click(screen.getByRole('switch', { name: 'Sound cues' }))
     await selectCategory('Dictation')
     await user.click(screen.getByRole('switch', { name: 'Whitespace formatting' }))
@@ -241,7 +249,7 @@ describe('SettingsView', () => {
     expect(screen.getByText("Saves transcripts on this computer to search and reuse. With it off, Sotto saves no text but still keeps each dictation's time, length, word count and app name. Turning it off deletes saved checkpoints right away.")).toBeInTheDocument()
     await user.click(screen.getByRole('switch', { name: 'Keep local history' }))
     expect(update).toHaveBeenCalledWith({ reducedMotion: 'on' })
-    expect(update).toHaveBeenCalledWith({ maxRecordingSeconds: 120 })
+    expect(update).toHaveBeenCalledWith({ maxRecordingSeconds: 900 })
     expect(update).toHaveBeenCalledWith({ soundCues: false })
     expect(update).toHaveBeenCalledWith({ formatWhitespace: false })
     expect(update).toHaveBeenCalledWith({ startMinimized: true })

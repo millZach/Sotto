@@ -31,6 +31,7 @@ function createBridge(overrides: Partial<SottoBridge> = {}): SottoBridge {
     platform: 'win32',
     listRecoveryNotices: vi.fn(async () => []),
     onRecoveryNotice: vi.fn(() => () => undefined),
+    dismissPastePermissionNotice: vi.fn(async () => OK),
     getSettings: vi.fn(async () => ({ ...DEFAULT_SETTINGS })),
     updateSettings: vi.fn(async (patch) => ({ ...DEFAULT_SETTINGS, ...patch })),
     resetSettings: vi.fn(async () => ({ ...DEFAULT_SETTINGS })),
@@ -61,6 +62,7 @@ function createBridge(overrides: Partial<SottoBridge> = {}): SottoBridge {
     onSpeechModelStatus: vi.fn(() => () => undefined),
     checkOpenRouterKey: vi.fn(async () => ({ ok: false as const, reason: 'unconfigured' as const })),
     listOpenRouterModels: vi.fn(async () => ({ ok: false as const, reason: 'network' as const })),
+    listCloudSpeechModels: vi.fn(async () => ({ ok: false as const, reason: 'network' as const })),
     ensureMicrophoneAccess: vi.fn(async () => true),
     getUpdateStatus: vi.fn(async () => ({ ok: false as const, reason: 'unavailable' as const })),
     checkForUpdates: vi.fn(async () => ({ ok: false as const, reason: 'unavailable' as const })),
@@ -68,6 +70,7 @@ function createBridge(overrides: Partial<SottoBridge> = {}): SottoBridge {
     installUpdate: vi.fn(async () => OK),
     onUpdateStatus: vi.fn(() => () => undefined),
     onUpdateCheckRequested: vi.fn(() => () => undefined),
+    onSettingsRequested: vi.fn(() => () => undefined),
     getStartup: vi.fn(async () => ({ enabled: false })),
     setStartup: vi.fn(async (enabled) => ({ enabled })),
     showApp: vi.fn(async () => undefined),
@@ -465,7 +468,7 @@ describe('AppProvider dictation integration', () => {
 
 describe('production controller seam', () => {
   it('constructs the recorder, local transcriber, and sound cue player through injectable factories', async () => {
-    const recorder = { start: vi.fn(async () => undefined), stop: vi.fn(async () => null), cancel: vi.fn(async () => undefined) }
+    const recorder = { start: vi.fn(async (onReady: () => void) => { onReady() }), stop: vi.fn(async () => null), cancel: vi.fn(async () => undefined) }
     const transcriber = { transcribe: vi.fn(), cancel: vi.fn(), dispose: vi.fn() }
     const cuePlayer = { playStart: vi.fn(), playStop: vi.fn() }
     const createRecorder = vi.fn(() => recorder)
@@ -483,6 +486,7 @@ describe('production controller seam', () => {
 
     await controller.start()
     expect(createRecorder).toHaveBeenCalledOnce()
+    expect(controller.getState().status).toBe('listening')
     expect(bindings.publishWidgetState).toHaveBeenCalled()
     controller.dispose()
     expect(transcriber.dispose).toHaveBeenCalledOnce()

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import type { AgentThread } from '../../shared/agents'
 import { GIT_PULL_REQUEST_LINKS_MAX, pullRequestKey } from '../../shared/gitPullRequests'
-import { watcherEvidenceSchema, type WatcherEvidence, type WatcherThreadTarget } from '../../shared/watcher'
+import { watcherEvidenceSchema, type WatcherBugBotReview, type WatcherEvidence, type WatcherThreadTarget } from '../../shared/watcher'
 
 /**
  * Digests already made of short JSON, by that JSON. Every pass asks again for the same IDs and scopes of every watched
@@ -46,6 +46,8 @@ export interface PullRequestObservation {
   availability: 'available' | 'unavailable'; reason?: 'read-failed' | 'rate-limited'
   checks?: 'passed' | 'failed' | 'pending' | 'unknown'; checksObservedAt?: string; checkCount?: number; reviewApproved?: boolean
   autoMerge?: boolean
+  /** The latest marked Bug Bot review against this head. Coverage says nothing about approval or merge eligibility. */
+  bugBotReview?: WatcherBugBotReview
   /** Whether GitHub says the branch conflicts with its base; absent when it has not worked that out. */
   conflicting?: boolean
   /** Whether the review decision asks for changes. */
@@ -54,17 +56,51 @@ export interface PullRequestObservation {
   remarks?: string
   /** Whether every check the base branch requires passed on `head`, as babysitting reads it (ADR-0061). */
   requiredPassed?: boolean
+  /**
+   * Where Sotto can read which checks a merge needs: how many of them are still to finish on `head`, one GitHub has not
+   * made yet included, and how many other checks are still running (#2116), which the merge train waits for too (#2432).
+   */
+  pendingChecks?: { required: number; optional: number }
 }
 /**
  * What a pull request says that needs Watcher (#1190), beyond the evidence it keeps: a conflict, a review asking for
  * changes, its required checks passing on a head, and how many times its comments or reviews moved since Sotto first read
  * them. In memory only, like evidence; `observedAt` keeps a late read from undoing a newer one.
  */
-interface PullRequestAttention { conflicting?: boolean; changesRequested?: boolean; remarks?: string; remarksMoved: number; requiredPassedHead?: string; observedAt: string }
+interface PullRequestAttention { conflicting?: boolean; changesRequested?: boolean; remarks?: string; remarksMoved: number; requiredPassedHead?: string
+  /** What `pendingChecks` said of `head`: words for the news, never a reason to wake Watcher. */
+  pending?: { head: string; required: number; optional: number }
+  observedAt: string }
+/** Whether checks are still running on the commit whose required checks passed, as the last read that counted them said. */
+function checksStillRunning(said: Pick<PullRequestAttention, 'requiredPassedHead' | 'pending'>): boolean {
+  return said.requiredPassedHead !== undefined && said.pending?.head === said.requiredPassedHead && said.pending.required + said.pending.optional > 0
+}
 /** One thing a pull request says that needs Watcher, and the key that tells it from what Watcher was told before. */
-export type WatcherAttentionKind = 'checks-failed' | 'checks-passed' | 'required-passed' | 'merged' | 'closed' | 'approved' | 'changes-requested' | 'conflicting' | 'remarks'
+export type WatcherAttentionKind = 'checks-failed' | 'checks-passed' | 'required-passed' | 'merged' | 'closed' | 'approved' | 'changes-requested' | 'conflicting' | 'remarks' | 'bug-bot-review'
 /** `returns` counts how often the fact came back after it was gone, so checks that fail again on a commit are a new fact. */
 export interface WatcherAttentionFact { readonly pr: string; readonly kind: WatcherAttentionKind; readonly key: string; readonly returns: number }
+/**
+ * Whether an attention fact's key says a pull request merged. A merge never counts a return (`recount`), so its key is always
+ * the plain one `heldFacts` makes; a key with returns has a number where the kind would be.
+ */
+export const isMergeFact = (key: string): boolean => (JSON.parse(key) as unknown[])[1] === 'merged'
+/**
+ * An attention fact's parts, by its key: the pull request, the kind and the detail `heldFacts` gave it (the head, for
+ * checks), whether or not the fact came back and carries a return count. Callers compare facts by these, not by the key's form.
+ */
+export function attentionFactParts(key: string): { readonly pr: unknown; readonly kind: unknown; readonly detail: unknown } {
+  const parsed = JSON.parse(key) as unknown[]
+  const [pr, kind, detail] = parsed.length === 2 && typeof parsed[0] === 'string' && typeof parsed[1] === 'number' ? JSON.parse(parsed[0]) as unknown[] : parsed
+  return { pr, kind, detail }
+}
+/**
+ * The pull request facts that wake Watcher by themselves (#2226, Zach's pick on November 5, 2026): checks failed, the
+ * required checks passed (all checks passing says they did), and a merge. The rest, approved, a review asking for changes,
+ * comments or reviews that moved, a Bug Bot review, a conflict and a close, ride with the next news that wakes it.
+ * The required checks passing is a fact only once no check is still running on that commit (#2432): the merge train waits
+ * for every check, so that or every check passing is what sends a thread to merge, beside its READY TO MERGE (#2229).
+ */
+export const WAKING_ATTENTION: ReadonlySet<WatcherAttentionKind> = new Set(['checks-failed', 'checks-passed', 'required-passed', 'merged'])
 /** The kinds evidence does not hold, which an evidence event compares beside its facts. */
 const BESIDE_EVIDENCE: ReadonlySet<WatcherAttentionKind> = new Set(['required-passed', 'changes-requested', 'conflicting', 'remarks'])
 export interface CheckpointObservation {
@@ -84,9 +120,32 @@ const ENDED_KINDS: ReadonlySet<WatcherAttentionKind> = new Set(['merged', 'close
  */
 interface PullRequestLife { linkedEnded?: true; merged?: true; state?: NonNullable<PullRequestObservation['state']>; closedAt?: number }
 
+/** How long a pull request's or working copy's fact stays fresh after it was read, while its thread is connected. */
+const FRESH_MS = 5 * 60_000
+/** One thread's facts by slot. It counts its changes, so a read made since the last one can be handed out again. */
+class EvidenceSlots extends Map<string, WatcherEvidence> {
+  revision = 0
+  override set(slot: string, item: WatcherEvidence): this { this.revision++; return super.set(slot, item) }
+  override delete(slot: string): boolean { const had = super.delete(slot); if (had) this.revision++; return had }
+  override clear(): void { this.revision++; super.clear() }
+}
+/**
+ * What `read` made of one thread's facts, connected or not: the list, the slots' revision it was made at, and the span of
+ * clock times over which each fact stays as fresh or as stale as the list says.
+ */
+interface EvidenceRead { readonly revision: number; readonly from: number; readonly until: number; readonly items: WatcherEvidence[] }
+/** The read of a thread with no facts, the same list each time. */
+const NO_EVIDENCE = Object.freeze([]) as unknown as WatcherEvidence[]
+
 /** Bounded in-memory facts only. Never keep raw errors, file paths, tool inputs, output or review bodies. */
 export class WatcherEvidenceStore {
-  private readonly entries = new Map<string, Map<string, WatcherEvidence>>()
+  private readonly entries = new Map<string, EvidenceSlots>()
+  /**
+   * Each thread's last read, connected and not, kept with its slots so it goes when they do. Watcher's room reads every
+   * thread's facts on every publish, about 730 times a minute on the owner's laptop on November 13, 2026, and making each
+   * list again was most of what a room build grew by since the Owl before.
+   */
+  private readonly reads = new WeakMap<EvidenceSlots, { connected?: EvidenceRead; disconnected?: EvidenceRead }>()
   private readonly attending = new Map<string, Map<string, PullRequestAttention>>()
   /**
    * Each attention fact of a thread, whether it holds now and how often it came back after it was gone (#1190). In memory
@@ -99,17 +158,34 @@ export class WatcherEvidenceStore {
    * only: after a restart a pass counts from Sotto's first read of it.
    */
   private readonly passing = new Map<string, Map<string, { head: string | undefined; since: string }>>()
+  /**
+   * Pull request keys per thread whose checks have passed at least once (#2229), so even before READY TO MERGE arrives
+   * their re-running checks still hold other GO MERGE turns from landing in the middle of them.
+   */
+  private readonly everPassed = new Map<string, Set<string>>()
+  /**
+   * Each pull request in the merge train by thread and pull request key (#2229): since when its thread sent READY TO MERGE,
+   * and that READY TO MERGE's head. Non-ready green PRs stay out of the train until their thread sends `ready_to_merge`.
+   * Kept in memory from `WatcherService`'s saved `readyPullRequests` and restored on startup (#2826).
+   */
+  private readonly trains = new Map<string, Map<string, { since: string; ready?: { head: string; at: string } }>>()
   /** The thread keys written since `removeMissing` last ran, which the next run may have to let go of. */
   private readonly written = new Set<string>()
   /** Each pull request's life by thread and pull request key (#1146): whether its merge or close is news, and its flips. */
   private readonly lives = new Map<string, Map<string, PullRequestLife>>()
+  /**
+   * The pull requests a connected owning roster has let go of, by thread (ADR-0073, November 2, 2026). A paired host's own
+   * store can keep a fact long after its thread left the branch, and reports it on every reconcile: taken in again, each
+   * one was a new fact, and each pass took it out again. Those reports are ignored until the thread links it again.
+   */
+  private readonly unlinked = new Map<string, Set<string>>()
   constructor(private readonly now: () => number = Date.now) {}
   put(slot: string, input: Omit<WatcherEvidence, 'id'>): boolean {
     const id = evidenceIdentity(slot, input)
     const parsed = watcherEvidenceSchema.safeParse({ ...input, id })
     if (!parsed.success) return false
     const item = parsed.data
-    const key = targetKey(item.target), entries = this.entries.get(key) ?? new Map<string, WatcherEvidence>()
+    const key = targetKey(item.target), entries = this.entries.get(key) ?? new EvidenceSlots()
     const previous = entries.get(slot)
     if (slot.endsWith(':checks')) this.notePassing(key, slot, item, previous)
     // Clock-only refreshes preserve ordering; only a real change becomes a recent fact.
@@ -120,26 +196,79 @@ export class WatcherEvidenceStore {
     this.written.add(key)
     return previous?.id !== id
   }
-  /** `key` is the target's key, when the caller has already built it: the room reads every target's evidence on every publish. */
+  /**
+   * `key` is the target's key, when the caller has already built it: the room reads every target's evidence on every publish.
+   * The list is shared and frozen: a read with the thread's facts unchanged, and none of them turned stale or fresh by the
+   * clock since, hands out the very list the read before made.
+   */
   read(target: WatcherThreadTarget, connected = true, now = Date.now(), key = targetKey(target)): WatcherEvidence[] {
     const entries = this.entries.get(key)
-    return [...entries?.entries() ?? []].slice(-EVIDENCE_PROJECTION_MAX).map(([slot, item]) => {
+    if (!entries) return NO_EVIDENCE
+    const reads = this.reads.get(entries), kept = connected ? reads?.connected : reads?.disconnected
+    if (kept && kept.revision === entries.revision && kept.from < now && now <= kept.until) return kept.items
+    // A fact read at `at` is fresh while the clock is at most `at` + FRESH_MS, and stale after: the list holds between the
+    // moment the latest stale one turned, not counting it, and the moment the first fresh one turns.
+    let from = -Infinity, until = Infinity
+    const items = [...entries].slice(-EVIDENCE_PROJECTION_MAX).map(([slot, item]) => {
       const prefix = slot.startsWith('host:github:') ? 'host:github:' : 'pr:'
-      const unread = item.source === 'github' && item.url ? entries?.get(prefix + pullRequestKey(item.url)) : undefined
-      return { ...item,
-        ...connected ? (['github', 'working-copy'].includes(item.source) && now - Date.parse(item.observedAt) > 5 * 60_000 ? { freshness: 'stale' as const } : {})
+      const unread = item.source === 'github' && item.url ? entries.get(prefix + pullRequestKey(item.url)) : undefined
+      const turns = connected && (item.source === 'github' || item.source === 'working-copy') ? Date.parse(item.observedAt) + FRESH_MS : NaN
+      const stale = now > turns
+      if (stale) from = Math.max(from, turns); else if (!Number.isNaN(turns)) until = Math.min(until, turns)
+      return Object.freeze({ ...item,
+        ...connected ? (stale ? { freshness: 'stale' as const } : {})
           : { freshness: 'stale' as const, availability: 'unavailable' as const, reason: 'disconnected' as const },
         ...connected && unread?.availability === 'unavailable' && (unread.reason === 'read-failed' || unread.reason === 'rate-limited') ? { freshness: 'stale' as const, availability: 'unavailable' as const, ...(unread.reason ? { reason: unread.reason } : {}) } : {},
-      }
+        ...item.bugBotReview && (!connected || unread?.availability === 'unavailable')
+          ? { bugBotReview: { ...item.bugBotReview, coverage: 'unknown' as const } } : {},
+      })
     })
+    Object.freeze(items)
+    this.reads.set(entries, { ...reads, [connected ? 'connected' : 'disconnected']: { revision: entries.revision, from, until, items } })
+    return items
   }
   private notePassing(key: string, slot: string, item: WatcherEvidence, previous: WatcherEvidence | undefined): void {
     const passing = this.passing.get(key) ?? new Map<string, { head: string | undefined; since: string }>()
     const kept = passing.get(slot)
     if (item.checksState !== 'passed') passing.delete(slot)
-    else if (!kept || kept.head !== item.headId || previous?.checksState !== 'passed') passing.set(slot, { head: item.headId, since: item.observedAt })
+    else {
+      if (!kept || kept.head !== item.headId || previous?.checksState !== 'passed') passing.set(slot, { head: item.headId, since: item.observedAt })
+      const prKey = slot.replace(/^(?:host:github:|pr:)/u, '').replace(/:checks$/u, '')
+      const seen = this.everPassed.get(key) ?? new Set<string>()
+      seen.delete(prKey); seen.add(prKey)
+      while (seen.size > EVIDENCE_CACHE_MAX) seen.delete(seen.values().next().value!)
+      this.everPassed.set(key, seen)
+      this.written.add(key)
+    }
     while (passing.size > EVIDENCE_CACHE_MAX) passing.delete(passing.keys().next().value!)
     if (passing.size) { this.passing.set(key, passing); this.written.add(key) } else this.passing.delete(key)
+  }
+  /** Whether this pull request's checks have ever been observed passing on this thread (#2229). */
+  hasChecksEverPassed(target: WatcherThreadTarget, url: string): boolean {
+    return this.everPassed.get(targetKey(target))?.has(pullRequestKey(url) ?? url) === true
+  }
+  private joinTrain(key: string, pr: string, at: string): Map<string, { since: string; ready?: { head: string; at: string } }> {
+    const train = this.trains.get(key) ?? new Map<string, { since: string; ready?: { head: string; at: string } }>()
+    if (!train.has(pr)) train.set(pr, { since: at })
+    while (train.size > EVIDENCE_CACHE_MAX) train.delete(train.keys().next().value!)
+    this.trains.set(key, train); this.written.add(key)
+    return train
+  }
+  /** A thread said its pull request is READY TO MERGE at `head` (#2229): it joins the train, if it had not, and keeps the newest such word. */
+  noteReady(target: WatcherThreadTarget, url: string, head: string, at: string): void {
+    const pr = pullRequestKey(url) ?? url, entry = this.joinTrain(targetKey(target), pr, at).get(pr)!
+    if (!entry.ready || Date.parse(entry.ready.at) <= Date.parse(at)) entry.ready = { head, at }
+  }
+  /** Since when a pull request has been in the merge train, and the newest READY TO MERGE its thread sent, or undefined while it is not in it. */
+  trainOf(target: WatcherThreadTarget, url: string): { readonly since: string; readonly ready?: { readonly head: string; readonly at: string } } | undefined {
+    return this.trains.get(targetKey(target))?.get(pullRequestKey(url) ?? url)
+  }
+  /** The commit a pull request is on, as Sotto last read it from GitHub; undefined when no read says. */
+  headOf(target: WatcherThreadTarget, url: string): string | undefined {
+    const link = pullRequestKey(url) ?? url, entries = this.entries.get(targetKey(target))
+    for (const prefix of ['pr:', 'host:github:']) { const head = entries?.get(`${prefix}${link}:checks`)?.headId; if (head) return head }
+    for (const prefix of ['pr:', 'host:github:']) { const head = entries?.get(`${prefix}${link}`)?.headId; if (head) return head }
+    return undefined
   }
   /**
    * Since when a pull request's checks have passed on the commit it is on, as Sotto first saw them pass, or undefined
@@ -173,10 +302,10 @@ export class WatcherEvidenceStore {
       .map(item => { const { id, observedAt, ...said } = item; void id; void observedAt; return JSON.stringify(said) }).sort())
   }
   /**
-   * The pull request facts that need Watcher (#1190): checks failed or passed on a head, its required checks passed on a
+   * The pull request facts Watcher is told of (#1190): checks failed or passed on a head, its required checks passed on a
    * head, merged or closed, approved or asked for changes, a conflict, and each move of its comments or reviews. A fact here
-   * that was not there before wakes Watcher; a pending check, a new head, a check count or auto-merge alone does not, and
-   * rides with what does.
+   * that was not there before is news; only those of WAKING_ATTENTION wake Watcher (#2226), and the rest, like a pending
+   * check, a new head, a check count or auto-merge, ride with what does.
    */
   attentionFacts(target: WatcherThreadTarget): WatcherAttentionFact[] {
     const returning = this.returning.get(targetKey(target))
@@ -218,7 +347,7 @@ export class WatcherEvidenceStore {
     }
     const ended = new Map<string, 'merged' | 'closed'>()
     for (const [pr, { state }] of newest) if (state !== 'open') ended.set(pr, state)
-    const passed = new Set<string>(), heads = new Map<string, Set<string>>()
+    const passed = new Set<string>(), running = new Set<string>(), heads = new Map<string, Set<string>>()
     for (const item of entries?.values() ?? []) {
       if (item.source !== 'github' || !item.url || item.availability !== 'available') continue
       const pr = pullRequestKey(item.url) ?? item.url
@@ -226,15 +355,20 @@ export class WatcherEvidenceStore {
       if (item.headId) heads.set(pr, (heads.get(pr) ?? new Set()).add(item.headId))
       if (item.checksState === 'failed' || item.checksState === 'passed') add(pr, `checks-${item.checksState}`, item.headId ?? '')
       if (item.checksState === 'passed') passed.add(JSON.stringify([pr, item.headId ?? '']))
+      if (item.checksState === 'pending') running.add(JSON.stringify([pr, item.headId ?? '']))
       if (item.githubReviewApproved === true) add(pr, 'approved')
+      if (item.bugBotReview) add(pr, 'bug-bot-review', JSON.stringify([item.headId, item.bugBotReview]))
     }
     for (const [pr, state] of ended) if (!this.lives.get(key)?.get(pr)?.linkedEnded) add(pr, state)
     for (const [pr, said] of this.attending.get(key) ?? []) {
       if (ended.has(pr)) continue
       // Every check passing already says the required ones did.
-      // Only on the commit the pull request is on now, as evidence last read it.
+      // Only on the commit the pull request is on now, as evidence last read it, and only once no check is still running
+      // there (#2432): the merge train waits for every check, so a pass while others run is no news yet, and once they
+      // finish it says an optional one did not pass, which holds no merge.
       const onHead = said.requiredPassedHead !== undefined && (!heads.get(pr)?.size || heads.get(pr)!.has(said.requiredPassedHead))
-      if (onHead && !passed.has(JSON.stringify([pr, said.requiredPassedHead]))) add(pr, 'required-passed', said.requiredPassedHead!)
+      const onThatHead = JSON.stringify([pr, said.requiredPassedHead])
+      if (onHead && !checksStillRunning(said) && !running.has(onThatHead) && !passed.has(onThatHead)) add(pr, 'required-passed', said.requiredPassedHead!)
       if (said.conflicting) add(pr, 'conflicting')
       if (said.changesRequested) add(pr, 'changes-requested')
       if (said.remarksMoved) add(pr, 'remarks', String(said.remarksMoved))
@@ -253,6 +387,21 @@ export class WatcherEvidenceStore {
     for (const fact of this.attentionFacts(target)) byPr.set(fact.pr, (byPr.get(fact.pr) ?? new Set()).add(fact.kind))
     return byPr
   }
+  /**
+   * How many checks each pull request's newest commit still waits on, by pull request, for the words a wake-up carries
+   * (#2116): those its base branch's rules require and the others. Only on the commit evidence last read it on.
+   */
+  pendingChecks(target: WatcherThreadTarget): Map<string, { required: number; optional: number }> {
+    const key = targetKey(target), heads = new Map<string, Set<string>>(), pending = new Map<string, { required: number; optional: number }>()
+    for (const item of this.entries.get(key)?.values() ?? []) if (item.source === 'github' && item.url && item.headId) {
+      const pr = pullRequestKey(item.url) ?? item.url
+      heads.set(pr, (heads.get(pr) ?? new Set()).add(item.headId))
+    }
+    for (const [pr, said] of this.attending.get(key) ?? []) {
+      if (said.pending && (!heads.get(pr)?.size || heads.get(pr)!.has(said.pending.head))) pending.set(pr, { required: said.pending.required, optional: said.pending.optional })
+    }
+    return pending
+  }
   /** The facts evidence does not hold, so a change to them is a change too. */
   attentionIdentity(target: WatcherThreadTarget): string[] {
     return this.attentionFacts(target).filter(fact => BESIDE_EVIDENCE.has(fact.kind) || fact.returns > 0).map(fact => fact.key).sort()
@@ -262,7 +411,10 @@ export class WatcherEvidenceStore {
     for (const key of this.attending.keys()) if (!targets.has(key)) this.attending.delete(key)
     for (const key of this.returning.keys()) if (!targets.has(key)) this.returning.delete(key)
     for (const key of this.passing.keys()) if (!targets.has(key)) this.passing.delete(key)
+    for (const key of this.everPassed.keys()) if (!targets.has(key)) this.everPassed.delete(key)
+    for (const key of this.trains.keys()) if (!targets.has(key)) this.trains.delete(key)
     for (const key of this.lives.keys()) if (!targets.has(key)) this.lives.delete(key)
+    for (const key of this.unlinked.keys()) if (!targets.has(key)) this.unlinked.delete(key)
     this.written.clear()
   }
   /**
@@ -273,12 +425,12 @@ export class WatcherEvidenceStore {
   removeMissingOf(moved: Iterable<string>, listed: (key: string) => boolean): void {
     for (const key of [...this.written, ...moved]) {
       if (listed(key)) continue
-      this.entries.delete(key); this.attending.delete(key); this.returning.delete(key); this.passing.delete(key); this.lives.delete(key)
+      this.entries.delete(key); this.attending.delete(key); this.returning.delete(key); this.passing.delete(key); this.everPassed.delete(key); this.trains.delete(key); this.lives.delete(key); this.unlinked.delete(key)
     }
     this.written.clear()
   }
   /** Every thread key the store holds anything for, for verifying mode. */
-  heldKeys(): Set<string> { return new Set([...this.entries.keys(), ...this.attending.keys(), ...this.returning.keys(), ...this.passing.keys(), ...this.lives.keys()]) }
+  heldKeys(): Set<string> { return new Set([...this.entries.keys(), ...this.attending.keys(), ...this.returning.keys(), ...this.passing.keys(), ...this.everPassed.keys(), ...this.trains.keys(), ...this.lives.keys(), ...this.unlinked.keys()]) }
   observeThread(thread: AgentThread, target: WatcherThreadTarget, observedAt: string): boolean {
     let changed = false
     const turn = thread.lastTurn
@@ -298,10 +450,14 @@ export class WatcherEvidenceStore {
     const links = new Set(prs.map(pr => pullRequestKey(pr.url)))
     const entries = this.entries.get(targetKey(target))
     // Only a connected owning roster calls this. A bounded fact projection alone never removes a link.
-    for (const slot of entries?.keys() ?? []) {
+    for (const [slot, item] of entries ?? []) {
       const prefix = slot.startsWith('host:github:') ? 'host:github:' : slot.startsWith('pr:') ? 'pr:' : undefined
-      if (prefix && ![...links].some(link => slot === prefix + link || slot.startsWith(prefix + link + ':'))) { entries!.delete(slot); changed = true }
+      if (!prefix || [...links].some(link => slot === prefix + link || slot.startsWith(prefix + link + ':'))) continue
+      entries!.delete(slot); changed = true
+      if (prefix === 'host:github:' && item.url) this.letGo(target, pullRequestKey(item.url) ?? item.url)
     }
+    const unlinked = this.unlinked.get(targetKey(target))
+    for (const pr of unlinked ?? []) if (links.has(pr)) unlinked!.delete(pr)
     const attending = this.attending.get(targetKey(target))
     for (const pr of attending?.keys() ?? []) if (!links.has(pr)) attending!.delete(pr)
     const lives = this.lives.get(targetKey(target))
@@ -336,7 +492,7 @@ export class WatcherEvidenceStore {
    * that changed. A read older than the one kept says nothing new, as evidence ignores a late answer for an earlier head.
    */
   private attend(target: WatcherThreadTarget, read: PullRequestObservation): boolean {
-    if (read.conflicting === undefined && read.changesRequested === undefined && read.remarks === undefined && read.requiredPassed === undefined) return false
+    if (read.conflicting === undefined && read.changesRequested === undefined && read.remarks === undefined && read.requiredPassed === undefined && read.pendingChecks === undefined) return false
     const key = targetKey(target), pr = pullRequestKey(read.url) ?? read.url
     const byPr = this.attending.get(key) ?? new Map<string, PullRequestAttention>()
     const before = byPr.get(pr) ?? { remarksMoved: 0, observedAt: read.observedAt }, after = { ...before, observedAt: read.observedAt }
@@ -346,6 +502,8 @@ export class WatcherEvidenceStore {
     if (read.requiredPassed !== undefined) { if (read.requiredPassed && read.head) after.requiredPassedHead = read.head; else delete after.requiredPassedHead }
     // A read of another commit, whatever it says of its checks, ends the pass of the one before.
     else if (read.head && after.requiredPassedHead !== undefined && after.requiredPassedHead !== read.head) delete after.requiredPassedHead
+    if (read.pendingChecks && read.head) after.pending = { head: read.head, ...read.pendingChecks }
+    else if (read.head && after.pending && (read.requiredPassed !== undefined || after.pending.head !== read.head)) delete after.pending
     // The first read of its remarks is where they stand, not news; each move after it is.
     if (read.remarks !== undefined) { if (before.remarks !== undefined && before.remarks !== read.remarks) after.remarksMoved++; after.remarks = read.remarks }
     byPr.set(pr, after)
@@ -353,7 +511,7 @@ export class WatcherEvidenceStore {
     this.attending.set(key, byPr)
     this.written.add(key)
     return after.conflicting !== before.conflicting || after.changesRequested !== before.changesRequested || after.remarksMoved !== before.remarksMoved
-      || after.requiredPassedHead !== before.requiredPassedHead
+      || after.requiredPassedHead !== before.requiredPassedHead || checksStillRunning(after) !== checksStillRunning(before)
   }
   /** Paired observations share fact replacement rules, but shell link summaries cannot erase owning-host facts. */
   paired(fact: WatcherEvidence): boolean {
@@ -361,7 +519,15 @@ export class WatcherEvidenceStore {
     if (changed && fact.source === 'github') this.recount(fact.target)
     return changed
   }
+  /** Notes that a connected owning roster let go of this pull request, so a paired host's reports of it are ignored. */
+  private letGo(target: WatcherThreadTarget, pr: string): void {
+    const key = targetKey(target), unlinked = this.unlinked.get(key) ?? new Set<string>()
+    unlinked.delete(pr); unlinked.add(pr)
+    while (unlinked.size > GIT_PULL_REQUEST_LINKS_MAX) unlinked.delete(unlinked.values().next().value!)
+    this.unlinked.set(key, unlinked); this.written.add(key)
+  }
   private pairedFact(fact: WatcherEvidence): boolean {
+    if (fact.source === 'github' && fact.url && this.unlinked.get(targetKey(fact.target))?.has(pullRequestKey(fact.url) ?? fact.url)) return false
     if (fact.source === 'github' && fact.url) return this.observePullRequest(fact.target, {
       url: fact.url, head: fact.headId ?? null, observedAt: fact.observedAt,
       availability: fact.availability === 'available' ? 'available' : 'unavailable',
@@ -371,6 +537,7 @@ export class WatcherEvidenceStore {
       ...(fact.checkCount !== undefined ? { checkCount: fact.checkCount } : {}),
       ...(fact.githubReviewApproved !== undefined ? { reviewApproved: fact.githubReviewApproved } : {}),
       ...(fact.githubAutoMergeEnabled !== undefined ? { autoMerge: fact.githubAutoMergeEnabled } : {}),
+      ...(fact.bugBotReview !== undefined ? { bugBotReview: fact.bugBotReview } : {}),
     }, 'host:github:')
     const { id: _id, ...input } = fact; void _id
     return this.put(`host:${fact.source}:${fact.referenceId ?? fact.url ?? ''}`, input)
@@ -378,6 +545,7 @@ export class WatcherEvidenceStore {
   private observePullRequest(target: WatcherThreadTarget, read: PullRequestObservation, prefix: string): boolean {
     const slot = prefix + pullRequestKey(read.url), entries = this.entries.get(targetKey(target))
     const previous = entries?.get(slot), available = read.availability === 'available'
+    const reviewBefore = entries?.get(slot + ':bug-bot-review')?.bugBotReview
     // Read before a new head clears the pull request's facts: a new commit never unmerges it.
     const stateBefore = entries?.get(slot + ':state')?.pullRequestState
     const head = available ? read.head ?? undefined : previous?.headId ?? read.head ?? undefined
@@ -406,6 +574,9 @@ export class WatcherEvidenceStore {
         fact: read.reviewApproved ? 'review-approved' : 'pull-request-observed', githubReviewApproved: read.reviewApproved })
       if (head && read.autoMerge !== undefined) put(slot + ':auto-merge', { ...common,
         fact: read.autoMerge ? 'auto-merge-observed' : 'pull-request-observed', githubAutoMergeEnabled: read.autoMerge })
+      const bugBotReview = read.bugBotReview ?? (previous?.headId !== head && reviewBefore
+        ? { coverage: 'unknown' as const, commit: null, url: null } : undefined)
+      if (bugBotReview) put(slot + ':bug-bot-review', { ...common, fact: 'pull-request-observed', bugBotReview })
     }
     put(slot, { ...common, fact: 'pull-request-observed', freshness: available ? 'fresh' : read.reason ? 'stale' : 'unknown',
       ...(read.reason ? { reason: read.reason } : !available ? { reason: 'checks-unavailable' as const } : {}) })

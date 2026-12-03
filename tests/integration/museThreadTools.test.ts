@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
 import { BrowserAgentServer, type BrowserAgentTools } from '../../src/main/agents/browserAgentServer'
 import { museToolName } from '../../src/main/agents/museRequests'
-import { MuseRejected, MuseRpc } from '../../src/main/agents/museRpc'
+import { MuseRejected, MuseRpc, museCommandId } from '../../src/main/agents/museRpc'
 import { ThreadToolServer, type ScopedThreadTools } from '../../src/main/agents/threadToolServer'
 import { VISUAL_MCP_SERVER, visualizeDefinition } from '../../src/main/agents/visualTools'
 import { browserToolDefinitions } from '../../src/main/tools/browserAgentTools'
@@ -207,7 +207,7 @@ it('answers capabilityRequired when a client sends servers it never asked to att
   const rpc = new MuseRpc(process.execPath, [resolve('tests/fixtures/fakeMuseAgent.mjs'), f.root, 'serve'], f.root, process.env, 5000, () => undefined, () => undefined)
   closing.push(async () => { rpc.close(); await rpc.closed })
   await rpc.request('initialize', { clientInfo: { name: 'sotto', version: '0' } })
-  const refused = await rpc.request('session/start', { commandId: randomUUID(), workspaceRoot: f.root,
+  const refused = await rpc.request('session/start', { commandId: museCommandId(), workspaceRoot: f.root,
     config: { mcpServers: { sotto_browser: { transport: 'streamableHttp', url: 'http://127.0.0.1:9/mcp' } } } }).catch((error: unknown) => error)
   expect(refused).toBeInstanceOf(MuseRejected)
   expect((refused as MuseRejected).kind).toBe('capabilityRequired')

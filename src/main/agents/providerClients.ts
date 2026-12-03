@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { access, constants, open, readdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises'
+import { access, constants, lstat, open, readdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { setTimeout as delay } from 'node:timers/promises'
 import { basename, delimiter, dirname, isAbsolute, join, relative, sep } from 'node:path'
@@ -13,31 +13,80 @@ import { findOpenCodeExecutable, opencodeEnvironment, opencodePassword, type Ope
 import { compareMuseVersions, installMuseClient, museByHand, museInstallForExecutable, musePublishedVersion, museReleaseChannel, museResponseText, MUSE_FEED_BYTES, type MuseChannel, type MuseMakerInstall } from './museClientInstall'
 import { findGrokExecutable } from './grokRpc'
 import { compareCursorVersions, cursorEnvironment, cursorInstallRoot, cursorProgramOf, cursorPublishedVersion, findCursorExecutable, parseCursorVersion } from './cursorRpc'
+import { findHermesExecutable } from './hermesRpc'
 import { findDeepSeekExecutable } from './deepseekRpc'
-import { findClaudeExecutable } from './subscriptionClaude'
+import { CLAUDE_PACKAGE, findClaudeExecutable } from './subscriptionClaude'
 import { findCli, miseDataFolder, withCliPath } from './cliLookup'
 import { findExecutable as findCodexExecutable } from './subscriptionCodex'
+import { antigravityInstallFolders, findAntigravityExecutable } from './antigravityLookup'
+import { AntigravityRuntime, managedAntigravityExecutable } from './antigravityInstall'
 
 /** The package whose `latest` tag says what each client has published. Devin ships inside its own app. */
 export const CLIENT_PACKAGES: Readonly<Partial<Record<ProviderId, string>>> = {
-  claude: '@anthropic-ai/claude-code', codex: '@openai/codex', grok: '@xai-official/grok',
+  claude: CLAUDE_PACKAGE, codex: '@openai/codex', grok: '@xai-official/grok',
   // OpenCode 2's package; OpenCode 1 is `opencode-ai`, and Sotto never moves an install between them (ADR-0087).
   opencode: '@opencode/cli',
   deepseek: '@deepseek-ai/dsh',
 }
 const REGISTRY = 'https://registry.npmjs.org'
-/** How often each machine asks again while Sotto stays open, so a client published meanwhile is noticed (ADR-0042). */
-export const CLIENT_CHECK_INTERVAL_MS = 5 * 60 * 1000
 /**
- * How long an answer from the registry or Muse's channel feed is reused. Shorter than the check interval, so no
- * five-minute check ever reads an answer kept from the one before; it spares the registry only the checks that come
- * together, as when several providers connect at once. An explicit check asks afresh whatever is kept.
+ * How often each machine asks again while Sotto stays open, so a client published meanwhile is noticed within the hour
+ * (ADR-0042, amended November 10, 2026): 24 checks a day for each connected client where every five minutes made 288.
+ */
+export const CLIENT_CHECK_INTERVAL_MS = 60 * 60 * 1000
+/**
+ * How soon a client whose registry or feed gave no version is asked again, rather than at the next hourly check: 5, 10
+ * and then 20 minutes later, and after those only at the hourly check until it answers. Only the clients that went
+ * unanswered are asked. Its first answer gives its next failure all three again, so a client whose registry never
+ * answers is asked three times more a day than one whose registry does, and the others not once more.
+ */
+export const CLIENT_RETRY_DELAYS_MS: readonly number[] = Object.freeze([5 * 60 * 1000, 10 * 60 * 1000, 20 * 60 * 1000])
+/**
+ * How long an answer from the registry or Muse's channel feed is reused. The hourly check and its retries ask afresh, so
+ * this spares the registry only the checks that come together, as when several providers connect at once, and a check
+ * on connect never reads an answer more than a few minutes old. An explicit check asks afresh whatever is kept.
  */
 const PUBLISHED_CACHE_MS = 4 * 60 * 1000
 const REGISTRY_TIMEOUT_MS = 10_000
 const REGISTRY_MAX_BYTES = 256 * 1024
 const UPDATE_TIMEOUT_MS = 5 * 60 * 1000
 const published = z.object({ version: z.string().min(1).max(64) })
+/** Claude Code's own release feed, which its native installer and `claude update` read (ADR-0165). */
+const CLAUDE_RELEASES = 'https://downloads.claude.ai/claude-code-releases'
+/** A channel answers with one version on a line, `2.1.314`, so anything longer is not an answer. */
+const CLAUDE_RELEASE_BYTES = 64
+const CLAUDE_RELEASE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u
+const claudeSettings = z.object({ autoUpdatesChannel: z.enum(['latest', 'stable']).optional() })
+/** The release channel a native Claude Code follows. */
+export type ClaudeReleaseChannel = 'latest' | 'stable'
+/** The folder Claude Code reads an organisation's managed settings from, by Claude Code's own documentation. */
+export function claudeManagedFolder(platform: NodeJS.Platform = process.platform): string {
+  return platform === 'win32' ? 'C:\\Program Files\\ClaudeCode' : platform === 'darwin' ? '/Library/Application Support/ClaudeCode' : '/etc/claude-code'
+}
+/** The channel one settings file names, or undefined when it names none or cannot be read. */
+async function channelIn(file: string): Promise<ClaudeReleaseChannel | undefined> {
+  try {
+    const settings = claudeSettings.safeParse(JSON.parse(await readFile(file, 'utf8')))
+    return settings.success ? settings.data.autoUpdatesChannel : undefined
+  } catch { return undefined }
+}
+/**
+ * The channel `claude update` installs from: `autoUpdatesChannel` in managed settings, which Claude Code lets nothing
+ * override (`managed-settings.json`, then each `managed-settings.d/*.json` in name order, the last naming one winning),
+ * else in the user's own settings in `CLAUDE_CONFIG_DIR` or `~/.claude`, else `latest`, Claude Code's default.
+ */
+export async function claudeReleaseChannel(environment: NodeJS.ProcessEnv = process.env, managedFolder = claudeManagedFolder()): Promise<ClaudeReleaseChannel> {
+  const dropIns = (await readdir(join(managedFolder, 'managed-settings.d')).catch(() => [] as string[]))
+    .filter(name => name.toLowerCase().endsWith('.json') && !name.startsWith('.')).sort()
+  let managed: ClaudeReleaseChannel | undefined
+  for (const file of [join(managedFolder, 'managed-settings.json'), ...dropIns.map(name => join(managedFolder, 'managed-settings.d', name))]) {
+    managed = await channelIn(file) ?? managed
+  }
+  if (managed) return managed
+  const configured = environment.CLAUDE_CONFIG_DIR
+  const home = configured && isAbsolute(configured) ? configured : join(homedir(), '.claude')
+  return await channelIn(join(home, 'settings.json')) ?? 'latest'
+}
 
 export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>
 /**
@@ -60,25 +109,66 @@ export type RunLike = (executable: string, args: readonly string[], asNode?: boo
 const MANAGED_ELSEWHERE = [`${sep}.bun${sep}`, `${sep}pnpm${sep}`, `${sep}.pnpm${sep}`, `${sep}.volta${sep}`, `${sep}.mise${sep}`, `${sep}mise${sep}installs${sep}`, `${sep}.asdf${sep}`, 'homebrew', 'linuxbrew']
 /** The managers above that are not Homebrew, whose own Node may hold an npm global root of its own. */
 const OTHER_PACKAGE_MANAGERS = MANAGED_ELSEWHERE.filter(marker => marker !== 'homebrew' && marker !== 'linuxbrew')
-/** yarn classic's global packages (`%LOCALAPPDATA%\Yarn\Data\global`, `~/.config/yarn/global`), which the OpenCode lookup searches. */
-const YARN_GLOBAL = [`${sep}yarn${sep}data${sep}global${sep}`, `${sep}yarn${sep}global${sep}`, `${sep}.yarn${sep}`]
+/**
+ * yarn classic's global packages (`%LOCALAPPDATA%\Yarn\Data\global`, the older `%LOCALAPPDATA%\Yarn\config\global`,
+ * `~/.config/yarn/global`), which the lookup reaches through Yarn's launchers.
+ */
+const YARN_GLOBAL = [`${sep}yarn${sep}data${sep}global${sep}`, `${sep}yarn${sep}config${sep}global${sep}`, `${sep}yarn${sep}global${sep}`, `${sep}.yarn${sep}`]
+/** The variables bun, pnpm and Yarn take their own folder from, which can be anywhere the user put it. */
+const MANAGER_HOMES = ['BUN_INSTALL', 'PNPM_HOME', 'YARN_GLOBAL_FOLDER']
+const variableOf = (environment: NodeJS.ProcessEnv, name: string): string | undefined =>
+  Object.entries(environment).find(([key]) => key.toLowerCase() === name.toLowerCase())?.[1]
+
+/**
+ * Whether a manager other than npm owns this copy: by one of its folders in the path the copy was found at or in its
+ * real path (pnpm's global package is a link into its `.pnpm` store, and the launcher names the link), or by lying
+ * under the folder bun's, pnpm's or Yarn's own variable names. Those managers lay a global package out the way npm
+ * does, so `npm install -g --prefix` over their copy would install a second one beside it and leave theirs as it was
+ * (ADR-0042).
+ */
+async function ownedByAnotherManager(executable: string, environment: NodeJS.ProcessEnv, markers: readonly string[]): Promise<boolean> {
+  const paths = [...new Set([executable, await realpath(executable).catch(() => executable)])]
+  if (paths.some(path => [...markers, ...YARN_GLOBAL].some(marker => path.toLowerCase().includes(marker)))) return true
+  const named = MANAGER_HOMES.map(name => variableOf(environment, name)).filter((value): value is string => Boolean(value) && isAbsolute(value!))
+  // The folder as the variable names it and as it really is: a copy found by its real path lies under the real folder.
+  const homes = [...new Set([...named, ...await Promise.all(named.map(home => realpath(home).catch(() => home)))])]
+  return paths.some(path => homes.some(directory => within(path, directory)))
+}
 
 /** The client's own home, when its own installer owns the binary there: `~/.local/bin/claude.exe`. */
-function ownHome(provider: ProviderId, environment: NodeJS.ProcessEnv): readonly string[] {
+function ownHome(provider: ProviderId, environment: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): readonly string[] {
   const home = homedir()
   if (provider === 'claude') return [join(home, '.local', 'bin'), join(home, '.claude')]
   if (provider === 'grok') return [grokBin(environment)]
   // OpenCode 2's install script (`opencode.ai/v2/install`) puts it here, and `opencode upgrade` updates it in place.
   if (provider === 'opencode') return [join(home, '.opencode', 'bin')]
   // Cursor's installer keeps each version in its own folder and `agent update` replaces them (ADR-0128).
-  if (provider === 'cursor') return [cursorInstallRoot(environment), ...(process.platform === 'win32' ? [] : [join(home, '.local', 'bin')])].filter((folder): folder is string => Boolean(folder))
+  if (provider === 'cursor') return [cursorInstallRoot(environment), ...(platform === 'win32' ? [] : [join(home, '.local', 'bin')])].filter((folder): folder is string => Boolean(folder))
+  // Google's Antigravity CLI installer puts `agy` here, and `agy update` updates it in place (ADR-0212).
+  if (provider === 'antigravity') return antigravityInstallFolders(environment, platform)
   return []
 }
 function grokBin(environment: NodeJS.ProcessEnv): string {
   return join(environment.GROK_HOME && isAbsolute(environment.GROK_HOME) ? environment.GROK_HOME : join(homedir(), '.grok'), 'bin')
 }
+/** A folder spelled one way: `/` as `\` on Windows, without a trailing separator, in any case. */
+const folderSpelling = (value: string): string => (sep === '\\' ? value.replace(/\//gu, '\\') : value).replace(/[\\/]+$/u, '').toLowerCase()
+/** Whether a path lies below a folder, however either is spelled: `D:/tools/`, `D:\tools\` and `D:\tools` are one folder. */
 const within = (path: string, directory: string): boolean =>
-  path.toLowerCase().startsWith(`${directory.toLowerCase()}${sep}`)
+  folderSpelling(path).startsWith(`${folderSpelling(directory)}${sep}`)
+const sameFolder = (left: string, right: string, platform: NodeJS.Platform): boolean => {
+  const clean = (value: string): string => value.replace(/[\\/]+$/u, '')
+  return platform === 'win32' ? clean(left).toLowerCase() === clean(right).toLowerCase() : clean(left) === clean(right)
+}
+/** Standalone Antigravity binary name in Google's install folder (`agy` or `antigravity`, `.exe` on Windows). */
+function antigravityStandaloneCommand(executable: string, platform: NodeJS.Platform): 'agy' | 'antigravity' | undefined {
+  const name = basename(executable)
+  if (platform === 'win32') {
+    const lower = name.toLowerCase()
+    return lower === 'agy.exe' ? 'agy' : lower === 'antigravity.exe' ? 'antigravity' : undefined
+  }
+  return name === 'agy' || name === 'antigravity' ? name : undefined
+}
 
 /** The platform part of a client's platform package name: `darwin-arm64`, `linux-x64-musl`, `win32-x64`. */
 const PLATFORM_PACKAGE = /^(?:darwin|linux|win32)-(?:x64|arm64)(?:-[a-z0-9]+)?$/u
@@ -124,14 +214,26 @@ async function npmPackageFolder(packageName: string, executable: string, environ
   const linked = real !== undefined && dirname(real) !== await realpath(bin).catch(() => bin)
   const grokVersionLink = packageName === CLIENT_PACKAGES.grok && real !== undefined && !linked
     && bin.toLowerCase() === grokBin(environment ?? {}).toLowerCase() && GROK_VERSIONED.test(basename(real))
-  const roots = [...inside > 0 ? [parts.slice(0, inside + 1).join(sep)] : [], ...ownPrefix, ...environment ? npmGlobalRoots(environment) : []]
+  const globalRoots = environment ? npmGlobalRoots(environment) : []
+  // Windows has no link to resolve, so a root claims a binary outside the package only where npm puts its launcher, directly
+  // in the root's prefix (`%APPDATA%\npm\claude.cmd`): a native Claude Code in `~\.local\bin` is not an old copy's in
+  // `%APPDATA%\npm\node_modules`, nor one in a prefix of `~`, `~\.local` or `~\lib`. Grok Build is the exception, because its
+  // npm install script copies grok.exe to `~\.grok\bin` (ADR-0042).
+  const grokCopy = packageName === CLIENT_PACKAGES.grok && bin.toLowerCase() === grokBin(environment ?? {}).toLowerCase()
+  const roots = [...inside > 0 ? [parts.slice(0, inside + 1).join(sep)] : [], ...ownPrefix, ...globalRoots]
   for (const root of roots) {
     const folder = join(root, ...names)
     const mustResolve = real !== undefined && inside <= 0 && ((ownPrefix.includes(root) && !grokVersionLink) || linked)
     if (mustResolve && !within(real, await realpath(folder).catch(() => folder))) continue
+    if (platform === 'win32' && inside <= 0 && !grokCopy && !npmLauncherOf(folder, packageName, bin)) continue
     try { await access(join(folder, 'package.json'), constants.F_OK); return folder } catch { /* Try the next global layout. */ }
   }
   return undefined
+}
+/** True when `bin` is where npm on Windows puts a global package's launchers: the package's prefix itself. */
+function npmLauncherOf(folder: string, packageName: string, bin: string): boolean {
+  const prefix = npmPrefixOf(folder, packageName, 'win32')
+  return prefix !== undefined && prefix.toLowerCase() === bin.toLowerCase()
 }
 /**
  * The prefix npm installed a global package under: `<prefix>/lib/node_modules/<package>`, or on Windows
@@ -262,6 +364,10 @@ export async function miseToolOf(provider: ProviderId, executable: string, envir
 /** The channel that owns an install, and for mise the tool it is installed as. */
 export interface ClientInstall {
   readonly channel: ClientChannel; readonly miseTool?: string; readonly muse?: MuseMakerInstall
+  /** True when Sotto's own managed download owns this Antigravity install (`<dataDir>/antigravity/runtime/`). */
+  readonly antigravityManaged?: boolean
+  /** The standalone Antigravity command name (`agy` or `antigravity`) for by-hand display. */
+  readonly antigravityCommand?: 'agy' | 'antigravity'
   /** For a copy another package manager owns, the command that manager updates it with, which Sotto shows and never runs. */
   readonly byHand?: readonly string[]
   /**
@@ -336,7 +442,19 @@ export async function detectClientInstall(provider: ProviderId, executable: stri
   if (!executable || !isAbsolute(executable)) return { channel: 'unknown' }
   const lower = executable.toLowerCase()
   const packageName = CLIENT_PACKAGES[provider]
-  const inOwnHome = ownHome(provider, environment).some(directory => within(executable, directory))
+  if (provider === 'antigravity') {
+    const command = antigravityStandaloneCommand(executable, platform)
+    if (!command) return { channel: 'unknown' }
+    const folders = antigravityInstallFolders(environment, platform)
+    if (!folders.some(folder => sameFolder(dirname(executable), folder, platform))) return { channel: 'unknown' }
+    const real = await realpath(executable).catch(async () => (await lstat(executable).catch(() => undefined))?.isSymbolicLink() ? undefined : executable)
+    if (!real || !antigravityStandaloneCommand(real, platform)) return { channel: 'unknown' }
+    if ([executable, real].some(path => MANAGED_ELSEWHERE.some(marker => path.toLowerCase().includes(marker)))) return { channel: 'unknown' }
+    const resolvedFolders = await Promise.all(folders.map(folder => realpath(folder).catch(() => folder)))
+    if (![...folders, ...resolvedFolders].some(folder => sameFolder(dirname(real), folder, platform))) return { channel: 'unknown' }
+    return { channel: 'self-update', antigravityCommand: command }
+  }
+  const inOwnHome = ownHome(provider, environment, platform).some(directory => within(executable, directory))
   if (!inOwnHome) {
     const miseTool = await miseToolOf(provider, executable, environment)
     if (miseTool) return { channel: 'mise', miseTool }
@@ -344,11 +462,9 @@ export async function detectClientInstall(provider: ProviderId, executable: stri
   if (provider === 'opencode') {
     const real = await realpath(executable).catch(() => executable)
     // bun, pnpm, yarn, Volta and asdf lay a global package out the way npm does, so they are asked before npm: `npm install -g`
-    // over their copy would install a second one and leave theirs as it was (ADR-0042).
-    if ([executable, real].some(path => [...OTHER_PACKAGE_MANAGERS, ...YARN_GLOBAL].some(marker => path.toLowerCase().includes(marker)))) return { channel: 'unknown' }
-    // bun and pnpm can live anywhere their own variable says, which the OpenCode lookup searches too.
-    const managerHomes = ['BUN_INSTALL', 'PNPM_HOME'].map(name => environment[name]).filter((value): value is string => Boolean(value) && isAbsolute(value!))
-    if ([executable, real].some(path => managerHomes.some(directory => within(path, directory)))) return { channel: 'unknown' }
+    // over their copy would install a second one and leave theirs as it was (ADR-0042). Homebrew is not among them here:
+    // OpenCode's npm package under Homebrew's Node is npm's.
+    if (await ownedByAnotherManager(executable, environment, OTHER_PACKAGE_MANAGERS)) return { channel: 'unknown' }
     // npm's copy is npm's even under Homebrew's Node (`/opt/homebrew/lib/node_modules/@opencode/cli`), so npm is asked
     // before Homebrew (mise was asked above). Only the program's own prefix counts, so an npm package elsewhere on the
     // machine never claims a copy Homebrew, the install script or a system package put there.
@@ -360,7 +476,9 @@ export async function detectClientInstall(provider: ProviderId, executable: stri
     if (byHand) return { channel: 'unknown', byHand }
     return inOwnHome ? { channel: 'self-update' } : { channel: 'unknown' }
   }
-  if (MANAGED_ELSEWHERE.some(marker => lower.includes(marker))) return { channel: 'unknown' }
+  // The lookup follows pnpm's and Yarn's launchers on Windows to the program inside their global package, which they lay
+  // out as npm does, so ownership is judged as OpenCode's is: by both paths and by the managers' own folders.
+  if (await ownedByAnotherManager(executable, environment, MANAGED_ELSEWHERE)) return { channel: 'unknown' }
   // Only a copy Cursor's own installer put in its version folders updates itself; any other copy is left to whoever installed it.
   if (provider === 'cursor') {
     const real = await realpath(executable).catch(() => executable)
@@ -414,7 +532,9 @@ export function byHandFor(provider: ProviderId, install: ClientInstall, platform
       if (install.npmPrefix !== undefined && prefix === undefined) return undefined
       return [`npm install -g${prefix ? ` --prefix ${prefix}` : ''} --allow-scripts=${packageName} ${packageName}@latest`]
     }
-    case 'self-update': return provider === 'muse' && install.muse ? museByHand(install.muse) : provider === 'claude' || provider === 'grok' ? [`${provider} update`]
+    case 'self-update': return provider === 'muse' && install.muse ? museByHand(install.muse)
+      : provider === 'antigravity' ? (install.antigravityManaged ? undefined : [`${install.antigravityCommand ?? 'agy'} update`])
+      : provider === 'claude' || provider === 'grok' ? [`${provider} update`]
       : provider === 'opencode' ? ['opencode upgrade'] : provider === 'cursor' ? ['agent update'] : undefined
     case 'mise': {
       if (!install.miseTool) return undefined
@@ -457,7 +577,7 @@ export interface UpdateAction {
   readonly installStep?: { readonly mise: string; readonly tool: string; readonly packageName: string }
   /**
    * A mise install of one published version: before it runs, mise's cache of the tool is cleared and its version list
-   * is asked whether it has `version`. `releaseAge` says this mise takes the release-age flag.
+   * is asked what it holds of `version`, which decides whether the install runs and how a failed one is worded. `releaseAge` says this mise takes the release-age flag.
    */
   readonly miseList?: { readonly tool: string; readonly version: string; readonly releaseAge: boolean }
 }
@@ -608,6 +728,12 @@ export interface ProviderClientsOptions {
   readonly platform?: NodeJS.Platform
   /** Sotto's own Cursor folder: `agent update` runs with it, never with the user's own Cursor folder (ADR-0128). */
   readonly cursorConfigDirectory?: string
+  /** Where Claude Code's managed settings are read: the system folder Claude Code reads, by default. */
+  readonly claudeManagedFolder?: string
+  /** The runtime's directory, under which Sotto keeps the `agy` it downloads. Without it Antigravity is never installed by Sotto. */
+  readonly antigravityDirectory?: string
+  /** The managed `agy`, injected by tests; made from `antigravityDirectory` otherwise. */
+  readonly antigravity?: AntigravityRuntime
 }
 
 /**
@@ -626,7 +752,10 @@ export class ProviderClients {
   private readonly nodePath: string
   private readonly opencodeFolders: OpenCodeFolders | undefined
   private readonly cursorConfigDirectory: string | undefined
+  private readonly claudeManagedFolder: string
   private readonly platform: NodeJS.Platform
+  /** The `agy` Sotto downloads and verifies itself, as T3 Code does: Install and Update run it rather than an installer. */
+  readonly antigravity: AntigravityRuntime | undefined
   constructor(options: ProviderClientsOptions = {}) {
     this.fetchImpl = options.fetchImpl ?? ((url, init) => fetch(url, init))
     this.run = options.run ?? defaultRun
@@ -637,7 +766,38 @@ export class ProviderClients {
     this.nodePath = options.nodePath ?? process.execPath
     this.opencodeFolders = options.opencodeFolders
     this.cursorConfigDirectory = options.cursorConfigDirectory
+    this.claudeManagedFolder = options.claudeManagedFolder ?? claudeManagedFolder()
     this.platform = options.platform ?? process.platform
+    this.antigravity = options.antigravity ?? (options.antigravityDirectory ? new AntigravityRuntime({ directory: options.antigravityDirectory, fetchImpl: this.fetchImpl, platform: this.platform }) : undefined)
+  }
+
+  /**
+   * A copy Sotto downloaded (`antigravity/runtime/`) is updated by Sotto's verified download; a standalone copy in
+   * Google's default install folder (`~/.local/bin` on macOS/Linux, `%LOCALAPPDATA%\agy\bin` or `~/.local/bin` on
+   * Windows, not owned by another package manager) updates itself in place with `agy update` (ADR-0212). Any other copy,
+   * such as a custom binary path or a manager-owned install, is named and never replaced. With no `agy` at all, Install
+   * downloads one.
+   */
+  private async antigravityInstall(executable: string | undefined, environment: NodeJS.ProcessEnv): Promise<ClientInstall> {
+    const runtime = this.antigravity
+    if (!executable) return runtime ? { channel: 'self-update', antigravityManaged: true } : { channel: 'unknown' }
+    if (runtime) {
+      const real = await realpath(executable).catch(() => executable)
+      const root = runtime.root
+      const realRoot = await realpath(root).catch(() => root)
+      if ([executable, real].some(path => within(path, root) || within(path, realRoot))) {
+        return { channel: 'self-update', antigravityManaged: true }
+      }
+    }
+    return detectClientInstall('antigravity', executable, environment, this.platform)
+  }
+
+  private async publishedAntigravityVersion(afresh: boolean): Promise<string | undefined> {
+    const key = 'antigravity:manifest', cached = this.cache.get(key)
+    if (!afresh && cached && cached.expiresAt > this.now()) return cached.version
+    const version = (await (this.antigravity ?? new AntigravityRuntime({ directory: '', fetchImpl: this.fetchImpl, platform: this.platform })).latest())?.version
+    if (version) this.cache.set(key, { version, expiresAt: this.now() + PUBLISHED_CACHE_MS })
+    return version
   }
 
   /**
@@ -647,6 +807,8 @@ export class ProviderClients {
   async publishedVersion(provider: ProviderId, museChannel: MuseChannel = 'muse-stable', afresh = false): Promise<string | undefined> {
     if (provider === 'muse') return this.publishedMuseVersion(museChannel, afresh)
     if (provider === 'cursor') return this.publishedCursorVersion(afresh)
+    // Google's platform manifest, the one Antigravity's own updater reads (the research note, "Launch").
+    if (provider === 'antigravity') return this.publishedAntigravityVersion(afresh)
     const packageName = CLIENT_PACKAGES[provider]
     if (!packageName) return undefined
     const cached = this.cache.get(packageName)
@@ -681,6 +843,25 @@ export class ProviderClients {
     } catch { return undefined }
   }
 
+  /**
+   * The version a native Claude Code's channel offers, the one `claude update` installs. npm's `latest` tag can be ahead
+   * of it for hours, and a native install offered that version could not reach it (ADR-0165).
+   */
+  private async publishedClaudeNativeVersion(channel: ClaudeReleaseChannel, afresh: boolean): Promise<string | undefined> {
+    const key = `claude-native:${channel}`, cached = this.cache.get(key)
+    if (!afresh && cached && cached.expiresAt > this.now()) return cached.version
+    try {
+      const response = await this.fetchImpl(`${CLAUDE_RELEASES}/${channel}`, { redirect: 'error', signal: AbortSignal.timeout(REGISTRY_TIMEOUT_MS), headers: { accept: 'text/plain' } })
+      if (!response.ok) { await response.body?.cancel().catch(() => undefined); return undefined }
+      const body = await response.text()
+      if (body.length > CLAUDE_RELEASE_BYTES) return undefined
+      const version = body.trim()
+      if (!CLAUDE_RELEASE.test(version)) return undefined
+      this.cache.set(key, { version, expiresAt: this.now() + PUBLISHED_CACHE_MS })
+      return version
+    } catch { return undefined }
+  }
+
   private async publishedMuseVersion(channel: MuseChannel, afresh: boolean): Promise<string | undefined> {
     // Even an untyped caller cannot turn a channel response or a setting into another endpoint.
     if (channel !== 'muse-stable' && channel !== 'muse-canary') return undefined
@@ -699,13 +880,22 @@ export class ProviderClients {
 
   /**
    * One client's reading. `installed` is the version the adapter connected to; without one nothing is claimed. `afresh`
-   * asks the registry or channel feed rather than reusing an answer it gave a few minutes ago.
+   * asks the registry or channel feed rather than reusing an answer it gave a few minutes ago. `unanswered` hears when
+   * the registry or feed was asked and gave no version, which the reading itself does not say.
    */
   async check(provider: ProviderId, installed: string, executable: string | undefined,
-    environment: NodeJS.ProcessEnv = process.env, options: { readonly afresh?: boolean } = {}): Promise<ProviderClientUpdate> {
-    const install = await detectClientInstall(provider, executable, environment, this.platform)
+    environment: NodeJS.ProcessEnv = process.env, options: { readonly afresh?: boolean; readonly unanswered?: () => void } = {}): Promise<ProviderClientUpdate> {
+    if (provider === 'hermes') return { id: provider, installed, behind: false, channel: 'unknown', canInstall: false, checkedAt: new Date(this.now()).toISOString(), state: 'idle' }
+    const install = provider === 'antigravity' ? await this.antigravityInstall(executable, environment) : await detectClientInstall(provider, executable, environment, this.platform)
     const museChannel = provider === 'muse' ? await museReleaseChannel(executable, environment) : undefined
-    const latest = install.channel === 'devin-app' || provider === 'muse' && museChannel === undefined ? undefined : await this.publishedVersion(provider, museChannel, options.afresh === true)
+    // A native Claude Code is compared with what its own updater can install, and an npm one with npm's `latest` (ADR-0165).
+    const claudeChannel = provider === 'claude' && install.channel === 'self-update' ? await claudeReleaseChannel(environment, this.claudeManagedFolder) : undefined
+    // Devin ships inside its app and a Muse with no channel has none to ask, so neither is asked anything.
+    const asks = install.channel !== 'devin-app' && !(provider === 'muse' && museChannel === undefined)
+    const latest = !asks ? undefined
+      : claudeChannel ? await this.publishedClaudeNativeVersion(claudeChannel, options.afresh === true)
+      : await this.publishedVersion(provider, museChannel, options.afresh === true)
+    if (asks && latest === undefined) options.unanswered?.()
     const behind = provider === 'muse'
       ? Boolean(latest && (compareMuseVersions(installed, latest) ?? 0) < 0)
       : provider === 'cursor' ? Boolean(latest && parseCursorVersion(installed) && compareCursorVersions(installed, latest) < 0)
@@ -714,7 +904,9 @@ export class ProviderClients {
     const target = behind ? latest : undefined
     const action = await updateActionFor(provider, install, executable, this.npmPath, this.misePath, this.miseReleaseAgeFlag, target)
     const byHand = action?.byHand ?? byHandFor(provider, install, process.platform, false, target)
-    const makerUpdate = provider === 'muse' && Boolean(install.muse)
+    // Sotto's own `agy` is updated by Sotto's download, a step that is not a command (as Muse's maker update is not).
+    // A standalone `agy` in Google's default folder updates itself with `agy update` via `updateActionFor`.
+    const makerUpdate = (provider === 'muse' && Boolean(install.muse)) || (provider === 'antigravity' && install.antigravityManaged === true)
     return {
       id: provider, installed, ...(latest ? { published: latest } : {}), behind, channel: install.channel,
       ...(makerUpdate ? { steps: 1 } : action ? { command: action.command, steps: action.installStep ? 2 : 1 } : byHand ? { command: commandOf(install, byHand, target) } : {}),
@@ -726,11 +918,17 @@ export class ProviderClients {
   /**
    * Install the published version through the channel that owns this install. `onStep` hears each step as it starts,
    * counted from 1: Grok Build under mise has two, the upgrade and then its package's install step. `version` is the
-   * published version the check found, which mise installs by name once its version list has it.
+   * published version the check found, which mise installs by name unless its version list holds another build of it.
    */
   async install(provider: ProviderId, executable: string | undefined,
     environment: NodeJS.ProcessEnv = process.env, onStep?: (step: number) => void, version?: string): Promise<InstallResult> {
-    const install = await detectClientInstall(provider, executable, environment, this.platform)
+    const install = provider === 'antigravity' ? await this.antigravityInstall(executable, environment) : await detectClientInstall(provider, executable, environment, this.platform)
+    if (provider === 'antigravity' && install.antigravityManaged && this.antigravity) {
+      onStep?.(1)
+      const installed = await this.antigravity.install()
+      return installed.ok ? { ok: true, detail: `Antigravity is now ${installed.version}.` }
+        : { ok: false, step: 1, failure: installed.failure === 'download' ? 'download' : 'installer', detail: installed.detail }
+    }
     if (provider === 'muse' && install.muse) {
       onStep?.(1)
       const updated = await installMuseClient(install.muse, environment, {
@@ -748,9 +946,13 @@ export class ProviderClients {
         : `Sotto does not know how ${PROVIDER_LABELS[provider]} was installed, so it will not replace it.` }
     }
     onStep?.(1)
-    if (action.miseList && await this.miseLists(action.executable, action.miseList, action.env) === false) {
-      return { ok: false, step: 1, failure: 'not-listed', detail: `mise does not list ${PROVIDER_LABELS[provider]} ${action.miseList.version} yet, so Sotto did not install it. Nothing was changed. Try again later.` }
-    }
+    // A list without the version does not stop the install: mise then installs the version as named, fetching that one
+    // release. On October 27, 2026 GitHub's list of Codex releases timed out, mise's versions host stopped at
+    // 0.164.0-alpha.12 and `mise ls-remote codex` ended at 0.163.0 with any cache cleared, yet `mise install codex@0.165.0`
+    // installed it. A list holding another build of the version does stop it, since mise would install that build instead.
+    const listing = action.miseList ? await this.miseLists(action.executable, action.miseList, action.env) : undefined
+    const notListed = action.miseList && `mise does not list ${PROVIDER_LABELS[provider]} ${action.miseList.version} yet, so Sotto could not install it. Nothing was changed. Try again later.`
+    if (listing === 'other-build' && notListed) return { ok: false, step: 1, failure: 'not-listed', detail: notListed }
     // Elsewhere npm deletes a running program's folder like any other, so nothing is left to clear.
     const packageName = CLIENT_PACKAGES[provider]
     if (process.platform === 'win32' && install.channel === 'npm' && executable && packageName) {
@@ -762,27 +964,43 @@ export class ProviderClients {
     const opencodeOwn = provider === 'opencode' && install.channel === 'self-update' && this.opencodeFolders
       ? { environment: opencodeEnvironment(withCliPath(environment, action.executable), this.opencodeFolders, opencodePassword()) }
       // Cursor's updater runs with Sotto's Cursor folder and the shared allow-list, never the user's own ~/.cursor (ADR-0128).
-      : provider === 'cursor' && this.cursorConfigDirectory ? { environment: cursorEnvironment(this.cursorConfigDirectory, withCliPath(environment, action.executable)) } : {}
+      : provider === 'cursor' && this.cursorConfigDirectory ? { environment: cursorEnvironment(this.cursorConfigDirectory, withCliPath(environment, action.executable)) }
+      // Strip AGY_CLI_DISABLE_AUTO_UPDATE if inherited so an explicit `agy update` is never suppressed.
+      : provider === 'antigravity' && install.channel === 'self-update' && Object.keys(environment).some(key => key.toUpperCase() === 'AGY_CLI_DISABLE_AUTO_UPDATE')
+        ? { environment: Object.fromEntries(Object.entries(withCliPath(environment, action.executable)).filter(([key]) => key.toUpperCase() !== 'AGY_CLI_DISABLE_AUTO_UPDATE')) }
+        : {}
     const upgrade = await this.run(action.executable, action.args, action.asNode, action.cwd || action.env || opencodeOwn.environment
       ? { ...(action.cwd ? { cwd: action.cwd } : {}), ...(action.env ? { env: action.env } : {}), ...opencodeOwn } : undefined)
-    if (!upgrade.ok) return { ...upgrade, step: 1, failure: DOWNLOAD_FAILED.test(upgrade.printed ?? upgrade.detail ?? '') ? 'download' : 'installer' }
+    if (!upgrade.ok) {
+      if (DOWNLOAD_FAILED.test(upgrade.printed ?? upgrade.detail ?? '')) return { ...upgrade, step: 1, failure: 'download' }
+      return listing === 'missing' && notListed
+        ? { ...upgrade, step: 1, failure: 'not-listed', detail: notListed }
+        : { ...upgrade, step: 1, failure: 'installer' }
+    }
     if (!action.installStep) return upgrade
     onStep?.(2)
     return this.installStep(action.installStep)
   }
 
   /**
-   * Whether mise's version list has the version about to be installed, read afresh: the tool's cache is cleared first,
+   * What mise's version list says of the version about to be installed, read afresh: the tool's cache is cleared first,
    * which costs nothing but the next read of the list, and `mise ls-remote <tool> <version>` lists what starts with it.
-   * Undefined when mise could not say, as when its list could not be fetched; the install then speaks for itself.
+   * `listed` when it has the version; `other-build` when it lacks it but has a version extending it, such as
+   * `0.165.0-alpha.3` (with mise's prereleases on) or `0.165.0.1`, which mise 2026.9.10 resolves the request to instead;
+   * `missing` when it has neither, and mise installs the version as named. Undefined when mise could not say, as when
+   * its list could not be fetched; the install then speaks for itself.
    */
-  private async miseLists(mise: string, list: NonNullable<UpdateAction['miseList']>, env: Readonly<NodeJS.ProcessEnv> | undefined): Promise<boolean | undefined> {
+  private async miseLists(mise: string, list: NonNullable<UpdateAction['miseList']>, env: Readonly<NodeJS.ProcessEnv> | undefined): Promise<'listed' | 'other-build' | 'missing' | undefined> {
     const options = { cwd: homedir(), ...(env ? { env } : {}) }
     // A mise too old to clear one tool's cache still installs; the list below says whether it can see the version.
     await this.run(mise, ['cache', 'clear', list.tool], false, options)
     const listed = await this.run(mise, ['ls-remote', list.tool, list.version, ...(list.releaseAge ? ['--minimum-release-age', '0s'] : [])], false, options)
     if (!listed.ok) return undefined
-    return (listed.stdout ?? '').split(/\r?\n/u).some(line => line.trim() === list.version)
+    const lines = (listed.stdout ?? '').split(/\r?\n/u).map(line => line.trim())
+    if (lines.includes(list.version)) return 'listed'
+    // mise matches a version it lacks against `^<version>([-.].+)?$`, so `2.1.3100` is not a build of `2.1.310`.
+    return lines.some(line => line.length > list.version.length + 1 && (line.startsWith(`${list.version}-`) || line.startsWith(`${list.version}.`)))
+      ? 'other-build' : 'missing'
   }
 
   /**
@@ -807,7 +1025,7 @@ export class ProviderClients {
  * Where each client is installed, asked of the same discovery the adapters use, so the update check
  * cannot disagree with the connection about which binary it means.
  */
-export async function locateClient(provider: ProviderId): Promise<string | undefined> {
+export async function locateClient(provider: ProviderId, options: { readonly antigravityDirectory?: string; readonly antigravityBinaryPath?: string } = {}): Promise<string | undefined> {
   switch (provider) {
     case 'claude': return (await findClaudeExecutable()) ?? undefined
     case 'codex': return (await findCodexExecutable()) ?? undefined
@@ -817,5 +1035,12 @@ export async function locateClient(provider: ProviderId): Promise<string | undef
     case 'opencode': return findOpenCodeExecutable()
     case 'cursor': return findCursorExecutable()
     case 'deepseek': return findDeepSeekExecutable()
+    case 'hermes': return findHermesExecutable()
+    case 'antigravity': {
+      const directory = options.antigravityDirectory
+      // Settings' binary path first, as the adapter looks (ADR-0212), so the update card names the agy threads run.
+      return findAntigravityExecutable(process.env, { ...(directory ? { managed: () => managedAntigravityExecutable(directory) } : {}),
+        ...(options.antigravityBinaryPath ? { binaryPath: options.antigravityBinaryPath } : {}) })
+    }
   }
 }

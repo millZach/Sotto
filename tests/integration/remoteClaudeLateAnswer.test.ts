@@ -14,7 +14,7 @@ import { DesktopHostRouter } from '../../src/main/hosts/desktopHostRouter'
 import { emptyDesktopState } from '../../src/main/hosts/inactiveLocalHost'
 import { hostEntityKey } from '../../src/shared/clientIdentity'
 import { requestDraftQuestions } from '../../src/shared/requestDrafts'
-import type { ClaudeProtocol } from '../../src/main/agents/claudeProtocol'
+import type { ClaudeProtocol } from '../../src/main/agents/providers/claude/claudeProtocol'
 
 it.each([true, false])('recovers a late Claude stdin completion %s after native cancellation and a cached negative receipt', async accepted => {
   const native = await claudeFixture()
@@ -41,6 +41,9 @@ it.each([true, false])('recovers a late Claude stdin completion %s after native 
     await client.command({ type: 'connect', provider: 'claude' })
     const threadId = client.shell().host.threads.find(thread => thread.title === 'Late answer')!.id
     await client.observe([threadId])
+    // A thread on screen keeps no CLI (ADR-0016, November 1 amendment); typing in it starts one, which asks the question.
+    await client.command({ type: 'start-thread-session', threadId })
+    await expect.poll(() => client!.shell().host.threads.find(thread => thread.id === threadId)?.providerSessionOpen).toBe(true)
     await native.driver.raiseQuestion(nativeId, 'Which color?')
     await expect.poll(() => client!.shell().host.threads.find(thread => thread.id === threadId)?.requests.length).toBe(1)
     const request = client.shell().host.threads.find(thread => thread.id === threadId)!.requests[0]!

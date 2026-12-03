@@ -1,6 +1,6 @@
 {
   "name": "sotto",
-  "version": "0.1.40",
+  "version": "0.1.43",
   "description": "Dictation on this computer and a coordinator for coding agent threads",
   "author": "Sotto",
   "private": true,
@@ -43,15 +43,16 @@
     "package:host:owl": "node scripts/package-owl-host.mjs",
     "host:verify": "node scripts/verify-host-archive.mjs",
     "test:socket": "vitest run tests/integration/watcherPhone.test.ts tests/integration/socketHostContract.test.ts tests/integration/socketHost.test.ts tests/integration/socketClientIsolation.test.ts tests/integration/socketThreadDetail.test.ts tests/integration/socketHostFeatures.test.ts tests/integration/socketRequestBudgets.test.ts tests/integration/remoteThreadPermissions.test.ts tests/unit/main/pairing.test.ts tests/unit/host/socketFrames.test.ts tests/unit/main/socketDraftDelivery.test.ts tests/unit/main/socketHostFeatures.test.ts tests/unit/main/socketAnswerRecovery.test.ts tests/integration/socketHostCompatibility.test.ts tests/unit/host/remoteCommands.test.ts tests/integration/headlessProcess.test.ts tests/integration/sshLauncher.test.ts tests/integration/launchScript.test.ts tests/integration/launchScriptBoot.test.ts tests/integration/hostListener.test.ts tests/integration/socketWebSocketInterop.test.ts tests/unit/main/cliLookup.test.ts tests/integration/hostProviderLookup.test.ts --maxWorkers=2",
+    "test:referee": "vitest run tests/integration/refereeReplay.test.ts tests/integration/refereeTamper.test.ts tests/integration/refereeContractClient.test.ts tests/integration/socketAdapterContract.test.ts --maxWorkers=2",
     "assets:verify": "node scripts/verify-assets.mjs",
-    "package:linux": "npm run assets:verify && npm run build && node scripts/write-build-provenance.mjs && electron-builder --linux tar.gz --x64 --config.npmRebuild=true --publish never && node scripts/verify-packaged-resources.mjs release/linux-unpacked --installer \"release/Sotto-0.1.40-linux-x64.tar.gz\""
+    "package:linux": "npm run assets:verify && npm run build && node scripts/write-build-provenance.mjs && electron-builder --linux tar.gz --x64 --config.npmRebuild=true --publish never && node scripts/verify-packaged-resources.mjs release/linux-unpacked --installer \"release/Sotto-0.1.43-linux-x64.tar.gz\""
   },
   "license": "MIT",
   "type": "commonjs",
   "dependencies": {
     "node-pty": "1.1.0",
     "sherpa-onnx-node": "1.13.8",
-    "zod": "4.4.3"
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@anthropic-ai/claude-agent-sdk": "0.3.270",
@@ -81,6 +82,7 @@
     "@types/node": "26.1.1",
     "@types/react": "19.2.17",
     "@types/react-dom": "19.2.3",
+    "@types/three": "0.187.0",
     "@typescript/native": "npm:typescript@7.0.2",
     "@vitest/coverage-v8": "4.1.10",
     "@xterm/addon-fit": "0.11.0",
@@ -94,16 +96,19 @@
     "electron-updater": "6.8.9",
     "electron-vite": "5.0.0",
     "eslint": "10.7.0",
+    "jpeg-js": "0.4.4",
     "jsdom": "29.1.1",
     "lowlight": "3.3.0",
     "lucide-react": "1.24.0",
     "mermaid": "11.17.2",
+    "pngjs": "7.0.0",
     "react": "19.2.7",
     "react-dom": "19.2.7",
     "react-markdown": "10.1.0",
     "remark-gfm": "4.0.1",
     "remark-parse": "11.0.0",
     "sharp": "0.34.5",
+    "three": "0.187.0",
     "typescript": "6.0.3",
     "typescript-eslint": "8.63.0",
     "unified": "11.0.5",

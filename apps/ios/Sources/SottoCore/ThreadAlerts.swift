@@ -58,7 +58,8 @@ public struct ThreadWatch: Sendable {
                     if seenRequests.insert(key).inserted && firstFresh == nil { firstFresh = request }
                 }
             }
-            if first || thread.id == onScreenThreadID { continue }
+            // An owlet never alerts (ADR-0213): its Needs you and unread mark on the Owlets tab are how it is heard.
+            if first || thread.id == onScreenThreadID || thread.owlet != nil { continue }
             // One alert for a thread at a time: a new request first, then an error, then a finish.
             if let request = firstFresh {
                 if switches.needsYou {
@@ -114,7 +115,8 @@ public struct ThreadWatch: Sendable {
     }
 }
 
-/// An agent's name as Sotto shows it, from its provider ID.
+/// An agent's name as Sotto shows it, from its provider ID. DeepSeek Harness reads "DeepSeek" here, Zach's pick B from
+/// `docs/prototypes/iphone-deepseek-harness-names-prototype.html` (ADR-0138, November 8 amendment).
 public enum AgentNames {
     public static func name(_ providerID: String?) -> String {
         switch providerID {
@@ -125,6 +127,8 @@ public enum AgentNames {
         case "muse": return "Muse"
         case "opencode": return "OpenCode"
         case "cursor": return "Cursor"
+        case "deepseek": return "DeepSeek"
+        case "antigravity": return "Antigravity"
         default: return String(localized: "The agent", bundle: .module, comment: "Stands in for an agent's name when Sotto doesn't know its provider")
         }
     }

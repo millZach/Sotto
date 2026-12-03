@@ -32,9 +32,8 @@ extension WatcherPhoneState {
     var ownRef: ThreadRef? { current?.target.ref }
     /// Whether a card is Watcher's own request rather than a worker's.
     func isOwn(_ card: RequestCard) -> Bool { current?.target == card.target }
-    /// The threads Watcher works with now, and the ones it no longer does.
+    /// The threads Watcher works with now.
     var watched: [WatchedThread] { watchedThreads.filter(\.watched) }
-    var noLongerWatched: [WatchedThread] { watchedThreads.filter { !$0.watched } }
     func isWatched(_ ref: ThreadRef) -> Bool { watchedThreads.contains { $0.watched && $0.target.ref == ref } }
     /// The standing watch on this thread: Watcher keeps it going until the user stops it (ADR-0073, amended October 13,
     /// 2026). Nil from a computer that keeps none.
@@ -58,6 +57,9 @@ extension WatcherPhoneState {
     func followup(of draftID: String) -> Followup? {
         followups?.first { $0.draftId.lowercased() == draftID.lowercased() }
     }
+    /// Whether Watcher's computer says it took this draft, or holds it in Watcher's queue to go next: either way it has
+    /// the words.
+    func holds(_ draftID: String) -> Bool { delivery(of: draftID) == "accepted" || followup(of: draftID) != nil }
     /// Older than `other`, by when the computer read it. A page read before another one already shown is left unshown.
     func isOlder(than other: WatcherPhoneState, otherDate: Date? = nil) -> Bool {
         if observedAt == other.observedAt { return false }
@@ -67,6 +69,27 @@ extension WatcherPhoneState {
 }
 
 // MARK: - Asking Watcher
+
+/// A message on its way to Watcher: its words, its draft ID, and the messages Watcher's conversation held when it left.
+/// A choice just made in Watcher's box, shown on its chip while Watcher's computer takes it.
+struct WatcherSettingPick: Equatable, Sendable {
+    let kind: ThreadSettingKind
+    let value: String
+}
+
+struct WatcherSending: Equatable, Sendable {
+    let text: String
+    let draftID: String
+    let before: Set<String>
+    /// Whether this page shows the message itself: the computer holds its draft, or the user's own message with its words
+    /// has joined the conversation since it left.
+    func shown(in page: WatcherPage) -> Bool {
+        let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return page.holds(draftID) || page.conversation.messages.contains {
+            $0.role == "user" && !before.contains($0.id) && $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == words
+        }
+    }
+}
 
 /// The draft IDs the Watcher box sent with that its computer may still deliver, each with its exact words. The same
 /// words go with the same ID until a page asked for after their send ended says where that draft stands, even after
@@ -240,11 +263,30 @@ enum WatcherItem: Identifiable, Equatable {
     }
 }
 
+/// Pre-resolved values for one row of `ReceiptCard`, so `ReceiptCard` is `Equatable` and never observes `AppModel`.
+struct WatcherReceiptRowModel: Identifiable, Equatable {
+    let row: WatcherPage.Receipt
+    /// Where the thread runs: provider · project · computer.
+    let place: String
+    /// Whether this iPhone lists the thread, so the row opens it.
+    let opens: Bool
+    /// The thread's live state, when this iPhone lists it.
+    let threadState: ThreadState?
+    let watched: Bool
+    var id: String { row.id }
+}
+
+/// Pre-resolved values for `ReceiptCard`, built per visible card from O(1) lookups and cached timestamps.
+struct WatcherReceiptCardModel: Equatable {
+    let rows: [WatcherReceiptRowModel]
+    let time: String?
+}
+
 enum WatcherConversation {
     /// Messages in order, each reply followed by what Watcher did for it (2B), then by the line saying it changed files
     /// itself, when it did (mark B). A group whose reply isn't in the conversation is never attached to another reply: it
     /// stands alone, placed by when it happened. A mark whose reply isn't there is left out: it says nothing on its own.
-    static func items(_ page: WatcherPage) -> [WatcherItem] {
+    static func items(_ page: WatcherPage, date: (String) -> Date? = Stamp.date) -> [WatcherItem] {
         let messages = page.conversation.messages
         let ids = Set(messages.map(\.id))
         var attached: [String: [WatcherPage.ReceiptGroup]] = [:]
@@ -253,17 +295,22 @@ enum WatcherConversation {
             if let reply = group.replyMessageId, ids.contains(reply) { attached[reply, default: []].append(group) }
             else { loose.append(group) }
         }
+        var ownByReply: [String: WatcherPage.OwnChange] = [:]
+        if let changes = page.ownChanges, !changes.isEmpty {
+            ownByReply = Dictionary(changes.map { ($0.replyMessageId, $0) }, uniquingKeysWith: { first, _ in first })
+        }
         // Each loose group goes after the last message written before it; with no times to go by, at the end.
+        // Skip parsing message timestamps altogether when every receipt group attaches directly to a reply.
         var after: [Int: [WatcherPage.ReceiptGroup]] = [:]
         var leading: [WatcherPage.ReceiptGroup] = []
         var trailing: [WatcherPage.ReceiptGroup] = []
         if !loose.isEmpty {
             let dated: [(index: Int, date: Date)] = messages.enumerated().compactMap { index, message in
-                guard let stamp = message.createdAt, let date = Stamp.date(stamp) else { return nil }
-                return (index, date)
+                guard let stamp = message.createdAt, let parsed = date(stamp) else { return nil }
+                return (index, parsed)
             }
             for group in loose {
-                guard !dated.isEmpty, let when = group.rows.compactMap({ Stamp.date($0.createdAt) }).min() else {
+                guard !dated.isEmpty, let when = group.rows.compactMap({ date($0.createdAt) }).min() else {
                     trailing.append(group)
                     continue
                 }
@@ -271,15 +318,8 @@ enum WatcherConversation {
                 else { leading.append(group) }
             }
         }
-        var ownByReply: [String: WatcherPage.OwnChange] = [:]
-        if let changes = page.ownChanges, !changes.isEmpty {
-            ownByReply.reserveCapacity(changes.count)
-            for change in changes where ownByReply[change.replyMessageId] == nil {
-                ownByReply[change.replyMessageId] = change
-            }
-        }
         var items: [WatcherItem] = []
-        items.reserveCapacity(leading.count + messages.count + page.receiptGroups.count + ownByReply.count)
+        items.reserveCapacity(leading.count + messages.count + page.receiptGroups.count + ownByReply.count + trailing.count)
         for group in leading { items.append(.receipts(group, attached: false)) }
         for (index, message) in messages.enumerated() {
             items.append(.message(message))
@@ -296,6 +336,92 @@ enum WatcherConversation {
         for group in trailing { items.append(.receipts(group, attached: false)) }
         return items
     }
+
+    /// Where the latest `turns` turns begin: the index of the `turns`-th user message, counted from the end.
+    /// Zero when the conversation holds no more turns than that.
+    static func latestTurnsStart(_ items: [WatcherItem], turns: Int = ThreadTimeline.openingTurns) -> Int {
+        guard turns > 0 else { return items.count }
+        var seen = 0
+        for index in items.indices.reversed() {
+            guard case .message(let message) = items[index], message.role == "user" else { continue }
+            seen += 1
+            if seen == turns { return index }
+        }
+        return 0
+    }
+}
+
+/// Memoizes Watcher's conversation items and parsed timestamps across body evaluations so redraws from composer typing,
+/// scroll-anchor updates, or unrelated model publishes do not rebuild the item list or re-parse ISO dates.
+final class WatcherConversationCache {
+    struct Key: Equatable {
+        let hostID: String
+        let threadID: String?
+        let revision: Int
+        let messageCount: Int
+        let firstMessageID: String?
+        let lastMessageID: String?
+        let lastMessageText: String?
+        let receiptGroups: [WatcherPage.ReceiptGroup]
+        let ownChanges: [WatcherPage.OwnChange]?
+    }
+    /// Cap on items kept eager at the bottom so jumping to the end lands on materialized rows even when a long
+    /// conversation has few user messages or many unattached receipts.
+    static let maxTailItems = 24
+    private var key: Key?
+    private var cached: [WatcherItem] = []
+    /// Index of the first item laid out eagerly at the bottom; items before it live in a lazy stack.
+    private(set) var latestTurnsStart = 0
+    /// That item's identity, so a split held while words are selected can be found again in the next revision.
+    private var latestTurnsStartID: String?
+    /// Number of times `WatcherConversation.items` was recomputed (for tests).
+    private(set) var builds = 0
+    /// Number of ISO date strings parsed on cache misses (for tests).
+    private(set) var dateParses = 0
+    private var dates: [String: Date] = [:]
+
+    func items(for page: WatcherPage?, hostID: String, holdSplit: Bool = false) -> [WatcherItem] {
+        guard let page else {
+            key = nil
+            cached = []
+            latestTurnsStart = 0
+            latestTurnsStartID = nil
+            return []
+        }
+        let messages = page.conversation.messages
+        let next = Key(hostID: hostID, threadID: page.current?.target.threadId, revision: page.conversation.revision,
+                       messageCount: messages.count, firstMessageID: messages.first?.id,
+                       lastMessageID: messages.last?.id, lastMessageText: messages.last?.text,
+                       receiptGroups: page.receiptGroups, ownChanges: page.ownChanges)
+        if next == key { return cached }
+        key = next
+        if dates.count > 10_000 { dates.removeAll(keepingCapacity: true) }
+        builds += 1
+        let built = WatcherConversation.items(page, date: { self.date($0) })
+        let byTurns = WatcherConversation.latestTurnsStart(built)
+        let byCap = max(0, built.count - Self.maxTailItems)
+        var start = max(byTurns, byCap)
+        if holdSplit, let held = latestTurnsStartID, let index = built.firstIndex(where: { $0.id == held }), index < start {
+            start = index
+        }
+        latestTurnsStart = start
+        latestTurnsStartID = start < built.count ? built[start].id : nil
+        cached = built
+        return built
+    }
+
+    func date(_ stamp: String) -> Date? {
+        if let known = dates[stamp] { return known }
+        dateParses += 1
+        guard let parsed = Stamp.date(stamp) else { return nil }
+        dates[stamp] = parsed
+        return parsed
+    }
+
+    /// Short time string for a receipt group's latest row timestamp, reusing cached parsed dates.
+    func receiptTime(for group: WatcherPage.ReceiptGroup) -> String? {
+        group.rows.compactMap { date($0.createdAt) }.max()?.formatted(date: .omitted, time: .shortened)
+    }
 }
 
 /// Where the reader of Watcher's conversation stands, worked out from frames in one coordinate space where they let go of
@@ -303,12 +429,12 @@ enum WatcherConversation {
 /// would push a card under the box; a reader on a card is held on it instead, and nothing but the reader moves it away
 /// (#1277).
 struct WatcherReaderPlace: Equatable {
-    /// How near the box, or the header, the newest words or the page's end must be to count as in view, and how much of
+    /// How near the box, or the page's top, the newest words or the page's end must be to count as in view, and how much of
     /// a card must show above the box for the reader to be on it.
     static let slack: CGFloat = 56
     /// The key of the card the reader is on: the lowest one they see whole, or with none whole, the one they see most of,
     /// as long as they see enough of it to read. A whole card wins over a lower one cut off by the box: keeping the
-    /// cut-off one whole above the box would push the whole one under the header. Keeping the lowest whole one where it
+    /// cut-off one whole above the box would push the whole one under the page's top. Keeping the lowest whole one where it
     /// is keeps any above it where they are too.
     let heldCard: String?
     /// The reader sees the newest words, or the page's end, and is on no card, so the page follows Watcher's new words.
@@ -316,7 +442,7 @@ struct WatcherReaderPlace: Equatable {
 
     /// - Parameters:
     ///   - newest: the bottom of the newest words; `end`, the bottom of the page.
-    ///   - top: the bottom of the header; `dockTop`, the top of the box.
+    ///   - top: the top of what the page shows, under the status bar; `dockTop`, the top of the box.
     ///   - cards: each waiting card's frame, by its key.
     init(newest: CGFloat, end: CGFloat, top: CGFloat, dockTop: CGFloat, cards: [String: CGRect]) {
         let slack = Self.slack
@@ -332,8 +458,8 @@ struct WatcherReaderPlace: Equatable {
         following = heldCard == nil && (seesNewest || end <= dockTop + slack)
     }
 
-    /// Where the card the reader is on goes when the page changes around it: `offset` below the header, where the reader
-    /// left it, but no lower than keeps it whole above the box and never under the header. A card taller than the room
+    /// Where the card the reader is on goes when the page changes around it: `offset` below the page's top, where the reader
+    /// left it, but no lower than keeps it whole above the box and never under the page's top. A card taller than the room
     /// between them stays where the reader left it as long as it fills that room. Cards removed or added below it, the
     /// user's follow-ups coming and going and Watcher's words growing all move the page's end, and the page keeps its end
     /// where it was, which would carry the card off with it (#1277).
@@ -341,56 +467,72 @@ struct WatcherReaderPlace: Equatable {
     /// Returns the point, as a fraction of the card's height and of the visible page's, that `ScrollViewProxy.scrollTo`
     /// lines up to put the card's top there, or nil when it is already within a point of there.
     /// - Parameters:
-    ///   - card: the card's frame now; `offset`, its top's distance below the header where the reader left it.
-    ///   - top: the bottom of the header; `dockTop`, the top of the box.
+    ///   - card: the card's frame now; `offset`, its top's distance below the page's top where the reader left it.
+    ///   - top: the top of what the page shows, under the status bar; `dockTop`, the top of the box.
     static func anchor(card: CGRect, offset: CGFloat, top: CGFloat, dockTop: CGFloat) -> CGFloat? {
         let spare = dockTop - top - card.height
         let wanted = min(max(top + offset, min(top, top + spare)), max(top, top + spare))
         guard abs(card.minY - wanted) > 1 else { return nil }
-        // A card as tall as the room between the header and the box has its top at the header.
+        // A card as tall as the room between the page's top and the box has its top at the page's top.
         guard abs(spare) > 1 else { return 0 }
         return min(max((wanted - top) / spare, 0), 1)
     }
-}
 
-/// Which way the user moves one of Watcher's pages, so its bar slides away as they read down and comes back as they go
-/// up, as Safari's does (#1278, pick A). Near the page's top the bar always shows, and so it does while a card waits on
-/// the user in the conversation, Watcher's own or a thread's (#1288): the page keeps a card the reader is on where they
-/// left it, and with the bar fixed it never has to keep it clear of a bar that moves. Moves the user didn't make (the
-/// page following Watcher's words, keeping a card, going to the top, or changing height) don't count, and start the
-/// count again.
-struct WatcherBarSlide: Equatable {
-    /// How near the page's top the bar always shows.
-    static let near: CGFloat = 12
-    /// How far the user must move the page one way before the bar follows.
-    static let travel: CGFloat = 14
-    private var last: CGFloat?
-    private var moved: CGFloat = 0
-
+    /// How far above the box following leaves the newest words, so they end clear of it rather than against the top of
+    /// its frame, which sits only the box's padding above its glass.
+    static let newestGap: CGFloat = 12
+    /// Where following puts the newest words: `newestGap` above the box. Returns the point, as a fraction of the visible
+    /// page's height, that `ScrollViewProxy.scrollTo` lines a zero-height mark under the newest words up with, or nil
+    /// before the box has been measured or while the room between the page's top and the box is no taller than the gap.
+    /// `.bottom` would line the mark up with the top of the box's frame. A gap-tall mark inside a zero-height frame
+    /// doesn't help: on CI's phones `scrollTo` lined up the frame, and the newest words still ended against the box.
     /// - Parameters:
-    ///   - offset: how far the page has scrolled from its top.
-    ///   - counts: whether this move was the user's.
-    ///   - pinned: whether a card waits on the user, which keeps the bar where it is.
-    /// - Returns: true to slide the bar away, false to bring it back, nil to leave it.
-    mutating func moved(to offset: CGFloat, counts: Bool, pinned: Bool = false) -> Bool? {
-        defer { last = offset }
-        guard let last else { return nil }
-        if offset < Self.near || pinned { moved = 0; return false }
-        guard counts else { moved = 0; return nil }
-        let step = offset - last
-        guard step != 0 else { return nil }
-        moved = (step > 0) == (moved > 0) ? moved + step : step
-        if moved > Self.travel { return true }
-        if moved < -Self.travel { return false }
-        return nil
+    ///   - top: the top of what the page shows, under the status bar; `dockTop`, the top of the box.
+    static func newestAnchor(top: CGFloat, dockTop: CGFloat) -> CGFloat? {
+        let room = dockTop - top
+        guard dockTop < .greatestFiniteMagnitude / 2, room > newestGap else { return nil }
+        return (room - newestGap) / room
+    }
+
+    /// How far above the box following leaves the page's end, as far as other content stands from the box. The page
+    /// keeps this much room under its last line, so a page that opens or rests at its end shows it the same way.
+    static let endGap: CGFloat = 16
+    /// What following scrolls to: the page's end, or the newest words.
+    struct FollowAim: Equatable {
+        enum Mark: Equatable { case end, newest }
+        let mark: Mark
+        /// The point, as a fraction of the visible page's height, that `ScrollViewProxy.scrollTo` lines the mark's
+        /// zero-height place up with.
+        let y: CGFloat
+    }
+    /// Where following puts the page. Watcher's working line, and the user's follow-ups after it, sit under the newest words
+    /// at the page's end, so following puts the page's end `endGap` above the box, and they show whole above it rather
+    /// than under the box. Cards waiting on the user sit between the newest words and the end too: while what sits there
+    /// is too tall to show with at least `slack` of the newest words above it, following puts the newest words
+    /// `newestGap` above the box instead (`newestAnchor`), as it always did. What Watcher did for a reply doesn't count as
+    /// its words: it can fill the screen with the reply gone above it. Nil before the box has been measured or while the
+    /// room between the page's top and the box is no taller than the gap.
+    /// - Parameters:
+    ///   - newest: the bottom of the last message or the words on their way, or nil while the page has none; `end`, the
+    ///     bottom of the page.
+    ///   - top: the top of what the page shows, under the status bar; `dockTop`, the top of the box.
+    ///   - wordsShown: how much of the newest words must show above what sits under them for the end to win, `slack`
+    ///     unless the caller says otherwise. The Duo folded passes 0: its page is so short with the keyboard up that
+    ///     keeping `slack` of the words put the card waiting on the user under the box, where a thread's last item and
+    ///     Watcher's held sideways end above it (the Duo design climb's round 8).
+    static func followAim(newest: CGFloat?, end: CGFloat, top: CGFloat, dockTop: CGFloat, wordsShown: CGFloat = slack) -> FollowAim? {
+        let room = dockTop - top
+        guard dockTop < .greatestFiniteMagnitude / 2, room > endGap else { return nil }
+        if let newest, end - newest > room - endGap - wordsShown, let y = newestAnchor(top: top, dockTop: dockTop) {
+            return FollowAim(mark: .newest, y: y)
+        }
+        return FollowAim(mark: .end, y: (room - endGap) / room)
     }
 }
 
 // MARK: - Words
 
 enum WatcherWords {
-    /// The bar's owl, which goes to the top of Watcher's page.
-    static let toTop = String(localized: "Go to the top, where Watcher’s state and permissions are")
     /// What Watcher did, in a word or two.
     static func action(_ action: String) -> String {
         switch action {
@@ -411,50 +553,14 @@ enum WatcherWords {
         default: return nil
         }
     }
-    /// A watched thread's state, as Threads words it.
-    static func status(_ thread: WatcherPage.WatchedThread) -> String {
-        if !thread.connected || thread.status == "unavailable" {
-            return String(localized: "Can’t reach it", comment: "A thread's state: its computer or provider can't be reached")
-        }
-        switch thread.status {
-        case "running": return String(localized: "Working", comment: "A thread's state: its turn is running")
-        case "error": return String(localized: "Turn failed", comment: "A thread's state: its last turn failed")
-        default:
-            return thread.backgroundWorkCount > 0 ? String(localized: "Working", comment: "A thread's state: its turn is running")
-                : String(localized: "Idle", comment: "A thread's state: nothing is running")
-        }
-    }
-    /// Whether a watched thread works now, as `status` says Working: read from its values, never from the words.
-    static func working(_ thread: WatcherPage.WatchedThread) -> Bool {
-        guard thread.connected, thread.status != "unavailable" else { return false }
-        return thread.status == "running" || (thread.status != "error" && thread.backgroundWorkCount > 0)
-    }
-    /// Why a thread left Watched.
-    static func left(_ thread: WatcherPage.WatchedThread) -> String {
-        thread.takenOver ? String(localized: "You took it over", comment: "Why a thread left Watched")
-            : String(localized: "No longer watched", comment: "Why a thread left Watched")
-    }
-    /// The meter beside Stop all: "3 of 4 watched".
-    static func meter(_ page: WatcherPage) -> String {
-        String(localized: "\(page.inFlight) of \(page.inFlightLimit) watched",
-               comment: "The first number is how many threads Watcher works with now; the second is the most it may")
-    }
-    /// The line under Watched's cards.
-    static func room(_ page: WatcherPage) -> String {
-        let room = page.inFlightLimit - page.inFlight
-        if room <= 0 { return String(localized: "Watcher starts nothing new until one of these finishes or stops. A thread waiting on you still counts.") }
-        return (room == 1 ? String(localized: "1 more can start.", comment: "How many more threads Watcher may start")
-            : String(localized: "\(room) more can start.", comment: "How many more threads Watcher may start"))
-            + " " + String(localized: "A thread waiting on you still counts.")
-    }
-    /// Stop all's question.
+    /// The question Stop Watcher’s threads asks first.
     static func stopQuestion(_ count: Int) -> String {
         count == 1 ? String(localized: "Stop the thread Watcher started?") : String(localized: "Stop the \(count) threads Watcher started?")
     }
     static func stopButton(_ count: Int) -> String {
         count == 1 ? String(localized: "Stop 1 thread") : String(localized: "Stop \(count) threads")
     }
-    /// What Stop all did, thread by thread when not everything stopped. `titles` are by `ThreadRef.id`.
+    /// What stopping Watcher's threads did, thread by thread when not everything stopped. `titles` are by `ThreadRef.id`.
     static func stopped(_ results: [WatcherStopResult.StoppedTarget], titles: [String: String]) -> String {
         if results.isEmpty { return String(localized: "Watcher had no threads to stop. Nothing was stopped.") }
         let done = results.filter { $0.status == "stopped" || $0.status == "requested" }
@@ -473,107 +579,6 @@ enum WatcherWords {
 
     // Watching (watch B, Zach's pick on October 13, 2026): a thread stays watched until the user stops it, with no limit.
 
-    /// The line over Watched's cards, from a computer whose watches last until the user stops them. `standing` of the
-    /// `count` have a standing watch; the rest are watched for a Watcher request, which the user's own send there ends,
-    /// so the line promises only what holds for each, word for word as on the desktop.
-    static func watchedLead(_ count: Int, standing: Int? = nil) -> String {
-        let standing = standing ?? count
-        if count == 0 { return String(localized: "Watcher watches no threads yet. Watch one here or from its page, and Watcher keeps it going until you stop it.") }
-        let keeps = count == 1 ? String(localized: "Watcher keeps this thread going on its own and brings you its questions and permissions.")
-            : String(localized: "Watcher keeps these \(count) threads going on its own and brings you their questions and permissions.")
-        if standing == count {
-            return keeps + " " + (count == 1 ? String(localized: "It stays watched until you stop it.", comment: "Said of one watched thread")
-                : String(localized: "Each stays watched until you stop it.", comment: "Said of several watched threads"))
-        }
-        if standing == 0 {
-            return keeps + " " + (count == 1 ? String(localized: "It is watched for a request: if you send to it yourself, Watcher stops sending to it.")
-                : String(localized: "They are watched for a request: if you send to one yourself, Watcher stops sending to it."))
-        }
-        return keeps + " " + String(localized: "A thread you watch stays watched until you stop it. One watched for a request stops when you send to it yourself.")
-    }
-    /// The latest receipt per target across all receipt groups, parsing each row's timestamp once.
-    static func latestReceipts(in page: WatcherPage) -> [ThreadRef: WatcherPage.Receipt] {
-        var latest: [ThreadRef: (date: Date, receipt: WatcherPage.Receipt)] = [:]
-        for group in page.receiptGroups {
-            for row in group.rows {
-                let ref = row.target.ref
-                let date = Stamp.date(row.updatedAt) ?? .distantPast
-                if let existing = latest[ref] {
-                    if existing.date < date { latest[ref] = (date, row) }
-                } else {
-                    latest[ref] = (date, row)
-                }
-            }
-        }
-        return latest.mapValues(\.receipt)
-    }
-    /// First standing watch per target, matching `WatcherPage.standingWatch(_:)`.
-    static func standingWatchesByTarget(in page: WatcherPage) -> [ThreadRef: WatcherPage.StandingWatch] {
-        guard let watches = page.standingWatches, !watches.isEmpty else { return [:] }
-        var map: [ThreadRef: WatcherPage.StandingWatch] = [:]
-        map.reserveCapacity(watches.count)
-        for watch in watches {
-            let ref = watch.target.ref
-            if map[ref] == nil { map[ref] = watch }
-        }
-        return map
-    }
-    /// What Watcher last did with a watched thread, from pre-indexed receipt and standing watch records.
-    static func doing(_ thread: WatcherPage.WatchedThread, latestReceipt: WatcherPage.Receipt?, standingWatch: WatcherPage.StandingWatch?) -> String? {
-        if thread.paused == true { return String(localized: "You sent here yourself. Until that turn ends, Watcher can only steer it.") }
-        if let last = latestReceipt {
-            let at = clock(last.updatedAt)
-            switch last.deliveryState {
-            case "accepted": return did(last.action, at: at)
-            case "failed":
-                if let at { return String(localized: "Watcher’s last try at \(at) didn’t reach it.", comment: "%@ is a time of day") }
-                return String(localized: "Watcher’s last try didn’t reach it.")
-            case "uncertain":
-                if let at { return String(localized: "Watcher’s last try at \(at) isn’t confirmed.", comment: "%@ is a time of day") }
-                return String(localized: "Watcher’s last try isn’t confirmed.")
-            default: return String(localized: "Watcher is sending to it now.")
-            }
-        }
-        guard let watch = standingWatch else { return nil }
-        let since: String
-        if let at = clock(watch.createdAt) { since = String(localized: "Watching since \(at).", comment: "%@ is a time of day") }
-        else { since = String(localized: "Watching.", comment: "Watcher has a standing watch on this thread") }
-        return since + " " + String(localized: "Nothing sent yet.", comment: "Watcher hasn't sent anything to this thread")
-    }
-    /// What Watcher last did with a watched thread, from its computer's own records and never from anyone's words: waiting
-    /// while the user's own turn runs, its latest action and how that went, or how long it has watched with nothing sent.
-    static func doing(_ thread: WatcherPage.WatchedThread, in page: WatcherPage) -> String? {
-        if thread.paused == true { return String(localized: "You sent here yourself. Until that turn ends, Watcher can only steer it.") }
-        var best: (date: Date, receipt: WatcherPage.Receipt)?
-        for group in page.receiptGroups {
-            for row in group.rows where row.target == thread.target {
-                let date = Stamp.date(row.updatedAt) ?? .distantPast
-                if best == nil || best!.date < date { best = (date, row) }
-            }
-        }
-        return doing(thread, latestReceipt: best?.receipt, standingWatch: best == nil ? page.standingWatch(thread.target.ref) : nil)
-    }
-    /// What Watcher last did with a thread, as one sentence, with the time when its computer gave one.
-    private static func did(_ action: String, at time: String?) -> String {
-        if let time {
-            switch action {
-            case "start": return String(localized: "Watcher started it at \(time).", comment: "%@ is a time of day")
-            case "send": return String(localized: "Watcher last sent to it at \(time).", comment: "%@ is a time of day")
-            case "stop": return String(localized: "Watcher stopped it at \(time).", comment: "%@ is a time of day")
-            case "settle": return String(localized: "Watcher settled it at \(time).", comment: "%@ is a time of day")
-            default: return String(localized: "Watcher last changed it at \(time).", comment: "%@ is a time of day")
-            }
-        }
-        switch action {
-        case "start": return String(localized: "Watcher started it.")
-        case "send": return String(localized: "Watcher last sent to it.")
-        case "stop": return String(localized: "Watcher stopped it.")
-        case "settle": return String(localized: "Watcher settled it.")
-        default: return String(localized: "Watcher last changed it.")
-        }
-    }
-    /// "10:15 AM", in this iPhone's own format.
-    static func clock(_ stamp: String) -> String? { Stamp.date(stamp)?.formatted(date: .omitted, time: .shortened) }
     /// What a Watch or Stop watching press did.
     static func watching(_ title: String, _ watched: Bool) -> String {
         watched ? String(localized: "Watcher is watching \(title).", comment: "%@ is a thread's title")
@@ -582,7 +587,14 @@ enum WatcherWords {
     static func watchUnconfirmed(_ title: String, watched: Bool, computer: String) -> String {
         (watched ? String(localized: "\(computer) didn’t confirm that Watcher is watching \(title).", comment: "The first %@ is the computer's name; the second is a thread's title")
             : String(localized: "\(computer) didn’t confirm that Watcher stopped watching \(title).", comment: "The first %@ is the computer's name; the second is a thread's title"))
-            + " " + String(localized: "Check Watched before you try again.")
+            + " " + String(localized: "Check the thread’s Watch before you try again.")
+    }
+    /// Why New Watcher can't start one now, in the desktop's words (`WatcherNew.tsx`).
+    static let newWatcherBusy = String(localized: "Watcher is working. Stop its turn to start a new one.")
+    static let newWatcherEmpty = String(localized: "This Watcher is new, so there is nothing to hand over yet.")
+    /// A change from Watcher's box whose answer was lost on the way.
+    static func changeUnconfirmed(_ computer: String) -> String {
+        String(localized: "\(computer) didn’t confirm the change to Watcher. Check Watcher’s page before you change it again.", comment: "%@ is the computer's name")
     }
     static func permissionUnconfirmed(_ computer: String) -> String {
         String(localized: "\(computer) didn’t confirm the change to Watcher’s permissions. Check what they say before you change them again.", comment: "%@ is the computer's name")
@@ -611,6 +623,7 @@ enum WatcherWords {
     static func followupNote(_ status: String, page: WatcherPage, computer: String) -> String? {
         switch status {
         case "queued":
+            if page.needsYou.contains(where: { page.isOwn($0) }) { return nil }
             guard let current = page.current, current.steers == false else { return nil }
             return String(localized: "\(AgentNames.name(current.provider)) can’t take a steer.", comment: "%@ is the provider's name, such as Claude Code")
         case "uncertain": return String(localized: "Check the conversation before you send it again.")
@@ -652,8 +665,10 @@ enum WatcherPermissions {
         default: return mode
         }
     }
-    /// What Watcher does under a mode, in one line. Under Allow actions the provider decides, so the line names it.
-    static func line(_ mode: String, provider: String, computer: String) -> String {
+    /// What Watcher does under a mode, in one line. Under Allow actions the provider decides, so the line names it. A
+    /// Codex Watcher takes a Codex thread's lines (#2161): the general ones misstate Allow edits and Allow actions there.
+    static func line(_ mode: String, provider: String, providerID: String? = nil, computer: String) -> String {
+        if providerID == "codex", let codex = ThreadSettingWords.codexPermissionLine(mode, computer: computer) { return codex }
         switch mode {
         case "auto-accept-edits": return String(localized: "Edits files without asking. Asks before a command that changes something.")
         case "auto": return String(localized: "\(provider) decides what to ask you about.", comment: "%@ is the provider's name, such as Claude Code, or “The provider”")
@@ -668,8 +683,7 @@ enum WatcherPermissions {
         let listed = (model?.runtimeModes ?? []).filter { modes.contains($0) }
         return listed.isEmpty ? modes : modes.filter { listed.contains($0) }
     }
-    /// Why the chip can't be pressed while Watcher works, as on the desktop: beside the chip, and when, as its hint.
-    static let fixed = String(localized: "Fixed while Watcher works.", comment: "Why Watcher's permission mode can't be changed now")
+    /// When the chip can be pressed again, as its hint while Watcher works, as on the desktop.
     static let fixedHint = String(localized: "It can change once Watcher finishes and nothing waits on you.")
     /// What stays in force while Watcher's provider hasn't confirmed the mode just chosen.
     static func inForce(_ mode: String, provider: String) -> String {
@@ -719,15 +733,13 @@ struct WatcherWatch: Sendable {
     }
 }
 
-/// The words a watched thread carries, shared by its rows, cards and reply box.
+/// The words a watched thread carries, shared by its rows, cards and its Watch.
 enum WatchedWords {
     static let label = String(localized: "Watched by Watcher")
-    /// What a watched thread's reply box says on a computer whose watching a send takes over: one that keeps no
-    /// standing watches.
+    /// What Watch's hint says first where watching is not the standing kind the lit owl already shows (ADR-0073, October
+    /// 31 amendment): on a computer whose watching a send takes over, one that keeps no standing watches, or for a
+    /// thread watched only for a Watcher request; and while the user's own turn runs under a standing watch.
     static let takeover = String(localized: "Watched by Watcher. If you send here, Watcher stops sending to it.")
-    /// What it says where Watcher keeps the thread watched until the user stops it, word for word as on the desktop, and
-    /// while the user's own turn there runs.
-    static let standing = String(localized: "Watched by Watcher. It keeps this thread going and brings you its questions and permissions.")
     static let paused = String(localized: "Watched by Watcher. While your own turn here runs, it can only steer that turn.")
     /// The words a row or card adds for VoiceOver after where the thread runs.
     static func spoken(_ watched: Bool) -> String {

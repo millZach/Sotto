@@ -3,8 +3,13 @@ import type { WidgetPalette } from './themeBranding'
 
 export type DictationState =
   | { status: 'idle' }
-  | { status: 'requesting-permission'; sessionId: string }
-  | { status: 'listening'; sessionId: string; startedAt: number; level: number }
+  | { status: 'requesting-permission'; sessionId: string; permissionPending?: true | undefined }
+  /**
+   * `speaking` is whether the microphone is registering a voice (`SpeakingGate`), not its level: the level arrives
+   * about every 33 ms and only the meters read it, from the controller's live level, so the window and the widget are
+   * told of a change a few times a sentence rather than thirty times a second (#993).
+   */
+  | { status: 'listening'; sessionId: string; startedAt: number; speaking: boolean }
   | { status: 'processing'; sessionId: string; startedAt: number }
   | { status: 'success'; sessionId: string; text: string; output: 'pasted' | 'copied' }
   | { status: 'cancelled'; sessionId: string }
@@ -35,10 +40,17 @@ export const WIDGET_ERROR_CODES = [
   'MIC_START_FAILED',
   'MIC_NOT_SET_UP',
   'SPEECH_MODEL_NOT_READY',
+  'OPENROUTER_KEY_MISSING',
   'RECORDING_FAILED',
   'NO_SPEECH',
   'TRANSCRIPTION_MODEL_NOT_READY',
   'TRANSCRIPTION_FAILED',
+  'TRANSCRIPTION_NO_KEY',
+  'TRANSCRIPTION_KEY_REJECTED',
+  'TRANSCRIPTION_NO_CREDIT',
+  'TRANSCRIPTION_RATE_LIMITED',
+  'TRANSCRIPTION_OFFLINE',
+  'TRANSCRIPTION_MODEL_GONE',
   'OUTPUT_UNAVAILABLE',
   'OUTPUT_FAILED',
   'DESKTOP_CLIPBOARD_UNAVAILABLE',
@@ -67,6 +79,12 @@ export const TRANSCRIPTION_ERROR_DETAIL: Readonly<Record<TranscriptionErrorCode,
   Object.freeze({
     TRANSCRIPTION_MODEL_NOT_READY: 'The speech model stopped before it could transcribe. The recording was not kept. Check the speech model in Settings → Dictation, then dictate again.',
     TRANSCRIPTION_FAILED: 'The speech model could not transcribe this recording. The recording was not kept. Dictate again.',
+    TRANSCRIPTION_NO_KEY: 'Transcribing with OpenRouter needs a key. The recording was not kept. Add a key in Settings → Dictation, then dictate again.',
+    TRANSCRIPTION_KEY_REJECTED: 'OpenRouter did not accept your key. The recording was not kept. Check the key in Settings → Cleanup, then dictate again.',
+    TRANSCRIPTION_NO_CREDIT: 'Your OpenRouter account is out of credit. The recording was not kept. Add credit at openrouter.ai, then dictate again.',
+    TRANSCRIPTION_RATE_LIMITED: 'OpenRouter was too busy to take the recording. The recording was not kept. Wait a moment, then dictate again.',
+    TRANSCRIPTION_OFFLINE: 'Sotto could not reach OpenRouter. The recording was not kept. Check your connection, then dictate again.',
+    TRANSCRIPTION_MODEL_GONE: 'OpenRouter no longer offers the chosen speech model. The recording was not kept. Pick another in Settings → Dictation, then dictate again.',
   })
 
 /**
@@ -78,6 +96,12 @@ export const TRANSCRIPTION_KEPT_DETAIL: Readonly<Record<TranscriptionErrorCode, 
   Object.freeze({
     TRANSCRIPTION_MODEL_NOT_READY: 'The speech model is not ready. Your recording is kept until you try again or discard it. Check the speech model in Settings → Dictation, then try again.',
     TRANSCRIPTION_FAILED: 'The speech model could not transcribe this recording. Your recording is kept until you try again or discard it.',
+    TRANSCRIPTION_NO_KEY: 'Transcribing with OpenRouter needs a key. Your recording is kept until you try again or discard it. Add a key in Settings → Dictation, then try again.',
+    TRANSCRIPTION_KEY_REJECTED: 'OpenRouter did not accept your key. Your recording is kept until you try again or discard it. Check the key in Settings → Cleanup, then try again.',
+    TRANSCRIPTION_NO_CREDIT: 'Your OpenRouter account is out of credit. Your recording is kept until you try again or discard it. Add credit at openrouter.ai, then try again.',
+    TRANSCRIPTION_RATE_LIMITED: 'OpenRouter was too busy to take the recording. Your recording is kept until you try again or discard it. Wait a moment, then try again.',
+    TRANSCRIPTION_OFFLINE: 'Sotto could not reach OpenRouter. Your recording is kept until you try again or discard it. Check your connection, then try again.',
+    TRANSCRIPTION_MODEL_GONE: 'OpenRouter no longer offers the chosen speech model. Your recording is kept until you try again or discard it. Pick another in Settings → Dictation, then try again.',
   })
 
 /**
@@ -85,6 +109,12 @@ export const TRANSCRIPTION_KEPT_DETAIL: Readonly<Record<TranscriptionErrorCode, 
  * ready: nothing is recorded, and the one place to choose a model says where
  * the chosen one stands.
  */
+/**
+ * What every surface says when dictation starts while an OpenRouter speech model transcribes and no key is saved
+ * (ADR-0160): nothing is recorded, and the key goes in beside the switch.
+ */
+export const OPENROUTER_KEY_MISSING_DETAIL = 'Transcribing with OpenRouter needs a key, so nothing was recorded. Add one in Settings → Dictation.'
+
 export const SPEECH_MODEL_NOT_READY_DETAIL = 'The speech model is not ready yet, so nothing was recorded. Choose one, or see where it stands, in Settings → Dictation.'
 
 /**
@@ -101,6 +131,13 @@ interface WidgetSnapshotMetadata {
   readonly reducedMotion: ReducedMotion
   readonly shortcut: string
   readonly cancellable: boolean
+  /**
+   * Set by main, never the renderer, while it holds Escape across every app to cancel
+   * (ADR-0178's polish round). The widget offers a cancel × whenever the dictation
+   * can be cancelled and Escape is not held: always on Linux, and on Windows or macOS
+   * when another app already holds the key.
+   */
+  readonly escapeClaimed?: true | undefined
 }
 
 /**
@@ -110,12 +147,13 @@ interface WidgetSnapshotMetadata {
 export type WidgetSnapshot = WidgetSnapshotMetadata &
   (
     | { readonly status: 'idle' }
-    | { readonly status: 'requesting-permission'; readonly sessionId: string }
+    | { readonly status: 'requesting-permission'; readonly sessionId: string; readonly permissionPending?: true | undefined }
     | {
         readonly status: 'listening'
         readonly sessionId: string
         readonly startedAt: number
-        readonly level: number
+        /** Whether a voice is heard, for the wave; the level itself never crosses to the widget (#993). */
+        readonly speaking: boolean
       }
     | {
         readonly status: 'processing'
@@ -123,6 +161,8 @@ export type WidgetSnapshot = WidgetSnapshotMetadata &
         readonly startedAt: number
         readonly stage: WidgetProcessingStage
         readonly progress: number
+        /** Set while an OpenRouter speech model transcribes (ADR-0160), so the widget does not say the audio stays here. */
+        readonly cloud?: true | undefined
       }
     | {
         readonly status: 'success'
@@ -145,8 +185,9 @@ export type WidgetSnapshot = WidgetSnapshotMetadata &
 
 export type DictationEvent =
   | { type: 'REQUESTED'; sessionId: string }
+  | { type: 'PERMISSION_WAIT_CHANGED'; sessionId: string; waiting: boolean }
   | { type: 'STARTED'; sessionId: string; startedAt: number }
-  | { type: 'LEVEL_CHANGED'; sessionId: string; level: number }
+  | { type: 'SPEAKING_CHANGED'; sessionId: string; speaking: boolean }
   | { type: 'STOPPED'; sessionId: string }
   | {
       type: 'TRANSCRIBED'
@@ -185,6 +226,11 @@ export function reduceDictation(
         ? { status: 'requesting-permission', sessionId: event.sessionId }
         : state
 
+    case 'PERMISSION_WAIT_CHANGED':
+      if (state.status !== 'requesting-permission' || state.sessionId !== event.sessionId ||
+        (state.permissionPending === true) === event.waiting) return state
+      return { status: state.status, sessionId: state.sessionId, ...(event.waiting ? { permissionPending: true as const } : {}) }
+
     case 'STARTED':
       if (state.status !== 'requesting-permission' || state.sessionId !== event.sessionId) {
         return state
@@ -194,21 +240,14 @@ export function reduceDictation(
         status: 'listening',
         sessionId: event.sessionId,
         startedAt: event.startedAt,
-        level: 0,
+        speaking: false,
       }
 
-    case 'LEVEL_CHANGED': {
-      if (
-        state.status !== 'listening' ||
-        state.sessionId !== event.sessionId ||
-        !Number.isFinite(event.level)
-      ) {
+    case 'SPEAKING_CHANGED':
+      if (state.status !== 'listening' || state.sessionId !== event.sessionId || state.speaking === event.speaking) {
         return state
       }
-
-      const level = Math.min(1, Math.max(0, event.level))
-      return level === state.level ? state : { ...state, level }
-    }
+      return { ...state, speaking: event.speaking }
 
     case 'STOPPED':
       if (state.status === 'processing' && state.sessionId === event.sessionId) {

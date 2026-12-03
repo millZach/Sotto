@@ -1,0 +1,184 @@
+/* The Council (ADR-0177), the Council tab of a thread pane's drawer, on the drawer's own background: the chamber (decision
+   6) with the Ask form and each Council's record beside it as quiet text on cards, the deliberation's accessible form,
+   and the seats across the drawer's whole width under both. A drawer too narrow or too short for that shows one column
+   that scrolls: the figures, half the drawer at most, then the seats, the form and the record. Every colour is a theme role, and sizes and
+   corners are steps of the scale. */
+.council-view { display: grid; flex: 1; grid-template: "chamber ask" minmax(0, 1fr) "seats seats" auto / minmax(0, 1fr) minmax(360px, 45%); width: 100%; min-width: 0; min-height: 0; }
+.council-view > .council-chamber { grid-area: chamber; }
+.council-scroll { grid-area: ask; min-width: 0; min-height: 0; overflow-y: auto; border-left: 1px solid var(--tt-hairline); scrollbar-width: thin; scrollbar-color: var(--tt-scrollbar) transparent; }
+.council-page { display: grid; gap: 14px; padding: 12px 14px 16px; container-type: inline-size; }
+.council-seats-bar { grid-area: seats; min-width: 0; padding: 10px 14px 12px; border-top: 1px solid var(--tt-hairline); }
+@container drawer-tab (max-width: 760px) or (max-height: 300px) {
+  .council-view { grid-template: "chamber" clamp(120px, 50cqh, 240px) "seats" auto "ask" auto / minmax(0, 1fr); overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--tt-scrollbar) transparent; }
+  .council-scroll { min-height: auto; overflow: visible; border-top: 1px solid var(--tt-hairline); border-left: 0; }
+}
+
+/* The seats as one bar: how many panelists, then a cell for each seat, its name over its model and effort, as many to a
+   row as fit. Settings → Council keeps its own rows. */
+.council-seats-bar .council-seats { grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 8px 16px; }
+.council-seats-bar .council-seats__count { display: grid; justify-items: start; gap: 5px; }
+/* The shared control names its own grid area, which would open a column of its own here. */
+.council-seats-bar .council-seats__count > .segmented-control { grid-area: auto; justify-self: start; }
+.council-seats-bar .council-seats__list { grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 12px; }
+.council-seats-bar .council-seat { grid-template-columns: minmax(0, 1fr) auto; gap: 5px 6px; }
+.council-seats-bar .council-seat__name { grid-column: 1 / -1; color: var(--tt-text-muted); font-size: var(--tt-type-caption); }
+.council-seats-bar .council-seat__none--wide { grid-column: 1 / -1; }
+.council-seats-bar .council-seats__note { grid-column: 1 / -1; }
+@container drawer-tab (max-width: 520px) {
+  .council-seats-bar .council-seats { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* The chamber: a canvas of glyphs in the theme's inks, read from the probe, with a button over each figure. */
+.council-chamber { position: relative; min-width: 0; min-height: 0; overflow: hidden; }
+.council-chamber__scene { position: absolute; top: 0; left: 0; pointer-events: none; }
+.council-chamber__figure { position: absolute; padding: 0; border: 0; border-radius: var(--tt-radius-card); background: transparent; }
+.council-chamber__figure:hover { box-shadow: inset 0 0 0 1px var(--tt-border); }
+.council-chamber__figure:focus-visible { outline: 3px solid var(--tt-focus-ring); outline-offset: -3px; box-shadow: inset 0 0 0 5px var(--tt-canvas); }
+/* The chamber's inks, read and never seen: the text colour for its ink, the accent for its accent, and the glyph face. */
+.council-chamber__ink { position: absolute; top: 0; left: 0; width: 0; height: 0; overflow: hidden; visibility: hidden; pointer-events: none;
+  color: var(--tt-text); background-color: var(--tt-accent-text); font-family: var(--tt-font-mono); }
+
+.council-ask { display: grid; gap: 10px; }
+.council-composer { display: grid; min-width: 0; border: 1px solid var(--tt-field-border); border-radius: var(--tt-radius-card); background: var(--tt-card); }
+.council-composer > textarea { width: 100%; min-width: 0; min-height: 76px; padding: 12px; border: 0; border-radius: var(--tt-radius-card); background: transparent; resize: vertical; }
+.council-composer__footer { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 8px; padding: 0 10px 10px; }
+.council-composer__footer > .council-field { min-width: 0; }
+.council-composer__footer--follow-up { display: flex; justify-content: flex-end; }
+.council-field { display: grid; gap: 5px; min-width: 0; }
+.council-field > span { color: var(--tt-text-muted); font-size: var(--tt-type-caption); }
+.council-field > :is(select, textarea) { width: 100%; min-width: 0; }
+/* The thread title opens the origin picker below the question. */
+.council-origin { display: flex; align-items: center; gap: 8px; min-width: 0; height: 34px; color: var(--tt-text); }
+.council-origin .provider-mark, .council-origin__row .provider-mark { flex: none; color: var(--tt-text-muted); }
+.council-origin__title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.council-origin__change { align-self: stretch; padding: 0; border: 0; border-radius: var(--tt-radius-row); background: none; color: inherit; font: inherit; text-align: left; }
+.council-origin__change:hover { background: var(--tt-hover); }
+.council-origin__list { display: grid; gap: 4px; padding: 6px; border: 1px solid var(--tt-hairline); border-radius: var(--tt-radius-control); }
+.council-origin__search { width: 100%; min-width: 0; }
+.council-origin__rows { max-height: 260px; overflow-y: auto; scrollbar-color: var(--tt-scrollbar) transparent; }
+.council-origin__group { margin: 8px 6px 2px; color: var(--tt-text-muted); font-size: var(--tt-type-caption); }
+.council-origin__row { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; padding: 6px; border: 0; border-radius: var(--tt-radius-row); background: none; color: var(--tt-text); font: inherit; text-align: left; }
+.council-origin__row:hover { background: var(--tt-hover); }
+.council-origin__row[aria-current] { background: var(--tt-hover-strong); }
+.council-origin__empty { margin: 6px; color: var(--tt-text-muted); font-size: var(--tt-type-small); }
+.council-ask__question { min-height: 56px; resize: vertical; }
+.council-ask__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+.council-notice { margin: 0; color: var(--tt-warning-text); font-size: var(--tt-type-small); line-height: 1.5; }
+
+/* The seats: a name, then the model and effort as field-style chips, as the worker roles show theirs. */
+.council-seats { display: grid; gap: 8px; container-type: inline-size; }
+.council-seats__count { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; color: var(--tt-text-muted); font-size: var(--tt-type-caption); }
+.council-seats__list { display: grid; gap: 6px; }
+.council-seat { display: grid; grid-template-columns: minmax(84px, 120px) minmax(0, 2fr) minmax(0, 1fr); align-items: center; gap: 8px; min-width: 0; }
+.council-seat__name { color: var(--tt-text-2); font-size: var(--tt-type-small); }
+.council-seat__field { display: flex; min-width: 0; }
+.council-seat__field > :is(.model-picker, .thread-chip-menu) { display: flex; flex: 1; min-width: 0; }
+.council-seat__field .thread-chip { justify-content: space-between; width: 100%; max-width: none; height: 34px; min-height: 34px; padding: 0 11px; border-radius: var(--tt-radius-control); background: var(--tt-card-inset); color: var(--tt-text); }
+.council-seat__field .thread-chip > span:not(.provider-mark):not(.thread-chip__pending) { flex: 1; text-align: left; }
+.council-seat[data-away] .thread-chip { border-style: dashed; border-color: var(--tt-field-border); }
+.council-seat__none { display: flex; align-items: center; min-height: 34px; padding: 0 11px; border: 1px dashed var(--tt-hairline); border-radius: var(--tt-radius-row); color: var(--tt-text-muted); font-size: var(--tt-type-small); }
+.council-seat__none--wide { grid-column: 2 / -1; }
+.council-seats__note { margin: 0; padding: 6px 10px; border-left: 2px solid var(--tt-field-border); color: var(--tt-text-2); font-size: var(--tt-type-caption); line-height: 1.5; }
+@container (max-width: 520px) {
+  .council-seat { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .council-seat__name { grid-column: 1 / -1; }
+  .council-seat__none--wide { grid-column: 1 / -1; }
+}
+
+.council-link { padding: 0; border: 0; border-radius: var(--tt-radius-mark); background: none; color: var(--tt-accent-text); font: inherit; font-size: var(--tt-type-caption); font-weight: 500;
+  text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 45%, transparent); text-underline-offset: 3px; }
+.council-link:hover { text-decoration-color: currentColor; }
+
+/* Each Council: its question and where it stands, its seats, then each round's Seat grid, reader and follow-up. */
+.council-list { display: grid; gap: 16px; }
+.council-entry { display: grid; gap: 8px; min-width: 0; padding: 16px; border-radius: var(--tt-radius-card); background: var(--tt-card); }
+.council-entry__head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px 16px; }
+.council-entry__title { flex: 1; min-width: 0; }
+.council-entry__title h2 { margin: 0; color: var(--tt-text); font-size: var(--tt-type-reading); font-weight: 600; white-space: pre-wrap; overflow-wrap: anywhere; }
+.council-entry__meta, .council-entry__seats, .council-entry__asked { margin: 0; color: var(--tt-text-muted); font-size: var(--tt-type-small); line-height: 1.5; }
+.council-entry__seats { color: var(--tt-text-2); }
+.council-entry__asked { overflow-wrap: anywhere; }
+.council-entry__actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.council-round { min-width: 0; display: grid; gap: 8px; padding-top: 10px; border-top: 1px solid var(--tt-hairline); }
+.council-round__question { margin: 0; color: var(--tt-text); font-size: var(--tt-type-body); font-weight: 600; white-space: pre-wrap; overflow-wrap: anywhere; }
+.council-framing { color: var(--tt-text-2); font-size: var(--tt-type-small); line-height: 1.5; }
+.council-framing p { margin: 0; }
+.council-framing ul { margin: 4px 0 0; padding-left: 18px; }
+.council-framing__body { display: grid; gap: 6px; }
+.council-framing > .council-framing__body { margin-top: 6px; }
+.council-framing__change { display: flex; flex-wrap: wrap; align-items: end; gap: 8px 12px; }
+.council-field--inline { min-width: 180px; }
+.council-source { overflow-wrap: anywhere; }
+.council-criteria { display: grid; flex-basis: 100%; gap: 8px; }
+.council-muted { color: var(--tt-text-muted); }
+
+.council-grid { min-width: 0; }
+.council-seat-matrix { width: 100%; table-layout: fixed; border-collapse: collapse; color: var(--tt-text); font-size: var(--tt-type-small); }
+.council-seat-matrix th, .council-seat-matrix td { padding: 1px; height: 26px; text-align: center; border-bottom: 1px solid var(--tt-hairline); }
+.council-seat-matrix th:first-child { width: 26%; text-align: left; font-weight: 400; color: var(--tt-text-2); font-size: var(--tt-type-caption); overflow-wrap: anywhere; padding-right: 6px; }
+.council-seat-matrix thead th { font-weight: 550; font-size: var(--tt-type-caption); }
+.council-cell { display: block; width: 100%; min-height: 24px; padding: 0; border: 1px solid transparent; border-radius: var(--tt-radius-mark); background: none; color: var(--tt-text-2); font: inherit; font-size: var(--tt-type-body); line-height: 1; scroll-margin: 4px; }
+.council-cell:hover { background: var(--tt-hover); }
+.council-cell[aria-pressed="true"] { border-color: var(--tt-accent-text); background: var(--tt-surface-elevated); color: var(--tt-text); }
+.council-cell[data-mark="trouble"] { color: var(--tt-warning-text); font-weight: 600; }
+.council-cell[data-mark="unavailable"] { color: var(--tt-text-2); }
+.council-cell[data-mark="changed"] { color: var(--tt-accent-text); }
+.council-grid__key { display: flex; flex-wrap: wrap; gap: 3px 12px; margin-top: 8px; color: var(--tt-text-2); font-size: var(--tt-type-caption); line-height: 1.6; }
+.council-grid__trouble { display: grid; gap: 6px; margin-bottom: 12px; padding: 12px; border-radius: var(--tt-radius-control); background: var(--tt-warning-surface); color: var(--tt-warning-text); font-size: var(--tt-type-small); overflow-wrap: anywhere; }
+.council-grid__trouble p { margin: 0; }
+.council-grid__trouble > div { display: flex; flex-wrap: wrap; gap: 6px 14px; }
+.council-grid__trouble .council-link { color: inherit; }
+.council-grid-reader { display: grid; gap: 12px; min-width: 0; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--tt-border); overflow-wrap: anywhere; }
+.council-grid-reader > header { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; color: var(--tt-text-2); font-size: var(--tt-type-caption); }
+.council-grid-reader h4 { margin: 0; font: inherit; font-weight: 600; }
+.council-turn-group { min-width: 0; }
+.council-turn { display: grid; gap: 6px; min-width: 0; color: var(--tt-text); font-size: var(--tt-type-small); line-height: 1.6; }
+.council-turn__stage, .council-turn__state { color: var(--tt-text-2); }
+.council-turn__changed { color: var(--tt-accent-text); }
+.council-turn__summary { max-width: 65ch; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--tt-type-body); }
+.council-turn__evidence { margin: 0; color: var(--tt-text-2); overflow-wrap: anywhere; }
+.council-turn__evidence p { margin: 0; }
+.council-turn__evidence, .council-turn__evidence ul { padding-left: 18px; }
+div.council-turn__evidence { padding-left: 0; }
+.council-turn__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; }
+.council-turn-repairs { margin-top: 10px; padding: 10px 12px; border-radius: var(--tt-radius-control); background: var(--tt-surface-elevated); }
+.council-turn-repairs > .council-turn + .council-turn { margin-top: 12px; }
+.council-turn:not([data-no-result]):is([data-state='failed'], [data-state='unknown'], [data-state='waiting'], [data-state='stopped']) .council-turn__state { color: var(--tt-warning-text); }
+.council-round__body:not([hidden]) { display: grid; gap: 10px; min-width: 0; }
+.council-round__toggle { padding: 6px 0; border: 0; background: none; text-align: left; }
+.council-turn__head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; }
+.council-round .council-framing { overflow-wrap: anywhere; }
+.council-round :focus-visible { outline: 2px solid var(--tt-focus-ring); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) { .council-round, .council-round * { scroll-behavior: auto; animation: none; transition: none; } }
+:root[data-reduced-motion="on"] .council-round, :root[data-reduced-motion="on"] .council-round * { scroll-behavior: auto; animation: none; transition: none; }
+
+.council-crux { margin: 0; color: var(--tt-text-2); font-size: var(--tt-type-small); line-height: 1.5; }
+.council-verdict { display: grid; gap: 8px; }
+.council-verdict h3 { margin: 0; color: var(--tt-text); font-size: var(--tt-type-body); font-weight: 600; }
+.council-verdict__text { color: var(--tt-text); font-size: var(--tt-type-body); line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+.council-verdict__counts { margin: 0; color: var(--tt-text-2); font-size: var(--tt-type-small); line-height: 1.5; }
+.council-objection { margin: 0; padding: 6px 10px; border-left: 2px solid var(--tt-field-border); color: var(--tt-text-2); font-size: var(--tt-type-small); line-height: 1.5; }
+.council-objection p { margin: 0; }
+.council-pending { color: var(--tt-text-muted); font-size: var(--tt-type-small); }
+
+/* Climb shares Ask’s composer, seats, grid and reader. */
+.council-page > .segmented-control { grid-area: auto; justify-self: start; }
+.council-seats-bar .council-seats[data-judging] { grid-template-columns: minmax(0, 1fr); }
+.climb-panel, .climb-fields, .climb-source { display: grid; gap: 10px; min-width: 0; }
+.climb-panel fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
+.climb-panel :is(h3, h4, p) { margin: 0; }
+.climb-panel .tt-input { width: 100%; min-width: 0; }
+.climb-panel textarea:not(.council-ask__question) { min-height: 56px; resize: vertical; }
+.climb-panel .tt-button { justify-self: start; }
+.climb-panel details { min-width: 0; color: var(--tt-text-2); font-size: var(--tt-type-small); line-height: 1.5; }
+.climb-panel summary { padding: 4px 0; color: var(--tt-text); }
+.climb-panel summary:focus-visible { outline: 2px solid var(--tt-focus-ring); outline-offset: 2px; }
+.climb-proposal { color: var(--tt-text); font-size: var(--tt-type-body); font-weight: 600; }
+.climb-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.climb-limit { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+.climb-limit output { color: var(--tt-text-2); font-size: var(--tt-type-small); }
+.climb-limit .theme-slider__input { grid-column: 1 / -1; grid-row: auto; }
+.climb-checkbox { display: flex; align-items: baseline; gap: 8px; color: var(--tt-text-2); font-size: var(--tt-type-small); line-height: 1.5; }
+.climb-checkbox input { flex: none; }
+.council-composer > .climb-checkbox { padding: 0 12px 10px; }
+@container drawer-tab (max-width: 520px) { .climb-pair { grid-template-columns: minmax(0, 1fr); } }

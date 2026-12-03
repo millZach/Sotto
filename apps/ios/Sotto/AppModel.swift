@@ -1,5 +1,7 @@
 import Foundation
+import CoreGraphics
 import SwiftUI
+import UniformTypeIdentifiers
 import SottoCore
 
 // Watcher on this iPhone (ADR-0073, amended October 11, 2026): the Watcher tab reads the page of the computer that runs
@@ -19,6 +21,8 @@ extension AppModel {
     /// Whether this computer's Watcher page names its machines (#1032): the line under Watcher's name and each machine's
     /// panel. Only a computer with Work across machines on offers it.
     func offersWatcherMachines(_ hostID: String) -> Bool { offersWatcher(hostID) && live[hostID]?.features.contains(WatcherWire.machinesFeature) == true }
+    /// Whether this computer answers `watcher-phone-read` (`machines: true`) with compact `{ status: 'ok', machines }`.
+    func offersWatcherMachinesRead(_ hostID: String) -> Bool { offersWatcherMachines(hostID) && live[hostID]?.features.contains(WatcherWire.machinesReadFeature) == true }
     /// The computer whose Watcher the Watcher tab shows: the one last chosen, by a Watcher alert or the menu in the tab's
     /// header, while it still runs Watcher, and otherwise the first paired computer that runs one. With none, there is no
     /// tab, and nothing else in the app changes.
@@ -47,13 +51,31 @@ extension AppModel {
     }
     /// The thread lists grouped as Threads shows them, worked out once until a computer's list changes.
     func focusThreads(show: ComputerFilter = .all, query: String = "", opened: ThreadRef? = nil) -> FocusThreads {
+        if let wake = snoozeWakeAt, wake <= Date() {
+            snoozeWakeTask?.cancel()
+            snoozeWakeAt = nil
+            listed = Listed()
+        }
         let holding = holdingThreads
         let key = Listed.GroupKey(show: show, query: query, opened: opened, holding: holding)
         if let kept = listed.groups[key] { return kept }
         // Each search typed is its own key; a list that stays the same while the user types keeps only the latest few.
         if listed.groups.count >= 8 { listed.groups = [:] }
-        let groups = FocusThreads(lists, show: show, query: query, opened: opened, holding: holding)
+        // While Threads is searched, the threads the computers found by what was said in them are found too.
+        let words = query.isEmpty ? [:] : threadWords.matches(for: query)
+        let groups = BenchProbe.time("list.focusThreads") { FocusThreads(lists, show: show, query: query, opened: opened, holding: holding, words: words) }
         listed.groups[key] = groups
+        if let wake = groups.nextSnoozeWake, snoozeWakeAt == nil || wake < snoozeWakeAt! {
+            snoozeWakeAt = wake
+            snoozeWakeTask?.cancel()
+            snoozeWakeTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(max(0, wake.timeIntervalSinceNow) * 1_000_000_000))
+                guard !Task.isCancelled, let self else { return }
+                self.snoozeWakeAt = nil
+                self.listed = Listed()
+                self.objectWillChange.send()
+            }
+        }
         return groups
     }
     /// The threads this iPhone holds something for, by `ThreadRef.id`: words, photos or files in the reply box, a refused
@@ -70,13 +92,13 @@ extension AppModel {
         listed.holdingCache = refs
         return refs
     }
-    /// The Threads tab's badge: the requests Needs you shows, and the Recent threads that finished while nothing showed
-    /// them and have not been opened on either device (ADR-0046). A delegated thread counts only through the row that
-    /// stands for it (ADR-0081).
+    /// The Threads tab's badge: the threads this page's Needs you lists, so it agrees with that heading and a thread with
+    /// two requests counts once (ADR-0046, amended). A Recent thread that finished unseen keeps its dot and bold title
+    /// without adding to it. A delegated thread counts only through the row that stands for it (ADR-0081).
     var threadsBadge: Int {
         if let kept = listed.badge, kept.opened == selected, kept.holdingVersion == holdingVersion { return kept.count }
         let groups = focusThreads(opened: selected)
-        let count = groups.requestCount + groups.unreadFinishedCount
+        let count = groups.questions.count
         listed.badge = (opened: selected, holdingVersion: holdingVersion, count: count)
         return count
     }
@@ -84,14 +106,14 @@ extension AppModel {
     func watchedByWatcher(_ ref: ThreadRef) -> Bool {
         watchedThreadIDs.contains(ref.id)
     }
-    /// Every thread Watcher works with now, by `ThreadRef.id`, cached until a computer's list changes.
+    /// Every thread Watcher works with now, by `ThreadRef.id`, cached until `computers` or `live` changes.
     var watchedThreadIDs: Set<String> {
-        if let kept = listed.watchedIDs { return kept }
+        if let kept = listed.watched { return kept }
         var ids: Set<String> = []
         for computer in computers {
             if let watched = watcherSummary(computer.hostID)?.watched { ids.formUnion(watched) }
         }
-        listed.watchedIDs = ids
+        listed.watched = ids
         return ids
     }
     /// The name a thread's computer goes by here, or nil for a computer this iPhone isn't paired with.
@@ -176,17 +198,29 @@ extension AppModel {
         repeat {
             watcherMachineRereads.remove(hostID)
             guard online(hostID), let connection = connections[hostID], let epoch = generations[hostID] else { return }
-            guard case .ok(let page)? = try? await connection.call(WatcherWire.readMachines, as: WatcherPhoneResult.self),
-                  generations[hostID] == epoch else { continue }
-            applyWatcher(page, from: hostID)
+            if offersWatcherMachinesRead(hostID) {
+                guard case .ok(let machines)? = try? await connection.call(WatcherWire.readMachines, as: WatcherPhoneMachinesResult.self),
+                      generations[hostID] == epoch else { continue }
+                if let shown = watcherStore.pages[hostID] {
+                    if shown.machines != machines {
+                        watcherStore.setPage(shown.replacingMachines(machines), for: hostID)
+                        syncWatcherMeta(for: hostID)
+                    }
+                } else {
+                    await readWatcher(hostID)
+                }
+            } else {
+                guard case .ok(let page)? = try? await connection.call(WatcherWire.readMachines, as: WatcherPhoneResult.self),
+                      generations[hostID] == epoch else { continue }
+                applyWatcher(page, from: hostID)
+            }
         } while watcherMachineRereads.contains(hostID)
     }
     /// Reads the machines once for each set of Watcher's starts the line has not been read for (#1032), so the line's words
     /// follow a start. Starts are the page's start receipts; the same set is not read for twice while the app runs.
     func readWatcherMachinesAfterStarts(_ hostID: String) {
-        guard offersWatcherMachines(hostID), let page = watcherPage(hostID) else { return }
-        let starts = page.receiptGroups.flatMap { $0.rows }.filter { $0.action == "start" }.map(\.operationId).joined(separator: ",")
-        guard !starts.isEmpty, watcherStore.machinesReadFor[hostID] != starts else { return }
+        guard offersWatcherMachines(hostID), let starts = watcherStore.startReceiptsKey[hostID],
+              !starts.isEmpty, watcherStore.machinesReadFor[hostID] != starts else { return }
         watcherStore.machinesReadFor[hostID] = starts
         Task { await readWatcherMachines(hostID) }
     }
@@ -242,9 +276,12 @@ extension AppModel {
         var watchedCount = 0
         for row in page.watchedThreads where row.watched { watchedCount += 1 }
         let hasOwnRequest = page.needsYou.contains { page.isOwn($0) }
+        let hasPendingDelivery = page.draftDeliveries?.contains(where: { ["queued", "submitting", "uncertain"].contains($0.status) }) == true
+            || page.followups?.contains(where: { $0.status == "dispatching" || $0.status == "uncertain" }) == true
         let next = WatcherMetaStore.Meta(
             current: page.current,
             working: page.working,
+            hasMessages: !page.conversation.messages.isEmpty,
             watchedCount: watchedCount,
             inFlight: page.inFlight,
             inFlightLimit: page.inFlightLimit,
@@ -254,10 +291,16 @@ extension AppModel {
             runtimeMode: page.runtimeMode,
             machines: page.machines,
             recoveryNotice: page.recoveryNotice,
+            nextTurnOptions: page.nextTurnOptions,
+            newWatcher: page.newWatcher,
+            handoverOffered: page.handoverOffered == true,
+            hasPendingDelivery: hasPendingDelivery,
             readProblem: watcherReadProblems[hostID],
             sending: watcherSending[hostID] != nil,
             managingPermission: watcherManaging.contains(Self.permissionKey(hostID)),
+            managingComposer: watcherManaging.contains(Self.composerKey(hostID)),
             permissionPick: watcherPermissionPicks[hostID],
+            settingPick: watcherSettingPicks[hostID],
             stopping: watcherStopping.contains(hostID)
         )
         watcherMetaStore.set(next, for: hostID)
@@ -294,17 +337,17 @@ extension AppModel {
         if !current.connected {
             return String(localized: "\(AgentNames.name(current.provider)) isn’t connected on \(name(hostID)), so Watcher can’t take messages. Nothing was sent.", comment: "The first placeholder is the provider's name, such as Codex; the second is the computer's name")
         }
-        if page.needsYou.contains(where: { page.isOwn($0) }) { return String(localized: "Answer Watcher’s request first.") }
         return nil
     }
-    /// Whether the Watcher box holds something it can send now: words, photos or both, every photo prepared, and photos
-    /// only to a Watcher whose model takes them.
+    /// Whether the Watcher box holds something it can send now: words, photos, files or any of them, every photo prepared and
+    /// file read, photos only to a Watcher whose model takes them, and files only to a computer that takes them for Watcher.
     func canSendToWatcher(_ hostID: String) -> Bool {
-        let box = PhotoBox.watcher(hostID: hostID), photos = self.photos(box)
+        let box = PhotoBox.watcher(hostID: hostID), photos = self.photos(box), files = self.files(box)
         let written = draftPresenceStore.hasText(forKey: box.id)
         return online(hostID) && watcherSendHeld(hostID) == nil && watcherSending[hostID] == nil && !preparingSends.contains(box.id)
-            && (written || !photos.isEmpty) && draftPresenceStore.withinWatcherLimit(forKey: box.id)
+            && (written || !photos.isEmpty || !files.isEmpty) && draftPresenceStore.withinWatcherLimit(forKey: box.id)
             && !photos.contains(where: \.preparing) && (photos.isEmpty || photoSupport(box) == .available)
+            && !files.contains(where: \.reading) && (files.isEmpty || fileSupport(box) == .available)
     }
     /// Sends the box's words and photos to Watcher as the user's own instruction, from this iPhone. While Watcher works, a computer
     /// that takes it steers them into Watcher's turn, or queues them to go next when it can't (#1229, Zach's pick B); an
@@ -319,31 +362,41 @@ extension AppModel {
         // The words as pressed. A message with photos locks the box from the press until Watcher answers, so nothing typed
         // or chosen meanwhile joins it, and a message that comes back finds the box as it left it.
         let text = drafts[key] ?? ""
-        var photos = self.photos(box)
-        var images: [StagedImage] = []
-        if !photos.isEmpty {
+        var photos = self.photos(box), files = self.files(box)
+        var images: [StagedImage] = [], stagedFiles: [StagedFile] = []
+        if !photos.isEmpty || !files.isEmpty {
             preparingSends.insert(box.id)
-            guard let ready = await readyPhotos(box) else { preparingSends.remove(box.id); return }
-            images = ready
-            // Watcher may have changed or been held while the photos were staged: the message stays in the box.
-            guard online(hostID), watcherSendHeld(hostID) == nil, watcherSending[hostID] == nil, photoSupport(box) == .available,
+            var ready: [StagedImage]? = []
+            if !photos.isEmpty { ready = await readyPhotos(box) }
+            var readyFiles: [StagedFile]? = []
+            if ready != nil, !files.isEmpty { readyFiles = await self.readyFiles(box) }
+            guard let ready, let readyFiles else { preparingSends.remove(box.id); return }
+            images = ready; stagedFiles = readyFiles
+            // Watcher may have changed or been held while they were staged: the message stays in the box.
+            guard online(hostID), watcherSendHeld(hostID) == nil, watcherSending[hostID] == nil, images.isEmpty || photoSupport(box) == .available,
+                  stagedFiles.isEmpty || fileSupport(box) == .available,
                   let now = watcherPage(hostID)?.current, now.target == current.target else {
                 preparingSends.remove(box.id)
                 photoNotices[box.id] = String(localized: "Your message wasn’t sent. It’s still in the box.", comment: "A message to Watcher that wasn't sent")
                 return
             }
             current = now
-            // As staged: their handles are what their message's photos carry, and what the box gets back.
-            photos = self.photos(box)
+            // As staged: their handles are what their message's photos and files carry, and what the box gets back.
+            photos = self.photos(box); files = self.files(box)
         }
         guard let computer = computer(hostID) else { preparingSends.remove(box.id); return }
-        // The host holds a draft ID to one packet, its photos' handles included: photos staged again go as another message.
-        let draftID = watcherDrafts[hostID, default: WatcherDrafts()].id(for: text, photos: images.map(\.id))
-        watcherSending[hostID] = text; drafts[key] = ""
+        // The host holds a draft ID to one packet, its photos' and files' handles included: staged again, they go as another message.
+        let draftID = watcherDrafts[hostID, default: WatcherDrafts()].id(for: text, photos: images.map(\.id) + stagedFiles.map(\.id))
+        watcherSending[hostID] = WatcherSending(text: text, draftID: draftID, before: Set(watcherPage(hostID)?.conversation.messages.map(\.id) ?? []))
+        drafts[key] = ""
         if !photos.isEmpty { watcherSendingPhotos[hostID] = photos; draftPhotos[key] = nil; photoNotices[key] = nil }
+        if !files.isEmpty { watcherSendingFiles[hostID] = files; draftFiles[key] = nil; photoNotices[key] = nil }
         defer {
             watcherSending[hostID] = nil
             watcherSendingPhotos[hostID] = nil
+            watcherSendingFiles[hostID] = nil
+            // Taken, its videos' temporary copies go; back in the box, they stay.
+            if !files.isEmpty { sweepVideoCopies() }
             preparingSends.remove(box.id)
             watcherDrafts[hostID]?.end(draftID)
             // The page read after a lost acknowledgement came while the words were still on their way, and may say
@@ -353,17 +406,18 @@ extension AppModel {
         #if DEBUG && os(iOS)
         if isUIFixture { await sendToFixtureWatcher(text, on: hostID); watcherDrafts[hostID]?.resolve(draftID); return }
         #endif
-        guard let connection = connections[hostID], let epoch = generations[hostID] else { restoreWatcherDraft(text, photos: photos, on: hostID, unconfirmed: false); return }
+        guard let connection = connections[hostID], let epoch = generations[hostID] else { restoreWatcherDraft(text, photos: photos, files: files, on: hostID, unconfirmed: false); return }
         let steer = offersWatcherSteer(hostID)
         // Whether Watcher's turn ran when these words left: an older computer's refusal of them says only that, even if a
         // page saying Watcher finished arrives before it.
         let workingAtSend = current.status == "running"
-        let operation = WatcherWire.send(target: current.target, clientID: computer.pairing.clientId, draftID: draftID, text: text, steer: steer, images: images)
+        let operation = WatcherWire.send(target: current.target, clientID: computer.pairing.clientId, draftID: draftID, text: text, steer: steer,
+                                         images: images, files: stagedFiles, handover: watcherHandoverOffered(hostID))
         do {
             let reply = try await connection.call(operation, as: WatcherSendResult.self)
             // A reply over a connection that has since changed doesn't say what happened to the words.
             guard generations[hostID] == epoch else {
-                feedback = restoreWatcherDraft(text, photos: photos, on: hostID, unconfirmed: true) ? Self.watcherUnconfirmed : Self.watcherUnconfirmedSetAside
+                feedback = restoreWatcherDraft(text, photos: photos, files: files, on: hostID, unconfirmed: true) ? Self.watcherUnconfirmed : Self.watcherUnconfirmedSetAside
                 return
             }
             switch reply {
@@ -375,19 +429,19 @@ extension AppModel {
             case .refused(let refusal):
                 // A page pushed while the words were on their way may already say Watcher took them or that they wait in
                 // its queue. Its word wins: put back in the box, they could be sent a second time.
-                if let page = watcherPage(hostID), page.delivery(of: draftID) == "accepted" || page.followup(of: draftID) != nil {
+                if let page = watcherPage(hostID), page.holds(draftID) {
                     watcherDrafts[hostID]?.resolve(draftID)
                     return
                 }
                 // A refused message's photos are staged again before they go, as a refused reply's are (ADR-0031), unless
                 // the computer can't say whether Watcher took it: sent again, it is then the same message.
-                restoreWatcherDraft(text, photos: photos, on: hostID, unconfirmed: false, restage: refusal.code != "DELIVERY_UNCERTAIN")
+                restoreWatcherDraft(text, photos: photos, files: files, on: hostID, unconfirmed: false, restage: refusal.code != "DELIVERY_UNCERTAIN")
                 // An older computer refuses a message while Watcher works, in words that don't say why.
                 let busy = !steer && refusal.code == "PROVIDER_UNAVAILABLE" && workingAtSend
                 feedback = busy ? WatcherWords.updateToSteer(name(hostID)) : refusal.message
             }
         } catch let refusal as HostRefusal {
-            restoreWatcherDraft(text, photos: photos, on: hostID, unconfirmed: false, restage: true)
+            restoreWatcherDraft(text, photos: photos, files: files, on: hostID, unconfirmed: false, restage: true)
             feedback = refusal.localizedDescription
         } catch {
             // Lost on its way, perhaps after Watcher took it. Its part on the wire has ended either way, so the page read
@@ -396,25 +450,34 @@ extension AppModel {
             // conversation, and the page is read again.
             watcherDrafts[hostID]?.end(draftID)
             // Taken, or waiting in Watcher's queue to go next: either way the computer has the words.
-            if watcherPage(hostID)?.delivery(of: draftID) == "accepted" || watcherPage(hostID)?.followup(of: draftID) != nil {
+            if watcherPage(hostID)?.holds(draftID) == true {
                 watcherDrafts[hostID]?.resolve(draftID)
             } else {
-                feedback = restoreWatcherDraft(text, photos: photos, on: hostID, unconfirmed: true) ? Self.watcherUnconfirmed : Self.watcherUnconfirmedSetAside
+                feedback = restoreWatcherDraft(text, photos: photos, files: files, on: hostID, unconfirmed: true) ? Self.watcherUnconfirmed : Self.watcherUnconfirmedSetAside
                 await readWatcher(hostID)
             }
         }
+    }
+    /// The words on their way to Watcher, to show under the conversation, until the page shows them itself: the computer
+    /// puts them in Watcher's conversation, or its queue, as soon as it takes the send, often before it answers it, and
+    /// shown in both they read twice.
+    func watcherSendingShown(_ hostID: String) -> WatcherSending? {
+        guard let sending = watcherSending[hostID], let page = watcherPage(hostID) else { return watcherSending[hostID] }
+        return sending.shown(in: page) ? nil : sending
     }
     static let watcherUnconfirmed = String(localized: "Watcher didn’t confirm your message, so it’s back in the box. Check the conversation before you send it again.")
     static let watcherUnconfirmedSetAside = String(localized: "Watcher didn’t confirm your message. It’s kept under the conversation, because the box has newer words. Check the conversation before you send it again.")
     /// Puts words that didn't reach Watcher, or that it didn't confirm, back in its box. When the user has written
     /// something new there since, they are kept under the conversation instead, to be put back once the box is empty.
-    /// Says whether they went back in the box. Photos always go back in the box: it stayed locked while they were away. With
+    /// Says whether they went back in the box. Photos and files always go back in the box: it stayed locked while they were away. With
     /// `restage`, they are staged again before they next go.
-    @discardableResult private func restoreWatcherDraft(_ text: String, photos: [DraftPhoto] = [], on hostID: String, unconfirmed: Bool,
-                                                        restage: Bool = false) -> Bool {
+    @discardableResult private func restoreWatcherDraft(_ text: String, photos: [DraftPhoto] = [], files: [DraftFile] = [], on hostID: String,
+                                                        unconfirmed: Bool, restage: Bool = false) -> Bool {
         let key = watcherDraftKey(hostID)
         let returned = restage ? photos.map { var photo = $0; photo.staged = nil; photo.stagedAt = nil; return photo } : photos
         if !returned.isEmpty { draftPhotos[key] = (draftPhotos[key] ?? []) + returned }
+        let returnedFiles = restage ? files.map { $0.unstaged() } : files
+        if !returnedFiles.isEmpty { draftFiles[key] = (draftFiles[key] ?? []) + returnedFiles; carryOnVideos(hostID) }
         let box = drafts[key] ?? ""
         if box.isEmpty || box == text { drafts[key] = text; return true }
         var kept = watcherSetAside[hostID] ?? []
@@ -488,8 +551,8 @@ extension AppModel {
             return .answer(place, request)
         }
     }
-    /// Whether a card in Watcher's page can take an answer through Watcher's computer now. The computer checks Can answer
-    /// again. A card for a thread on another computer is answered there, through that computer's own pairing.
+    /// Whether a card in Watcher's page can take an answer through Watcher's computer now. The computer checks this
+    /// iPhone's answers grant again. A card for a thread on another computer is answered there, through that computer's own pairing.
     func canAnswerWatcherCard(_ card: WatcherPage.RequestCard, on hostID: String) -> Bool {
         guard online(hostID), mayAnswer(hostID), card.mayAnswer, card.connected, card.request.supported, !answering(hostID),
               card.target.hostId == hostID, watcherPage(hostID)?.card(card.target.ref, requestID: card.request.id) != nil else { return false }
@@ -500,7 +563,7 @@ extension AppModel {
         scoped(hostID).first { $0.kind == "watcher-answer" && $0.threadID == card.target.threadId && $0.requestID == card.request.id }
     }
     /// Answers a card in Watcher's page as the user's own answer to the thread that asked, through the computer that runs
-    /// Watcher, which checks Can answer before it acts. Answering keeps the thread watched; Watcher answers nothing.
+    /// Watcher, which checks this iPhone's answers grant before it acts. Answering keeps the thread watched; Watcher answers nothing.
     func answerWatcherCard(_ card: WatcherPage.RequestCard, on hostID: String, choice: String? = nil, text: String = "",
                            answers: [String: QuestionAnswer] = [:]) async {
         guard canAnswerWatcherCard(card, on: hostID), let computer = computer(hostID), let page = watcherPage(hostID) else { return }
@@ -527,8 +590,8 @@ extension AppModel {
                 switch reply {
                 case .ok(let state):
                     applyWatcher(state, from: hostID)
-                    // Only this answer's own receipt says it reached the thread.
-                    await checkDelivery(hostID)
+                    // Only this answer's own receipt says it reached the thread, and reading it costs a few bytes.
+                    await readReceipts(hostID)
                 case .refused(let refusal):
                     try rejectOperation(operation)
                     feedback = refusal.message
@@ -572,7 +635,7 @@ extension AppModel {
         } catch let refusal as HostRefusal {
             feedback = refusal.localizedDescription
         } catch {
-            feedback = String(localized: "Stop all couldn’t be checked on \(name(hostID)). Nothing was stopped. Try again.", comment: "Stop all is the name of a button. %@ is the computer's name")
+            feedback = String(localized: "\(name(hostID)) couldn’t say which threads Watcher started. Nothing was stopped. Try again.", comment: "%@ is the computer's name")
         }
         return nil
     }
@@ -611,7 +674,7 @@ extension AppModel {
             await recoverWatcherStop(hostID)
         }
     }
-    static let watcherStopUnconfirmed = String(localized: "Stop all isn’t confirmed. Check Watched before you stop anything again.", comment: "Stop all is the name of a button; Watched is the name of a section of the Watcher tab")
+    static let watcherStopUnconfirmed = String(localized: "Stopping Watcher’s threads isn’t confirmed. Check Threads before you stop anything again.", comment: "Threads is the name of the tab that lists the user's threads")
     /// Reads what a Stop all whose acknowledgement was lost did, from the receipt its computer keeps under the request's
     /// ID, then reads Watcher's page again. Still being carried out, or not read, it is kept and read again once the
     /// computer is reached again. Nothing is stopped again.
@@ -650,8 +713,8 @@ extension AppModel {
 
 // What Watcher may do without asking, and the threads it watches (ADR-0073, amended October 13, 2026; Zach's picks:
 // control A, mark B, watch B). A computer that offers `watcher-phone-manage` takes these from this iPhone and checks each
-// one again: a mode that lets Watcher act without asking needs this iPhone's Can answer there, and watching needs only
-// the pairing. None of it answers anything. Each change has its own request ID, so a lost acknowledgement reads what the
+// one again: a mode that lets Watcher act without asking needs this iPhone's answers grant there, which its pairing
+// wrote (ADR-0033, October 30 amendment), and watching needs only the pairing. None of it answers anything. Each change has its own request ID, so a lost acknowledgement reads what the
 // computer did under it; nothing is sent again on its own.
 extension AppModel {
     static let watcherManageFeature = WatcherWire.manageFeature
@@ -698,7 +761,7 @@ extension AppModel {
         return page.current?.status == "running" || page.needsYou.contains { page.isOwn($0) }
     }
     /// Whether this iPhone may choose `mode` there: asking first always, and a mode that lets Watcher act without asking
-    /// only under this iPhone's Can answer on that computer, which the computer checks again.
+    /// only under this iPhone's answers grant on that computer, which the computer checks again.
     func mayChooseWatcherPermission(_ mode: String, on hostID: String) -> Bool {
         !WatcherPermissions.grants(mode) || mayAnswer(hostID)
     }
@@ -735,24 +798,19 @@ extension AppModel {
         guard let host = watchHost(for: ref) else { return false }
         return online(host) && !watcherManaging.contains(Self.watchKey(ref))
     }
+    /// Whether a row offers Watch or Stop watching now: never a delegated thread's, whose parent is the one to watch (#1217).
+    func offersWatch(_ row: HostedThread) -> Bool { ThreadGroups.offersWatch(row.thread) && canChangeWatch(row.ref) }
     /// Whether a Watch or Stop watching press for this thread is on its way.
     func changingWatch(_ ref: ThreadRef) -> Bool { watcherManaging.contains(Self.watchKey(ref)) }
-    /// What a watched thread's reply box says, or nil for one Watcher doesn't watch: under a standing watch, which lasts
-    /// until the user stops it, that Watcher keeps it going, or only steers while the user's own turn runs; watched only for a
-    /// Watcher request, or on a computer that keeps no standing watches, that a send there takes it over, as before.
-    func watchedLine(_ ref: ThreadRef) -> String? {
+    /// What a watched thread's Watch adds to its hint, where the lit owl alone doesn't say it (ADR-0073, October 31
+    /// amendment): watched only for a Watcher request, or on a computer that keeps no standing watches, that a send there
+    /// takes it over; under a standing watch, that Watcher only steers while the user's own turn runs. Nil for a thread
+    /// Watcher doesn't watch, and for a standing watch at rest, which the lit owl says.
+    func watchFact(_ ref: ThreadRef) -> String? {
         guard let host = computers.first(where: { watcherSummary($0.hostID)?.watched.contains(ref.id) == true })?.hostID,
               let summary = watcherSummary(host) else { return nil }
         guard offersWatcherManage(host), summary.standing.contains(ref.id) else { return WatchedWords.takeover }
-        return summary.paused.contains(ref.id) ? WatchedWords.paused : WatchedWords.standing
-    }
-    /// The threads this iPhone lists that Watcher could be given to watch, in the order Threads shows them: not settled,
-    /// not watched, on computers reached now, and never a Watcher's own thread.
-    var watchableThreads: [HostedThread] {
-        let groups = focusThreads()
-        return (groups.questions + groups.working + groups.recent).filter { row in
-            row.reachable && !watchedByWatcher(row.ref) && watchHost(for: row.ref) != nil
-        }
+        return summary.paused.contains(ref.id) ? WatchedWords.paused : nil
     }
     /// Watches the thread, or stops watching it, through the computer that runs Watcher. It asks nothing first; what it
     /// did is said with Undo for a few seconds. Watching lasts until the user stops it, with no limit on how many. A
@@ -813,7 +871,7 @@ extension AppModel {
         watchNoticeDismissal?.cancel()
         watchNoticeDismissal = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 8_000_000_000)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, !Self.watchNoticeStays else { return }
             self?.dismissWatchNotice(notice.id)
         }
     }
@@ -872,6 +930,131 @@ extension AppModel {
         }
         await readWatcher(hostID)
         return outcome
+    }
+}
+
+// Watcher's box (Zach, October 31, 2026): the thread box's line, model, effort, speed and permissions, with New Watcher
+// after them, and Stop while Watcher's own turn runs, as the desktop's composer has them. A computer that offers
+// `watcher-phone-composer` takes each from this iPhone through its own Watcher, under the request's ID, as a management
+// change; another provider's model and New Watcher start a new Watcher there, which offers a handover of the last one.
+// None answers anything, and none widens what Watcher may do: a new Watcher keeps the saved permission mode.
+extension AppModel {
+    static let watcherComposerFeature = WatcherWire.composerFeature
+    /// Where `watcherManaging` marks a change from Watcher's box on a computer.
+    static func composerKey(_ hostID: String) -> String { "composer/" + hostID }
+
+    /// Whether this computer takes Watcher's box's changes from this iPhone. An older one keeps only the permissions.
+    func offersWatcherComposer(_ hostID: String) -> Bool {
+        offersWatcherManage(hostID) && live[hostID]?.features.contains(Self.watcherComposerFeature) == true
+    }
+    /// The models Watcher's computer lists, which the model menu draws from.
+    func watcherCatalog(_ hostID: String) -> [ThreadModel] { live[hostID]?.shell?.host.models ?? [] }
+    /// What the model, effort and speed chips show: the choice just made while the computer takes it, then the choice the
+    /// computer keeps for Watcher's next turn, then Watcher's own.
+    func watcherSettingValues(_ hostID: String) -> ThreadSettingValues? {
+        guard let page = watcherPage(hostID), let current = page.current else { return nil }
+        var values = WatcherSettings.values(current, next: page.nextTurnOptions, catalog: watcherCatalog(hostID))
+        if let pick = watcherSettingPicks[hostID] { values[pick.kind] = pick.value }
+        return values
+    }
+    /// Whether the effort Watcher's chip shows is the top its model offers Watcher, where its box's trace lights.
+    func watcherAtTopEffort(_ hostID: String) -> Bool {
+        watcherSettingValues(hostID).map { WatcherSettings.atTopEffort($0, catalog: watcherCatalog(hostID)) } ?? false
+    }
+    /// Whether Watcher's computer keeps a change to its model, effort or speed for its next turn while it works, rather
+    /// than refusing it until Watcher rests (November 1, 2026).
+    func keepsWatcherSettingsForNextTurn(_ hostID: String) -> Bool {
+        live[hostID]?.features.contains(WatcherWire.settingsLaterFeature) == true
+    }
+    /// Why the model, effort and speed chips can't be pressed now: while another change to Watcher is on its way, away from
+    /// its computer, or while a permission change waits. On an older computer, also while Watcher's turn runs, a card of its
+    /// own waits or a message to it is on its way, as that computer refuses a change then. Nil when they can.
+    func watcherSettingsHeld(_ hostID: String) -> String? {
+        guard let page = watcherPage(hostID), let current = page.current, online(hostID), current.connected else { return ThreadSettings.FixedReason.away.hint }
+        if watcherManaging.contains(Self.composerKey(hostID)) || watcherManaging.contains(Self.permissionKey(hostID)) {
+            return String(localized: "Can change once the last change to Watcher is done.")
+        }
+        // A message on its way starts a turn, which a change would run behind on an older computer.
+        let onItsWay = watcherSending[hostID] != nil || page.draftDeliveries?.contains(where: { ["queued", "submitting", "uncertain"].contains($0.status) }) == true
+            || page.followups?.contains(where: { $0.status == "dispatching" || $0.status == "uncertain" }) == true
+        switch WatcherSettings.busyHold(keptForNextTurn: keepsWatcherSettingsForNextTurn(hostID), working: watcherPermissionFixed(hostID), messageOnItsWay: onItsWay) {
+        case .working?: return WatcherPermissions.fixedHint
+        case .messageOnItsWay?: return ThreadSettings.FixedReason.working.hint
+        case nil: break
+        }
+        // A permission mode its provider hasn't confirmed holds the rest, as on a thread's chips (ADR-0166).
+        return watcherPermissionInForce(hostID) != nil ? ThreadSettings.FixedReason.unconfirmed.hint : nil
+    }
+    /// Chooses Watcher's model, effort or speed. The chip shows it at once; another provider's model starts a new Watcher.
+    /// While Watcher works, its computer keeps the change for Watcher's next turn and the chip shows it until then.
+    /// Refused, the chip goes back and the computer's words say why.
+    func chooseWatcherSetting(_ kind: ThreadSettingKind, _ value: String, on hostID: String) async {
+        guard offersWatcherComposer(hostID), watcherSettingsHeld(hostID) == nil, let page = watcherPage(hostID), let current = page.current,
+              let operation = WatcherSettings.press(kind, value: value, current: current, next: page.nextTurnOptions, catalog: watcherCatalog(hostID)) else { return }
+        // Another provider needs this iPhone's answers grant there, which the computer checks again.
+        if kind == .model, WatcherSettings.replaces(value, current: current, catalog: watcherCatalog(hostID)), !mayAnswer(hostID) { return }
+        let key = Self.composerKey(hostID)
+        watcherManaging.insert(key)
+        watcherSettingPicks[hostID] = WatcherSettingPick(kind: kind, value: value)
+        defer { watcherManaging.remove(key); watcherSettingPicks[hostID] = nil }
+        #if DEBUG && os(iOS)
+        if isUIFixture { await setFixtureWatcherSetting(kind, value, on: hostID); return }
+        #endif
+        _ = await manageWatcher(operation, on: hostID, unconfirmed: WatcherWords.changeUnconfirmed(name(hostID)))
+    }
+
+    /// Why New Watcher can't start one now, in the desktop's words, or nil when a press may go: Watcher's own turn running,
+    /// or nothing said yet to hand over. A press still asks the computer.
+    func newWatcherUnavailable(_ hostID: String) -> String? {
+        guard let page = watcherPage(hostID), page.current != nil else { return ThreadSettings.FixedReason.away.hint }
+        if watcherManaging.contains(Self.composerKey(hostID)) { return String(localized: "Starting a new Watcher…") }
+        switch page.newWatcher {
+        case "busy"?: return WatcherWords.newWatcherBusy
+        case "empty"?: return WatcherWords.newWatcherEmpty
+        default: return online(hostID) ? nil : ThreadSettings.FixedReason.away.hint
+        }
+    }
+    /// Starts a new Watcher on the current one's model, effort, speed and permissions. The last conversation goes to Watcher
+    /// history on the computer, and its handover is offered over the new one's box.
+    func startNewWatcher(_ hostID: String) async {
+        guard offersWatcherComposer(hostID), newWatcherUnavailable(hostID) == nil, let target = watcherPage(hostID)?.current?.target else { return }
+        let key = Self.composerKey(hostID)
+        watcherManaging.insert(key)
+        defer { watcherManaging.remove(key) }
+        #if DEBUG && os(iOS)
+        if isUIFixture { await replaceFixtureWatcher(provider: nil, modelID: nil, on: hostID); return }
+        #endif
+        _ = await manageWatcher(WatcherWire.startNew(target: target), on: hostID, unconfirmed: WatcherWords.changeUnconfirmed(name(hostID)))
+    }
+
+    /// Whether Stop shows in Watcher's box: while Watcher's own turn runs, on a computer that takes it from here.
+    func canStopWatcherTurn(_ hostID: String) -> Bool {
+        offersWatcherComposer(hostID) && online(hostID) && watcherPage(hostID)?.current?.status == "running"
+    }
+    /// Stops Watcher's own turn. The threads it started carry on.
+    func stopWatcherTurn(_ hostID: String) async {
+        guard canStopWatcherTurn(hostID), !watcherManaging.contains(Self.composerKey(hostID)), let target = watcherPage(hostID)?.current?.target else { return }
+        let key = Self.composerKey(hostID)
+        watcherManaging.insert(key)
+        defer { watcherManaging.remove(key) }
+        #if DEBUG && os(iOS)
+        if isUIFixture { await stopFixtureWatcherTurn(on: hostID); return }
+        #endif
+        _ = await manageWatcher(WatcherWire.stopTurn(target: target), on: hostID, unconfirmed: WatcherWords.changeUnconfirmed(name(hostID)))
+    }
+
+    /// Whether the handover strip stands over Watcher's box: a new Watcher's offer, until its first message or until the
+    /// user puts it away.
+    func watcherHandoverOffered(_ hostID: String) -> Bool {
+        offersWatcherComposer(hostID) && watcherPage(hostID)?.handoverOffered == true
+    }
+    /// Puts the handover away. Nothing is sent, and the new Watcher's first message goes without it.
+    func dismissWatcherHandover(_ hostID: String) async {
+        guard watcherHandoverOffered(hostID), let target = watcherPage(hostID)?.current?.target else { return }
+        #if DEBUG && os(iOS)
+        if isUIFixture { changeFixtureWatcher(on: hostID) { $0["handoverOffered"] = false }; return }
+        #endif
+        _ = await manageWatcher(WatcherWire.dismissHandover(target: target), on: hostID, unconfirmed: WatcherWords.changeUnconfirmed(name(hostID)))
     }
 }
 
@@ -1003,16 +1186,26 @@ struct Live: Equatable {
             guard a.hostId == b.hostId, a.deliveries == b.deliveries, a.deliveredDrafts == b.deliveredDrafts,
                   a.globalLaneBusy == b.globalLaneBusy, a.busyThreadIds == b.busyThreadIds, a.error == b.error,
                   a.clientCapabilities == b.clientCapabilities, a.configuration == b.configuration,
-                  a.watcher == b.watcher, a.followups == b.followups, a.followupReceipts == b.followupReceipts else { return false }
+                  a.watcher == b.watcher, a.followups == b.followups, a.followupReceipts == b.followupReceipts,
+                  a.unconfirmedSettings == b.unconfirmedSettings, a.threadRecords == b.threadRecords,
+                  a.keptParts == b.keptParts, a.settledHeldBack == b.settledHeldBack else { return false }
             let ah = a.host, bh = b.host
             return ah.hostId == bh.hostId && ah.name == bh.name && ah.threads == bh.threads
                 && ah.projects == bh.projects && ah.providers == bh.providers
                 && ah.modelsRevision == bh.modelsRevision && ah.models?.count == bh.models?.count
-                && ah.capabilities == bh.capabilities
+                && ah.capabilities == bh.capabilities && ah.providerModeLists == bh.providerModeLists
         default: return false
         }
     }
 }
+
+/// What the share extension handed over, moved out of its inbox and waiting for a box (ADR-0157).
+struct SharedArrival: Equatable {
+    var folders: [URL] = []
+    var words: [String] = []
+    var files: [URL] = []
+}
+enum ShareDestination: Equatable { case watcher, newThread }
 
 /// Where a photo comes from: a name for it and its original bytes, read when its turn comes.
 struct PhotoSource: Sendable {
@@ -1025,6 +1218,7 @@ struct PhotoSource: Sendable {
 enum PhotoBox: Hashable {
     case thread(ThreadRef)
     case watcher(hostID: String)
+    var isWatcher: Bool { if case .watcher = self { return true }; return false }
     var hostID: String {
         switch self {
         case .thread(let ref): return ref.hostID
@@ -1094,11 +1288,14 @@ struct FileSource: Sendable {
 }
 
 /// A file in a thread's reply box. It is read into memory on this iPhone, then staged on the thread's computer in parts,
-/// and stays in memory until its reply is sent or the file is removed. Nothing is written to disk.
+/// and stays in memory until its reply is sent or the file is removed. Nothing is written to disk. A video chosen from the
+/// photo library or Files is the exception (ADR-0131, November 9 amendment): it is kept as a protected temporary copy and
+/// staged from it, one part at a time, and carries its `video`.
 struct DraftFile: Identifiable {
     let id = UUID()
-    let name: String
-    let mimeType: String
+    /// A video's own name and type once it has arrived; a placeholder until then.
+    var name: String
+    var mimeType: String
     /// The size the Files app gave until it is read, then its own.
     var sizeBytes: Int
     var bytes: Data?
@@ -1108,10 +1305,104 @@ struct DraftFile: Identifiable {
     var stagedGeneration: UUID?
     /// The share of it its computer has, from 0 to 1, while it is being sent there.
     var progress: Double?
-    var reading: Bool { bytes == nil }
+    /// What a video adds: its temporary copy, its frame and length, and how far its upload has gone.
+    var video: DraftVideo?
+    /// Still being read, or for a video, still arriving or being hashed. A reply waits for neither.
+    var reading: Bool { video.map { $0.url == nil || digest == nil } ?? (bytes == nil) }
+    /// A video staged on a computer that lists `video-staging` is kept on its disk, so a connection that ended doesn't
+    /// lose it; only the 45-minute rule stages it again (November 9 amendment). Every other file follows ADR-0031.
     func needsStaging(generation: UUID?) -> Bool {
-        staged == nil || stagedGeneration != generation || stagedAt.map { Photos.needsRestaging(stagedAt: $0) } != false
+        let connectionEnded = stagedGeneration != generation && video?.stagedAsVideo != true
+        return staged == nil || connectionEnded || stagedAt.map { Photos.needsRestaging(stagedAt: $0) } != false
     }
+    /// The file as it goes back in the box from a reply that didn't go: staged again before it is next sent, a video from
+    /// its first part.
+    func unstaged() -> DraftFile {
+        var file = self
+        file.staged = nil; file.stagedAt = nil
+        if file.video != nil { file.video?.restart(); file.video?.phase = .paused }
+        return file
+    }
+}
+
+/// A video in a reply box (ADR-0131, November 9 amendment): the original file, kept as a protected temporary copy until its
+/// reply is sent and taken or it leaves the box, and staged from that copy one 8 MiB part at a time. Its frame and length
+/// are read from the copy, and its frame is kept in memory for the sent tile.
+struct DraftVideo {
+    enum Phase: Equatable { case getting, uploading, paused, ready }
+    var phase = Phase.getting
+    /// The temporary copy, once it has arrived.
+    var url: URL?
+    /// How much has come from iCloud, from 0 to 1, while the photo library hands it over.
+    var arriving: Double?
+    var duration: Double?
+    var poster: CGImage?
+    /// The upload under way: its ID, the parts its computer holds, and how many bytes those are.
+    var uploadID: UUID?
+    var partsDone = 0
+    var bytesSent = 0
+    /// Where this stretch of the upload began, for about how long the rest takes.
+    var stretchBytes = 0
+    var stretchStart: Date?
+    /// Staged on a computer that lists `video-staging`, which keeps it on disk.
+    var stagedAsVideo = false
+    /// The next upload starts from the first part, under a new ID.
+    mutating func restart() { uploadID = nil; partsDone = 0; bytesSent = 0; stretchStart = nil; stagedAsVideo = false }
+}
+
+/// A video's temporary copy, and the name it came with.
+struct VideoCopy: Sendable {
+    let url: URL
+    let name: String
+}
+
+/// Where a video comes from (ADR-0131, November 9 amendment): a name for it until it arrives, the size Files gives when it
+/// gives one, and how to make its temporary copy, which reports how much has come from iCloud as it goes.
+struct VideoSource: Sendable {
+    let name: String
+    let sizeBytes: Int?
+    let copy: @Sendable (_ arriving: @escaping @Sendable (Double) -> Void) async throws -> VideoCopy
+}
+
+/// What a thread's page showed when a reply was sent to it: its user messages, its last message, and how many replies from
+/// this iPhone were still to join it. The reply has joined once more of the user's messages than that are new since, after
+/// that last message, so earlier messages loaded meanwhile don't count.
+struct ReplySentFrom {
+    let before: Set<String>
+    let last: String?
+    let ahead: Int
+    func joined(_ messages: [Message]) -> Bool {
+        let since = last.flatMap { last in messages.lastIndex { $0.id == last } }.map { messages[($0 + 1)...] } ?? messages[...]
+        return since.lazy.filter { $0.role == "user" && !before.contains($0.id) }.count > ahead
+    }
+}
+
+/// A reply the computer took, kept as it was sent until its words join the page (`AppModel.arriving`).
+struct ArrivingReply {
+    let item: PendingOperation
+    let text: String?
+    let photos: [DraftPhoto]
+    let files: [DraftFile]
+    let from: ReplySentFrom
+    let at: Date
+}
+
+/// A row under a thread's conversation for something on its way or unconfirmed (`AppModel.replyRows`).
+struct ReplyRow: Identifiable {
+    let item: PendingOperation
+    let text: String?
+    let photos: [DraftPhoto]
+    let files: [DraftFile]
+    let sending: Bool
+    var id: String { item.id }
+}
+
+/// A video an agent wrote, as this iPhone fetched it to play (ADR-0170, part 4).
+enum AgentVideoOutcome: Equatable {
+    case file(URL)
+    /// Its computer can no longer read it: the file changed or went since the turn wrote it.
+    case notKept
+    case failed
 }
 
 /// What came of asking a thread's computer for a sent file to open.
@@ -1133,6 +1424,35 @@ enum SentFileOutcome: Equatable {
     }
 }
 
+/// A video's temporary copy on its way: whichever of its arrival, its time limit or its removal comes first decides. Says
+/// whether it was the first, so a copy that arrives after that can be removed.
+@MainActor private final class VideoLoad {
+    var continuation: CheckedContinuation<VideoCopy, Error>?
+    var tasks: [Task<Void, Never>] = []
+    @discardableResult func finish(_ result: Result<VideoCopy, Error>) -> Bool {
+        guard let continuation else { return false }
+        continuation.resume(with: result); self.continuation = nil
+        tasks.forEach { $0.cancel() }; tasks = []
+        return true
+    }
+}
+
+/// Each video's frame and length by its digest, and the digest each staged video's handle names, so a sent video's tile
+/// shows its frame while the app runs (ADR-0131, November 9 amendment). Nothing here is written to disk.
+@MainActor final class VideoFrames {
+    private final class Kept { let frame: VideoFrame; init(_ frame: VideoFrame) { self.frame = frame } }
+    private let frames: NSCache<NSString, Kept> = {
+        let cache = NSCache<NSString, Kept>(); cache.countLimit = 40; cache.totalCostLimit = 48 * 1024 * 1024; return cache
+    }()
+    private var digests: [String: String] = [:]
+    func keep(_ frame: VideoFrame, digest: String) {
+        frames.setObject(Kept(frame), forKey: digest as NSString, cost: frame.poster.map { $0.bytesPerRow * $0.height } ?? 0)
+    }
+    func staged(_ handleID: String, digest: String) { digests[handleID] = digest }
+    /// A sent video's frame and length, by the attachment its message carries, while this iPhone still has them.
+    func frame(forAttachment id: String) -> VideoFrame? { digests[id].flatMap { frames.object(forKey: $0 as NSString)?.frame } }
+}
+
 /// Whether iOS lets Sotto show alerts.
 enum AlertPermission: Equatable { case undecided, allowed, denied }
 
@@ -1150,6 +1470,12 @@ enum AlertPermission: Equatable { case undecided, allowed, denied }
 /// and the Threads list underneath it evaluate their bodies again.
 @MainActor final class DraftStore: ObservableObject {
     @Published var text: [String: String] = [:]
+    /// The reply box that should take focus, by its draft key: asked for each time words from a reply are added to it.
+    @Published var focus: Focus?
+    struct Focus: Equatable {
+        let key: String
+        let id = UUID()
+    }
 }
 
 /// Empty vs non-empty (and Watcher's 20,000 UTF-16 limit) per reply box, by key. Publishes only when a box transitions
@@ -1265,7 +1591,6 @@ enum DetailChangeKind: Equatable {
     private var _pages: [String: WatcherPage] = [:]
     private var observedDates: [String: Date] = [:]
     private var conversationCache: [String: [WatcherItem]] = [:]
-    private var doingCache: [String: (receipts: [ThreadRef: WatcherPage.Receipt], watches: [ThreadRef: WatcherPage.StandingWatch])] = [:]
 
     var pages: [String: WatcherPage] {
         get { _pages }
@@ -1283,12 +1608,10 @@ enum DetailChangeKind: Equatable {
             }
             if !changedKeys.isEmpty { objectWillChange.send() }
             _pages = newValue
-            for key in changedKeys {
-                conversationCache[key] = nil
-                doingCache[key] = nil
-            }
+            for key in changedKeys { conversationCache[key] = nil }
             for (key, page) in newValue { observedDates[key] = Stamp.date(page.observedAt) }
             for key in observedDates.keys where newValue[key] == nil { observedDates[key] = nil }
+            refreshStartReceipts()
         }
     }
 
@@ -1309,9 +1632,9 @@ enum DetailChangeKind: Equatable {
         } else {
             observedDates[hostID] = nil
         }
-        if changed {
-            conversationCache[hostID] = nil
-            doingCache[hostID] = nil
+        if changed { conversationCache[hostID] = nil }
+        if changed || (page == nil) != (startReceiptsKey[hostID] == nil) {
+            refreshStartReceipts(for: hostID)
         }
         return changed
     }
@@ -1324,21 +1647,8 @@ enum DetailChangeKind: Equatable {
         return items
     }
 
-    func doing(_ thread: WatcherPage.WatchedThread, on hostID: String) -> String? {
-        guard let page = _pages[hostID] else { return nil }
-        let entry: (receipts: [ThreadRef: WatcherPage.Receipt], watches: [ThreadRef: WatcherPage.StandingWatch])
-        if let kept = doingCache[hostID] {
-            entry = kept
-        } else {
-            entry = (receipts: WatcherWords.latestReceipts(in: page), watches: WatcherWords.standingWatchesByTarget(in: page))
-            doingCache[hostID] = entry
-        }
-        let ref = thread.target.ref
-        return WatcherWords.doing(thread, latestReceipt: entry.receipts[ref], standingWatch: entry.watches[ref])
-    }
-
-    private var _sending: [String: String] = [:]
-    var sending: [String: String] {
+    private var _sending: [String: WatcherSending] = [:]
+    var sending: [String: WatcherSending] {
         get { _sending }
         set { guard newValue != _sending else { return }; objectWillChange.send(); _sending = newValue }
     }
@@ -1349,6 +1659,15 @@ enum DetailChangeKind: Equatable {
             if _sendingPhotos.isEmpty && newValue.isEmpty { return }
             objectWillChange.send()
             _sendingPhotos = newValue
+        }
+    }
+    private var _sendingFiles: [String: [DraftFile]] = [:]
+    var sendingFiles: [String: [DraftFile]] {
+        get { _sendingFiles }
+        set {
+            if _sendingFiles.isEmpty && newValue.isEmpty { return }
+            objectWillChange.send()
+            _sendingFiles = newValue
         }
     }
     private var _setAside: [String: [WatcherSetAside]] = [:]
@@ -1371,9 +1690,55 @@ enum DetailChangeKind: Equatable {
         get { _permissionPicks }
         set { guard newValue != _permissionPicks else { return }; objectWillChange.send(); _permissionPicks = newValue }
     }
-
+    private var _settingPicks: [String: WatcherSettingPick] = [:]
+    var settingPicks: [String: WatcherSettingPick] {
+        get { _settingPicks }
+        set { guard newValue != _settingPicks else { return }; objectWillChange.send(); _settingPicks = newValue }
+    }
     /// The starts each computer's machines were last read for, so a placement is read for once however often the tab opens.
     var machinesReadFor: [String: String] = [:]
+    /// Monotonic revision per computer that bumps only when its `"start"` receipt operation IDs change, giving
+    /// `WatcherMachinesLine` an O(1) `.onChange(of:)` trigger without deep-comparing `receiptGroups`.
+    private(set) var startReceiptsRevision: [String: Int] = [:]
+    /// Precomputed comma-joined `"start"` operation IDs per computer, read by `AppModel.readWatcherMachinesAfterStarts`.
+    private(set) var startReceiptsKey: [String: String] = [:]
+
+    private func refreshStartReceipts(for hostID: String) {
+        guard let page = _pages[hostID] else {
+            startReceiptsKey.removeValue(forKey: hostID)
+            startReceiptsRevision.removeValue(forKey: hostID)
+            return
+        }
+        let key = Self.startsKey(in: page)
+        if startReceiptsKey[hostID] != key {
+            startReceiptsKey[hostID] = key
+            startReceiptsRevision[hostID, default: 0] &+= 1
+        }
+    }
+
+    private func refreshStartReceipts() {
+        for hostID in Array(startReceiptsKey.keys) where _pages[hostID] == nil {
+            startReceiptsKey.removeValue(forKey: hostID)
+            startReceiptsRevision.removeValue(forKey: hostID)
+        }
+        for (hostID, page) in _pages {
+            let key = Self.startsKey(in: page)
+            if startReceiptsKey[hostID] != key {
+                startReceiptsKey[hostID] = key
+                startReceiptsRevision[hostID, default: 0] &+= 1
+            }
+        }
+    }
+
+    static func startsKey(in page: WatcherPage) -> String {
+        var ids: [String] = []
+        for group in page.receiptGroups {
+            for row in group.rows where row.action == "start" {
+                ids.append(row.operationId)
+            }
+        }
+        return ids.joined(separator: ",")
+    }
 }
 
 /// Watcher bar/hero/dock/permission metadata, publishing only when non-conversation metadata changes so Watcher's header,
@@ -1382,6 +1747,7 @@ enum DetailChangeKind: Equatable {
     struct Meta: Equatable {
         let current: WatcherPage.Current?
         let working: Bool
+        let hasMessages: Bool
         let watchedCount: Int
         let inFlight: Int
         let inFlightLimit: Int
@@ -1391,10 +1757,16 @@ enum DetailChangeKind: Equatable {
         let runtimeMode: String?
         let machines: WatcherMachines?
         let recoveryNotice: String?
+        let nextTurnOptions: WatcherPage.NextTurnOptions?
+        let newWatcher: String?
+        let handoverOffered: Bool
+        let hasPendingDelivery: Bool
         let readProblem: String?
         let sending: Bool
         let managingPermission: Bool
+        let managingComposer: Bool
         let permissionPick: String?
+        let settingPick: WatcherSettingPick?
         let stopping: Bool
     }
     @Published private(set) var meta: [String: Meta] = [:]
@@ -1411,6 +1783,14 @@ struct HeldDetail {
     let detail: ThreadDetail
 }
 
+/// What a press on the Duo's thread rail asks of the thread showing. It lives with the model, which
+/// holds it, so the model's tests compile without the views.
+struct RailAsk: Equatable {
+    enum Action: Equatable { case back, agents }
+    let ref: ThreadRef
+    let action: Action
+}
+
 /// Every paired computer, each with its own connection, session and state. A computer that can't be
 /// reached, or fails, never holds up the others. Everything that names a thread names its computer too.
 @MainActor final class AppModel: ObservableObject {
@@ -1421,26 +1801,55 @@ struct HeldDetail {
         count == 1 ? String(localized: "1 saved computer needs pairing again.") : String(localized: "\(count) saved computers need pairing again.")
     }
     /// In the order they were added. Credentials live in the Keychain, one item per host ID.
-    @Published private(set) var computers: [SavedComputer] = [] { didSet { listed = Listed() } }
-    @Published private(set) var live: [String: Live] = [:] { didSet { listed = Listed() } }
+    @Published private(set) var computers: [SavedComputer] = [] { didSet { listed = Listed(); threadListRevision &+= 1 } }
+    @Published private(set) var live: [String: Live] = [:] { didSet { listed = Listed(); threadIndex.clearLive(); threadListRevision &+= 1 } }
     @Published private(set) var selected: ThreadRef?
+    /// The Settled shelf's threads read from each computer so far (`settled-threads-on-request`), and whether a read is
+    /// under way or the last one failed.
+    @Published private(set) var olderSettled: [String: OlderSettled] = [:] { didSet { threadIndex.clearSettled(); threadListRevision &+= 1 } }
+    @Published private(set) var olderSettledReading = false
+    @Published private(set) var olderSettledFailed = false
+    /// What Threads' search last asked the computers for among their held-back settled threads, and what each found.
+    @Published private(set) var settledSearch = SettledSearch() { didSet { threadIndex.clearSearch(); threadListRevision &+= 1 } }
+    /// Monotonic revision bumped whenever `computers`, `live`, `olderSettled`, or `settledSearch` changes, so lazy
+    /// views like Watcher's older receipt cards skip re-diffing during streaming or composer edits.
+    private(set) var threadListRevision: UInt64 = 0
+    /// Per-host dictionaries built lazily on first lookup so `thread(_:)` and `project(_:on:)` are O(1) (#1702).
+    private let threadIndex = ThreadIndex()
+    private final class ThreadIndex {
+        var liveThreads: [String: [String: ThreadSummary]] = [:]
+        var liveProjects: [String: [String: Project]] = [:]
+        var settledThreads: [String: [String: ThreadSummary]] = [:]
+        var searchThreads: [String: [String: ThreadSummary]] = [:]
+        func clearLive() { liveThreads.removeAll(keepingCapacity: true); liveProjects.removeAll(keepingCapacity: true) }
+        func clearSettled() { settledThreads.removeAll(keepingCapacity: true) }
+        func clearSearch() { searchThreads.removeAll(keepingCapacity: true) }
+    }
+    /// What Threads' search last read of what was said in each computer's threads (`thread-words`), and the search it
+    /// answers. The lists are grouped again with it.
+    @Published private(set) var threadWords = ThreadWordsSearch() { didSet { if threadWords != oldValue { listed = Listed() } } }
+    /// The search last sent to the computers for what was said, so an answer to one the field has left is dropped.
+    private var threadWordsAsked = ""
+    /// A thread opened here that its computer's list does not carry yet, such as a settled one from a notification.
+    /// It stays open until the list carries it, which it does once the computer hears it is open.
+    private var openedUnlisted: ThreadRef?
     /// What the thread lists work out from `computers` and `live`, kept until either changes. The Threads list, the tab
     /// bar and a thread's top bar each ask on every redraw, and nearly every redraw comes from something else.
     private var listed = Listed()
+    private var snoozeWakeAt: Date?
+    private var snoozeWakeTask: Task<Void, Never>?
     private struct Listed {
         struct GroupKey: Hashable { let show: ComputerFilter; let query: String; let opened: ThreadRef?; let holding: Set<String> }
         var groups: [GroupKey: FocusThreads] = [:]
         var refs: Set<String>?
+        var watched: Set<String>?
         var badge: (opened: ThreadRef?, holdingVersion: Int, count: Int)?
         var agents: [ThreadRef: AgentsCount?] = [:]
         var computersByID: [String: SavedComputer]?
         var lists: [ComputerThreads]?
         var listByHost: [String: ComputerThreads]?
-        var threadsByHost: [String: [String: ThreadSummary]] = [:]
-        var projectsByHost: [String: [String: String]] = [:]
         var providersByHost: [String: [String: Provider]] = [:]
         var modelsByHost: [String: [String: ThreadModel]] = [:]
-        var watchedIDs: Set<String>?
         var holdingVersion = -1
         var holdingCache: Set<String> = []
     }
@@ -1457,14 +1866,21 @@ struct HeldDetail {
     /// The computer being removed, while its pairing is revoked.
     @Published private(set) var removing: String?
     /// What just happened on the tabs. A problem stays until the user dismisses it; a confirmation passes (`confirm`).
-    @Published var feedback: String? { didSet { feedbackOperations = []; if passing != nil { passing = nil }; feedbackExpiry?.cancel() } }
+    @Published var feedback: String? { didSet { feedbackOperations = []; if passing != nil { passing = nil }; feedbackExpiry?.cancel(); if shelfUndo != nil { shelfUndo = nil } } }
+    /// The Settle or Restore the computer just confirmed, offered back as Undo beside its words until they go (#1859).
+    @Published private(set) var shelfUndo: ShelfUndo?
+    struct ShelfUndo: Equatable { let ref: ThreadRef; let action: ShelfAction }
     /// Set while `feedback` only says a thing worked, so it leaves by itself and with the page; new for each confirmation.
     @Published private(set) var passing: UUID?
     private var passingShown: UUID?
+    /// How long the passing confirmation stays once shown: longer when it offers Undo, so there is time to reach it.
+    private var passingFor: UInt64 = 5_000_000_000
     private var feedbackExpiry: Task<Void, Never>?
     /// Answers whose own receipt the computer confirmed, as `host/thread/request`, so a Threads card can say Answered
     /// only for those. An answer whose request left without that receipt is not in here.
     @Published private(set) var confirmedAnswers: Set<String> = []
+    /// Each thread's chip presses its agent hasn't confirmed yet, and the ones it refused, by `ThreadRef.id` (ADR-0166).
+    @Published private(set) var threadSettingsPending: [String: PendingThreadSettings] = [:]
     /// Whether the computer confirmed this iPhone's answer to a request.
     func answerConfirmed(_ requestID: String, in ref: ThreadRef) -> Bool {
         confirmedAnswers.contains(ref.hostID + "/" + ref.threadID + "/" + requestID)
@@ -1487,6 +1903,14 @@ struct HeldDetail {
             publishOnModelIfComparing()
         }
     }
+    /// Words selected in a reply, added to the end of the draft under `key` as a reply quote, the box then focused
+    /// (ADR-0129). False when the words are only white space, which adds nothing.
+    @discardableResult func quoteReply(_ words: String, into key: String) -> Bool {
+        guard let draft = ReplyQuote.appending(words, to: drafts[key] ?? "") else { return false }
+        drafts[key] = draft
+        draftStore.focus = DraftStore.Focus(key: key)
+        return true
+    }
     /// The open thread's history, in `detailStore`, which publishes on its own in the same way.
     let detailStore = DetailStore()
     /// Narrow open-thread metadata (`shownRef`, `hasCompactionHistory`, `runningStep`) that stays at 0 Hz during text streaming.
@@ -1495,6 +1919,8 @@ struct HeldDetail {
     let watcherStore = WatcherStore()
     /// Narrow Watcher header/hero/dock/permission metadata that stays at 0 Hz during Watcher conversation streaming.
     let watcherMetaStore = WatcherMetaStore()
+    /// The 3D models' views (the Meshy plan's ticket 7), in `models3dStore`, which publishes on its own in the same way.
+    let models3dStore = Models3dStore()
     private var openDetail: ThreadDetail? {
         get { detailStore.detail }
         set { detailStore.setDetail(newValue, change: .full); publishOnModelIfComparing(); syncDetailMeta() }
@@ -1525,17 +1951,32 @@ struct HeldDetail {
     /// so a revision sets it only when it holds something, and an unchanged nil publishes nothing.
     @Published private(set) var detailProblem: String?
     #if DEBUG && os(iOS)
+    /// The journey that reads what a Watch press said holds it up (`--ui-watch-notice-stays`): a look at the page can take
+    /// longer on a loaded simulator than the eight seconds it lasts.
+    private static let watchNoticeStays = ProcessInfo.processInfo.arguments.contains("--ui-watch-notice-stays")
+    /// The journey that reads the line over Watcher's box holds its Codex back (`--ui-watcher-permission-unconfirmed`): a
+    /// look at Watcher's page can outlast the while before Codex confirms.
+    private static let watcherPermissionUnconfirmed = ProcessInfo.processInfo.arguments.contains("--ui-watcher-permission-unconfirmed")
     /// The measuring journeys' comparison (`--ui-publish-everything`): every change published on the whole model, as the
     /// app did before the draft and detail stores, and before a computer's unchanged state was left unpublished.
     private static let publishesEverything = ProcessInfo.processInfo.arguments.contains("--ui-publish-everything")
     #else
     private static let publishesEverything = false
+    private static let watchNoticeStays = false
+    private static let watcherPermissionUnconfirmed = false
     #endif
     /// Called after a store publishes a change. Only the comparison publishes it on the model too.
     private func publishOnModelIfComparing() {
         if Self.publishesEverything { objectWillChange.send() }
     }
     @Published private(set) var submitted: [String: String] = [:]
+    /// Replies the computer took whose words haven't joined their thread's page yet, by operation ID. Each keeps its row
+    /// under the conversation, as on its way, until the update that shows its words, so the row and the message swap in one
+    /// step. The computer confirms a reply and adds it to the thread in separate pushes, in either order; between the two
+    /// the page lost the row or showed the words twice, and a reader at its end saw it jump up and back down.
+    @Published private(set) var arriving: [String: ArrivingReply] = [:]
+    /// What each reply's thread showed when it was sent, by operation ID, to tell its own message from the others'.
+    private var sentFrom: [String: ReplySentFrom] = [:]
     @Published private(set) var failedReplies: [String: String] = [:] { didSet { holdingVersion += 1 } }
     /// Photos in each reply box, by `PhotoBox.id`, in the order they were chosen.
     @Published private(set) var draftPhotos: [String: [DraftPhoto]] = [:] { didSet { holdingVersion += 1 } }
@@ -1547,6 +1988,15 @@ struct HeldDetail {
     /// Files in each thread's reply box, by `ThreadRef.id`, in the order they were chosen (ADR-0131); and those of a reply
     /// on its way, by operation ID, and of a refused reply, by `ThreadRef.id`. Their notices are the photos'.
     @Published private(set) var draftFiles: [String: [DraftFile]] = [:] { didSet { holdingVersion += 1 } }
+    /// Rises each time photos or files go into a box, from the + menu, a paste or the share sheet, so the box answers with one tap.
+    @Published private(set) var attachHaptics: [String: Int] = [:]
+    /// The box whose text field should have the caret next, as one a share went into. Its field takes it when it shows.
+    @Published var focusRequest: String?
+    /// Where a share just went, for the tabs to open it: Watcher, or a new thread. They set it back to nil.
+    @Published var shareOpened: ShareDestination?
+    @Published private(set) var heldShare: SharedArrival?
+    private var shareDelivery: Task<Void, Never>?
+    private var sharesSwept = false
     @Published private(set) var submittedFiles: [String: [DraftFile]] = [:]
     @Published private(set) var failedFiles: [String: [DraftFile]] = [:]
     /// Reply boxes, by `PhotoBox.id`, whose message is having its photos staged again before it is sent, and Watcher's
@@ -1561,9 +2011,9 @@ struct HeldDetail {
     @Published private var receiptFollowers: [String: ReceiptFollower] = [:]
     private struct ReceiptFollower { let token: UUID; let generation: UUID? }
     /// The kinds that read as sending. A thread or project creation keeps its own sheet and its own wait.
-    private static let sendingKinds: Set<String> = ["reply", "queue", "answer", "watcher-answer", "interrupt", "steer", "remove", "compact", "babysit", "stop-babysitting"]
+    private static let sendingKinds: Set<String> = ["reply", "queue", "answer", "watcher-answer", "interrupt", "steer", "remove", "compact", "settle", "restore", "babysit", "stop-babysitting"]
     /// The kinds whose refusal the computer says only in its shell's error, said here as feedback.
-    private static let queueActionKinds: Set<String> = ["steer", "remove", "compact", "babysit", "stop-babysitting"]
+    private static let queueActionKinds: Set<String> = ["steer", "remove", "compact", "settle", "restore", "babysit", "stop-babysitting"]
     /// A receipt the computer says is still being carried out is read again this often, this many times: about ten minutes.
     private static let receiptInterval: UInt64 = 2_000_000_000
     private static let receiptReads = 300
@@ -1571,6 +2021,24 @@ struct HeldDetail {
     private var fileStagingTasks: [UUID: Task<Bool, Never>] = [:]
     /// Files are read one at a time, so several large files are never read at once.
     private var fileWork: Task<Void, Never>?
+    /// Videos are made ready one at a time: each arrives, is checked and hashed, and has its frame read before the next.
+    private var videoWork: Task<Void, Never>?
+    /// The box each video is in, to carry its upload on when its computer is back.
+    private var videoBoxes: [UUID: PhotoBox] = [:]
+    /// Videos whose temporary copy is on its way, which the sweep of copies waits for.
+    private var videosArriving = 0
+    private var videoLoads: [UUID: VideoLoad] = [:]
+    private let videoCopies = ReplyVideoCopies()
+    /// The copies a box has held this run, so one whose video left the box goes at once, even while another is still arriving.
+    private var heldVideoCopies: Set<URL> = []
+    /// Waits out how long a video may take to arrive, from iCloud for one not on this iPhone: ten minutes.
+    private let videoArrivalLimit: @Sendable () async throws -> Void
+    private let readVideoFrame: @Sendable (URL) async -> VideoFrame
+    let thumbnailCache: ThumbnailDiskCache
+    /// Each video's frame and length, for the tiles of the videos this iPhone sent.
+    let videoFrames = VideoFrames()
+    /// The last upload queued for each computer, which keeps one upload for this client.
+    private var uploads: [String: Task<Void, Never>] = [:]
     /// The last large request queued for each computer, which refuses a second while one is on its way.
     private var largeRequests: [String: Task<Void, Never>] = [:]
     /// Photos are prepared one at a time, so several large photos are never decoded at once.
@@ -1593,12 +2061,23 @@ struct HeldDetail {
     @Published var show = ComputerFilter.all
     /// A thread whose alert was tapped, for the tabs to open. They set it back to nil once it is open.
     @Published var alertOpened: ThreadRef?
+    /// A press on the Duo's thread rail, for the thread showing to act on: its page owns Back and its Agents sheet, and a
+    /// delegated thread opened from Agents is pushed by that page, not by the tabs. Set back to nil once taken.
+    @Published var railAsked: RailAsk?
+    /// The delegated thread showing over the thread it came from, if one is: the unfolded rail then carries its Back.
+    @Published var railNested: ThreadRef?
+    /// How many sheets stand over a thread now: its request, its pull request or its Agents. On the Duo the thread's reply
+    /// box steps away while one is up, so nothing beside the sheet looks like a control (Zach's pick B, November 9, 2026).
+    @Published var sheetsOverThread = 0
+    /// What the Threads list is searched for now, read once when the Duo unfolds from it. Not published: nothing draws it.
+    var listQuery = ""
+
     /// A computer whose Watcher alert was tapped, for the tabs to open the Watcher tab. Set back to nil once it is open.
     @Published var watcherAlertOpened: String?
     /// The computer whose Watcher was last chosen for the Watcher tab, by its alert or the header's menu.
     @Published private var chosenWatcherHost: String?
-    /// Words on their way to Watcher, by computer, shown under the conversation until Watcher takes them.
-    var watcherSending: [String: String] {
+    /// The message on its way to Watcher, by computer. It locks the box until the computer answers the send.
+    var watcherSending: [String: WatcherSending] {
         get { watcherStore.sending }
         set {
             let before = watcherStore.sending
@@ -1615,6 +2094,14 @@ struct HeldDetail {
         set {
             if watcherStore.sendingPhotos.isEmpty && newValue.isEmpty { return }
             watcherStore.sendingPhotos = newValue
+            publishOnModelIfComparing()
+        }
+    }
+    var watcherSendingFiles: [String: [DraftFile]] {
+        get { watcherStore.sendingFiles }
+        set {
+            if watcherStore.sendingFiles.isEmpty && newValue.isEmpty { return }
+            watcherStore.sendingFiles = newValue
             publishOnModelIfComparing()
         }
     }
@@ -1672,8 +2159,12 @@ struct HeldDetail {
     /// (`AppModel.permissionKey`, `AppModel.watchKey`).
     @Published private(set) var watcherManaging: Set<String> = [] {
         didSet {
-            for key in oldValue.symmetricDifference(watcherManaging) where key.hasPrefix("permission/") {
-                syncWatcherMeta(for: String(key.dropFirst("permission/".count)))
+            for key in oldValue.symmetricDifference(watcherManaging) {
+                if key.hasPrefix("permission/") {
+                    syncWatcherMeta(for: String(key.dropFirst("permission/".count)))
+                } else if key.hasPrefix("composer/") {
+                    syncWatcherMeta(for: String(key.dropFirst("composer/".count)))
+                }
             }
         }
     }
@@ -1684,6 +2175,17 @@ struct HeldDetail {
             let before = watcherStore.permissionPicks
             guard newValue != before else { return }
             watcherStore.permissionPicks = newValue
+            publishOnModelIfComparing()
+            for hostID in Set(before.keys).union(newValue.keys) { syncWatcherMeta(for: hostID) }
+        }
+    }
+    /// The model, effort or speed just chosen in Watcher's box on each computer, shown on its chip while the computer takes it.
+    var watcherSettingPicks: [String: WatcherSettingPick] {
+        get { watcherStore.settingPicks }
+        set {
+            let before = watcherStore.settingPicks
+            guard newValue != before else { return }
+            watcherStore.settingPicks = newValue
             publishOnModelIfComparing()
             for hostID in Set(before.keys).union(newValue.keys) { syncWatcherMeta(for: hostID) }
         }
@@ -1730,7 +2232,10 @@ struct HeldDetail {
     private let retryJitter: @Sendable () -> Double
     private let retrySleep: @Sendable (UInt64) async throws -> Void
     private var pairGeneration = UUID()
-    private var detailVersion = 0
+    /// Counts the copies of the open thread taken in. A step window moved back (ADR-0194) arrives at the revision the phone
+    /// already holds, so the page keys its rows on this as well as the revision: on the revision alone it kept the rows it
+    /// had, and Show earlier messages showed nothing new.
+    private(set) var detailVersion = 0
     private var detailReload: Task<Void, Never>?
     private var detailReloadID: UUID?
     private var detailWantedRevision = 0
@@ -1742,10 +2247,33 @@ struct HeldDetail {
     private var fixtureSlowDetail = false
     /// The reconnecting journey: a moment after a thread opens, its computer loses its connection and is tried again.
     private var fixtureReconnecting = false
+    /// The pictures journeys: the laptop hands back the long thread's pictures and photos.
+    private var fixturePictures = false
     private var fixtureDetails: [String: ThreadDetail] = [:]
+    /// The long thread whole, under `--ui-step-window`, which Show earlier messages takes in at the same revision as the
+    /// window it opened on, as a computer's `earlier-steps` answers (ADR-0194).
+    private var fixtureEarlierDetails: [String: ThreadDetail] = [:]
     private var fixtureShells: [String: [String: Any]] = [:]
     /// The laptop's Watcher page in the Watcher journeys, as the laptop would send it.
     private var fixtureWatcher: [String: Any]?
+    /// The iPhone benchmarks (`--bench-threads`, `Scripts/bench.sh`): the computer their frames come from, the long
+    /// thread's `detail` push being built, the records the laptop's pushes were measured from, and the laptop's state.
+    private var benchLaptop: String?
+    private var benchTurns = 0
+    private var benchLongFrame: Task<Data, Never>?
+    private var benchRecords = ThreadRecordsCache()
+    private var benchParts = KeptPartsCache()
+    private var benchShellRevision = 0
+    private var benchSequence = 1_000
+    private var benchState: Data?
+    /// How many records the laptop's list has, and the time they were made from.
+    private var benchThreads = 0
+    private var benchNow = Date()
+    /// Which form of the picture thread this journey measures: full, noimages (grids whose pictures never come), nomedia
+    /// (the same steps, no pictures) or nosteps (only the messages).
+    private var benchPictureArm: String?
+    private var benchWorkSequence = 0
+    private var benchWorkStopped = false
     private func loadUIFixture() {
         isUIFixture = true
         if ProcessInfo.processInfo.arguments.contains("--reset-ui-preferences"), let bundle = Bundle.main.bundleIdentifier {
@@ -1767,8 +2295,18 @@ struct HeldDetail {
         // --ui-watcher-can-answer the laptop lets this iPhone answer; with --ui-watcher-asks Watcher itself is asking.
         let watching = arguments.contains("--ui-watcher")
         let watcherAnswers = watching && arguments.contains("--ui-watcher-can-answer")
-        let caps: [String: Bool] = ["submit": false, "interrupt": false, "questions": false, "permissions": false, "projects": true, "threads": true]
-        let answeringCaps: [String: Bool] = ["submit": false, "interrupt": false, "questions": true, "permissions": true, "projects": true, "threads": true]
+        let watcherBox = watching && arguments.contains("--ui-watcher-box")
+        // The thread settings journey: the idle Add keyboard shortcuts thread runs on a known model whose computer changes a
+        // thread's settings in place, and the laptop lets this iPhone answer, so every mode can be chosen (ADR-0166).
+        let settingThreads = arguments.contains("--ui-thread-settings")
+        var caps: [String: Bool] = ["submit": false, "interrupt": false, "questions": false, "permissions": false, "projects": true, "threads": true]
+        var answeringCaps: [String: Bool] = ["submit": false, "interrupt": false, "questions": true, "permissions": true, "projects": true, "threads": true]
+        if settingThreads { caps["configureThread"] = true; answeringCaps["configureThread"] = true }
+        // The small reply box's journey: this computer can stop a running turn, so the box offers Stop (ADR-0184).
+        if arguments.contains("--ui-can-stop") { caps["interrupt"] = true; answeringCaps["interrupt"] = true }
+        // The send journeys: a reply goes as from a computer that takes it (`deliverFixtureReply`).
+        let sendJourney = arguments.contains("--ui-send-order")
+        if sendJourney { caps["submit"] = true; answeringCaps["submit"] = true }
         let rows: [(String, String, String, String, Int)] = [
             ("release", "Choose the release target", "sotto", "idle", 2),
             ("iphone", "Refine the iPhone thread view", "sotto", "running", 6),
@@ -1803,14 +2341,27 @@ struct HeldDetail {
                 if asking { row["requests"] = [Self.fixtureQuestion] }
             }
             if id == "wiring" { row["backgroundWork"] = [["type": "agent"]] }
+            // The send journeys send from a thread at rest, whose turn starts with the send.
+            if sendJourney && id == "iphone" { row["status"] = "idle"; row["summary"] = ["lastMessageAt": date] }
+            if id == "iphone" && settingThreads { row["modelId"] = "fixture-model"; row["runtimeMode"] = "approval-required" }
+            if id == "shortcuts" && settingThreads {
+                // `--ui-top-effort` puts it at its model's top level, where the reply box's trace lights.
+                row["modelId"] = "fixture-model"; row["reasoningEffort"] = arguments.contains("--ui-top-effort") ? "xhigh" : "high"; row["runtimeMode"] = "approval-required"
+            }
             // Finished while nothing showed it, so Recent marks it until it is opened (ADR-0046).
             if id == "shortcuts" { row["finishedUnread"] = true }
             if id == "settings" || id == "notes" { row["settledAt"] = date }
+            // Settled by the user rather than by age, so its long press offers Restore.
+            if id == "notes" { row["workspaceSettledAt"] = date }
             threads[host, default: []].append(row)
             fixtureDetails[host + "/" + id] = decode(ThreadDetail.self, ["threadId": id, "revision": 1,
                 "messages": [["id": "prompt", "role": "user", "text": title + ". Keep the changes focused."],
                     ["id": "reply", "role": "assistant", "text": "I have the context and am checking the details. The next update will summarize the changes and anything that needs your attention."]],
                 "activities": [["id": "read", "sequence": 1, "kind": "command", "status": "completed", "title": "Read project notes"]]])
+            // A new thread with nothing in it yet, whose reply box stays full.
+            if id == "shortcuts" && arguments.contains("--ui-empty-thread") {
+                fixtureDetails[host + "/" + id] = decode(ThreadDetail.self, ["threadId": id, "revision": 1, "messages": [[String: Any]](), "activities": [[String: Any]]()])
+            }
         }
         if watching {
             // Watcher's two workers on the laptop: one it started, which asks which account to use, and one it sent a note.
@@ -1830,6 +2381,9 @@ struct HeldDetail {
         // The Agents journey: the working thread's delegated threads and its provider's agents (ADR-0103).
         let agents = arguments.contains("--ui-agents")
         if agents { addFixtureAgents(to: &threads, laptop: laptop, at: at) }
+        // The Owlets journeys: the laptop makes owlets and keeps four (ADR-0213), one asking to send an email.
+        let owlets = arguments.contains("--ui-owlets")
+        if owlets { addFixtureOwlets(to: &threads, laptop: laptop, at: at) }
         // The working thread's own conversation: a review reply in Markdown and a follow-up, with the agent's steps
         // between them by time, the last one still running.
         let conversation: [[String: Any]] = [
@@ -1853,35 +2407,66 @@ struct HeldDetail {
         ]
         fixtureDetails[laptop + "/iphone"] = decode(ThreadDetail.self, ["threadId": "iphone", "revision": 2,
             "messages": conversation, "activities": steps])
-        // A long conversation of tall replies, for the journey that opens a thread and expects its end on screen at once.
+        // A long conversation of tall replies, for the journey that opens a thread and expects its end on screen at once,
+        // with the turns before the latest ten not yet made.
+        // With --ui-pictures, its later turns carry pictures as turns that took screenshots do, and three of its questions
+        // a photo the user sent; each is read a moment after its tile asks, as from a computer.
+        fixturePictures = arguments.contains("--ui-pictures")
         if arguments.contains("--ui-long-thread") {
-            let (longMessages, longSteps) = Self.fixtureLongThread(at)
+            let (longMessages, longSteps) = Self.fixtureLongThread(at, pictures: fixturePictures)
             fixtureDetails[laptop + "/drives"] = decode(ThreadDetail.self, ["threadId": "drives", "revision": 1,
                 "messages": longMessages, "activities": longSteps])
+            // With --ui-step-window it opens on a step window of its newest ten turns, with thirty steps above it.
+            if arguments.contains("--ui-step-window") {
+                fixtureEarlierDetails[laptop + "/drives"] = fixtureDetails[laptop + "/drives"]
+                let start = longMessages.firstIndex { ($0["id"] as? String) == "ask-30" } ?? 0
+                let windowSteps = longSteps.filter { ($0["sequence"] as? Int ?? 0) > 30 }
+                fixtureDetails[laptop + "/drives"] = decode(ThreadDetail.self, ["threadId": "drives", "revision": 1,
+                    "messages": Array(longMessages[start...]), "activities": windowSteps,
+                    "earlierAvailable": true, "earlierSteps": longSteps.count - windowSteps.count])
+            }
         }
         fixtureSlowDetail = arguments.contains("--ui-slow-detail")
         fixtureReconnecting = arguments.contains("--ui-reconnecting")
         // Watcher's model offers all four modes in the Watcher journeys, as Codex does.
         let modes: [String] = watching ? WatcherPermissions.modes : ["approval-required", "full-access"]
         for (host, name) in [(laptop, "Laptop"), (studio, "Studio Mac")] {
-            let answers = (asking || watcherAnswers) && host == laptop
+            let answers = (asking || watcherAnswers || settingThreads) && host == laptop
             let hostCaps = answers ? answeringCaps : caps
             let pairing = decode(Pairing.self, ["v": 1, "hostId": host, "clientId": "ui-fixture", "token": "not-a-credential"])
             computers.append(SavedComputer(address: "https://fixture.invalid.ts.net", pairing: pairing, reportedName: name))
             let shellObject: [String: Any] = ["hostId": host, "host": ["hostId": host, "name": name,
                 "threads": threads[host] ?? [], "projects": [["id": "sotto", "title": "Sotto", "path": "D:\\Talk to Text Application"],
-                    ["id": "panel", "title": "Panel tools", "path": "D:\\Engineering\\Panel tools"], ["id": "house", "title": "House", "path": "D:\\House"]],
-                "models": [["id": "fixture-model", "name": "GPT-6.1 Sol", "provider": "Codex", "providerId": "codex", "ready": true,
-                    "reasoningEfforts": ["low", "medium", "high"], "defaultReasoningEffort": "high", "runtimeModes": modes]],
+                    ["id": "panel", "title": "Panel tools", "path": "D:\\Engineering\\Panel tools"], ["id": "house", "title": "House", "path": "D:\\House"]]
+                    + (owlets && host == laptop ? Self.fixtureOwletProjects : []),
+                "models": settingThreads ? Self.fixtureSettingModels(modes) : [["id": "fixture-model", "name": "GPT-6.1 Sol", "provider": "Codex", "providerId": "codex", "ready": true,
+                    "reasoningEfforts": ["low", "medium", "high"], "defaultReasoningEffort": "high", "runtimeModes": modes]]
+                    // Watcher's box lists another provider Watcher runs on, whose model starts a new Watcher, with an older
+                    // model of its line that the settings sheet keeps under Legacy (ADR-0171).
+                    + (watcherBox ? [["id": "fixture-opus", "name": "Opus 5.5", "provider": "Claude Code", "providerId": "claude", "ready": true,
+                                      "reasoningEfforts": ["low", "high"], "defaultReasoningEffort": "high", "runtimeModes": modes],
+                                     ["id": "fixture-opus-5", "name": "Opus 5", "provider": "Claude Code", "providerId": "claude", "ready": true,
+                                      "reasoningEfforts": ["low", "high"], "defaultReasoningEffort": "high", "runtimeModes": modes, "legacy": true]] : []) as [[String: Any]],
                 "providers": [["id": "codex", "connection": "connected", "capabilities": hostCaps]], "capabilities": hostCaps]]
             fixtureShells[host] = shellObject
             let shell = decode(Shell.self, shellObject)
             var features = ["host-folders"]
-            if watching && host == laptop { features += [Self.watcherFeature, Self.watcherStopFeature, Self.watcherManageFeature] }
+            if watching && host == laptop { features += [Self.watcherFeature, Self.watcherStopFeature, Self.watcherManageFeature, Self.watcherComposerFeature] }
             // The pull request journey: the laptop is an Owl computer that offers the pull request sheet and babysitting.
             if arguments.contains("--ui-pull-request") && host == laptop { features += [Self.pullRequestViewFeature, Self.babysitFeature] }
             if agents && host == laptop { features += [AgentsRoster.feature, "subagents", "failure-seen"] }
+            // The paste and share journeys: the laptop keeps files, for a thread and for Watcher.
+            if arguments.contains("--ui-files") && host == laptop { features += [FileLimits.stagingFeature, WatcherWire.filesFeature] }
+            if fixturePictures && host == laptop { features += [Photos.threadMediaFeature] }
+            if owlets && host == laptop { features += [Owlets.feature] }
             live[host] = Live(status: host == laptop ? .online : .unreachable, shell: shell, mayAnswer: answers, features: features)
+        }
+        // The share journey: a link and a PDF wait in the inbox, as the share extension leaves them.
+        if arguments.contains("--ui-shared"), let container = shareContainer {
+            let share = ShareInbox.folder(in: container).appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try? FileManager.default.createDirectory(at: share, withIntermediateDirectories: true)
+            try? Data("%PDF-1.4\n%%EOF\n".utf8).write(to: share.appendingPathComponent("Quarterly report.pdf"))
+            try? ShareInbox.write(.init(words: "https://example.com/release-notes", files: ["Quarterly report.pdf"], sharedAt: Date()), to: share)
         }
         if watching {
             var page = Self.fixtureWatcherPage(laptop: laptop, studio: studio, mayAnswer: watcherAnswers,
@@ -1896,30 +2481,18 @@ struct HeldDetail {
                 waiting = cards + [Self.fixtureNotesPermission(laptop: laptop, mayAnswer: watcherAnswers)]
             }
             if keepsWriting { page["needsYou"] = [[String: Any]]() }
-            // With --ui-watcher-nothing-waits, no card waits on the user, so the bar slides as the user reads (#1288).
-            if arguments.contains("--ui-watcher-nothing-waits") { page["needsYou"] = [[String: Any]]() }
-            // With --ui-watcher-queued-below, ten of the user's follow-ups wait in Watcher's queue at the page's end, so
-            // the conversation has page enough to read down on the largest iPhone with no card waiting, or once one is
-            // answered, and the bar has a page to slide away from (#1278).
-            if arguments.contains("--ui-watcher-queued-below") {
-                page["followups"] = (1...10).map { n -> [String: Any] in
-                    ["itemId": "queued-\(n)", "draftId": "queued-draft-\(n)", "text": "Look at #845’s checks again, \(n) of 10",
-                     "status": "queued"]
-                }
+            // Watcher's box: New Watcher can start one, and nothing is handed over yet. With --ui-watcher-turn, Watcher's
+            // own turn runs, so its box offers Stop and New Watcher waits for it.
+            page["newWatcher"] = "available"; page["handoverOffered"] = false; page["replaced"] = false
+            if arguments.contains("--ui-watcher-turn"), var current = page["current"] as? [String: Any] {
+                current["status"] = "running"; page["current"] = current; page["newWatcher"] = "busy"
             }
-            // With --ui-watcher-many-watched, Watcher watches six more of the fixture's threads, so Watched is taller than
-            // the largest iPhone's screen and the bar has a page to slide away from there too (#1278).
-            if arguments.contains("--ui-watcher-many-watched") {
-                let more: [(String, String, String, String)] = [
-                    (laptop, "release", "Choose the release target", "claude"), (laptop, "iphone", "Refine the iPhone thread view", "codex"),
-                    (laptop, "wiring", "Clean up the wiring schedule", "claude"), (laptop, "drives", "Compare motor drive options", "codex"),
-                    (studio, "lighting", "Update the lighting plan", "codex"), (laptop, "settings", "Simplify the settings screen", "codex")
-                ]
-                let rows = more.map { host, id, title, provider -> [String: Any] in
-                    ["target": ["hostId": host, "threadId": id], "title": title, "provider": provider, "status": "running",
-                     "connected": true, "watched": true, "takenOver": false, "backgroundWorkCount": 0]
-                }
-                page["watchedThreads"] = (page["watchedThreads"] as? [[String: Any]] ?? []) + rows
+            // With --ui-watcher-nothing-waits, no card waits on the user, so the page ends on Watcher's working line.
+            if arguments.contains("--ui-watcher-nothing-waits") { page["needsYou"] = [[String: Any]]() }
+            // The send journeys' Watcher can be at rest, starting a turn with the send.
+            if arguments.contains("--ui-send-watcher-idle") {
+                page["working"] = false
+                if var current = page["current"] as? [String: Any] { current["status"] = "idle"; page["current"] = current }
             }
             fixtureWatcher = page
             showWatcher(decode(WatcherPage.self, page), on: laptop)
@@ -1927,17 +2500,109 @@ struct HeldDetail {
             if arguments.contains("--ui-watcher-two-cards") { answerFixtureNotesWhenAsked(on: laptop) }
         }
         storageReady = true
-        if arguments.contains("--ui-streaming") { streamFixture(host: laptop) }
+        // Words already in the box with no keyboard up, as the mic leaves them.
+        if let at = arguments.firstIndex(of: "--ui-send-draft"), arguments.indices.contains(at + 1) {
+            for id in rows.map(\.0) { drafts[laptop + "/" + id] = arguments[at + 1] }
+            drafts[watcherDraftKey(laptop)] = arguments[at + 1]
+        }
+        if arguments.contains("--bench-threads") { startBench(laptop: laptop, arguments: arguments) }
+        if arguments.contains("--ui-streaming") {
+            // In the pictures journeys the long thread's last reply grows instead of the working thread's update.
+            if fixturePictures { streamFixture(host: laptop, threadID: "drives", messageID: "reply-39") } else { streamFixture(host: laptop) }
+        }
         if arguments.contains("--ui-feedback-request-gone") { feedback = Self.requestNoLongerWaiting }
         if arguments.contains("--ui-feedback-markers-unreadable") { feedback = Self.markersUnreadable }
         if arguments.contains("--ui-feedback-computer-unreadable") { feedback = String(localized: "Recovered the saved computer list.") + " " + Self.pairingWarning(1) }
     }
+    /// The fixture's owlets (ADR-0213), each in a folder of its own: Tawny asks to send an email, Scops finished while nothing
+    /// showed it, Elf ran yesterday and Barn has never run.
+    private static let fixtureOwletRows: [(id: String, name: String, role: String, provider: String, minutes: Int?)] = [
+        ("owlet-tawny", "Tawny", "Keeps my inbox", "claude", 3),
+        ("owlet-scops", "Scops", "Repo upkeep", "codex", 20),
+        ("owlet-elf", "Elf", "Morning brief", "claude", 1440),
+        ("owlet-barn", "Barn", "Receipts", "codex", nil)
+    ]
+    private static var fixtureOwletProjects: [[String: Any]] {
+        fixtureOwletRows.map { ["id": $0.id + "-folder", "title": $0.name, "path": "C:\\Users\\zach\\AppData\\Roaming\\sotto\\owlets\\" + $0.name] }
+    }
+    private func addFixtureOwlets(to threads: inout [String: [[String: Any]]], laptop: String, at: (Double) -> String) {
+        for owlet in Self.fixtureOwletRows {
+            var row: [String: Any] = ["id": owlet.id, "hostId": laptop, "projectId": owlet.id + "-folder", "title": owlet.name,
+                "providerId": owlet.provider, "modelId": "fixture-model", "status": "idle", "requests": [[String: Any]](),
+                "owlet": ["name": owlet.name, "role": owlet.role], "nativeSessionStarted": owlet.minutes != nil]
+            if let minutes = owlet.minutes { row["summary"] = ["lastMessageAt": at(Double(minutes * 60))] }
+            if owlet.id == "owlet-tawny" {
+                row["requests"] = [["id": "tawny-send", "kind": "permission", "text": "Wants to send an email to Dana Lee: “Thursday works, see you at 2.”",
+                                    "options": [[String: Any]]()]]
+            }
+            if owlet.id == "owlet-scops" { row["finishedUnread"] = true }
+            threads[laptop, default: []].append(row)
+            let messages: [[String: Any]] = owlet.minutes == nil ? [] : owlet.id == "owlet-tawny" ? [
+                ["id": "ask", "role": "user", "text": "Anything from Dana that needs an answer today?", "createdAt": at(Double(6 * 60))],
+                ["id": "found", "role": "assistant", "text": "One: she asks whether Thursday still works. I drafted a short yes and asked to send it.", "createdAt": at(Double(3 * 60))]
+            ] : [
+                ["id": "ask", "role": "user", "text": owlet.id == "owlet-scops" ? "Bump the dev dependencies that have patch releases." : "Write today’s brief.", "createdAt": at(Double((owlet.minutes ?? 0) * 60 + 300))],
+                ["id": "done", "role": "assistant", "text": owlet.id == "owlet-scops" ? "Bumped three dev dependencies. Typecheck and the unit tests pass." : "Today’s brief is in brief.md: two meetings, one review due.", "createdAt": at(Double((owlet.minutes ?? 0) * 60))]
+            ]
+            // Invalid fixed test data should fail loudly in the simulator, never become an empty thread.
+            fixtureDetails[laptop + "/" + owlet.id] = try! JSONDecoder().decode(ThreadDetail.self, from: JSONSerialization.data(withJSONObject:
+                ["threadId": owlet.id, "revision": 1, "messages": messages, "activities": [[String: Any]]()] as [String: Any]))
+        }
+    }
+    /// A reply going as from a computer: it is on its way for a moment, then the thread's update holds it and the computer's
+    /// list confirms it, in the order `--ui-send-order` names (`message-first`, `confirm-first` or `together`), as the two
+    /// are separate pushes. The thread works, and a moment later a step and the answer arrive and it rests.
+    private func deliverFixtureReply(_ text: String, operation: PendingOperation) async {
+        let arguments = ProcessInfo.processInfo.arguments
+        let order = arguments.firstIndex(of: "--ui-send-order").flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil } ?? "message-first"
+        let ref = ThreadRef(hostID: operation.hostID, threadID: operation.threadID)
+        dispatchingOperations[operation.id] = .some(nil)
+        SendWatch.mark("marker-kept")
+        func stamp() -> String { ISO8601DateFormatter().string(from: Date()) }
+        func apply(messages: [[String: Any]] = [], activities: [[String: Any]] = []) {
+            guard selected == ref, let detail = openDetail else { return }
+            let delta: [String: Any] = ["threadId": ref.threadID, "baseRevision": detail.revision, "revision": detail.revision + 1,
+                                        "messageDeltas": messages.map { ["message": $0] }, "activityDeltas": activities.map { ["record": $0] }]
+            guard let change = try? JSONDecoder().decode(ThreadDetailDelta.self, from: JSONSerialization.data(withJSONObject: delta)),
+                  let next = detail.applying(change) else { return }
+            openDetail = next; detailVersion += 1
+        }
+        func setStatus(_ status: String) {
+            guard var root = fixtureShells[ref.hostID], var host = root["host"] as? [String: Any], var threads = host["threads"] as? [[String: Any]],
+                  let index = threads.firstIndex(where: { ($0["id"] as? String) == ref.threadID }) else { return }
+            threads[index]["status"] = status
+            host["threads"] = threads; root["host"] = host
+            guard let shell = try? JSONDecoder().decode(Shell.self, from: JSONSerialization.data(withJSONObject: root)) else { return }
+            fixtureShells[ref.hostID] = root
+            update(ref.hostID) { $0.shell = shell }
+        }
+        func joined() { SendWatch.mark("message-joined"); apply(messages: [["id": "sent-" + operation.id, "role": "user", "text": text, "createdAt": stamp()]]) }
+        func confirmed() {
+            SendWatch.mark("confirmed")
+            dispatchingOperations[operation.id] = nil
+            try? forgetDelivered(operation)
+            setStatus("running")
+        }
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        switch order {
+        case "confirm-first": confirmed(); try? await Task.sleep(nanoseconds: 150_000_000); joined()
+        case "together": joined(); confirmed()
+        default: joined(); try? await Task.sleep(nanoseconds: 150_000_000); confirmed()
+        }
+        try? await Task.sleep(nanoseconds: 900_000_000)
+        SendWatch.mark("step")
+        apply(activities: [["id": "sent-step-" + operation.id, "sequence": 900_000, "kind": "command", "status": "completed", "title": "Read project notes", "startedAt": stamp()]])
+        try? await Task.sleep(nanoseconds: 700_000_000)
+        SendWatch.mark("answer")
+        apply(messages: [["id": "answer-" + operation.id, "role": "assistant", "text": "Done. The notes say nothing has changed since the last pass, so there is nothing more to do here.", "createdAt": stamp()]])
+        setStatus("idle")
+    }
     /// The streaming journeys: the working thread's update grows by a word every 50 milliseconds, as often as a computer
     /// sends, and each time the computer's thread list comes again unchanged, as it does while a thread streams.
-    private func streamFixture(host: String) {
+    private func streamFixture(host: String, threadID: String = "iphone", messageID: String = "update") {
         guard let object = fixtureShells[host],
               let shell = try? JSONDecoder().decode(Shell.self, from: JSONSerialization.data(withJSONObject: object)) else { return }
-        let ref = ThreadRef(hostID: host, threadID: "iphone")
+        let ref = ThreadRef(hostID: host, threadID: threadID)
         let words = "The drawer’s chord is next, then the tests run again and the branch is ready for review.".split(separator: " ")
         Task { [weak self] in
             var sequence = 0
@@ -1948,7 +2613,7 @@ struct HeldDetail {
                 push(.shell(shell), from: host, sequence: sequence)
                 guard selected == ref, let detail = openDetail else { continue }
                 let delta: [String: Any] = ["threadId": ref.threadID, "baseRevision": detail.revision, "revision": detail.revision + 1,
-                                            "messageDeltas": [["id": "update", "appendText": " " + String(words[sequence % words.count])]],
+                                            "messageDeltas": [["id": messageID, "appendText": " " + String(words[sequence % words.count])]],
                                             "activityDeltas": [[String: Any]]()]
         guard let change = try? JSONDecoder().decode(ThreadDetailDelta.self, from: JSONSerialization.data(withJSONObject: delta)),
               detailStore.applyDelta(change, change: .appendedLastMessage(threadID: ref.threadID, messageID: "update")) else { continue }
@@ -1958,17 +2623,186 @@ struct HeldDetail {
             }
         }
     }
+    /// The iPhone benchmarks' computer (`docs/perf/2026-10-31-iphone-benchmarks.md`). The laptop's list becomes
+    /// `--bench-threads` records and a long thread of `--bench-turns` turns, sent as wire bytes the way a host that
+    /// offers `changed-thread-records` sends them, and read as `HostConnection` reads them: decoded off the main actor,
+    /// the records put back, then `push`, the path every computer's update takes.
+    private func startBench(laptop: String, arguments: [String]) {
+        func number(_ name: String) -> Int? {
+            guard let index = arguments.firstIndex(of: name), arguments.indices.contains(index + 1) else { return nil }
+            return Int(arguments[index + 1])
+        }
+        guard let threads = number("--bench-threads"), var state = fixtureShells[laptop] else { return }
+        let turns = number("--bench-turns") ?? 200
+        var host = state["host"] as? [String: Any] ?? [:]
+        host["threads"] = [Any]()
+        state["host"] = host
+        guard let stateData = try? JSONSerialization.data(withJSONObject: state) else { return }
+        BenchProbe.enabled = true
+        benchLaptop = laptop; benchTurns = turns; benchState = stateData
+        // As on a live connection, so the laptop's pushes are taken, not set aside as a finished connection's.
+        generations[laptop] = UUID()
+        let journey = arguments.firstIndex(of: "--bench-journey").flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil }
+        BenchDriver.start(model: self, chunks: number("--bench-chunks") ?? 200, journey: journey ?? "all",
+                          long: ThreadRef(hostID: laptop, threadID: BenchWire.longThreadID))
+        let now = Date()
+        benchThreads = threads; benchNow = now
+        benchLongFrame = Task.detached(priority: .userInitiated) { BenchWire.longDetailFrame(turns: turns, now: now) }
+        // With --bench-pictures, the picture thread's shape in place of the long thread, as one `detail` push.
+        if let arm = arguments.firstIndex(of: "--bench-pictures").flatMap({ arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil }) {
+            benchPictureArm = arm
+            BenchProbe.count("fixture.imageBytes", by: Self.benchShot.count)
+            _ = Self.benchShotURL
+            let (runMessages, runSteps) = Self.fixturePictureRuns({ BenchWire.stamp(now, $0) }, media: arm == "full" || arm == "noimages", steps: arm != "nosteps")
+            let detail: [String: Any] = ["threadId": BenchWire.longThreadID, "revision": 1, "earlierAvailable": false, "messages": runMessages, "activities": runSteps]
+            let frame: [String: Any] = ["v": 1, "event": "detail", "threadId": BenchWire.longThreadID, "detail": detail]
+            let data = (try? JSONSerialization.data(withJSONObject: frame)) ?? Data()
+            BenchProbe.count("fixture.detailBytes", by: data.count)
+            benchLongFrame = Task { data }
+        }
+        Task { [weak self] in
+            let records = await Task.detached(priority: .userInitiated) { BenchWire.threadRecords(count: threads, hostID: laptop, now: now) }.value
+            guard let self else { return }
+            benchShellRevision = 1
+            await benchDeliver(BenchWire.shellFrame(state: stateData, revision: 1, base: nil, changed: records), kind: "shell-full")
+            BenchDriver.listApplied()
+        }
+    }
+    /// One frame from the benchmarks' computer, read as `HostConnection.receive` reads it, with its bytes and its time
+    /// to decode and to apply counted by kind.
+    private func benchDeliver(_ data: Data, kind: String) async {
+        guard let laptop = benchLaptop else { return }
+        BenchProbe.count("frames." + kind)
+        BenchProbe.count("bytes." + kind, by: data.count)
+        let read = DispatchTime.now().uptimeNanoseconds
+        guard var frame = try? await Wire.readFrame(data) else { BenchProbe.count("frames.unreadable"); return }
+        let applied = DispatchTime.now().uptimeNanoseconds
+        BenchProbe.record("decode." + kind, nanoseconds: Int(applied - read))
+        if case .shell(let shell) = frame {
+            guard let parts = benchParts.whole(shell), let whole = benchRecords.whole(parts) else { BenchProbe.count("frames.unplaced"); return }
+            frame = .shell(whole)
+        }
+        benchSequence += 1
+        push(frame, from: laptop, sequence: benchSequence)
+        BenchProbe.record("apply." + kind, nanoseconds: Int(DispatchTime.now().uptimeNanoseconds - applied))
+    }
+    /// A working thread's steps: one every half second, a picture every fourth where this form has pictures, each followed
+    /// by a shell push listing the thread's record. `done` is called after the last, or once `benchStopWork` is.
+    func benchStopWork() { benchWorkStopped = true }
+    func benchWork(updates: Int, done: @escaping @MainActor () -> Void) {
+        guard let laptop = benchLaptop, let state = benchState else { done(); return }
+        let ref = ThreadRef(hostID: laptop, threadID: BenchWire.longThreadID)
+        let pictures = benchPictureArm == "full" || benchPictureArm == "noimages"
+        benchWorkStopped = false
+        Task { [weak self] in
+            for _ in 0..<max(1, updates) {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard let self, !benchWorkStopped, selected == ref, let detail = openDetail else { break }
+                benchWorkSequence += 1
+                let sequence = benchWorkSequence
+                var record: [String: Any] = ["id": "live-\(sequence)", "sequence": 100_000 + sequence, "kind": "tool", "status": "completed", "title": "Ran",
+                                             "command": "node shoot.js --live \(sequence)", "exitCode": 0, "durationMs": 1_000,
+                                             "startedAt": BenchWire.stamp(Date(), 1)]
+                if pictures, sequence % 4 == 0 {
+                    record["media"] = [["id": "shot", "kind": "image", "mimeType": "image/png", "width": 1600, "height": 1000, "name": "live-\(sequence).png",
+                                        "source": "tool-result", "sizeBytes": 192_000]]
+                }
+                let delta: [String: Any] = ["threadId": BenchWire.longThreadID, "baseRevision": detail.revision, "revision": detail.revision + 1,
+                                            "messageDeltas": [[String: Any]](), "activityDeltas": [["record": record]]]
+                let frame: [String: Any] = ["v": 1, "event": "detail-delta", "threadId": BenchWire.longThreadID, "delta": delta]
+                await benchDeliver((try? JSONSerialization.data(withJSONObject: frame)) ?? Data(), kind: "delta")
+                let shell = BenchWire.longThreadRecord(hostID: laptop, now: Date())
+                await benchDeliver(BenchWire.shellFrame(state: state, revision: benchShellRevision + 1, base: benchShellRevision, changed: [shell]), kind: "shell")
+                benchShellRevision += 1
+            }
+            done()
+        }
+    }
+    /// Streams `chunks` words into the long thread's last reply, one every 50 ms as a computer sends them, each a
+    /// `detail-delta` push; every fifth is followed by a shell push listing only the long thread's record, and every
+    /// twentieth finishes a step and starts another. `done` is called after the last, or once the thread is closed. With
+    /// `hostSized`, the shell pushes are what a running host sends a phone (#2390, #2595): the first carries the parts the
+    /// phone reads whole (`BenchWire.hostSizedState`), and each after it names them and every other part kept
+    /// (`BenchWire.keptState`, `kept-parts`), made before the first word. Those are counted as `shell-whole` and
+    /// `shell-kept`, so each kind's average is over pushes of one size (#2615).
+    func benchStream(chunks: Int, hostSized: Bool = false, done: @escaping @MainActor () -> Void) {
+        guard let laptop = benchLaptop, let small = benchState else { done(); return }
+        let ref = ThreadRef(hostID: laptop, threadID: BenchWire.longThreadID)
+        let steps = BenchWire.streamStepSequence(turns: benchTurns)
+        Task { [weak self] in
+            let now = Date()
+            var state = small, kept: Data? = nil
+            if hostSized {
+                state = await Task.detached(priority: .userInitiated) { BenchWire.hostSizedState(small, now: now) }.value
+                kept = await Task.detached(priority: .userInitiated) { [state] in BenchWire.keptState(state) }.value
+            }
+            var sentWhole = false
+            for chunk in 1...max(1, chunks) {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                guard let self, selected == ref, let detail = openDetail else { break }
+                await benchDeliver(BenchWire.deltaFrame(chunk: chunk, revision: detail.revision, firstSequence: steps, now: now), kind: "delta")
+                if chunk % 5 == 0 {
+                    let record = BenchWire.longThreadRecord(hostID: laptop, now: Date())
+                    let pushed = sentWhole ? (kept ?? state) : state, kind = !hostSized ? "shell" : sentWhole ? "shell-kept" : "shell-whole"
+                    await benchDeliver(BenchWire.shellFrame(state: pushed, revision: benchShellRevision + 1, base: benchShellRevision, changed: [record]), kind: kind)
+                    benchShellRevision += 1
+                    sentWhole = true
+                }
+            }
+            done()
+        }
+    }
+    /// One list push that settles every thread the laptop's list shows working but the long one, so the long thread is
+    /// the only one working (`idle-list`, #2400).
+    func benchSettleOthers() async {
+        guard let laptop = benchLaptop, let state = benchState else { return }
+        let settled = BenchWire.othersSettled(count: benchThreads, hostID: laptop, now: benchNow)
+        await benchDeliver(BenchWire.shellFrame(state: state, revision: benchShellRevision + 1, base: benchShellRevision, changed: settled), kind: "shell")
+        benchShellRevision += 1
+    }
+    /// The long thread's turn ends as a host ends one: a `detail-delta` that finishes every step still running, then a
+    /// list push with its record settled, so its page shows no working line, running step or breathing light
+    /// (`idle-thread`, #2400).
+    func benchEndTurn() async {
+        guard let laptop = benchLaptop, let state = benchState else { return }
+        let ref = ThreadRef(hostID: laptop, threadID: BenchWire.longThreadID)
+        if selected == ref, let detail = openDetail {
+            let running = (detail.activities ?? []).filter { $0.status == "running" }
+            if !running.isEmpty {
+                await benchDeliver(BenchWire.endTurnFrame(finishing: running, revision: detail.revision, now: Date()), kind: "delta")
+            }
+        }
+        let record = BenchWire.longThreadRecord(hostID: laptop, now: Date(), running: false)
+        await benchDeliver(BenchWire.shellFrame(state: state, revision: benchShellRevision + 1, base: benchShellRevision, changed: [record]), kind: "shell")
+        benchShellRevision += 1
+    }
     /// Twelve turns of a question and a long Markdown reply, a command between each, and a last step after the final reply.
-    private static func fixtureLongThread(_ at: (Double) -> String) -> ([[String: Any]], [[String: Any]]) {
+    /// With `pictures`, the last fourteen turns' commands each hand back two screenshots, so pictures sit both in the latest
+    /// turns and in the turns before them, and three questions carry a photo the user sent.
+    private static func fixtureLongThread(_ at: (Double) -> String, pictures: Bool = false) -> ([[String: Any]], [[String: Any]]) {
         var messages: [[String: Any]] = []
         var steps: [[String: Any]] = []
-        for turn in 0..<12 {
-            let base = Double(12 - turn) * 600
-            messages.append(["id": "ask-\(turn)", "role": "user", "createdAt": at(base),
-                             "text": "Compare drive option \(turn + 1) with the last one, and say what changes for the panel."])
-            steps.append(["id": "check-\(turn)", "sequence": turn + 1, "kind": "command", "status": "completed", "title": "Ran",
-                          "command": "python compare_drives.py --option \(turn + 1)", "exitCode": 0, "durationMs": 4_000, "startedAt": at(base - 60)])
-            let lead = turn == 11 ? "Final comparison: the second drive wins." : "Option \(turn + 1) against the last one."
+        let turns = 40
+        for turn in 0..<turns {
+            let base = Double(turns - turn) * 600
+            var ask: [String: Any] = ["id": "ask-\(turn)", "role": "user", "createdAt": at(base),
+                                      "text": "Compare drive option \(turn + 1) with the last one, and say what changes for the panel."]
+            if pictures && [28, 33, 37].contains(turn) {
+                ask["attachments"] = [["id": "panel-photo-\(turn)", "name": "Panel \(turn + 1).jpg", "mimeType": "image/jpeg",
+                                       "sizeBytes": 240_000, "preview": ["available": true]]]
+            }
+            messages.append(ask)
+            var check: [String: Any] = ["id": "check-\(turn)", "sequence": turn + 1, "kind": "command", "status": "completed", "title": "Ran",
+                                        "command": "python compare_drives.py --option \(turn + 1)", "exitCode": 0, "durationMs": 4_000, "startedAt": at(base - 60)]
+            if pictures && turn >= turns - 14 {
+                check["media"] = (1...2).map { shot -> [String: Any] in
+                    ["id": "shot-\(shot)", "kind": "image", "mimeType": "image/png", "width": Self.fixtureScreenshotSize.width,
+                     "height": Self.fixtureScreenshotSize.height, "name": "drive-\(turn + 1)-\(shot).png", "source": "tool-result",
+                     "sizeBytes": 60_000]
+                }
+            }
+            steps.append(check)
+            let lead = turn == turns - 1 ? "Final comparison: the second drive wins." : "Option \(turn + 1) against the last one."
             let bullets: [String] = (0..<(3 + turn % 4)).map { point in
                 "- **Point \(point + 1):** the drive's rated current, its cooling and the cable run all change, so the breaker and the conduit fill need checking again before anything is ordered."
             }
@@ -1976,9 +2810,94 @@ struct HeldDetail {
                 + "\n\n1. Check the breaker.\n2. Check the conduit fill.\n\n```sh\npython compare_drives.py --option \(turn + 1) --report\n```"
             messages.append(["id": "reply-\(turn)", "role": "assistant", "createdAt": at(base - 120), "text": text])
         }
-        steps.append(["id": "long-final", "sequence": 13, "kind": "command", "status": "completed", "title": "Ran",
+        steps.append(["id": "long-final", "sequence": turns + 1, "kind": "command", "status": "completed", "title": "Ran",
                       "command": "python summarize_drives.py", "exitCode": 0, "durationMs": 2_000, "startedAt": at(30)])
         return (messages, steps)
+    }
+    /// The shape of the thread that showed a page jumping under its reader, November 4, 2026: "steps:pictures" for a run,
+    /// "u" or "a" and a length for a message, with the lengths and counts as they were and none of its words. It ends on
+    /// a run of forty pictures, the size of run it has when work goes on past a turn's end.
+    private static func fixturePictureRuns(_ at: (Double) -> String, media: Bool = true, steps wantsSteps: Bool = true) -> ([[String: Any]], [[String: Any]]) {
+        let shape = "24:0 u7570 10:0 u264 18:0 a1035 142:6 a264 53:29 a171 30:0 a1013 52:1 u3277 5:1 a1180 6:0 a138 53:27 a107 10:4 a275 15:0 a83 35:17 a107 4:0 a134 19:2 a109 14:3 a144 2:0 a58 22:5 a116 80:76 a130 83:23 a1397 320:34 a99 75:6 a131 60:16 a86 45:7 a55 10:0 a94 10:6 u65 3:0 a2717 13:0 a70 15:0 a84 19:1 a88 17:4 a126 13:0 a86 47:7 a90 60:40"
+        let sentence = "The page at this width keeps its rhythm, and the next pass tightens the spacing of the list. "
+        var messages: [[String: Any]] = []
+        var steps: [[String: Any]] = []
+        var clock = 8_000.0
+        for (index, part) in shape.split(separator: " ").enumerated() {
+            if let role = part.first, role == "u" || role == "a" {
+                let length = Int(part.dropFirst()) ?? 80
+                let text = String(String(repeating: sentence, count: length / sentence.count + 1).prefix(length))
+                messages.append(["id": "run-message-\(index)", "role": role == "u" ? "user" : "assistant", "createdAt": at(clock), "text": text])
+                clock -= 5
+                continue
+            }
+            let counts = part.split(separator: ":").compactMap { Int($0) }
+            if !wantsSteps { continue }
+            for step in 0..<counts[0] {
+                var record: [String: Any] = ["id": "run-\(index)-\(step)", "sequence": steps.count + 1, "kind": step < counts[1] ? "tool" : "command", "status": "completed",
+                                             "title": "Ran", "command": "node shoot.js --page \(step)", "exitCode": 0, "durationMs": 1_000, "startedAt": at(clock)]
+                if media, step < counts[1] {
+                    record["media"] = [["id": "shot", "kind": "image", "mimeType": "image/png", "width": 1600, "height": 1000, "name": "shot-\(index)-\(step).png",
+                                        "source": "tool-result", "sizeBytes": 192_000]]
+                }
+                steps.append(record)
+                clock -= 1
+            }
+        }
+        return (messages, steps)
+    }
+    private static let fixtureScreenshotSize = (width: 1280, height: 800)
+    /// A screenshot, wider than a tile, and a photo, taller than wide, each made once.
+    private static let fixtureScreenshot = fixtureImage(width: fixtureScreenshotSize.width, height: fixtureScreenshotSize.height)
+    private static let fixturePhoto = fixtureImage(width: 900, height: 1200)
+    private static func fixtureImage(width: Int, height: Int) -> Data {
+        let size = CGSize(width: width, height: height)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        return UIGraphicsImageRenderer(size: size, format: format).pngData { context in
+            UIColor.systemTeal.setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+            UIColor.white.setFill()
+            context.fill(CGRect(x: size.width / 4, y: size.height / 4, width: size.width / 2, height: size.height / 2))
+        }
+    }
+    /// The picture thread's median picture: 1600 by 1000, about 190 KB of PNG, the size coming from a patch of noise.
+    private static let benchShot: Data = {
+        let size = CGSize(width: 1600, height: 1000)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        var seed: UInt32 = 12_345
+        return UIGraphicsImageRenderer(size: size, format: format).pngData { context in
+            UIColor.darkGray.setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+            UIColor.systemTeal.setFill()
+            context.fill(CGRect(x: 800, y: 100, width: 700, height: 800))
+            for y in 0..<240 {
+                for x in 0..<240 {
+                    seed = seed &* 1_664_525 &+ 1_013_904_223
+                    let red = CGFloat((seed >> 24) & 255) / 255
+                    let green = CGFloat((seed >> 16) & 255) / 255
+                    let blue = CGFloat((seed >> 8) & 255) / 255
+                    UIColor(red: red, green: green, blue: blue, alpha: 1).setFill()
+                    context.fill(CGRect(x: 200 + x, y: 200 + y, width: 1, height: 1))
+                }
+            }
+        }
+    }()
+    private static let benchShotURL: String = "data:image/png;base64," + benchShot.base64EncodedString()
+    /// A picture or photo of the pictures journeys, handed over most of a second after it is asked for, as a computer
+    /// across the network does, and not at all once nothing shows it.
+    private func fixturePicture(photo: Bool, wanted: @escaping @MainActor () -> Bool) async -> Data? {
+        guard fixturePictures else { return nil }
+        try? await Task.sleep(nanoseconds: 800_000_000)
+        guard wanted() else { return nil }
+        // The picture thread's journey: its median picture, read from a data URL as a computer's answer is.
+        if let arm = benchPictureArm {
+            if arm == "noimages" { return nil }
+            return await Photos.bytes(fromDataURL: Self.benchShotURL)
+        }
+        return photo ? Self.fixturePhoto : Self.fixtureScreenshot
     }
     /// The working thread's worktree record, as a host sends it: its own branch, uncommitted changes and a draft pull request.
     private static var fixtureWorktree: [String: Any] {
@@ -2033,6 +2952,18 @@ struct HeldDetail {
     | Drawer toggle | Terminal mode | No | Move the toggle on screen before the drawer opens |
     | Tooltips | Every pane | No | Name the chord only while the shortcut is on |
     """
+    /// Codex's models in the thread settings journey: Sol with Fast and Ultra fast in Codex's own words, Astra with Fast,
+    /// and one not ready, which the model chip leaves out.
+    private static func fixtureSettingModels(_ modes: [String]) -> [[String: Any]] {
+        let fast: [String: Any] = ["id": "fast", "name": "Fast", "description": "Faster answers. Uses more of your plan."]
+        let ultra: [String: Any] = ["id": "ultrafast", "name": "Ultra fast", "description": "The fastest answers. Uses the most of your plan."]
+        return [["id": "fixture-model", "name": "GPT-6.1 Sol", "provider": "Codex", "providerId": "codex", "ready": true,
+                 "reasoningEfforts": ["low", "medium", "high", "xhigh"], "defaultReasoningEffort": "high", "runtimeModes": modes, "speeds": [fast, ultra]],
+                ["id": "fixture-astra", "name": "GPT-6 Astra", "provider": "Codex", "providerId": "codex", "ready": true,
+                 "reasoningEfforts": ["low", "medium", "high"], "defaultReasoningEffort": "medium", "runtimeModes": modes, "speeds": [fast]],
+                ["id": "fixture-luna", "name": "GPT-6.1 Luna", "provider": "Codex", "providerId": "codex", "ready": false,
+                 "reasoningEfforts": ["low", "medium"], "runtimeModes": modes]]
+    }
     /// The fixture has no computer to carry an answer, so once the answer is checked its request leaves the thread, as
     /// it would when the computer confirmed it.
     private func settleFixtureAnswer(_ request: AgentRequest, in ref: ThreadRef) throws {
@@ -2154,11 +3085,11 @@ struct HeldDetail {
         }
     }
     /// The laptop keeps the mode for Watcher a moment after it is chosen, and Watcher's provider confirms it a while later,
-    /// so the chip says what is still in force between the two. The while is long enough for CI's SE, where one look at
-    /// Watcher's page can take eight seconds, to find the caption before it goes.
+    /// so the chip says what is still in force between the two. `--ui-watcher-permission-unconfirmed` holds the second back.
     private func setFixtureWatcherPermission(_ mode: String, on hostID: String) async {
         try? await Task.sleep(nanoseconds: 300_000_000)
         changeFixtureWatcher(on: hostID) { $0["runtimeMode"] = mode }
+        guard !Self.watcherPermissionUnconfirmed else { return }
         Task { [weak self] in
             try? await Task.sleep(nanoseconds: 15_000_000_000)
             self?.changeFixtureWatcher(on: hostID) { page in
@@ -2166,6 +3097,50 @@ struct HeldDetail {
                 current["runtimeMode"] = page["runtimeMode"]
                 page["current"] = current
             }
+        }
+    }
+    /// The laptop takes a change from Watcher's box a moment after it is made: the effort or speed on Watcher's thread, or
+    /// another provider's model, which starts a new Watcher there.
+    private func setFixtureWatcherSetting(_ kind: ThreadSettingKind, _ value: String, on hostID: String) async {
+        if kind == .model, WatcherSettings.replaces(value, current: watcherPage(hostID)!.current!, catalog: watcherCatalog(hostID)) {
+            let provider = CatalogEntry.model(watcherCatalog(hostID), id: value)?.providerId
+            await replaceFixtureWatcher(provider: provider, modelID: value, on: hostID); return
+        }
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        changeFixtureWatcher(on: hostID) { page in
+            guard var current = page["current"] as? [String: Any] else { return }
+            switch kind {
+            case .model: current["modelId"] = value; current["reasoningEffort"] = NSNull()
+            case .effort: current["reasoningEffort"] = value
+            case .speed: current["speed"] = value == ThreadSettings.standard ? NSNull() : value
+            case .permissions: break
+            }
+            page["current"] = current
+        }
+    }
+    /// A new Watcher on the laptop, by New Watcher or another provider's model: an empty conversation on a new thread, the
+    /// last one's handover offered, and nothing to hand over yet. The threads it watches carry on.
+    private func replaceFixtureWatcher(provider: String?, modelID: String?, on hostID: String) async {
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        changeFixtureWatcher(on: hostID) { page in
+            guard var current = page["current"] as? [String: Any] else { return }
+            current["target"] = ["hostId": hostID, "threadId": "watcher-" + UUID().uuidString.lowercased()]
+            if let provider { current["provider"] = provider }
+            if let modelID { current["modelId"] = modelID; current["reasoningEffort"] = NSNull() }
+            current["status"] = "idle"
+            page["current"] = current
+            page["conversation"] = ["messages": [[String: Any]](), "earlierAvailable": false, "revision": 0]
+            page["receiptGroups"] = [[String: Any]](); page["ownChanges"] = [[String: Any]]()
+            page["needsYou"] = (page["needsYou"] as? [[String: Any]] ?? []).filter { ($0["title"] as? String) != "Watcher" }
+            page["handoverOffered"] = true; page["replaced"] = true; page["newWatcher"] = "empty"
+        }
+    }
+    /// Watcher's own turn stops on the laptop a moment after Stop; the threads it started carry on.
+    private func stopFixtureWatcherTurn(on hostID: String) async {
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        changeFixtureWatcher(on: hostID) { page in
+            guard var current = page["current"] as? [String: Any] else { return }
+            current["status"] = "idle"; page["current"] = current; page["newWatcher"] = "available"
         }
     }
     /// The laptop watches the thread until the user stops it, or stops watching it, as it would: a watched row with its
@@ -2257,10 +3232,18 @@ struct HeldDetail {
     /// Watcher takes the words, then a moment later answers and sends Babysit #845 release notes a note.
     private func sendToFixtureWatcher(_ text: String, on hostID: String) async {
         let stamp = ISO8601DateFormatter()
+        // The send journeys: the words are on their way a moment, and Watcher works until it answers.
+        let journey = ProcessInfo.processInfo.arguments.contains("--ui-send-order")
+        if journey { SendWatch.mark("sending"); try? await Task.sleep(nanoseconds: 300_000_000); SendWatch.mark("message-joined") }
+        // The first message spends the handover offer, carried or not, and a Watcher that has said something can be replaced.
+        changeFixtureWatcher(on: hostID) { $0["handoverOffered"] = false; $0["newWatcher"] = "available" }
         appendFixtureWatcherMessage(["id": "phone-" + UUID().uuidString, "role": "user", "text": text, "createdAt": stamp.string(from: Date())], on: hostID)
+        if journey { changeFixtureWatcher(on: hostID) { $0["working"] = true } }
         Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 700_000_000)
+            try? await Task.sleep(nanoseconds: journey ? 1_500_000_000 : 700_000_000)
+            if journey { SendWatch.mark("answer") }
             self?.answerFixtureWatcher(on: hostID)
+            if journey, ProcessInfo.processInfo.arguments.contains("--ui-send-watcher-idle") { self?.changeFixtureWatcher(on: hostID) { $0["working"] = false } }
         }
     }
     private func answerFixtureWatcher(on hostID: String) {
@@ -2336,6 +3319,148 @@ struct HeldDetail {
     }
     func status(_ hostID: String) -> ComputerStatus { live[hostID]?.status ?? .connecting }
     func online(_ hostID: String) -> Bool { status(hostID) == .online }
+
+    // MARK: The Settled shelf's threads read from the computers
+
+    func offersOlderSettled(_ hostID: String) -> Bool { live[hostID]?.features.contains(Wire.settledThreadsFeature) == true }
+    /// How many settled threads the computers the strip admits left out of their lists.
+    func settledHeldBack(show: ComputerFilter) -> Int {
+        computers.filter { show.admits($0.hostID) }.reduce(0) { $0 + (live[$1.hostID]?.shell?.settledHeldBack ?? 0) }
+    }
+    /// The computers whose settled threads can be read now: admitted, reachable, offering the read, holding some back.
+    func settledSources(show: ComputerFilter) -> [String] {
+        computers.map(\.hostID).filter { show.admits($0) && online($0) && offersOlderSettled($0) && (live[$0]?.shell?.settledHeldBack ?? 0) > 0 }
+    }
+    /// The settled threads read so far, as the shelf's rows.
+    func olderSettledRows(show: ComputerFilter) -> [HostedThread] {
+        ThreadGroups.older(lists, read: olderSettled.mapValues(\.threads), show: show)
+    }
+    /// Whether a computer the strip admits has settled threads it has not sent yet.
+    func moreOlderSettled(show: ComputerFilter) -> Bool {
+        settledSources(show: show).contains { (olderSettled[$0] ?? OlderSettled()).more }
+    }
+    /// Reads the next page of settled threads from each computer that has more, or with `first`, the first page from each
+    /// not read yet, as the shelf opens or a computer connects while it is open. Nothing shown changes on failure.
+    func readOlderSettled(show: ComputerFilter, first: Bool = false) async {
+        guard !olderSettledReading else { return }
+        olderSettledReading = true; olderSettledFailed = false
+        defer { olderSettledReading = false }
+        for hostID in settledSources(show: show) {
+            let held = olderSettled[hostID] ?? OlderSettled()
+            guard held.more, !(first && held.read), let connection = connections[hostID] else { continue }
+            let epoch = generations[hostID]
+            do {
+                let page = try await connection.call(Wire.settledThreads(after: held.next), as: SettledThreadsPage.self)
+                guard generations[hostID] == epoch else { continue }
+                var next = olderSettled[hostID] ?? OlderSettled()
+                next.add(page)
+                olderSettled[hostID] = next
+            } catch { olderSettledFailed = true }
+        }
+    }
+    /// Asks each computer for its older settled threads that match `query`, as Threads' search is typed. An empty search
+    /// clears what was found; a later search replaces an earlier one still being read.
+    func searchSettled(_ query: String, show: ComputerFilter) async {
+        let words = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !words.isEmpty else { settledSearch = SettledSearch(); return }
+        settledSearch = SettledSearch(query: words, reading: true)
+        var found: [String: [ThreadSummary]] = [:], next: [String: String] = [:]
+        var failed = false
+        for hostID in settledSources(show: show) {
+            guard let connection = connections[hostID] else { continue }
+            let epoch = generations[hostID]
+            do {
+                let page = try await connection.call(Wire.settledThreads(query: words), as: SettledThreadsPage.self)
+                // A page read over a connection that has since been replaced is left out, as the shelf leaves one out.
+                if generations[hostID] == epoch {
+                    found[hostID] = page.threads
+                    if let after = page.next { next[hostID] = after }
+                }
+            } catch { failed = true }
+            guard settledSearch.query == words else { return }
+        }
+        settledSearch = SettledSearch(query: words, found: found, failed: failed, next: next)
+    }
+    /// Reads the next matches from each computer that has more for the search on screen.
+    func searchMoreSettled() async {
+        let current = settledSearch
+        guard !current.query.isEmpty, !current.reading, !current.next.isEmpty else { return }
+        settledSearch = SettledSearch(query: current.query, found: current.found, reading: true, next: current.next)
+        var found = current.found, next: [String: String] = [:]
+        var failed = false
+        for (hostID, after) in current.next {
+            guard let connection = connections[hostID] else { continue }
+            let epoch = generations[hostID]
+            do {
+                let page = try await connection.call(Wire.settledThreads(after: after, query: current.query), as: SettledThreadsPage.self)
+                // A page read over a replaced connection is left out, and the search can read on from where it was.
+                if generations[hostID] == epoch {
+                    let held = Set((found[hostID] ?? []).map(\.id))
+                    found[hostID, default: []] += page.threads.filter { !held.contains($0.id) }
+                    if let more = page.next { next[hostID] = more }
+                } else { next[hostID] = after }
+            } catch { failed = true; next[hostID] = after }
+            guard settledSearch.query == current.query else { return }
+        }
+        settledSearch = SettledSearch(query: current.query, found: found, failed: failed, next: next)
+    }
+    /// The older settled threads the computers found for `query`, as Settled's rows while Threads is searched.
+    func settledSearchRows(query: String, show: ComputerFilter) -> [HostedThread] {
+        guard settledSearch.query == query.trimmingCharacters(in: .whitespacesAndNewlines) else { return [] }
+        return ThreadGroups.older(lists, read: settledSearch.found, show: show)
+    }
+
+    // MARK: What was said in the threads, for Threads' search
+
+    func offersThreadWords(_ hostID: String) -> Bool { live[hostID]?.features.contains(Wire.threadWordsFeature) == true }
+    /// Whether this computer makes owlets now (ADR-0213): its Owl answer for Owlets is on, so it lists `owlets`.
+    func offersOwlets(_ hostID: String) -> Bool { live[hostID]?.features.contains(Owlets.feature) == true }
+    /// The computers an owlet can be made on, in the order they were added.
+    var owletHostIDs: [String] { computers.map(\.hostID).filter(offersOwlets) }
+    /// Whether the Owlets tab shows: a computer makes owlets, or one this iPhone reads still lists one.
+    var owletsShown: Bool { !owletHostIDs.isEmpty || lists.contains { $0.threads.contains { $0.owlet != nil } } }
+    /// The owlets as the Owlets tab lists them.
+    func owletList(query: String = "") -> OwletList { OwletList(lists, query: query) }
+    /// The Owlets tab's badge: the owlets waiting on the user, as its Needs you lists them.
+    var owletsBadge: Int { OwletList(lists).needsYouCount }
+    /// The models an owlet can be made with on this computer: Claude Code's and Codex's that are ready there.
+    func owletModels(_ hostID: String) -> [ThreadModel] { creationModels(hostID).filter { Owlets.providerAllowed($0.providerId) } }
+    /// The computers Threads' search asks what was said in their threads: admitted by the strip, reachable, offering the read.
+    func threadWordsSources(show: ComputerFilter) -> [String] {
+        computers.map(\.hostID).filter { show.admits($0) && online($0) && offersThreadWords($0) }
+    }
+    /// Asks each computer that offers it for the threads whose messages hold `query`, as Threads' search is typed. Each
+    /// computer searches its own threads, and all are asked at once, each answer showing as it comes, so one slow to answer
+    /// holds back none of the others. An empty search clears what was found. An answer to a search the field has since left
+    /// is dropped, and until a computer's new answer comes, the list keeps its last one's matches that still hold the search
+    /// (`ThreadWordsSearch.matches`). A computer that can't answer finds nothing, as one without the read does.
+    func searchThreadWords(_ query: String, show: ComputerFilter) async {
+        let words = Wire.threadWordsQuery(query)
+        threadWordsAsked = words
+        // With no search, or no computer to ask, nothing is asked and nothing changes on the page.
+        let sources = threadWordsSources(show: show)
+        guard let operation = Wire.threadWords(query: words), !sources.isEmpty else {
+            if threadWords != ThreadWordsSearch() { threadWords = ThreadWordsSearch() }
+            return
+        }
+        // A computer no longer asked has nothing to say of this search.
+        var asked = threadWords
+        asked.keep(Set(sources))
+        if asked != threadWords { threadWords = asked }
+        await withTaskGroup(of: Void.self) { group in
+            for hostID in sources { group.addTask { await self.readThreadWords(on: hostID, operation, for: words) } }
+        }
+    }
+    /// One computer's answer to Threads' search for `words`, taken unless the field has left that search or the answer came
+    /// over a connection that has since been replaced, as the settled search leaves one out.
+    private func readThreadWords(on hostID: String, _ operation: [String: JSONValue], for words: String) async {
+        guard let connection = connections[hostID] else { return }
+        let epoch = generations[hostID]
+        let found: [ThreadWordMatch]
+        do { found = try await connection.call(operation, as: Optional<ThreadWordsAnswer>.self)?.found ?? [] } catch { found = [] }
+        guard threadWordsAsked == words, generations[hostID] == epoch, !Task.isCancelled else { return }
+        threadWords.take(found, for: words, from: hostID)
+    }
     func mayAnswer(_ hostID: String) -> Bool { live[hostID]?.mayAnswer ?? false }
     /// The thread the user is reading now: the open thread while the app is on screen, or Watcher's own while its tab is.
     var threadOnScreen: ThreadRef? {
@@ -2367,23 +3492,42 @@ struct HeldDetail {
         return map[hostID]
     }
     /// O(1) lookup for a project's title on a computer.
-    func projectTitle(hostID: String, projectID: String) -> String? {
-        if let map = listed.projectsByHost[hostID] { return map[projectID] }
-        guard let projects = live[hostID]?.shell?.host.projects else { return nil }
-        var map: [String: String] = [:]
-        map.reserveCapacity(projects.count)
-        for project in projects where map[project.id] == nil { map[project.id] = project.title }
-        listed.projectsByHost[hostID] = map
-        return map[projectID]
+    func projectTitle(hostID: String, projectID: String) -> String? { project(projectID, on: hostID)?.title }
+    /// A thread from its computer's list, or an older settled one the shelf or search read, which the list leaves out.
+    /// Indexed per host on first lookup after a list change so lookups are O(1) (#1702).
+    func thread(_ ref: ThreadRef) -> ThreadSummary? { liveThread(ref) ?? readSettled(ref) }
+    private func liveThread(_ ref: ThreadRef) -> ThreadSummary? {
+        if let indexed = threadIndex.liveThreads[ref.hostID] { return indexed[ref.threadID] }
+        let threads = live[ref.hostID]?.shell?.host.threads ?? []
+        let indexed = Dictionary(threads.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        threadIndex.liveThreads[ref.hostID] = indexed
+        return indexed[ref.threadID]
     }
-    func thread(_ ref: ThreadRef) -> ThreadSummary? {
-        if let map = listed.threadsByHost[ref.hostID] { return map[ref.threadID] }
-        guard let threads = live[ref.hostID]?.shell?.host.threads else { return nil }
-        var map: [String: ThreadSummary] = [:]
-        map.reserveCapacity(threads.count)
-        for item in threads where map[item.id] == nil { map[item.id] = item }
-        listed.threadsByHost[ref.hostID] = map
-        return map[ref.threadID]
+    private func readSettled(_ ref: ThreadRef) -> ThreadSummary? {
+        if let settled = settledThread(ref) { return settled }
+        return searchThread(ref)
+    }
+    private func settledThread(_ ref: ThreadRef) -> ThreadSummary? {
+        if let indexed = threadIndex.settledThreads[ref.hostID] { return indexed[ref.threadID] }
+        let threads = olderSettled[ref.hostID]?.threads ?? []
+        let indexed = Dictionary(threads.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        threadIndex.settledThreads[ref.hostID] = indexed
+        return indexed[ref.threadID]
+    }
+    private func searchThread(_ ref: ThreadRef) -> ThreadSummary? {
+        if let indexed = threadIndex.searchThreads[ref.hostID] { return indexed[ref.threadID] }
+        let threads = settledSearch.found[ref.hostID] ?? []
+        let indexed = Dictionary(threads.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        threadIndex.searchThreads[ref.hostID] = indexed
+        return indexed[ref.threadID]
+    }
+    /// A project from its computer's list, indexed per host so `projectTitle(_:)` and `placeLine(_:provider:computer:)` are O(1).
+    func project(_ id: String, on hostID: String) -> Project? {
+        if let indexed = threadIndex.liveProjects[hostID] { return indexed[id] }
+        let projects = live[hostID]?.shell?.host.projects ?? []
+        let indexed = Dictionary(projects.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        threadIndex.liveProjects[hostID] = indexed
+        return indexed[id]
     }
     func detail(for ref: ThreadRef) -> ThreadDetail? { selected == ref && openDetail?.threadId == ref.threadID ? openDetail : nil }
     /// The open thread as its page shows it: the latest copy, or while that is being read again, the copy read before,
@@ -2392,6 +3536,14 @@ struct HeldDetail {
         if let detail = detail(for: ref) { return detail }
         guard selected == ref, let held = detailStore.held, held.ref == ref else { return nil }
         return held.detail
+    }
+    /// Clears the open thread, any held copy, any in-flight reload, and `detailMetaStore` together.
+    private func clearSelected() {
+        cancelDetailReload()
+        if selected != nil { selected = nil }
+        if detailStore.held != nil { detailStore.held = nil }
+        openDetail = nil
+        if detailProblem != nil { detailProblem = nil }
     }
     /// Lets go of the open thread's copy, holding it on screen until a fresh one is read (ADR-0033).
     private func holdDetail() {
@@ -2408,6 +3560,27 @@ struct HeldDetail {
         guard !pending.isEmpty else { return [] }
         return scoped(ref.hostID).filter { $0.threadID == ref.threadID }
     }
+    /// The rows under the open thread's conversation for what is on its way or unconfirmed: each kept marker, but a reply
+    /// still sending whose words the page already shows, and each reply the computer took whose words it doesn't show yet.
+    func replyRows(for ref: ThreadRef) -> [ReplyRow] {
+        let messages = shown(for: ref)?.messages ?? []
+        let now = Date()
+        let taken = arriving.values
+            .filter { $0.item.hostID == ref.hostID && $0.item.threadID == ref.threadID && now.timeIntervalSince($0.at) < Self.arrivingLimit
+                && !$0.from.joined(messages) }
+            .sorted { $0.at < $1.at }
+            .map { ReplyRow(item: $0.item, text: $0.text, photos: $0.photos, files: $0.files, sending: true) }
+        let kept = pending(for: ref).compactMap { item -> ReplyRow? in
+            let sending = isSending(item)
+            if sending, sentFrom[item.id]?.joined(messages) == true { return nil }
+            return ReplyRow(item: item, text: submitted[item.id], photos: submittedPhotos[item.id] ?? [],
+                            files: submittedFiles[item.id] ?? [], sending: sending)
+        }
+        return taken + kept
+    }
+    /// How long a reply the computer took keeps its row for words that haven't joined the page, as when the thread
+    /// isn't open to read them.
+    private static let arrivingLimit: TimeInterval = 30
     func provider(for ref: ThreadRef) -> Provider? {
         guard let providerID = thread(ref)?.providerId else { return nil }
         if let map = listed.providersByHost[ref.hostID] { return map[providerID] }
@@ -2443,14 +3616,45 @@ struct HeldDetail {
             && !photos.contains(where: \.preparing) && (photos.isEmpty || photoSupport(ref) == .available)
             && !files.contains(where: \.reading) && (files.isEmpty || fileSupport(ref) == .available)
     }
+    /// Whether a thread's reply box holds something to send: words, photos or files.
+    func replyHoldsAnything(_ ref: ThreadRef) -> Bool { boxHoldsAnything(.thread(ref), draftKey: ref.id) }
+    func watcherBoxHoldsAnything(_ hostID: String) -> Bool { boxHoldsAnything(.watcher(hostID: hostID), draftKey: watcherDraftKey(hostID)) }
+    private func boxHoldsAnything(_ box: PhotoBox, draftKey: String) -> Bool {
+        draftPresenceStore.hasText(forKey: draftKey) || !photos(box).isEmpty || !files(box).isEmpty
+    }
     func photos(_ ref: ThreadRef) -> [DraftPhoto] { photos(.thread(ref)) }
     func photos(_ box: PhotoBox) -> [DraftPhoto] { draftPhotos[box.id] ?? [] }
-    /// A thread's reply box's files. Watcher's box takes none yet (ADR-0131, October 25 amendment).
-    func files(_ ref: ThreadRef) -> [DraftFile] { draftFiles[ref.id] ?? [] }
-    func files(_ box: PhotoBox) -> [DraftFile] { if case .thread(let ref) = box { return files(ref) }; return [] }
-    /// Whether a thread's reply box can take files: its computer keeps them only where its own `attach-any-file` answer is on.
-    func fileSupport(_ ref: ThreadRef) -> FileSupport {
-        FileSupport(online: online(ref.hostID), features: live[ref.hostID]?.features ?? [])
+    func files(_ ref: ThreadRef) -> [DraftFile] { files(.thread(ref)) }
+    func files(_ box: PhotoBox) -> [DraftFile] { draftFiles[box.id] ?? [] }
+    /// The videos among a box's files, which wait in its photo strip as tiles (ADR-0131, November 9 amendment).
+    func videos(_ box: PhotoBox) -> [DraftFile] { files(box).filter { $0.video != nil } }
+    /// Whether this computer takes videos of up to 500 MB, keeps their parts on disk and lets an upload carry on.
+    func stagesVideos(_ hostID: String) -> Bool { live[hostID]?.features.contains(VideoLimits.stagingFeature) == true }
+    /// The one line beneath a box's photo strip for its videos: the one going, stopped or arriving from iCloud, else the
+    /// last one up and ready.
+    func videoLine(_ box: PhotoBox) -> VideoLine? {
+        let videos = self.videos(box)
+        let busy = videos.first { $0.video?.phase == .uploading } ?? videos.first { $0.video?.phase == .paused }
+            ?? videos.first { file in file.video?.phase == .getting && file.video?.arriving.map { $0 > 0 && $0 < 1 } == true }
+        guard let file = busy ?? videos.last(where: { $0.staged != nil }), let video = file.video else { return nil }
+        let state: VideoState
+        switch video.phase {
+        case .getting: state = .arriving(video.arriving ?? 0)
+        case .uploading:
+            let left = video.stretchStart.flatMap { Videos.secondsLeft(sent: video.bytesSent, of: file.sizeBytes, from: video.stretchBytes, since: $0) }
+            state = .uploading(sent: video.bytesSent, secondsLeft: left)
+        case .paused: state = .paused(sent: video.bytesSent)
+        case .ready: state = .ready
+        }
+        return VideoWords.line(name: file.name, sizeBytes: file.sizeBytes, duration: video.duration, state: state, computer: name(box.hostID))
+    }
+    func fileSupport(_ ref: ThreadRef) -> FileSupport { fileSupport(.thread(ref)) }
+    /// Whether a reply box can take files: its computer keeps them only where its own `attach-any-file` answer is on, and
+    /// Watcher's box only where that computer also takes them for Watcher (ADR-0131, October 28 amendment).
+    func fileSupport(_ box: PhotoBox) -> FileSupport {
+        let features = live[box.hostID]?.features ?? []
+        if box.isWatcher, !features.contains(WatcherWire.filesFeature) { return FileSupport(online: online(box.hostID), features: []) }
+        return FileSupport(online: online(box.hostID), features: features)
     }
     /// Whether a thread's computer hands its sent files back to open here (`attachment-files`).
     func opensSentFiles(_ hostID: String) -> Bool { live[hostID]?.features.contains(FileLimits.openingFeature) == true }
@@ -2464,9 +3668,10 @@ struct HeldDetail {
     }
     /// A reply, answer or stop still on its way, as opposed to one its computer couldn't confirm.
     func isSending(_ item: PendingOperation) -> Bool { dispatchingOperations.keys.contains(item.id) || receiptFollowers[item.id] != nil }
-    /// Stop waits only for another stop or an answer on its way; a reply, a queued reply, a steer or a removal never holds it.
+    /// Stop waits only for another stop or an answer on its way; a reply, a queued reply, a steer, a removal or a settle
+    /// never holds it.
     func canInterrupt(_ ref: ThreadRef) -> Bool {
-        online(ref.hostID) && pending(for: ref).allSatisfy { ["reply", "queue", "steer", "remove"].contains($0.kind) }
+        online(ref.hostID) && pending(for: ref).allSatisfy { ["reply", "queue", "steer", "remove", "settle", "restore"].contains($0.kind) }
             && thread(ref)?.status == "running" && (capabilities(for: ref)?.interrupt ?? false)
     }
     /// The thread's follow-up queue, in order, as the reply box shows it.
@@ -2492,15 +3697,51 @@ struct HeldDetail {
     /// Why Compact context can't go now, in a few words, or nil when it can.
     func compactionHeld(_ ref: ThreadRef) -> String? {
         guard let thread = self.thread(ref) else { return String(localized: "This thread is no longer open", comment: "Why Compact context can't be pressed now") }
-        if !online(ref.hostID) {
-            return String(localized: "Available when \(name(ref.hostID)) is connected", comment: "Why Compact context can't be pressed now. %@ is the computer's name")
-        }
-        if !pending(for: ref).isEmpty || live[ref.hostID]?.shell?.busyThreadIds?.contains(ref.threadID) == true {
-            return String(localized: "Available once \(name(ref.hostID)) confirms your last action", comment: "Why Compact context can't be pressed now. %@ is the computer's name")
-        }
+        if let held = actionHeld(ref) { return held }
         let detail = shown(for: ref)
         return ContextCompaction.held(thread, messages: detail?.messages,
                                       earlierAvailable: detail?.earlierAvailable == true || thread.earlierAvailable == true)
+    }
+    /// Why none of the thread's ••• actions can go now, or nil when they can: its computer is away, or hasn't confirmed the
+    /// last one.
+    func actionHeld(_ ref: ThreadRef) -> String? {
+        if !online(ref.hostID) {
+            return String(localized: "Available when \(name(ref.hostID)) is connected", comment: "Why a thread action can't be pressed now. %@ is the computer's name")
+        }
+        if !pending(for: ref).isEmpty || live[ref.hostID]?.shell?.busyThreadIds?.contains(ref.threadID) == true {
+            return String(localized: "Available once \(name(ref.hostID)) confirms your last action", comment: "Why a thread action can't be pressed now. %@ is the computer's name")
+        }
+        return nil
+    }
+    /// What the thread offers for the Settled shelf, as the desktop's ••• does: Settle while it is open, Restore once it is
+    /// settled on its own. One settled with its project, or one its provider closed, offers neither.
+    func shelfAction(_ ref: ThreadRef) -> ShelfAction? {
+        guard let thread = self.thread(ref) else { return nil }
+        return shelfAction(thread, hostID: ref.hostID)
+    }
+    private func shelfAction(_ thread: ThreadSummary, hostID: String) -> ShelfAction? {
+        let project = live[hostID]?.shell?.host.projects.first { $0.id == thread.projectId }
+        if project?.workspaceSettledAt?.isEmpty == false { return nil }
+        if thread.workspaceSettledAt?.isEmpty == false { return .restore }
+        return ThreadGroups.isSettled(thread, project: project) ? nil : .settle
+    }
+    enum ShelfAction { case settle, restore }
+    /// What a list row's long press offers for the shelf, read from the row's own thread so a whole list doesn't search the
+    /// threads once per row, and whether its computer can take it now.
+    func shelfOffer(_ row: HostedThread) -> ShelfOffer? {
+        shelfAction(row.thread, hostID: row.ref.hostID).map { ShelfOffer(action: $0, held: actionHeld(row.ref) != nil) }
+    }
+    struct ShelfOffer: Equatable { let action: ShelfAction; let held: Bool }
+    /// The Undo the banner offers: the thread must still stand where the press put it. One moved on another device, or
+    /// held back from a new connection and not read here, has nothing to take back.
+    var shelfUndoOffered: ShelfUndo? { shelfUndo.flatMap { shelfAction($0.ref) == $0.action ? $0 : nil } }
+    /// Undo beside a confirmed Settle or Restore: the other one, as a press of its own. Settling is reversible, so it acts
+    /// at once and offers this rather than asking first. A press its computer can't take yet says why instead.
+    func undoShelf() async {
+        guard let undo = shelfUndoOffered else { shelfUndo = nil; return }
+        if let held = actionHeld(undo.ref) { feedback = held; return }
+        feedback = nil
+        await shelve(undo.ref, undo.action)
     }
     func canAnswer(_ request: AgentRequest, in ref: ThreadRef) -> Bool {
         guard canAct(on: ref), mayAnswer(ref.hostID), request.supported else { return false }
@@ -2515,13 +3756,21 @@ struct HeldDetail {
          retrySleep: @escaping @Sendable (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) },
          preparePhoto: @escaping @Sendable (Data, String) async throws -> PreparedPhoto = { try await PhotoPipeline.prepare($0, name: $1) },
          receiptSleep: @escaping @Sendable (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) },
-         photoLoadLimit: @escaping @Sendable () async throws -> Void = { try await Task.sleep(nanoseconds: 120_000_000_000) }) {
+         photoLoadLimit: @escaping @Sendable () async throws -> Void = { try await Task.sleep(nanoseconds: 120_000_000_000) },
+         videoArrivalLimit: @escaping @Sendable () async throws -> Void = { try await Task.sleep(nanoseconds: UInt64(VideoLimits.arrivalLimit * 1_000_000_000)) },
+         readVideoFrame: @escaping @Sendable (URL) async -> VideoFrame = { await PhotoPipeline.videoFrame($0) },
+         thumbnailCache: ThumbnailDiskCache = .shared) {
         self.keychain = keychain
         self.retrySleep = retrySleep
         self.retryJitter = retryJitter
         self.preparePhoto = preparePhoto
         self.receiptSleep = receiptSleep
         self.photoLoadLimit = photoLoadLimit
+        self.videoArrivalLimit = videoArrivalLimit
+        self.readVideoFrame = readVideoFrame
+        self.thumbnailCache = thumbnailCache
+        // A video's temporary copy that a crash or a force quit left is removed at launch.
+        videoCopies.removeAll()
         #if DEBUG && os(iOS)
         if ProcessInfo.processInfo.arguments.contains("--ui-fixture") {
             loadUIFixture()
@@ -2669,6 +3918,7 @@ struct HeldDetail {
         await photoWork?.value
         for task in Array(stagingTasks.values) { _ = await task.value }
         await fileWork?.value
+        await videoWork?.value
         for task in Array(fileStagingTasks.values) { _ = await task.value }
     }
     /// Connects every computer that hasn't given up. One that gave up waits for its Try again or Reconnect.
@@ -2716,6 +3966,9 @@ struct HeldDetail {
             guard let endpoint = saved.endpoint else { throw ClientError.invalidHost }
             let greeting = try await connection(hostID).connect(endpoint: endpoint, pairing: saved.pairing)
             guard generations[hostID] == current else { return }
+            // The thread open here, as this iPhone last held it. One settled while the last connection lasted stayed
+            // in that list but is left out of the new one, and it stays open as one read from the shelf does.
+            let openHere = selected?.hostID == hostID ? selected.flatMap(thread) : nil
             try applyShell(greeting.value.shell, from: hostID, sequence: greeting.sequence, reconcileAnswers: false)
             update(hostID) {
                 $0.status = .online
@@ -2723,10 +3976,15 @@ struct HeldDetail {
                 if $0.shell?.clientCapabilities == nil { $0.mayAnswer = greeting.value.capabilities.mayAnswer }
                 $0.features = greeting.value.features ?? []
             }
+            // The shelf reads settled threads afresh on a new connection, keeping a settled one open here so it stays open.
+            let listed = Set(greeting.value.shell.host.threads.map(\.id))
+            olderSettled[hostID] = OlderSettled(keeping: openHere.flatMap { (kept: ThreadSummary) -> ThreadSummary? in
+                let project = greeting.value.shell.host.projects.first { $0.id == kept.projectId }
+                return !listed.contains(kept.id) && offersOlderSettled(hostID) && ThreadGroups.isSettled(kept, project: project) ? kept : nil })
             // Hello's shell was read before its features said whether this computer runs Watcher.
             if let page = greeting.value.shell.watcher { applyWatcher(page, from: hostID, proof: proof); helloCarriedWatcher = true }
             wasOnline.insert(hostID)
-            if let selected, selected.hostID == hostID, thread(selected) == nil { self.selected = nil }
+            if let selected, selected.hostID == hostID, thread(selected) == nil, selected != openedUnlisted { clearSelected() }
         } catch {
             guard generations[hostID] == current else { return }
             connections[hostID]?.disconnect()
@@ -2741,6 +3999,8 @@ struct HeldDetail {
             return
         }
         retries.removeValue(forKey: hostID)?.cancel()
+        // A video's upload that stopped carries on, from the parts this computer holds, without waiting for Send.
+        carryOnVideos(hostID)
         // A refused or slow thread read does not mean the computer's connection was lost.
         do { try await observeAndRead(hostID) }
         catch { if generations[hostID] == current { detailProblem = String(localized: "This thread could not be loaded. Nothing was lost. Try again.") } }
@@ -2803,7 +4063,7 @@ struct HeldDetail {
             guard let self else { return }
             generations[hostID] = UUID(); connecting.remove(hostID); watches[hostID] = nil; watcherWatches[hostID] = nil
             modelsByHost[hostID] = nil; catalogRevisions[hostID] = nil
-            if selected?.hostID == hostID { cancelDetailReload() }
+            if selected?.hostID == hostID { cancelDetailReload(); holdDetail() }
             connectionEnded(hostID, problem: ClientError.disconnected.localizedDescription, retrying: true)
         }
         connections[hostID] = made
@@ -2933,10 +4193,11 @@ struct HeldDetail {
         watcherMetaStore.set(nil, for: hostID)
         modelsByHost[hostID] = nil; catalogRevisions[hostID] = nil
         if chosenWatcherHost == hostID { chosenWatcherHost = nil }
-        watcherDrafts[hostID] = nil; watcherSending[hostID] = nil; watcherSetAside[hostID] = nil; watcherStops[hostID] = nil; watcherReadProblems[hostID] = nil
+        watcherDrafts[hostID] = nil; watcherSending[hostID] = nil; watcherSendingPhotos[hostID] = nil; watcherSendingFiles[hostID] = nil
+        watcherPermissionPicks[hostID] = nil; watcherSettingPicks[hostID] = nil
+        watcherSetAside[hostID] = nil; watcherStops[hostID] = nil; watcherReadProblems[hostID] = nil
         if selected?.hostID == hostID {
-            cancelDetailReload(); selected = nil; openDetail = nil
-            if detailProblem != nil { detailProblem = nil }
+            clearSelected()
         }
         if detailStore.held?.ref.hostID == hostID { detailStore.held = nil; syncDetailMeta() }
         if show == .only(hostID) { show = .all }
@@ -2958,6 +4219,8 @@ struct HeldDetail {
             }
         }
         largeRequests[hostID] = nil
+        uploads[hostID] = nil
+        sweepVideoCopies()
         let words = outcome.words(name: saved.name, clientID: saved.pairing.clientId)
         if case .confirmed = outcome { confirm(words) } else { feedback = words }
         // With nothing left paired the app goes back to the pairing steps, which show this instead.
@@ -2990,11 +4253,20 @@ struct HeldDetail {
         if selected != ref { selected = ref }
         if detailProblem != nil { detailProblem = nil }
         detailVersion += 1
+        openedUnlisted = ref.flatMap { thread($0) == nil && offersOlderSettled($0.hostID) ? $0 : nil }
         syncDetailMeta()
         let selection = UUID()
         threadSelectionGeneration = selection
         guard threadSelectionGeneration == selection, !Task.isCancelled else { return }
         #if DEBUG && os(iOS)
+        if isUIFixture, let ref, ref.hostID == benchLaptop, ref.threadID == BenchWire.longThreadID, let frame = benchLongFrame {
+            // The benchmarks' long thread is read as a computer's `detail` push, through the frame reader and `push`.
+            let data = await frame.value
+            guard selected == ref else { return }
+            await benchDeliver(data, kind: "detail")
+            BenchDriver.detailApplied()
+            return
+        }
         if isUIFixture {
             let detail = ref.flatMap { fixtureDetails[$0.id] }
             if fixtureSlowDetail, let ref {
@@ -3066,26 +4338,60 @@ struct HeldDetail {
             }
         }
     }
+    /// `widened`: a step window moved back (ADR-0194) answers with the revision the phone may already hold, and still
+    /// takes its place. Whether it was taken.
+    @discardableResult
     private func applyDetail(_ next: ThreadDetail?, ref: ThreadRef, epoch: UUID, versionAtRead: Int? = nil,
-                             changeKind: DetailChangeKind = .full, activityChanged: Bool = true) throws {
-        guard let now = generations[ref.hostID], epoch == now, ref == selected else { return }
+                             widened: Bool = false, changeKind: DetailChangeKind = .full, activityChanged: Bool = true) throws -> Bool {
+        guard let now = generations[ref.hostID], epoch == now, ref == selected else { return false }
         if let next, next.threadId != ref.threadID { throw ClientError.invalidIdentity }
         guard SnapshotGuard.accepts(requestGeneration: epoch, currentGeneration: now,
                                     requestedThread: ref.id, selectedThread: selected?.id,
                                     incomingRevision: next?.revision, currentRevision: openDetail?.revision,
-                                    changedSinceRead: versionAtRead.map { $0 != detailVersion } ?? false) else { return }
-        if let next, next.revision == openDetail?.revision { return }
+                                    changedSinceRead: versionAtRead.map { $0 != detailVersion } ?? false) else { return false }
+        if let next, next.revision == openDetail?.revision, !widened { return true }
         if detailStore.held != nil { detailStore.held = nil }
         setOpenDetail(next, change: changeKind, activityChanged: activityChanged)
         detailVersion += 1
         if detailProblem != nil { detailProblem = nil }
+        return true
     }
     func earlier(_ ref: ThreadRef) async {
+        #if DEBUG && os(iOS)
+        if isUIFixture {
+            // As `applyDetail` takes a widened answer: in place of the copy held, at the same revision.
+            guard selected == ref, let wider = fixtureEarlierDetails[ref.id] else { return }
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard selected == ref else { return }
+            openDetail = wider; detailVersion += 1
+            return
+        }
+        #endif
         guard online(ref.hostID), selected == ref, let connection = connections[ref.hostID] else { return }
         let current = generations[ref.hostID]
         do {
-            let command = try Commands.loadEarlier(threadID: ref.threadID)
-            _ = try await connection.call(["op": .string("command"), "command": command])
+            // A computer that cuts threads to a step window moves this phone's window back by 200 steps (ADR-0194);
+            // one that doesn't widens the thread's own window by twenty turns, as a desktop's press does.
+            // The answer is the thread from the window's new start, at the revision the phone may already hold, so it takes
+            // that copy's place; one a delta overtook on the way is read again, from the same start.
+            if live[ref.hostID]?.features.contains(StepWindow.feature) == true, let current {
+                var version = detailVersion
+                let wider = try await connection.call(StepWindow.earlier(threadID: ref.threadID), as: Optional<ThreadDetail>.self)
+                var applied = try applyDetail(wider, ref: ref, epoch: current, versionAtRead: version, widened: true)
+                // An update taken in while the answer was on its way leaves it older than the copy here. The thread is read
+                // again, from the same start, and that copy is widened too: it comes at the revision the phone now holds,
+                // which a plain read would take for nothing new, and the earlier messages would never show.
+                var reads = 0
+                while !applied, reads < 3, generations[ref.hostID] == current, selected == ref {
+                    reads += 1; version = detailVersion
+                    let again = try await connection.call(["op": .string("detail"), "threadId": .string(ref.threadID)], as: Optional<ThreadDetail>.self)
+                    applied = try applyDetail(again, ref: ref, epoch: current, versionAtRead: version, widened: true)
+                }
+                return
+            } else {
+                let command = try Commands.loadEarlier(threadID: ref.threadID)
+                _ = try await connection.call(["op": .string("command"), "command": command])
+            }
             guard generations[ref.hostID] == current, selected == ref else { return }
             try await observeAndRead(ref.hostID)
         } catch { if generations[ref.hostID] == current { feedback = error.localizedDescription } }
@@ -3106,7 +4412,7 @@ struct HeldDetail {
             var ready: [StagedImage]? = []
             if !photos(ref).isEmpty { ready = await readyPhotos(.thread(ref)) }
             var readyFiles: [StagedFile]? = []
-            if ready != nil, !files(ref).isEmpty { readyFiles = await self.readyFiles(ref) }
+            if ready != nil, !files(ref).isEmpty { readyFiles = await self.readyFiles(.thread(ref)) }
             preparingSends.remove(ref.id)
             guard let ready, let readyFiles else { return }
             images = ready; stagedFiles = readyFiles
@@ -3126,11 +4432,110 @@ struct HeldDetail {
             let operation = PendingOperation(hostID: ref.hostID, clientID: computer.pairing.clientId, threadID: ref.threadID,
                                              draftID: draft, kind: queuing ? "queue" : "reply")
             try remember(operation); submitted[operation.id] = text; drafts[ref.id] = ""
+            if !queuing { sentFrom[operation.id] = replySentFrom(ref) }
             if !images.isEmpty { submittedPhotos[operation.id] = photos(ref); photosSent?(photos(ref), ref); draftPhotos[ref.id] = nil }
             if !stagedFiles.isEmpty { submittedFiles[operation.id] = files(ref); draftFiles[ref.id] = nil }
             if photoNotices[ref.id] != nil { photoNotices[ref.id] = nil }
+            #if DEBUG && os(iOS)
+            if isUIFixture { await deliverFixtureReply(text, operation: operation); return }
+            #endif
             await dispatch(command, operation: operation)
         } catch { feedback = error.localizedDescription }
+    }
+
+    // MARK: Shared to Sotto (ADR-0157)
+
+    /// Takes what the share extension left in the App Group's inbox, when Sotto opens or comes forward, and puts it in
+    /// Watcher's box: its words in the text field, its photos and files attached, the caret in the field. Several shares
+    /// waiting go in together. Where no computer shows this iPhone Watcher, they go in the next new thread instead.
+    func takeShares() {
+        guard shareDelivery == nil, heldShare == nil, let container = shareContainer else { return }
+        let shares = ShareInbox.pending(in: container)
+        guard !shares.isEmpty else { return }
+        // Moved into this app's own temporary folder, so the extension never writes over a share being read. Anything there
+        // from before this launch is what a crash left mid-read, and goes.
+        let taken = FileManager.default.temporaryDirectory.appendingPathComponent("Shared", isDirectory: true)
+        if !sharesSwept { sharesSwept = true; try? FileManager.default.removeItem(at: taken) }
+        try? FileManager.default.createDirectory(at: taken, withIntermediateDirectories: true)
+        var arrival = SharedArrival()
+        for share in shares {
+            let moved = taken.appendingPathComponent(share.folder.lastPathComponent, isDirectory: true)
+            guard (try? FileManager.default.moveItem(at: share.folder, to: moved)) != nil else { continue }
+            arrival.folders.append(moved)
+            if !share.manifest.words.isEmpty { arrival.words.append(share.manifest.words) }
+            arrival.files += share.manifest.files.prefix(ShareInbox.itemsMax).map { moved.appendingPathComponent($0) }
+        }
+        guard !arrival.folders.isEmpty else { return }
+        shareDelivery = Task { [weak self] in
+            await self?.deliver(arrival)
+            self?.shareDelivery = nil
+            // One that came while this one was on its way.
+            self?.takeShares()
+        }
+    }
+    private var shareContainer: URL? {
+        #if DEBUG && os(iOS)
+        // The journeys build unsigned, with no App Group, so their shares wait in a folder of the app's own.
+        if isUIFixture { return FileManager.default.temporaryDirectory.appendingPathComponent("ui-share-group", isDirectory: true) }
+        #endif
+        return FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: ShareInbox.appGroup)
+    }
+    /// Waits, a few seconds at most, for a computer still being reached to show Watcher before sending a share elsewhere.
+    private func deliver(_ arrival: SharedArrival) async {
+        for _ in 0..<60 {
+            if let hostID = watcherHostID, online(hostID), let page = watcherPage(hostID) {
+                // A message on its way holds the box; the share waits for it.
+                if page.current != nil, !preparingSends.contains(PhotoBox.watcher(hostID: hostID).id) {
+                    put(arrival, in: .watcher(hostID: hostID))
+                    shareOpened = .watcher
+                    return
+                }
+                // Watcher's computer is here but runs no Watcher now: it can't take a message.
+                if page.current == nil { break }
+            } else if !computers.contains(where: { (live[$0.hostID]?.status ?? .connecting) == .connecting }) { break }
+            try? await Task.sleep(for: .milliseconds(250))
+        }
+        heldShare = arrival
+        shareOpened = .newThread
+    }
+    /// A new thread opened from the sheet a share opened takes the share.
+    func newThreadOpened(_ ref: ThreadRef) {
+        guard let held = heldShare else { return }
+        heldShare = nil
+        put(held, in: .thread(ref))
+        // A share that came while this one waited for its thread is taken now.
+        takeShares()
+    }
+    /// The new thread's sheet closed without a thread: the share it held goes.
+    func newThreadClosed() {
+        guard let held = heldShare else { return }
+        heldShare = nil
+        held.folders.forEach { try? FileManager.default.removeItem(at: $0) }
+        takeShares()
+    }
+    /// The one line the new thread's sheet shows while it holds a share.
+    var shareNotice: String? {
+        heldShare == nil ? nil : String(localized: "Watcher can’t take messages on this iPhone now, so what you shared goes in a new thread.")
+    }
+    private func put(_ arrival: SharedArrival, in box: PhotoBox) {
+        let words = arrival.words.joined(separator: "\n"), draft = drafts[box.id] ?? ""
+        if !words.isEmpty { drafts[box.id] = draft.isEmpty ? words : draft + "\n" + words }
+        // Any image goes as a photo, made ready as one from the library is, HEIC included; the rest go as files.
+        let photos = arrival.files.filter { UTType(filenameExtension: $0.pathExtension)?.conforms(to: .image) == true }
+        attach(box, photos: photos.map { url in
+            PhotoSource(name: url.deletingPathExtension().lastPathComponent) { try await Task.detached { try Data(contentsOf: url) }.value }
+        }, files: arrival.files.filter { !photos.contains($0) }.map { url in
+            FileSource(name: url.lastPathComponent, sizeBytes: try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) {
+                try await Task.detached { try Data(contentsOf: url) }.value
+            }
+        })
+        focusRequest = box.id
+        // The box holds the bytes once they are read; the copies go then.
+        let work = (photoWork, fileWork), folders = arrival.folders
+        Task.detached {
+            await work.0?.value; await work.1?.value
+            folders.forEach { try? FileManager.default.removeItem(at: $0) }
+        }
     }
 
     // MARK: Photos in the reply box
@@ -3146,6 +4551,7 @@ struct HeldDetail {
         guard room > 0 else { photoNotices[box.id] = files(box).isEmpty ? box.photoLimitWords : FileWords.full; return }
         let added = sources.prefix(room).map { (photo: DraftPhoto(), source: $0) }
         draftPhotos[box.id, default: []] += added.map { $0.photo }
+        attachHaptics[box.id, default: 0] += 1
         let others = files(box).isEmpty ? box.photoLimitOthersWords : FileWords.othersNotAdded
         photoNotices[box.id] = sources.count > room ? others : nil
         let previous = photoWork
@@ -3153,6 +4559,48 @@ struct HeldDetail {
             await previous?.value
             for item in added { await self?.prepare(item.photo.id, in: box, from: item.source) }
         }
+    }
+    /// Why a marked copy can't go into this reply box now, or nil (ADR-0170, part 5): the box's own rules for a photo.
+    func markedCopyRefusal(_ box: PhotoBox) -> String? {
+        if let reason = photoSupport(box).reason(computer: name(box.hostID), watcher: box.isWatcher) { return reason }
+        if preparingSends.contains(box.id) {
+            return box.isWatcher ? String(localized: "Your message is being sent.", comment: "A message to Watcher is on its way, so its photos can't change")
+                : String(localized: "Your reply is being sent.")
+        }
+        if PhotoLimits.count - photos(box).count - files(box).count > 0 { return nil }
+        return files(box).isEmpty ? box.photoLimitWords : FileWords.full
+    }
+    /// Puts a marked copy into a reply box (ADR-0170, part 5), prepared and checked against the box's limits before it
+    /// goes in, so a refusal comes back to the editor, which keeps the marks. Nil once it is in; staging then follows as
+    /// for any photo.
+    func attachMarkedCopy(_ box: PhotoBox, name: String, data: Data) async -> String? {
+        if let refusal = markedCopyRefusal(box) { return refusal }
+        do {
+            let prepared = try await preparePhoto(data, name)
+            // The box may have changed while the copy was prepared.
+            if let refusal = markedCopyRefusal(box) { return refusal }
+            if let refusal = sizeRefusal(prepared.byteCount, in: box) { return refusal }
+            var photo = DraftPhoto()
+            photo.prepared = prepared
+            draftPhotos[box.id, default: []].append(photo)
+            attachHaptics[box.id, default: 0] += 1
+            photoNotices[box.id] = nil
+            _ = staging(photo.id, in: box)
+            return nil
+        } catch {
+            return (error as? PhotoPipelineError)?.errorDescription ?? (error as? ClientError)?.errorDescription ?? PhotoPipelineError.unreadable.errorDescription!
+        }
+    }
+    /// Why a prepared photo of this many bytes can't join the box's other photos and files, or nil when it fits.
+    /// `besides` is the photo itself, when it is already in the box. A computer that lists `video-staging` counts the box's
+    /// videos on their own, apart from the 50 MB.
+    private func sizeRefusal(_ byteCount: Int, in box: PhotoBox, besides id: UUID? = nil) -> String? {
+        let others = photos(box).filter { $0.id != id }.compactMap { $0.prepared?.byteCount }
+        guard Photos.fits(byteCount, with: others) else { return box.photosTooLargeWords }
+        let staging = stagesVideos(box.hostID)
+        let fileBytes = files(box).filter { !(staging && Videos.isVideo($0.mimeType)) }.map(\.sizeBytes).reduce(0, +)
+        guard others.reduce(byteCount, +) + fileBytes <= FileLimits.bytesTogether else { return FileWords.tooLargeInTotal }
+        return nil
     }
     func removePhoto(_ id: UUID, from box: PhotoBox) {
         guard !preparingSends.contains(box.id) else { return }
@@ -3164,13 +4612,7 @@ struct HeldDetail {
         do {
             let prepared = try await preparePhoto(try await loaded(source.load, for: id), source.name)
             guard photo(id, in: box) != nil else { return }
-            let others = photos(box).filter { $0.id != id }.compactMap { $0.prepared?.byteCount }
-            guard Photos.fits(prepared.byteCount, with: others) else {
-                throw ClientError.rejected(box.photosTooLargeWords)
-            }
-            guard others.reduce(prepared.byteCount, +) + files(box).map(\.sizeBytes).reduce(0, +) <= FileLimits.bytesTogether else {
-                throw ClientError.rejected(FileWords.tooLargeInTotal)
-            }
+            if let refusal = sizeRefusal(prepared.byteCount, in: box, besides: id) { throw ClientError.rejected(refusal) }
             change(id, in: box) { $0.prepared = prepared }
             // Staged on its own, so a slow computer never holds up preparing photos for any other reply.
             _ = staging(id, in: box)
@@ -3277,118 +4719,401 @@ struct HeldDetail {
     }
     // MARK: Files in the reply box (ADR-0131)
 
-    /// Adds files to a thread's reply box. As on the desktop, nothing is attached when one is past the host's limits, and
-    /// that is decided by the sizes the Files app gives, before any is read. Each is then read into memory and staged on the
-    /// thread's computer in the order chosen, one at a time.
-    func attachFiles(_ ref: ThreadRef, from sources: [FileSource]) {
-        guard !sources.isEmpty, fileSupport(ref) == .available, !preparingSends.contains(ref.id) else { return }
-        let others = photos(ref).map { $0.prepared?.byteCount ?? 0 } + files(ref).map(\.sizeBytes)
-        if let refusal = Files.refusal(adding: sources.map { $0.sizeBytes ?? 0 }, to: others) { photoNotices[ref.id] = refusal; return }
+    func attachFiles(_ ref: ThreadRef, from sources: [FileSource]) { attachFiles(.thread(ref), from: sources) }
+    func removeFile(_ id: UUID, from ref: ThreadRef) { removeFile(id, from: .thread(ref)) }
+    /// Adds files to a reply box, a thread's or Watcher's. As on the desktop, nothing is attached when one is past the host's
+    /// limits, and that is decided by the sizes the Files app gives, before any is read. Each is then read into memory and
+    /// staged on the box's computer in the order chosen, one at a time.
+    func attachFiles(_ box: PhotoBox, from sources: [FileSource]) {
+        guard !sources.isEmpty, fileSupport(box) == .available, !preparingSends.contains(box.id) else { return }
+        if let refusal = fileRefusal(adding: sources.map { (name: $0.name, bytes: $0.sizeBytes ?? 0) }, to: attachmentSizes(in: box), in: box) {
+            photoNotices[box.id] = refusal; return
+        }
         let added = sources.map { (file: DraftFile(name: $0.name, mimeType: Files.mimeType(forName: $0.name), sizeBytes: $0.sizeBytes ?? 0), source: $0) }
-        draftFiles[ref.id, default: []] += added.map { $0.file }
-        photoNotices[ref.id] = nil
+        draftFiles[box.id, default: []] += added.map { $0.file }
+        photoNotices[box.id] = nil
+        attachHaptics[box.id, default: 0] += 1
         let previous = fileWork
         fileWork = Task { [weak self] in
             await previous?.value
-            for item in added { await self?.readFile(item.file.id, in: ref, from: item.source) }
+            for item in added { await self?.readFile(item.file.id, in: box, from: item.source) }
         }
     }
-    func removeFile(_ id: UUID, from ref: ThreadRef) {
-        guard !preparingSends.contains(ref.id) else { return }
-        dropFile(id, in: ref, reason: nil)
+    func removeFile(_ id: UUID, from box: PhotoBox) {
+        guard !preparingSends.contains(box.id) else { return }
+        dropFile(id, in: box, reason: nil)
     }
-    private func readFile(_ id: UUID, in ref: ThreadRef, from source: FileSource) async {
+    /// Photos, files and videos chosen together, from the photo library, Files, a paste or the share sheet. A photo goes as a
+    /// photo, made ready as one from the library is, and is refused in the photos' own words where the box's model can't take
+    /// photos. A video from the library or Files goes as a video (ADR-0131, November 9 amendment); everything else goes as a
+    /// file. The whole choice is checked first: when its files and videos are past the limits, counting the photos chosen with
+    /// them, nothing of it is attached.
+    func attach(_ box: PhotoBox, photos: [PhotoSource], files: [FileSource], videos: [VideoSource] = []) {
+        let photoRefusal = photos.isEmpty ? nil : photoSupport(box).reason(computer: name(box.hostID), watcher: box.isWatcher)
+        // A box that takes no files still takes the photos chosen with them, and says why the files stayed out.
+        if !files.isEmpty || !videos.isEmpty, let reason = fileSupport(box).reason(computer: name(box.hostID)) {
+            if photoRefusal == nil { attachPhotos(box, from: photos) }
+            photoNotices[box.id] = reason
+            return
+        }
+        let chosenPhotos = photoRefusal == nil ? photos.count : 0
+        let others = attachmentSizes(in: box) + Array(repeating: AttachmentSize(bytes: 0), count: chosenPhotos)
+        if !files.isEmpty || !videos.isEmpty {
+            // Files first, each held to a file's 25 MB, then all of it together.
+            let fileSizes: [(name: String, bytes: Int)] = files.map { (name: $0.name, bytes: $0.sizeBytes ?? 0) }
+            var added: [AttachmentSize] = fileSizes.map { AttachmentSize(bytes: $0.bytes, video: Videos.isVideo(Files.mimeType(forName: $0.name))) }
+            added += videos.map { AttachmentSize(bytes: $0.sizeBytes ?? 0, video: true) }
+            let refusal = fileRefusal(adding: fileSizes, to: [], in: box, eachOnly: true)
+                ?? Videos.refusal(adding: added, to: others, computer: name(box.hostID), staging: stagesVideos(box.hostID))
+            if let refusal { photoNotices[box.id] = refusal; return }
+        }
+        attachFiles(box, from: files)
+        attachVideos(box, from: videos)
+        if let photoRefusal { photoNotices[box.id] = photoRefusal } else { attachPhotos(box, from: photos) }
+    }
+    /// What a box holds, as its limits count it; `besides` leaves one of its files out.
+    private func attachmentSizes(in box: PhotoBox, besides id: UUID? = nil) -> [AttachmentSize] {
+        photos(box).map { AttachmentSize(bytes: $0.prepared?.byteCount ?? 0) }
+            + files(box).filter { $0.id != id }.map { AttachmentSize(bytes: $0.sizeBytes, video: Videos.isVideo($0.mimeType)) }
+    }
+    /// Why files held in memory can't join a box holding `existing`, or nil. Each keeps a file's 25 MB, a pasted or shared
+    /// video too, since only one chosen from the library or Files goes from a copy on disk; then the box's limits, where a
+    /// computer that lists `video-staging` counts a video with the videos. With `eachOnly`, only the first.
+    private func fileRefusal(adding files: [(name: String, bytes: Int)], to existing: [AttachmentSize], in box: PhotoBox, eachOnly: Bool = false) -> String? {
+        if files.contains(where: { $0.bytes > FileLimits.bytesEach }) { return FileWords.tooLarge }
+        guard !eachOnly else { return nil }
+        let added = files.map { AttachmentSize(bytes: $0.bytes, video: Videos.isVideo(Files.mimeType(forName: $0.name))) }
+        return Videos.refusal(adding: added, to: existing, computer: name(box.hostID), staging: stagesVideos(box.hostID))
+    }
+    private func readFile(_ id: UUID, in box: PhotoBox, from source: FileSource) async {
         // Removed while it waited its turn: nothing is read.
-        guard file(id, in: ref) != nil else { return }
+        guard file(id, in: box) != nil else { return }
         do {
             let bytes = try await loaded(source.load, for: id)
-            guard file(id, in: ref) != nil else { return }
-            guard !bytes.isEmpty else { throw ClientError.rejected(FileWords.empty) }
-            let others = photos(ref).compactMap { $0.prepared?.byteCount } + files(ref).filter { $0.id != id }.map(\.sizeBytes)
+            guard file(id, in: box) != nil else { return }
+            guard !bytes.isEmpty, let name = file(id, in: box)?.name else { throw ClientError.rejected(FileWords.empty) }
             // The size the Files app gave may not have been the file's own.
-            if let refusal = Files.refusal(adding: [bytes.count], to: others) { throw ClientError.rejected(refusal) }
+            if let refusal = fileRefusal(adding: [(name: name, bytes: bytes.count)], to: attachmentSizes(in: box, besides: id), in: box) {
+                throw ClientError.rejected(refusal)
+            }
             let digest = await Task.detached { Files.digest(bytes) }.value
-            changeFile(id, in: ref) { $0.bytes = bytes; $0.sizeBytes = bytes.count; $0.digest = digest }
+            changeFile(id, in: box) { $0.bytes = bytes; $0.sizeBytes = bytes.count; $0.digest = digest }
             // Staged on its own, so a slow computer never holds up reading the files chosen after it.
-            _ = fileStaging(id, in: ref)
+            _ = fileStaging(id, in: box)
         } catch {
             let reason = (error as? PhotoPipelineError) == .tooSlow ? FileWords.tooSlow : (error as? ClientError)?.errorDescription
-            dropFile(id, in: ref, reason: reason ?? FileWords.unreadable)
+            dropFile(id, in: box, reason: reason ?? FileWords.unreadable)
         }
     }
-    /// A file's staging, started now unless it is already under way: a file is never staged twice at once.
-    private func fileStaging(_ id: UUID, in ref: ThreadRef) -> Task<Bool, Never>? {
+    /// A file's staging, started now unless it is already under way: a file is never staged twice at once. A video's is
+    /// `videoStaging`.
+    private func fileStaging(_ id: UUID, in box: PhotoBox) -> Task<Bool, Never>? {
         if let running = fileStagingTasks[id] { return running }
-        guard let file = file(id, in: ref), let bytes = file.bytes, let digest = file.digest else { return nil }
-        changeFile(id, in: ref) { $0.progress = 0 }
+        if file(id, in: box)?.video != nil { return videoStaging(id, in: box) }
+        guard let file = file(id, in: box), let bytes = file.bytes, let digest = file.digest else { return nil }
+        changeFile(id, in: box) { $0.progress = 0 }
         let task = Task { [weak self] () -> Bool in
-            let staged = await self?.requestFileStaging(file.name, mimeType: file.mimeType, bytes: bytes, digest: digest, as: id, in: ref) ?? false
+            let staged = await self?.requestFileStaging(file.name, mimeType: file.mimeType, bytes: bytes, digest: digest, as: id, in: box) ?? false
             self?.fileStagingTasks[id] = nil
-            self?.changeFile(id, in: ref) { $0.progress = nil }
+            self?.changeFile(id, in: box) { $0.progress = nil }
             return staged
         }
         fileStagingTasks[id] = task
         return task
     }
     /// Stages one file on its thread's computer with `stage-file-part`, its parts in order as one large request, so no other
-    /// upload on this iPhone comes between them: the computer keeps one upload a client. The last part's answer is the
-    /// handle. A file that couldn't reach the computer stays in the box and is staged when the reply is sent; one the
-    /// computer refused for what it is leaves the box, with its reason.
-    private func requestFileStaging(_ name: String, mimeType: String, bytes: Data, digest: String, as id: UUID, in ref: ThreadRef) async -> Bool {
-        let over = generations[ref.hostID]
+    /// request on this iPhone comes between them, and as the computer's one upload for this client, so no video's parts do
+    /// either: the computer keeps one upload a client. The last part's answer is the handle. A file that couldn't reach the
+    /// computer stays in the box and is staged when the reply is sent; one the computer refused for what it is leaves the
+    /// box, with its reason.
+    private func requestFileStaging(_ name: String, mimeType: String, bytes: Data, digest: String, as id: UUID, in box: PhotoBox) async -> Bool {
+        let over = generations[box.hostID]
         let ranges = Files.partRanges(bytes.count), upload = UUID()
         do {
-            let handle = try await largeRequest(on: ref.hostID) { [weak self] connection -> StagedFile in
-                for (index, range) in ranges.enumerated() {
-                    // A file removed while it goes stops going; the computer lets the parts it has go.
-                    guard self?.file(id, in: ref) != nil else { throw CancellationError() }
-                    let operation = try await Task.detached {
-                        try Files.stagePart(uploadID: upload, index: index, count: ranges.count, name: name, mimeType: mimeType,
-                                            sizeBytes: bytes.count, digest: digest, data: bytes.subdata(in: range))
-                    }.value
-                    let answer = try await connection.call(operation, as: Optional<StagedFile>.self)
-                    self?.changeFile(id, in: ref) { $0.progress = Double(index + 1) / Double(ranges.count) }
-                    guard index == ranges.count - 1 else { if answer != nil { throw ClientError.invalidProtocol }; continue }
-                    guard let answer, answer.valid, answer.digest == digest, answer.sizeBytes == bytes.count else { throw ClientError.invalidProtocol }
-                    return answer
+            let handle = try await self.upload(on: box.hostID) { [weak self] () -> StagedFile in
+                guard let self else { throw CancellationError() }
+                return try await self.largeRequest(on: box.hostID) { [weak self] connection -> StagedFile in
+                    for (index, range) in ranges.enumerated() {
+                        // A file removed while it goes stops going; the computer lets the parts it has go.
+                        guard self?.file(id, in: box) != nil else { throw CancellationError() }
+                        let operation = try await Task.detached {
+                            try Files.stagePart(uploadID: upload, index: index, count: ranges.count, name: name, mimeType: mimeType,
+                                                sizeBytes: bytes.count, digest: digest, data: bytes.subdata(in: range))
+                        }.value
+                        let answer = try await connection.call(operation, as: Optional<StagedFile>.self)
+                        self?.changeFile(id, in: box) { $0.progress = Double(index + 1) / Double(ranges.count) }
+                        guard index == ranges.count - 1 else { if answer != nil { throw ClientError.invalidProtocol }; continue }
+                        guard let answer, answer.valid, answer.digest == digest, answer.sizeBytes == bytes.count else { throw ClientError.invalidProtocol }
+                        return answer
+                    }
+                    throw ClientError.invalidProtocol
                 }
-                throw ClientError.invalidProtocol
             }
-            changeFile(id, in: ref) { $0.staged = handle; $0.stagedAt = Date(); $0.stagedGeneration = over }
+            changeFile(id, in: box) { $0.staged = handle; $0.stagedAt = Date(); $0.stagedGeneration = over }
             return true
         } catch let refusal as HostRefusal where refusal.failure.code == "invalid_request" {
-            dropFile(id, in: ref, reason: refusal.failure.message)
+            dropFile(id, in: box, reason: refusal.failure.message)
         } catch {}
         return false
     }
     /// Every file in the reply box with a handle its computer still keeps, as `readyPhotos` does for photos.
-    private func readyFiles(_ ref: ThreadRef) async -> [StagedFile]? {
-        for id in files(ref).map(\.id) {
-            guard let file = file(id, in: ref) else { return nil }
-            guard fileStagingTasks[id] != nil || file.needsStaging(generation: generations[ref.hostID]) else { continue }
-            guard await fileStaging(id, in: ref)?.value ?? false else {
-                if photoNotices[ref.id] == nil {
-                    photoNotices[ref.id] = String(localized: "A file couldn’t reach \(name(ref.hostID)), so nothing was sent. Try again when it’s connected.", comment: "%@ is the computer's name")
+    private func readyFiles(_ box: PhotoBox) async -> [StagedFile]? {
+        for id in files(box).map(\.id) {
+            guard let file = file(id, in: box) else { return nil }
+            guard fileStagingTasks[id] != nil || file.needsStaging(generation: generations[box.hostID]) else { continue }
+            guard await fileStaging(id, in: box)?.value ?? false else {
+                if photoNotices[box.id] == nil {
+                    photoNotices[box.id] = String(localized: "A file couldn’t reach \(name(box.hostID)), so nothing was sent. Try again when it’s connected.", comment: "%@ is the computer's name")
                 }
                 return nil
             }
         }
-        let current = files(ref)
+        let current = files(box)
         let staged = current.compactMap(\.staged)
         return !staged.isEmpty && staged.count == current.count ? staged : nil
     }
-    private func file(_ id: UUID, in ref: ThreadRef) -> DraftFile? { draftFiles[ref.id]?.first { $0.id == id } }
-    private func changeFile(_ id: UUID, in ref: ThreadRef, _ edit: (inout DraftFile) -> Void) {
-        guard let index = draftFiles[ref.id]?.firstIndex(where: { $0.id == id }) else { return }
-        edit(&draftFiles[ref.id]![index])
+    private func file(_ id: UUID, in box: PhotoBox) -> DraftFile? { draftFiles[box.id]?.first { $0.id == id } }
+    private func changeFile(_ id: UUID, in box: PhotoBox, _ edit: (inout DraftFile) -> Void) {
+        guard let index = draftFiles[box.id]?.firstIndex(where: { $0.id == id }) else { return }
+        edit(&draftFiles[box.id]![index])
     }
-    /// Takes a file out of its reply box, saying why when it wasn't the user's choice.
-    private func dropFile(_ id: UUID, in ref: ThreadRef, reason: String?) {
-        guard file(id, in: ref) != nil else { return }
+    /// Takes a file out of its reply box, saying why when it wasn't the user's choice. A video's temporary copy goes with it.
+    private func dropFile(_ id: UUID, in box: PhotoBox, reason: String?) {
+        guard file(id, in: box) != nil else { return }
         photoLoads[id]?.finish(.failure(CancellationError()))
-        draftFiles[ref.id]?.removeAll { $0.id == id }
-        if draftFiles[ref.id]?.isEmpty == true { draftFiles[ref.id] = nil }
-        photoNotices[ref.id] = reason
+        videoLoads[id]?.finish(.failure(CancellationError()))
+        draftFiles[box.id]?.removeAll { $0.id == id }
+        if draftFiles[box.id]?.isEmpty == true { draftFiles[box.id] = nil }
+        photoNotices[box.id] = reason
+        sweepVideoCopies()
+    }
+    /// One upload at a time to each computer: it keeps one upload for this client, and a first part replaces any other. A
+    /// video's parts each go as a large request of their own, so a file waits for the whole video, not just its next part.
+    private func upload<T: Sendable>(on hostID: String, _ work: @escaping @MainActor () async throws -> T) async throws -> T {
+        let previous = uploads[hostID]
+        let task = Task<T, Error> {
+            await previous?.value
+            return try await work()
+        }
+        uploads[hostID] = Task { _ = try? await task.value }
+        return try await task.value
+    }
+
+    // MARK: Videos in the reply box (ADR-0131, November 9 amendment)
+
+    /// Adds videos to a reply box, a thread's or Watcher's, where it takes files. Nothing is attached when one is past the
+    /// limits, by the sizes known before any arrives: Files gives one, the photo library none. Each then arrives as its
+    /// temporary copy, is checked again by its own size, hashed and has its frame read, one at a time, and starts uploading
+    /// on its own. A computer without `video-staging` takes one of 25 MB or less, as a file.
+    func attachVideos(_ box: PhotoBox, from sources: [VideoSource]) {
+        guard !sources.isEmpty, fileSupport(box) == .available, !preparingSends.contains(box.id) else { return }
+        if let refusal = Videos.refusal(adding: sources.map { AttachmentSize(bytes: $0.sizeBytes ?? 0, video: true) }, to: attachmentSizes(in: box),
+                                        computer: name(box.hostID), staging: stagesVideos(box.hostID)) {
+            photoNotices[box.id] = refusal
+            return
+        }
+        let added = sources.map { source in
+            (file: DraftFile(name: source.name, mimeType: Videos.mimeType(forName: source.name), sizeBytes: source.sizeBytes ?? 0, video: DraftVideo()),
+             source: source)
+        }
+        draftFiles[box.id, default: []] += added.map { $0.file }
+        for item in added { videoBoxes[item.file.id] = box }
+        photoNotices[box.id] = nil
+        attachHaptics[box.id, default: 0] += 1
+        let previous = videoWork
+        videoWork = Task { [weak self] in
+            await previous?.value
+            for item in added { await self?.readVideo(item.file.id, in: box, from: item.source) }
+        }
+    }
+    private func readVideo(_ id: UUID, in box: PhotoBox, from source: VideoSource) async {
+        // Removed while it waited its turn: nothing is fetched.
+        guard file(id, in: box) != nil else { return }
+        videosArriving += 1
+        defer { videosArriving -= 1; sweepVideoCopies() }
+        var copy: VideoCopy?
+        do {
+            let arrived = try await arrivedVideo(source, for: id, in: box)
+            copy = arrived
+            guard file(id, in: box) != nil else { throw CancellationError() }
+            let url = arrived.url
+            let size = try await Task.detached { try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0 }.value
+            guard size > 0 else { throw ClientError.rejected(FileWords.empty) }
+            // The size Files gave, or none from the photo library, may not have been the video's own.
+            if let refusal = Videos.refusal(adding: [AttachmentSize(bytes: size, video: true)], to: attachmentSizes(in: box, besides: id),
+                                            computer: name(box.hostID), staging: stagesVideos(box.hostID)) {
+                throw ClientError.rejected(refusal)
+            }
+            changeFile(id, in: box) {
+                $0.name = arrived.name; $0.mimeType = Videos.mimeType(forName: arrived.name); $0.sizeBytes = size
+                $0.video?.url = url; $0.video?.arriving = nil
+            }
+            heldVideoCopies.insert(url)
+            // The box holds the copy now: it goes when the video leaves the box or its reply is taken.
+            copy = nil
+            let digest = try await Task.detached { try Videos.digest(of: url) }.value
+            let frame = await readVideoFrame(url)
+            guard file(id, in: box) != nil else { return }
+            videoFrames.keep(frame, digest: digest)
+            changeFile(id, in: box) {
+                $0.digest = digest; $0.video?.poster = frame.poster; $0.video?.duration = frame.duration; $0.video?.phase = .paused
+            }
+            // Uploaded on its own, so a slow computer never holds up the videos chosen after it.
+            _ = fileStaging(id, in: box)
+        } catch {
+            if let copy { videoCopies.remove(copy.url) }
+            let reason: String?
+            if (error as? PhotoPipelineError) == .tooSlow { reason = VideoWords.tooSlow }
+            else if Videos.isOutOfSpace(error) { reason = VideoWords.noRoom }
+            else { reason = (error as? ClientError)?.errorDescription }
+            dropFile(id, in: box, reason: reason ?? FileWords.unreadable)
+        }
+    }
+    /// A video's temporary copy, or `tooSlow` once ten minutes pass, so one that never arrives can't hold up the videos
+    /// chosen after it, and removing the video ends the wait at once. How much has come from iCloud shows on its line.
+    private func arrivedVideo(_ source: VideoSource, for id: UUID, in box: PhotoBox) async throws -> VideoCopy {
+        let waiting = VideoLoad()
+        videoLoads[id] = waiting
+        defer { videoLoads[id] = nil }
+        let limit = videoArrivalLimit, copies = videoCopies
+        let arriving: @Sendable (Double) -> Void = { [weak self] value in
+            Task { @MainActor in self?.changeFile(id, in: box) { $0.video?.arriving = value } }
+        }
+        return try await withCheckedThrowingContinuation { continuation in
+            waiting.continuation = continuation
+            waiting.tasks = [
+                Task {
+                    do {
+                        let copy = try await source.copy(arriving)
+                        // One that arrives after the wait was over is nobody's.
+                        if !waiting.finish(.success(copy)) { copies.remove(copy.url) }
+                    } catch { waiting.finish(.failure(error)) }
+                },
+                Task { do { try await limit(); waiting.finish(.failure(PhotoPipelineError.tooSlow)) } catch {} },
+            ]
+        }
+    }
+    /// A video's upload, started now unless it is already under way. It starts on its own once the video is ready, and
+    /// carries on by itself when its computer is back, without waiting for Send.
+    private func videoStaging(_ id: UUID, in box: PhotoBox) -> Task<Bool, Never>? {
+        if let running = fileStagingTasks[id] { return running }
+        guard let file = file(id, in: box), file.video?.url != nil, file.digest != nil else { return nil }
+        let started = generations[box.hostID]
+        changeFile(id, in: box) { $0.video?.phase = .uploading }
+        let task = Task { [weak self] () -> Bool in
+            let staged = await self?.requestVideoStaging(id, in: box) ?? false
+            guard let self else { return staged }
+            self.fileStagingTasks[id] = nil
+            self.changeFile(id, in: box) { $0.video?.phase = staged ? .ready : .paused }
+            // The connection was replaced while a part was on its way: carry on over the new one.
+            if !staged, self.online(box.hostID), self.generations[box.hostID] != started, self.file(id, in: box) != nil {
+                _ = self.fileStaging(id, in: box)
+            }
+            return staged
+        }
+        fileStagingTasks[id] = task
+        return task
+    }
+    /// Stages one video on its box's computer from its temporary copy with `stage-file-part`. Each part is read from the
+    /// copy when its turn comes and goes as a large request of its own, so photos and reads to that computer go between
+    /// them, while the whole upload keeps the computer's one upload for this client, so no file's first part replaces it.
+    /// Where the computer lists `video-staging`, an upload that stopped asks `file-upload-progress` and carries on from the
+    /// parts the computer holds, or starts again under a new ID when it holds none; elsewhere the video goes as a file, from
+    /// its first part. A video that couldn't reach its computer stays in the box, paused; one the computer refused for what
+    /// it is leaves the box, with its reason.
+    private func requestVideoStaging(_ id: UUID, in box: PhotoBox) async -> Bool {
+        guard let file = file(id, in: box), let url = file.video?.url, let digest = file.digest else { return false }
+        let hostID = box.hostID, name = file.name, mimeType = file.mimeType, sizeBytes = file.sizeBytes
+        let ranges = Files.partRanges(sizeBytes), over = generations[hostID], resumable = stagesVideos(hostID)
+        do {
+            let handle = try await upload(on: hostID) { [weak self] () -> StagedFile in
+                guard let self else { throw CancellationError() }
+                var next = 0, restarted = false
+                if resumable, let video = self.file(id, in: box)?.video, let uploadID = video.uploadID, video.partsDone > 0 {
+                    let held = try await self.largeRequest(on: hostID) { connection in
+                        try await connection.call(Videos.uploadProgress(uploadID: uploadID), as: Optional<FileUploadProgress>.self)
+                    }
+                    next = Videos.carryOn(from: held, count: ranges.count) ?? 0
+                }
+                let start = Videos.bytes(inParts: next, of: sizeBytes)
+                self.changeFile(id, in: box) {
+                    if next == 0 { $0.video?.restart(); $0.video?.uploadID = UUID() }
+                    $0.video?.partsDone = next; $0.video?.bytesSent = start
+                    $0.video?.stretchBytes = start; $0.video?.stretchStart = Date()
+                    $0.progress = Double(start) / Double(sizeBytes)
+                }
+                var index = next
+                while index < ranges.count {
+                    // A video removed while it goes stops going; the computer lets the parts it has go.
+                    guard let uploadID = self.file(id, in: box)?.video?.uploadID else { throw CancellationError() }
+                    let range = ranges[index], count = ranges.count, part = index
+                    let operation = try await Task.detached { () -> [String: JSONValue] in
+                        let data = try Videos.part(of: url, range: range)
+                        // A computer without `video-staging` takes the video as a file, within a file's limits.
+                        if resumable {
+                            return try Videos.stagePart(uploadID: uploadID, index: part, count: count, name: name, mimeType: mimeType,
+                                                        sizeBytes: sizeBytes, digest: digest, data: data)
+                        }
+                        return try Files.stagePart(uploadID: uploadID, index: part, count: count, name: name, mimeType: mimeType,
+                                                   sizeBytes: sizeBytes, digest: digest, data: data)
+                    }.value
+                    let answer: StagedFile?
+                    do {
+                        answer = try await self.largeRequest(on: hostID) { connection in
+                            try await connection.call(operation, as: Optional<StagedFile>.self)
+                        }
+                    } catch let refusal as HostRefusal where refusal.failure.code == "invalid_request" && part > 0 && !restarted {
+                        // The computer no longer holds this upload: it starts again from the first part, once.
+                        restarted = true; index = 0
+                        self.changeFile(id, in: box) {
+                            $0.video?.restart(); $0.video?.uploadID = UUID(); $0.video?.stretchStart = Date(); $0.progress = 0
+                        }
+                        continue
+                    }
+                    self.changeFile(id, in: box) {
+                        $0.video?.partsDone = part + 1; $0.video?.bytesSent = range.upperBound
+                        $0.progress = Double(range.upperBound) / Double(sizeBytes)
+                    }
+                    guard part == count - 1 else {
+                        if answer != nil { throw ClientError.invalidProtocol }
+                        index += 1
+                        continue
+                    }
+                    guard let answer, answer.valid, answer.digest == digest, answer.sizeBytes == sizeBytes else { throw ClientError.invalidProtocol }
+                    return answer
+                }
+                throw ClientError.invalidProtocol
+            }
+            changeFile(id, in: box) {
+                $0.staged = handle; $0.stagedAt = Date(); $0.stagedGeneration = over; $0.progress = nil
+                $0.video?.stagedAsVideo = resumable; $0.video?.uploadID = nil
+            }
+            videoFrames.staged(handle.id, digest: digest)
+            return true
+        } catch let refusal as HostRefusal where refusal.failure.code == "invalid_request" {
+            dropFile(id, in: box, reason: refusal.failure.message)
+        } catch {}
+        return false
+    }
+    /// Carries on every stopped video upload to this computer, now that it is back.
+    private func carryOnVideos(_ hostID: String) {
+        for (id, box) in videoBoxes where box.hostID == hostID {
+            guard let file = file(id, in: box), file.staged == nil, fileStagingTasks[id] == nil else { continue }
+            _ = fileStaging(id, in: box)
+        }
+    }
+    /// Removes every video's temporary copy that no box, reply on its way or reply that didn't go still holds. While a copy
+    /// is still arriving it waits, so a copy is never removed before its box holds it.
+    private func sweepVideoCopies() {
+        let held = [draftFiles, submittedFiles, failedFiles, watcherSendingFiles].flatMap { $0.values.flatMap { $0 } }
+        let ids = Set(held.map(\.id)), kept = Set(held.compactMap { $0.video?.url })
+        videoBoxes = videoBoxes.filter { ids.contains($0.key) }
+        // A copy a box held and no longer holds goes now. Everything else waits while a copy is still arriving, since
+        // that one has no box yet to hold it.
+        for url in heldVideoCopies.subtracting(kept) { videoCopies.remove(url) }
+        heldVideoCopies.formIntersection(kept)
+        guard videosArriving == 0 else { return }
+        videoCopies.removeAll(keeping: Array(kept))
     }
     /// A sent file's bytes from the computer that keeps it, for Quick Look (`attachment-file`): part by part, each waiting
     /// its turn behind other large requests to that computer, and none asked for once nothing `wanted` it. The parts must
@@ -3421,14 +5146,82 @@ struct HeldDetail {
     }
     /// A sent photo's bytes from the computer that keeps it. It waits its turn behind other large requests to
     /// that computer, and is never made if nothing on screen still `wanted` it by then.
-    func sentPhoto(_ ref: ThreadRef, messageID: String, attachmentID: String, wanted: @escaping @MainActor () -> Bool) async -> Data? {
+    /// A photo's bytes, or an agent's picture's (ADR-0170): a sent photo by its message and attachment, an agent's picture
+    /// by its step (`activityID`) and its handle (`attachmentID`). Nil when the computer has none to give, or does not keep
+    /// its agents' pictures. It takes the key's parts, not the view's key type, since the model compiles without the views.
+    /// `edge`, for a thumbnail, asks a computer that lists `thread-media-edge` for a copy no larger than that on its longest
+    /// side (ADR-0170, November 10 amendment); any other computer, and a request without it, sends the whole picture.
+    func photoBytes(_ ref: ThreadRef, messageID: String, attachmentID: String, activityID: String?, edge: Int? = nil, digest: String? = nil, wanted: @escaping @MainActor () -> Bool) async -> Data? {
+        #if DEBUG && os(iOS)
+        if isUIFixture { return await fixturePicture(photo: activityID == nil, wanted: wanted) }
+        #endif
+        let diskDigest: String? = edge != nil
+            ? (digest ?? ThumbnailDiskCache.fallbackDigest(hostID: ref.hostID, threadID: ref.threadID, messageID: messageID, activityID: activityID, attachmentID: attachmentID))
+            : nil
+        if let edge, let diskDigest, let cached = await thumbnailCache.read(digest: diskDigest, edge: edge) {
+            return cached
+        }
+        let pictureEdge = live[ref.hostID]?.features.contains(Photos.edgeFeature) == true ? edge : nil
+        let bytes: Data?
+        if let activityID {
+            guard live[ref.hostID]?.features.contains(Photos.threadMediaFeature) == true else { return nil }
+            let operation = Photos.threadMedia(threadID: ref.threadID, activityID: activityID, mediaID: attachmentID, edge: pictureEdge)
+            guard let url = try? await largeRequest(on: ref.hostID, { connection -> String? in
+                guard wanted() else { return nil }
+                return try await connection.call(operation, as: Optional<PhotoPreview>.self)?.dataUrl
+            }) else { return nil }
+            bytes = await Photos.bytes(fromDataURL: url)
+        } else {
+            bytes = await sentPhoto(ref, messageID: messageID, attachmentID: attachmentID, edge: pictureEdge, wanted: wanted)
+        }
+        if let edge, let diskDigest, let bytes, let compact = await PhotoPipeline.thumbnailData(bytes, edge: edge) {
+            await thumbnailCache.write(compact, digest: diskDigest, edge: edge)
+        }
+        return bytes
+    }
+    /// A video an agent wrote, from the computer that runs its thread (ADR-0170, part 4): part by part, each waiting its
+    /// turn behind other large requests to that computer and none asked for once nothing `wanted` it, written to a file
+    /// as it comes. The parts must make the video their first one named, its size and digest, or none of it is kept.
+    func agentVideo(_ ref: ThreadRef, activityID: String, mediaID: String, progress: @escaping @MainActor (Double) -> Void,
+                    wanted: @escaping @MainActor () -> Bool) async -> AgentVideoOutcome {
+        guard live[ref.hostID]?.features.contains(AgentVideos.feature) == true else { return .failed }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("agent-videos", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        var download: AgentVideoDownload?
+        repeat {
+            let operation = AgentVideos.part(threadID: ref.threadID, activityID: activityID, mediaID: mediaID, part: download?.received ?? 0)
+            let part: AgentVideoPart?
+            do {
+                part = try await largeRequest(on: ref.hostID) { connection -> AgentVideoPart? in
+                    guard wanted() else { throw CancellationError() }
+                    return try await connection.call(operation, as: Optional<AgentVideoPart>.self)
+                }
+            } catch { return .failed }
+            guard let part else { return download == nil ? .notKept : .failed }
+            let before = download
+            // Decoded and written off the main actor: a part is 8 MiB.
+            let next = await Task.detached { () -> AgentVideoDownload? in
+                guard let before else { return AgentVideoDownload(first: part, url: folder.appendingPathComponent(AgentVideos.fileName(digest: part.digest, mimeType: part.mimeType))) }
+                return before.add(part) ? before : nil
+            }.value
+            guard let next else { return .failed }
+            download = next
+            progress(next.progress)
+        } while download?.complete == false
+        guard let download, await Task.detached(operation: { download.finish() }).value else { return .failed }
+        return .file(download.url)
+    }
+    /// Whether this thread's computer shows its agents' pictures (ADR-0170).
+    func showsAgentPictures(_ hostID: String) -> Bool { live[hostID]?.features.contains(Photos.threadMediaFeature) == true }
+    /// `edge` as `photoBytes` takes it, for a thread's photos; Watcher's page always sends a photo whole.
+    func sentPhoto(_ ref: ThreadRef, messageID: String, attachmentID: String, edge: Int? = nil, wanted: @escaping @MainActor () -> Bool) async -> Data? {
         // Watcher's thread is never one of this iPhone's own to read: its photos come through Watcher's page.
         let operation: [String: JSONValue]
         if let watcher = watcherPage(ref.hostID)?.current?.target, watcher.threadId == ref.threadID,
            live[ref.hostID]?.features.contains(WatcherWire.photosFeature) == true {
             operation = WatcherWire.preview(target: watcher, messageID: messageID, attachmentID: attachmentID)
         } else {
-            operation = Photos.preview(threadID: ref.threadID, messageID: messageID, attachmentID: attachmentID)
+            operation = Photos.preview(threadID: ref.threadID, messageID: messageID, attachmentID: attachmentID, edge: edge)
         }
         guard let url = try? await largeRequest(on: ref.hostID, { connection -> String? in
             guard wanted() else { return nil }
@@ -3473,6 +5266,13 @@ struct HeldDetail {
         guard canAct(on: ref), compactionOffered(ref), compactionHeld(ref) == nil else { return }
         await act(on: ref, kind: "compact") { try Commands.compact(threadID: ref.threadID) }
     }
+    /// Moves the thread on or off the Settled shelf. The thread, its history and its working copy all stay, and a running
+    /// thread settles as it does on the desktop: settling stops nothing.
+    /// The action is the one the press showed, so a thread moved on the desktop meanwhile is left as it now stands.
+    func shelve(_ ref: ThreadRef, _ action: ShelfAction) async {
+        guard canAct(on: ref), shelfAction(ref) == action, actionHeld(ref) == nil else { return }
+        await act(on: ref, kind: action == .settle ? "settle" : "restore") { try Commands.settle(threadID: ref.threadID, settled: action == .settle) }
+    }
     /// One of the thread's own commands, marked by its kind and thread alone before it goes.
     private func act(on ref: ThreadRef, kind: String, _ build: () throws -> JSONValue) async {
         guard let computer = self.computer(ref.hostID) else { return }
@@ -3485,11 +5285,22 @@ struct HeldDetail {
     }
     private func remember(_ operation: PendingOperation) throws {
         guard pending.count < 100 else { throw ClientError.rejected(String(localized: "Check the unconfirmed actions before sending more.")) }
-        let next = pending + [operation]; try keychain.write(next, account: ComputerStore.pendingAccount); pending = next
+        let next = pending + [operation]
+        #if DEBUG && os(iOS)
+        if isUIFixture { pending = next; return }
+        #endif
+        try keychain.write(next, account: ComputerStore.pendingAccount); pending = next
     }
     private func forgetMarker(_ id: String) throws {
-        let next = pending.filter { $0.id != id }; try keychain.write(next, account: ComputerStore.pendingAccount); pending = next
-        submitted.removeValue(forKey: id); submittedPhotos.removeValue(forKey: id); submittedFiles.removeValue(forKey: id)
+        let next = pending.filter { $0.id != id }
+        #if DEBUG && os(iOS)
+        if isUIFixture { pending = next; submitted.removeValue(forKey: id); sentFrom[id] = nil; return }
+        #endif
+        try keychain.write(next, account: ComputerStore.pendingAccount); pending = next
+        submitted.removeValue(forKey: id); submittedPhotos.removeValue(forKey: id)
+        // A reply taken, or one dismissed, lets its videos' temporary copies go; a refused one keeps them in `failedFiles`.
+        if submittedFiles.removeValue(forKey: id) != nil { sweepVideoCopies() }
+        sentFrom[id] = nil
     }
     @discardableResult private func dispatch(_ command: JSONValue, operation: PendingOperation) async -> Shell? {
         let hostID = operation.hostID, current = generations[hostID]
@@ -3504,8 +5315,8 @@ struct HeldDetail {
             guard generations[hostID] == current else { return nil }
             let next = result.value
             try applyShell(next, from: hostID, sequence: result.sequence, reconcileAnswers: false)
-            // Command already returned a fresh Shell; check receipts directly without downloading shell a second time.
-            await checkDelivery(hostID, fetchShell: false)
+            // This reply is the shell after the command, so the receipt is all that is left to read.
+            await readReceipts(hostID)
             guard generations[hostID] == current else { return nil }
             if let error = next.error {
                 if operation.kind.hasPrefix("create-") { creationFeedback = error }
@@ -3562,17 +5373,22 @@ struct HeldDetail {
         receiptFollowers[id] = ReceiptFollower(token: token, generation: generation)
         return token
     }
-    func checkDelivery(_ hostID: String, fetchShell: Bool = true) async {
+    /// Reads the computer's state, then the receipt of everything still on its way there: after a reconnect, or when
+    /// the user asks to check again.
+    func checkDelivery(_ hostID: String) async { await readDelivery(hostID, readingShell: true) }
+    /// Reads receipts only, right after an answer. A shell read would send this iPhone the whole shell again on the one
+    /// socket every other message waits behind, for what the answer just told it or the next push will.
+    private func readReceipts(_ hostID: String) async { await readDelivery(hostID, readingShell: false) }
+    private func readDelivery(_ hostID: String, readingShell: Bool) async {
         guard online(hostID), !scoped(hostID).isEmpty, let connection = connections[hostID] else { return }
         let current = generations[hostID]
         deliveryChecks[hostID, default: 0] += 1
         defer { deliveryChecks[hostID, default: 0] -= 1 }
         do {
-            if fetchShell {
+            if readingShell {
                 let fresh = try await connection.callReceived(["op": .string("shell")], as: Shell.self)
                 guard generations[hostID] == current else { return }
-                let next = fresh.value
-                try applyShell(next, from: hostID, sequence: fresh.sequence, reconcileAnswers: false)
+                try applyShell(fresh.value, from: hostID, sequence: fresh.sequence, reconcileAnswers: false)
             }
             for item in scoped(hostID) {
                 let receipt = try await connection.call(["op": .string("receipt"), "commandId": .string(item.id)], as: Receipt.self)
@@ -3599,16 +5415,16 @@ struct HeldDetail {
         feedback = words; feedbackOperations = operations
     }
     /// Says a thing worked, as the desktop's toasts do: for five seconds once a page shows it (`confirmationShown`), or
-    /// until the user leaves the page or a newer message replaces it.
-    private func confirm(_ words: String) {
-        feedback = words; passing = UUID()
+    /// until the user leaves the page or a newer message replaces it. One that offers Undo stays eight.
+    private func confirm(_ words: String, seconds: UInt64 = 5) {
+        feedback = words; passing = UUID(); passingFor = seconds * 1_000_000_000
     }
-    /// A banner shows confirmation `id`: the first one starts its five seconds and is told to announce it.
+    /// A banner shows confirmation `id`: the first one starts its time and is told to announce it.
     func confirmationShown(_ id: UUID) -> Bool {
         guard passing == id, passingShown != id else { return false }
         passingShown = id
         feedbackExpiry = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            try? await Task.sleep(nanoseconds: self?.passingFor ?? 5_000_000_000)
             guard !Task.isCancelled, self?.passing == id else { return }
             withAnimation(.easeOut(duration: 0.25)) { self?.feedback = nil }
         }
@@ -3636,9 +5452,21 @@ struct HeldDetail {
             }
             return
         }
-        // A phone-minted Sotto ID identifies this exact creation even after its receipt expired.
-        if item.kind == "create-thread", shell?.host.threads.contains(where: { $0.id == item.threadID }) == true {
+        // A phone-minted Sotto ID identifies this exact creation even after its receipt expired; an owlet's too.
+        if item.kind == "create-thread" || item.kind == "create-owlet", shell?.host.threads.contains(where: { $0.id == item.threadID }) == true {
             try forgetMarker(item.id)
+            return
+        }
+        // Settle and Restore are confirmed by the thread standing where they put it, even once the receipt has expired.
+        if item.kind == "settle" || item.kind == "restore", let thread = shell?.host.threads.first(where: { $0.id == item.threadID }),
+           (thread.workspaceSettledAt?.isEmpty == false) == (item.kind == "settle") {
+            try forgetMarker(item.id)
+            if feedback == nil || feedbackOperations.contains(item.id) {
+                confirm(item.kind == "settle" ? String(localized: "Moved to Settled.", comment: "Said once the computer confirms the user settled a thread")
+                    : String(localized: "Restored.", comment: "Said once the computer confirms the user took a thread off the Settled shelf"), seconds: 8)
+                // After `confirm`, whose new words clear the last Undo.
+                shelfUndo = ShelfUndo(ref: ThreadRef(hostID: item.hostID, threadID: item.threadID), action: item.kind == "settle" ? .restore : .settle)
+            }
             return
         }
         let delivery = shell?.deliveries?.first { $0.threadId == item.threadID && $0.draftId == item.draftID }
@@ -3677,9 +5505,41 @@ struct HeldDetail {
                     : String(localized: "Your reply to a thread on \(name(item.hostID)) wasn’t sent. Its text is back in that thread.", comment: "%@ is the computer's name")
             }
         } else if accepted || receipt.map({ item.reconciled(receipt: $0, deliveries: shell?.deliveries ?? []) }) == true {
-            try forgetMarker(item.id)
+            try forgetDelivered(item)
             if feedbackOperations.remove(item.id) != nil, feedbackOperations.isEmpty { feedback = nil }
         }
+    }
+    /// Lets go of a reply the computer took. Its row stays until the page shows its words, in the same step (`arriving`).
+    private func forgetDelivered(_ item: PendingOperation) throws {
+        let now = Date()
+        let from = sentFrom[item.id]
+        let messages = shown(for: ThreadRef(hostID: item.hostID, threadID: item.threadID))?.messages ?? []
+        var next = arriving.filter { now.timeIntervalSince($0.value.at) < Self.arrivingLimit }
+        if item.kind == "reply", let from, !from.joined(messages) {
+            next[item.id] = ArrivingReply(item: item, text: submitted[item.id], photos: submittedPhotos[item.id] ?? [],
+                                          files: submittedFiles[item.id] ?? [], from: from, at: now)
+            // A quiet page may not redraw again; let the row go when its time is up.
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(Self.arrivingLimit * 1_000_000_000))
+                self?.forgetArriving(item.id)
+            }
+        }
+        // The marker goes first: were both kept, the page would draw two rows of one ID.
+        try forgetMarker(item.id)
+        if Set(next.keys) != Set(arriving.keys) { arriving = next }
+    }
+    private func forgetArriving(_ id: String) { if arriving[id] != nil { arriving[id] = nil } }
+    /// The user's messages the thread's page shows now, and how many of this iPhone's replies are ahead of one sent now.
+    /// Nothing while the page hasn't loaded its messages, as every message it loads would look new: the row then goes
+    /// when the computer confirms the reply, as before.
+    private func replySentFrom(_ ref: ThreadRef) -> ReplySentFrom? {
+        guard let messages = shown(for: ref)?.messages else { return nil }
+        let now = Date()
+        let ahead = arriving.values.filter {
+            $0.item.hostID == ref.hostID && $0.item.threadID == ref.threadID && now.timeIntervalSince($0.at) < Self.arrivingLimit
+                && !$0.from.joined(messages)
+        }.count
+        return ReplySentFrom(before: Set(messages.lazy.filter { $0.role == "user" }.map(\.id)), last: messages.last?.id, ahead: ahead)
     }
     private func rejectOperation(_ operation: PendingOperation) throws {
         if let text = submitted[operation.id], operation.kind == "reply" || operation.kind == "queue" {
@@ -3699,7 +5559,8 @@ struct HeldDetail {
             draftPhotos[ref.id] = photos.map { var photo = $0; photo.staged = nil; photo.stagedAt = nil; return photo }
         }
         if let files = failedFiles.removeValue(forKey: ref.id), !files.isEmpty {
-            draftFiles[ref.id] = files.map { var file = $0; file.staged = nil; file.stagedAt = nil; return file }
+            draftFiles[ref.id] = files.map { $0.unstaged() }
+            carryOnVideos(ref.hostID)
         }
     }
     func acknowledgeUnknown(_ id: String) {
@@ -3731,7 +5592,8 @@ struct HeldDetail {
         live[hostID]?.shell.map { NewThreads.startingEffort(model, shell: $0, defaults: newThreadDefaults) } ?? model.startingEffort
     }
     /// The permission New thread starts on. A default that would let the thread act without asking waits for
-    /// Can answer on that computer (ADR-0033); until then the thread starts by asking.
+    /// this iPhone's answers grant on that computer, which pairing writes (ADR-0033); a computer from before that may not
+    /// have it, and there the thread starts by asking.
     func initialCreationPermission(_ hostID: String, model: ThreadModel) -> StartingPermission {
         NewThreads.startingPermission(model, defaults: newThreadDefaults, mayAnswer: mayAnswer(hostID))
     }
@@ -3741,7 +5603,11 @@ struct HeldDetail {
         NewThreads.catalogUnion(computers.compactMap { online($0.hostID) ? live[$0.hostID]?.shell?.host : nil })
     }
     func projects(_ hostID: String) -> [Project] {
-        (live[hostID]?.shell?.host.projects ?? []).filter { $0.workspaceSettledAt == nil }
+        guard let host = live[hostID]?.shell?.host else { return [] }
+        // An owlet's folder is its own, so New thread never offers it (ADR-0213); a project another thread works in stays.
+        var owletFolders = Set(host.threads.filter { $0.owlet != nil }.map(\.projectId))
+        owletFolders.subtract(host.threads.filter { $0.owlet == nil }.map(\.projectId))
+        return host.projects.filter { $0.workspaceSettledAt == nil && !owletFolders.contains($0.id) }
     }
     func canBrowseFolders(_ hostID: String) -> Bool { online(hostID) && live[hostID]?.features.contains("host-folders") == true }
     func folders(_ hostID: String, path: JSONValue? = nil) async throws -> FolderResult {
@@ -3767,19 +5633,23 @@ struct HeldDetail {
     }
     /// Registration and creation are separate commands. Neither is replayed after a lost acknowledgement.
     func createThread(on hostID: String, projectID: String?, folder: FolderListing?, modelID: String,
-                      effort: String, permissionID: String, workingCopy: WorkingCopy = .shared) async -> ThreadRef? {
+                      effort: String, permissionID: String, workingCopy: WorkingCopy = .shared, speed: String? = nil) async -> ThreadRef? {
         #if DEBUG && os(iOS)
         if isUIFixture {
             guard online(hostID), var root = fixtureShells[hostID], var host = root["host"] as? [String: Any],
                   let chosen = creationModels(hostID).first(where: { $0.id == modelID }) else { return nil }
             let threadID = UUID().uuidString, chosenProject = projectID ?? "new-project"
             do {
-                _ = try Commands.createThread(projectID: chosenProject, threadID: threadID, model: chosen,
-                                              effort: effort, permissionID: permissionID, mayAnswer: mayAnswer(hostID),
-                                              workingCopy: workingCopy)
+                let command = try Commands.createThread(projectID: chosenProject, threadID: threadID, model: chosen,
+                                                        effort: effort, permissionID: permissionID, mayAnswer: mayAnswer(hostID),
+                                                        workingCopy: workingCopy, speed: speed)
                 // Only this debug simulator fixture can mutate in-memory display data without a host.
                 var rows = host["threads"] as? [[String: Any]] ?? []
-                rows.append(["id": threadID, "projectId": chosenProject, "title": "New thread", "providerId": "codex", "status": "idle", "requests": []])
+                var row: [String: Any] = ["id": threadID, "projectId": chosenProject, "title": "New thread", "status": "idle", "requests": []]
+                row["providerId"] = chosen.providerId
+                row["modelId"] = chosen.id
+                row["speed"] = command["speed"].string
+                rows.append(row)
                 var projects = host["projects"] as? [[String: Any]] ?? []
                 if let folder { projects.append(["id": chosenProject, "title": folder.projectName, "path": folder.path ?? ""]) }
                 host["threads"] = rows; host["projects"] = projects; root["host"] = host
@@ -3805,7 +5675,7 @@ struct HeldDetail {
             // Validate the visible options before registering anything on the computer.
             _ = try Commands.createThread(projectID: projectID ?? "new-project", threadID: threadID, model: model,
                                           effort: effort, permissionID: permissionID, mayAnswer: mayAnswer(hostID),
-                                          workingCopy: workingCopy)
+                                          workingCopy: workingCopy, speed: speed)
             var chosenProject = projectID
             if let folder, let path = folder.path {
                 guard case .listed(let fresh) = try await folders(hostID, path: .string(path)), fresh.path != nil else {
@@ -3837,7 +5707,7 @@ struct HeldDetail {
             }
             let command = try Commands.createThread(projectID: chosenProject, threadID: threadID, model: currentModel,
                                                    effort: effort, permissionID: permissionID, mayAnswer: mayAnswer(hostID),
-                                                   workingCopy: workingCopy)
+                                                   workingCopy: workingCopy, speed: speed)
             let marker = PendingOperation(hostID: hostID, clientID: computer.pairing.clientId, threadID: threadID, kind: "create-thread")
             try remember(marker)
             _ = await dispatch(command, operation: marker)
@@ -3849,6 +5719,108 @@ struct HeldDetail {
             }
             return ref
         } catch { creationFeedback = error.localizedDescription; return nil }
+    }
+    /// A new owlet on its home computer (ADR-0213): the computer makes its folder, the project there and its one thread,
+    /// whose ID this iPhone mints, so a lost acknowledgement is never sent again and the list says whether it was made.
+    func createOwlet(on hostID: String, name: String, role: String, modelID: String, effort: String, permissionID: String) async -> ThreadRef? {
+        #if DEBUG && os(iOS)
+        if isUIFixture {
+            guard let model = owletModels(hostID).first(where: { $0.id == modelID }) else { return nil }
+            let threadID = UUID().uuidString.lowercased()
+            do {
+                _ = try Commands.createOwlet(threadID: threadID, name: name, role: role, model: model, effort: effort,
+                                             permissionID: permissionID, mayAnswer: mayAnswer(hostID))
+                let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                changeFixtureHost(hostID) { host in
+                    // Only this debug simulator fixture changes its records without a computer.
+                    host["threads"] = (host["threads"] as? [[String: Any]] ?? []) + [["id": threadID, "projectId": threadID + "-folder", "title": trimmed,
+                        "providerId": model.providerId ?? "codex", "modelId": model.id, "status": "idle", "requests": [[String: Any]](),
+                        "owlet": ["name": trimmed, "role": role.trimmingCharacters(in: .whitespacesAndNewlines)], "nativeSessionStarted": false]]
+                    host["projects"] = (host["projects"] as? [[String: Any]] ?? []) + [["id": threadID + "-folder", "title": trimmed, "path": "owlets/" + trimmed]]
+                }
+                fixtureDetails[hostID + "/" + threadID] = try JSONDecoder().decode(ThreadDetail.self, from: JSONSerialization.data(withJSONObject: ["threadId": threadID, "revision": 1, "messages": [[String: Any]]()] as [String: Any]))
+                return ThreadRef(hostID: hostID, threadID: threadID)
+            } catch { creationFeedback = error.localizedDescription; return nil }
+        }
+        #endif
+        guard creatingHostID == nil, storageReady, online(hostID), offersOwlets(hostID),
+              !pendingCreations.contains(where: { $0.hostID == hostID }), let computer = computer(hostID),
+              let epoch = generations[hostID] else { return nil }
+        creatingHostID = hostID; creationFeedback = nil
+        defer { creatingHostID = nil }
+        let threadID = UUID().uuidString.lowercased()
+        do {
+            guard let model = owletModels(hostID).first(where: { $0.id == modelID }) else {
+                throw ClientError.rejected(String(localized: "That model is no longer ready on this computer. Choose another.", comment: "Said in New owlet when the chosen model went away"))
+            }
+            let command = try Commands.createOwlet(threadID: threadID, name: name, role: role, model: model, effort: effort,
+                                                   permissionID: permissionID, mayAnswer: mayAnswer(hostID))
+            let marker = PendingOperation(hostID: hostID, clientID: computer.pairing.clientId, threadID: threadID, kind: "create-owlet")
+            try remember(marker)
+            _ = await dispatch(command, operation: marker)
+            let ref = ThreadRef(hostID: hostID, threadID: threadID)
+            guard generations[hostID] == epoch, online(hostID), thread(ref) != nil,
+                  !pending.contains(where: { $0.id == marker.id }) else {
+                creationFeedback = owletResultWords(hostID)
+                return nil
+            }
+            return ref
+        } catch { creationFeedback = error.localizedDescription; return nil }
+    }
+    #if DEBUG && os(iOS)
+    /// Changes one of the fixture's computers' records and shows them, as its computer's update would.
+    private func changeFixtureHost(_ hostID: String, _ change: (inout [String: Any]) -> Void) {
+        guard var root = fixtureShells[hostID], var host = root["host"] as? [String: Any] else { return }
+        change(&host)
+        root["host"] = host
+        guard let next = try? JSONDecoder().decode(Shell.self, from: JSONSerialization.data(withJSONObject: root)) else { return }
+        fixtureShells[hostID] = root
+        update(hostID) { $0.shell = next }
+    }
+    #endif
+    /// What became of an owlet that wasn't made.
+    private func owletResultWords(_ hostID: String) -> String {
+        if pendingCreations.contains(where: { $0.hostID == hostID }) {
+            return (creationFeedback.map { $0 + " " } ?? "") + String(localized: "Sotto did not hear back from \(name(hostID)), so the owlet may or may not have been made. Nothing was resent. Check the list before trying again.", comment: "%@ is the computer's name")
+        }
+        return creationFeedback ?? feedback ?? String(localized: "The owlet was not made. Try again.")
+    }
+    /// An owlet's new name, role or both. Its folder keeps the name it was made with. Nil when its computer took it, or
+    /// what to tell the user.
+    func setOwlet(_ ref: ThreadRef, name: String?, role: String?) async -> String? {
+        #if DEBUG && os(iOS)
+        if isUIFixture {
+            guard (try? Commands.setOwlet(threadID: ref.threadID, name: name, role: role)) != nil else {
+                return String(localized: "Use letters, numbers, spaces and hyphens in the name. Nothing was changed.")
+            }
+            changeFixtureHost(ref.hostID) { host in
+                guard var rows = host["threads"] as? [[String: Any]], let index = rows.firstIndex(where: { ($0["id"] as? String) == ref.threadID }),
+                      var owlet = rows[index]["owlet"] as? [String: Any] else { return }
+                if let name { owlet["name"] = name.trimmingCharacters(in: .whitespacesAndNewlines) }
+                if let role { owlet["role"] = role.trimmingCharacters(in: .whitespacesAndNewlines) }
+                rows[index]["owlet"] = owlet
+                host["threads"] = rows
+            }
+            return nil
+        }
+        #endif
+        guard online(ref.hostID), offersOwlets(ref.hostID), let connection = connections[ref.hostID], let epoch = generations[ref.hostID] else {
+            return String(localized: "This owlet’s computer can’t be reached. Nothing was changed.")
+        }
+        do {
+            let command = try Commands.setOwlet(threadID: ref.threadID, name: name, role: role)
+            let result = try await connection.callReceived(["op": .string("command"), "command": command], as: Shell.self, id: UUID().uuidString.lowercased())
+            guard generations[ref.hostID] == epoch else { return String(localized: "Sotto did not hear back, so the owlet may or may not have changed. Check it before trying again.") }
+            try applyShell(result.value, from: ref.hostID, sequence: result.sequence, reconcileAnswers: false)
+            // A computer that makes owlets answers set-owlet with its own refusal or none, so a refusal said twice is still one.
+            return result.value.error
+        } catch let refusal as HostRefusal {
+            return refusal.localizedDescription
+        } catch ClientError.invalidRequest {
+            return String(localized: "Use letters, numbers, spaces and hyphens in the name. Nothing was changed.")
+        } catch {
+            return String(localized: "Sotto did not hear back, so the owlet may or may not have changed. Check it before trying again.")
+        }
     }
     /// What became of a project's registration (`project`) or a thread's creation that didn't finish.
     private func creationResultWords(_ hostID: String, project: Bool) -> String {
@@ -3938,6 +5910,7 @@ struct HeldDetail {
         if changed || watches[hostID] == nil {
             noticeChanges(next, from: hostID)
         }
+        observeThreadSettings(next, from: hostID)
         // Live evidence can arrive after the acknowledgement timed out. Never resend to settle it.
         // A Keychain write failure is local feedback, not a lost connection to the computer.
         if !pending.isEmpty {
@@ -3951,9 +5924,11 @@ struct HeldDetail {
         }
         // Watcher's page comes with each shell from a computer that runs Watcher.
         if let page = next.watcher { applyWatcher(page, from: hostID) }
-        if changed, let selected, selected.hostID == hostID, thread(selected) == nil {
-            cancelDetailReload(); self.selected = nil; detailStore.held = nil; openDetail = nil
-            if detailProblem != nil { detailProblem = nil }
+        // An older settled thread opened from the shelf or a search is not in the list until the computer hears it is open.
+        if let opened = openedUnlisted, opened.hostID == hostID, liveThread(opened) != nil { openedUnlisted = nil }
+        if let selected, selected.hostID == hostID, liveThread(selected) == nil, readSettled(selected) == nil,
+           selected != openedUnlisted {
+            clearSelected()
         }
     }
     private func push(_ frame: IncomingFrame, from hostID: String, sequence: Int) {
@@ -3986,6 +5961,7 @@ struct HeldDetail {
                     detailVersion += 1
                     if detailProblem != nil { detailProblem = nil }
                 } else { detailWantedRevision = max(detailWantedRevision, delta.revision); reloadDetail(ref) }
+            case .models3d(let news): apply3dModelNews(news, from: hostID)
             case .failure(let failure):
                 // The host sends this in place of an update too large for one frame; the connection stays open.
                 feedback = failure.message
@@ -3993,6 +5969,7 @@ struct HeldDetail {
             }
         } catch {
             let words = String(localized: "The update from \(name(hostID)) could not be read. Reconnect to refresh it.", comment: "%@ is the computer's name")
+            if selected?.hostID == hostID { cancelDetailReload(); holdDetail() }
             connectionEnded(hostID, problem: words, retrying: false)
             watches[hostID] = nil; watcherWatches[hostID] = nil
             connections[hostID]?.disconnect(); feedback = words
@@ -4114,18 +6091,31 @@ extension AppModel {
         return count
     }
     private func countAgents(_ ref: ThreadRef) -> AgentsCount? {
-        guard offersAgentsView(ref.hostID), let threads = live[ref.hostID]?.shell?.host.threads,
-              let owner = thread(ref) else { return nil }
-        return AgentsRoster.count(owner, in: threads, failuresSeen: offersFailuresSeen(ref.hostID))
+        guard offersAgentsView(ref.hostID), let owner = liveThread(ref) else { return nil }
+        return AgentsRoster.count(owner, on: ref.hostID, in: agentComputers(first: ref.hostID))
     }
+    /// Every computer's threads as it last shared them, the thread's own computer first, so a thread that delegated to
+    /// another computer finds its delegated threads there (#2750).
+    func agentComputers(first hostID: String) -> [AgentsRoster.ComputerThreads] {
+        let shared = live.compactMap { id, computer in
+            computer.shell.map { AgentsRoster.ComputerThreads(hostID: id, threads: $0.host.threads, failuresSeen: computer.features.contains("failure-seen"),
+                                                              reachable: computer.status == .online) }
+        }
+        return shared.sorted { one, other in one.hostID == hostID ? other.hostID != hostID : other.hostID == hostID ? false : one.hostID < other.hostID }
+    }
+    /// Whether the phone can reach a computer now, so its delegated threads are current rather than as it last shared them.
+    func reachable(_ hostID: String) -> Bool { live[hostID]?.status == .online }
+    /// A computer's model catalog as it last shared it, for a delegated thread's model on that computer.
+    func threadModels(_ hostID: String) -> [ThreadModel] { live[hostID]?.shell?.host.models ?? [] }
     /// Whether the thread's computer says which failures a client has shown (`failure-seen`), so an unseen one can say
     /// Needs attention.
     func offersFailuresSeen(_ hostID: String) -> Bool { live[hostID]?.features.contains("failure-seen") == true }
     /// The thread, its computer's threads and its model catalog as the computer last shared them, for the sheet's rows.
     func agentsSource(_ ref: ThreadRef) -> AgentsSource? {
         guard offersAgentsView(ref.hostID), let host = live[ref.hostID]?.shell?.host,
-              let owner = thread(ref) else { return nil }
-        return AgentsSource(owner: owner, threads: host.threads, models: host.models ?? [], failuresSeen: offersFailuresSeen(ref.hostID))
+              let owner = liveThread(ref) else { return nil }
+        return AgentsSource(owner: owner, threads: host.threads, models: host.models ?? [], failuresSeen: offersFailuresSeen(ref.hostID),
+                            computers: agentComputers(first: ref.hostID))
     }
     /// What delegation's record on the thread's computer says of its delegated threads. A thread with none isn't asked.
     func readDelegations(_ ref: ThreadRef) async throws -> ThreadDelegations {
@@ -4200,10 +6190,10 @@ extension AppModel {
     private static func fixtureSubagents(_ threadID: String) -> [String: Any] {
         let summary: [String: Any] = ["total": 2, "working": 1, "completed": 1, "failed": 0, "interrupted": 0, "unknown": 0]
         let suite: [String: Any] = ["id": "suite", "sequence": 2, "revision": 1, "assignmentId": "suite-1", "assignmentCount": 1,
-            "title": "Run the drawer tests twenty times", "description": "Run the drawer tests twenty times", "model": "gpt-6.1-sol",
+            "title": "Run the drawer tests twenty times", "description": "Run the drawer tests twenty times", "model": "fixture-model",
             "status": "running", "startedAt": fixtureStamp(1), "lastObservedAt": fixtureStamp(0)]
         let waits: [String: Any] = ["id": "waits", "sequence": 1, "revision": 1, "assignmentId": "waits-1", "assignmentCount": 1,
-            "title": "Find fixed waits in the drawer tests", "description": "Find fixed waits in the drawer tests", "model": "gpt-6.1-sol",
+            "title": "Find fixed waits in the drawer tests", "description": "Find fixed waits in the drawer tests", "model": "fixture-model",
             "status": "completed", "startedAt": fixtureStamp(14), "completedAt": fixtureStamp(13), "lastObservedAt": fixtureStamp(13), "durationMs": 48_000]
         return ["threadId": threadID, "revision": 2, "summary": summary, "rows": [suite, waits]]
     }
@@ -4228,4 +6218,270 @@ struct AgentsSource {
     let models: [ThreadModel]
     /// Whether the computer says which failures a client has shown (`failure-seen`).
     let failuresSeen: Bool
+    /// Every computer's threads, the owner's own first, for the delegated threads that run on another computer (#2750).
+    let computers: [AgentsRoster.ComputerThreads]
+}
+
+// MARK: - A thread's settings from its reply box (ADR-0166)
+
+extension AppModel {
+    /// How long a confirmed change is held for the thread to show it, as the desktop holds one (`CONFIRMED_HOLD_MS`).
+    static let settingHold: UInt64 = 4_000_000_000
+
+    /// What the thread's chips draw, or nil where they stay off its box.
+    func threadSettings(_ ref: ThreadRef) -> ThreadSettingsPanel? {
+        guard let thread = self.thread(ref), let shell = live[ref.hostID]?.shell else { return nil }
+        let source = provider(for: ref)
+        return ThreadSettingsPanel.make(thread: thread, catalog: shell.host.models ?? [], capabilities: capabilities(for: ref),
+                                        providerConnected: source == nil || source?.connection == "connected", online: online(ref.hostID),
+                                        mayAnswer: mayAnswer(ref.hostID), unconfirmed: ThreadSettings.unconfirmed(shell, threadID: ref.threadID),
+                                        promptOnItsWay: ThreadSettings.promptOnItsWay(shell, threadID: ref.threadID) || preparingSends.contains(ref.id),
+                                        pending: threadSettingsPending[ref.id] ?? PendingThreadSettings())
+    }
+    /// Chooses a model, effort, speed or permission mode for the thread. The chip shows it at once; the computer passes it
+    /// to the agent, and a refusal puts the chip back and says why. A press made while the last one is on its way waits,
+    /// and only the newest is sent once that one answers.
+    func chooseSetting(_ kind: ThreadSettingKind, _ value: String, in ref: ThreadRef) {
+        guard let panel = threadSettings(ref), panel.pressable(kind), let thread = self.thread(ref) else { return }
+        if kind == .permissions {
+            guard let mode = panel.permissions.first(where: { $0.id == value }), panel.mayChoose(mode) else { return }
+        }
+        let value = kind == .model ? ThreadSettings.modelChoice(value, thread: thread, catalog: panel.models) : value
+        var pending = threadSettingsPending[ref.id] ?? PendingThreadSettings()
+        let press = pending.press(kind, value: value, patch: ThreadSettings.patch(kind, value: value, model: panel.model),
+                                  showing: panel.unpressed[kind], drawn: panel.drawn)
+        threadSettingsPending[ref.id] = pending.isEmpty ? nil : pending
+        if let press { Task { await saveSetting(press, kind, in: ref, carrying: panel.drawn.speed) } }
+    }
+    /// Sends a refused change once more, where it could be chosen now.
+    func retrySetting(_ kind: ThreadSettingKind, in ref: ThreadRef) {
+        guard let panel = threadSettings(ref), var pending = threadSettingsPending[ref.id], let wanted = pending.refusals[kind]?.wanted,
+              panel.canRetry(kind, wanted: wanted) else { return }
+        let press = pending.retry(kind, drawn: panel.drawn)
+        threadSettingsPending[ref.id] = pending.isEmpty ? nil : pending
+        if let press { Task { await saveSetting(press, kind, in: ref, carrying: panel.drawn.speed) } }
+    }
+    /// Sends a press and, while newer presses of the same setting wait behind it, the newest of them in turn. Each answer
+    /// is recorded, then the thread as it now stands is read again, so a change the computer kept and let go of before
+    /// the answer was recorded never stays on the chip. A model change the agent took without the speed the thread had
+    /// chosen (`carrying`) is said on the bolt's line, as the desktop says it.
+    private func saveSetting(_ first: PendingThreadSettings.Press, _ kind: ThreadSettingKind, in ref: ThreadRef, carrying speed: String) async {
+        var press = first
+        while true {
+            let outcome = await configureThread(press, kind, in: ref)
+            guard var pending = threadSettingsPending[ref.id] else { return }
+            let next = pending.answered(kind, sent: press.value, outcome: outcome)
+            if kind == .model, case .confirmed = outcome, speed != ThreadSettings.standard, let shell = live[ref.hostID]?.shell,
+               let thread = shell.host.threads.first(where: { $0.id == ref.threadID }), ThreadSettings.speed(of: thread) == ThreadSettings.standard {
+                let model = CatalogEntry.model(shell.host.models ?? [], id: thread.modelId)
+                pending.refuse(.speed, wanted: speed, patch: ThreadSettings.patch(.speed, value: speed, model: model), error: ThreadSettingWords.speedNotCarriedError)
+            }
+            threadSettingsPending[ref.id] = pending.isEmpty ? nil : pending
+            if let shell = live[ref.hostID]?.shell { observeThreadSettings(shell, from: ref.hostID) }
+            if let hold = pending.holdToken(kind) {
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: Self.settingHold)
+                    guard let self, var held = self.threadSettingsPending[ref.id] else { return }
+                    held.expire(kind, hold: hold)
+                    self.threadSettingsPending[ref.id] = held.isEmpty ? nil : held
+                }
+            }
+            guard let next else { return }
+            press = next
+        }
+    }
+    /// Sends one change and reads what became of it from the thread the computer answers with. A change is never sent
+    /// again on its own: a lost answer leaves the chip on what the thread last reported, with Try again.
+    private func configureThread(_ press: PendingThreadSettings.Press, _ kind: ThreadSettingKind, in ref: ThreadRef) async -> PendingThreadSettings.Outcome {
+        #if DEBUG && os(iOS)
+        if isUIFixture { return await configureFixtureThread(press, kind, in: ref) }
+        #endif
+        guard let connection = connections[ref.hostID], let epoch = generations[ref.hostID] else { return .refused(nil) }
+        do {
+            let command = try Commands.configureThread(threadID: ref.threadID, patch: press.patch)
+            let result = try await connection.callReceived(["op": .string("command"), "command": command], as: Shell.self, id: UUID().uuidString.lowercased())
+            guard generations[ref.hostID] == epoch else { return .refused(nil) }
+            try applyShell(result.value, from: ref.hostID, sequence: result.sequence, reconcileAnswers: false)
+            return PendingThreadSettings.outcome(of: result.value, kind, sent: press.value, threadID: ref.threadID)
+        } catch let refusal as HostRefusal {
+            return .refused(refusal.localizedDescription)
+        } catch {
+            return .refused(nil)
+        }
+    }
+    /// Lets go of what each thread on this computer now shows, and of every thread it no longer lists.
+    private func observeThreadSettings(_ shell: Shell, from hostID: String) {
+        guard !threadSettingsPending.isEmpty else { return }
+        let prefix = hostID + "/"
+        for (key, held) in threadSettingsPending where key.hasPrefix(prefix) {
+            let threadID = String(key.dropFirst(prefix.count))
+            guard let thread = shell.host.threads.first(where: { $0.id == threadID }) else { threadSettingsPending[key] = nil; continue }
+            var next = held
+            next.observe(ThreadSettings.values(thread, model: CatalogEntry.model(shell.host.models ?? [], id: thread.modelId)),
+                         unconfirmed: ThreadSettings.unconfirmed(shell, threadID: threadID))
+            if next != held { threadSettingsPending[key] = next.isEmpty ? nil : next }
+        }
+    }
+
+    #if DEBUG && os(iOS)
+    /// The fixture's agent takes a change a moment after it goes, and a permission change only after eight seconds, so the
+    /// journey sees the chip marked and the line saying what is still in force.
+    private func configureFixtureThread(_ press: PendingThreadSettings.Press, _ kind: ThreadSettingKind, in ref: ThreadRef) async -> PendingThreadSettings.Outcome {
+        try? await Task.sleep(nanoseconds: kind == .permissions ? 8_000_000_000 : 300_000_000)
+        guard var root = fixtureShells[ref.hostID], var host = root["host"] as? [String: Any], var rows = host["threads"] as? [[String: Any]],
+              let index = rows.firstIndex(where: { ($0["id"] as? String) == ref.threadID }) else { return .refused(nil) }
+        for (key, value) in press.patch {
+            switch value {
+            case .string(let text): rows[index][key] = text
+            case .bool(let flag): rows[index][key] = flag
+            case .null: rows[index][key] = NSNull()
+            default: break
+            }
+        }
+        host["threads"] = rows; root["host"] = host; fixtureShells[ref.hostID] = root
+        guard let shell = try? JSONDecoder().decode(Shell.self, from: JSONSerialization.data(withJSONObject: root)) else { return .refused(nil) }
+        update(ref.hostID) { $0.shell = shell }
+        observeThreadSettings(shell, from: ref.hostID)
+        return PendingThreadSettings.outcome(of: shell, kind, sent: press.value, threadID: ref.threadID)
+    }
+    #endif
+}
+
+// MARK: - 3D models (the Meshy plan's ticket 7)
+
+/// The views of the 3D models this iPhone's threads show, by computer and ID, in a store of their own: Meshy's progress
+/// changes one every few seconds, and only the lines and the sheet read them. A view is kept while its computer is away,
+/// so the line can still say what it cost, and read again once on each new connection, so one that finished or went
+/// while the phone was away is not left as it was.
+@MainActor final class Models3dStore: ObservableObject {
+    @Published private(set) var views: [String: Model3dView] = [:]
+    /// The 3D models whose records went on their computer: their lines and sheets say Sotto no longer holds them.
+    @Published private(set) var gone: Set<String> = []
+    /// The connection each view was last read on, so it is read again on the next one (Sol's review).
+    var readOn: [String: UUID] = [:]
+    nonisolated static func key(_ hostID: String, _ id: String) -> String { hostID + "\n" + id }
+    func view(_ hostID: String, _ id: String) -> Model3dView? { views[Self.key(hostID, id)] }
+    func isGone(_ hostID: String, _ id: String) -> Bool { gone.contains(Self.key(hostID, id)) }
+    func keep(_ view: Model3dView, from hostID: String) {
+        let key = Self.key(hostID, view.id)
+        if views[key] != view { views[key] = view }
+        if gone.contains(key) { gone.remove(key) }
+    }
+    func went(_ ids: [String], from hostID: String) {
+        for id in ids {
+            let key = Self.key(hostID, id)
+            views[key] = nil
+            gone.insert(key)
+        }
+    }
+}
+
+/// How opening a 3D model went: its USDZ in the app's cache, too large to fetch, or not fetched.
+enum Model3dOpening: Equatable { case file(URL), tooLarge, failed }
+
+extension AppModel {
+    /// Whether this computer shows its threads' 3D models to this iPhone (`plugin-meshy-phone`).
+    func shows3dModels(_ hostID: String) -> Bool { live[hostID]?.features.contains(Models3d.feature) == true }
+
+    /// Reads a 3D model's view when its line shows, once on each connection to its computer: one already read on this
+    /// connection is kept up to date by the computer's news.
+    func load3dModel(_ hostID: String, _ id: String) async {
+        let key = Models3dStore.key(hostID, id)
+        guard shows3dModels(hostID), online(hostID), !models3dStore.isGone(hostID, id), let generation = generations[hostID],
+              models3dStore.readOn[key] != generation, let connection = connections[hostID] else { return }
+        let read: Model3dView?
+        do { read = try await connection.call(Models3d.view(id: id), as: Optional<Model3dView>.self) } catch { return }
+        models3dStore.readOn[key] = generation
+        if let read { if read.id == id { models3dStore.keep(read, from: hostID) } } else { went3dModels([id], from: hostID) }
+    }
+
+    /// One of a thread's 3D models as its computer lists it, for the words and time its sheet shows; nil when it can't say.
+    func listed3dModel(_ ref: ThreadRef, _ id: String) async -> Model3dListed? {
+        guard shows3dModels(ref.hostID), online(ref.hostID), let connection = connections[ref.hostID] else { return nil }
+        let listed = try? await connection.call(Models3d.thread(threadID: ref.threadID), as: [Model3dListed].self)
+        guard let found = listed?.first(where: { $0.view.id == id }) else { return nil }
+        models3dStore.keep(found.view, from: ref.hostID)
+        return found
+    }
+
+    /// A 3D model's still picture, from the app's cache or its computer, which keeps it there for the next time. It is
+    /// kept under the file's name and size, so a still picture that changed on the computer is fetched again.
+    func still3dModel(_ hostID: String, _ view: Model3dView, wanted: @escaping @MainActor () -> Bool) async -> Data? {
+        guard let still = view.still, let bytes = view.files.first(where: { $0.name == still })?.bytes,
+              bytes > 0, bytes <= Models3d.bytesMax else { return nil }
+        let url = Self.models3dFolder(hostID, view.id).appendingPathComponent(Models3d.cacheFile(part: .still, name: still, bytes: bytes))
+        if let kept = try? Data(contentsOf: url) { return kept }
+        guard shows3dModels(hostID), await fetch3dModel(hostID, id: view.id, part: .still, to: url, progress: nil, wanted: wanted) else { return nil }
+        return try? Data(contentsOf: url)
+    }
+
+    /// A 3D model's USDZ to turn: from the app's cache, or fetched from its computer when it is opened, in parts, kept
+    /// only once its bytes are the size and digest the computer named (Zach's pick: the app's cache only). A copy is used
+    /// only while the view still names that file at that size, under the cap, so one replaced on the computer is fetched
+    /// again and one grown past 64 MB is not turned (Sol's review).
+    func open3dModel(_ hostID: String, _ view: Model3dView, progress: @escaping @MainActor (Double) -> Void,
+                     wanted: @escaping @MainActor () -> Bool) async -> Model3dOpening {
+        guard let usdz = view.usdz, let bytes = usdz.bytes else { return .failed }
+        guard view.turnsHere else { return .tooLarge }
+        let url = Self.models3dFolder(hostID, view.id).appendingPathComponent(Models3d.cacheFile(part: .usdz, name: usdz.name, bytes: bytes))
+        if FileManager.default.fileExists(atPath: url.path) { return .file(url) }
+        guard shows3dModels(hostID) else { return .failed }
+        return await fetch3dModel(hostID, id: view.id, part: .usdz, to: url, progress: progress, wanted: wanted) ? .file(url) : .failed
+    }
+
+    /// The news of a computer's 3D models: a view as it changes, and records that went.
+    func apply3dModelNews(_ news: Model3dNews, from hostID: String) {
+        if let changed = news.changed { models3dStore.keep(changed.view, from: hostID) }
+        if let removed = news.removed, !removed.isEmpty { went3dModels(removed, from: hostID) }
+    }
+
+    /// Records that went on their computer: their lines say so, and their cached copies go too, being no longer the
+    /// computer's to hand over.
+    private func went3dModels(_ ids: [String], from hostID: String) {
+        models3dStore.went(ids, from: hostID)
+        for id in ids { try? FileManager.default.removeItem(at: Self.models3dFolder(hostID, id, making: false)) }
+    }
+
+    /// The app's cache of one 3D model's still picture and USDZ, which iOS may clear when the phone needs the space.
+    nonisolated static func models3dFolder(_ hostID: String, _ id: String, making: Bool = true) -> URL {
+        let folder = (FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory)
+            .appendingPathComponent("models-3d", isDirectory: true).appendingPathComponent(Models3d.cacheFolder(hostID: hostID, id: id), isDirectory: true)
+        if making { try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
+        return folder
+    }
+
+    /// Fetches a still picture or a USDZ part by part, each waiting its turn behind other large requests to that computer
+    /// and none asked for once nothing `wanted` it. The parts go to a file of this fetch's own beside `url`, which takes
+    /// its place only once they make the file the first part named, while something still wants it and the record is
+    /// still there: a fetch cut short, overlapping another or outlived by its record never leaves a file the cache would
+    /// open (Sol's review).
+    private func fetch3dModel(_ hostID: String, id: String, part: Models3d.Part, to url: URL, progress: (@MainActor (Double) -> Void)?,
+                              wanted: @escaping @MainActor () -> Bool) async -> Bool {
+        let partial = url.deletingLastPathComponent().appendingPathComponent(UUID().uuidString + ".part")
+        var download: Model3dDownload?
+        defer { try? FileManager.default.removeItem(at: partial) }
+        repeat {
+            let operation = Models3d.bytes(id: id, part: part, offset: download?.received ?? 0, digest: download?.digest)
+            let bytes: Model3dBytes?
+            do {
+                bytes = try await largeRequest(on: hostID) { connection -> Model3dBytes? in
+                    guard wanted() else { throw CancellationError() }
+                    return try await connection.call(operation, as: Optional<Model3dBytes>.self)
+                }
+            } catch { return false }
+            guard let bytes, wanted() else { return false }
+            let before = download
+            // Decoded and written off the main actor: a part is 8 MiB.
+            let next = await Task.detached { () -> Model3dDownload? in
+                guard let before else { return Model3dDownload(first: bytes, url: partial) }
+                return before.add(bytes) ? before : nil
+            }.value
+            guard let next, wanted() else { return false }
+            download = next
+            progress?(next.progress)
+        } while download?.complete == false
+        guard let download, await Task.detached(operation: { download.finish() }).value, wanted(), !models3dStore.isGone(hostID, id) else { return false }
+        try? FileManager.default.removeItem(at: url)
+        return (try? FileManager.default.moveItem(at: partial, to: url)) != nil
+    }
 }

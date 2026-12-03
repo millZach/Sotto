@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { WidgetEntry } from '../../../../src/renderer/src/widget/WidgetApp'
 import type { SottoWidgetBridge } from '../../../../src/shared/contracts'
 import { type WidgetSnapshot } from '../../../../src/shared/dictation'
+import type { DictationTimingMark } from '../../../../src/shared/dictationTiming'
 import { DEFAULT_WIDGET_PALETTE, themeBrand, widgetPaletteFor } from '../../../../src/shared/themeBranding'
 import { commandSucceeded, setupWidgetTests, snapshot, win32Copy } from '../../../fixtures/renderer/widgetHarness'
 
@@ -17,7 +18,7 @@ describe('WidgetEntry', () => {
     ['darwin', '⌃+⇧+Space to finish'],
   ] as const)('announces the %s finish binding', (platform, hint) => {
     render(<WidgetEntry bridge={undefined} platform={platform} preview={snapshot({
-      status: 'listening', sessionId: 'hold', startedAt: 0, level: 0.5,
+      status: 'listening', sessionId: 'hold', startedAt: 0, speaking: true,
     })} />)
     expect(screen.getByRole('status')).toHaveTextContent(hint)
     if (platform === 'linux') expect(screen.getByRole('status')).not.toHaveTextContent('Ctrl+Shift+Space')
@@ -43,12 +44,37 @@ describe('WidgetEntry', () => {
     return { bridge, emit: (next: WidgetSnapshot) => act(() => listener?.(next)) }
   }
 
+  it('marks a committed Waiting label only for actual pending permission', () => {
+    const { bridge, emit } = liveBridge()
+    const mark = vi.fn((entry: DictationTimingMark) => {
+      if (entry.event === 'widget-permission-waiting-committed') {
+        expect(screen.getByText('Waiting for microphone')).toBeVisible()
+      }
+    })
+    render(<WidgetEntry bridge={{ ...bridge, dictationTiming: { mark } }} platform="win32" preview={null} />)
+    emit(snapshot({ status: 'requesting-permission', sessionId: 'granted' }))
+    expect(mark).not.toHaveBeenCalled()
+    emit(snapshot({ status: 'listening', sessionId: 'granted', startedAt: 0, speaking: false }))
+    expect(mark.mock.calls.some(([entry]) => entry.event === 'widget-permission-waiting-committed')).toBe(false)
+
+    emit(snapshot({ status: 'requesting-permission', sessionId: 'permission' }))
+    mark.mockClear()
+    emit(snapshot({ status: 'requesting-permission', sessionId: 'permission', permissionPending: true }))
+    expect(mark).toHaveBeenCalledOnce()
+    expect(mark).toHaveBeenCalledWith({ event: 'widget-permission-waiting-committed', atMs: expect.any(Number) })
+    emit(snapshot({ status: 'requesting-permission', sessionId: 'permission', permissionPending: true }))
+    expect(mark).toHaveBeenCalledOnce()
+    emit(snapshot({ status: 'requesting-permission', sessionId: 'permission' }))
+    expect(screen.queryByText('Waiting for microphone')).toBeNull()
+    expect(mark).toHaveBeenCalledOnce()
+  })
+
   it('repaints the mark, voice bars and surfaces live when a new palette arrives, without a new session', async () => {
     const { bridge, emit } = liveBridge()
     render(<WidgetEntry bridge={bridge} platform="win32" preview={null} />)
     const graphite = widgetPaletteFor({ lightTheme: 'graphite', darkTheme: 'graphite', customThemes: [] })
     const citrine = widgetPaletteFor({ lightTheme: 'graphite', darkTheme: 'citrine', customThemes: [] })
-    const listening = { status: 'listening', sessionId: 'live', startedAt: Date.now(), level: 0.4, cancellable: true } as const
+    const listening = { status: 'listening', sessionId: 'live', startedAt: Date.now(), speaking: true, cancellable: true } as const
     const root = document.documentElement
 
     emit(snapshot({ ...listening, theme: 'dark', palette: graphite }))
@@ -57,7 +83,7 @@ describe('WidgetEntry', () => {
     expect(screen.getByTestId('widget-glyph').querySelector('svg')).toHaveAttribute('data-tile', themeBrand(graphite.dark, 'dark').tile)
 
     // Same session, next level update carries the newly selected dark half.
-    emit(snapshot({ ...listening, level: 0.5, theme: 'dark', palette: citrine }))
+    emit(snapshot({ ...listening, speaking: true, theme: 'dark', palette: citrine }))
     expect(root.style.getPropertyValue('--theme-accent')).toBe(citrine.dark.accent)
     expect(root.style.getPropertyValue('--theme-surface-raised')).toBe(citrine.dark.surfaceRaised)
     expect(root.style.getPropertyValue('--theme-error-foreground')).toBe(citrine.dark.errorForeground)
@@ -82,7 +108,7 @@ describe('WidgetEntry', () => {
       const { bridge, emit } = liveBridge()
       render(<WidgetEntry bridge={bridge} platform="win32" preview={null} />)
       const palette = widgetPaletteFor({ lightTheme: 'fern', darkTheme: 'citrine', customThemes: [] })
-      emit(snapshot({ status: 'requesting-permission', sessionId: 'scheme', theme: 'system', palette, cancellable: true }))
+      emit(snapshot({ status: 'requesting-permission', sessionId: 'scheme', permissionPending: true, theme: 'system', palette, cancellable: true }))
       const root = document.documentElement
       expect(root).toHaveAttribute('data-theme', 'light')
       expect(root.style.getPropertyValue('--theme-accent')).toBe(palette.light.accent)
@@ -101,8 +127,9 @@ describe('WidgetEntry', () => {
   it('subscribes once per StrictMode mount lifecycle, routes commands, and cleans up', () => {
     let listener: ((state: WidgetSnapshot) => void) | null = null
     const unsubscribe = vi.fn()
+    // Linux, where the pill keeps its cancel button because Escape is not claimed.
     const bridge: SottoWidgetBridge = {
-      platform: 'win32',
+      platform: 'linux',
       onWidgetState: vi.fn((next) => {
         listener = next
         return unsubscribe
@@ -117,12 +144,12 @@ describe('WidgetEntry', () => {
       reportDrag: vi.fn(commandSucceeded),
     }
     const view = render(
-      <StrictMode><WidgetEntry bridge={bridge} platform="win32" preview={null} /></StrictMode>,
+      <StrictMode><WidgetEntry bridge={bridge} platform="linux" preview={null} /></StrictMode>,
     )
     expect(bridge.onWidgetState).toHaveBeenCalledTimes(2)
     expect(unsubscribe).toHaveBeenCalledTimes(1)
     act(() => listener?.(snapshot({
-      status: 'listening', sessionId: 'live', startedAt: Date.now(), level: 0.4, cancellable: true,
+      status: 'listening', sessionId: 'live', startedAt: Date.now(), speaking: true, cancellable: true,
     })))
     fireEvent.click(screen.getByRole('button', { name: 'Stop dictation' }))
     fireEvent.click(screen.getByRole('button', { name: 'Cancel dictation' }))
@@ -167,7 +194,7 @@ describe('WidgetEntry', () => {
     expect(bridge.requestToggle).toHaveBeenCalledTimes(1)
 
     act(() => listener?.(snapshot({
-      status: 'listening', sessionId: 'click', startedAt: Date.now(), level: 0.4,
+      status: 'listening', sessionId: 'click', startedAt: Date.now(), speaking: true,
       cancellable: true,
     })))
     expect(bridge.setPresentation).toHaveBeenLastCalledWith({
@@ -445,12 +472,17 @@ describe('WidgetEntry', () => {
     expect(assertive).toBeEmptyDOMElement()
 
     emit(snapshot({ status: 'requesting-permission', sessionId: 'announce', cancellable: true }))
+    expect(polite).toHaveTextContent(/^Connecting to your microphone\.$/u)
+    expect(polite).not.toHaveTextContent('Waiting for microphone')
+    expect(container.querySelector('.widget-sliver')).toBeNull()
+
+    emit(snapshot({ status: 'requesting-permission', sessionId: 'announce', permissionPending: true, cancellable: true }))
     expect(polite).toHaveTextContent(`Waiting for microphone. ${win32Copy.widgetPermissionPromptDetail}`)
     expect(assertive).toBeEmptyDOMElement()
 
     emit(snapshot({
       status: 'listening', sessionId: 'announce', startedAt: Date.now() - 1_000,
-      level: 0.4, cancellable: true,
+      speaking: true, cancellable: true,
     }))
     expect(polite).toHaveTextContent('Listening. Ctrl+Shift+Space to finish')
     expect(assertive).toBeEmptyDOMElement()
@@ -484,7 +516,7 @@ describe('WidgetEntry', () => {
   it('ticks the listening timer without changing the immutable snapshot', () => {
     vi.useFakeTimers()
     vi.setSystemTime(1_000)
-    const state = snapshot({ status: 'listening', sessionId: 'timer', startedAt: 0, level: 0.2 })
+    const state = snapshot({ status: 'listening', sessionId: 'timer', startedAt: 0, speaking: true })
     let listener: ((state: WidgetSnapshot) => void) | null = null
     const bridge: SottoWidgetBridge = {
       platform: 'win32',
@@ -506,13 +538,14 @@ describe('WidgetEntry', () => {
     expect(screen.getByText('00:01')).toBeVisible()
     act(() => vi.advanceTimersByTime(1_000))
     expect(screen.getByText('00:02')).toBeVisible()
-    expect(state).toEqual(expect.objectContaining({ startedAt: 0, level: 0.2 }))
+    expect(state).toEqual(expect.objectContaining({ startedAt: 0, speaking: true }))
   })
 
   it('contains rejected widget command promises without exposing an error', async () => {
     let listener: ((state: WidgetSnapshot) => void) | null = null
+    // Linux, where the pill keeps its cancel button.
     const bridge: SottoWidgetBridge = {
-      platform: 'win32',
+      platform: 'linux',
       onWidgetState: (next) => {
         listener = next
         return () => undefined
@@ -526,9 +559,9 @@ describe('WidgetEntry', () => {
       setPresentation: vi.fn(commandSucceeded),
       reportDrag: vi.fn(commandSucceeded),
     }
-    const { container } = render(<WidgetEntry bridge={bridge} platform="win32" preview={null} />)
+    const { container } = render(<WidgetEntry bridge={bridge} platform="linux" preview={null} />)
     act(() => listener?.(snapshot({
-      status: 'listening', sessionId: 'rejected', startedAt: Date.now(), level: 0.2,
+      status: 'listening', sessionId: 'rejected', startedAt: Date.now(), speaking: true,
       cancellable: true,
     })))
     fireEvent.click(screen.getByRole('button', { name: 'Stop dictation' }))
@@ -547,7 +580,7 @@ it('ignores a stale agent bridge while dictation remains available', () => {
     emit(snapshot({ status: 'idle' }))
     fireEvent.click(screen.getByTestId('widget-sliver'))
     expect(bridge.requestToggle).toHaveBeenCalledOnce()
-    emit(snapshot({ status: 'listening', sessionId: 'dictation', startedAt: 0, level: 0.5, cancellable: true }))
+    emit(snapshot({ status: 'listening', sessionId: 'dictation', startedAt: 0, speaking: true, cancellable: true }))
     expect(screen.getByTestId('listening-bars')).toBeInTheDocument()
     expect(container.querySelector('.widget-agent-actions')).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Expand threads' })).not.toBeInTheDocument()

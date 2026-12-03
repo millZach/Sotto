@@ -19,6 +19,25 @@ import { setupWidgetTests, snapshot, win32Copy } from '../../../fixtures/rendere
 setupWidgetTests()
 
 describe('WidgetApp', () => {
+  it('shows cancellable startup and waits only for an actual permission prompt', () => {
+    const onCancel = vi.fn()
+    const { rerender } = render(<WidgetApp platform="darwin" now={0}
+      onCancel={onCancel}
+      snapshot={snapshot({ status: 'requesting-permission', sessionId: 'starting', cancellable: true, escapeClaimed: true })} />)
+    expect(screen.queryByText('Waiting for microphone')).toBeNull()
+    expect(screen.getByText('Connecting to your microphone.')).toBeVisible()
+    expect(screen.queryByTestId('widget-sliver')).toBeNull()
+    expect(screen.queryByText('Click to dictate')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel dictation' }))
+    expect(onCancel).toHaveBeenCalledOnce()
+    rerender(<WidgetApp platform="darwin" now={0}
+      onCancel={onCancel}
+      snapshot={snapshot({ status: 'requesting-permission', sessionId: 'starting', cancellable: true, escapeClaimed: true, permissionPending: true })} />)
+    expect(screen.getByText('Waiting for microphone')).toBeVisible()
+    expect(screen.queryByTestId('widget-sliver')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Cancel dictation' })).toBeVisible()
+  })
+
   it('directs Linux clipboard failure to Dictate without suggesting the stale selection can be pasted', () => {
     const { container } = render(<WidgetApp platform="linux" now={0}
       snapshot={snapshot({ status: 'error', sessionId: 'fallback', code: 'DESKTOP_CLIPBOARD_UNAVAILABLE' })} />)
@@ -34,6 +53,20 @@ describe('WidgetApp', () => {
     )
     expect(screen.getByText('F9 to talk')).toBeInTheDocument()
     expect(container).not.toHaveTextContent('Ctrl+Shift+Space')
+  })
+
+  it('says only that the audio is never saved while OpenRouter transcribes (ADR-0160)', () => {
+    for (const platform of ['win32', 'darwin', 'linux'] as const) {
+      render(
+        <WidgetApp
+          snapshot={snapshot({ status: 'processing', sessionId: `${platform}-cloud`, startedAt: 0, stage: 'transcribing', progress: 0.5, cancellable: true, cloud: true })}
+          platform={platform}
+          now={0}
+        />,
+      )
+      expect(screen.getByText('Transcribing')).toHaveAttribute('title', 'Audio is never saved')
+      cleanup()
+    }
   })
 
   it('says the recording is transcribed on this computer at every processing stage, on both platforms', () => {
@@ -72,7 +105,7 @@ describe('WidgetApp', () => {
 
     rerender(
       <WidgetApp
-        snapshot={snapshot({ status: 'requesting-permission', sessionId: 'permission', cancellable: true })}
+        snapshot={snapshot({ status: 'requesting-permission', sessionId: 'permission', permissionPending: true, cancellable: true })}
         platform="darwin"
         now={0}
       />,
@@ -110,7 +143,7 @@ describe('WidgetApp', () => {
     rerender(
       <WidgetApp
         snapshot={snapshot({
-          status: 'requesting-permission', sessionId: 'permission', cancellable: true, ...privateFields,
+          status: 'requesting-permission', sessionId: 'permission', permissionPending: true, cancellable: true, ...privateFields,
         })}
         platform="win32" now={15_340}
       />,
@@ -124,7 +157,7 @@ describe('WidgetApp', () => {
     rerender(
       <WidgetApp
         snapshot={snapshot({
-          status: 'listening', sessionId: 'listening', startedAt: 3_000, level: 0.65,
+          status: 'listening', sessionId: 'listening', startedAt: 3_000, speaking: true,
           cancellable: true, ...privateFields,
         })}
         platform="win32" now={15_340}
@@ -283,10 +316,10 @@ describe('WidgetApp', () => {
     const { rerender } = render(
       <WidgetApp
         snapshot={snapshot({
-          status: 'listening', sessionId: 'listening', startedAt: 0, level: 0.4,
+          status: 'listening', sessionId: 'listening', startedAt: 0, speaking: true,
           cancellable: true,
         })}
-        platform="win32" now={1_000}
+        platform="linux" now={1_000}
         onStop={onStop}
         onCancel={onCancel}
       />,
@@ -320,16 +353,16 @@ describe('WidgetApp', () => {
     const onCancel = vi.fn()
     const { rerender } = render(
       <WidgetApp
-        snapshot={snapshot({ status: 'requesting-permission', sessionId: 'permission', cancellable: false })}
-        platform="win32" now={0}
+        snapshot={snapshot({ status: 'requesting-permission', sessionId: 'permission', permissionPending: true, cancellable: false })}
+        platform="linux" now={0}
         onCancel={onCancel}
       />,
     )
     expect(screen.queryByRole('button')).not.toBeInTheDocument()
     rerender(
       <WidgetApp
-        snapshot={snapshot({ status: 'requesting-permission', sessionId: 'permission', cancellable: true })}
-        platform="win32" now={0}
+        snapshot={snapshot({ status: 'requesting-permission', sessionId: 'permission', permissionPending: true, cancellable: true })}
+        platform="linux" now={0}
         onCancel={onCancel}
       />,
     )
@@ -343,12 +376,33 @@ describe('WidgetApp', () => {
           status: 'processing', sessionId: 'processing', startedAt: 0,
           stage: 'loading-model', progress: 0.2, cancellable: true,
         })}
-        platform="win32" now={0}
+        platform="linux" now={0}
         onCancel={onCancel}
       />,
     )
     expect(screen.getByRole('button', { name: 'Cancel dictation' })).toBeVisible()
     expect(screen.queryByRole('button', { name: 'Stop dictation' })).not.toBeInTheDocument()
+
+    // While main holds Escape, Escape cancels and the pill shows no cancel button.
+    // When it could not take the key (another app holds it), the × stays, so a
+    // stuck model load can always be cancelled from the pill.
+    for (const platform of ['win32', 'darwin'] as const) {
+      for (const escapeClaimed of [true, undefined] as const) {
+        rerender(
+          <WidgetApp
+            snapshot={snapshot({
+              status: 'processing', sessionId: 'processing', startedAt: 0,
+              stage: 'loading-model', progress: 0.2, cancellable: true, escapeClaimed,
+            })}
+            platform={platform} now={0}
+            onCancel={onCancel}
+          />,
+        )
+        const cancel = screen.queryByRole('button', { name: 'Cancel dictation' })
+        if (escapeClaimed) expect(cancel).not.toBeInTheDocument()
+        else expect(cancel).toBeVisible()
+      }
+    }
   })
 
   it('formats elapsed time deterministically and caps it to a two-digit minute display', () => {

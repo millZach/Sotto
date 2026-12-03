@@ -9,6 +9,7 @@ import { eventsOfWrite, writeThreads } from '../../../src/main/agents/threadStor
 import { WorkspaceHost } from '../../../src/main/agents/workspace'
 import { DeferredStoreWriter } from '../../fixtures/deferredStoreWriter'
 import { added, aliased, answer, appended, cleanUp, cleanup, DOCS, EventProvider, fixture, message, isSettled, pumped, record, releaseUntilPosted, replaced, reset, runEquivalence, settle, shown, storedMessages, visual, WORKSHOP } from '../../fixtures/storeWriterEquivalence'
+import { heldProvidersOf } from '../../../src/shared/heldProviders'
 
 // The seam every thread-store write goes through (#1457, step 1 of docs/plans/store-worker.md). These tests run the
 // workspace over a writer that holds each confirmation until the test releases it, the way the store worker does.
@@ -178,6 +179,27 @@ describe('a read that needs the store waits for what was posted for its thread',
     expect(await isSettled(read)).toBe(false)
     const result = await pumped(f, read)
     expect(result?.messages.map(item => item.message.id)).toEqual(['ask', 'reply'])
+  })
+
+  it('gives Watcher the thread’s stored history, as unavailable, when its provider cannot read the thread back', async () => {
+    const f = await fixture({ deferred: false, watcher: true })
+    f.adapter.publish(added('ask', 'Paint the frames', 'user'))
+    f.adapter.publish(added('reply', 'Painted'))
+    await f.host.flush()
+    // A Codex thread whose app-server ended mid-read failed every read before its stored history was reached.
+    Object.assign(f.adapter, { refreshThread: () => Promise.reject(new Error('Codex disconnected before acknowledgement.')) })
+    const read = await f.host.watcherRead(WORKSHOP)
+    expect(read?.availability).toBe('unavailable')
+    expect(read?.messages.map(item => item.message.id)).toEqual(['ask', 'reply'])
+
+    // Opening the thread failed the same way, so its provider says its history could not be read; Sotto's record still is.
+    f.adapter.state.threads.find(thread => thread.id === WORKSHOP)!.historyStatus = 'error'
+    Object.assign(f.adapter, { refreshThread: async () => f.adapter.snapshot() })
+    await f.host.refreshThread(WORKSHOP)
+    Object.assign(f.adapter, { refreshThread: () => Promise.reject(new Error('Codex disconnected before acknowledgement.')) })
+    const again = await f.host.watcherRead(WORKSHOP)
+    expect(again?.availability).toBe('unavailable')
+    expect(again?.messages.map(item => item.message.id)).toEqual(['ask', 'reply'])
   })
 
   it('commits an answer after the words it answered, even when they wait behind a batch in flight', async () => {
@@ -508,7 +530,13 @@ describe('order, failure and durability through the seam', () => {
     cleanup.push(async () => { await rm(directory, { recursive: true, force: true }) })
     const adapter = new EventProvider()
     let writer: DeferredStoreWriter | undefined
-    const host = new WorkspaceHost(adapter, directory, () => history, undefined, false, false, true, store => { writer = new DeferredStoreWriter(store); writer.holding = false; return writer })
+    const host = new WorkspaceHost(adapter, directory, {
+      historyEnabled: () => history,
+      watcherEnabled: false,
+      heldProviders: heldProvidersOf({ muse: false }),
+      streamingPublishCostEnabled: true,
+      storeWriter: store => { writer = new DeferredStoreWriter(store); writer.holding = false; return writer },
+    })
     cleanup.push(async () => { host.disconnect(); writer!.holding = false; writer!.release(); await host.close().catch(() => undefined) })
     await host.initialize(); await host.connect(); host.observeThreads([WORKSHOP])
     writer!.holding = true

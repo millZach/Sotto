@@ -10,7 +10,7 @@ import { promisify } from 'node:util'
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import type { AgentActivity, ObservedAgent } from '../../src/shared/agentActivity'
 import { DEFAULT_SETTINGS } from '../../src/shared/settings'
-import { closeSotto, launchSotto, openThreads, type LaunchedSotto } from './support/sottoLaunch'
+import { closeSotto, launchSotto, openThreads, type LaunchedSotto, toggleTools } from './support/sottoLaunch'
 import { terminalOutput, threadTerminal, waitForShellPrompt } from './support/terminal'
 import { evidenceDirectory } from '../fixtures/evidence'
 
@@ -51,7 +51,7 @@ async function nativeViews(launched: LaunchedSotto): Promise<{ url: string; boun
 
 async function settle(page: Page): Promise<void> {
   await page.evaluate(async () => {
-    await Promise.all(document.getAnimations().filter(animation => animation.effect?.getComputedTiming().iterations !== Infinity).map(animation => animation.finished.catch(() => undefined)))
+    await Promise.all(document.getAnimations().filter(animation => animation.timeline instanceof DocumentTimeline && animation.effect?.getComputedTiming().iterations !== Infinity).map(animation => animation.finished.catch(() => undefined)))
   })
 }
 
@@ -129,7 +129,7 @@ async function chromeContrast(panel: Locator): Promise<{ lowest: number; name: s
     const texts = [
       '.tools-rail__tab', '.tools-chrome__title', '.tools-chrome__detail', '.tools-chrome .terminal-tabs__tab', '.tools-chrome__button:not(:disabled)',
       '.tools-panel__copy', '.tools-panel__branch', '.tools-panel__label', '.tools-panel__foot', '.tools-panel__pinned-owner .tools-panel__thread-title', '.tools-panel__tag',
-      '.changes-scope__select', '.changes-counts__add', '.changes-counts__remove', '.changes-bar__fact', '.changes-base__head', '.changes-base__value', '.changes-file__base', '.changes-file__folder',
+      '.changes-scope__select', '.changes-counts__add', '.changes-counts__remove', '.changes-whitespace', '.changes-lead__fact', '.changes-base__against', '.changes-base__value', '.changes-bar__word:not(:disabled)', '.changes-jump__place', '.changes-file__base', '.changes-file__folder',
     ].join(', ')
     const ratios = [...element.querySelectorAll(texts)].map(node => {
       const layers: string[] = []
@@ -229,8 +229,9 @@ test('The Tools rail keeps every surface usable at three window sizes and three 
     await openThreads(page)
     await page.evaluate(() => document.fonts.ready)
     await page.getByRole('button', { name: 'Workshop', exact: true }).first().click()
-    const toggle = page.getByRole('button', { name: 'Tools', exact: true })
-    await toggle.click()
+    // Tools is a symbol in the pane's header (ADR-0182), where the panel hands focus back.
+    const toggle = page.locator('.thread-pane[data-focused] .tools-toggle')
+    await toggleTools(page)
     const panel = page.getByRole('complementary', { name: 'Tools', exact: true })
     const sheet = panel.locator('.tools-panel__sheet')
     const rail = panel.getByRole('tablist', { name: 'Tools', exact: true })
@@ -281,7 +282,9 @@ test('The Tools rail keeps every surface usable at three window sizes and three 
     await expect(panel.getByRole('group', { name: 'src/app.ts' })).toContainText('return `Hello, ${name}!`')
     await expect(tab('Changes')).toHaveAttribute('aria-description', '3 changed files')
     // The file tree stays open through the matrix, so its place beside or above the files is measured too.
-    await panel.getByRole('button', { name: 'Show file tree', exact: true }).click()
+    await panel.getByRole('button', { name: 'View options', exact: true }).click()
+    await panel.getByRole('menuitemcheckbox', { name: 'File tree', exact: true }).click()
+    await page.keyboard.press('Escape')
     await select('Terminal')
     await panel.getByRole('button', { name: 'Start terminal' }).click()
     await expect(panel.locator('.xterm-screen')).toBeVisible()
@@ -348,7 +351,10 @@ test('The Tools rail keeps every surface usable at three window sizes and three 
             expect(layout.detailStubs, `${key} a fact in the line of chrome cut to a stub`).toEqual([])
             expect(await panel.evaluate(element => [...element.querySelectorAll('.tools-chrome button:not([role="tab"]), .files-preview__head button, .changes-bar button, .changes-file__head button.files-icon')]
               .filter(control => control.scrollWidth > control.clientWidth + 1).map(control => control.getAttribute('aria-label') ?? control.textContent)), `${key} line and head controls clipped`).toEqual([])
-            if (tool === 'Files' || tool === 'Changes') expect(layout.stacked, `${key} list and detail`).toBe(layout.main < 640)
+            // Changes' tree stands beside the lines only where they keep about 560px; below that it opens over them from All files, so it is beside them or shut.
+            if (tool === 'Files') expect(layout.stacked, `${key} list and detail`).toBe(layout.main < 640)
+            if (tool === 'Changes' && layout.main >= 820) expect(layout.stacked, `${key} list and detail`).toBe(false)
+            if (tool === 'Changes' && layout.main < 820) await expect(panel.locator('.changes-tree'), `${key} tree shut`).toBeHidden()
             const native = tool === 'Browser'
             const nativeBounds = native ? await browserBounds(launched, url) : null
             if (!native) await expect.poll(async () => (await nativeViews(launched)).length).toBe(0)
@@ -371,11 +377,15 @@ test('The Tools rail keeps every surface usable at three window sizes and three 
     await select('Changes')
     await changesScope('working')
     const app = panel.getByRole('group', { name: 'src/app.ts' })
-    await panel.getByRole('button', { name: 'Split diff view', exact: true }).click()
+    await panel.getByRole('button', { name: 'View options', exact: true }).click()
+    await panel.getByRole('menuitemradio', { name: 'Split diff view', exact: true }).click()
+    await page.keyboard.press('Escape')
     await expect(app.locator('.changes-diff__rows')).toHaveAttribute('data-layout', 'split')
     await expect(app.locator('.changes-split__cell[data-kind="add"]')).toContainText(['return `Hello, ${name}!`', '', 'export const version = 2'])
     await screenshot(launched, 'changes-split-1280-dark', false)
-    await panel.getByRole('button', { name: 'Stacked diff view', exact: true }).click()
+    await panel.getByRole('button', { name: 'View options', exact: true }).click()
+    await panel.getByRole('menuitemradio', { name: 'Stacked diff view', exact: true }).click()
+    await page.keyboard.press('Escape')
     // The shortcut: mod+d closes Tools while it shows Changes and opens it on Changes again (the fixture's hotkey is not mod+d).
     await tab('Changes').focus()
     await page.keyboard.press('Control+d')
@@ -415,7 +425,7 @@ test('The Tools rail keeps every surface usable at three window sizes and three 
     await page.keyboard.press('Escape')
     await expect(panel).toBeHidden()
     await expect(toggle).toBeFocused()
-    await toggle.click()
+    await toggleTools(page)
     await setWidth('normal')
     await select('Browser')
     await resize(launched, 820, 560)
@@ -431,21 +441,21 @@ test('The Tools rail keeps every surface usable at three window sizes and three 
     await expect(page.locator('.threads-view > .thread-nav')).toBeVisible()
     await expect(page.locator('.thread-workspace__tools')).toBeHidden()
     await expect(toggle).toBeFocused()
-    await toggle.click()
+    await toggleTools(page)
     await expect(page.locator('.threads-view > .thread-nav')).toBeHidden()
     await browserBounds(launched, url)
     await resize(launched, 1280, 800)
     await panel.getByRole('button', { name: 'Close tools panel', exact: true }).click()
     await expect(panel).toBeHidden()
     await expect.poll(async () => (await nativeViews(launched)).length).toBe(0)
-    await toggle.click()
+    await toggleTools(page)
     await browserBounds(launched, url)
 
     // Reduced motion: the panel arrives without animating and nothing on any surface keeps moving.
     await page.evaluate(async () => window.sotto!.updateSettings({ reducedMotion: 'on' }))
     await expect(page.locator('html')).toHaveAttribute('data-reduced-motion', 'on')
     await panel.getByRole('button', { name: 'Close tools panel', exact: true }).click()
-    await toggle.click()
+    await toggleTools(page)
     expect(await sheet.evaluate(element => getComputedStyle(element).animationName)).toBe('none')
     for (const tool of TOOLS) {
       await select(tool)
@@ -559,8 +569,9 @@ test('Changes reads every scope, turns from checkpoints, at three window sizes, 
       }
       await openThreads(page)
       await page.evaluate(() => document.fonts.ready)
-      await page.getByRole('button', { name: 'Scopes review', exact: true }).first().click()
-      await page.getByRole('button', { name: 'Tools', exact: true }).click()
+      // The thread takes its name from its first prompt.
+      await page.getByRole('button', { name: /^(?:Scopes review|Note where the trail starts\.)/u }).first().click()
+      await toggleTools(page)
       const panel = page.getByRole('complementary', { name: 'Tools', exact: true })
       await panel.getByRole('tab', { name: 'Changes', exact: true }).click()
       const scope = panel.getByRole('combobox', { name: 'Diff scope' })

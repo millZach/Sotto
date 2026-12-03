@@ -9,30 +9,107 @@ import { WATCHER_KEPT_LISTS, WATCHER_KEPT_UNTOUCHED_MS, type WatcherKeptState, t
  * flagged, so a stale note is seen rather than trusted. Every sentence here is Sotto's; nothing a thread said reaches it.
  */
 
-/** One open pull request of a watched thread, with what the merge queue reads of it; `draft` undefined when Sotto cannot say. */
-export interface WatcherOpenPullRequest { readonly summary: WatcherPullRequestSummary; readonly draft: boolean | undefined; readonly checksPassedAt?: string }
+/**
+ * One open pull request of a watched thread, with what the merge train reads of it; `draft` undefined when Sotto cannot
+ * say. `head` is the commit Sotto last read it on, `pending` how many of its required and other checks were still to
+ * finish on that head (#2116), and `train` since when it has been in the train and the newest READY TO MERGE its thread sent (#2229).
+ */
+export interface WatcherOpenPullRequest { readonly summary: WatcherPullRequestSummary; readonly draft: boolean | undefined; readonly checksPassedAt?: string
+  readonly url?: string; readonly head?: string; readonly pending?: { readonly required: number; readonly optional: number }
+  readonly previouslyPassed?: boolean
+  readonly train?: { readonly since: string; readonly ready?: { readonly head: string; readonly at: string } } }
+
+/** Subset of a pull request's merge-train state needed to decide whether its running checks hold another GO MERGE. */
+export type WatcherMergeHoldCandidate = Pick<WatcherMergeQueueItem, 'target' | 'title' | 'pullRequest' | 'url' | 'requiredChecks' | 'checksRunning'>
 
 /**
- * The merge queue: every open pull request of a watched thread that is not a draft and whose checks passed, in the order
- * Sotto first saw them pass, oldest first, by number when two passed at once. One not known to be a draft or not is left out.
+ * Where a pull request's checks stand, as the train reads them: passed once every check passed, running while any check
+ * runs, required or not (#2432, Zach's pick on November 11, 2026: the iPhone journeys are optional in the ruleset and ran
+ * for over an hour after "required checks passed"), and unknown when Sotto's read says nothing. The field keeps its name,
+ * `requiredChecks`, for the tools that read it.
  */
-export function watcherMergeQueue(threads: readonly { readonly target: WatcherThreadTarget; readonly title: string; readonly open: readonly WatcherOpenPullRequest[] }[]): WatcherMergeQueueItem[] {
-  return threads.flatMap(thread => thread.open.flatMap(pr => pr.summary.state === 'open' && pr.summary.checks === 'passed' && pr.draft === false && pr.checksPassedAt
-    ? [{ target: thread.target, title: thread.title, pullRequest: pr.summary, checksPassedAt: pr.checksPassedAt }] : []))
-    .sort((a, b) => Date.parse(a.checksPassedAt) - Date.parse(b.checksPassedAt) || (a.pullRequest.number ?? 0) - (b.pullRequest.number ?? 0))
+export function mergeTrainChecksOf(pr: Pick<WatcherOpenPullRequest, 'summary' | 'pending'>): WatcherMergeQueueItem['requiredChecks'] {
+  const checks = pr.summary.checks
+  if (checks === 'passed' || checks === 'failed') return checks
+  if (checks === 'pending') return pr.pending !== undefined && pr.pending.required + pr.pending.optional === 0 ? 'passed' : 'running'
+  return 'unknown'
 }
 
-const numbered = (url: string) => { const number = pullRequestAddress(url)?.number; return number ? `#${number}` : 'its link' }
-const listed = (items: readonly string[]) => items.length < 3 ? items.join(' and ') : `${items.slice(0, -1).join(', ')} and ${items.at(-1)}`
+/**
+ * The merge queue, which is Watcher's merge train (#2229): every open pull request of a watched thread that is not a draft
+ * and whose thread sent READY TO MERGE (`ready_to_merge`), in the order it joined, oldest first, by number when two joined
+ * at once. Green-CI pull requests without READY TO MERGE stay out of the train in `watching[].pullRequests`. It stays in
+ * the train while its checks run again after a push, so the train says whose checks are running, which a merge now would
+ * land in the middle of. One not known to be a draft or not is left out, and so is one whose summary is stale (#2102)
+ * until Sotto reads it again.
+ */
+export function watcherMergeQueue(threads: readonly { readonly target: WatcherThreadTarget; readonly title: string; readonly open: readonly WatcherOpenPullRequest[] }[]): WatcherMergeQueueItem[] {
+  return threads.flatMap(thread => thread.open.flatMap(pr => {
+    const ready = pr.train?.ready
+    const since = ready ? (pr.train?.since ?? ready.at) : undefined
+    if (pr.summary.state !== 'open' || pr.summary.stale === true || pr.draft !== false || ready === undefined || since === undefined) return []
+    const url = pr.url ?? pr.summary.url
+    return [{ target: thread.target, title: thread.title, pullRequest: pr.summary, ...url !== undefined ? { url } : {}, inTrainSince: since, requiredChecks: mergeTrainChecksOf(pr),
+      ...pr.checksPassedAt && pr.summary.checks === 'passed' ? { checksPassedAt: pr.checksPassedAt } : {},
+      ...pr.head ? { head: pr.head } : {}, ...pr.pending ? { checksRunning: pr.pending } : {},
+      readyToMerge: { head: ready.head, at: ready.at, ...pr.head ? { onHead: pr.head === ready.head } : {} } }]
+  })).sort((a, b) => Date.parse(a.inTrainSince) - Date.parse(b.inTrainSince) || (a.pullRequest.number ?? 0) - (b.pullRequest.number ?? 0))
+}
 
 /**
- * What a watched thread whose work is otherwise done waits on before Settle finished threads settles it: its open pull
- * requests merging or closing, or else Watcher hearing its news and resting. Watcher is in a turn whenever it reads this.
+ * How many commits back along the base branch's first parents the merge train reads for finished checks (#2431). Pushes to
+ * main queue behind each other in one concurrency group, and GitHub replaces a waiting run when a newer one comes, so a
+ * burst of merges leaves its newest commits with no check runs at all. Ten is the most one query can nest under GitHub's
+ * depth limit of 25, and covers the November 10, 2026 burst, which left five in a row with none.
  */
-export function watcherSettlesWhen(hold: { readonly pullRequests: readonly string[]; readonly unheard: boolean }): string {
-  if (hold.pullRequests.length === 1) return `Its pull request ${numbered(hold.pullRequests[0]!)} merges or closes.`
-  if (hold.pullRequests.length) return `Its pull requests ${listed(hold.pullRequests.slice(0, 10).map(numbered))} merge or close.`
-  return hold.unheard ? 'Watcher is told its news and rests.' : 'Watcher’s turn ends and it rests.'
+export const BASE_BRANCH_COMMITS_READ = 10
+/**
+ * The checks of the branch a pull request merges into, as GitHub reports them when a GO MERGE asks: those of `head`, its
+ * newest commit, or, when that has no finished checks yet, those of the newest commit along its first parents that has,
+ * with the newest as `newest` (#2431). Unknown when none of the commits read has finished checks.
+ */
+export interface BaseBranchChecks { readonly branch: string; readonly head: string; readonly state: 'passed' | 'failed' | 'pending' | 'unknown'; readonly newest?: string }
+
+/**
+ * Open non-draft pull requests outside `mergeQueue` whose checks previously passed and are now re-running, so a concurrent
+ * GO MERGE waits rather than landing in the middle of their checks.
+ */
+export function watcherMergeHoldRunning(threads: readonly { readonly target: WatcherThreadTarget; readonly title: string; readonly open: readonly WatcherOpenPullRequest[] }[]): WatcherMergeHoldCandidate[] {
+  return threads.flatMap(thread => thread.open.flatMap(pr => {
+    if (pr.train?.ready !== undefined || !pr.previouslyPassed) return []
+    if (pr.summary.state !== 'open' || pr.summary.stale === true || pr.draft !== false) return []
+    const requiredChecks = mergeTrainChecksOf(pr)
+    const pendingCount = (pr.pending?.required ?? 0) + (pr.pending?.optional ?? 0)
+    if (requiredChecks !== 'running' && pendingCount === 0) return []
+    const url = pr.url ?? pr.summary.url
+    return [{ target: thread.target, title: thread.title, pullRequest: pr.summary, ...url !== undefined ? { url } : {}, requiredChecks,
+      ...pr.pending ? { checksRunning: pr.pending } : {} }]
+  }))
+}
+
+/**
+ * What holds a GO MERGE for `url` (#2229): the other pull requests of the same repository in the train whose checks,
+ * required or not (#2432), are running, non-READY pull requests whose checks passed earlier and are re-running, and the
+ * base branch when its newest finished checks failed (AGENTS.md: a red run on main is fixed before anything else merges;
+ * #2431). Nothing holds it when both are clear; a base branch GitHub could not be asked about holds nothing, and the GO MERGE says so.
+ */
+export function mergeTurnHolds(queue: readonly WatcherMergeQueueItem[], url: string, base: BaseBranchChecks | undefined, extraRunning: readonly WatcherMergeHoldCandidate[] = []): { readonly running: readonly WatcherMergeHoldCandidate[]; readonly baseFailed?: BaseBranchChecks } {
+  const going = pullRequestAddress(url), goingKey = pullRequestKey(url)
+  const sameRepository = (item: WatcherMergeHoldCandidate) => {
+    const address = item.url !== undefined ? pullRequestAddress(item.url) : null
+    return going !== null && address !== null && address.owner.toLowerCase() === going.owner.toLowerCase() && address.name.toLowerCase() === going.name.toLowerCase()
+  }
+  const seen = new Set<string>()
+  const running: WatcherMergeHoldCandidate[] = []
+  // A check that failed early leaves the rest running: checks still running, required or not (#2432), hold the turn whatever else failed.
+  for (const item of [...queue, ...extraRunning]) {
+    if ((item.requiredChecks !== 'running' && (item.checksRunning?.required ?? 0) + (item.checksRunning?.optional ?? 0) === 0) || !sameRepository(item)) continue
+    const itemKey = pullRequestKey(item.url!)
+    if (!itemKey || itemKey === goingKey || seen.has(itemKey)) continue
+    seen.add(itemKey)
+    running.push(item)
+  }
+  return { running, ...base?.state === 'failed' ? { baseFailed: base } : {} }
 }
 
 /** A thread a kept note may name: who it is, what it is called, and whether it is settled or watched. */
@@ -47,7 +124,7 @@ export interface WatcherKnownPullRequest { readonly url: string; readonly number
 const TITLE_MIN = 8
 const STAND_IN_TITLES: ReadonlySet<string> = new Set(['new thread'])
 const ID_MIN = 8
-const TITLE_SHOWN_MAX = 80
+const TITLE_SHOWN_MAX = 48
 const fold = (text: string) => text.toLowerCase().replace(/\s+/gu, ' ').trim()
 const WORD = /[\p{L}\p{N}]/u
 /** Whether `phrase` stands in `text` as words of its own, not inside a longer word. */
@@ -86,11 +163,12 @@ export function watcherStaleNotes(kept: Pick<WatcherKeptState, 'decisions' | 'ru
   for (const list of WATCHER_KEPT_LISTS) for (const line of kept[list]) {
     if (line.closedAt !== undefined) continue
     const note = line.text, text = fold(note), reasons: string[] = []
+    const addReason = (reason: string) => { if (!reasons.includes(reason)) reasons.push(reason) }
     for (const thread of over) {
       const title = fold(thread.title)
       const byTitle = (title.length >= TITLE_MIN || title.includes(' ')) && !STAND_IN_TITLES.has(title) && !live.has(title) && names(text, title)
       const byId = thread.target.threadId.length >= ID_MIN && text.includes(thread.target.threadId.toLowerCase())
-      if (byTitle || byId) reasons.push(`Names the thread “${shown(thread.title)}”, which ${thread.settled ? 'is settled' : 'Watcher does not watch'}.`)
+      if (byTitle || byId) addReason(`${thread.settled ? 'settled-thread' : 'unwatched-thread'}: ${shown(thread.title)}`)
     }
     // A link or an `owner/repo#N` names one pull request in its own repository; a number one of them already named, or said
     // once, is not read again. The issues list numbers issues the same way, so there a bare number counts only as "PR 12".
@@ -102,18 +180,18 @@ export function watcherStaleNotes(kept: Pick<WatcherKeptState, 'decisions' | 'ru
       if (number !== undefined) numbers.add(number)
       if (!pr || linked.has(prKey)) continue
       linked.add(prKey)
-      if (pr.state !== 'open') reasons.push(`Names pull request #${pr.number}, which is ${pr.state}.`)
+      if (pr.state !== 'open') addReason(`pr-${pr.state}: #${pr.number}`)
     }
     for (const match of note.replace(URLS, ' ').replace(QUALIFIED, ' ').matchAll(list === 'issues' ? WORDED_NUMBERS : NUMBERS)) {
       const number = Number(match[1]), known = byNumber.get(number) ?? []
       if (numbers.has(number) || !known.length || known.some(pr => pr.state === 'open')) continue
       numbers.add(number)
-      reasons.push(`Names pull request #${number}, which is ${known.every(pr => pr.state === 'merged') ? 'merged' : known.every(pr => pr.state === 'closed') ? 'closed' : 'merged or closed'}.`)
+      addReason(`pr-${known.every(pr => pr.state === 'merged') ? 'merged' : known.every(pr => pr.state === 'closed') ? 'closed' : 'ended'}: #${number}`)
     }
     const untouched = now - Date.parse(line.touchedAt)
     if (untouched >= WATCHER_KEPT_UNTOUCHED_MS) {
       reasons.splice(5)
-      reasons.push(`Not added or edited for ${Math.floor(untouched / DAY_MS)} days. If it is done, close it; if it still stands, edit it, with the same words if they still fit; if it is wrong, drop it.`)
+      addReason(`untouched: ${Math.floor(untouched / DAY_MS)}d`)
     }
     if (reasons.length) notes.push({ list, id: line.id, reasons: reasons.slice(0, 6) })
   }

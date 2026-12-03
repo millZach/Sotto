@@ -9,7 +9,7 @@ import { withSotto } from '../fixtures/designCaptureProfile'
 import { evidenceDirectory } from '../fixtures/evidence'
 import { onReleaseTrack, OWL_E2E_VERSION } from './support/releaseTrack'
 import { captureWindow } from './support/sottoCapture'
-import { openPage, openThreads, type LaunchedSotto } from './support/sottoLaunch'
+import { openPage, openThreads, setupNote, type LaunchedSotto } from './support/sottoLaunch'
 import { holdOwlSky } from './support/sottoOwl'
 import { resizeContentWindow } from './support/sottoWindow'
 
@@ -63,10 +63,12 @@ async function textContrast(element: Locator): Promise<number> {
 
 /** Where every control in the top row and the search field sit, by accessible name. */
 async function rowGeometry(page: Page, row: Locator): Promise<Geometry[]> {
+  // Below a 1000 pixel window the sidebar stands as the rail, which has no search field (ADR-0110, November 5, 2026).
+  const search = page.getByRole('searchbox', { name: 'Search threads' })
   const controls = [
     ...await row.getByRole('radio').all(),
     ...await row.getByRole('button').all(),
-    page.getByRole('searchbox', { name: 'Search threads' }),
+    ...await search.isVisible() ? [search] : [],
   ]
   return Promise.all(controls.map(async control => {
     const box = (await control.boundingBox())!
@@ -145,7 +147,12 @@ test.describe('Sotto Owl branding on the built app', () => {
         for (const [width, height] of SIZES) {
           await resizeContentWindow(launched, width, height)
           await settle(page)
-          result[`threads-${width}x${height}`] = await checkBrand(row, track)
+          // Below a 1000 pixel window the sidebar stands as the rail (ADR-0110, November 5, 2026), which carries the mark
+          // alone above Expand sidebar on either track, as a collapsed sidebar always has; the top row is the panel's.
+          if (await sidebar.locator('.thread-nav__rail').isVisible()) {
+            await expect(sidebar.locator('.thread-nav__rail > .thread-nav__glyph')).toBeVisible()
+            result[`threads-${width}x${height}`] = { brand: 'rail mark' }
+          } else result[`threads-${width}x${height}`] = await checkBrand(row, track)
           // The toolbar and search beside the brand sit exactly where the stable build puts them.
           const key = `${appearance}-${width}x${height}`, where = await rowGeometry(page, row)
           if (track === 'stable') geometry.set(key, where)
@@ -156,6 +163,8 @@ test.describe('Sotto Owl branding on the built app', () => {
           if (width === 1280) await row.screenshot({ path: resolve(evidenceRoot, `header-${track}-${appearance}.png`), animations: 'disabled' })
         }
 
+        // Help's sidebar stands as the rail below a 1000 pixel window too, so its top row is read at a wide one.
+        await resizeContentWindow(launched, 1280, 800)
         await openPage(page, 'Help')
         await expect(page.getByRole('heading', { level: 1, name: 'Help' })).toBeVisible()
         await expect(page.locator('.thread-nav__top').getByRole('img', { name: 'Sotto Owl' })).toHaveCount(track === 'owl' ? 1 : 0)
@@ -202,22 +211,19 @@ test.describe('Sotto Owl branding on the built app', () => {
     }))
   })
 
-  test('owl build in the strip over first-run setup', async () => {
+  test('owl build in the sidebar under first-run setup', async () => {
     await onReleaseTrack('owl', () => withSotto({ onboardingComplete: false, appearance: 'dark' }, async (launched) => {
       const { page } = launched
-      await expect(page.getByRole('button', { name: 'Get started', exact: true })).toBeVisible()
+      // A new profile opens straight on the Threads page with setup's first note over it (ADR-0200), so the brand is
+      // the sidebar's top row, as on any other visit to Threads.
+      await expect(setupNote(page)).toBeVisible()
       await resizeContentWindow(launched, 1280, 800)
       await settle(page)
-      const strip = page.getByRole('banner')
-      const tile = strip.getByRole('img', { name: 'Sotto Owl', exact: true })
-      await expect(tile).toBeVisible()
-      await expect(strip.getByLabel('Sotto application')).toHaveCount(0)
-      const box = (await tile.locator('svg').boundingBox())!, stripBox = (await strip.boundingBox())!
-      expect([Math.round(box.width), Math.round(box.height)]).toEqual([24, 24])
-      expect(Math.abs(box.y + box.height / 2 - (stripBox.y + stripBox.height / 2))).toBeLessThanOrEqual(1)
+      const row = page.getByRole('complementary', { name: 'Thread sidebar' }).locator('.thread-nav__top')
+      const brand = await checkBrand(row, 'owl')
       await expect.poll(() => windowTitles(launched)).toEqual({ window: 'Sotto Owl', document: 'Sotto Owl' })
       await captureWindow(launched.app, resolve(evidenceRoot, 'first-run-owl-dark-1280x800.png'))
-      recorded.set('owl-first-run-strip', { brand: 'tile', size: [Math.round(box.width), Math.round(box.height)] })
+      recorded.set('owl-first-run-sidebar', brand)
     }))
   })
 

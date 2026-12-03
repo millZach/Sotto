@@ -3,12 +3,37 @@ import { randomUUID } from 'node:crypto'
 import { appendFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { ClaudeStreamJsonHost, type ClaudeStreamJsonHostOptions } from '../../src/main/agents/claude'
+import { ClaudeStreamJsonHost, type ClaudeStreamJsonHostOptions } from '../../src/main/agents/providers/claude/claude'
 import type { AdapterContractSkips, AdapterFixture, AdapterSessionOptions, RecordedRpc } from './adapterFixture'
 
 export const claudeFixtureSkips: AdapterContractSkips = {}
 
+/**
+ * `count` saved Claude threads under `root`, as an earlier run left them: their aliases, the project they belong to, and a
+ * transcript each, of what `transcript` gives for its session and its place. Answers the folder the transcripts are in and
+ * each thread's session ID by its thread ID, in the order made.
+ */
+export async function savedClaudeThreads(root: string, count: number, transcript: (session: string, index: number) => string): Promise<{ folder: string; sessions: Map<string, string> }> {
+  const folder = join(root, 'home', 'projects', root.replace(/[^a-zA-Z0-9]/gu, '-'))
+  await mkdir(folder, { recursive: true })
+  const aliases: Record<string, unknown> = {}, sessions = new Map<string, string>()
+  for (let index = 0; index < count; index++) {
+    const id = randomUUID(), session = randomUUID()
+    sessions.set(id, session)
+    aliases[id] = { sessionId: session, projectId: 'project', cwd: root, title: `Saved ${index}`, modelId: 'fixture-model', createdAt: new Date(Date.UTC(2026, 9, 1)).toISOString(), origins: [], answeredRequestIds: [] }
+    await writeFile(join(folder, `${session}.jsonl`), transcript(session, index))
+  }
+  await writeFile(join(root, 'claude-threads.json'), JSON.stringify(aliases))
+  await writeFile(join(root, 'claude-projects.json'), JSON.stringify([{ id: 'project', title: 'Project', path: root }]))
+  return { folder, sessions }
+}
+
 export { storedClaudeOrigins } from './claudeOrigins'
+
+/** Where the fake CLI saves a provider session's transcript, for a thread working in the fixture's own folder. */
+export function claudeTranscriptPath(root: string, session: string): string {
+  return join(root, 'home', 'projects', root.replace(/[^a-zA-Z0-9]/gu, '-'), `${session}.jsonl`)
+}
 
 /** What the fake client's one-shot mode recorded for each of Sotto's side calls (ADR-0026). */
 async function oneShots(root: string): Promise<Record<string, unknown>[]> {
@@ -17,7 +42,7 @@ async function oneShots(root: string): Promise<Record<string, unknown>[]> {
 
 // The acknowledgement deadline also covers the fake CLI's process start, which a loaded two-core runner
 // stretches past a second. Tests that need a lost acknowledgement script one instead of shortening this.
-export async function claudeFixture(root?: string, requestTimeoutMs = 2000, environment?: NodeJS.ProcessEnv, session: AdapterSessionOptions & Pick<ClaudeStreamJsonHostOptions, 'logEvent' | 'pollIntervalMs' | 'ultracodeEffort'> = {}): Promise<AdapterFixture & { adapter: ClaudeStreamJsonHost; liveSettings: NonNullable<AdapterFixture['liveSettings']>; action(id: string, value: Record<string, unknown>): Promise<void>; realId(id: string): Promise<string> }> {
+export async function claudeFixture(root?: string, requestTimeoutMs = 2000, environment?: NodeJS.ProcessEnv, session: AdapterSessionOptions & Pick<ClaudeStreamJsonHostOptions, 'logEvent' | 'pollIntervalMs' | 'ultracodeEffort' | 'markdownLinks' | 'args' | 'limitStops'> = {}): Promise<AdapterFixture & { adapter: ClaudeStreamJsonHost; liveSettings: NonNullable<AdapterFixture['liveSettings']>; action(id: string, value: Record<string, unknown>): Promise<void>; realId(id: string): Promise<string> }> {
   root ??= await mkdtemp(join(tmpdir(), 'sotto-claude-'))
   const adapter = new ClaudeStreamJsonHost({ userDataPath: root, executable: process.execPath, args: [resolve('tests/fixtures/fakeClaudeThread.mjs'), root], claudeHome: join(root, 'home'), requestTimeoutMs, pollIntervalMs: 15, ...(environment ? { environment } : {}), ...session })
   const realId = async (id: string): Promise<string> => JSON.parse(await readFile(join(root, 'claude-threads.json'), 'utf8'))[id].sessionId
@@ -77,8 +102,8 @@ export async function claudeFixture(root?: string, requestTimeoutMs = 2000, envi
     },
     driver: {
       typeInProvider: async (id, text) => {
-        const session = await realId(id); const folder = join(root, 'home', 'projects', root.replace(/[^a-zA-Z0-9]/gu, '-'))
-        await mkdir(folder, { recursive: true }); await appendFile(join(folder, `${session}.jsonl`), JSON.stringify({ type: 'user', uuid: randomUUID(), sessionId: session, timestamp: new Date().toISOString(), message: { role: 'user', content: text } }) + '\n')
+        const session = await realId(id), path = claudeTranscriptPath(root, session)
+        await mkdir(dirname(path), { recursive: true }); await appendFile(path, JSON.stringify({ type: 'user', uuid: randomUUID(), sessionId: session, timestamp: new Date().toISOString(), entrypoint: 'cli', origin: { kind: 'human' }, message: { role: 'user', content: text } }) + '\n')
         await adapter.pollSessionLogs()
       },
       completeTurn: (id, text) => action(id, { type: 'complete', text }),

@@ -1,6 +1,7 @@
 import { focusedComposerField } from './promptSelection'
+import { useThreadWords } from './useThreadWords'
 import { Marked } from '../components/marks'
-import React, { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { msg } from '@lingui/core/macro'
 import { Trans, useLingui } from '@lingui/react/macro'
 import { useListedRows } from './unsentThreads'
@@ -11,12 +12,12 @@ import { PageWindowControls } from '../components/WindowControls'
 import { useOptionalApp } from '../state/AppContext'
 import { useWatcherEnabled } from '../state/watcherFeature'
 import { useOwlFeature } from '../state/owlFeature'
-import { visibleWatcherState, withoutRoomWatcher } from './watcherVisibility'
+import { threadsPageState } from './watcherVisibility'
 import { useRoomWatcherThreadId } from '../watcher/watcherRoom'
 import { useAgents, type AgentConnection } from './AgentContext'
-import { creationErrorWords, draftThreads, gateOnCreation, overlayDraftThreads, useDraftThreads } from './draftThreads'
+import { creationErrorWords, draftThreads, gateOnCreation, useDraftThreads } from './draftThreads'
 import { shownWords, type LaterWords } from './interfaceWords'
-import { describeThreads, EMPTY_NEEDS_YOU, organizeWorkspace, type ThreadRow } from './threadFacts'
+import { EMPTY_NEEDS_YOU, organizeWorkspace, threadDescriber, useWordsRevision, type ThreadRow } from './threadFacts'
 import { useContinueEnabled } from './continuations'
 import { NewThreadDialog } from './NewThreadDialog'
 import { beginNewThread, unusedNewThread, type ThreadCreationStart } from './newThread'
@@ -24,16 +25,18 @@ import { claimedThreadChord, threadChordLabel, threadChordPressed } from './thre
 import { ProviderUpgradeNotice, isRecoveredDraft } from './ProviderUpgradeNotice'
 import { EmptyWorkspace, type CarriedDraft } from './EmptyWorkspace'
 import { HostUpdateControl } from './HostUpdates'
-import { THREAD_PROMPT_ID } from './ThreadComposer'
-import { hasDraftContent } from './threadDraftStore'
+import { THREAD_PROMPT_ID, focusInPane, threadPromptId } from './paneDom'
+import { hasDraftContent, type ThreadDraftStore } from './threadDraftStore'
 import { ThreadPane } from './ThreadPane'
-import { ThreadPanes, focusInPane, type PaneLabel } from './ThreadPanes'
+import { samePaneWorld } from './paneWorld'
+import { ThreadPanes, type PaneChrome, type PaneLabel } from './ThreadPanes'
 import { paneGridActions, useClock } from './paneGrid'
 import { ThreadSidebar } from './ThreadSidebar'
 import { SidebarChromeProvider } from './SidebarFrame'
 import { useShared } from './stateSharing'
 import { onNewThreadIntent, takeNewThreadIntent } from './threadIntent'
-import { qualifyLegacyLayout, isSplit, prune, retarget, setFocused, splitLayoutStore, threadPromptId, useSplitLayout, type SplitLayoutStore } from './splitLayout'
+import { qualifyLegacyLayout, isSplit, prune, retarget, setFocused, splitLayoutStore, useSplitLayout, type SplitLayoutStore } from './splitLayout'
+import { useThreadSnoozes, useWakeWhenNeeded } from './threadSnooze'
 
 type Command = AgentConnection['command']
 
@@ -47,6 +50,8 @@ export interface ThreadToolsProps {
   readonly focusedThreadId: string | null
   readonly state: AgentState
   readonly command: Command
+  /** Opens a thread in a split pane beside the focused thread (used by Tools › Agents › Peer coordination). */
+  readonly onOpenBeside?: ((threadId: string) => void) | undefined
 }
 export type ThreadToolsSlot = (props: ThreadToolsProps) => ReactNode
 
@@ -60,16 +65,60 @@ export interface ThreadPaneSlotProps {
 }
 export type ThreadPaneSlot = (props: ThreadPaneSlotProps) => ReactNode
 
+interface ShownPaneProps {
+  readonly row: ThreadRow
+  readonly state: AgentState
+  readonly command: Command
+  readonly store: ThreadDraftStore
+  readonly focused: boolean
+  readonly promptId: string
+  readonly error: string | null
+  readonly now: number | undefined
+  /**
+   * The page's clock. Parts of a pane work out what they say from the time as they draw (babysitting's "since"), and the
+   * page's clock redrew every pane each time it moved; it still does, so those parts are as fresh as before.
+   */
+  readonly clock: number
+  readonly chrome: PaneChrome
+  readonly onOpenBeside: (threadId: string) => void
+  readonly tools: boolean
+  readonly paneTerminal: ThreadsViewProps['paneTerminal']
+  readonly paneWorkingCopy: ThreadPaneSlot | undefined
+  readonly paneNotice: ThreadPaneSlot | undefined
+  readonly paneDrawer: ThreadPaneSlot | undefined
+}
+
+/** A pane is drawn again when its props change, its world as `samePaneWorld` reads it included; nothing else redraws it. */
+function samePaneProps(previous: ShownPaneProps, next: ShownPaneProps): boolean {
+  for (const key of Object.keys(next) as (keyof ShownPaneProps)[]) if (key !== 'state' && !Object.is(previous[key], next[key])) return false
+  return samePaneWorld(previous.state, next.state, next.row.thread.id)
+}
+
+/**
+ * One thread's pane in the workspace, behind a memo boundary (#993): an update that leaves its thread, the threads related
+ * to it and everything else it reads as they were does not draw it again, where every pane was drawn again for every word
+ * any thread streamed. Its slots are called here, inside the boundary, from the row and command they are given.
+ */
+const ShownPane = memo(function ShownPane({ row, state, command, store, focused, promptId, error, now, chrome, onOpenBeside, tools, paneTerminal, paneWorkingCopy, paneNotice, paneDrawer }: ShownPaneProps): ReactNode {
+  const threadId = row.thread.id
+  const slot: ThreadPaneSlotProps = { row, state, command, focused, focusPrompt: () => focusInPane(threadId) }
+  // Every pane carries the same symbols, so nothing in the header comes or goes with focus (ADR-0182).
+  return <ThreadPane row={row} state={state} command={command} store={store} focused={focused}
+    promptId={promptId} error={error} onOpenBeside={() => onOpenBeside(threadId)} now={now}
+    workingCopy={paneWorkingCopy?.(slot)} notice={paneNotice?.(slot)} drawer={paneDrawer?.(slot)}
+    chrome={chrome} tools={tools} terminal={paneTerminal?.(slot) ?? false} />
+}, samePaneProps)
+
 export interface ThreadsViewProps {
   readonly now?: number | undefined
   /** The update control, seated at the end of the sidebar's foot where the app footer used to carry it. */
   readonly updateControl?: ReactNode
   /** One shared tools panel, rendered beside the thread panes. */
   readonly tools?: ThreadToolsSlot | undefined
-  /** Once, in the focused pane's header actions, before the every-pane actions (the tools panel's toggle). */
-  readonly focusedPaneActions?: ReactNode
-  /** In every pane's header actions, focused or not (the pane terminal drawer's own toggle). */
-  readonly paneActions?: ThreadPaneSlot | undefined
+  /** Each pane's header carries the Tools symbol, for the shared panel beside the panes (ADR-0182). */
+  readonly paneTools?: boolean | undefined
+  /** Whether a pane has its own Terminal drawer, and its header the symbol for it, focused or not. */
+  readonly paneTerminal?: ((props: ThreadPaneSlotProps) => boolean) | undefined
   /** The working-copy control in each pane's header, after the project title. */
   readonly paneWorkingCopy?: ThreadPaneSlot | undefined
   /** In each pane, directly above its composer. */
@@ -86,8 +135,9 @@ export interface ThreadsViewProps {
   readonly paneAreaWidth?: number | undefined
   readonly paneAreaHeight?: number | undefined
 }
-export function ThreadsView({ now: fixedNow, updateControl, tools, focusedPaneActions, paneActions, paneWorkingCopy, paneNotice, paneDrawer, onPaneThreadsChange, layoutStore = splitLayoutStore, paneAreaWidth, paneAreaHeight }: ThreadsViewProps): ReactNode {
-  const { t, i18n: { locale } } = useLingui()
+export function ThreadsView({ now: fixedNow, updateControl, tools, paneTools = false, paneTerminal, paneWorkingCopy, paneNotice, paneDrawer, onPaneThreadsChange, layoutStore = splitLayoutStore, paneAreaWidth, paneAreaHeight }: ThreadsViewProps): ReactNode {
+  const { t } = useLingui()
+  const words = useWordsRevision()
   const agents = useAgents()
   const app = useOptionalApp()
   const watcherEnabled = useWatcherEnabled()
@@ -115,21 +165,31 @@ export function ThreadsView({ now: fixedNow, updateControl, tools, focusedPaneAc
   const publishedRef = useRef(published)
   // Watcher's room keeps the current Watcher; this page lists and selects only the other threads.
   const roomWatcher = useRoomWatcherThreadId()
-  const state = useMemo(() => withoutRoomWatcher(visibleWatcherState(overlayDraftThreads(published, drafts), watcherEnabled), watcherEnabled, roomWatcher),
+  const state = useMemo(() => threadsPageState(published, drafts, watcherEnabled, roomWatcher),
     [published, drafts, watcherEnabled, roomWatcher])
   const command = useMemo(() => gateOnCreation(agents.command), [agents.command])
   useEffect(() => { publishedRef.current = published; draftThreads.reconcile(published) }, [published])
   // Derived facts are shared with the ones on screen: an update that did not touch a thread leaves its row,
   // its folder and its pane label at the same reference, so the memoised sidebar and panes below skip it.
-  // Rows and folders carry words in the interface language, so a change of language describes them again.
+  // Rows and folders carry words in the interface language, so a change of language or of its messages describes them
+  // again. Otherwise the describer describes only the threads an update changed and hands back the rest as they were.
   const continued = useContinueEnabled()
-  const rows = useShared(useMemo(() => state === null ? [] : describeThreads(state, now, { continued }), [state, now, continued, locale]))
+  const [describeRows] = useState(threadDescriber)
+  const rows = useShared(useMemo(() => state === null ? [] : describeRows(state, now, { continued }), [state, now, continued, words]))
   const rowsById = useMemo(() => new Map(rows.map(row => [row.thread.id, row] as const)), [rows])
   const labels = useShared(useMemo(() => new Map<string, PaneLabel>(rows.map(row => [row.thread.id, { title: row.thread.title, providerId: row.providerId, provider: row.provider }] as const)), [rows]))
   // Delegated threads have no row of their own: they live in their delegating thread's Tools › Agents (ADR-0081; Owl only).
   const delegation = useOwlFeature('thread-delegation')
+  const swarms = useOwlFeature('worker-swarms')
+  const dynamicThreads = useOwlFeature('dynamic-threads')
+  const modelRouter = useOwlFeature('model-router')
   const sidebarRows = useListedRows(agents.threadDrafts, rows)
-  const organization = useShared(useMemo(() => state === null ? { open: [], settled: [], needsYou: EMPTY_NEEDS_YOU, matching: 0 } : organizeWorkspace(state, sidebarRows, query, state.activeProjectId, delegation, now), [state, sidebarRows, query, delegation, now, locale]))
+  // Snoozed threads (ADR-0175; Owl only) sit on their own shelf until they wake.
+  const snoozes = useThreadSnoozes(state?.host.threads)
+  useWakeWhenNeeded(rows, snoozes)
+  // Search threads also looks through what was said in each thread, on every computer, once typing pauses.
+  const threadWords = useThreadWords(query)
+  const organization = useShared(useMemo(() => state === null ? { open: [], settled: [], needsYou: EMPTY_NEEDS_YOU, matching: 0 } : organizeWorkspace(state, sidebarRows, query, state.activeProjectId, delegation, now, swarms, snoozes, threadWords?.matches), [state, sidebarRows, query, delegation, now, swarms, snoozes, words, threadWords]))
   const originalStored = useSplitLayout(layoutStore)
   const stored = useMemo(() => qualifyLegacyLayout(originalStored, state?.hostId), [originalStored, state?.hostId])
   useEffect(() => { if (stored !== originalStored) layoutStore.set(stored) }, [stored, originalStored, layoutStore])
@@ -174,7 +234,23 @@ export function ThreadsView({ now: fixedNow, updateControl, tools, focusedPaneAc
     return () => { if (current.sent !== '[]') current.notify?.([]) }
   }, [])
 
-  const openThread = useCallback((threadId: string): void => { setPending(null); void command({ type: 'select-thread', threadId }) }, [command])
+  const openThread = useCallback((threadId: string): void => {
+    // Switch the pane optimistically (matching `focusPane`), settling back to published state if main rejects or changes it (#2733).
+    if (threadId === stateRef.current?.activeThreadId) {
+      setPending(null)
+      void command({ type: 'select-thread', threadId })
+      return
+    }
+    setPending({ threadId })
+    void command({ type: 'select-thread', threadId }).then(
+      result => setPending(current => {
+        if (current?.threadId !== threadId) return current
+        if (result === null || result.activeThreadId !== threadId) return null
+        return current.settled === undefined ? { threadId, settled: stateRef.current } : current
+      }),
+      () => setPending(current => current?.threadId === threadId ? null : current),
+    )
+  }, [command])
   // A leftover draft taken into a new thread's composer. The coordinator lets its copy go only once main has saved
   // the composer with it, and only if that copy is still the one carried, images included; until then both are kept.
   const placeCarriedDraft = useCallback((threadId: string, carried: CarriedDraft): void => {
@@ -213,17 +289,18 @@ export function ThreadsView({ now: fixedNow, updateControl, tools, focusedPaneAc
   const createThreadIn = useCallback((project: AgentProject, carried?: CarriedDraft): Promise<void> => {
     if (state === null) return Promise.resolve()
     setNewThreadError(null)
-    const unused = unusedNewThread(state, project)
+    const unused = unusedNewThread(state, project, dynamicThreads && app?.settings?.dynamicThreads?.newThreads === true, store.submissions(),
+      modelRouter && app?.settings?.modelRouter?.newThreads === true)
     if (unused) {
       store.restoreRefusedCreation(unused.id, project.id)
       if (carried) placeCarriedDraft(unused.id, carried)
       openThread(unused.id); focusNewComposer(); return Promise.resolve()
     }
-    return beginNewThread(state, command, project).then(start => {
+    return beginNewThread(state, command, project, undefined, modelRouter).then(start => {
       if ('error' in start) { setNewThreadError(start.error); return }
       handleCreationStart(start, carried)
     })
-  }, [state, command, handleCreationStart, openThread, store, placeCarriedDraft])
+  }, [state, command, handleCreationStart, openThread, store, placeCarriedDraft, dynamicThreads, app?.settings?.dynamicThreads?.newThreads, modelRouter, app?.settings?.modelRouter?.newThreads])
   // A new thread in this project, or the chooser when there is none; with a draft, the thread opens with it.
   const startNewThread = useCallback((projectId?: string, carried?: CarriedDraft): Promise<void> => {
     setNewThreadError(null)
@@ -282,8 +359,14 @@ export function ThreadsView({ now: fixedNow, updateControl, tools, focusedPaneAc
   const focusPane = useCallback((threadId: string): void => {
     if (threadId === focusedId) return
     setPending({ threadId })
-    const settle = (): void => setPending(current => current?.threadId === threadId && current.settled === undefined ? { threadId, settled: stateRef.current } : current)
-    void command({ type: 'select-thread', threadId }).then(settle, settle)
+    void command({ type: 'select-thread', threadId }).then(
+      result => setPending(current => {
+        if (current?.threadId !== threadId) return current
+        if (result === null || result.activeThreadId !== threadId) return null
+        return current.settled === undefined ? { threadId, settled: stateRef.current } : current
+      }),
+      () => setPending(current => current?.threadId === threadId ? null : current),
+    )
   }, [command, focusedId])
   // macOS paints its own window controls, so the page keeps no room for ours at its right edge.
   const mac = app?.platform === 'darwin'
@@ -294,7 +377,7 @@ export function ThreadsView({ now: fixedNow, updateControl, tools, focusedPaneAc
     {agents.error && app ? <Button variant="ghost" onClick={() => app.actions.navigate('settings', 'settings-providers')}><Trans>Open Settings</Trans></Button> : null}
     <PageWindowControls />
   </div>
-  const grid = paneGridActions({ layout, focusedId, paneIds, layoutStore, exists: id => rowsById.has(id), open: openThread, focus: focusPane })
+  const grid = paneGridActions({ layout, focusedId, layoutStore, exists: id => rowsById.has(id), open: openThread, focus: focusPane })
   gridRef.current = grid
 
   const localDraftPresent = focusedId !== null && hasDraftContent(store.draft(focusedId))
@@ -305,35 +388,31 @@ export function ThreadsView({ now: fixedNow, updateControl, tools, focusedPaneAc
   const recoveredDraft = isRecoveredDraft(state)
   const error = state.error ?? agents.error
   const split = paneIds.length >= 2
-  const renderPane = (threadId: string): ReactNode => {
+  const renderPane = (threadId: string, chrome: PaneChrome): ReactNode => {
     const row: ThreadRow | undefined = rowsById.get(threadId)
     if (row === undefined) return null
     const focused = threadId === focusedId
-    const slot: ThreadPaneSlotProps = { row, state, command, focused, focusPrompt: () => focusInPane(threadId) }
-    // The focused pane's own actions come first: the header's actions sit at its right edge, so one that appears
-    // only on focus must not push the every-pane actions sideways under a pointer that is focusing the pane.
-    const focusedActions = focused ? focusedPaneActions : undefined
-    const everyPaneActions = paneActions?.(slot)
-    const actions = focusedActions || everyPaneActions ? <>{focusedActions}{everyPaneActions}</> : undefined
-    return <ThreadPane row={row} state={state} command={command} store={store} focused={focused}
-      promptId={split ? threadPromptId(threadId) : THREAD_PROMPT_ID} error={focused ? error : null} onOpenBeside={() => openBeside(threadId)} now={fixedNow}
-      workingCopy={paneWorkingCopy?.(slot)} notice={paneNotice?.(slot)} actions={actions} drawer={paneDrawer?.(slot)} />
+    return <ShownPane row={row} state={state} command={command} store={store} focused={focused}
+      promptId={split ? threadPromptId(threadId) : THREAD_PROMPT_ID} error={focused ? error : null} now={fixedNow} clock={now} chrome={chrome}
+      onOpenBeside={openBeside} tools={paneTools} paneTerminal={paneTerminal}
+      paneWorkingCopy={paneWorkingCopy} paneNotice={paneNotice} paneDrawer={paneDrawer} />
   }
 
-  return <SidebarChromeProvider updateControl={updateControl}><Marked>{marks => <div className={page} onKeyDown={grid.onKeyDown} {...marks}>
+  return <SidebarChromeProvider updateControl={updateControl}><Marked>{marks => <div className={page} data-room-backdrop="" {...marks}>
     {chooser !== null && <NewThreadDialog state={state} command={command}
       onClose={() => setChooser(null)}
       onCreating={start => { setChooser(null); handleCreationStart(start, chooser.carried) }}
       onCreated={() => { setChooser(null); focusNewComposer() }} />}
-    <ThreadSidebar state={state} command={command} organization={organization} query={query} liveClock={fixedNow === undefined} onQuery={setQuery} onOpen={openThread} onNewThread={openNewThread}
+    <ThreadSidebar state={state} command={command} organization={organization} query={query} threadWords={threadWords} liveClock={fixedNow === undefined} onQuery={setQuery} onOpen={openThread} onNewThread={openNewThread}
       currentThreadId={focusedId} listedThreadId={listedThreadId} openThreadIds={paneIds} onOpenBeside={openBeside} onDragThread={setDragging}
       newThreadError={shownWords(newThreadError)} onDismissNewThreadError={dismissNewThreadError} newThreadShortcut={newThreadShortcutLabel} shortcutsLive
       restartThreads={published?.host.threads} />
-    <section className="thread-workspace" aria-label={t`Thread workspace`}>
+    {/* A region for F6 only while it holds no pane: the empty page's New thread (ADR-0164). */}
+    <section className="thread-workspace" data-room-backdrop="" data-region="room" aria-label={t`Thread workspace`}>
       {/* Before the panes, so it comes first in keyboard order; it sits in the top strip beside the window controls. */}
       {updateAll ? null : <HostUpdateControl />}
       {recoveredDraft ? <ProviderUpgradeNotice state={state} command={recoverCommand} threadId={focusedId ?? undefined} localDraftPresent={localDraftPresent} /> : null}
-      <div className="thread-workspace__body" data-panes={paneIds.length > 0 || undefined}>
+      <div className="thread-workspace__body" data-room-backdrop="" data-panes={paneIds.length > 0 || undefined}>
         {paneIds.length || dragging !== null
           ? <ThreadPanes layout={layout} paneIds={paneIds} rows={labels} focusedId={focusedId} dragging={dragging} renderPane={renderPane}
             onFocusPane={focusPane} onLayoutChange={next => layoutStore.set(next)} onDrop={(threadId, target) => { setDragging(null); grid.onDrop(threadId, target) }} onClosePane={grid.close} measuredWidth={paneAreaWidth} measuredHeight={paneAreaHeight} />
@@ -341,7 +420,7 @@ export function ThreadsView({ now: fixedNow, updateControl, tools, focusedPaneAc
         {!paneIds.length ? <EmptyWorkspace state={state} command={command} error={error}
           onNewThread={() => openNewThread(state.activeProjectId ?? undefined)} onNewThreadWithDraft={draft => startNewThread(state.activeProjectId ?? undefined, draft)}
           onOpenThread={threadId => { focusPane(threadId); focusNewComposer() }} /> : null}
-        {tools ? <div className="thread-workspace__tools">{tools({ focusedThreadId: focusedId, state, command })}</div> : null}
+        {tools ? <div className="thread-workspace__tools">{tools({ focusedThreadId: focusedId, state, command, onOpenBeside: openBeside })}</div> : null}
       </div>
     </section>
     <PageWindowControls />

@@ -35,18 +35,20 @@ const metadata = args.includes('--no-session-persistence')
 const session = metadata ? 'metadata' : value(args.includes('--resume') ? '--resume' : '--session-id')
 // Every thread process appends Sotto's question guidance; only Watcher's appends Watcher's prompt as well.
 const watcher = args.includes('--append-system-prompt') && value('--append-system-prompt').includes("You are Sotto's Watcher.")
-const mcpConfig = args.includes('--mcp-config') ? JSON.parse(readFileSync(value('--mcp-config'), 'utf8')) : { mcpServers: {} }
+const mcpInput = value('--mcp-config')
+const mcpConfig = args.includes('--mcp-config') ? JSON.parse(mcpInput.startsWith('{') ? mcpInput : readFileSync(mcpInput, 'utf8')) : { mcpServers: {} }
+const councilJudge = args.includes('--safe-mode') && value('--tools') === '' && args.includes('--strict-mcp-config') && value('--setting-sources') === '' && Object.keys(mcpConfig.mcpServers).length === 0
 const position = args.indexOf('--allowedTools')
 const following = position < 0 ? [] : args.slice(position + 1)
 const allowance = following.slice(0, following.findIndex(argument => argument.startsWith('--')) < 0 ? following.length : following.findIndex(argument => argument.startsWith('--')))
-if (!metadata && (args.includes('--tools') || args.includes('--safe-mode') || value('--permission-prompts') !== 'host' || !['default', 'manual', 'acceptEdits', 'auto', 'bypassPermissions'].includes(value('--permission-mode')))) throw new Error('Coding threads must retain tools and host permission decisions')
+if (!metadata && !councilJudge && (args.includes('--tools') || args.includes('--safe-mode') || value('--permission-prompts') !== 'host' || !['default', 'manual', 'acceptEdits', 'auto', 'bypassPermissions'].includes(value('--permission-mode')))) throw new Error('Coding threads must retain tools and host permission decisions')
 // Both permission flags or none of the surface: the real CLI treats --permission-prompts host as
 // permission to ask and --permission-prompt-tool stdio as the thing that makes this process the asker.
 // Dropping the second is silent there, so it is loud here.
 if (!metadata && value('--permission-prompt-tool') !== 'stdio') throw new Error('Coding threads must name this process as the permission prompt surface')
 // The native CLI refuses bypassPermissions unless bypassing was explicitly allowed at launch; never allow it for other modes.
 if (!metadata && (value('--permission-mode') === 'bypassPermissions') !== args.includes('--allow-dangerously-skip-permissions')) throw new Error('bypassPermissions requires --allow-dangerously-skip-permissions, and only that mode may carry it')
-record(args.includes('--resume') ? 'resume' : 'launch', { source: 'child-process-argv', args, executable: process.execPath, cwd: process.cwd(), compactionEnvironment: Object.fromEntries(['DISABLE_AUTO_COMPACT', 'DISABLE_COMPACT', 'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE', 'CLAUDE_CODE_AUTO_COMPACT_WINDOW'].filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]])) })
+record(args.includes('--resume') ? 'resume' : 'launch', { source: 'child-process-argv', args, executable: process.execPath, cwd: process.cwd(), compactionEnvironment: Object.fromEntries(['DISABLE_AUTO_COMPACT', 'DISABLE_COMPACT', 'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE', 'CLAUDE_CODE_AUTO_COMPACT_WINDOW'].filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]])), planTools: process.env.CLAUDE_CODE_ENABLE_TODO_TOOLS ?? null, autoMemoryOff: process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY ?? null })
 if (watcher) record('watcher-launch', { serverNames: Object.keys(mcpConfig.mcpServers), allowedTools: allowance, nativeTools: ['Read', 'Grep', 'Glob', 'Edit', 'Bash'] })
 // The isolated Electron journey uses the adapter's normal ~/.claude discovery path.
 const folder = join(process.env.SOTTO_FAKE_CLAUDE_HOME ?? join(root, 'home'), 'projects', process.cwd().replace(/[^a-zA-Z0-9]/gu, '-'))
@@ -96,7 +98,13 @@ let cuts = 0
 const steered = []
 const lifecycleOf = (uuid, state) => output({ type: 'command_lifecycle', command_uuid: uuid, state, uuid: randomUUID(), session_id: session })
 const readSteered = () => { for (const frame of steered.splice(0)) { output(persist(frame)); lifecycleOf(frame.uuid, 'started') } }
-const turnEnded = () => { turnOpen = steered.length > 0; turnPrompt = steered[0]?.uuid; readSteered() }
+// The echo of a prompt taken under script.json `echoAtReply`, which goes just before its turn's reply begins. A turn that
+// ends before its reply began never echoes its prompt.
+let heldEcho
+// Whether this resumed CLI has taken its first prompt (script.json `interruptedOnResume`).
+let resumeSettled = false
+const echoHeld = () => { if (heldEcho) output(heldEcho); heldEcho = undefined }
+const turnEnded = () => { heldEcho = undefined; turnOpen = steered.length > 0; turnPrompt = steered[0]?.uuid; readSteered() }
 const cut = afterTools => {
   cuts++
   output(afterTools
@@ -106,7 +114,10 @@ const cut = afterTools => {
   turnEnded()
 }
 /**
- * A finished reply. With `thinking` it opens on a thinking block, streamed the way Claude Code 2.1.289 streams one
+ * A finished reply. `datedBeforeStream` dates the finished message a millisecond before its stream began, so its date is
+ * never the moment Sotto heard the stream open, as Claude Code's own date, written once the reply is finished, never is.
+ * Without it the date is when the fake finishes, which on a fast machine can be that same millisecond (#2698).
+ * With `thinking` it opens on a thinking block, streamed the way Claude Code 2.1.289 streams one
  * (start, thinking deltas, a signature delta, stop), and written to the transcript as its own line with
  * `apiBlockIndex` and `thinkingDurationMs`. `thinking: ''` is a block with no words and `redacted: true` a
  * redacted one. `holdInThinking` names a file in the fixture root the block's second half waits for, and
@@ -120,6 +131,8 @@ async function complete(action) {
   // `run_in_background`. The task_started follows the tool call inside the turn, as in a live capture, and
   // nothing ends it before the result, so the work must outlive the result to be seen afterwards.
   const agent = action.background ? { tool: randomUUID(), task: action.background.taskId ?? randomUUID() } : undefined
+  echoHeld()
+  const opened = Date.now()
   output({ type: 'stream_event', session_id: session, event: { type: 'message_start', message: { id, role: 'assistant' } } })
   const thinking = typeof action.thinking === 'string' || action.redacted === true
   if (thinking) {
@@ -142,7 +155,8 @@ async function complete(action) {
   }
   if (agent) output({ type: 'stream_event', session_id: session, parent_tool_use_id: null, event: { type: 'content_block_start', index: thinking ? 1 : 0, content_block: { type: 'tool_use', id: agent.tool, name: 'Agent', input: {} } } })
   output({ type: 'stream_event', session_id: session, event: { type: 'content_block_delta', ...(thinking ? { index: 1 } : {}), delta: { type: 'text_delta', text: action.text } } })
-  const frame = { type: 'assistant', uuid: randomUUID(), session_id: session, message: { id, role: 'assistant', content: [{ type: 'text', text: action.text }] } }
+  const frame = { type: 'assistant', uuid: randomUUID(), session_id: session, ...(action.datedBeforeStream ? { timestamp: new Date(opened - 1).toISOString() } : {}),
+    message: { id, role: 'assistant', content: [{ type: 'text', text: action.text }] } }
   if (agent) output({ type: 'system', subtype: 'task_started', session_id: session, uuid: randomUUID(), task_id: agent.task, tool_use_id: agent.tool,
     description: action.background.description, subagent_type: 'general-purpose', is_backgrounded: true, spawn_depth: 1, task_type: 'local_agent' })
   output(persist(frame)); output({ type: 'result', subtype: 'success', session_id: session, is_error: false, result: action.text })
@@ -206,6 +220,7 @@ const act = () => {
     writeFileSync(join(dir, `agent-${agentId}.jsonl`), [
       line({ type: 'user', uuid: randomUUID(), message: { role: 'user', content: action.task ?? 'Fixture subagent task' } }),
       line({ type: 'attachment', uuid: randomUUID(), attachment: { type: 'fixture' } }),
+      ...(Array.isArray(action.transcriptLines) ? action.transcriptLines.map(entry => line(entry)) : []),
       ...(action.model ? [line({ type: 'assistant', uuid: randomUUID(), message: { id: randomUUID(), model: action.model, role: 'assistant', content: [{ type: 'text', text: 'Fixture subagent reply' }] } })] : []),
     ].join('\n') + '\n')
     return
@@ -218,6 +233,7 @@ const act = () => {
   if (action.type === 'say') {
     readSteered()
     const id = randomUUID()
+    echoHeld()
     output({ type: 'stream_event', session_id: session, event: { type: 'message_start', message: { id, role: 'assistant' } } })
     output({ type: 'stream_event', session_id: session, event: { type: 'content_block_delta', delta: { type: 'text_delta', text: action.text } } })
     output(persist({ type: 'assistant', uuid: randomUUID(), session_id: session, message: { id, role: 'assistant', content: [{ type: 'text', text: action.text }] } })); return
@@ -251,7 +267,7 @@ lines.on('line', async line => {
         // can answer it. `approvalSurface: false` is the CLI that took the flag and offered no surface.
         if (!script.fail && !metadata && !script.omitInit) {
           const init = { type: 'system', subtype: 'init', session_id: session, ...(installed !== undefined ? { claude_code_version: installed } : {}),
-            tools: ['Task', 'Bash', 'Edit', 'Glob', 'Grep', 'Read', 'Write', ...(script.approvalSurface === false ? [] : ['AskUserQuestion'])],
+            tools: args.includes('--tools') && args[args.indexOf('--tools') + 1] === '' ? [] : ['Task', 'Bash', 'Edit', 'Glob', 'Grep', 'Read', 'Write', ...(script.approvalSurface === false ? [] : ['AskUserQuestion'])],
             mcp_servers: Object.keys(mcpConfig.mcpServers).map(name => ({ name, status: 'connected' })),
             permissionMode: settings.mode, model: settings.model, slash_commands: [], agents: [], skills: [], plugins: [], ...script.initReport }
           if (script.initAtTurn) deferredInit = init
@@ -341,6 +357,10 @@ lines.on('line', async line => {
       for (const state of ['queued', 'started']) output({ type: 'command_lifecycle', command_uuid: initScript.foreignLifecycle ? randomUUID() : frame.uuid, state, uuid: randomUUID(), session_id: session })
     }
     if (deferredInit) { output(deferredInit); deferredInit = undefined }
+    // initialize-script.json `holdAfterInit`: the model's first step takes a while to come back after the turn's init, as a
+    // real reply's does. It is a tool call that writes `tool-ran`, and runs once the file the value names exists, so a test
+    // can let it run only after it has seen what Sotto did with the init.
+    if (initScript.holdAfterInit) { await released(initScript.holdAfterInit); writeFileSync(join(root, 'tool-ran'), session) }
     if (!initialized) violation('User prompt arrived before successful initialization')
     if (!frame.uuid || frame.session_id !== session || frame.message?.role !== 'user' || frame.parent_tool_use_id !== null) violation('Malformed native user frame')
     const scriptPath = join(root, 'script.json')
@@ -394,9 +414,24 @@ lines.on('line', async line => {
       record('hook-context', { prompt, uuid: frame.uuid, additionalContext: context ?? null })
       if (typeof context === 'string') persist({ type: 'attachment', uuid: randomUUID(), attachment: { type: 'hook_additional_context', content: [context], hookName: 'UserPromptSubmit', hookEvent: 'UserPromptSubmit' } })
     }
+    // script.json `interruptedOnResume`: a session resumed after its CLI ended mid-tool-call. Before the first prompt the
+    // resumed CLI takes, Claude Code files that call's result as interrupted in the transcript, as 2.1.310 did (#1511).
+    if (script.interruptedOnResume && args.includes('--resume') && !resumeSettled) {
+      resumeSettled = true
+      const entries = existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : []
+      const blocks = type => entries.filter(entry => entry.type === type).flatMap(entry => Array.isArray(entry.message?.content) ? entry.message.content : [])
+      const answered = new Set(blocks('user').filter(block => block.type === 'tool_result').map(block => block.tool_use_id))
+      const open = blocks('assistant').filter(block => block.type === 'tool_use' && !answered.has(block.id)).at(-1)
+      if (open) persist({ type: 'user', uuid: randomUUID(), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: open.id, is_error: true,
+        content: "[Tool call interrupted: the session ended before this call's result was recorded.]" }] } })
+    }
     const reply = persist(frame)
     if (script.writeCwd) writeFileSync(join(process.cwd(), 'native-cwd-proof.txt'), typeof frame.message.content === 'string' ? frame.message.content : frame.message.content.find(item => item.type === 'text')?.text ?? '')
-    if (script.delay) { writeFileSync(scriptPath, '{}'); setTimeout(() => output(reply), script.delay) } else output(reply)
+    // script.json `echoAtReply`: Claude Code 2.1.312 says at once that it took the prompt, `queued` then `started`, and files
+    // it in the transcript, but echoes it only as the model's reply begins, just before `message_start` (`echoHeld`). A
+    // reply slow to begin, as the first one after a restart can be, holds the echo as long.
+    if (script.echoAtReply) { lifecycleOf(frame.uuid, 'queued'); lifecycleOf(frame.uuid, 'started'); heldEcho = { ...reply, isReplay: true } }
+    else if (script.delay) { writeFileSync(scriptPath, '{}'); setTimeout(() => output(reply), script.delay) } else output(reply)
     // script.json `reply`: a model that answers every prompt at once, as the scripted `complete` action answers it.
     if (!script.delay && script.reply !== undefined) { writeFileSync(join(root, `control-${session}.json`), JSON.stringify({ id: randomUUID(), type: 'complete', text: script.reply })); act() }
     // script.json `limit`: every prompt stops at the plan's usage limit, which resets at `limit`, as Claude Code ends a

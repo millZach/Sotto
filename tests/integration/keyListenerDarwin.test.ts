@@ -4,7 +4,7 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { resolve } from 'node:path'
 import { createInterface } from 'node:readline'
-import { describe, expect, it } from 'vitest'
+import { beforeAll, describe, expect, it } from 'vitest'
 
 const root = resolve(import.meta.dirname, '../..')
 const binary = resolve(root, 'native/key-listener/build/sotto-key-listener')
@@ -32,28 +32,32 @@ function startHelper(args: string[] = []) {
 }
 
 describe.runIf(hasSwiftc)('macOS key listener helper', () => {
-  it('builds and passes its self-test', () => {
+  beforeAll(() => {
     execFileSync(process.execPath, [resolve(root, 'scripts/build-key-listener.mjs')], { cwd: root, stdio: 'inherit' })
-    expect(spawnSync(binary, ['--selftest'], { stdio: 'inherit' }).status).toBe(0)
   }, 180_000)
 
-  it('reports permission first and exits 0 when stdin closes', async () => {
+  it('passes its self-test', () => {
+    expect(spawnSync(binary, ['--selftest'], { stdio: 'inherit' }).status).toBe(0)
+  })
+
+  it('reports permission then its paste capability and exits 0 when stdin closes', async () => {
     const helper = startHelper()
-    await helper.waitFor((seen) => seen.length > 0, 5_000)
+    await helper.waitFor((seen) => seen.length >= 2, 5_000)
     expect(helper.lines[0]).toMatch(/^permission (granted|denied)$/)
+    expect(helper.lines[1]).toBe('capability paste-v1')
     helper.child.stdin.end()
     expect(await helper.exited).toBe(0)
   })
 
   it.runIf(live)('reports a posted key while recording', async () => {
     const helper = startHelper(['--accept-synthetic'])
-    await helper.waitFor((seen) => seen.length > 0, 5_000)
+    await helper.waitFor((seen) => seen.length >= 2, 5_000)
     expect(helper.lines[0]).toBe('permission granted')
     helper.child.stdin.write('record on\n')
     await new Promise((wait) => setTimeout(wait, 200))
     execFileSync('osascript', ['-e', 'tell application "System Events" to key code 0'])
     await helper.waitFor((seen) => seen.includes('up A'), 5_000)
-    expect(helper.lines.slice(1)).toEqual(['down A', 'up A'])
+    expect(helper.lines.slice(2)).toEqual(['down A', 'up A'])
     helper.child.stdin.end()
     expect(await helper.exited).toBe(0)
   })

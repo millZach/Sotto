@@ -52,7 +52,7 @@ async function owlsOverColumn(page: Page): Promise<number> {
     const pane = document.getElementById('watcher-pane')!, base = pane.getBoundingClientRect()
     const canvas = pane.querySelector<HTMLCanvasElement>(':scope > canvas.watcher-scene--owl')!, scale = canvas.width / canvas.clientWidth
     const card = pane.querySelector(':scope > .thread-workspace__compose > .thread-prompt')!.getBoundingClientRect()
-    const header = Math.max(...[...pane.querySelectorAll(':scope > :is(.watcher-head, .watcher-glance)')].map(node => node.getBoundingClientRect().bottom))
+    const header = Math.max(...[...pane.querySelectorAll(':scope > :is(.watcher-head, .watcher-status, .thread-workspace__error)')].map(node => node.getBoundingClientRect().bottom))
     const x0 = Math.round((card.left - base.left + 6) * scale), x1 = Math.round((card.right - base.left - 6) * scale)
     const y0 = Math.round((header - base.top) * scale), y1 = Math.round((card.top - base.top) * scale)
     const data = canvas.getContext('2d')!.getImageData(x0, y0, x1 - x0, y1 - y0).data
@@ -68,7 +68,11 @@ async function seedRoom(page: Page): Promise<void> {
 }
 
 async function openRoom(page: Page): Promise<void> {
-  await page.getByRole('tablist', { name: 'Page' }).getByRole('tab', { name: 'Watcher', exact: true }).click()
+  // Under a 1000 pixel window Threads stands as the rail, whose foot has no room switch (ADR-0110, November 5, 2026), so
+  // the room's keys open it there.
+  const tab = page.getByRole('tablist', { name: 'Page' }).getByRole('tab', { name: 'Watcher', exact: true })
+  if (await tab.isVisible()) await tab.click()
+  else await page.keyboard.press('ControlOrMeta+2')
   await expect(page.getByRole('heading', { level: 1, name: 'Watcher' })).toBeVisible()
   await expect(page.locator('#watcher-pane [data-message-id="column-23"]')).toBeVisible()
 }
@@ -157,8 +161,8 @@ async function columnContrast(page: Page, extra: readonly string[] = []): Promis
     const formEl = pane.querySelector<HTMLElement>(':scope > .thread-workspace__compose > .thread-prompt')!
     const cardColour = rgba(getComputedStyle(formEl).backgroundColor)
     const inCard = new Map<string, number[]>()
-    const editor = formEl.querySelector('.prompt-editor')
-    if (editor !== null) inCard.set(`placeholder ${getComputedStyle(editor, '::before').color}`, rgba(getComputedStyle(editor, '::before').color))
+    // The placeholder is drawn by a pseudo-element, so it is not read here; it is solid muted ink, a tier the glass
+    // counts, and paintedTextPairs.ts holds it to 4.5:1 on the solid card (#1819).
     for (const element of formEl.querySelectorAll('*')) {
       // A decorative mark, such as the faint dot between New Watcher and the model, is not a word.
       if (element.closest('.tt-visually-hidden, [aria-hidden="true"]') !== null || ![...element.childNodes].some(node => node.nodeType === Node.TEXT_NODE && node.nodeValue!.trim())) continue
@@ -168,7 +172,7 @@ async function columnContrast(page: Page, extra: readonly string[] = []): Promis
     }
     const canvas = pane.querySelector<HTMLCanvasElement>(':scope > canvas.watcher-scene--land')!
     const base = pane.getBoundingClientRect(), card = formEl.getBoundingClientRect(), scale = canvas.width / canvas.clientWidth
-    const header = Math.max(...[...pane.querySelectorAll(':scope > :is(.watcher-head, .watcher-glance)')].map(node => node.getBoundingClientRect().bottom))
+    const header = Math.max(...[...pane.querySelectorAll(':scope > :is(.watcher-head, .watcher-status, .thread-workspace__error)')].map(node => node.getBoundingClientRect().bottom))
     const x0 = Math.round((card.left - base.left) * scale), x1 = Math.round((card.right - base.left) * scale)
     const y0 = Math.round((header - base.top) * scale), y1 = canvas.height
     const data = canvas.getContext('2d')!.getImageData(x0, y0, x1 - x0, y1 - y0).data
@@ -232,8 +236,10 @@ test.describe("Watcher's conversation column on the built app", () => {
             const card = box.querySelector(':scope > .thread-prompt')!.getBoundingClientRect()
             const last = [...log.querySelectorAll('.thread-transcript__content > *')].at(-1)!.getBoundingClientRect()
             const glass = getComputedStyle(box.querySelector(':scope > .thread-prompt')!)
+            const beside = document.elementFromPoint((card.right + box.getBoundingClientRect().right) / 2, card.top + 10)
             return { height: box.offsetHeight, marginTop: parseFloat(getComputedStyle(box).marginTop), padding: parseFloat(getComputedStyle(log).paddingBottom),
               lastClear: last.bottom <= box.getBoundingClientRect().top + 1, floorClear: card.bottom <= innerHeight,
+              underStrip: beside !== null && log.contains(beside),
               glass: { background: glass.backgroundColor, filter: glass.backdropFilter } }
           })
           const context = `${width}x${height} ${JSON.stringify(float)}`
@@ -241,6 +247,7 @@ test.describe("Watcher's conversation column on the built app", () => {
           expect(float.padding, context).toBeGreaterThanOrEqual(float.height)
           expect(float.lastClear, context).toBe(true)
           expect(float.floorClear, context).toBe(true)
+          expect(float.underStrip, context).toBe(true)
           expect(float.glass.filter, context).toContain('blur(14px)')
           // At least the picked 72%, and thicker where the card's words need it over pure white or black.
           const glassAlpha = await page.evaluate(css => { const ctx = document.createElement('canvas').getContext('2d', { willReadFrequently: true })!; ctx.fillStyle = css; ctx.fillRect(0, 0, 1, 1); return ctx.getImageData(0, 0, 1, 1).data[3]! / 255 }, float.glass.background)
@@ -253,6 +260,13 @@ test.describe("Watcher's conversation column on the built app", () => {
           await readBack(page, 420)
           await expect(compose(page)).toHaveAttribute('data-slim', 'true')
           await settle(page)
+          const readable = await page.evaluate(() => {
+            const log = document.querySelector<HTMLElement>('#watcher-pane .thread-workspace__transcript')!
+            const jump = document.querySelector('#watcher-pane .thread-transcript__jump')!.getBoundingClientRect()
+            const edge = log.getBoundingClientRect().bottom - parseFloat(getComputedStyle(log).scrollPaddingBottom)
+            return { gap: jump.top - edge }
+          })
+          expect(readable.gap, JSON.stringify(readable)).toBeGreaterThanOrEqual(13)
           expect(await columnDigest(page), `the scene under the column at ${width}x${height} as the composer slims and the words scroll`).toBe(before)
           expect(await pageBoundProblems(page), `slim at ${width}x${height}`).toEqual([])
           await capture(launched, `slim-${appearance}-${width}x${height}.png`)
@@ -389,10 +403,11 @@ test.describe("Watcher's conversation column on the built app", () => {
     test.setTimeout(4 * 60_000)
     await onReleaseTrack('owl', () => withSotto(launchOptions('dark', { live: true }), async (launched) => {
       const { page } = launched
-      // Every roll is 0: Watcher's owl leaves home after the shortest stay and flies to the other tree, across the column.
-      await page.addInitScript(() => { Math.random = () => 0 })
+      // In the living night scene, which Owl has, Watcher's owl flies when Watcher sends a thread a message (ADR-0199):
+      // the first watched thread's owl sits in the other tree, so the flight to call to it crosses the column. The
+      // message goes once the room has been open a while, so the scene sees it arrive.
       await openThreads(page)
-      await seedRoom(page)
+      await seedWatcherRoom(page, { watched: ['footer-links', 'visual-gate', 'weekly-note'], idPrefix: 'column', told: { thread: 'footer-links', afterMs: 15_000 } })
       await openRoom(page)
       await resizeContentWindow(launched, 1280, 800)
       await readBack(page, 0)

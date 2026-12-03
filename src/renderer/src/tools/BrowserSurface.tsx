@@ -1,21 +1,20 @@
-import React, { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import React, { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { ArrowLeft, ArrowRight, ExternalLink, Globe, MessageSquarePlus, PictureInPicture2, Plus, RotateCw, Share2, X } from 'lucide-react'
-import { i18n } from '@lingui/core'
-import { msg } from '@lingui/core/macro'
 import { useLingui } from '@lingui/react/macro'
-import { BROWSER_WAITING_TO_OPEN, type BrowserBounds, type BrowserBridge, type BrowserPage, type BrowserCapture } from '../../../shared/browser'
-import type { ToolsError } from '../../../shared/tools'
+import { BROWSER_WAITING_TO_OPEN, type BrowserBridge, type BrowserCapture } from '../../../shared/browser'
 import { threadTakesSottoTools } from '../../../shared/agents'
 import { resolveModel } from '../../../shared/modelCatalog'
 import { useOptionalAgents } from '../agents/AgentContext'
 import { BrowserTaskDetails } from './BrowserTaskDetails'
 import { appendBrowserFeedback, BrowserFeedback } from './BrowserFeedback'
-import { browserPages, useBrowserTasks, normalizeAddress, pageLabel, useThreadBrowser, type BrowserStore } from './browserStore'
-import { useBrowserPageMount } from './useBrowserPageMount'
-import { useOverlayOpen } from './browserOverlay'
+import { browserPages, useThreadBrowserTasks, normalizeAddress, pageLabel, useThreadBrowser, type BrowserStore } from './browserStore'
+import { changePage, listProblem, PageViewport } from './browserPageView'
+import { BrowserPane } from './BrowserPane'
+import { DialogStrip, RecordingLine, useBrowserParity } from './BrowserParity'
+import type { ThreadHost } from './HostPageView'
+import { useOwlFeature } from '../state/owlFeature'
 import { ToolsChrome } from './ToolsChrome'
 import { shownNotice } from './toolsWords'
-import { shownWords, type LaterWords } from '../features/settings/laterWords'
 
 export interface BrowserSurfaceProps {
   readonly threadId: string
@@ -27,27 +26,27 @@ export interface BrowserSurfaceProps {
    * the way back from Tools for a task the player itself can show. It never pins.
    */
   readonly onFloat?: (() => void) | undefined
-}
-
-function listProblem(error: ToolsError, bridge: boolean): string {
-  if (!bridge) return i18n._(msg`Browser is not available in this window.`)
-  switch (error.code) {
-    case 'thread-unavailable': return i18n._(msg`This thread is not available to the browser.`)
-    case 'workspace-unavailable': return i18n._(msg`The working folder is not available.`)
-    default: return error.message || i18n._(msg`The browser could not list its pages.`)
-  }
+  /** The paired host this thread runs on, where its browser runs there (ADR-0198); absent for a thread on this computer. */
+  readonly host?: ThreadHost | undefined
 }
 
 /**
  * Pages the thread opened, each a live page main keeps while it is hidden. One page shows at a time, drawn by
  * main at this surface's viewport; the address bar, history and page tabs stay in the app.
  */
-export function BrowserSurface({ threadId, store, bridge, onStatus, onFloat }: BrowserSurfaceProps): ReactNode {
+export function BrowserSurface(props: BrowserSurfaceProps): ReactNode {
+  // The quiet browser pane (ADR-0154) is an Owl feature; stable keeps this surface as it was.
+  return useOwlFeature('quiet-browser') ? <BrowserPane {...props} /> : <ClassicBrowserSurface {...props} />
+}
+
+function ClassicBrowserSurface({ threadId, store, bridge, onStatus, onFloat }: BrowserSurfaceProps): ReactNode {
   const { t } = useLingui()
   const browserTitle = t({ message: 'Browser', comment: 'The Tools surface that shows a thread\'s browser pages.' })
   const browser = useThreadBrowser(store, threadId)
-  const tasks = useBrowserTasks(store)
+  const tasks = useThreadBrowserTasks(store, threadId)
   const agents = useOptionalAgents()
+  // The full browser (ADR-0220; Owl): the page's dialog and recording show here too.
+  const parity = useBrowserParity()
   const owningThread = agents?.state?.host.threads.find(item => item.id === threadId)
   const agentToolsUnavailable = !threadTakesSottoTools(owningThread)
   const [feedback, setFeedback] = useState<BrowserCapture | null>(null)
@@ -131,8 +130,7 @@ export function BrowserSurface({ threadId, store, bridge, onStatus, onFloat }: B
         if (result.ok) setFeedback(result.value)
         else setProblem(result.error.message)
       } else {
-        const [width, height] = (size || '1280x800').split('x').map(Number)
-        const result = action === 'share' ? await bridge.share({ ...request, enabled: !active.sharedOrigin }) : await bridge.viewport(size === 'fit' ? { ...request, reset: true } : { ...request, width: width!, height: height! })
+        const result = await changePage(bridge, threadId, active, action, size)
         if (activeIdRef.current !== active.id) return
         if (result.ok) store.adopt(result.value)
         else setProblem(result.error.message)
@@ -227,6 +225,7 @@ export function BrowserSurface({ threadId, store, bridge, onStatus, onFloat }: B
     {problem ? <p className="browser-problem" id="browser-address-problem" role="alert">{problem}</p> : null}
     {active?.error && active.status !== 'unavailable' && !task?.pendingAction ? <p className="browser-problem" role="status">{active.error}</p> : null}
     {browser.notice ? <p className="terminal-notice tt-paragraph" role="alert">{shownNotice(browser.notice)}</p> : null}
+    {parity && active && !newPage ? <><DialogStrip page={active} threadId={threadId} store={store} bridge={bridge} /><RecordingLine page={active} threadId={threadId} store={store} bridge={bridge} /></> : null}
 
     {feedback && active && bridge ? <BrowserFeedback key={active.id} page={active} initial={feedback} bridge={bridge} onClose={() => { setFeedback(null); requestAnimationFrame(() => address.current?.focus()) }} onAdd={async (capture, comment, signal) => {
       if (!agents) return t`The draft for this thread is not available.`
@@ -241,41 +240,5 @@ export function BrowserSurface({ threadId, store, bridge, onStatus, onFloat }: B
       <p className="tt-paragraph">{t`Enter a website or local server address above. Pages keep their place while you work elsewhere.`}</p>
     </div> : active ? <PageViewport key={active.id} page={active} threadId={threadId} store={store} bridge={bridge} surface={surface}
       refused={browser.placementProblem?.pageId === active.id ? browser.placementProblem.message : null} onOpenExternally={() => openExternally(active.url)} /> : null}
-  </div>
-}
-
-function PageViewport({ page, threadId, store, bridge, surface, refused, onOpenExternally }: {
-  readonly page: BrowserPage; readonly threadId: string; readonly store: BrowserStore; readonly bridge: BrowserBridge | undefined
-  readonly surface: React.RefObject<HTMLDivElement | null>; readonly refused: LaterWords | null; readonly onOpenExternally: () => void
-}): ReactNode {
-  const { t } = useLingui()
-  const host = useRef<HTMLDivElement>(null)
-  const covered = useOverlayOpen(surface, host)
-  const show = page.status !== 'unavailable' && covered === false
-  const openInSystemBrowser = t`Open in system browser`
-  const pageId = page.id
-
-  const mount = useCallback((bounds: BrowserBounds | null) => store.mount(bridge, threadId, pageId, bounds), [store, bridge, threadId, pageId])
-  useBrowserPageMount(host, show, mount)
-
-  return <div className="browser-page" id="browser-page" role="tabpanel" aria-label={pageLabel(page)} data-status={page.status}>
-    {page.status === 'unavailable' ? <div className="files-problem browser-unavailable" role="status">
-      <strong>{t`This page could not load.`}</strong>
-      {page.error ? <p>{page.error}</p> : null}
-      <p className="browser-unavailable__url">{page.url}</p>
-      <div className="browser-unavailable__actions">
-        <button type="button" className="files-link tt-focusable" onClick={() => void store.history(bridge, threadId, pageId, 'reload')}>{t`Try again`}</button>
-        <button type="button" className="files-link tt-focusable" onClick={onOpenExternally}>{openInSystemBrowser}</button>
-      </div>
-    </div> : <div ref={host} className="browser-viewport" data-covered={covered || undefined} data-refused={refused !== null || undefined}>
-      {refused !== null ? <div className="files-problem browser-unavailable" role="alert">
-        <strong>{t`This page could not be shown.`}</strong>{' '}
-        <p className={typeof refused === 'string' ? undefined : 'tt-paragraph'}>{shownWords(refused)}</p>
-        <div className="browser-unavailable__actions">
-          <button type="button" className="files-link tt-focusable" onClick={() => store.retryPlacement(threadId, pageId)}>{t`Try again`}</button>
-          <button type="button" className="files-link tt-focusable" onClick={onOpenExternally}>{openInSystemBrowser}</button>
-        </div>
-      </div> : covered ? <p className="browser-viewport__covered tt-paragraph">{t`The page steps aside while a menu or dialog is open.`}</p> : null}
-    </div>}
   </div>
 }

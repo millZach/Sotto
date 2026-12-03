@@ -5,9 +5,9 @@ final class NewThreadsTests: XCTestCase {
     private func model(_ extra: String = "") throws -> ThreadModel {
         try JSONDecoder().decode(ThreadModel.self, from: Data(#"{"id":"opaque-model","name":"Model","provider":"Codex","providerId":"codex","ready":true,"reasoningEfforts":["low","high"],"defaultReasoningEffort":"high","runtimeModes":["approval-required","full-access"]\#(extra)}"#.utf8))
     }
-    private func create(_ model: ThreadModel, effort: String = "high", permission: String = "approval-required", mayAnswer: Bool = false) throws -> JSONValue {
+    private func create(_ model: ThreadModel, effort: String = "high", permission: String = "approval-required", mayAnswer: Bool = false, speed: String? = nil) throws -> JSONValue {
         try Commands.createThread(projectID: "opaque-project", threadID: "00000000-0000-4000-8000-000000000001",
-                                  model: model, effort: effort, permissionID: permission, mayAnswer: mayAnswer)
+                                  model: model, effort: effort, permissionID: permission, mayAnswer: mayAnswer, speed: speed)
     }
     func testCreationUsesThePhoneThreadIDAndExplicitAskingMode() throws {
         let command = try create(model())
@@ -19,6 +19,18 @@ final class NewThreadsTests: XCTestCase {
         XCTAssertEqual(command["managed"], .bool(false))
         XCTAssertEqual(command["titleSource"], .string("default"))
         XCTAssertEqual(command["text"], .null)
+    }
+    func testCreationSendsExplicitStandardAndOnlyOfferedSpeeds() throws {
+        let fast = try model(#", "speeds":[{"id":"fast","name":"Fast"}]"#)
+        XCTAssertEqual(try create(fast, speed: "fast")["speed"], .string("fast"))
+        XCTAssertThrowsError(try create(fast, speed: "ultrafast"))
+        guard case .object(let standard) = try create(fast, speed: ThreadSettings.standard),
+              case .object(let inherited) = try create(fast) else { return XCTFail("Expected creation commands") }
+        XCTAssertEqual(standard["speed"], JSONValue.null)
+        XCTAssertNil(inherited["speed"])
+        let older = try model(#", "fastMode":{}"#)
+        XCTAssertTrue(older.creationSpeeds.isEmpty)
+        XCTAssertThrowsError(try create(older, speed: "fast"))
     }
     func testUnknownEffortOrPermissionCannotBeSent() throws {
         XCTAssertThrowsError(try create(model(), effort: "ultra"))
@@ -78,6 +90,18 @@ final class NewThreadsTests: XCTestCase {
         XCTAssertEqual(try model().label, "Codex · Model")
         XCTAssertEqual(ThreadModel.label(providerID: "opencode", source: "", name: "Big Pickle"), "OpenCode · Big Pickle")
     }
+    /// A DeepSeek Harness thread starts in a new folder too (ADR-0138, November 8 amendment), and its model reads its own
+    /// server between DeepSeek and the model.
+    func testProjectRegistrationAcceptsDeepSeekAndItsModelReadsItsServer() throws {
+        let command = try Commands.createProject(providerID: "deepseek", title: "DeepSeek Sama", path: #"D:\DeepSeek Sama"#)
+        XCTAssertEqual(command["provider"], .string("deepseek"))
+        let host = try JSONDecoder().decode(HostSnapshot.self, from: Data(#"{"name":"Laptop","threads":[],"projects":[],"models":[{"id":"native:deepseek:model:own-1%2Fdeepseek-v4.1-flash","name":"deepseek-v4.1-flash","provider":"DeepSeek Harness","providerId":"deepseek","source":"Obsidian","ready":true,"runtimeModes":["approval-required","auto-accept-edits","full-access"]}],"capabilities":{"submit":true,"interrupt":true,"questions":true,"permissions":true,"threads":true},"providers":[{"id":"deepseek","connection":"connected","capabilities":{"submit":true,"interrupt":true,"questions":false,"permissions":true,"projects":true,"threads":true}}]}"#.utf8))
+        let deepseek = try XCTUnwrap(NewThreads.availableModels(host).first)
+        XCTAssertEqual(deepseek.label, "DeepSeek · Obsidian · deepseek-v4.1-flash")
+        XCTAssertEqual(deepseek.startingPermission, "approval-required")
+        XCTAssertEqual(ThreadModel.label(providerID: "deepseek", source: "DeepSeek", name: "deepseek-v4.1-flash"), "DeepSeek · DeepSeek · deepseek-v4.1-flash",
+                       "A server the user named DeepSeek keeps its name")
+    }
     func testProjectRegistrationAcceptsCursor() throws {
         let command = try Commands.createProject(providerID: "cursor", title: "Panel tools", path: "/home/zach/panel")
         XCTAssertEqual(command["provider"], .string("cursor"))
@@ -90,6 +114,20 @@ final class NewThreadsTests: XCTestCase {
         XCTAssertEqual(cursor.source, "Anthropic")
         XCTAssertEqual(cursor.label, "Cursor · Anthropic · Claude Sonnet 5.5")
         XCTAssertEqual(ThreadModel.label(providerID: "cursor", source: "Cursor", name: "Auto"), "Cursor · Auto", "Cursor's own model reads Cursor once")
+    }
+    /// A host that names Antigravity sends its threads, projects and models under provider-antigravity. They decode, the
+    /// provider reads Antigravity, a model reads its name as the host sends it, and a phone may open a thread on it.
+    func testAnAntigravityHostDecodesAndItsModelIsAChoiceWhileAntigravityIsConnected() throws {
+        let text = #"{"hostId":"h","host":{"hostId":"h","name":"Laptop","threads":[{"id":"a","projectId":"p","title":"On Antigravity","providerId":"antigravity","status":"idle","requests":[]}],"projects":[{"id":"p","title":"Panel","path":"/home/zach/panel","providerId":"antigravity"}],"models":[{"id":"antigravity:gemini-3.1-pro","name":"Gemini 3.1 Pro","provider":"Antigravity","providerId":"antigravity","ready":true}],"capabilities":{"submit":true,"interrupt":true,"questions":true,"permissions":true,"threads":true},"providers":[{"id":"antigravity","connection":"connected","capabilities":{"submit":true,"interrupt":true,"questions":true,"permissions":true,"projects":true,"threads":true}}]}}"#
+        let shell = try JSONDecoder().decode(Shell.self, from: Data(text.utf8))
+        try shell.validate(hostID: "h")
+        XCTAssertEqual(shell.host.threads.map(\.providerId), ["antigravity"])
+        XCTAssertEqual(shell.host.projects.first?.providerId, "antigravity")
+        XCTAssertEqual(AgentNames.name(shell.host.threads.first?.providerId), "Antigravity")
+        let model = try XCTUnwrap(NewThreads.availableModels(shell.host).first)
+        XCTAssertEqual(model.label, "Antigravity · Gemini 3.1 Pro")
+        let command = try Commands.createProject(providerID: "antigravity", title: "Panel tools", path: "/home/zach/panel")
+        XCTAssertEqual(command["provider"], .string("antigravity"))
     }
     /// An older phone reads a provider ID as a plain string, so a provider it doesn't know reads "The agent" and breaks
     /// nothing: its threads, projects and models decode, and its models are never offered for a new thread.
@@ -167,14 +205,14 @@ final class NewThreadsTests: XCTestCase {
         let full = NewThreadDefaults(permissionID: "full-access")
         XCTAssertEqual(NewThreads.startingPermission(value, defaults: full, mayAnswer: true), StartingPermission(id: "full-access", heldBack: false))
         XCTAssertEqual(NewThreads.startingPermission(value, defaults: full, mayAnswer: false), StartingPermission(id: "approval-required", heldBack: true),
-                       "Without Can answer the thread starts by asking, and says why")
+                       "Without an answers grant the thread starts by asking, and says why")
         XCTAssertEqual(NewThreads.startingPermission(value, defaults: NewThreadDefaults(permissionID: "auto"), mayAnswer: true),
                        StartingPermission(id: "approval-required", heldBack: false), "A mode this model doesn't offer leaves it asking")
         XCTAssertEqual(NewThreads.startingPermission(value, defaults: NewThreadDefaults(), mayAnswer: true),
                        StartingPermission(id: "approval-required", heldBack: false), "No default never selects a grant")
         let profiles = try model(#", "providerModes":[{"id":"bypass","name":"Bypass"},{"id":"plan","name":"Plan","allows":"nothing"},{"id":"safe","name":"Ask","allows":"nothing"}]"#)
         XCTAssertEqual(NewThreads.startingPermission(profiles, defaults: NewThreadDefaults(permissionID: "safe"), mayAnswer: false).id, "safe",
-                       "A mode that grants nothing applies without Can answer")
+                       "A mode that grants nothing applies without an answers grant")
     }
     func testWorkingCopyStartsSharedUnlessTheDefaultSaysOtherwise() {
         XCTAssertEqual(NewThreads.startingWorkingCopy(NewThreadDefaults()), .shared)
@@ -189,5 +227,41 @@ final class NewThreadsTests: XCTestCase {
         let marker = PendingOperation(hostID: UUID().uuidString, clientID: "phone", threadID: UUID().uuidString, kind: "create-project")
         let fields = try JSONDecoder().decode([String: JSONValue].self, from: JSONEncoder().encode(marker))
         XCTAssertEqual(Set(fields.keys), ["id", "hostID", "clientID", "threadID", "kind"])
+    }
+    func testAnAntigravityCatalogOnAnOlderHostKeepsOnlyPermittedGeminiModels() throws {
+        let json = """
+        {"hostId":"h","host":{"name":"Laptop","modelsRevision":7,"threads":[],"projects":[],"models":[
+          {"id":"native:antigravity:model:gemini-4-neon","name":"Gemini 4 Neon","provider":"Antigravity","providerId":"antigravity","ready":true},
+          {"id":"gemini-3.8-flash","name":"Gemini 3.8 Flash","provider":"Antigravity","providerId":"antigravity","ready":true},
+          {"id":"native:antigravity:model:claude-opus-5-5","name":"Claude Opus 5.5","provider":"Antigravity","providerId":"antigravity","ready":true},
+          {"id":"gpt-oss-120b-medium","name":"GPT-OSS 120B","provider":"Antigravity","providerId":"antigravity","ready":true},
+          {"id":"native:codex:model:gemini-4-neon","name":"Wrong provider","provider":"Antigravity","providerId":"antigravity","ready":true},
+          {"id":"native:antigravity:project:gemini-4-neon","name":"Wrong kind","provider":"Antigravity","providerId":"antigravity","ready":true},
+          {"id":"native:antigravity:model:%ZZ","name":"Malformed","provider":"Antigravity","providerId":"antigravity","ready":true},
+          {"id":"native:codex:model:gpt-6.2-sol","name":"GPT-6.2 Sol","provider":"Codex","providerId":"codex","ready":true}
+        ],"capabilities":{"submit":true,"interrupt":true,"questions":true,"permissions":true,"threads":true}}}
+        """
+        let decoded = try JSONDecoder().decode(Shell.self, from: Data(json.utf8))
+        var cache = ModelCatalogCache()
+        cache.hold(decoded)
+        let whole = try XCTUnwrap(cache.whole(decoded))
+        XCTAssertEqual(whole.host.models?.map(\.id), [
+            "native:antigravity:model:gemini-4-neon",
+            "gemini-3.8-flash",
+            "native:codex:model:gpt-6.2-sol",
+        ])
+        XCTAssertEqual(NewThreads.availableModels(decoded.host).map(\.id), [
+            "native:antigravity:model:gemini-4-neon",
+            "gemini-3.8-flash",
+            "native:codex:model:gpt-6.2-sol",
+        ])
+        // Revision-omitted shell push reuses the already filtered cached catalog.
+        let revisionOnly = try JSONDecoder().decode(Shell.self, from: Data(#"{"hostId":"h","host":{"name":"Laptop","modelsRevision":7,"threads":[],"projects":[],"capabilities":{"submit":true,"interrupt":true,"questions":true,"permissions":true,"threads":true}}}"#.utf8))
+        let restored = try XCTUnwrap(cache.whole(revisionOnly))
+        XCTAssertEqual(restored.host.models?.map(\.id), [
+            "native:antigravity:model:gemini-4-neon",
+            "gemini-3.8-flash",
+            "native:codex:model:gpt-6.2-sol",
+        ])
     }
 }

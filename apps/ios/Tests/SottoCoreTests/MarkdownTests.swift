@@ -352,10 +352,21 @@ final class MarkdownTests: XCTestCase {
             XCTAssertEqual(Markdown.cachedBlocks(prefix), Markdown.blocks(prefix), "Mismatch at step \(step), len \(prefix.count)")
             step += 1
         }
-        // Also verify plain-text inline fast path matches Foundation's parser.
-        for plain in ["Plain text.", "Line one\nLine two", "Café 🚀 123 (a/b) :;.,", ""] {
+        // Also verify plain-text inline fast path matches Foundation's parser, and autolinkable URLs/emails never skip it.
+        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        for plain in ["Plain text.", "Note: step 1/2 done.", "Line one\nLine two", "Café 🚀 123 (a/b) :;.,", ""] {
+            XCTAssertFalse(MarkdownInline.hasInlineSyntax(plain), plain)
             let inline = MarkdownInline(plain)
-            XCTAssertEqual(String(inline.attributed().characters), plain)
+            XCTAssertEqual(inline.attributed(), (try? AttributedString(markdown: plain, options: options)) ?? AttributedString(plain), plain)
         }
+        for autolink in ["See https://example.com/docs for details.", "Check www.example.com now.", "Check WWW.Example.com now.", "Email dev@example.com for access."] {
+            XCTAssertTrue(MarkdownInline.hasInlineSyntax(autolink), autolink)
+            let actual = MarkdownInline(autolink).attributed()
+            let expected = (try? AttributedString(markdown: autolink, options: options)) ?? AttributedString(autolink)
+            XCTAssertEqual(actual, expected, autolink)
+            XCTAssertEqual(actual.runs.compactMap(\.link), expected.runs.compactMap(\.link), autolink)
+        }
+        let bareHTTPS = MarkdownInline("See https://example.com/docs for details.").attributed()
+        XCTAssertEqual(bareHTTPS.runs.compactMap(\.link), [URL(string: "https://example.com/docs")!])
     }
 }

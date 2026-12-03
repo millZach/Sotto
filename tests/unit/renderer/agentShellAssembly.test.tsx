@@ -5,14 +5,35 @@ import { readFileSync } from 'node:fs'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { handleOf } from '../../fixtures/stagedImages'
 
-import { useAgentConnection } from '../../../src/renderer/src/agents/AgentContext'
+import { SHELL_CACHE_INTERVAL_MS, SHELL_CACHE_RETRY_MS, useAgentConnection } from '../../../src/renderer/src/agents/AgentContext'
+import { ThreadDraftStore } from '../../../src/renderer/src/agents/threadDraftStore'
 import { requestAnswerStore } from '../../../src/renderer/src/agents/requests/requestAnswers'
 import { SHELL_CACHE_KEY, cacheableShell, readShellCache, writeShellCache } from '../../../src/renderer/src/agents/shellCache'
+import { beginNewThread } from '../../../src/renderer/src/agents/newThread'
+import { DEFAULT_SETTINGS } from '../../../src/shared/settings'
 import { agentShell, defaultAgentConfiguration, EMPTY_AGENT_HOST, summarizeThread,
   type AgentBridge, type AgentMessage, type AgentModel, type AgentState, type AgentThread, type AgentThreadDetail,
   type AgentThreadDetailUpdate } from '../../../src/shared/agents'
 
 afterEach(() => { cleanup(); localStorage.clear(); vi.restoreAllMocks(); vi.useRealTimers() })
+
+it('starts a thread routed only when the renderer has the model routing Owl answer', async () => {
+  const state = threadsStateFixture({ cloneOverrides: false })
+  const project = state.host.projects[0]!
+  state.host.models = [{ id: 'sonnet', name: 'Sonnet', provider: 'Claude Code', providerId: 'claude', ready: true }]
+  state.configuration.newThreadModelId = 'sonnet'
+  const settings = { ...DEFAULT_SETTINGS, modelRouter: { stayOnFirstModel: false, newThreads: true } }
+  for (const enabled of [false, true]) {
+    const command = vi.fn(async (_command: import('../../../src/shared/agents').AgentCommand) => { void _command; return { error: null } })
+    const started = await beginNewThread(state, command, project, async () => settings, enabled)
+    expect('error' in started).toBe(false)
+    if ('error' in started) continue
+    await started.created
+    expect(started.thread.routed).toBe(enabled ? true : undefined)
+    expect(command.mock.calls[0]?.[0]).toMatchObject({ type: 'create-thread', ...(enabled ? { routed: true } : {}) })
+    if (!enabled) expect(command.mock.calls[0]?.[0]).not.toHaveProperty('routed')
+  }
+})
 
 const message = (id: string, role: AgentMessage['role'], text: string): AgentMessage =>
   ({ id, role, text, createdAt: `2026-01-0${id.length}T00:0${id.length}:00.000Z` })
@@ -254,6 +275,25 @@ describe('the startup shell cache', () => {
     expect(localStorage.getItem(SHELL_CACHE_KEY)).toBeNull()
   })
 
+  it('never keeps a choice for a thread’s next turn, which lives in main’s memory alone (#2158, ADR-0192)', () => {
+    const state = { ...fullState([thread('workshop', [])]), nextTurnSettings: [{ threadId: 'workshop', runtimeMode: 'full-access' as const }] }
+    writeShellCache(state)
+    expect(localStorage.getItem(SHELL_CACHE_KEY)).not.toContain('nextTurnSettings')
+    expect(readShellCache()!.nextTurnSettings).toBeUndefined()
+    localStorage.setItem(SHELL_CACHE_KEY, JSON.stringify(state))
+    expect(readShellCache()!.nextTurnSettings).toBeUndefined()
+  })
+
+  it('never keeps a router pick, whose reason is about the user’s words and lives in main’s memory alone (ADR-0207)', () => {
+    const state = { ...fullState([thread('workshop', [])]), routerPicks: [{ threadId: 'workshop', state: 'chose' as const, modelId: 'opus', reasoningEffort: 'high', reason: 'Debugging the tax export' }] }
+    writeShellCache(state)
+    expect(localStorage.getItem(SHELL_CACHE_KEY)).not.toContain('routerPicks')
+    expect(localStorage.getItem(SHELL_CACHE_KEY)).not.toContain('tax export')
+    expect(readShellCache()!.routerPicks).toBeUndefined()
+    localStorage.setItem(SHELL_CACHE_KEY, JSON.stringify(state))
+    expect(readShellCache()!.routerPicks).toBeUndefined()
+  })
+
   it('writes the last change at the end of the throttle window', async () => {
     vi.useFakeTimers()
     const state = fullState([thread('first', [])])
@@ -264,8 +304,43 @@ describe('the startup shell cache', () => {
     act(() => wire.publish(fullState([thread('second', [])])))
     act(() => wire.publish(fullState([thread('last', [])])))
     await act(async () => { await vi.advanceTimersByTimeAsync(16) })
-    await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(SHELL_CACHE_INTERVAL_MS / 2) })
+    expect(readShellCache()?.host.threads[0]?.id).toBe('first')
+    await act(async () => { await vi.advanceTimersByTimeAsync(SHELL_CACHE_INTERVAL_MS) })
     expect(readShellCache()?.host.threads[0]?.id).toBe('last')
+  })
+
+  it('serializes a shell too large to keep only once, until fewer threads are listed or a minute has passed', async () => {
+    vi.useFakeTimers()
+    // Over a megabyte as the cache keeps it: each row keeps its title.
+    const many = (count: number) => Array.from({ length: count }, (_, index) => ({ ...thread(`t${index}`, []), title: `${index} ${'x'.repeat(2_000)}` }))
+    const wire = shellBridge(fullState(many(600)), { detail: false })
+    const stringify = vi.spyOn(JSON, 'stringify')
+    const shells = () => stringify.mock.calls.filter(([value]) => typeof value === 'object' && value !== null && 'host' in value).length
+    renderHook(() => useAgentConnection(wire.bridge))
+    await act(async () => {})
+    expect(shells()).toBe(1)
+    expect(localStorage.getItem(SHELL_CACHE_KEY)).toBeNull()
+    for (let round = 0; round < 3; round++) {
+      act(() => wire.publish(fullState(many(600 + round))))
+      await act(async () => { await vi.advanceTimersByTimeAsync(SHELL_CACHE_INTERVAL_MS + 16) })
+    }
+    expect(shells()).toBe(1)
+    // Fewer threads may fit: it is tried again, and a small enough shell is kept.
+    act(() => wire.publish(fullState([thread('small', [])])))
+    await act(async () => { await vi.advanceTimersByTimeAsync(SHELL_CACHE_INTERVAL_MS + 16) })
+    expect(shells()).toBe(2)
+    expect(readShellCache()?.host.threads[0]?.id).toBe('small')
+    // Grown too large again, it is tried once more only after the retry.
+    act(() => wire.publish(fullState(many(600))))
+    await act(async () => { await vi.advanceTimersByTimeAsync(SHELL_CACHE_INTERVAL_MS + 16) })
+    expect(shells()).toBe(3)
+    act(() => wire.publish(fullState(many(601))))
+    await act(async () => { await vi.advanceTimersByTimeAsync(SHELL_CACHE_INTERVAL_MS + 16) })
+    expect(shells()).toBe(3)
+    // A minute on it is tried again by itself, with no new state, so a workspace that shrank in words alone is kept.
+    await act(async () => { await vi.advanceTimersByTimeAsync(SHELL_CACHE_RETRY_MS) })
+    expect(shells()).toBe(4)
   })
 
   it('never writes a pending shell after history is turned off or the connection unmounts', async () => {
@@ -278,7 +353,7 @@ describe('the startup shell cache', () => {
     act(() => wire.publish(fullState([thread('pending', [])])))
     act(() => wire.publish({ ...state, historyEnabled: false }))
     await act(async () => { await vi.advanceTimersByTimeAsync(16) })
-    await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(SHELL_CACHE_INTERVAL_MS) })
     expect(readShellCache()).toBeNull()
     act(() => wire.publish(state))
     await act(async () => { await vi.advanceTimersByTimeAsync(16) })
@@ -286,7 +361,7 @@ describe('the startup shell cache', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(16) })
     const before = localStorage.getItem(SHELL_CACHE_KEY)
     view.unmount()
-    await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(SHELL_CACHE_INTERVAL_MS) })
     expect(localStorage.getItem(SHELL_CACHE_KEY)).toBe(before)
   })
 
@@ -433,19 +508,124 @@ describe('a shell held for its frame', () => {
 })
 
 describe('shell updates while the main window is hidden', () => {
-  it('delivers a saved-draft notice without waiting for a suspended animation frame', async () => {
-    vi.spyOn(document, 'hidden', 'get').mockReturnValue(true)
+  it('holds a state while hidden without waiting for a suspended animation frame, feeds the draft store, and shows it once shown (#993)', async () => {
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true)
     const frame = vi.spyOn(window, 'requestAnimationFrame').mockReturnValue(1)
+    const drafts = vi.spyOn(ThreadDraftStore.prototype, 'receive')
     const initial = fullState([])
     const wire = shellBridge(initial)
     const { result } = renderHook(() => useAgentConnection(wire.bridge))
     await waitFor(() => expect(result.current.state).not.toBeNull())
+    const shown = result.current.state
+    drafts.mockClear()
     act(() => wire.publish({ ...initial, notice: 'Draft saved' }))
-    expect(result.current.state?.notice).toBe('Draft saved')
+    // Nobody sees the window: the state waits, but the draft store hears of it at once.
+    expect(result.current.state).toBe(shown)
+    expect(drafts).toHaveBeenCalledWith(expect.objectContaining({ notice: 'Draft saved' }))
     expect(frame).not.toHaveBeenCalled()
+    act(() => {
+      hidden.mockReturnValue(false)
+      document.dispatchEvent(new Event('visibilitychange'))
+    })
+    expect(result.current.state?.notice).toBe('Draft saved')
   })
 
-  it('flushes a pending shell when hidden and resumes batching when shown', async () => {
+  it('hands the draft store a draft held while hidden, and never an older state committing after it', async () => {
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    const drafts = vi.spyOn(ThreadDraftStore.prototype, 'receive')
+    const draft = (text: string, draftId: string) => ({ threadDrafts: [{ threadId: 'first', draftId, text, attachments: [], requestId: null, updatedAt: '2026-01-01T00:00:00.000Z' }] })
+    const initial = fullState([thread('first', [])])
+    const wire = shellBridge(initial, { detail: false })
+    const { result } = renderHook(() => useAgentConnection(wire.bridge))
+    await waitFor(() => expect(result.current.state).not.toBeNull())
+    drafts.mockClear()
+    act(() => {
+      // A broadcast arrives while the window shows and commits as a transition; before it renders the window hides and a
+      // newer draft arrives, which the store is handed at once. The older one then commits.
+      wire.publish({ ...initial, ...draft('older', '00000000-0000-4000-8000-000000000001') })
+      hidden.mockReturnValue(true)
+      wire.publish({ ...initial, ...draft('newer', '00000000-0000-4000-8000-000000000002') })
+    })
+    const handed = drafts.mock.calls.map(([state]) => state.threadDrafts?.[0]?.text)
+    expect(handed.at(-1)).toBe('newer')
+    expect(handed.slice(handed.indexOf('newer'))).not.toContain('older')
+  })
+
+  it('commits at once a state that turns Keep local history off while hidden, so the cached shell is cleared', async () => {
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(true)
+    const initial = fullState([thread('first', [])])
+    writeShellCache(cacheableShell(initial)!)
+    const wire = shellBridge(initial, { detail: false })
+    const { result } = renderHook(() => useAgentConnection(wire.bridge))
+    await waitFor(() => expect(result.current.state).not.toBeNull())
+    act(() => wire.publish({ ...initial, historyEnabled: false }))
+    await waitFor(() => expect(result.current.state?.historyEnabled).toBe(false))
+    expect(readShellCache()).toBeNull()
+  })
+
+  it('holds while main says the window is hidden though its page reports it visible, and catches up when main says it shows', async () => {
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    let visible: ((shown: boolean) => void) | undefined
+    const sotto = window.sotto
+    Object.assign(window, { sotto: { ...sotto, onWindowVisible: (listener: (shown: boolean) => void) => { visible = listener; return () => { visible = undefined } } } })
+    document.documentElement.setAttribute('data-window-hidden', '')
+    try {
+      const initial = fullState([])
+      const wire = shellBridge(initial, { detail: false })
+      const { result } = renderHook(() => useAgentConnection(wire.bridge))
+      await waitFor(() => expect(result.current.state).not.toBeNull())
+      act(() => wire.publish({ ...initial, notice: 'started hidden' }))
+      expect(result.current.state?.notice).toBe('')
+      act(() => { document.documentElement.removeAttribute('data-window-hidden'); visible?.(true) })
+      expect(result.current.state?.notice).toBe('started hidden')
+    } finally { document.documentElement.removeAttribute('data-window-hidden'); Object.assign(window, { sotto }) }
+  })
+
+  it('commits while hidden a state that adds a thread, and a command\'s own reply', async () => {
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(true)
+    const initial = fullState([thread('first', [])])
+    const wire = shellBridge(initial)
+    const { result } = renderHook(() => useAgentConnection(wire.bridge))
+    await waitFor(() => expect(result.current.state).not.toBeNull())
+    // The browser tools watch each thread's tasks from the threads committed, so a new thread does not wait (ADR-0029).
+    act(() => wire.publish(fullState([thread('first', []), thread('second', [])])))
+    await waitFor(() => expect(result.current.state?.host.threads.map(item => item.id)).toEqual(['first', 'second']))
+    vi.mocked(wire.bridge.command).mockResolvedValueOnce(agentShell({ ...fullState([thread('first', []), thread('second', [])]), notice: 'Replied' }))
+    await act(async () => { await result.current.command({ type: 'refresh' }) })
+    expect(result.current.state?.notice).toBe('Replied')
+  })
+
+  it('commits while hidden a request that comes, changes or goes and a turn that ends, and still holds one that only streams (#2156)', async () => {
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(true)
+    const asking = { id: 'approve-printf', kind: 'permission' as const, text: "printf 'two' > probe.txt", options: [],
+      context: { command: "printf 'two' > probe.txt", summaryAsk: 'waiting' as const } }
+    const working = { ...thread('first', []), status: 'running' as const }
+    const wire = shellBridge(fullState([working], 'first'))
+    const publish = (first: AgentThread, notice = ''): void => act(() => wire.publish({ ...fullState([first], 'first'), notice }))
+    const { result } = renderHook(() => useAgentConnection(wire.bridge))
+    await waitFor(() => expect(result.current.state).not.toBeNull())
+    const shownThread = (): AgentThread | undefined => result.current.state?.host.threads[0]
+    // The question or approval holds its agent until someone answers: it reaches the page, and whatever reads it, at once.
+    publish({ ...working, requests: [asking] })
+    expect(shownThread()?.requests.map(request => request.id)).toEqual(['approve-printf'])
+    // So does what arrives later under the same request, such as the command summary Sotto asked the provider for.
+    publish({ ...working, requests: [{ ...asking, context: { ...asking.context, summary: 'Writes a probe file.', summaryAsk: 'answered' } }] })
+    expect(shownThread()?.requests[0]?.context?.summary).toBe('Writes a probe file.')
+    // Work that changes no request and no turn still waits for the window to show (#993).
+    const shown = result.current.state
+    publish({ ...working, requests: shownThread()!.requests }, 'streamed')
+    expect(result.current.state).toBe(shown)
+    // An answered request leaves at once, and the turn that goes on after it is held until it ends, which shows at once.
+    publish({ ...working, requests: [] }, 'answered')
+    expect(shownThread()?.requests).toEqual([])
+    publish({ ...working, requests: [] }, 'replying')
+    expect(result.current.state?.notice).toBe('answered')
+    publish({ ...working, status: 'idle', lastTurn: { id: 'turn', status: 'completed' }, requests: [] }, 'finished')
+    expect(shownThread()?.status).toBe('idle')
+    expect(result.current.state?.notice).toBe('finished')
+  })
+
+  it('flushes a pending shell when hidden, holds what arrives while hidden, and resumes batching when shown', async () => {
     const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
     vi.spyOn(window, 'requestAnimationFrame').mockReturnValue(1)
     const cancel = vi.spyOn(window, 'cancelAnimationFrame')
@@ -459,10 +639,11 @@ describe('shell updates while the main window is hidden', () => {
       hidden.mockReturnValue(true)
       document.dispatchEvent(new Event('visibilitychange'))
     })
-    expect(result.current.state?.notice).toBe('pending')
+    // The frame it waited for is let go, and the shell is held with the window hidden.
     expect(cancel).toHaveBeenCalledWith(1)
+    expect(result.current.state?.notice).toBe('')
     act(() => wire.publish({ ...initial, notice: 'hidden' }))
-    expect(result.current.state?.notice).toBe('hidden')
+    expect(result.current.state?.notice).toBe('')
     act(() => {
       hidden.mockReturnValue(false)
       document.dispatchEvent(new Event('visibilitychange'))
@@ -471,24 +652,6 @@ describe('shell updates while the main window is hidden', () => {
     expect(result.current.state?.notice).toBe('hidden')
     act(() => wire.emit({ threadId: 'workshop', revision: 1, messages: [] }))
     expect(result.current.state?.notice).toBe('visible')
-  })
-
-  it('cancels the pending frame and visibility listener on unmount', async () => {
-    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
-    vi.spyOn(window, 'requestAnimationFrame').mockReturnValue(7)
-    const cancel = vi.spyOn(window, 'cancelAnimationFrame')
-    const add = vi.spyOn(document, 'addEventListener')
-    const remove = vi.spyOn(document, 'removeEventListener')
-    const initial = fullState([])
-    const wire = shellBridge(initial)
-    const { result, unmount } = renderHook(() => useAgentConnection(wire.bridge))
-    await waitFor(() => expect(result.current.state).not.toBeNull())
-    act(() => wire.publish({ ...initial, notice: 'pending' }))
-    const listener = add.mock.calls.find(([event]) => event === 'visibilitychange')?.[1]
-    expect(listener).toBeTypeOf('function')
-    unmount()
-    expect(cancel).toHaveBeenCalledWith(7)
-    expect(remove).toHaveBeenCalledWith('visibilitychange', listener)
   })
 })
 

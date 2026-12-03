@@ -1,8 +1,8 @@
 // @vitest-environment node
 import type { AgentHost } from '../../src/main/agents/host';
-import type { ProviderId } from '../../src/shared/agents';
+import type { ActiveProviderId, ProviderId } from '../../src/shared/agents';
 
-export interface RecordedRpc { id?: string | number; method?: string; params?: Record<string, unknown>; result?: Record<string, unknown> }
+export interface RecordedRpc { id?: string | number; method?: string; params?: Record<string, unknown>; result?: Record<string, unknown>; error?: { code?: number; message?: string } }
 
 /** Short reaper settings so a test can watch a session be stopped instead of waiting out a real hour. */
 export interface AdapterSessionOptions { reaperSweepMs?: number; sessionIdleMs?: number }
@@ -14,12 +14,12 @@ export interface AdapterSessionOptions { reaperSweepMs?: number; sessionIdleMs?:
  */
 export type AdapterContractSkips = Readonly<Partial<Record<'uncertain' | 'restart' | 'lazy' | 'sendStages'
   | 'activitySnapshots' | 'refreshThread' | 'threadEvents' | 'backgroundWork' | 'liveSettings'
-  | 'settingsConfirmation' | 'clientUpdate' | 'sendAnswerRunning' | 'attachedFiles' | 'questions', string>>>
+  | 'permissions' | 'settingsConfirmation' | 'clientUpdate' | 'sendAnswerRunning' | 'attachedFiles' | 'questions' | 'takeoverWhileHeld', string>>>
 
 export interface AdapterFixture {
   host: AgentHost; projectId: string; modelId: string; root: string
   /** The provider whose adapter this is, whose profile the contract holds its capabilities to. Absent for the in-memory fake. */
-  providerId?: ProviderId
+  providerId?: ActiveProviderId
   driver: {
     typeInProvider(sessionId: string, text: string): Promise<void>
     completeTurn(sessionId: string, text: string): Promise<void>

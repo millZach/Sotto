@@ -1,22 +1,24 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
-import { dirname, isAbsolute, join } from 'node:path'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { z } from 'zod'
 import { version as appVersion } from '../../../package.json'
 import { agentProjectSchema, attachmentReferences, type AgentHostSnapshot, type AgentMessage, type AgentModel, type AgentThread } from '../../shared/agents'
 import { mergeAgentActivities, type AgentActivity } from '../../shared/agentActivity'
 import type { AgentSkillCatalog } from '../../shared/agentSkills'
-import { AtomicJsonStore } from '../storage/atomicJsonStore'
+import { AtomicJsonStore, parseEntries } from '../storage/atomicJsonStore'
 import { ActivitySubscribers, certifyActivityView, cloneActivitySnapshot } from './activitySnapshots'
 import { BROWSER_MCP_SERVER, type BrowserAgentTools } from './browserAgentServer'
 import { cloneHostSnapshot } from './cloneHostSnapshot'
-import { cursorActivities, cursorImage, cursorTask, cursorTodos, CURSOR_THINKING_ID_PREFIX, type CursorPlace } from './cursorActivity'
+import { cursorActivities, cursorImage, cursorToolId, cursorTask, cursorTaskEnded, cursorTodos, CURSOR_THINKING_ID_PREFIX, type CursorPlace } from './cursorActivity'
 import { cursorCatalog, cursorModeArguments, cursorModelListSchema, cursorRuntimeMode, leastEffort, CURSOR_RUNTIME_MODES, type CursorModelFacts, type CursorRuntimeMode } from './cursorModels'
 import { cursorAnswer, cursorDecline, cursorPending, type CursorPending } from './cursorRequests'
+import { CursorSubagents } from './cursorSubagents'
 import { compareCursorVersions, cursorEnvironment, CursorRejected, CursorRpc, CursorUncertain, CURSOR_ACP_VERSION, CURSOR_CLI_VERSION, findCursorProgram,
   readCursorSignIn, readCursorVersion, writeCursorConfig, writeCursorSideConfig, type CursorFrame, type CursorProgram } from './cursorRpc'
-import type { ActivitySubscriptionOptions, AgentHost, AgentHostCommand, AgentHostResult, AgentSkillScope, ShortTextPrompt, ThreadHistorySource, ThreadHostEvent,
+import type { ActivitySubscriptionOptions, ProviderHost, AgentHostCommand, AgentHostResult, AgentSkillScope, ShortTextPrompt, ThreadHistorySource, ThreadHostEvent,
   ThreadLaunchProfiles, ThreadReadPurpose, ThreadSessionDraft, WatcherLaunchProfile } from './host'
+import { watcherMayWrite } from './host'
 import { needsPerson, unreadableRequest } from './nativeRequests'
 import { OpenSessions } from './openSessions'
 import { verifyFileMentions } from './promptFiles'
@@ -24,17 +26,19 @@ import { ProviderUnavailable } from './providerProblem'
 import { adapterItemCount, ProviderSnapshotPublisher } from './providerSnapshotPublisher'
 import { AdapterThreadChanges, restOf } from './adapterThreadChanges'
 import type { ActivityChangesListener, ActivityChangesSubscription } from './threadChanges'
-import { SessionReaper } from './sessionReaper'
+import { SessionReaper, busyHolds, type HeldSession } from './sessionReaper'
 import { markSendStage } from './sendStages'
 import { SIDE_WRITING_TIMEOUT_MS } from './sideWriting'
 import { settledThinking, thinkingSettledAs } from './thinkingActivity'
 import { ThreadMessageLog } from './threadMessageLog'
 import { acpImageBlocks, deliverAttachments, withAttachedFilesNote } from './attachedFiles'
+import type { MediaCapture, MediaFileCapture } from './threadMedia'
 import { effortAfterChange, validatePromptAttachments, validateThreadOptions } from './threadOptions'
 import { scopedThreadServers, type ScopedThreadTools, type ThreadMcpServer } from './threadToolServer'
 import { existingWorkingDirectory } from './threadWorktrees'
+import { markThreadRunningAfterAnswer } from './postAnswerRunning'
 import { markTurnActivity } from './turnActivity'
-import { WatcherProfileRefusal, validateWatcherProfile } from './watcherProfile'
+import { WatcherHistoryRefusal, WatcherProfileRefusal, validateWatcherProfile } from './watcherProfile'
 import { WATCHER_SYSTEM_PROMPT } from './watcherPrompt'
 import { assertWatcherPermission, assertWatcherPermissionChoice, watcherThreadTools } from './watcherProviderTools'
 import { WATCHER_COMPACTED_NOTE, watcherRequestLine } from './watcherRequestNote'
@@ -74,6 +78,8 @@ const aliasSchema = z.object({
   origins: z.array(originSchema).default([]), answeredRequestIds: z.array(z.string()).default([]),
 })
 type Alias = z.infer<typeof aliasSchema>
+/** Reads `cursor-threads.json`. Exported for the cross-engine rollback test, which proves a Rust host's save of it reads here (ADR-0214). */
+export const parseCursorThreadStore = parseEntries(aliasSchema)
 /**
  * How many answered request IDs a thread keeps. A request's ID carries the nonce of the process that asked, so one from
  * a process that has ended can never come again; the window covers every request a running process can hold open
@@ -180,6 +186,8 @@ class TurnPlaces {
     if (this.current !== 'thought') { this.current = 'thought'; this.thoughts++ }
     return `${this.key}-${this.thoughts - 1}`
   }
+  /** The key a tool call already has in this turn, without giving it one. */
+  known(nativeId: string): string | undefined { return this.toolKeys.get(nativeId) }
   tool(nativeId: string, opens: boolean): string {
     let key = this.toolKeys.get(nativeId)
     if (!key) { key = `${this.key}-${this.tools++}`; this.toolKeys.set(nativeId, key) }
@@ -229,6 +237,8 @@ interface Connection {
   effort: string | undefined
   replay: Replay | undefined
   commands: AgentSkillCatalog['skills'] | undefined
+  /** The subagents this process's session has running, as Cursor announces them (#2631). */
+  readonly subagents: CursorSubagents
 }
 type Pending = CursorPending & { readonly connection: Connection }
 
@@ -246,9 +256,13 @@ export interface CursorAcpOptions {
   startTimeoutMs?: number
   reaperSweepMs?: number
   sessionIdleMs?: number
+  /** Keeps a tool result's pictures (ADR-0170); absent while `inline-media` is off, when a step carries none. */
+  captureMedia?: MediaCapture
+  /** Reads an image Cursor generated from the file it saved it to (ADR-0170); absent while `inline-media` is off. */
+  captureMediaFile?: MediaFileCapture
 }
 
-export class CursorAcpHost implements AgentHost {
+export class CursorAcpHost implements ProviderHost {
   private readonly aliasStore: AtomicJsonStore<Record<string, Alias>>
   private readonly projectStore: AtomicJsonStore<AgentHostSnapshot['projects']>
   private aliases: Record<string, Alias> = {}
@@ -260,6 +274,8 @@ export class CursorAcpHost implements AgentHost {
   private readonly indexes = new Map<string, ThreadIndex>()
   private readonly threads = new Map<string, AgentThread>()
   private readonly connections = new Map<string, Connection>()
+  /** Generated images whose file is being read, by activity ID (ADR-0170). */
+  private readonly readingImages = new Set<string>()
   private readonly loading = new Map<string, Promise<Connection>>()
   private readonly stopping = new Map<string, Promise<void>>()
   private readonly turns = new Map<string, LiveTurn>()
@@ -305,16 +321,19 @@ export class CursorAcpHost implements AgentHost {
 
   constructor(private readonly userDataDirectory: string, private readonly options: CursorAcpOptions = {}) {
     this.configDirectory = options.configDirectory ?? join(userDataDirectory, 'cursor', 'config')
-    this.aliasStore = new AtomicJsonStore(join(userDataDirectory, 'cursor-threads.json'), z.record(z.string(), aliasSchema).parse, () => ({}))
+    this.aliasStore = new AtomicJsonStore(join(userDataDirectory, 'cursor-threads.json'), parseCursorThreadStore, () => ({}))
     this.projectStore = new AtomicJsonStore(join(userDataDirectory, 'cursor-projects.json'), z.array(agentProjectSchema).parse, () => [])
     this.reaper = new SessionReaper({
       ...(options.reaperSweepMs === undefined ? {} : { sweepEveryMs: options.reaperSweepMs }),
       ...(options.sessionIdleMs === undefined ? {} : { idleAfterMs: options.sessionIdleMs }),
       isWatched: id => this.observed.has(id),
       isBusy: id => this.busy(id),
+      whyBusy: id => busyHolds({ busy: this.working(id), request: this.asking(id) }),
       stop: id => this.stopSession(id),
     })
   }
+  /** The sessions the reaper tracks, why each is held, and each one's process (#2398). */
+  heldSessions(): HeldSession[] { return this.reaper.held(id => this.connections.get(id)?.rpc.pid) }
 
   // ---- What the adapter publishes ------------------------------------------------------------------------------------
 
@@ -517,7 +536,8 @@ export class CursorAcpHost implements AgentHost {
   private async handshake(rpc: CursorRpc): Promise<CursorClient> {
     let client: CursorClient | undefined
     await rpc.request('initialize', { protocolVersion: CURSOR_ACP_VERSION, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false,
-      _meta: { parameterizedModelPicker: true } }, clientInfo: { name: 'sotto', version: appVersion } }, value => { client = initializeSchema.parse(value) }, false, this.options.startTimeoutMs ?? 30_000)
+      // `subagents`: Cursor then announces each subagent and says when it really ends, which it does not say otherwise (#2631).
+      _meta: { parameterizedModelPicker: true, subagents: true } }, clientInfo: { name: 'sotto', version: appVersion } }, value => { client = initializeSchema.parse(value) }, false, this.options.startTimeoutMs ?? 30_000)
     if (client!.protocolVersion !== CURSOR_ACP_VERSION) throw new ProviderUnavailable('cannot-start', `Sotto speaks ACP ${CURSOR_ACP_VERSION}, and this Cursor client answered ACP ${client!.protocolVersion}.`)
     return client!
   }
@@ -527,7 +547,7 @@ export class CursorAcpHost implements AgentHost {
     if (!program || !this.state.connected) throw new Error('Connect Cursor before using its threads.')
     await writeCursorConfig(this.configDirectory, this.serverNames())
     const connection: Connection = { rpc: undefined as unknown as CursorRpc, nonce: randomUUID(), clientRevision: this.clientRevision, mode: alias.runtimeMode, watcher,
-      closing: false, model: undefined, effort: undefined, replay: undefined, commands: undefined }
+      closing: false, model: undefined, effort: undefined, replay: undefined, commands: undefined, subagents: new CursorSubagents() }
     const rpc = this.spawn(program, [...cursorModeArguments(alias.runtimeMode), 'acp'], cwd, frame => this.frame(id, connection, frame), () => this.processLost(id, connection))
     ;(connection as { rpc: CursorRpc }).rpc = rpc
     try { await this.handshake(rpc) }
@@ -596,6 +616,8 @@ export class CursorAcpHost implements AgentHost {
   private markOpenFailed(id: string, error: unknown): void {
     if (!this.aliases[id]) return
     this.thread(id).status = 'error'
+    // An earlier Watcher conversation in view is read only history: refusing to open it is not Cursor failing.
+    if (error instanceof WatcherHistoryRefusal) { this.emit(); return }
     this.state.error = error instanceof Error && error.message ? error.message : 'A Cursor thread could not be opened. Your thread is kept. Reconnect Cursor to try again.'
     this.emit()
   }
@@ -644,11 +666,13 @@ export class CursorAcpHost implements AgentHost {
   // ---- Sessions ------------------------------------------------------------------------------------------------------
 
   /** A thread being created or sent to, a prompt in flight, a session opening or an unanswered request hold a session open. */
-  private busy(id: string): boolean {
+  private busy(id: string): boolean { return this.working(id) || this.asking(id) }
+  /** Everything that holds a session in `busy` but an unanswered request. */
+  private working(id: string): boolean {
     const turn = this.turns.get(id)
     return this.dispatching.has(id) || this.loading.has(id) || this.stopping.has(id) || (turn !== undefined && !turn.ended)
-      || (this.threads.get(id)?.requests.length ?? 0) > 0
   }
+  private asking(id: string): boolean { return (this.threads.get(id)?.requests.length ?? 0) > 0 }
   /** This thread's session, opened on its own process when it has none: a thread is read by opening it. */
   private open(id: string): Promise<Connection> {
     const stopping = this.stopping.get(id)
@@ -698,6 +722,7 @@ export class CursorAcpHost implements AgentHost {
     if (!connection) return Promise.resolve()
     const work = (async () => {
       this.connections.delete(id); this.outdated.delete(id)
+      connection.subagents.clear(); this.publishSubagents(id, undefined)
       if (this.loaded.delete(id)) this.emit()
       this.log.release(id); this.reaper.forget(id)
       this.close(connection); await connection.rpc.closed
@@ -713,6 +738,7 @@ export class CursorAcpHost implements AgentHost {
     if (connection.closing || this.connections.get(id) !== connection) return
     this.connections.delete(id); this.outdated.delete(id); this.loaded.delete(id); this.log.release(id); this.reaper.forget(id)
     this.clearRequests(id)
+    connection.subagents.clear(); this.publishSubagents(id, undefined)
     this.endTurn(id, 'failed', PROCESS_LOST)
     this.emit()
   }
@@ -755,14 +781,34 @@ export class CursorAcpHost implements AgentHost {
     connection.effort = typeof effort === 'string' ? effort : undefined
   }
   /** Every frame from one thread's process. A request is answered on the process that asked, never another. */
+  /**
+   * The picture Cursor generated (ADR-0170), read from the file it saved it to once the step names one, off the update
+   * path, and added to the step when it lands. A step that holds it already, or is being read, reads nothing again.
+   */
+  private generatedImage(id: string, cwd: string, row: AgentActivity | undefined): void {
+    const path = row?.status === 'completed' && !row.media ? row.changes?.[0]?.path : undefined
+    if (!row || !path || !this.options.captureMediaFile || this.readingImages.has(row.id)) return
+    this.readingImages.add(row.id)
+    void this.options.captureMediaFile(isAbsolute(path) ? path : resolve(cwd, path), 'generated').then(media => {
+      const current = this.threads.get(id)?.activities?.find(record => record.id === row.id)
+      if (!media.length || !current || current.media || !this.aliases[id]) return
+      const thread = this.thread(id)
+      thread.activities = mergeAgentActivities(thread.activities, [{ ...current, media }]); this.emit(true)
+    }).catch(() => undefined).finally(() => this.readingImages.delete(row.id))
+  }
+
   private async frame(id: string, connection: Connection, frame: CursorFrame): Promise<void> {
     const alias = this.aliases[id]
     if (!alias || connection.closing) return
     const params = record(frame.params)
     if (frame.method === 'session/update') {
-      if (!params || (alias.cursorSessionId && params.sessionId !== alias.cursorSessionId)) return
-      const update = record(params.update)
-      if (!update) return
+      const update = record(params?.update)
+      if (!params || !update) return
+      if (alias.cursorSessionId && params.sessionId !== alias.cursorSessionId) {
+        // A running subagent's own session: only the subagents it starts and ends are read, so its requests reach the thread.
+        if (!connection.replay && this.connections.get(id) === connection && connection.subagents.owns(params.sessionId)) connection.subagents.apply(update, false)
+        return
+      }
       if (connection.replay) { this.replayUpdate(id, alias, connection.replay, update); return }
       if (this.connections.get(id) !== connection) return
       this.liveUpdate(id, alias, connection, update)
@@ -777,14 +823,19 @@ export class CursorAcpHost implements AgentHost {
     if (['cursor/update_todos', 'cursor/task', 'cursor/generate_image'].includes(frame.method)) {
       // Cursor tells the client about these and waits for nothing but an acknowledgement.
       const thread = this.thread(id), previous = thread.activities ?? []
+      const task = frame.method === 'cursor/task' && typeof params?.toolCallId === 'string' ? params.toolCallId : undefined
+      if (task) connection.subagents.describe(task, params?.description)
       const rows = frame.method === 'cursor/update_todos' ? cursorTodos(frame.params, place(undefined, false), previous)
-        : frame.method === 'cursor/task' ? cursorTask(frame.params, place(params?.toolCallId, false), previous, true)
+        : frame.method === 'cursor/task' ? cursorTask(frame.params, place(params?.toolCallId, false), previous, true, task !== undefined && connection.subagents.running(task))
         : cursorImage(frame.params, place(params?.toolCallId, false), previous)
       if (rows.length) { thread.activities = mergeAgentActivities(previous, rows); this.emit(true) }
+      if (frame.method === 'cursor/generate_image') this.generatedImage(id, alias.cwd, rows[0])
       void connection.rpc.reply(frame.id, {}).catch(() => undefined)
       return
     }
-    if (frame.method === 'session/request_permission' && alias.cursorSessionId && params?.sessionId !== alias.cursorSessionId) { connection.rpc.refuse(frame.id); return }
+    // A running subagent asks on its own session; what it asks is the thread's, as it was before Cursor named its sessions.
+    if (frame.method === 'session/request_permission' && alias.cursorSessionId && params?.sessionId !== alias.cursorSessionId
+      && !connection.subagents.owns(params?.sessionId)) { connection.rpc.refuse(frame.id); return }
     const asked = cursorPending(frame.id, frame.method, frame.params, id)
     if (!asked) {
       connection.rpc.refuse(frame.id)
@@ -802,6 +853,9 @@ export class CursorAcpHost implements AgentHost {
     if (connection.watcher) {
       try { await this.launchProfile(id, connection.rpc) } catch { return }
       if (this.connections.get(id) !== connection || connection.closing) return
+      // Watcher's own question tool is closed to it (#2228): it would hold Watcher's turn, so Watcher asks with ask_user.
+      // Cursor's own cancel, which carries no words; Watcher's prompt names ask_user.
+      if (pending.request.kind === 'question') { void connection.rpc.reply(frame.id, cursorDecline(pending)).catch(() => undefined); return }
     }
     if (this.indexOf(id, alias).wasAnswered(requestId)) { void connection.rpc.reply(frame.id, cursorDecline(pending)).catch(() => undefined); return }
     if (this.pending.size >= 128) { void connection.rpc.reply(frame.id, cursorDecline(pending)).catch(() => undefined); return }
@@ -819,6 +873,7 @@ export class CursorAcpHost implements AgentHost {
       return
     }
     if (kind === 'config_option_update') { this.readSettings(connection, update); return }
+    if (kind === 'subagent_spawned' || kind === 'subagent_state_update') { this.taken(id); this.subagentChanged(id, connection, connection.subagents.apply(update, true)); return }
     if (!['user_message_chunk', 'agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update', 'plan'].includes(kind)) { this.taken(id); return }
     const content = record(update.content)
     const words = content?.type === 'text' && typeof content.text === 'string' ? content.text : undefined
@@ -858,8 +913,31 @@ export class CursorAcpHost implements AgentHost {
     }
     const key = kind === 'agent_thought_chunk' ? turn.places.thought()
       : typeof update.toolCallId === 'string' && (kind === 'tool_call' || kind === 'tool_call_update') ? turn.places.tool(update.toolCallId, kind === 'tool_call') : undefined
-    const rows = cursorActivities(update, { turnId: turn.places.key, afterMessageId: this.log.lastMessageId(id), cwd: alias.cwd, key }, thread.activities, true)
+    const rows = cursorActivities(update, { turnId: turn.places.key, afterMessageId: this.log.lastMessageId(id), cwd: alias.cwd, key }, thread.activities, true, this.options.captureMedia)
     if (rows.length) { thread.activities = mergeAgentActivities(thread.activities, rows); this.emit(kind === 'agent_thought_chunk') }
+    // A Task tool call that returns with `isBackground` has moved its subagent to the background, still running.
+    if (kind === 'tool_call_update' && typeof update.toolCallId === 'string' && record(update.rawOutput)?.isBackground === true
+      && connection.subagents.backgrounded(update.toolCallId)) this.publishSubagents(id, connection)
+  }
+  /** A subagent of the thread's own session started or ended. An ending settles its row; the thread's background work follows. */
+  private subagentChanged(id: string, connection: Connection, change: ReturnType<CursorSubagents['apply']>): void {
+    if (!change) return
+    if (typeof change === 'object' && change.toolCallId) {
+      const thread = this.thread(id), key = this.turns.get(id)?.places.known(change.toolCallId)
+      const row = key ? thread.activities?.find(item => item.id === `cursor-agent-${key}`) : undefined
+      if (row && row.status === 'running') thread.activities = mergeAgentActivities(thread.activities, [cursorTaskEnded(row, change.ended)])
+      if (row) this.emit()
+    }
+    this.publishSubagents(id, connection)
+  }
+  /** The thread's background work is its own process's subagents in the background; a process that is not the thread's has none. */
+  private publishSubagents(id: string, connection: Connection | undefined): void {
+    const thread = this.threads.get(id); if (!thread) return
+    const working = connection && this.connections.get(id) === connection ? connection.subagents.working : []
+    const before = thread.backgroundWork ?? []
+    if (before.length === working.length && before.every((work, index) => work.id === working[index]!.id && work.label === working[index]!.label)) return
+    if (working.length) thread.backgroundWork = working; else delete thread.backgroundWork
+    this.changed(id); this.emit()
   }
   /** One update of a `session/load` replay: whole messages and finished work, in order, with no time or ID of Cursor's own. */
   private replayUpdate(id: string, alias: Alias, replay: Replay, update: Record<string, unknown>): void {
@@ -894,8 +972,21 @@ export class CursorAcpHost implements AgentHost {
     }
     const key = kind === 'agent_thought_chunk' ? turn.thought()
       : typeof update.toolCallId === 'string' && (kind === 'tool_call' || kind === 'tool_call_update') ? turn.tool(update.toolCallId, kind === 'tool_call') : undefined
-    const rows = cursorActivities(update, { turnId: turn.key, afterMessageId: replay.messages.at(-1)?.id, cwd: alias.cwd, key }, replay.activities, false)
+    const rows = cursorActivities(update, { turnId: turn.key, afterMessageId: replay.messages.at(-1)?.id, cwd: alias.cwd, key }, replay.activities, false, this.replayCapture(id, key))
     if (rows.length) replay.activities = mergeAgentActivities(replay.activities, rows)
+  }
+  /**
+   * A replay projects into rows of its own, so a step's pictures would be hashed again on every read of the history. The
+   * thread's saved row for the same step answers instead when it holds as many: it is looked up only for an update that
+   * carries pictures, never for one with words alone.
+   */
+  private replayCapture(id: string, key: string | undefined): MediaCapture | undefined {
+    const capture = this.options.captureMedia
+    if (!capture || !key) return capture
+    return (pictures, source) => {
+      const saved = this.threads.get(id)?.activities?.find(row => row.id === cursorToolId(key))?.media
+      return saved && saved.length >= pictures.length ? saved : capture(pictures, source)
+    }
   }
   /** A replay into the thread's log: what the store holds is recognised, and a reply streamed longer than its replay is kept. */
   private mergeReplay(id: string, replay: Replay): void {
@@ -920,13 +1011,20 @@ export class CursorAcpHost implements AgentHost {
     if (!turn || turn.ended) return
     turn.ended = true; turn.taken = true; turn.wake?.()
     const thread = this.threads.get(id); if (!thread) return
+    // Cursor answers a prompt only once every subagent it started has ended (or, on a stop, been told to), so none still
+    // runs; a process lost with the turn took its subagents with it.
+    this.connections.get(id)?.subagents.clear()
+    if (thread.backgroundWork) delete thread.backgroundWork
     thread.status = status === 'failed' ? 'error' : 'idle'
     thread.lastTurn = { id: turn.places.key, status }
     const thoughts = settledThinking(CURSOR_THINKING_ID_PREFIX, thread.activities ?? [], thinkingSettledAs(status), true)
     const settled = thoughts.length ? mergeAgentActivities(thread.activities, thoughts) : thread.activities
     // Work still running when its turn ended has an outcome nobody saw, unless the turn was stopped.
+    // A subagent's own agent ended with the turn too, whatever the row can say of its outcome: the roster must not count it
+    // as working for good (#2631).
     const closed = settled?.map(row => row.status === 'running' && row.kind !== 'turn' && row.kind !== 'plan' && row.turnId === turn.places.key
-      ? { ...row, status: status === 'completed' ? 'completed' as const : status === 'interrupted' ? 'interrupted' as const : 'unknown' as const } : row)
+      ? { ...row, status: status === 'completed' ? 'completed' as const : status === 'interrupted' ? 'interrupted' as const : 'unknown' as const,
+        ...(row.agents ? { agents: row.agents.map(agent => agent.status === 'running' ? { ...agent, status: status === 'completed' ? 'completed' : 'interrupted' } : agent) } : {}) } : row)
     thread.activities = markTurnActivity(closed, { provider: 'cursor', turnId: turn.places.key, status, ...(error ? { error } : {}) })
     this.changed(id)
     this.reaper.touch(id)
@@ -1193,6 +1291,8 @@ export class CursorAcpHost implements AgentHost {
     if (this.pending.get(command.requestId) !== pending || this.connections.get(command.threadId) !== connection) return { accepted: false, uncertain: true }
     try { await connection.rpc.reply(pending.wireId, result); this.removeRequest(command.requestId) }
     catch { pending.request.delivery = 'uncertain'; this.changed(command.threadId); this.emit(); return { accepted: false, uncertain: true } }
+    const turn = this.turns.get(command.threadId)
+    if (markThreadRunningAfterAnswer(this.threads.get(command.threadId), turn && !turn.ended ? turn.places.key : undefined)) this.changed(command.threadId)
     this.emit(); return { accepted: true }
   }
   private async interrupt(id: string, alias: Alias, watcherGuard?: () => void): Promise<AgentHostResult> {
@@ -1245,7 +1345,7 @@ export class CursorAcpHost implements AgentHost {
    */
   async writeShortText(id: string, prompt: ShortTextPrompt, signal?: AbortSignal): Promise<string | null> {
     const generation = this.generation
-    if (await this.launchProfiles?.profileFor(id).catch(() => undefined)) return null
+    if (await this.checkLaunchProfile(id) && !watcherMayWrite(prompt.purpose)) return null
     const alias = this.aliases[id], program = this.program
     if (!this.state.connected || !program || !alias?.cursorSessionId) return null
     const cwd = await existingWorkingDirectory(alias.cwd)
@@ -1275,7 +1375,8 @@ export class CursorAcpHost implements AgentHost {
       if (signal?.aborted) return null
       await this.handshake(writer)
       await writer.request('session/new', { cwd, mcpServers: [] }, value => { sessionId = sessionNewSchema.parse(value).sessionId })
-      const side: Connection = { rpc: writer, nonce: '', clientRevision: this.clientRevision, mode: 'approval-required', watcher: false, closing: false, model: undefined, effort: undefined, replay: undefined, commands: undefined }
+      const side: Connection = { rpc: writer, nonce: '', clientRevision: this.clientRevision, mode: 'approval-required', watcher: false, closing: false, model: undefined, effort: undefined, replay: undefined, commands: undefined,
+        subagents: new CursorSubagents() }
       await this.applySettings(alias, side, writer, sessionId, alias.modelId, leastEffort(this.model(alias.modelId)))
       await writer.request('session/set_config_option', { sessionId, configId: 'mode', value: 'ask' })
       let ended = ''

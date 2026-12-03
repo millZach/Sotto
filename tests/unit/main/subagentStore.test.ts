@@ -3,7 +3,7 @@ import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { SubagentStore } from '../../../src/main/agents/subagentStore'
+import { SubagentStore, subagentActivityClassification } from '../../../src/main/agents/subagentStore'
 import type { AgentActivity, ObservedAgent } from '../../../src/shared/agentActivity'
 import { subagentAssignmentsPageSchema, subagentChangeSchema, subagentPageSchema } from '../../../src/shared/subagents'
 
@@ -114,6 +114,19 @@ describe('retained subagent roster', () => {
     store.close(); store.open()
     expect(store.assignments({ threadId: 'thread', agentId: 'agent' }).assignments[0]!.result).toBe('Recovered result')
   })
+  // #2323: Claude stamped a failed launch 2 ms after its call, Sotto stamped the call on receipt 6 ms after, and the
+  // failure, older than the start on the record, was dropped, leaving the agent counted forever.
+  it.each(['running', 'unknown'] as const)('takes an ending stamped earlier than a %s start, whose clock was Sotto\'s', async state => {
+    const { store } = await fixture()
+    store.ingest('thread', [observation({ observedAt: at(6), startedAt: at(6) })])
+    if (state === 'unknown') { store.close(); store.open() }
+    expect(store.summary('thread')).toMatchObject(state === 'unknown' ? { unknown: 1 } : { working: 1 })
+    const ended = store.ingest('thread', [observation({ observedAt: at(2), startedAt: at(6), status: 'failed', completedAt: at(2), message: 'Concurrent subagent limit reached.' })])
+    expect(ended?.summary).toMatchObject({ working: 0, unknown: 0, failed: 1 })
+    // A running sighting stamped before the ending cannot bring it back.
+    expect(store.ingest('thread', [observation({ observedAt: at(1), title: 'Late running sighting' })])).toBeUndefined()
+    expect(store.summary('thread')).toMatchObject({ working: 0, unknown: 0, failed: 1 })
+  })
   it('uses indexed cursors to page roster and assignment history without duplicates', async () => {
     const { store } = await fixture()
     store.ingest('thread', Array.from({ length: 123 }, (_, i) => observation({ id: `agent-${i}`, status: 'completed' })))
@@ -221,6 +234,14 @@ describe('retained subagent roster', () => {
     expect(store.work).toEqual({ indexedReads: 0, rowWrites: 0, assignmentWrites: 0, classificationWrites: 0, pageRowsRead: 0 })
     expect(store.activity('thread', original.id, 'epoch')).toEqual({
       id: original.id, turnId: 'turn', sequence: 0, kind: 'subagent', status: 'completed', title: 'Subagent', parentId: 'parent',
+      agents: [{ id: 'agent', assignmentId: 'first', status: 'running' }],
+    })
+    // Placement and timing metadata are structural (word-free) and survive classification (ADR-0016).
+    expect(subagentActivityClassification({
+      ...original, afterMessageId: 'msg-1', startedAt: at(0), completedAt: at(5), timingSource: 'observed', durationMs: 5_000,
+    })).toEqual({
+      id: original.id, turnId: 'turn', sequence: 0, kind: 'subagent', status: 'completed', title: 'Subagent',
+      afterMessageId: 'msg-1', parentId: 'parent', startedAt: at(0), completedAt: at(5), timingSource: 'observed', durationMs: 5_000,
       agents: [{ id: 'agent', assignmentId: 'first', status: 'running' }],
     })
     expect(store.work.indexedReads).toBe(2)

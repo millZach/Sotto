@@ -6,25 +6,50 @@ import SottoCore
 /// whole box opens its choices.
 struct NewThreadSheet: View {
     @EnvironmentObject var model: AppModel
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismiss) private var systemDismiss
+    @Environment(\.sheetClose) private var sheetClose
+    /// Closes the sheet: Sotto's own over the page on the Duo held sideways, iOS's anywhere else.
+    private func dismiss() { if let sheetClose { sheetClose() } else { systemDismiss() } }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var typeSize
     let opened: (ThreadRef) -> Void
     private enum Step: Equatable { case computer, project, folders, options }
     @State private var step = Step.computer
+    @Environment(\.duoLayout) private var duo
+    /// Folded, the strip's width: what stands beside the clock keeps clear of it, and everything under it runs to the
+    /// sheet's own margin, as the question sheet does (Zach's pick A, November 9, 2026, round 5).
+    private var foldedStrip: CGFloat { if case .folded(let strip) = duo { return strip } else { return 0 } }
+    /// Folded, where the sheet's left edge stands on the screen, and so how far in from its right edge the strip
+    /// reaches: the title row and the step bar end there (`DuoLayout.stripReach`).
+    @State private var sheetLeft: CGFloat = 0
+    private var stripReach: CGFloat { duo.stripReach(sheetLeft: sheetLeft) }
     /// Whether the last move went forward, so the next page slides in from the side it came from.
     @State private var forward = true
+    @State private var presses = 0
+    @State private var openedCount = 0
     @State private var hostID = ""
     @State private var projectID: String?
     @State private var folder: FolderListing?
     @State private var modelID = ""
     @State private var effort = ""
+    @State private var pickedSpeed: String?
     @State private var permissionID = ""
     @State private var workingCopy = WorkingCopy.shared
     /// A permission default that would let the thread act without asking, held back because this computer doesn't
     /// let this iPhone answer. Cleared once the user picks a permission themselves.
     @State private var heldBack = false
+    /// Folded or held sideways, how tall the sheet stands, the room its step has, and how tall the step's content stands
+    /// in its scroll view, so the sheet fits its step (`stepFit`).
+    @State private var sheetHeight: CGFloat = 0
+    @State private var pageRoom: CGFloat = 0
+    @State private var stepHeight: CGFloat?
     private var models: [ThreadModel] { model.creationModels(hostID) }
     private var chosenModel: ThreadModel? { models.first { $0.id == modelID } }
+    private var speeds: [ModelSpeed] { chosenModel?.creationSpeeds ?? [] }
+    private var speed: String {
+        let preferred = pickedSpeed ?? model.live[hostID]?.shell?.configuration?.newThreadSpeed
+        return speeds.first { $0.id == preferred }?.id ?? ThreadSettings.standard
+    }
     private var busy: Bool { model.creatingHostID != nil }
     private var computerName: String { model.name(hostID) }
     private var project: Project? { model.projects(hostID).first { $0.id == projectID } }
@@ -33,55 +58,115 @@ struct NewThreadSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            header
-            StepBar(filled: stepNumber)
-                .padding(.horizontal, Space.gutter)
-            Text(stepLabel)
-                .font(.sotto(.caption, .semibold)).foregroundStyle(Palette.muted)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, Space.gutter).padding(.top, Space.s2)
+            header.padding(.trailing, max(0, stripReach - Space.s2))
+            // On the Duo the bars and the page's own heading say where you are, so the step's words go to VoiceOver alone
+            // and the footer that only repeated them goes (Zach's pick B, November 9, 2026).
+            if duo != .none {
+                StepBar(filled: stepNumber)
+                    .padding(.horizontal, Space.gutter)
+                    .padding(.trailing, max(0, stripReach - Space.gutter))
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(stepLabel)
+            } else {
+                StepBar(filled: stepNumber)
+                    .padding(.horizontal, Space.gutter)
+                Text(stepLabel)
+                    .font(.sotto(.caption, .semibold)).foregroundStyle(Palette.muted)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, Space.gutter).padding(.top, Space.s2)
+            }
+            if let notice = model.shareNotice {
+                Text(notice).font(.sotto(.small)).foregroundStyle(Palette.muted)
+                    .frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, Space.gutter).padding(.top, Space.s1)
+            }
             ZStack { page }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipped()
+                .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { pageRoom = $0 }
             footer
         }
+        .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { sheetHeight = $0 }
+        .sheetLeft($sheetLeft)
+        .preference(key: RequestSheetFit.self, value: sheetClose == nil ? nil : stepFit)
+        .modifier(FoldedStepDetents(on: foldedStrip > 0, fit: stepFit))
+        .ignoresSafeArea(.container, edges: foldedStrip > 0 ? .trailing : [])
         .foregroundStyle(Palette.ink)
-        .background { NewThreadBackground() }
+        // In Sotto's own sheet, held sideways on the Duo, the ground runs on up behind the grabber, where the sheet's own
+        // darker ground showed in a cap that ended in a seam across the sheet (the Duo design climb's round 6).
+        .background { NewThreadBackground().padding(.top, sheetClose == nil ? 0 : -DuoSheetLayer.grabber) }
+        .environment(\.sottoOnSheet, true)
         .presentationDragIndicator(.visible)
         .interactiveDismissDisabled(busy)
-        .onAppear { model.creationFeedback = nil }
+        .preference(key: DuoSheetHeld.self, value: busy)
+        .onAppear { model.creationFeedback = nil; startOnTheOnlyComputer() }
         .onChange(of: modelID) { _, _ in resetOptions() }
     }
+
+    /// Held sideways, Sotto's own sheet is as tall as its step, as the question sheet fits its choices, where a full-height
+    /// sheet left its lower half blank. It never stands shorter than `stepFloor`, so the step bar and the sheet's top keep
+    /// still between the steps that hold less than that. Choosing a folder takes the full height (Zach's round 7 pick A,
+    /// November 10, 2026). Folded, iOS's sheet fits its step the same way, on the same floor, where its last choice ended
+    /// with a fifth of the sheet empty; at the accessibility text sizes it stays full height, as the question sheet does
+    /// (his round 8 pick A, November 10, 2026).
+    private var stepFit: CGFloat? {
+        guard sheetClose != nil || (foldedStrip > 0 && !typeSize.isAccessibilitySize),
+              step != .folders, let stepHeight, sheetHeight > 0 else { return nil }
+        let rest = sheetHeight - pageRoom
+        return max(rest + stepHeight, Self.stepFloor - DuoSheetLayer.grabber)
+    }
+    /// The least the fitted sheet stands, the sideways sheet's grabber included: room for the step bar, a step's heading
+    /// and two rows of choices, two to a row.
+    static let stepFloor: CGFloat = 400
 
     // MARK: Header, steps and footer
 
     private var header: some View {
-        ZStack {
-            Text("New thread").font(.sotto(.lead, .bold)).foregroundStyle(Palette.ink)
-                .accessibilityAddTraits(.isHeader)
-            HStack {
-                if step == .computer {
-                    cancelButton
-                    Spacer(minLength: Space.s2)
-                } else {
-                    Button { back() } label: {
-                        HStack(spacing: Space.s1) {
-                            Image(systemName: "chevron.left").font(.system(size: 14, weight: .semibold)).accessibilityHidden(true)
-                            Text("Back")
-                        }
-                    }
-                    .buttonStyle(PillButtonStyle(kind: .ghost))
-                    .disabled(busy)
-                    .accessibilityLabel("Back")
-                    .accessibilityHint("Returns to the step before.")
-                    Spacer(minLength: Space.s2)
-                    cancelButton
+        Group {
+            if typeSize.isAccessibilitySize {
+                // At the largest sizes the title takes its own line under Back and Cancel: centred between them, it ran
+                // into both ("CancelNew thread").
+                VStack(alignment: .leading, spacing: Space.s1) {
+                    headerButtons
+                    headerTitle.padding(.horizontal, Space.s3)
+                }
+            } else {
+                ZStack {
+                    headerTitle
+                    headerButtons
                 }
             }
         }
         .frame(minHeight: 48)
         .padding(.horizontal, Space.s2)
         .padding(.top, Space.s3)
+    }
+
+    private var headerTitle: some View {
+        Text("New thread").font(.sotto(.lead, .bold)).foregroundStyle(Palette.ink)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private var headerButtons: some View {
+        HStack {
+            if step == .computer {
+                cancelButton
+                Spacer(minLength: Space.s2)
+            } else {
+                Button { back() } label: {
+                    HStack(spacing: Space.s1) {
+                        Image(systemName: "chevron.left").iconFont(14, weight: .semibold).accessibilityHidden(true)
+                        Text("Back")
+                    }
+                }
+                .buttonStyle(PillButtonStyle(kind: .ghost))
+                .disabled(busy)
+                .accessibilityLabel("Back")
+                .accessibilityHint("Returns to the step before.")
+                Spacer(minLength: Space.s2)
+                cancelButton
+            }
+        }
     }
 
     private var cancelButton: some View {
@@ -129,8 +214,8 @@ struct NewThreadSheet: View {
 
     @ViewBuilder private var footer: some View {
         switch step {
-        case .computer: FooterHint(text: String(localized: "Choose a computer to continue."))
-        case .project: FooterHint(text: String(localized: "Choose a project to continue."))
+        case .computer: if duo == .none { FooterHint(text: String(localized: "Choose a computer to continue.")) }
+        case .project: if duo == .none { FooterHint(text: String(localized: "Choose a project to continue.")) }
         case .folders: EmptyView()
         case .options: openButton
         }
@@ -138,9 +223,12 @@ struct NewThreadSheet: View {
 
     private var openButton: some View {
         Button {
+            presses += 1
             Task {
                 if let ref = await model.createThread(on: hostID, projectID: projectID, folder: folder, modelID: modelID,
-                                                     effort: effort, permissionID: permissionID, workingCopy: workingCopy) {
+                                                     effort: effort, permissionID: permissionID, workingCopy: workingCopy,
+                                                     speed: speeds.isEmpty ? nil : speed) {
+                    self.openedCount += 1
                     dismiss(); opened(ref)
                 }
             }
@@ -151,10 +239,12 @@ struct NewThreadSheet: View {
             }
         }
         .buttonStyle(ActionStyle(wide: true))
+        .sensoryFeedback(.impact(flexibility: .soft), trigger: presses)
+        .sensoryFeedback(.success, trigger: openedCount)
         .disabled(!canCreate)
         .accessibilityIdentifier("open-new-thread")
         .padding(.horizontal, Space.gutter).padding(.vertical, Space.s3)
-        .overlay(alignment: .top) { Rectangle().fill(Palette.hairline).frame(height: 1) }
+        .overlay(alignment: .top) { Rectangle().fill(Palette.hairline).frame(height: 1).ignoresSafeArea(.container, edges: .horizontal) }
     }
 
     // MARK: Step 1: a computer
@@ -163,7 +253,7 @@ struct NewThreadSheet: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 StepTitle(title: String(localized: "Where should it run?"), subtitle: String(localized: "Threads run on a computer with Sotto open."))
-                VStack(spacing: Space.s2) {
+                PickList {
                     ForEach(model.computers, id: \.hostID) { computer in
                         Button { chooseComputer(computer.hostID) } label: {
                             PickRow(title: computer.name, detail: computerDetail(computer.hostID),
@@ -182,6 +272,7 @@ struct NewThreadSheet: View {
                 }
             }
             .pagePadding()
+            .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { stepHeight = $0 }
         }
     }
 
@@ -205,11 +296,11 @@ struct NewThreadSheet: View {
                     .padding(.bottom, Space.s5)
                 StepTitle(title: String(localized: "Which project?"), subtitle: String(localized: "The thread works in this folder."))
                 connectionNotice
-                VStack(spacing: Space.s2) {
+                PickList {
                     ForEach(model.projects(hostID)) { project in
                         Button { projectID = project.id; folder = nil; chooseOptions() } label: {
                             PickRow(title: project.title, detail: projectDetail(project)) {
-                                Image(systemName: "folder").font(.system(size: 17, weight: .medium)).foregroundStyle(Palette.accentText)
+                                Image(systemName: "folder").iconFont(17, weight: .medium).foregroundStyle(Palette.accentText)
                             }
                         }
                         .buttonStyle(PressStyle())
@@ -218,7 +309,7 @@ struct NewThreadSheet: View {
                     }
                     Button { go(.folders, forward: true) } label: {
                         PickRow(title: String(localized: "Browse another folder"), detail: String(localized: "Folders on \(computerName)", comment: "%@ is the computer's name.")) {
-                            Image(systemName: "folder.badge.plus").font(.system(size: 17, weight: .medium)).foregroundStyle(Palette.accentText)
+                            Image(systemName: "folder.badge.plus").iconFont(17, weight: .medium).foregroundStyle(Palette.accentText)
                         }
                     }
                     .buttonStyle(PressStyle())
@@ -231,6 +322,7 @@ struct NewThreadSheet: View {
                 }
             }
             .pagePadding()
+            .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { stepHeight = $0 }
         }
     }
 
@@ -277,6 +369,7 @@ struct NewThreadSheet: View {
                 ForEach(model.pendingCreations.filter { $0.hostID == hostID }) { CreationPendingRow(operation: $0).padding(.top, Space.s3) }
             }
             .pagePadding()
+            .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { stepHeight = $0 }
         }
     }
 
@@ -289,18 +382,33 @@ struct NewThreadSheet: View {
     private var fields: some View {
         VStack(alignment: .leading, spacing: Space.s2) {
             FieldBox(label: String(localized: "Model", comment: "The field for the model a new thread uses."), value: chosenModel.map(modelName) ?? String(localized: "Choose a model"), identifier: "new-thread-model") {
+                let lineup = ModelLineup.split(models)
                 Picker("Model", selection: $modelID) {
                     if chosenModel == nil {
                         Text("Saved model unavailable — choose a model").tag(modelID).selectionDisabled(true)
                     }
-                    ForEach(models) { value in Text(modelName(value)).tag(value.id) }
+                    ForEach(lineup.latest) { value in Text(modelName(value)).tag(value.id) }
+                }
+                // Older models of each line wait in a closed submenu (ADR-0171).
+                if !lineup.legacy.isEmpty {
+                    Menu("Legacy") {
+                        Picker("Legacy", selection: $modelID) {
+                            ForEach(lineup.legacy) { value in Text(modelName(value)).tag(value.id) }
+                        }
+                    }
                 }
             }
             if let chosenModel, let efforts = chosenModel.reasoningEfforts, !efforts.isEmpty {
-                FieldBox(label: String(localized: "Effort", comment: "The field for how hard a new thread's model reasons."), value: effort.isEmpty ? String(localized: "Choose an effort") : effort.capitalized, identifier: "new-thread-effort") {
+                FieldBox(label: String(localized: "Effort", comment: "The field for how hard a new thread's model reasons."), value: effort.isEmpty ? String(localized: "Choose an effort") : EffortWords.name(effort), identifier: "new-thread-effort") {
                     Picker("Effort", selection: $effort) {
-                        ForEach(efforts, id: \.self) { Text($0.capitalized).tag($0) }
+                        ForEach(efforts, id: \.self) { Text(EffortWords.name($0)).tag($0) }
                     }
+                }
+            }
+            if !speeds.isEmpty {
+                FieldBox(label: String(localized: "Speed", comment: "The thread setting for how fast its agent answers."),
+                         value: ThreadSettings.speedName(speed, offered: speeds), identifier: "new-thread-speed") {
+                    SpeedChoices(speeds: speeds, speed: speed, providerID: chosenModel?.providerId) { pickedSpeed = $0 }
                 }
             }
             if let chosenModel { permissionField(chosenModel) }
@@ -331,7 +439,7 @@ struct NewThreadSheet: View {
             FieldNote(text: String(localized: "\(computerName) hasn’t let this iPhone answer, so this thread starts by asking.", comment: "%@ is the computer's name."), warm: true)
                 .accessibilityIdentifier("new-thread-permission-held-back")
         } else if !mayAnswer {
-            FieldNote(text: String(localized: "This iPhone can start a thread that asks before acting. To answer its permissions here, turn on Can answer in this computer’s Settings › Hosts & phones."))
+            FieldNote(text: String(localized: "\(computerName) hasn’t let this iPhone answer, so this thread starts by asking.", comment: "%@ is the computer's name."))
         }
     }
 
@@ -375,6 +483,15 @@ struct NewThreadSheet: View {
         withAnimation(reduceMotion ? .easeInOut(duration: 0.2) : .spring(response: 0.44, dampingFraction: 0.86)) { step = next }
     }
 
+    /// With one computer able to take the thread, the sheet opens on its projects: a first step with one live row decided
+    /// nothing (#1856). The computer's chip still opens the list.
+    private func startOnTheOnlyComputer() {
+        let online = model.computers.filter { model.online($0.hostID) }
+        guard step == .computer, hostID.isEmpty, online.count == 1, let only = online.first else { return }
+        hostID = only.hostID
+        step = .project
+    }
+
     private func chooseComputer(_ id: String) {
         if id != hostID { projectID = nil; folder = nil }
         hostID = id
@@ -383,6 +500,7 @@ struct NewThreadSheet: View {
 
     private func chooseOptions() {
         modelID = model.initialCreationModelID(hostID)
+        pickedSpeed = nil
         workingCopy = model.initialCreationWorkingCopy
         resetOptions()
         go(.options, forward: true)
@@ -447,7 +565,7 @@ private struct StepBar: View {
                 Capsule()
                     .fill(index <= filled ? theme.color(.accent) : theme.color(.fillSoft))
                     .frame(height: 4)
-                    .softShadow(Capsule(), color: theme.color(.accent).opacity(0.6), radius: 5, showing: index <= filled)
+                    .glow(Capsule(), color: theme.color(.accent), alpha: 0.6, radius: 5, showing: index <= filled)
             }
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.4), value: filled)
@@ -479,20 +597,25 @@ private struct PickRow<Leading: View>: View {
     var chevron = true
     @ViewBuilder let leading: () -> Leading
     @Environment(\.isEnabled) private var enabled
+    @Environment(\.dynamicTypeSize) private var typeSize
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Radius.md, style: .continuous)
+        // At the largest sizes the line under a choice wraps: on one line "Can’t be reached right now" was cut to
+        // "Can’t be re…d right now". A long path still loses its middle once it runs past three lines.
+        let large = typeSize.isAccessibilitySize
         HStack(spacing: Space.s3) {
-            leading().frame(width: 24).accessibilityHidden(true)
+            leading().frame(minWidth: 24).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.sotto(.body, .semibold)).foregroundStyle(Palette.ink)
-                    .lineLimit(2).multilineTextAlignment(.leading)
+                    .lineLimit(large ? 4 : 2).multilineTextAlignment(.leading)
                 if let detail {
-                    Text(detail).font(.sotto(.small)).foregroundStyle(Palette.muted).lineLimit(1).truncationMode(.middle)
+                    Text(detail).font(.sotto(.small)).foregroundStyle(Palette.muted).lineLimit(large ? 3 : 1).truncationMode(.middle)
+                        .multilineTextAlignment(.leading)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             if chevron {
-                Image(systemName: "chevron.right").font(.system(size: 13, weight: .semibold)).foregroundStyle(Palette.muted)
+                Image(systemName: "chevron.right").iconFont(13, weight: .semibold).foregroundStyle(Palette.muted)
                     .accessibilityHidden(true)
             }
         }
@@ -505,6 +628,23 @@ private struct PickRow<Leading: View>: View {
     }
 }
 
+/// A step's choices: one column, or on the Duo held sideways two to a row, so the sheet's wide rows no longer leave
+/// their chevrons far from their names and its lower part empty (Zach's round 6 pick B, November 10, 2026). At the
+/// accessibility text sizes half the sheet can't hold a name, so they keep one column.
+private struct PickList<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+    @Environment(\.duoLayout) private var duo
+    @Environment(\.dynamicTypeSize) private var typeSize
+    var body: some View {
+        if duo.sideways && !typeSize.isAccessibilitySize {
+            let column = GridItem(.flexible(), spacing: Space.s3, alignment: .top)
+            LazyVGrid(columns: [column, column], spacing: Space.s2) { content() }
+        } else {
+            VStack(spacing: Space.s2) { content() }
+        }
+    }
+}
+
 /// A crumb at the top of a step: what was chosen before, and a press goes back to change it.
 private struct Crumb: View {
     let symbol: String
@@ -514,7 +654,7 @@ private struct Crumb: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 6) {
-                Image(systemName: symbol).font(.system(size: 13, weight: .medium)).accessibilityHidden(true)
+                Image(systemName: symbol).iconFont(13, weight: .medium).accessibilityHidden(true)
                 Text(text).lineLimit(1).truncationMode(.middle)
             }
         }
@@ -524,7 +664,7 @@ private struct Crumb: View {
 }
 
 /// A field on step 3. The whole box opens its choices, shows the current one, and carries a chevron.
-private struct FieldBox<Choices: View>: View {
+struct FieldBox<Choices: View>: View {
     let label: String
     let value: String
     let identifier: String
@@ -544,7 +684,7 @@ private struct FieldBox<Choices: View>: View {
     }
 }
 
-private struct FieldBoxLabel: View {
+struct FieldBoxLabel: View {
     let label: String
     let value: String
     var body: some View {
@@ -555,7 +695,7 @@ private struct FieldBoxLabel: View {
                 Text(value).font(.sotto(.body, .semibold)).foregroundStyle(Palette.ink).lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            Image(systemName: "chevron.up.chevron.down").font(.system(size: 13, weight: .semibold)).foregroundStyle(Palette.muted)
+            Image(systemName: "chevron.up.chevron.down").iconFont(13, weight: .semibold).foregroundStyle(Palette.muted)
                 .accessibilityHidden(true)
         }
         .padding(.horizontal, Space.s4).padding(.vertical, Space.s3)
@@ -567,7 +707,7 @@ private struct FieldBoxLabel: View {
 }
 
 /// A short line under a field. A warm one carries a warning light, for a default that didn't apply.
-private struct FieldNote: View {
+struct FieldNote: View {
     let text: String
     var warm = false
     var body: some View {
@@ -600,7 +740,7 @@ private struct FooterHint: View {
             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             .paragraphDirection()
             .padding(.horizontal, Space.gutter).padding(.vertical, Space.s3)
-            .overlay(alignment: .top) { Rectangle().fill(Palette.hairline).frame(height: 1) }
+            .overlay(alignment: .top) { Rectangle().fill(Palette.hairline).frame(height: 1).ignoresSafeArea(.container, edges: .horizontal) }
     }
 }
 
@@ -624,6 +764,10 @@ private struct ComputerFolderPicker: View {
     @State private var path = ""
     @State private var loading = false
     @State private var problem: String?
+    /// The last read failed, rather than finding a folder missing or unreadable, so reading it again may work.
+    @State private var failed = false
+    /// The folder the last read asked for, which Try again reads again.
+    @State private var lastTarget: JSONValue?
     @State private var requestID = UUID()
     private enum Field: Hashable { case path, filter }
     @FocusState private var focusedField: Field?
@@ -638,8 +782,16 @@ private struct ComputerFolderPicker: View {
                     ProgressView("Reading folders…").font(.sotto(.small)).frame(maxWidth: .infinity).padding(.vertical, Space.s3)
                 }
                 if let problem {
-                    Text(problem).font(.sotto(.small)).foregroundStyle(Palette.warningText).fixedSize(horizontal: false, vertical: true)
-                        .paragraphDirection()
+                    VStack(alignment: .leading, spacing: Space.s2) {
+                        Text(problem).font(.sotto(.small)).foregroundStyle(Palette.warningText).fixedSize(horizontal: false, vertical: true)
+                            .paragraphDirection()
+                        // An error that says to try again has a button that does (#1862).
+                        if failed {
+                            Button("Try again") { read(lastTarget) }
+                                .buttonStyle(PillButtonStyle(kind: .soft, compact: true))
+                                .accessibilityIdentifier("folders-try-again")
+                        }
+                    }
                 }
                 if let listing, !loading, problem == nil { folders(listing) }
             }
@@ -654,7 +806,7 @@ private struct ComputerFolderPicker: View {
                 .disabled(loading || problem != nil || listing?.path == nil || !model.online(hostID))
                 .accessibilityIdentifier("use-project-folder")
                 .padding(.horizontal, Space.gutter).padding(.vertical, Space.s3)
-                .overlay(alignment: .top) { Rectangle().fill(Palette.hairline).frame(height: 1) }
+                .overlay(alignment: .top) { Rectangle().fill(Palette.hairline).frame(height: 1).ignoresSafeArea(.container, edges: .horizontal) }
         }
     }
 
@@ -735,7 +887,7 @@ private struct ComputerFolderPicker: View {
 
     private func read(_ path: JSONValue?) { focusedField = nil; Task { await load(path) } }
     private func load(_ target: JSONValue?) async {
-        let current = UUID(); requestID = current; loading = true; problem = nil
+        let current = UUID(); requestID = current; loading = true; problem = nil; failed = false; lastTarget = target
         defer { if requestID == current { loading = false } }
         do {
             let result = try await model.folders(hostID, path: target)
@@ -745,7 +897,7 @@ private struct ComputerFolderPicker: View {
             case .missing: problem = String(localized: "This folder doesn’t exist. Nothing was added. Go Home or enter another path.")
             case .unreadable: problem = String(localized: "This folder can’t be read. Nothing was added. Go Home or choose another folder.")
             }
-        } catch { if requestID == current { problem = error.localizedDescription } }
+        } catch { if requestID == current { problem = error.localizedDescription; failed = true } }
     }
 }
 
@@ -754,14 +906,14 @@ private struct FolderRow: View {
     let folder: HostFolder
     var body: some View {
         HStack(spacing: Space.s3) {
-            Image(systemName: "folder").font(.system(size: 17, weight: .medium)).foregroundStyle(Palette.accentText)
-                .frame(width: 24).accessibilityHidden(true)
+            Image(systemName: "folder").iconFont(17, weight: .medium).foregroundStyle(Palette.accentText)
+                .frame(minWidth: 24).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(verbatim: folder.name).font(.sotto(.body)).foregroundStyle(Palette.ink).multilineTextAlignment(.leading)
                 if folder.git { Text("Git repository").font(.sotto(.caption)).foregroundStyle(Palette.muted) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            Image(systemName: "chevron.right").font(.system(size: 13, weight: .semibold)).foregroundStyle(Palette.muted)
+            Image(systemName: "chevron.right").iconFont(13, weight: .semibold).foregroundStyle(Palette.muted)
                 .accessibilityHidden(true)
         }
         .padding(.horizontal, Space.s4).padding(.vertical, Space.s2)
@@ -800,5 +952,20 @@ struct CreationPendingRow: View {
         .confirmationDialog("Dismiss this unconfirmed action?", isPresented: $dismissing, titleVisibility: .visible) {
             Button("Dismiss unconfirmed action") { model.acknowledgeUnknown(operation.id) }
         } message: { Text("The computer may already have created it. Check its projects and threads first. Dismissing sends nothing.") }
+    }
+}
+
+/// Folded, iOS's New thread sheet stands as tall as its step (`NewThreadSheet.stepFit`), and full height while it has no
+/// fit, such as when choosing a folder. Anywhere else the sheet keeps iOS's own height.
+private struct FoldedStepDetents: ViewModifier {
+    let on: Bool
+    let fit: CGFloat?
+    @ViewBuilder func body(content: Content) -> some View {
+        if on {
+            let heights: Set<PresentationDetent> = if let fit { [.height(fit)] } else { [.large] }
+            content.presentationDetents(heights)
+        } else {
+            content
+        }
     }
 }

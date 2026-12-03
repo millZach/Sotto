@@ -33,3 +33,30 @@ The night scene's thread owls glow in the accent while their thread waits on the
 - A Watcher that still sends `mergeTurn` is refused for an unknown field. Nothing reads it now, and its tool description no longer mentions it.
 - History and replay of the picture (#1340) have nothing left to replay.
 - A watched thread on a host the user has disconnected is not in All threads, so the desktop offers no way to stop that watch until the host is back. The user can still ask Watcher to stop watching it, or stop it from the iPhone's Watched list.
+
+## Amendment: a Teams tab on Owl (November 3, 2026)
+
+Zach picked a **Teams** tab beside **Watcher** while the `teams` Owl feature is on ([ADR-0186](0186-a-team-link-joins-two-owners-computers-over-a-closed-list.md), decision 9). With it off, decision 1 stands as written. The Watched and Visualize tabs stay gone.
+
+## Amendment: one strip under the header (November 5, 2026)
+
+Drake picked B, **One strip**, in `docs/prototypes/watcher-top-lines-prototype.html`. The needs-you line is now a count that opens a filled list, with up to five names and each reason in its own column. The rest are counted and open All threads. Each name still goes to its card in the conversation when it is there, otherwise to the thread at what it waits on; Shift opens Threads. Escape closes the list and returns to the count. The machines line sits beside that count, wrapping below when needed. Its names have no underline at rest, and spacing replaces the separators and the line below.
+
+The header and conversation stay as decided. The scene measures the combined strip so its glyphs stay clear of both lines. The open list has its own opaque card surface, as ADR-0110 requires; it adds no status capsule or tint.
+
+## Amendment: navigation at the bottom left (November 5, 2026)
+
+Drake asked to put Watcher's navigation in the same position as the Threads page so the buttons do not jump between rooms. This replaces decision 6's header placement. Watcher uses the same sidebar foot component, with the same control order, sizes, gaps and saved sidebar width, at the bottom left. When expanded, its own row keeps it clear of the conversation, composer, night scene and any thread opened beside Watcher. On November 8, 2026 Drake took back the collapsed rail that briefly stood here: with no thread list behind it, it stood empty and offered nothing to open. The footer keeps its row at the saved sidebar width whether or not Threads is collapsed. The header stays one row; navigation no longer needs a second header row at narrow widths.
+
+**All threads** and its count stay in the header: they open the room's list, not another page. Stop all and the Teams tabs keep their header positions. The room switch keeps its keyboard behavior, tooltips and shortcut labels; Tab reaches the footer after the room's content.
+
+## Amendment: the room's controls, tidied (November 6, 2026)
+
+Zach chose this. On November 6, 2026 he saw the room with its controls as they stood beside the same room with them tidied, in the design pass's prototype `C:\Users\zache\AppData\Local\sotto-council\prototypes\watcher-room\`, kept outside the repository, and picked the tidied controls. He had asked for each of them after comparing his own room with T3 Code, Claude's Code tab and Codex.
+
+- **A reply's header.** A Watcher reply to news reads "Watcher · 1:55 pm" with its work as one quiet mark after the time, a chevron that opens it, whose name and tooltip say **After news · 4.1s**. A news turn that failed, stopped or still runs keeps its words there, as a quiet turn's line does (ADR-0134). Two of Watcher's replies written within five minutes of the first of them, with nothing drawn between, share that first reply's header; the later one's name and time stay for assistive tech and show beside Copy on hover or focus. This changes how [ADR-0073](0073-watcher-coordinates-threads-with-its-providers-own-tools.md)'s October 19 section draws the header's **After news**, and nothing else of it.
+- **The answered line is one row**: a check, "You answered Crash Sim", then the one choice, "in your own words" or how many choices ("6 choices"), and **Open**. The whole sentence ADR-0073's October 19 section gives, "You answered Fix login on staging: Use the staging key.", shows over the row on hover or focus and is Open's description, and Open keeps its name.
+- **New messages** stands just above the composer, says how many came ("2 new") and shows only while the reader is away from the newest message. Nothing of the conversation shows under the composer: its words end inside the card, as a thread's do (ADR-0125's note of November 4, 2026). The composer itself is unchanged.
+- **The header.** While the Teams tab shows, the lit **Watcher** tab names the room, so the heading is for assistive tech alone. **All threads** keeps its count of the other threads, as the pick shows it ("All threads 8"); the One strip's machines line already says how many are working, so the header does not say it again. **Stop all** says how many it would stop and keeps its place once Watcher runs, unavailable while no thread Watcher started is running; its confirmation is unchanged. This replaces ADR-0073's "shown only while threads Watcher started are running" (October 16). A hairline sets it apart from **Move threads**.
+- **The row of icons** (decision 6), here and in the sidebar's foot: each icon says its name and shortcut to a resting pointer as well as to the keys, and the open room's and page's icon carries a short bar under it in the text colour, so the neutral tint of Drake's pick of October 25, 2026 stays.
+- **The scroll bar** stands just past the conversation's right edge, thin, rather than at the window's far edge over the scene. The column and the scene do not move; the wheel over the margin beyond it still scrolls the conversation.

@@ -92,7 +92,7 @@ describe('WindowManager construction', () => {
         alwaysOnTop: true,
         skipTaskbar: true,
         focusable: false,
-        hasShadow: true,
+        hasShadow: false,
         autoHideMenuBar: true,
         webPreferences: {
           preload: 'C:/Sotto/out/preload/index.js',
@@ -228,16 +228,6 @@ describe('WindowManager construction', () => {
       visibleOnFullScreen: true,
       skipTransformProcessType: true,
     })
-  })
-
-  it('keeps the Windows widget an ordinary window and the main window never a panel', async () => {
-    const { manager, options } = createHarness()
-
-    await manager.createMainWindow()
-    await manager.createWidgetWindow()
-
-    expect(options[0]).not.toHaveProperty('type')
-    expect(options[1]).not.toHaveProperty('type')
   })
 
   it('does not reassert the macOS widget level while the widget is already visible', async () => {

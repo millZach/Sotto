@@ -8,10 +8,9 @@ import type { CursorSignInBridge, CursorSignInView } from '../../../src/shared/c
 import type { HostSignInRequest, ProviderSignInView } from '../../../src/shared/hostProviders'
 import { cursorPending } from '../../../src/main/agents/cursorRequests'
 import { useOptionalAgents } from '../../../src/renderer/src/agents/AgentContext'
-import { ProvidersSettings } from '../../../src/renderer/src/agents/ProvidersSettings'
+import { ProvidersSettings } from '../../../src/renderer/src/features/settings/ProvidersSettings'
 import { ModelPicker } from '../../../src/renderer/src/agents/ModelPicker'
-import { ProviderMark } from '../../../src/renderer/src/agents/ProviderMark'
-import { modeChoices } from '../../../src/renderer/src/agents/ThreadOptions'
+import { modeChoices } from '../../../src/renderer/src/agents/permissionPresentation'
 import { AgentRequestCard } from '../../../src/renderer/src/agents/requests/AgentRequestCard'
 import { RequestAnswerStore } from '../../../src/renderer/src/agents/requests/requestAnswers'
 import { HostProviderSignIn } from '../../../src/renderer/src/features/settings/HostProviderSignIn'
@@ -19,7 +18,7 @@ import { AppProvider } from '../../../src/renderer/src/state/AppContext'
 import { threadsStateFixture } from '../../fixtures/agentState'
 import { agentContextFixture } from '../../fixtures/agentContext'
 import { createBridge, createController } from '../../fixtures/renderer/appHarness'
-import { hostStatus, hostsBridgeFixture } from '../../fixtures/renderer/hostBridges'
+import { hostsBridgeFixture } from '../../fixtures/renderer/hostBridges'
 
 vi.mock('../../../src/renderer/src/agents/AgentContext', async importOriginal => ({ ...await importOriginal<typeof import('../../../src/renderer/src/agents/AgentContext')>(), useOptionalAgents: vi.fn() }))
 
@@ -54,6 +53,7 @@ async function mount(cursor: Partial<AgentProviderStatus>, { owl = true, enabled
   vi.mocked(useOptionalAgents).mockReturnValue(agentContextFixture(state, command))
   render(<AppProvider bridge={createBridge({ getUpdateStatus: async () => ({ currentVersion: '0.1.37-owl.20261023.1', releaseTrack: 'owl', owlFeatures: { watcher: false, cursor: owl }, phase: { phase: 'unsupported' }, checkedAt: null }) as never })} createController={createController}><ProvidersSettings /></AppProvider>)
   await screen.findByRole('button', { name: 'Codex' })
+  if (cursor.connection && cursor.connection !== 'connected') fireEvent.click(await screen.findByRole('button', { name: /^Disconnected providers/u }))
   return { command, state }
 }
 const signedOut: Partial<AgentProviderStatus> = { connection: 'error', problem: 'signed-out', error: 'Cursor is not signed in on this computer. Sign in to Cursor, then connect it again. Your threads are kept.' }
@@ -202,7 +202,7 @@ describe('Cursor’s provider row', () => {
   })
 
   it('draws its badge from a colour of its own, defined in both modes', () => {
-    const providers = readFileSync('src/renderer/src/agents/providers.css', 'utf8')
+    const providers = readFileSync('src/renderer/src/features/settings/providers.css', 'utf8')
     expect(providers).toMatch(/\.provider-badge\[data-provider='cursor'\] \{ --provider-badge: var\(--tt-provider-cursor-badge\); \}/u)
     const tokens = readFileSync('src/renderer/src/styles/tokens.css', 'utf8')
     expect(tokens.match(/--tt-provider-cursor-badge: #[\da-f]{6};/gu)).toHaveLength(2)
@@ -331,7 +331,7 @@ describe('Cursor’s sign-in on a host', () => {
     const signIn = vi.fn(async (request: HostSignInRequest) => request.type === 'cancel' ? null : view)
     const { bridge } = hostsBridgeFixture({ commands: { signIn } })
     const user = userEvent.setup()
-    render(<HostProviderSignIn host={hostStatus({ id: HOST, hostId: HOST, name: 'forge', target: 'forge' })} provider="cursor" bridge={bridge} onClose={vi.fn()} />)
+    render(<HostProviderSignIn place="forge" provider="cursor" signIn={step => bridge.signIn({ ...step, id: HOST } as HostSignInRequest)} onClose={vi.fn()} />)
     const dialog = await screen.findByRole('dialog', { name: 'Sign in to Cursor on forge' })
     expect(await within(dialog).findByText('Cursor signs in on cursor.com in this computer\'s browser. forge finishes signing in by itself once you do.')).toBeVisible()
     await user.click(within(dialog).getByRole('button', { name: 'Open sign-in page' }))
@@ -339,17 +339,5 @@ describe('Cursor’s sign-in on a host', () => {
     expect(await within(dialog).findByText('Waiting for you on cursor.com.')).toBeVisible()
     expect(within(dialog).queryByRole('textbox')).toBeNull()
     expect(within(dialog).getByRole('button', { name: 'Open sign-in page again' })).toBeVisible()
-  })
-})
-
-describe('Cursor’s mark', () => {
-  it('draws Sotto’s own cube in one path', () => {
-    const { container } = render(<ProviderMark provider="cursor" name="Cursor" size={18} />)
-    const svg = container.querySelector('svg.provider-mark[data-provider="cursor"]')
-    expect(svg).toHaveAttribute('viewBox', '0 0 24 24')
-    expect(svg).toHaveAttribute('aria-hidden', 'true')
-    expect(svg!.querySelectorAll('path')).toHaveLength(1)
-    // Three faces, each its own closed shape.
-    expect(svg!.querySelector('path')!.getAttribute('d')!.match(/Z/gu)).toHaveLength(3)
   })
 })

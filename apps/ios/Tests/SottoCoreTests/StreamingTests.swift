@@ -17,6 +17,18 @@ final class StreamingTests: XCTestCase {
         XCTAssertEqual(next.revision, 3)
         XCTAssertEqual(original.messages.first?.text, "Hello")
     }
+    /// A step window's count of earlier steps (ADR-0194) comes with the whole detail and stays through its deltas; a
+    /// removal of a step the phone never held, as a full thread's oldest steps go, changes nothing.
+    func testStepWindowCountSurvivesDeltasAndUnheldRemovals() throws {
+        let windowed = try decode(ThreadDetail.self, #"{"threadId":"t","revision":2,"earlierAvailable":true,"earlierSteps":1751,"messages":[{"id":"m","role":"assistant","text":"Hello"}],"activities":[{"id":"a","sequence":1,"kind":"command","status":"running","title":"Testing"}]}"#)
+        XCTAssertEqual(windowed.earlierSteps, 1751)
+        let delta = try decode(ThreadDetailDelta.self, #"{"threadId":"t","baseRevision":2,"revision":3,"messageDeltas":[],"activityDeltas":[{"id":"oldest","removed":true},{"record":{"id":"b","sequence":2,"kind":"command","status":"running","title":"Testing"}}]}"#)
+        let next = try XCTUnwrap(windowed.applying(delta))
+        XCTAssertEqual(next.earlierSteps, 1751)
+        XCTAssertEqual(next.activities?.map(\.id), ["a", "b"])
+        XCTAssertNil(try decode(ThreadDetail.self, detail).earlierSteps)
+        XCTAssertEqual(StepWindow.earlier(threadID: "t"), ["op": .string("earlier-steps"), "threadId": .string("t")])
+    }
     func testMissingBaseAndUnknownAppendTargetRequireResync() throws {
         let original = try decode(ThreadDetail.self, detail)
         for json in [
@@ -43,7 +55,7 @@ final class StreamingTests: XCTestCase {
         guard case .delta(let threadID, let update) = delta else { return XCTFail("Expected delta") }
         XCTAssertEqual(threadID, "t"); XCTAssertEqual(snapshot?.applying(update)?.revision, 3)
         XCTAssertEqual(Wire.snapshotHello["afterSeq"], .number(9_007_199_254_740_991))
-        XCTAssertEqual(Wire.snapshotHello["accepts"], .array([.string("detail-delta"), .string("client-liveness"), .string("activity-summaries"), .string("model-catalog-revision"), .string("provider-opencode"), .string("provider-cursor")]))
+        XCTAssertEqual(Wire.snapshotHello["accepts"], .array([.string("detail-delta"), .string("client-liveness"), .string("activity-summaries"), .string("model-catalog-revision"), .string("provider-opencode"), .string("provider-cursor"), .string("provider-deepseek"), .string("provider-antigravity"), .string("changed-thread-records"), .string("reply-thread-records"), .string("provider-mode-lists"), .string("settled-threads-on-request"), .string("thread-words"), .string("usable-models"), .string("command-changed-thread-records"), .string("step-window"), .string("thread-media-edge"), .string("kept-parts"), .string("plugin-meshy-phone"), .string("owlets")]))
     }
     func testInvalidFramesAndUnrequestedPushesAreRefused() async {
         for json in [#"{"v":2,"event":"detail","threadId":"t","detail":null}"#,
@@ -57,9 +69,10 @@ final class StreamingTests: XCTestCase {
         // This revision loses precision if the reply passes through JSONValue's Double.
         let data = Data(#"{"v":1,"id":"detail","ok":true,"result":{"threadId":"t","revision":9007199254740993,"messages":[{"id":"m","role":"assistant","text":"Hello"}]}}"#.utf8)
         let frame = try await Wire.readFrame(data)
-        guard case .reply(let id, let bytes, let catalog) = frame else { return XCTFail("Expected reply") }
+        guard case .reply(let id, let bytes, let catalog, let records) = frame else { return XCTFail("Expected reply") }
         XCTAssertEqual(id, "detail")
         XCTAssertNil(catalog)
+        XCTAssertNil(records)
         XCTAssertEqual(bytes, data)
         XCTAssertEqual(CountedDetail.count, 0)
         let result = try await Wire.readReply(bytes, as: CountedDetail.self)
@@ -125,8 +138,9 @@ final class StreamingTests: XCTestCase {
             #"{"ok":true,"id":"r5","v":1,"result":{"status":"completed"}}"#
         ] {
             let frame = try await Wire.readFrame(Data(json.utf8))
-            guard case .reply(_, _, let catalog) = frame else { return XCTFail("Expected reply for \(json)") }
+            guard case .reply(_, _, let catalog, let records) = frame else { return XCTFail("Expected reply for \(json)") }
             XCTAssertNil(catalog)
+            XCTAssertNil(records)
         }
         // Fail closed on invalid primitive result tokens and invalid UTF-8 bytes in `id`.
         var invalidIDBytes = Data(#"{"v":1,"id":""#.utf8)
@@ -139,7 +153,7 @@ final class StreamingTests: XCTestCase {
         let model = #"{"id":"m1","name":"M1","provider":"Claude","providerId":"claude","ready":true}"#
         let helloBytes = Data(#"{"v":1,"id":"hello","ok":true,"result":{"hostId":"h","clientId":"c","capabilities":{"mayAnswer":true},"shell":{"hostId":"h","host":{"hostId":"h","name":"Laptop","threads":[],"projects":[],"models":[\#(model)],"modelsRevision":9,"capabilities":{"submit":true,"interrupt":true,"questions":true,"permissions":true}}}}}"#.utf8)
         let frame = try await Wire.readFrame(helloBytes)
-        guard case .reply(_, let bytes, let carried) = frame, let carried else { return XCTFail("Expected carried catalog") }
+        guard case .reply(_, let bytes, let carried, _) = frame, let carried else { return XCTFail("Expected carried catalog") }
         var cache = ModelCatalogCache()
         cache.hold(carried)
         let hello = try await Wire.readReply(bytes, as: Hello.self, reusing: cache)

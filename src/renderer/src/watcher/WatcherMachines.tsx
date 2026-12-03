@@ -1,6 +1,6 @@
-import React, { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
+import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { Laptop, Server, X } from 'lucide-react'
-import type { AgentState, AgentThread } from '../../../shared/agents'
+import type { AgentProject, AgentState, AgentThread } from '../../../shared/agents'
 import { isThreadTurnRunning } from '../../../shared/threadActivity'
 import type { WatcherRoomState } from '../../../shared/watcherRoom'
 import { THIS_COMPUTER, workingThreadsByMachine } from '../../../shared/workingThreads'
@@ -11,9 +11,13 @@ import { agoWords, calmLabel, calmWords, countWords, cpuWords, lineText, listWor
 import { plural } from '@lingui/core/macro'
 import { Trans, useLingui } from '@lingui/react/macro'
 import { machinesStore, useMachines } from './useMachines'
+import { WatcherMoveSuggestion } from './MoveSuggestion'
 import { savedMachines, useHostsState } from '../state/hostsState'
 import type { HostsBridge } from '../../../shared/hosts'
 import { threadAddressIndex, useWatcherRoom } from './watcherRoom'
+import { checksWaiting, type MachineChecks } from '../../../shared/checkQueue'
+import { machineChecksOf, useCheckQueues } from './checkQueues'
+import { CheckQueueList, CheckQueueNote } from './CheckQueueList'
 
 /** How many working threads a machine's panel names before it counts the rest. */
 const NAMED = 6
@@ -22,10 +26,13 @@ const FOCUSABLE = 'button, [href], [tabindex]'
 /** The space a machine's panel keeps below it inside the room, and the least height it takes however short the room. */
 const PANEL_GAP = 12
 const PANEL_MIN_HEIGHT = 160
+/** No threads yet, the same empty list each draw so the suggestion does not plan again for nothing. */
+const NO_THREADS: readonly AgentThread[] = []
+const NO_PROJECTS: readonly AgentProject[] = []
 
-/** The threads working on one machine, as its panel lists them: who started each, and its title. */
+/** The threads working on one machine, as its panel lists them: who started each, and its title. Never an owlet's (ADR-0213). */
 function workingOn(entry: MachineEntry, threads: readonly AgentThread[]): readonly AgentThread[] {
-  return threads.filter(thread => thread.kind !== 'watcher' && thread.kind !== 'watcher-history' && isThreadTurnRunning(thread)
+  return threads.filter(thread => thread.kind !== 'watcher' && thread.kind !== 'watcher-history' && thread.owlet === undefined && isThreadTurnRunning(thread)
     && (entry.thisComputer ? thread.remoteHost !== true : thread.remoteHost === true && thread.hostId === entry.hostId))
 }
 
@@ -52,8 +59,10 @@ function MachineIcon({ entry, size = 14 }: { readonly entry: MachineEntry; reado
  * and a way to change where new workers start. It opens with focus in it, keeps Tab inside, and closes on Escape, which
  * returns focus to the name that opened it, or on a press outside it.
  */
-function MachinePanel({ entry, threads, watcherIds, now, anchor, frame, onClose, onChangeDefault }: {
+function MachinePanel({ entry, threads, watcherIds, now, anchor, frame, onClose, onChangeDefault, checks }: {
   readonly entry: MachineEntry
+  /** Its checks, the running one first (#1312, Owl only); undefined where it keeps none the window can read. */
+  readonly checks?: MachineChecks | undefined
   readonly threads: readonly AgentThread[]
   readonly watcherIds: ReadonlySet<string>
   readonly now: number
@@ -122,8 +131,11 @@ function MachinePanel({ entry, threads, watcherIds, now, anchor, frame, onClose,
   }
 
   const machine = entry.machine
-  const working = workingOn(entry, threads)
   const byId = new Map(threads.map(thread => [thread.id, thread] as const))
+  // Its checks are listed in their own order (Zach's pick C), so the threads working there besides them follow as Also working.
+  const queued = checks !== undefined && checks.checks.length > 0 ? checks : undefined
+  const checkThreads = new Set(queued?.checks.flatMap(check => check.thread !== undefined ? [check.thread] : []))
+  const working = workingOn(entry, threads).filter(thread => !checkThreads.has(thread.id))
   const who = (thread: AgentThread): string => {
     if (watcherIds.has(thread.id)) return 'Watcher'
     if (thread.delegatedBy === undefined) return t`your thread`
@@ -145,6 +157,7 @@ function MachinePanel({ entry, threads, watcherIds, now, anchor, frame, onClose,
     style={place ? { top: place.top, left: place.left, maxHeight: place.maxHeight } : { visibility: 'hidden' }}>
     <h2 id={heading}><MachineIcon entry={entry} size={15} /><span>{name}</span></h2>
     <button type="button" className="watcher-machine-panel__close tt-focusable" aria-label={entry.thisComputer ? t`Close this computer’s panel` : t`Close ${name}’s panel`}
+      title={entry.thisComputer ? t`Close this computer’s panel` : t`Close ${name}’s panel`}
       onClick={() => onClose(true)}><X size={14} aria-hidden="true" /></button>
     {/* A stop in the Tab order between Close and Change where new workers start, so what does not fit can be scrolled
         from the keyboard as well as read. */}
@@ -162,6 +175,9 @@ function MachinePanel({ entry, threads, watcherIds, now, anchor, frame, onClose,
       {why !== null ? <p className="tt-paragraph">{why}</p> : null}
       <p className="watcher-machine-panel__count tt-paragraph">{entry.isDefault ? <Trans><b>{count}</b>. New workers start here.</Trans> : <b>{count}</b>}</p>
       {over !== null ? <p className="tt-paragraph" data-warn="true">{over}</p> : null}
+      {queued ? <><CheckQueueList checks={queued} machine={null} thisComputer={entry.thisComputer} threadOf={id => byId.get(id)} />
+        <CheckQueueNote machine={name} thisComputer={entry.thisComputer} /></> : null}
+      {queued && (working.length > 0 || entry.starting > 0) ? <h3 className="check-queue__head">{t({ message: 'Also working', comment: 'Heading over the threads working on a machine besides its checks.' })}</h3> : null}
       {working.length > 0 || entry.starting > 0 ? <ul>
         {working.slice(0, NAMED).map(thread => <li key={thread.id}><span className="watcher-row__ring" data-tone="working" aria-hidden="true" />
           <span className="watcher-machine-panel__title">{thread.title}</span><span className="watcher-machine-panel__who">{who(thread)}</span></li>)}
@@ -177,8 +193,8 @@ function MachinePanel({ entry, threads, watcherIds, now, anchor, frame, onClose,
 }
 
 /**
- * The machines line under Watcher's header (#1032, Zach's pick D "Names" on October 23, 2026), always shown while Work
- * across machines is on: "This computer 2 working · forge 3 working". Each name is a text button that opens that
+ * The machines line beside the needs-you count (Drake's pick B, November 5, 2026), always shown while Work
+ * across machines is on: "This computer 2 working" and "forge 3 working". Each name is a text button that opens that
  * machine's panel; a problem adds words after the count in the needs-you line's warning ink. A narrow room drops the
  * "starting" counts and names only the machines with a problem, then counts the rest, which a press shows.
  */
@@ -191,6 +207,8 @@ export function WatcherMachines({ state, now, hosts: bridge = window.sotto?.host
   const room = useWatcherRoom()
   const app = useOptionalApp()
   const { machines, read } = useMachines(room?.readMachines ?? null)
+  // Each machine's checks (#1312, Owl only): how many wait after its working count, and its panel's list.
+  const queues = useCheckQueues()
   const hostsState = useHostsState(bridge)
   const saved = useMemo(() => savedMachines(hostsState), [hostsState])
   // Machine facts are read when Watcher places work (Zach, October 23, 2026): once for each placement the room has not
@@ -225,6 +243,8 @@ export function WatcherMachines({ state, now, hosts: bridge = window.sotto?.host
   }
   const label = useId()
   const short = shortLine(entries)
+  const waitingOf = (entry: MachineEntry): number => entry.connected ? checksWaiting(machineChecksOf(queues, entry)?.checks) : 0
+  const allWaiting = entries.reduce((sum, entry) => sum + waitingOf(entry), 0)
   // Show every machine moves focus to the first machine the short line left out, since the press itself goes away.
   const expanded = useRef(false)
   useLayoutEffect(() => {
@@ -235,34 +255,34 @@ export function WatcherMachines({ state, now, hosts: bridge = window.sotto?.host
     at?.focus()
   }, [all, entries, short.shown])
   const name = (entry: MachineEntry, withStarting: boolean): ReactNode => {
-    const count = countWords(entry, withStarting)
+    const waiting = waitingOf(entry)
+    const count = countWords(entry, withStarting, waiting)
     // The count and the problem's words are one list in the reader's language, the words drawn in the warning ink.
     const whole = listWords([count, ...entry.problems.map(problemWords)])
     const words = entry.problems.length === 0 ? '' : count && whole.startsWith(count) ? whole.slice(count.length) : ` ${whole}`
-    return <span className="watcher-machines__machine" data-host={entry.thisComputer ? THIS_COMPUTER : entry.hostId}>
+    return <span key={keyOf(entry)} className="watcher-machines__machine" data-host={entry.thisComputer ? THIS_COMPUTER : entry.hostId}>
       <button type="button" className="watcher-machines__name tt-focusable" aria-haspopup="dialog" aria-expanded={open === keyOf(entry)}
-        aria-label={machineLabel(entry, withStarting)} title={lineText(entry, withStarting)} onClick={event => toggle(keyOf(entry), event.currentTarget)}>
+        aria-label={machineLabel(entry, withStarting, waiting)} title={lineText(entry, withStarting, waiting)} onClick={event => toggle(keyOf(entry), event.currentTarget)}>
         <span>{machineName(entry)}</span></button>
       {count && words !== ` ${whole}` ? <span className="watcher-machines__count" aria-hidden="true"> {count}</span> : null}
       {words ? <span className="watcher-machines__words" aria-hidden="true">{words}</span> : null}
     </span>
   }
-  const run = (list: readonly MachineEntry[], withStarting: boolean): ReactNode => list.map((entry, index) => <Fragment key={keyOf(entry)}>
-    {index > 0 ? <><span className="watcher-machines__sep" aria-hidden="true">·</span><wbr /></> : null}{name(entry, withStarting)}
-  </Fragment>)
+  const run = (list: readonly MachineEntry[], withStarting: boolean): ReactNode => list.map(entry => name(entry, withStarting))
   const opened = entries.find(entry => keyOf(entry) === open) ?? null
   const changeDefault = app === null ? null : (): void => { setOpen(null); app.actions.navigate('settings', 'settings-new-workers') }
-  return <div ref={line} className="watcher-machines" role="group" aria-labelledby={label} data-all={all || undefined}>
+  return <><div ref={line} className="watcher-machines" role="group" aria-labelledby={label} data-all={all || undefined}>
     <span id={label} className="tt-visually-hidden">{t`Machines and what works on each`}</span>
     <span className="watcher-machines__wide">{run(entries, true)}</span>
     <span className="watcher-machines__narrow">{run(short.shown, false)}
-      {short.more > 0 && short.shown.length > 0 ? <><span className="watcher-machines__sep" aria-hidden="true">·</span><wbr />
-        <button type="button" className="watcher-machines__more tt-focusable" aria-expanded={all} aria-label={moreLabel(short.more)}
-          onClick={() => setAll(true)}>{moreWords(short.more)}</button></> : null}
+      {short.more > 0 && short.shown.length > 0 ? <button type="button" className="watcher-machines__more tt-focusable" aria-expanded={all} aria-label={moreLabel(short.more)}
+          onClick={() => setAll(true)}>{moreWords(short.more)}</button> : null}
       {short.more > 0 && short.shown.length === 0 ? <button type="button" className="watcher-machines__more tt-focusable" aria-expanded={all}
-        aria-label={calmLabel(entries)} onClick={() => setAll(true)}>{calmWords(entries)}</button> : null}
+        aria-label={calmLabel(entries, allWaiting)} onClick={() => setAll(true)}>{calmWords(entries, allWaiting)}</button> : null}
     </span>
     {opened !== null ? <MachinePanel key={keyOf(opened)} entry={opened} threads={threads ?? []} watcherIds={watcherIds} now={now ?? Date.now()}
-      anchor={opener.current} frame={line.current} onClose={close} onChangeDefault={changeDefault} /> : null}
+      anchor={opener.current} frame={line.current} onClose={close} onChangeDefault={changeDefault} checks={opened.connected ? machineChecksOf(queues, opened) : undefined} /> : null}
   </div>
+  {/* A machine short on memory or busy, and another with room, from the reading the line just took (#1309). */}
+  <WatcherMoveSuggestion entries={entries} threads={threads ?? NO_THREADS} projects={state?.host.projects ?? NO_PROJECTS} now={now ?? Date.now()} /></>
 }

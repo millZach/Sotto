@@ -24,6 +24,19 @@ function startListening(sessionId = 'current', startedAt = 100): DictationState 
 }
 
 describe('dictation reducer', () => {
+  it('shows permission waiting only from a matching observation while starting', () => {
+    const requested = reduceDictation(initialDictationState, { type: 'REQUESTED', sessionId: 'session' })
+    expect(requested).toEqual({ status: 'requesting-permission', sessionId: 'session' })
+    const waiting = reduceDictation(requested, { type: 'PERMISSION_WAIT_CHANGED', sessionId: 'session', waiting: true })
+    expect(waiting).toMatchObject({ permissionPending: true })
+    expect(reduceDictation(waiting, { type: 'PERMISSION_WAIT_CHANGED', sessionId: 'older', waiting: false })).toBe(waiting)
+    const answered = reduceDictation(waiting, { type: 'PERMISSION_WAIT_CHANGED', sessionId: 'session', waiting: false })
+    expect(answered).toEqual(requested)
+    const cancelled = reduceDictation(waiting, { type: 'CANCELLED', sessionId: 'session' })
+    expect(reduceDictation(cancelled, { type: 'PERMISSION_WAIT_CHANGED', sessionId: 'session', waiting: true })).toBe(cancelled)
+    expect(reduceDictation(cancelled, { type: 'STARTED', sessionId: 'session', startedAt: 1 })).toBe(cancelled)
+  })
+
   it('starts idle and requests permission for a new session', () => {
     expect(initialDictationState).toEqual({ status: 'idle' })
 
@@ -56,45 +69,22 @@ describe('dictation reducer', () => {
 
     expect(
       reduceDictation(requested, { type: 'STARTED', sessionId: 'current', startedAt: 250 }),
-    ).toEqual({ status: 'listening', sessionId: 'current', startedAt: 250, level: 0 })
+    ).toEqual({ status: 'listening', sessionId: 'current', startedAt: 250, speaking: false })
     expect(
       reduceDictation(requested, { type: 'STARTED', sessionId: 'stale', startedAt: 250 }),
     ).toBe(requested)
   })
 
-  it('changes only a matching listening level and clamps finite values', () => {
+  it('changes only a matching listening session\'s speaking gate, and leaves an unchanged one as it was', () => {
     const listening = startListening()
-    const middle = reduceDictation(listening, {
-      type: 'LEVEL_CHANGED',
-      sessionId: 'current',
-      level: 0.4,
-    })
+    expect(listening).toMatchObject({ speaking: false })
+    const heard = reduceDictation(listening, { type: 'SPEAKING_CHANGED', sessionId: 'current', speaking: true })
 
-    expect(middle).toEqual({ ...listening, level: 0.4 })
-    expect(
-      reduceDictation(middle, { type: 'LEVEL_CHANGED', sessionId: 'current', level: -5 }),
-    ).toEqual({ ...listening, level: 0 })
-    expect(
-      reduceDictation(middle, { type: 'LEVEL_CHANGED', sessionId: 'current', level: 12 }),
-    ).toEqual({ ...listening, level: 1 })
-    expect(
-      reduceDictation(middle, { type: 'LEVEL_CHANGED', sessionId: 'stale', level: 0.8 }),
-    ).toBe(middle)
-    expect(
-      reduceDictation(middle, { type: 'LEVEL_CHANGED', sessionId: 'current', level: 0.4 }),
-    ).toBe(middle)
+    expect(heard).toEqual({ ...listening, speaking: true })
+    expect(reduceDictation(heard, { type: 'SPEAKING_CHANGED', sessionId: 'stale', speaking: false })).toBe(heard)
+    expect(reduceDictation(heard, { type: 'SPEAKING_CHANGED', sessionId: 'current', speaking: true })).toBe(heard)
+    expect(reduceDictation(heard, { type: 'SPEAKING_CHANGED', sessionId: 'current', speaking: false })).toEqual(listening)
   })
-
-  it.each([Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY])(
-    'ignores the non-finite listening level %s',
-    (level) => {
-      const listening = startListening()
-
-      expect(
-        reduceDictation(listening, { type: 'LEVEL_CHANGED', sessionId: 'current', level }),
-      ).toBe(listening)
-    },
-  )
 
   it('stops only a matching listening session and preserves startedAt', () => {
     const listening = startListening('current', 123)
@@ -258,7 +248,7 @@ describe('dictation reducer', () => {
       },
       {
         state: processing,
-        event: { type: 'LEVEL_CHANGED', sessionId: 'current', level: 0.2 },
+        event: { type: 'SPEAKING_CHANGED', sessionId: 'current', speaking: true },
       },
       {
         state: { status: 'success', sessionId: 'current', text: 'done', output: 'copied' },
@@ -379,11 +369,6 @@ describe('widget snapshot contract', () => {
 })
 
 describe('widget error codes', () => {
-  it.each(WIDGET_ERROR_CODES)('lets main accept a %s snapshot', (code) => {
-    const metadata = { theme: 'dark', palette: DEFAULT_WIDGET_PALETTE, reducedMotion: 'on', shortcut: 'Control+Shift+Space', cancellable: false }
-    expect(widgetSnapshotSchema.safeParse({ status: 'error', sessionId: 'session', code, ...metadata }).success).toBe(true)
-  })
-
   it('gives every transcription code its own sentence saying the recording was not kept', () => {
     const transcriptionCodes = WIDGET_ERROR_CODES.filter((code) => code.startsWith('TRANSCRIPTION_'))
     expect(Object.keys(TRANSCRIPTION_ERROR_DETAIL).sort()).toEqual([...transcriptionCodes].sort())

@@ -4,29 +4,30 @@ import { msg } from '@lingui/core/macro'
 import { Trans, useLingui } from '@lingui/react/macro'
 
 import { speechModelSummary } from './components/SpeechModelStatus'
-import { PARAKEET_V3, sottoSpeechModel, type SpeechModelOption, type SpeechModelStatus } from '../../shared/speechModel'
+import { PARAKEET_V3, sottoSpeechModel, speechModelHere, type SpeechModelOption, type SpeechModelStatus } from '../../shared/speechModel'
 import type { AppSettings } from '../../shared/settings'
+import { startShortcut } from '../../shared/dictationShortcuts'
 import { AppShell, layoutFor } from './components/AppShell'
+import { usePageShortcuts } from './components/pageShortcuts'
 import { Card } from './components/Card'
 import { DictateRoom } from './features/dictate/DictateRoom'
 import { HelpView } from './features/help/HelpView'
 import { UsageView } from './features/usage/UsageView'
-import { Onboarding } from './features/onboarding/Onboarding'
-import { ThreadsTour } from './features/onboarding/ThreadsTour'
+import { OwletsView } from './features/owlets/OwletsView'
+import { SetupWalk } from './features/setup/SetupWalk'
 import { UpdateControl } from './features/updates/UpdateControl'
 import { installConfirmation } from './features/updates/updateControlLogic'
 import { useUpdateFlow, type UpdateNotice } from './features/updates/useUpdateFlow'
 import { releaseUrl } from '../../shared/releases'
 import { ConfirmationDialog } from './components/ConfirmationDialog'
-import {
-  WorkletMicrophoneTest,
-  type MicrophoneTestController,
-  type MicrophoneTestState,
-} from './features/onboarding/microphoneTest'
+import type { MicrophoneTestController } from './audio/microphoneTest'
 import { useApp, type AppNavigation } from './state/AppContext'
+import { useModLooks } from './state/mods'
+import { owlFeatureEnabledOf } from './state/owlFeature'
 import { setTerminalPreferences } from './tools/terminalPreferences'
 import { useDictationOn } from './state/dictationFeature'
-import { useOpenThreadsOnNotification } from './state/desktopNotifications'
+import { useOpenNotification } from './state/desktopNotifications'
+import type { NotificationOpening } from '../../shared/desktopNotifications'
 import { useMemoryEnabled } from './state/memoryFeature'
 import { useReleaseTrack } from './state/useReleaseTrack'
 import { releaseTrackName } from '../../shared/releaseTrack'
@@ -35,13 +36,15 @@ import { HostQuestionDialog } from './features/settings/HostQuestionDialog'
 import { ToastRegion, type ToastMessage } from './components/ToastRegion'
 import { OpenSystemSettingsButton } from './components/OpenSystemSettingsButton'
 import { platformCopy } from './platformCopy'
-import type { RecoveryNotice } from '../../shared/recoveryNotice'
+import { isPastePermissionNotice, type PastePermissionNoticeCode, type RecoveryNotice } from '../../shared/recoveryNotice'
 import type { SottoPlatform } from '../../shared/platform'
 import type { SystemSettingsPane } from '../../shared/systemSettings'
 import { AgentProvider } from './agents/AgentContext'
+import { MoveThreadsSheetHost } from './watcher/MoveThreads'
 import { ClientUpdateCard } from './agents/ClientUpdateCard'
 import { UpdateAllCard } from './features/updates/UpdateAllCard'
 import { PageSidebar } from './agents/PageSidebar'
+import { useRegionCycle } from './components/regionCycle'
 import { SidebarChromeProvider } from './agents/SidebarFrame'
 import { ThreadWorkspace } from './agents/ThreadWorkspace'
 import { E2E_THREADS_NOW } from '../../shared/e2e'
@@ -60,6 +63,9 @@ const recoveryMessages = {
   RETIRED_CHAT_HISTORY_NOT_CLEARED: msg`Saved chat history could not be fully cleared. Some local chat data was left in place. Repair local storage, then save Settings or restart Sotto to try again.`,
   ANSWER_HISTORY_NOT_CLEARED: msg`Saved answer cleanup could not finish. The original file was preserved. Repair local storage, then restart Sotto to try again.`,
   REMOTE_DRAFT_STORAGE_NOT_UPDATED: msg`Unsent remote draft storage could not be updated. Draft text may not be saved, and older disk copies may remain. Keep a copy before quitting. Repair local storage, then save Settings or restart Sotto to try again.`,
+  PLUGIN_USE_NOT_CLEARED: msg`The record of plugin use could not be cleared. Its file was left in place. Repair local storage, then save Settings or restart Sotto to try again.`,
+  MODEL_WORDS_NOT_CLEARED: msg`The words sent for 3D models could not be removed from their record. Its file was left in place. Repair local storage, then save Settings or restart Sotto to try again.`,
+  SOUND_WORDS_NOT_CLEARED: msg`The words sent for sounds could not be removed from their record. Its file was left in place. Repair local storage, then save Settings or restart Sotto to try again.`,
   REMOTE_DRAFTS_UNREADABLE: msg`Unsent remote drafts could not be read. The original file was preserved. Repair local storage, then restart Sotto to try again.`,
   OPENROUTER_KEY_MIGRATION_FAILED: msg`The OpenRouter key could not be stored securely. Enter it again in Settings → Cleanup.`,
   SETTINGS_RECOVERED: msg`Sotto restored default settings after a local settings file could not be read. The original file was preserved.`,
@@ -67,6 +73,7 @@ const recoveryMessages = {
   HISTORY_RECOVERED: msg`Sotto started with an empty history after its local history file could not be read. The original file was preserved.`,
   ACCESSIBILITY_PERMISSION_REQUIRED: msg`Sotto copied the transcript instead of pasting it. Automatic paste needs Sotto allowed in System Settings > Privacy & Security > Accessibility, and allowed to control System Events under System Settings > Privacy & Security > Automation. After an update, if paste still fails, remove Sotto from the Accessibility list and add it again.`,
   AUTOMATION_PERMISSION_REQUIRED: msg`Sotto copied the transcript instead of pasting it. Paste it with ⌘V. Automatic paste needs Sotto allowed to control System Events in System Settings > Privacy & Security > Automation.`,
+  ENGINE_EXITED: msg`Sotto's background engine stopped unexpectedly. Your saved threads and settings are still on disk. Restart Sotto to reconnect.`,
 } as const satisfies Record<Exclude<RecoveryNotice['code'], 'OPENROUTER_KEY_UNREADABLE'>, MessageDescriptor>
 
 // The macOS pane that holds the permission a notice is about.
@@ -75,7 +82,8 @@ const recoveryPanes: Partial<Record<RecoveryNotice['code'], SystemSettingsPane>>
   AUTOMATION_PERMISSION_REQUIRED: 'automation',
 }
 
-function recoveryToast(notice: RecoveryNotice, platform: SottoPlatform): ToastMessage {
+function recoveryToast(notice: RecoveryNotice, platform: SottoPlatform, dismiss: (code: PastePermissionNoticeCode) => void): ToastMessage {
+  const code = notice.code
   const text = notice.code === 'OPENROUTER_KEY_UNREADABLE'
     ? platformCopy(platform).openRouterKeyUnreadable
     : i18n._(recoveryMessages[notice.code])
@@ -83,6 +91,7 @@ function recoveryToast(notice: RecoveryNotice, platform: SottoPlatform): ToastMe
   return {
     id: notice.code,
     message: pane === undefined ? text : <>{text} <OpenSystemSettingsButton platform={platform} pane={pane} appearance="toast" /></>,
+    ...(isPastePermissionNotice(code) ? { onDismiss: () => dismiss(code) } : {}),
   }
 }
 
@@ -123,10 +132,12 @@ function chosenSpeechModelName(models: readonly SpeechModelOption[] | null, choi
   return sottoSpeechModel(choice)?.name ?? i18n._(msg`The speech model`)
 }
 
-function FooterStatus({ navigation, dictationOn, speechModel, speechModelName }: {
-  readonly navigation: Exclude<AppNavigation, 'onboarding'>
+function FooterStatus({ navigation, dictationOn, cloudTranscription, speechModel, speechModelName }: {
+  readonly navigation: AppNavigation
   /** With dictation off (ADR-0107) the speech model is not loaded, so the status says nothing about it. */
   readonly dictationOn: boolean
+  /** Nor while OpenRouter transcribes (ADR-0160): the model here is unloaded on purpose. */
+  readonly cloudTranscription: boolean
   readonly speechModel: SpeechModelStatus | null
   readonly speechModelName: string
 }): ReactNode {
@@ -136,16 +147,17 @@ function FooterStatus({ navigation, dictationOn, speechModel, speechModelName }:
     case 'memory': return t`Your preferences, with their history.`
     case 'settings': return t`Changes save as you make them.`
     case 'help': return t`Shortcuts, privacy, and troubleshooting.`
-    default: return dictationOn ? speechModelSummary(speechModel, speechModelName) : null
+    default: return dictationOn && !cloudTranscription ? speechModelSummary(speechModel, speechModelName) : null
   }
 }
 
-export function App({ createMicrophoneTest = () => new WorkletMicrophoneTest(), watcherBridge = window.sotto?.watcher }: AppProps): ReactNode {
+export function App({ createMicrophoneTest, watcherBridge = window.sotto?.watcher }: AppProps): ReactNode {
   const app = useApp()
   const { t } = useLingui()
   const watcherEnabled = useWatcherEnabled()
   const dictationOn = useDictationOn()
   const usageEnabled = useOwlFeature('usage')
+  const owletsEnabled = useOwlFeature('owlets')
   const updateAll = useOwlFeature('update-all')
   const downloadSpeechModel = useCallback((): void => { void app.actions.downloadSpeechModel() }, [app.actions])
   // Set when main refused the last choice, so the picker can say why nothing changed.
@@ -156,25 +168,21 @@ export function App({ createMicrophoneTest = () => new WorkletMicrophoneTest(), 
   }, [app.actions])
   // The models on this computer can change while Sotto runs (another app downloads or deletes one),
   // so the list is read again whenever a page that offers them opens. Settings offers none while dictation is off.
-  const offersSpeechModels = !app.settings?.onboardingComplete || app.navigation === 'onboarding' || (app.navigation === 'settings' && dictationOn)
+  // While OpenRouter transcribes (ADR-0160) the speech model here is unloaded on purpose: Dictate and the footer say
+  // nothing about it, and Dictate reads the list only to know whether Transcribe on this computer can be offered.
+  const cloudTranscription = useOwlFeature('cloud-dictation') && app.settings?.cloudTranscription === true
+  const localModelHere = app.speechModels !== null && speechModelHere(app.speechModels, app.speechModelChoice)
+  const offersSpeechModels = !app.settings?.onboardingComplete || (app.navigation === 'settings' && dictationOn)
+    || (app.navigation === 'home' && cloudTranscription)
   useEffect(() => {
     if (offersSpeechModels) void app.actions.refreshSpeechModels()
   }, [offersSpeechModels, app.actions])
   const memoryEnabled = useMemoryEnabled()
-  const [microphoneState, setMicrophoneState] = useState<MicrophoneTestState>('idle')
-  const [microphoneLevel, setMicrophoneLevel] = useState(0)
   // The Journal's search outlives the room, so leaving Dictate and coming back finds it as it was.
   const [journalQuery, setJournalQuery] = useState('')
-  // Set when first-run setup finishes, so the Threads tour runs once, on the Threads page it opens.
-  const [threadsTour, setThreadsTour] = useState(false)
+  // Set up Sotto, in Help, starts first-run setup's walk again for a profile that has finished it (ADR-0200).
+  const [setupAgain, setSetupAgain] = useState(false)
   const [journalSearchRequest, setJournalSearchRequest] = useState(0)
-  const microphoneRef = useRef<MicrophoneTestController | null>(null)
-  const microphoneGenerationRef = useRef(0)
-  const microphoneMountedRef = useRef(false)
-  const microphoneStateRef = useRef<MicrophoneTestState>('idle')
-  const microphoneSettledStateRef = useRef<Exclude<MicrophoneTestState, 'requesting'>>('idle')
-  const microphoneReleaseTailRef = useRef<Promise<void>>(Promise.resolve())
-  const microphoneReleasesRef = useRef(new WeakMap<MicrophoneTestController, Promise<void>>())
   const systemDark = useSystemPrefersDark()
   // Glass turns solid at once when the system asks for less transparency (ADR-0150); held, nothing listens.
   const reducesTransparency = useSystemReducesTransparency(useOwlFeature('glass-theme'))
@@ -212,7 +220,7 @@ export function App({ createMicrophoneTest = () => new WorkletMicrophoneTest(), 
         <strong>{notice.title}</strong>
         {notice.detail === null ? null : <> {notice.detail}</>}
         {link !== null && open !== undefined
-          ? <> <button type="button" className="tt-toast__link tt-focusable" onClick={() => { void open(link) }}><Trans>Read more</Trans></button></>
+          ? <> <button type="button" className="tt-toast__link tt-focusable" data-outside-link="" onClick={() => { void open(link) }}><Trans>Read more</Trans></button></>
           : null}
       </>
     )
@@ -240,6 +248,10 @@ export function App({ createMicrophoneTest = () => new WorkletMicrophoneTest(), 
     if (app.settings) setTerminalPreferences(app.settings, app.actions.updateSettings)
   }, [app.settings, app.actions, systemDark, reducesTransparency, appearanceEdits])
 
+  // Mods (ADR-0217): every switched-on mod's look, painted over the window while the Owl feature is on.
+  const saveModsOff = useCallback((modsOff: string[]): void => { void app.actions.updateSettings({ modsOff }) }, [app.actions])
+  useModLooks(owlFeatureEnabledOf(app.update, 'mods'), app.settings?.modsOff, saveModsOff)
+
   useEffect(() => {
     const search = (event: KeyboardEvent): void => {
       if (!app.settings?.onboardingComplete || document.querySelector('dialog[open], [role="dialog"]')) return
@@ -254,124 +266,28 @@ export function App({ createMicrophoneTest = () => new WorkletMicrophoneTest(), 
     return () => window.removeEventListener('keydown', search)
   }, [app.actions, app.platform, app.settings?.onboardingComplete, dictationOn])
 
+  // Ctrl+1 to Ctrl+5 (⌘ on a Mac) by default: Dictate, Watcher, Threads, Usage and Settings (ADR-0158).
+  usePageShortcuts({ settings: app.settings, platform: app.platform, navigation: app.navigation, navigate: app.actions.navigate })
+  // F6 and Shift+F6 between the sidebar, each pane and its composer, or the room (ADR-0164).
+  useRegionCycle({ settings: app.settings, platform: app.platform })
+
   // Turning dictation off while the Dictate room is open moves to Threads, so the switch lights a tab.
   useEffect(() => { if (!dictationOn && app.navigation === 'home') app.actions.navigate('threads') }, [app.actions, app.navigation, dictationOn])
 
-  // A pressed notification: main brought the window forward and selected the thread; the window shows Threads (ADR-0117).
-  const showThreads = useCallback(() => app.actions.navigate('threads'), [app.actions])
-  useOpenThreadsOnNotification(showThreads)
+  const [notificationNotice, setNotificationNotice] = useState<string | null>(null)
+  const openNotification = useCallback((opening: NotificationOpening) => {
+    setNotificationNotice(opening.notice ?? null)
+    app.actions.navigate(opening.page)
+  }, [app.actions])
+  useOpenNotification(openNotification)
+  // The popup's Show in Sotto (ADR-0181): main selected the thread; the window opens its room the same way.
+  const popupOn = useOwlFeature('popup')
+  useEffect(() => popupOn ? window.sotto?.popup?.onOpened(openNotification) : undefined, [popupOn, openNotification])
 
   useEffect(() => {
     if (journalSearchRequest > 0 && app.navigation === 'home') document.querySelector<HTMLInputElement>('.journal-search__input')?.focus()
   }, [journalSearchRequest, app.navigation])
 
-  const releaseMicrophone = useCallback((controller: MicrophoneTestController): Promise<void> => {
-    const existing = microphoneReleasesRef.current.get(controller)
-    if (existing !== undefined) return existing
-    const release = microphoneReleaseTailRef.current
-      .then(() => controller.stop())
-      .catch(() => undefined)
-    microphoneReleasesRef.current.set(controller, release)
-    microphoneReleaseTailRef.current = release
-    return release
-  }, [])
-
-  const commitMicrophoneState = useCallback((next: MicrophoneTestState): void => {
-    microphoneStateRef.current = next
-    if (next !== 'requesting') microphoneSettledStateRef.current = next
-    if (microphoneMountedRef.current) setMicrophoneState(next)
-  }, [])
-
-  useEffect(() => {
-    microphoneMountedRef.current = true
-    return () => {
-      microphoneMountedRef.current = false
-      ++microphoneGenerationRef.current
-      const controller = microphoneRef.current
-      microphoneRef.current = null
-      if (controller !== null) void releaseMicrophone(controller)
-    }
-  }, [releaseMicrophone])
-
-  const stopMicrophone = useCallback(async (): Promise<void> => {
-    ++microphoneGenerationRef.current
-    const controller = microphoneRef.current
-    microphoneRef.current = null
-    if (microphoneMountedRef.current) {
-      setMicrophoneLevel(0)
-      if (microphoneStateRef.current === 'requesting') {
-        commitMicrophoneState(microphoneSettledStateRef.current)
-      }
-    }
-    if (controller !== null) await releaseMicrophone(controller)
-    else await microphoneReleaseTailRef.current
-  }, [commitMicrophoneState, releaseMicrophone])
-
-  // A test result belongs to one input: choosing another stops the test and
-  // returns it to idle without opening the microphone.
-  const resetMicrophone = useCallback(async (): Promise<void> => {
-    const stopping = stopMicrophone()
-    if (microphoneMountedRef.current) commitMicrophoneState('idle')
-    await stopping
-  }, [commitMicrophoneState, stopMicrophone])
-
-  const requestMicrophone = useCallback(async (selectedDeviceId?: string | null): Promise<void> => {
-    const generation = ++microphoneGenerationRef.current
-    if (!microphoneMountedRef.current) return
-    const previousController = microphoneRef.current
-    microphoneRef.current = null
-    setMicrophoneLevel(0)
-    commitMicrophoneState('requesting')
-    if (previousController !== null) await releaseMicrophone(previousController)
-    else await microphoneReleaseTailRef.current
-    if (!microphoneMountedRef.current || microphoneGenerationRef.current !== generation) return
-    let controller: MicrophoneTestController
-    try { controller = createMicrophoneTest() } catch {
-      if (microphoneMountedRef.current && microphoneGenerationRef.current === generation) {
-        commitMicrophoneState('error')
-      }
-      return
-    }
-    if (!microphoneMountedRef.current || microphoneGenerationRef.current !== generation) {
-      await releaseMicrophone(controller)
-      return
-    }
-    microphoneRef.current = controller
-    const selected = selectedDeviceId !== undefined
-      ? selectedDeviceId
-      : latestSettingsRef.current?.microphoneId
-    const outcome = await controller.start((level) => {
-      if (
-        microphoneMountedRef.current &&
-        microphoneGenerationRef.current === generation &&
-        microphoneRef.current === controller
-      ) {
-        setMicrophoneLevel(level)
-      }
-    }, selected ? selected : undefined, () => {
-      if (
-        !microphoneMountedRef.current ||
-        microphoneGenerationRef.current !== generation ||
-        microphoneRef.current !== controller
-      ) return
-      microphoneRef.current = null
-      setMicrophoneLevel(0)
-      commitMicrophoneState('missing')
-    }).catch(() => 'error' as const)
-    if (
-      !microphoneMountedRef.current ||
-      microphoneGenerationRef.current !== generation ||
-      microphoneRef.current !== controller
-    ) {
-      await releaseMicrophone(controller)
-      return
-    }
-    commitMicrophoneState(outcome)
-    if (outcome !== 'ready') {
-      microphoneRef.current = null
-      await releaseMicrophone(controller)
-    }
-  }, [commitMicrophoneState, createMicrophoneTest, releaseMicrophone])
 
   let content: ReactNode
   if (app.status === 'loading') {
@@ -385,51 +301,19 @@ export function App({ createMicrophoneTest = () => new WorkletMicrophoneTest(), 
         </Card>
       </main>
     )
-  } else if (!app.settings.onboardingComplete || app.navigation === 'onboarding') {
-    const recoveryToasts: ToastMessage[] = app.recoveryNotices.map((notice) => recoveryToast(notice, app.platform))
-    content = (
-      <>
-        <Onboarding
-          microphoneState={microphoneState}
-          microphoneLevel={microphoneLevel}
-          settings={app.settings}
-          onUpdateSettings={app.actions.updateSettings}
-          speechModels={app.speechModels}
-          speechModelChoice={app.speechModelChoice}
-          speechModel={app.speechModel}
-          onChooseSpeechModel={chooseSpeechModel}
-          speechModelRefused={speechModelRefused}
-          onRetrySpeechModel={downloadSpeechModel}
-          shortcut={app.settings.hotkey}
-          platform={app.platform}
-          onRequestMicrophone={requestMicrophone}
-          onStopMicrophone={stopMicrophone}
-          onResetMicrophone={resetMicrophone}
-          onComplete={async ({ microphoneSkipped }) => {
-            await stopMicrophone()
-            const saved = await app.actions.updateSettings({ onboardingComplete: true, microphoneSkipped })
-            if (saved) {
-              setThreadsTour(true)
-              app.actions.navigate('threads')
-            }
-            return saved
-          }}
-        />
-        <ToastRegion messages={recoveryToasts} />
-      </>
-    )
   } else {
     const navigation = app.navigation
+    const setupShowing = !app.settings.onboardingComplete || setupAgain
     // Linux has no in-app updater (ADR-0062): pacman brings new versions, so the foot offers nothing to press.
     const updateControl = app.platform === 'linux' ? null : <UpdateControl status={app.update} busy={updateFlow.busy} onActivate={updateFlow.activate} />
     // Watcher's room is reachable only while its gate is on, and Dictate only while dictation is on (ADR-0107);
     // without them the navigation lands on Threads.
     const watcherPage = navigation === 'watcher' && watcherEnabled
-    const threadsPage = navigation === 'threads' || (navigation === 'watcher' && !watcherEnabled) || (navigation === 'memory' && !memoryEnabled) || (navigation === 'usage' && !usageEnabled) || (navigation === 'home' && !dictationOn)
+    const threadsPage = navigation === 'threads' || (navigation === 'watcher' && !watcherEnabled) || (navigation === 'owlets' && !owletsEnabled) || (navigation === 'memory' && !memoryEnabled) || (navigation === 'usage' && !usageEnabled) || (navigation === 'home' && !dictationOn)
     const layout = layoutFor(navigation, threadsPage)
     // A capture run holds the sidebar's clocks still.
     const captureNow = window.sottoE2E?.scenario === 'design-threads' ? E2E_THREADS_NOW : undefined
-    const statusText = <FooterStatus navigation={navigation} dictationOn={dictationOn} speechModel={app.speechModel} speechModelName={chosenSpeechModelName(app.speechModels, app.speechModelChoice)} />
+    const statusText = <FooterStatus navigation={navigation} dictationOn={dictationOn} cloudTranscription={cloudTranscription} speechModel={app.speechModel} speechModelName={chosenSpeechModelName(app.speechModels, app.speechModelChoice)} />
     // An end-to-end run counts the Journal's days from the instant its dictations are stamped near.
     const journalNow = window.sottoE2E === undefined ? undefined : E2E_THREADS_NOW
     const threadWorkspace = (
@@ -448,13 +332,19 @@ export function App({ createMicrophoneTest = () => new WorkletMicrophoneTest(), 
         view = threadWorkspace
         break
       case 'watcher':
-        view = watcherPage ? <WatcherView update={app.platform === 'linux' ? null : { status: app.update, busy: updateFlow.busy, onActivate: updateFlow.activate }} now={captureNow} /> : threadWorkspace
+        view = watcherPage ? <WatcherView now={captureNow} /> : threadWorkspace
         break
       case 'usage':
         view = usageEnabled ? <UsageView /> : threadWorkspace
         break
+      case 'owlets':
+        view = owletsEnabled ? <OwletsView now={captureNow} /> : threadWorkspace
+        break
       case 'settings':
         view = <SettingsView
+          // First-run setup's microphone stop lights Settings' own test (ADR-0200): while the walk shows, a test build's
+          // stand-in microphone is Settings' too, as it was the setup card's. Any other time Settings opens the real one.
+          {...(createMicrophoneTest && setupShowing ? { createMicrophoneTest } : {})}
           onNotice={setSettingsNotice}
           settings={app.settings}
           openRouterKeyMigrationFailed={app.recoveryNotices.some(notice => notice.code === 'OPENROUTER_KEY_MIGRATION_FAILED')}
@@ -469,6 +359,7 @@ export function App({ createMicrophoneTest = () => new WorkletMicrophoneTest(), 
           onClearHistory={app.actions.clearHistory}
           onCheckOpenRouterKey={app.actions.checkOpenRouterKey}
           onListOpenRouterModels={app.actions.listOpenRouterModels}
+          onListCloudSpeechModels={app.actions.listCloudSpeechModels}
           speechModel={app.speechModel}
           onDownloadSpeechModel={downloadSpeechModel}
           speechModels={app.speechModels}
@@ -483,15 +374,16 @@ export function App({ createMicrophoneTest = () => new WorkletMicrophoneTest(), 
         />
         break
       case 'help':
-        view = <HelpView shortcut={app.settings.hotkey} holdShortcut={app.settings.holdShortcuts[0]} platform={app.platform} version={app.update?.currentVersion} releaseTrack={releaseTrack} />
+        view = <HelpView onSetUp={() => setSetupAgain(true)} shortcut={startShortcut(app.settings)} holdShortcut={app.settings.holdShortcuts[0]} platform={app.platform} version={app.update?.currentVersion} releaseTrack={releaseTrack} openTopic={app.helpRequest ?? null} />
         break
       default:
         view = threadsPage ? threadWorkspace : <DictateRoom
           settings={app.settings}
-          speechModel={app.speechModel}
+          speechModel={cloudTranscription ? null : app.speechModel}
           speechModelName={chosenSpeechModelName(app.speechModels, app.speechModelChoice)}
           platform={app.platform}
           dictation={app.dictation}
+          level={app.dictationLevel}
           entries={app.history}
           records={app.dictationRecords}
           recovery={app.dictationRecovery}
@@ -500,6 +392,7 @@ export function App({ createMicrophoneTest = () => new WorkletMicrophoneTest(), 
           onStart={app.actions.start}
           onStop={app.actions.stop}
           onRetry={app.actions.retry}
+          {...(cloudTranscription && localModelHere ? { onTranscribeHere: app.actions.retryOnThisComputer } : {})}
           onDismiss={app.actions.dismiss}
           onOpenSettings={section => app.actions.navigate('settings', section)}
           onCopy={app.actions.copyHistory}
@@ -545,7 +438,30 @@ export function App({ createMicrophoneTest = () => new WorkletMicrophoneTest(), 
             onCancel={updateFlow.cancelInstall}
           />
         ) : null}
-        {threadsTour && threadsPage ? <ThreadsTour shortcut={app.settings.hotkey} platform={app.platform} onDone={() => setThreadsTour(false)} /> : null}
+        {/* Move threads' sheet (#1178), opened from Watcher's header or a thread's More menu: Owl, with Watcher on. */}
+        {watcherEnabled ? <MoveThreadsSheetHost /> : null}
+        {/* First-run setup is a walk of notes over these pages (ADR-0200): for a profile that has not finished it, and again from Help. */}
+        {setupShowing ? <SetupWalk
+          settings={app.settings}
+          platform={app.platform}
+          onOpenPage={page => { if (page.navigation === 'settings') app.actions.navigate('settings', page.section); else app.actions.navigate(page.navigation) }}
+          navigation={navigation}
+          onUpdateSettings={app.actions.updateSettings}
+          speechModelChosen={app.speechModelChoice !== null && app.speechModel !== null && app.speechModel.state !== 'missing' && app.speechModel.state !== 'failed'}
+          // The first in Settings' own list, the models already here before Sotto's downloads, is the one setup suggests (ADR-0094).
+          suggestedSpeechModel={app.speechModelChoice === null ? [...(app.speechModels ?? [])].sort((a, b) => Number(b.installed) - Number(a.installed))[0]?.name ?? null : null}
+          dictation={app.dictation}
+          dictationOn={dictationOn}
+          cloudTranscription={cloudTranscription}
+          onClose={async ({ microphoneOpened }) => {
+            // Started again from Help: the profile's own setup ended long ago, and nothing of it is saved again.
+            if (latestSettingsRef.current?.onboardingComplete) { setSetupAgain(false); return true }
+            // A microphone the test never opened waits for Settings' test, as a skipped microphone step did (ADR-0063).
+            const saved = await app.actions.updateSettings({ onboardingComplete: true, microphoneSkipped: !microphoneOpened })
+            if (saved) app.actions.navigate('threads')
+            return saved
+          }}
+        /> : null}
         <ThemeEditorHost
           settings={app.settings}
           onSave={app.actions.updateSettings}
@@ -553,8 +469,12 @@ export function App({ createMicrophoneTest = () => new WorkletMicrophoneTest(), 
           onNotice={message => setThemeNotice(current => ({ id: `theme-${Number(current?.id.slice(6) ?? 0) + 1}`, message }))}
         />
         <ToastRegion messages={[
-          ...app.recoveryNotices.map((notice) => recoveryToast(notice, app.platform)),
+          ...app.recoveryNotices.map((notice) => recoveryToast(notice, app.platform, app.actions.dismissPastePermissionNotice)),
           ...(themeNotice === null ? [] : [themeNotice]),
+          ...(notificationNotice === null ? [] : [{
+            id: 'notification-open',
+            message: <>{notificationNotice} <button type="button" className="tt-toast__link tt-focusable" onClick={() => setNotificationNotice(null)}><Trans>Dismiss</Trans></button></>,
+          }]),
           ...(settingsNotice === null ? [] : [{
             id: 'settings-save', tone: 'error' as const,
             message: <>{settingsNotice} <button type="button" className="tt-toast__link tt-focusable" aria-label={t`Dismiss dictionary save notice`} onClick={() => setSettingsNotice(null)}><Trans>Dismiss</Trans></button></>,
@@ -566,8 +486,9 @@ export function App({ createMicrophoneTest = () => new WorkletMicrophoneTest(), 
   }
 
   const management = app.status === 'ready' && app.settings !== null
-    && app.settings.onboardingComplete && app.navigation !== 'onboarding'
-  // The loading, unavailable and setup views, and the starting screen, sit under the window's strip.
+  // First-run setup is over: the starting screen and the corner cards wait for that (ADR-0086, ADR-0077).
+  const settled = management && app.settings?.onboardingComplete === true
+  // The loading and unavailable views, and the starting screen, sit under the window's strip.
   const strip = (children: ReactNode): ReactNode => (
     <AppShell
       navigation={null}
@@ -584,12 +505,15 @@ export function App({ createMicrophoneTest = () => new WorkletMicrophoneTest(), 
   return (
     <AgentProvider settings={app.settings}>
       {/* At launch the starting screen holds the window until providers and hosts have connected (ADR-0086). */}
-      <StartingScreenGate settingsSettled={app.status !== 'loading'} eligible={management} frame={strip}>
+      <StartingScreenGate settingsSettled={app.status !== 'loading'} eligible={settled} frame={strip}>
         <WatcherRoomProvider bridge={watcherBridge}>
         {management ? content : strip(content)}
         </WatcherRoomProvider>
-        {/* Neither card speaks before first-run setup ends; on Owl, Update all takes the corner and speaks for clients too (ADR-0077). */}
-        {management ? updateAll ? <UpdateAllCard /> : <ClientUpdateCard /> : null}
+        {/* No card speaks before first-run setup ends, or over its walk; on Owl, Update all takes the corner and speaks for clients too
+            (ADR-0077). */}
+        {settled && !setupAgain
+          ? updateAll ? <UpdateAllCard /> : <ClientUpdateCard />
+          : null}
       </StartingScreenGate>
       {/* A saved host reconnecting on its own can need an answer from SSH over setup, the starting screen or any page, and setup can
           save a computer. One dialog serves them all, so a half-typed answer survives the starting screen giving way to the app. */}

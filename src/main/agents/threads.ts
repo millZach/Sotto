@@ -5,12 +5,14 @@ import { join } from 'node:path'
 import { z } from 'zod'
 import type { AgentHostSnapshot, AgentThread, ProviderId } from '../../shared/agents'
 import { AtomicJsonStore } from '../storage/atomicJsonStore'
-import type { ActivitySubscriptionOptions, AgentHost, AgentHostCommand, AgentHostResult, AgentSkillScope, RestoredThreadHistory, ShortTextPrompt, ThreadHistorySource, ThreadHostEvent, ThreadReadPurpose, ThreadSessionDraft, ThreadLaunchProfiles, ThreadForkRequest, WorkerRoleSource } from './host'
+import type { ActivitySubscriptionOptions, ProviderHost, AgentHostCommand, AgentHostResult, AgentSkillScope, RestoredThreadHistory, ShortTextPrompt, ShortTextTarget, ThreadHistorySource, ThreadHostEvent, ThreadReadPurpose, ThreadSessionDraft, ThreadLaunchProfiles, ThreadForkRequest, WorkerRoleSource } from './host'
 import { asActivityPublication, ownBuiltRecord, subscribeActivitySnapshots } from './activitySnapshots'
 import { ThreadChangesPublisher, ThreadMap, threadChangesBetween, type ActivityChangesListener, type ActivityChangesSubscription, type AgentHostChanges,
   type ThreadChangeSet } from './threadChanges'
 import type { UsageQuotaRead, UsageTokenObservation } from '../../shared/usageDashboard'
 import { isUsageHistoryThreadId, mappedSink, type UsageHistorySink } from './usageHistory/sink'
+import type { HeldThreadSession } from './sessionReaper'
+import type { RunMark } from './detachedRunScan'
 
 const bindingSchema = z.object({
   threadId: z.string().min(1), provider: z.string().min(1), sessionId: z.string().min(1),
@@ -18,6 +20,8 @@ const bindingSchema = z.object({
 })
 export type ThreadBinding = z.infer<typeof bindingSchema>
 const registrySchema = z.object({ bindings: z.array(bindingSchema) })
+/** Reads `threads.json`. Exported for the cross-engine rollback test, which proves a Rust host's save of it reads here (ADR-0214). */
+export const parseThreadRegistry = registrySchema.parse
 
 function sessionKey(provider: string, sessionId: string): string { return JSON.stringify([provider, sessionId]) }
 
@@ -125,7 +129,7 @@ interface WrappedChanges {
 }
 
 /** Sotto-owned thread IDs around a provider adapter; provider session IDs never cross this boundary. */
-export class SottoThreadHost implements AgentHost {
+export class SottoThreadHost implements ProviderHost {
   private launchProfiles: ThreadLaunchProfiles | undefined
   useLaunchProfiles(profiles: ThreadLaunchProfiles): void {
     this.launchProfiles = profiles
@@ -142,6 +146,10 @@ export class SottoThreadHost implements AgentHost {
   }
   /** Undefined until something says what it is looking at; a connection never invents a watched set. */
   private observed: readonly string[] | undefined
+  /** Undefined until the coordinator names a live-session set; an adapter that never hears one keeps its old rule. */
+  private liveSessions: readonly string[] | undefined
+  /** The settled threads the caller last named, handed on again when the adapter connects. */
+  private settled: readonly string[] | undefined
   /** Per Sotto thread with no binding yet: the session ID an early start used, which its first send then reserves. */
   private readonly unbound = new Map<string, string>()
 
@@ -159,7 +167,7 @@ export class SottoThreadHost implements AgentHost {
   readonly subscribeActivityChanges?: (listener: ActivityChangesListener, options?: ActivitySubscriptionOptions) => ActivityChangesSubscription
   private readonly changeForms = new Map<boolean, WrappedChanges>()
 
-  constructor(private readonly provider: string, private readonly inner: AgentHost,
+  constructor(private readonly provider: string, private readonly inner: ProviderHost,
     private readonly registry: ThreadRegistry) {
     if (inner.subscribeActivityChanges) this.subscribeActivityChanges = (listener, options) => this.watchChanges(listener, options)
     const events = inner.subscribeEvents?.bind(inner)
@@ -208,7 +216,8 @@ export class SottoThreadHost implements AgentHost {
     }
     this.inner.useBrowserTools?.({ definitions: tools.definitions,
       call: (id, name, args) => tools.call(thread(id), name, args),
-      mcpServer: id => tools.mcpServer(thread(id)),
+      // Antigravity takes the stable catalog alone: agy drops its largest tool past about 58 KB of them (ADR-0220).
+      mcpServer: id => this.provider === 'antigravity' ? tools.mcpServer(thread(id), { compact: true }) : tools.mcpServer(thread(id)),
     })
   }
   /**
@@ -218,6 +227,10 @@ export class SottoThreadHost implements AgentHost {
   useThreadTools(tools: readonly ScopedThreadTools[]): void {
     this.inner.useThreadTools?.(tools.map(entry => ({ name: entry.name, definitions: entry.definitions,
       ...(entry.timeoutMs === undefined ? {} : { timeoutMs: entry.timeoutMs }),
+      definitionsFor: (id: string) => {
+        const threadId = this.threadFor(id)
+        return threadId ? entry.definitionsFor?.(threadId) ?? entry.definitions : []
+      },
       mcpServer: async (id: string) => {
         const threadId = this.threadFor(id)
         return threadId ? entry.mcpServer(threadId) : undefined
@@ -225,10 +238,36 @@ export class SottoThreadHost implements AgentHost {
     })))
   }
   /** The role table names no thread or session, so it passes through as it is. */
-  useWorkerRoles(roles: WorkerRoleSource): void { this.inner.useWorkerRoles?.(roles) }
+  /** Dynamic's answers cross this boundary as a thread's do: the adapter asks by session, and they are kept by Sotto thread ID (ADR-0002). */
+  useWorkerRoles(roles: WorkerRoleSource): void {
+    const bySession = (read: (threadId: string) => string | undefined) => (sessionId: string): string | undefined => {
+      const threadId = this.threadFor(sessionId)
+      return threadId ? read(threadId) : undefined
+    }
+    const { overseer, overseerNote } = roles
+    this.inner.useWorkerRoles?.({ table: () => roles.table(), onChange: listener => roles.onChange(listener),
+      ...overseer ? { overseer: bySession(threadId => overseer.call(roles, threadId)) } : {}, ...overseerNote ? { overseerNote: bySession(threadId => overseerNote.call(roles, threadId)) } : {} })
+  }
+  /** An owlet's instructions cross as Dynamic's do: the adapter asks by session, and they are kept by Sotto thread ID. */
+  useOwletInstructions(read: (threadId: string) => string | undefined): void {
+    this.inner.useOwletInstructions?.(sessionId => { const threadId = this.threadFor(sessionId); return threadId ? read(threadId) : undefined })
+  }
+  async closeCouncilJudge(threadId: string): Promise<void> {
+    const binding = this.registry.byThread(threadId)
+    const sessionId = binding?.provider === this.provider ? binding.sessionId : this.unbound.get(threadId)
+    if (sessionId) await this.inner.closeCouncilJudge?.(sessionId)
+  }
+  async threadInstructionsChanged(threadId: string): Promise<void> {
+    const binding = this.registry.byThread(threadId)
+    // A session an early start made has no binding yet, and it is the one to let go of (ADR-0057).
+    const sessionId = binding?.provider === this.provider ? binding.sessionId : this.unbound.get(threadId)
+    if (sessionId) await this.inner.threadInstructionsChanged?.(sessionId)
+  }
   async connect(): Promise<AgentHostSnapshot> {
     await this.registry.load()
+    if (this.liveSessions) this.keepSessionsLive(this.liveSessions)
     if (this.observed) this.observeThreads(this.observed)
+    if (this.settled) this.useSettledThreads(this.settled)
     return this.read(() => this.inner.connect())
   }
 
@@ -312,6 +351,11 @@ export class SottoThreadHost implements AgentHost {
     const binding = this.registry.byThread(threadId)
     if (!binding || binding.provider !== this.provider) return null
     return this.inner.writeShortText(binding.sessionId, prompt, signal)
+  }
+
+  /** A side call with no thread behind it (ADR-0173) is this adapter's own: nothing to look up. */
+  async writeShortTextOn(target: ShortTextTarget, prompt: ShortTextPrompt, signal?: AbortSignal): Promise<string | null> {
+    return await this.inner.writeShortTextOn?.(target, prompt, signal) ?? null
   }
 
   /** Bindings for newly discovered threads reach disk before the coordinator can persist a reference to them. */
@@ -519,12 +563,42 @@ export class SottoThreadHost implements AgentHost {
     for (const [threadId, id] of this.unbound) if (id === sessionId) return threadId
     return undefined
   }
-  observeThreads(threadIds: readonly string[]): void {
-    this.observed = [...threadIds]
-    this.inner.observeThreads?.(threadIds.flatMap(threadId => {
+  useSettledThreads(threadIds: readonly string[]): void {
+    this.settled = [...threadIds]
+    this.inner.useSettledThreads?.(threadIds.flatMap(threadId => {
       const binding = this.registry.byThread(threadId)
       return binding?.provider === this.provider ? [binding.sessionId] : []
     }))
+  }
+  observeThreads(threadIds: readonly string[]): void {
+    this.observed = [...threadIds]
+    this.inner.observeThreads?.(this.ownSessions(threadIds))
+  }
+  keepSessionsLive(threadIds: readonly string[]): void {
+    this.liveSessions = [...threadIds]
+    this.inner.keepSessionsLive?.(this.ownSessions(threadIds))
+  }
+  /**
+   * The sessions the adapter's reaper holds and why (#2398), each under its Sotto thread. A session no thread owns keeps
+   * its row without an ID, since its provider's own ID never crosses this boundary.
+   */
+  heldThreadSessions(): HeldThreadSession[] {
+    return (this.inner.heldSessions?.() ?? []).map(({ id, ...held }) => {
+      const threadId = this.threadFor(id)
+      return threadId ? { threadId, ...held } : held
+    })
+  }
+  /** The Sotto thread whose provider session a detached run's mark names (#2476); the provider's own ID stays here. */
+  threadForRunMark(mark: RunMark): string | undefined {
+    const sessionId = this.inner.threadForRunMark?.(mark)
+    return sessionId === undefined ? undefined : this.threadFor(sessionId)
+  }
+  /** The native session IDs of those of these threads bound to this adapter's provider. */
+  private ownSessions(threadIds: readonly string[]): string[] {
+    return threadIds.flatMap(threadId => {
+      const binding = this.registry.byThread(threadId)
+      return binding?.provider === this.provider ? [binding.sessionId] : []
+    })
   }
 
   disconnect(): void { this.unbound.clear(); this.inner.disconnect() }

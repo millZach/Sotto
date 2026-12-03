@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { createServer, type AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -7,7 +8,7 @@ import { startHeadlessHost } from '../../src/host'
 import { E2EAgentHost, e2eAgentReasoner } from '../../src/main/e2e/agentEffects'
 import type { PhoneAccessTailscale } from '../../src/main/phones/phoneAccess'
 import { standInTailscale } from '../fixtures/standInTailscale'
-import type { HostPhonesCommand, PhonesState } from '../../src/shared/phones'
+import type { HostAdminPhonesCommand, PhonesState } from '../../src/shared/phones'
 import { SocketHostService } from '../../src/main/agents/socketHostService'
 import { phonesOff } from '../../src/host/socketServer'
 import { ensureFixtureDesktopAnswers } from '../fixtures/sshDesktopAnswers'
@@ -26,17 +27,17 @@ afterEach(async () => {
   if (dirname(root) === tmpdir() && root.includes('sotto-host-phones-')) await rm(root, { recursive: true, force: true })
 })
 
-async function start(tailscale: PhoneAccessTailscale, options: { startedBy?: 'launch-script'; log?: (event: string) => void } = {}) {
+async function start(tailscale: PhoneAccessTailscale, options: { startedBy?: 'launch-script'; log?: (event: string) => void; compressPhones?: boolean } = {}) {
   const providers = { codex: new E2EAgentHost(), claude: new E2EAgentHost(), grok: new E2EAgentHost(), devin: new E2EAgentHost() }
   const host = await startHeadlessHost({ dataDirectory: root, port: 0, providers, reasoner: e2eAgentReasoner, tailscale, ...options })
   hosts.push(host)
   const { adminToken } = JSON.parse(await readFile(join(root, 'host-listener.json'), 'utf8')) as { adminToken: string }
   const url = `http://127.0.0.1:${host.descriptor!.port}`
-  const admin = async (route: 'phones' | 'phones-command' | 'tailnet' | 'pairing-code' | 'revoke-client', body: unknown, token = adminToken) => {
+  const admin = async (route: 'phones' | 'phones-command' | 'tailnet' | 'pairing-code' | 'revoke-client' | 'deny-answers', body: unknown, token = adminToken) => {
     const response = await fetch(`${url}/v1/admin/${route}`, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
     return { status: response.status, body: await response.json() as { hostId: string; state: PhonesState; enabled?: boolean; url?: string; error?: string; code?: string; revoked?: boolean } }
   }
-  const command = async (input: HostPhonesCommand) => (await admin('phones-command', { command: input })).body
+  const command = async (input: HostAdminPhonesCommand) => (await admin('phones-command', { command: input })).body
   const read = async () => (await admin('phones', {})).body.state
   /** Turns the host's tailnet connections on or off the way a desktop does over SSH, and answers once Serve has followed. */
   const tailnet = async (enabled?: boolean) => (await admin('tailnet', enabled === undefined ? {} : { enabled })).body
@@ -58,6 +59,20 @@ function client(port: number, token: string): SocketHostService {
   return service
 }
 const session = (port: number, token: string) => fetch(`http://127.0.0.1:${port}/v1/session`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } })
+/**
+ * A loopback port free now that no system hands out by itself: under Linux's ephemeral range, which starts at 32768, and
+ * Windows' and macOS's, which start at 49152. A listener on port 0 or an outgoing connection, here or in another worker,
+ * never lands on it, so it stays free until something asks for it by number.
+ */
+async function unassignedPort(): Promise<number> {
+  for (let tries = 0; tries < 50; tries++) {
+    const port = 20_000 + Math.floor(Math.random() * 12_000)
+    const probe = createServer()
+    const free = await new Promise<boolean>(resolve => { probe.once('error', () => resolve(false)); probe.listen(port, '127.0.0.1', () => resolve(true)) })
+    if (free) { await new Promise<void>(resolve => probe.close(() => resolve())); return port }
+  }
+  throw new Error('No loopback port under the ephemeral ranges was free.')
+}
 
 it('turns phone access on from the administrative routes, serves the host on a loopback port of its own, and pairs a phone there', async () => {
   const stand = standInTailscale()
@@ -80,30 +95,40 @@ it('turns phone access on from the administrative routes, serves the host on a l
 
   const { state: shown } = await command({ type: 'show-code' })
   const paired = await (await fetch(`http://127.0.0.1:${phonePort}/v1/pair`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ v: 1, code: shown.code!.code, name: 'Zach’s iPhone' }) })).json() as { clientId: string }
-  await vi.waitFor(async () => expect(await read()).toMatchObject({ code: null, phones: [{ clientId: paired.clientId, name: 'Zach’s iPhone', canAnswer: false }] }))
+  // Pairing by the code the owner showed is what lets the phone answer (ADR-0033).
+  await vi.waitFor(async () => expect(await read()).toMatchObject({ code: null, phones: [{ clientId: paired.clientId, name: 'Zach’s iPhone', canAnswer: true }] }))
   // A client paired from the host's own pairing command, as a desktop is, is no phone and is not listed.
   const { code: desktopCode } = await (await fetch(`http://127.0.0.1:${host.descriptor!.port}/v1/admin/pairing-code`, { method: 'POST', headers: { Authorization: `Bearer ${JSON.parse(await readFile(join(root, 'host-listener.json'), 'utf8')).adminToken as string}` } })).json() as { code: string }
-  await fetch(`http://127.0.0.1:${host.descriptor!.port}/v1/pair`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ v: 1, code: desktopCode, name: 'Sotto desktop' }) })
+  const desktop = await (await fetch(`http://127.0.0.1:${host.descriptor!.port}/v1/pair`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ v: 1, code: desktopCode, name: 'Sotto desktop' }) })).json() as { clientId: string }
   expect((await read()).phones.map(phone => phone.name)).toEqual(['Zach’s iPhone'])
   // One pairing store: the host's own listing knows the phone too.
   expect(host.pairing.list().map(client => client.clientId)).toContain(paired.clientId)
-  expect((await command({ type: 'set-can-answer', clientId: paired.clientId, allowed: true })).state.phones[0]).toMatchObject({ canAnswer: true })
-  expect(await command({ type: 'set-can-answer', clientId: 'not-a-client', allowed: true })).toMatchObject({ error: 'That phone is no longer paired. Nothing was changed.' })
+  // A desktop from when Can answer was a switch may still press it: on asks for what the phone has, off is refused.
+  expect(await command({ type: 'set-can-answer', clientId: paired.clientId, allowed: true })).toMatchObject({ state: { phones: [{ canAnswer: true }] } })
+  expect(await command({ type: 'set-can-answer', clientId: paired.clientId, allowed: false })).toMatchObject({ error: 'A paired phone can always answer now. To stop a phone answering, remove it. Nothing was changed.', state: { phones: [{ canAnswer: true }] } })
+  // Remove is the only revocation for a phone, so `--deny-answers` refuses one, and still takes a desktop's answers away.
+  expect((await admin('deny-answers', { clientId: paired.clientId })).status).toBe(400)
+  expect((await read()).phones[0]).toMatchObject({ canAnswer: true })
+  expect((await admin('deny-answers', { clientId: desktop.clientId })).status).toBe(200)
 })
 
-it('takes its Serve setting away when it stops, and puts it back on the same port when it starts again', async () => {
+it('takes its Serve setting away when it stops, and puts it back on the loopback port it remembers when it starts again', async () => {
+  // A host that ran before remembers its port (ADR-0033). It is one no system hands out by itself, so another test's
+  // listener or connection cannot take it while the host is stopped, and the host finds it free again (#1777).
+  const remembered = await unassignedPort()
+  await writeFile(join(root, 'phone-access.json'), JSON.stringify({ port: remembered, mapped: false }))
   const stand = standInTailscale()
   const first = await start(stand.tailscale)
   await first.command({ type: 'set-enabled', enabled: true })
   await vi.waitFor(async () => expect((await first.read()).phase).toBe('on'))
-  const port = stand.proxied()
+  expect(stand.proxied()).toBe(remembered)
   await first.host.close()
   expect(stand.calls.at(-1)).toBe('unserve')
   expect(stand.proxied()).toBeUndefined()
 
   const second = await start(stand.tailscale)
   await vi.waitFor(async () => expect((await second.read()).phase).toBe('on'))
-  expect(stand.proxied()).toBe(port)
+  expect(stand.proxied()).toBe(remembered)
 
   // Off is the host's own setting too, so the next start leaves Tailscale alone.
   await second.command({ type: 'set-enabled', enabled: false })
@@ -114,6 +139,60 @@ it('takes its Serve setting away when it stops, and puts it back on the same por
   const third = await start(stand.tailscale)
   expect(await third.read()).toMatchObject({ enabled: false, phase: 'off' })
   expect(stand.calls.length).toBe(calls)
+})
+
+it('puts Serve back on the same Serve port, from a loopback port of its own, when something else holds the one it remembers', async () => {
+  // The port the host remembers is the test's own now, as when another app took it while the host was stopped (ADR-0033).
+  const holder = createServer(socket => socket.destroy())
+  await new Promise<void>(resolve => holder.listen(0, '127.0.0.1', resolve))
+  try {
+    const held = (holder.address() as AddressInfo).port
+    await writeFile(join(root, 'phone-access.json'), JSON.stringify({ port: held, mapped: false }))
+    const stand = standInTailscale()
+    const { host, command, read } = await start(stand.tailscale)
+    await command({ type: 'set-enabled', enabled: true })
+    // Phones keep the host's address, which names the Serve port, never the loopback one.
+    await vi.waitFor(async () => expect(await read()).toMatchObject({ phase: 'on', address: `https://${DNS}:8443` }))
+    const moved = stand.proxied()!
+    expect(moved).not.toBe(held)
+    expect(stand.served()).toBe(8443)
+    expect(await (await fetch(`http://127.0.0.1:${moved}/v1/health`)).json()).toMatchObject({ hostId: host.descriptor!.hostId })
+    // The next start tries the port it listens on now.
+    expect(JSON.parse(await readFile(join(root, 'phone-access.json'), 'utf8'))).toEqual({ port: moved, mapped: true })
+  } finally { await new Promise<void>(resolve => holder.close(() => resolve())) }
+})
+
+it('compresses for a phone on its tailnet listener unless started with phone compression off (#2394)', async () => {
+  const stand = standInTailscale()
+  const first = await start(stand.tailscale)
+  await first.command({ type: 'set-enabled', enabled: true })
+  await vi.waitFor(async () => expect((await first.read()).phase).toBe('on'))
+  const { state: shown } = await first.command({ type: 'show-code' })
+  const paired = await (await fetch(`http://127.0.0.1:${stand.proxied()!}/v1/pair`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ v: 1, code: shown.code!.code, name: 'Zach’s iPhone' }) })).json() as { token: string }
+  /** The phone's socket on the tailnet listener, offering the extension bare, as the iPhone's URLSession does, or nothing. */
+  const phone = async (offer?: string) => {
+    const { session: token } = await (await session(stand.proxied()!, paired.token)).json() as { session: string }
+    const peer = await rawPeer(stand.proxied()!, token, offer ? { offer } : {})
+    expect(await peer.call('hello', { op: 'hello' })).toMatchObject({ ok: true })
+    peer.frames.close()
+    return peer
+  }
+  // As every host Sotto starts: the iPhone's offer is answered as a desktop's is.
+  const compressed = await phone('permessage-deflate')
+  expect(compressed.extensions).toBe('permessage-deflate; server_no_context_takeover; client_no_context_takeover')
+  expect(compressed.frames.deflate).toBe(true)
+  // A phone that offers nothing is answered with nothing.
+  const offeredNothing = await phone()
+  expect(offeredNothing.extensions).toBeUndefined()
+  expect(offeredNothing.frames.deflate).toBe(false)
+  await first.host.close()
+
+  // Started with SOTTO_HOST_COMPRESS_PHONES=0: the offer goes unanswered.
+  const second = await start(stand.tailscale, { compressPhones: false })
+  await vi.waitFor(async () => expect((await second.read()).phase).toBe('on'))
+  const plain = await phone('permessage-deflate')
+  expect(plain.extensions).toBeUndefined()
+  expect(plain.frames.deflate).toBe(false)
 })
 
 it('hands back Tailscale’s page for turning Serve on, for the desktop to open, rather than opening anything itself', async () => {

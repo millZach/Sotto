@@ -1,8 +1,9 @@
 // @vitest-environment node
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
+import { WATCHER_RECORD_FILE } from '../../src/main/agents/watcherRecordFile'
 import { desktopWindowClient } from '../../src/main/agents/hostService'
 import { WatcherService } from '../../src/main/agents/watcher'
 import { createWatcherRoomDesktop } from '../../src/main/agents/watcherRoomDesktop'
@@ -17,25 +18,27 @@ import { startSocketServer } from '../../src/host/socketServer'
 import { canonicalModelId } from '../../src/shared/modelCatalog'
 import { rawPeer } from '../fixtures/rawHostPeer'
 import { WatcherToolServer } from '../../src/main/agents/watcherTools'
-import { HostConnectionError, HostRequestTimeoutError, SocketHostService } from '../../src/main/agents/socketHostService'
+import { HostConnectionError, HostRequestTimeoutError, HostRequestUnanswered, SocketHostService } from '../../src/main/agents/socketHostService'
 import { DesktopHostRouter } from '../../src/main/hosts/desktopHostRouter'
 import { emptyDesktopState } from '../../src/main/hosts/inactiveLocalHost'
 import { DESKTOP_CLIENTS_FILE } from '../../src/shared/desktopClients'
 import { watcherToolSchemas, type WatcherThreadTarget, type WatcherToolName, type WatcherToolOutput } from '../../src/shared/watcher'
-import { watcherHostControlSchema, type WatcherHostControl, type WatcherHostProjection } from '../../src/shared/watcherHost'
+import { watcherHostControlSchema, watcherHostProjectionSchema, type WatcherHostControl, type WatcherHostProjection } from '../../src/shared/watcherHost'
 import type { HostOperation } from '../../src/shared/hostProtocol'
 import { useSocketHostFixture } from '../fixtures/socketHostFixture'
 import { workspaceFixture } from '../fixtures/workspaceFixture'
 import { agentControlFixture } from '../fixtures/agentControlFixture'
 import { startFixtureHeadlessHost } from '../fixtures/desktopHostStack'
+import { holding } from '../fixtures/heldOwlFeatures'
 import { codexFixture } from '../fixtures/codexFixture'
 import { deferred, heldOperation } from '../fixtures/deferred'
-import type { CodexAppServerHost } from '../../src/main/agents/codex'
+import type { CodexAppServerHost } from '../../src/main/agents/providers/codex/codex'
 import { storedFollowups } from '../fixtures/followupQueue'
 import { initializeGitRepository } from '../fixtures/gitRepository'
 import { markTurnActivity } from '../../src/main/agents/turnActivity'
 import { HostFactsSource, hostMachineReport } from '../../src/main/agents/hostFacts'
-import { lastUserMessageIdOf, type AgentState } from '../../src/shared/agents'
+import { MACHINE_START_SETTLES_MS } from '../../src/shared/hostFacts'
+import { EMPTY_AGENT_HOST, lastUserMessageIdOf, type AgentState } from '../../src/shared/agents'
 import { isResumeNoteText } from '../../src/shared/restartResume'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -45,6 +48,8 @@ import type { WorkerMachineSetting } from '../../src/shared/workerMachine'
 import { BranchBundles } from '../../src/main/agents/branchBundles'
 import { DesktopBranchMoves, foldersOfSnapshot } from '../../src/main/agents/branchMoves'
 import { branchMoveWords } from '../../src/shared/branchMoves'
+import { antigravityFixture } from '../fixtures/fakeAntigravityFixture'
+import { FakeProviderHost } from '../fixtures/fakeProviderHost'
 
 /** These tests run on the real clock: ordinary news waits as long as a question does (#1190's timing has unit tests). */
 const SHORT_BATCH = { quietMs: 2_000, maxMs: 5_000 }
@@ -69,11 +74,14 @@ async function pairedDesktop(record = true, gate = true) {
  * `machines` runs the desktop and the paired host with the Owl answer for Work across machines on (ADR-0082): `true` for
  * that alone, or where this computer's new workers start (#1032) as well.
  */
-async function master(native?: CodexAppServerHost, usage = false, machines?: boolean | { setting: () => WorkerMachineSetting }) {
+/** A host whose version holds Work across machines, as stable did until November 17, 2026 (ADR-0072). */
+const HOLDS_CROSS_MACHINE = holding('cross-machine-work')
+
+async function master(native?: CodexAppServerHost, usage = false, machines?: boolean | { setting: () => WorkerMachineSetting }, owlFeatures?: ReturnType<typeof holding>) {
   const crossMachine = machines !== undefined && machines !== false, placing = typeof machines === 'object' ? machines : undefined
   const owl = usage || crossMachine
-  if (native || owl) { await remote.host.close(); remote.host = await startFixtureHeadlessHost({ dataDirectory: remote.root, port: 0, providers: { codex: native ?? remote.native },
-    ...(owl ? { sottoVersion: '0.1.38-owl.20261013.1' } : {}) }); remote.url = 'http://127.0.0.1:' + remote.host.descriptor!.port }
+  if (native || owl || owlFeatures) { await remote.host.close(); remote.host = await startFixtureHeadlessHost({ dataDirectory: remote.root, port: 0, providers: { codex: native ?? remote.native },
+    ...(owl ? { sottoVersion: '0.1.38-owl.20261013.1' } : {}), ...(owlFeatures ? { owlFeatures } : {}) }); remote.url = 'http://127.0.0.1:' + remote.host.descriptor!.port }
   const paired = await pairedDesktop()
   const workspace = await workspaceFixture(undefined, { history: false })
   const f = await agentControlFixture({ directory: workspace.root, host: workspace.host,
@@ -89,7 +97,8 @@ async function master(native?: CodexAppServerHost, usage = false, machines?: boo
     ...placing ? { workerMachine: placing.setting, projectOrigins: () => readProjectOrigins(f.control.shell().host.projects) } : {}, ...crossMachine ? { branchMoves, checks: new CheckQueue('This computer') } : {} })
   const tools = new WatcherToolServer(watcher, { machines: crossMachine }); workspace.host.useWatcherTools(tools)
   const router = new DesktopHostRouter(emptyDesktopState, { watcherEnabled: true })
-  const connection = { hostId: paired.pairing.hostId, name: 'Synthetic remote', kind: 'remote' as const, service: paired.socket,
+  // As the desktop's own connection does, it carries the client ID the host knows this computer by.
+  const connection = { hostId: paired.pairing.hostId, name: 'Synthetic remote', kind: 'remote' as const, service: paired.socket, clientId: paired.pairing.clientId,
     detail: (id: string) => paired.socket.readThreadDetail(id), preview: () => null }
   router.add(connection); watcher.useRemoteHosts(router.watcherHosts())
   cleanups.push(async () => { watcher.close(); await (watcher as unknown as { reconciling?: Promise<void> }).reconciling?.catch(() => undefined); router.dispose(); await tools.close(); f.control.dispose(); await f.control.closed(); await workspace.stop(); await workspace.remove() })
@@ -100,12 +109,14 @@ async function master(native?: CodexAppServerHost, usage = false, machines?: boo
   await f.control.commandShell({ type: 'manual-send', threadId: id, draftId: randomUUID(), text: 'Synthetic master request' })
   const requestId = watcher.state().requests.at(-1)!.id
   const start = () => ({ requestId, retryKey: randomUUID(), project: { hostId: paired.pairing.hostId, projectId: paired.project.id },
-    modelId: paired.model.id, title: 'Synthetic remote worker', workingCopy: { kind: 'shared' as const }, firstPrompt: 'host_private_prompt_19cb' })
+    modelId: paired.model.id, title: 'Synthetic remote worker', workingCopy: { kind: 'shared' as const }, firstPrompt: 'host_private_prompt_19cb',
+    // The host's project is a Git project, so a start kept on its shared checkout says why (#2235).
+    sharedReason: 'Synthetic reason the user gave for the shared checkout.' })
   const call = async <N extends WatcherToolName>(name: N, input: unknown): Promise<WatcherToolOutput<N>> => {
     const result = watcherToolSchemas[name].output.parse(await watcher.invoke(id, name, input)) as WatcherToolOutput<N>
     if ('receipt' in result && result.receipt) {
       const receipt = result.receipt
-      await expect.poll(() => f.control.watcherRecord().operations.find(item => item.id === receipt.operationId)).toMatchObject({ requestId: receipt.requestId, target: receipt.target })
+      await expect.poll(() => f.control.watcherRecords.copy().operations.find(item => item.id === receipt.operationId)).toMatchObject({ requestId: receipt.requestId, target: receipt.target })
     }
     if (name === 'start_thread' && result.status === 'ok' && 'target' in result) {
       const target = result.target
@@ -143,7 +154,7 @@ it('negotiates host-v1 features only for recorded desktops and never for stable 
 it.each([['muse', 'Muse', 'supportsWatcherMuse'], ['cursor', 'Cursor', 'supportsWatcherCursor']] as const)('reads and directs a paired host for a Watcher on %s only when the host lists its Watcher feature, and says to update one that does not', async (provider, label, feature) => {
   const f = await master()
   // Watcher on Muse or Cursor: its identity names that provider (ADR-0079, ADR-0128); this host is new enough to take it.
-  await f.control.updateWatcher(record => { record.current!.provider = provider })
+  await f.control.watcherRecords.update(record => { record.current!.provider = provider })
   expect(f.socket[feature]).toBe(true)
   expect(f.hello.features).toContain(`watcher-${provider}`)
   const project = { hostId: f.pairing.hostId, projectId: f.project.id }
@@ -241,6 +252,11 @@ it('shows each machine’s live load and work placed but not started with Work a
   // Once the host holds it, it is counted once, by the host or as running there, and never twice.
   for (let index = 0; index < 5; index++) expect((await machines())[1]!.placedNotStarted).toBeLessThanOrEqual(1)
   await expect.poll(async () => (await machines())[1]).toMatchObject({ placedNotStarted: 0 })
+  // A delegated start this desktop asked the host for, not yet settled, counts there too (#1316 review): before the host is
+  // asked and after it answers, as Watcher's own reservations do.
+  f.watcher.useDelegationStarts(hostId => hostId === f.pairing.hostId ? ['synthetic-remote-delegation'] : [])
+  expect((await machines())[1]).toMatchObject({ placedNotStarted: 1 })
+  f.watcher.useDelegationStarts(() => [])
   // A host whose own answer has the feature off sends its facts alone, as it did before: its load reads unknown.
   const report = await f.socket.hostFacts()
   vi.spyOn(f.socket, 'hostFacts').mockResolvedValue({ facts: report.facts, runningThreads: report.runningThreads })
@@ -309,14 +325,14 @@ it.each([
   expect(started).toMatchObject({ status: 'refused', code: 'DELIVERY_UNCERTAIN' })
   if (!('receipt' in started) || !started.receipt) throw new Error('no-receipt')
   const operationId = started.receipt.operationId
-  expect(f.control.watcherRecordView().operations.find(item => item.id === operationId)?.deliveryState).toBe('uncertain')
+  expect(f.control.watcherRecords.view().operations.find(item => item.id === operationId)?.deliveryState).toBe('uncertain')
   // A request that timed out is still alive on the host, which may start it later; a closed connection fenced it.
   expect((await machines())[1]).toMatchObject({ placedNotStarted: timedOut ? 1 : 0 })
   // Once its receipt is read, the start is resolved and stops counting.
   reads.mockRestore()
   await expect.poll(async () => {
     await (f.watcher as unknown as { reconcileRemote: (hostId: string) => Promise<void> }).reconcileRemote(f.pairing.hostId).catch(() => undefined)
-    return f.control.watcherRecordView().operations.find(item => item.id === operationId)?.deliveryState
+    return f.control.watcherRecords.view().operations.find(item => item.id === operationId)?.deliveryState
   }).toBe('failed')
   expect((await machines())[1]).toMatchObject({ placedNotStarted: 0 })
 })
@@ -351,7 +367,7 @@ it('leaves a timed-out paired start to the host once the host’s own receipt sh
     await (f.watcher as unknown as { reconcileRemote: (hostId: string) => Promise<void> }).reconcileRemote(f.pairing.hostId).catch(() => undefined)
     return (await machines())[1]!.placedNotStarted
   }).toBe(0)
-  expect(f.control.watcherRecordView().operations.find(item => item.id === own.operationId)?.deliveryState).toBe('uncertain')
+  expect(f.control.watcherRecords.view().operations.find(item => item.id === own.operationId)?.deliveryState).toBe('uncertain')
 })
 
 it('starts, reads positions, sends, stops and settles through the owning host without selecting it', async () => {
@@ -381,6 +397,16 @@ it('starts, reads positions, sends, stops and settles through the owning host wi
   expect(second).toMatchObject({ status: 'ok', limits: { promptCount: 2 } })
   expect(await f.call('stop_thread', { requestId: f.requestId, retryKey: randomUUID(), target: first.target })).toMatchObject({ status: 'ok', stopRequested: true })
   await vi.waitFor(() => expect(f.socket.shell().host.threads.find(item => item.id === first.target.threadId)?.status).toBe('idle'))
+  // Watcher's own stop leaves the paired thread Watcher's: its next send goes at once (Zach, November 29, 2026).
+  const afterStop = await f.call('send_to_thread', { requestId: f.requestId, retryKey: randomUUID(), target: first.target, text: 'Synthetic prompt after the stop', delivery: 'now' })
+  expect(afterStop, JSON.stringify(afterStop)).toMatchObject({ status: 'ok', limits: { promptCount: 3 } })
+  remote.native.event({ type: 'ready', threadId: (await remote.native.snapshot()).threads.find(item => item.title === input.title)!.id, text: 'Synthetic completion after the stop' })
+  await f.socket.command({ type: 'refresh', provider: 'codex' })
+  await vi.waitFor(() => expect(f.socket.shell().host.threads.find(item => item.id === first.target.threadId)?.status).toBe('idle'))
+  // The master ends the watch on a settled thread at its next look for settled threads, about a second after an update
+  // (ADR-0073, October 28, 2026). This test revives that watch's stale generation below, so the look is held from before the
+  // settle: a run that took more than a second there found the watch gone (#2473).
+  vi.spyOn(f.watcher as unknown as { endSettledWatches(): Promise<void> }, 'endSettledWatches').mockResolvedValue(undefined)
   const settled = await f.call('settle_thread', { requestId: f.requestId, retryKey: randomUUID(), target: first.target })
   expect(settled.status, settled.status === 'refused' ? settled.code : undefined).toBe('ok')
   const afterSettlement = { requestId: f.requestId, retryKey: randomUUID(), target: first.target, text: 'Synthetic settled refusal', delivery: 'now' }
@@ -393,7 +419,7 @@ it('starts, reads positions, sends, stops and settles through the owning host wi
   await expect.poll(() => !background.remoteTimer && !background.remoteFlushing && !background.reconciling).toBe(true)
   // Standing sends now refresh owning fences at admission too. Hold that read so this still exercises the writer.
   vi.spyOn(f.watcher as unknown as { reconcileRemote(): Promise<void> }, 'reconcileRemote').mockResolvedValue(undefined)
-  await f.control.updateWatcher(record => {
+  await f.control.watcherRecords.update(record => {
     const request = record.requests.find(item => item.id === f.requestId)!
     request.state = 'active'; request.closedAt = null
     const participant = request.participants[0]!
@@ -405,8 +431,98 @@ it('starts, reads positions, sends, stops and settles through the owning host wi
   expect(await f.call('send_to_thread', afterSettlement)).toMatchObject({ code: 'REQUEST_NOT_ACTIVE' })
   expect(writes).toHaveBeenCalledOnce()
   expect(f.router.shell().activeThreadId).toBe(selected)
-  const record = await readFile(join(remote.root, 'agents.json'), 'utf8')
+  // The host's saved state, Watcher's record in its own file and the rest in agents.json, keeps the origin and no prompt.
+  const record = await readFile(join(remote.root, 'agents.json'), 'utf8') + await readFile(join(remote.root, WATCHER_RECORD_FILE), 'utf8')
   expect(record).not.toContain(input.firstPrompt); expect(record).toContain('remoteOrigin')
+})
+
+it('talks only to parent threads on a paired host, and the host that owns them holds an older desktop to it too (#1217)', async () => {
+  const f = await master(), parent = await f.call('start_thread', f.start())
+  if (parent.status !== 'ok' || !('target' in parent)) throw new Error('start-refused')
+  // A thread the user made on the host, which the host then links to the parent as delegation does: only it holds the link for sure.
+  const child = { hostId: f.pairing.hostId, threadId: randomUUID() }
+  await f.socket.command({ type: 'create-thread', threadId: child.threadId, projectId: f.project.id, modelId: f.model.id, title: 'Synthetic delegated worker',
+    runtimeMode: 'approval-required', workingCopy: 'shared' })
+  const host = remote.host.service as unknown as { control: { dependencies: { host: { setDelegatedBy(threadId: string, delegatingThreadId: string): Promise<void> } } } }
+  await host.control.dependencies.host.setDelegatedBy(child.threadId, parent.target.threadId)
+  await expect.poll(() => f.router.watcherHosts().snapshot(f.pairing.hostId)?.threads.find(item => item.id === child.threadId)?.delegatedBy).toBe(parent.target.threadId)
+  const writes = vi.spyOn(f.socket, 'watcherControl')
+  const send = () => ({ requestId: f.requestId, retryKey: randomUUID(), target: child, text: 'Synthetic brief for the child', delivery: 'now' })
+  // This desktop reads the link in the host's threads and refuses before the wire, naming the thread to direct.
+  expect(await f.call('send_to_thread', send())).toMatchObject({ status: 'refused', code: 'RESERVED_THREAD',
+    message: expect.stringContaining(`Direct that thread instead: “Synthetic remote worker”, threadId ${parent.target.threadId}, hostId ${f.pairing.hostId}.`) })
+  expect(await f.call('stop_thread', { requestId: f.requestId, retryKey: randomUUID(), target: child })).toMatchObject({ code: 'RESERVED_THREAD' })
+  expect(await f.watcher.watchThread({ target: child })).toMatchObject({ status: 'refused', code: 'RESERVED_THREAD' })
+  expect(writes).not.toHaveBeenCalled()
+  // The roster marks it, from this computer's own read of the host's threads.
+  const roster = await f.call('list_threads', {})
+  if (roster.status !== 'ok') throw new Error('roster-refused')
+  expect(roster.rows.find(row => row.target.threadId === child.threadId)).toMatchObject({ delegatedBy: { hostId: f.pairing.hostId, threadId: parent.target.threadId, title: 'Synthetic remote worker' } })
+  expect(roster.rows.find(row => row.target.threadId === parent.target.threadId)).not.toHaveProperty('delegatedBy')
+  // An older desktop asks nothing of the link: the owning host refuses its send in the same words, before anything goes,
+  // and does not take its Watch.
+  vi.spyOn(f.watcher as unknown as { checkTargetNotDelegated(): void }, 'checkTargetNotDelegated').mockImplementation(() => undefined)
+  vi.spyOn(f.watcher as unknown as { checkNotDelegated(): void }, 'checkNotDelegated').mockImplementation(() => undefined)
+  expect(await f.call('send_to_thread', send())).toMatchObject({ status: 'refused', code: 'RESERVED_THREAD', message: expect.stringContaining(parent.target.threadId) })
+  expect(writes).toHaveBeenCalledOnce()
+  // That send gave the thread the automatic watch an older build gives, which the host did not take either.
+  expect(f.watcher.state().standingWatches?.some(watch => watch.target.threadId === child.threadId)).toBe(true)
+  expect(await f.watcher.watchThread({ target: child })).toMatchObject({ status: 'refused', code: 'REQUEST_NOT_ACTIVE' })
+  vi.restoreAllMocks()
+  // Back on this build, Watcher's next look lets that watch go quietly; the parent's stays.
+  ;(f.watcher as unknown as { publish(): void }).publish()
+  await expect.poll(() => f.watcher.state().standingWatches?.some(watch => watch.target.threadId === child.threadId), { timeout: 15_000 }).toBe(false)
+  expect(f.watcher.state().standingWatches?.some(watch => watch.target.threadId === parent.target.threadId)).toBe(true)
+  // A host thread this desktop asked for names this desktop's thread under the client ID the host knows it by; one another
+  // desktop asked for names that desktop's thread, whatever its ID, and the refusal names no machine for it.
+  const relayed = async (client: string) => {
+    const threadId = randomUUID()
+    await f.socket.command({ type: 'create-thread', threadId, projectId: f.project.id, modelId: f.model.id, title: 'Synthetic relayed worker',
+      runtimeMode: 'approval-required', workingCopy: 'shared' })
+    await host.control.dependencies.host.setDelegatedBy(threadId, `relay:${client}:${f.id}`)
+    await expect.poll(() => f.router.watcherHosts().snapshot(f.pairing.hostId)?.threads.find(item => item.id === threadId)?.delegatedBy).toBe(`relay:${client}:${f.id}`)
+    return { hostId: f.pairing.hostId, threadId }
+  }
+  const ours = await relayed(f.pairing.clientId), theirs = await relayed('another-desktop')
+  const localHost = f.control.hostId()!, watcherTitle = f.control.watcherSnapshot().threads.find(item => item.id === f.id)!.title
+  expect(await f.call('stop_thread', { requestId: f.requestId, retryKey: randomUUID(), target: ours })).toMatchObject({ code: 'RESERVED_THREAD',
+    message: expect.stringContaining(`“${watcherTitle}”, threadId ${f.id}, hostId ${localHost}.`) })
+  expect(await f.call('stop_thread', { requestId: f.requestId, retryKey: randomUUID(), target: theirs })).toMatchObject({ code: 'RESERVED_THREAD',
+    message: expect.stringContaining(`Direct that thread instead: threadId ${f.id}, on another computer.`) })
+  const marked = await f.call('list_threads', {})
+  if (marked.status !== 'ok') throw new Error('roster-refused')
+  expect(marked.rows.find(row => row.target.threadId === ours.threadId)).toMatchObject({ delegatedBy: { hostId: localHost, threadId: f.id, title: watcherTitle } })
+  expect(marked.rows.find(row => row.target.threadId === theirs.threadId)).toMatchObject({ delegatedBy: { threadId: f.id } })
+  expect(marked.rows.find(row => row.target.threadId === theirs.threadId)?.delegatedBy).not.toHaveProperty('hostId')
+})
+
+it('lets go of a request’s participation on a paired host’s delegated thread once that host is attached after recovery (#1217)', async () => {
+  const f = await master(), parent = await f.call('start_thread', f.start())
+  if (parent.status !== 'ok' || !('target' in parent)) throw new Error('start-refused')
+  const child = { hostId: f.pairing.hostId, threadId: randomUUID() }
+  await f.socket.command({ type: 'create-thread', threadId: child.threadId, projectId: f.project.id, modelId: f.model.id, title: 'Synthetic delegated worker',
+    runtimeMode: 'approval-required', workingCopy: 'shared' })
+  const host = remote.host.service as unknown as { control: { dependencies: { host: { setDelegatedBy(threadId: string, delegatingThreadId: string): Promise<void> } } } }
+  await host.control.dependencies.host.setDelegatedBy(child.threadId, parent.target.threadId)
+  await expect.poll(() => f.router.watcherHosts().snapshot(f.pairing.hostId)?.threads.find(item => item.id === child.threadId)?.delegatedBy).toBe(parent.target.threadId)
+  // What an older build left: the thread taking part in the user's still active request, watched for it alone.
+  await f.control.watcherRecords.update(record => {
+    const request = record.requests.find(item => item.id === f.requestId)!
+    request.state = 'active'; request.closedAt = null
+    request.participants.push({ requestId: f.requestId, target: child, startedBy: 'user', generation: 0, state: 'participating', promptCount: 0, lastUserMessageId: null })
+  })
+  const participation = () => f.control.watcherRecords.copy().requests.find(item => item.id === f.requestId)!.participants.find(item => item.target.threadId === child.threadId)!
+  // Sotto starts again: Watcher recovers before its hosts are attached, so it cannot read that thread yet.
+  f.watcher.close()
+  const later = new WatcherService({ directory: f.root, host: f.workspace.host, control: f.control, historyEnabled: () => false })
+  cleanups.push(async () => { later.close() })
+  await later.recover()
+  expect(participation()).not.toHaveProperty('automationStopped')
+  // Once the host is attached and its threads are listed, the participation goes quietly, and the thread is not watched.
+  later.useRemoteHosts(f.router.watcherHosts())
+  await expect.poll(() => participation().automationStopped, { timeout: 15_000 }).toBe(true)
+  expect(later.watches(child)).toBe(false)
+  expect(later.watches(parent.target)).toBe(true)
 })
 
 it('settles several idle threads on a paired host under one request while Watcher works (#1254)', async () => {
@@ -638,13 +754,13 @@ it('rechecks a late native question at the owning Codex writer, without answerin
   let reconciliation: Promise<void> | undefined
   try {
     await gate.entered
-    const operationId = f.control.watcherRecord().operations.at(-1)!.id
+    const operationId = f.control.watcherRecords.copy().operations.at(-1)!.id
     reconciliation = background.reconcileRemote(target.hostId)
     await olderProjection.entered
     await native.driver.raiseQuestion(nativeId, 'Synthetic late question')
     await vi.waitFor(() => expect(f.socket.shell().host.threads.find(item => item.id === target.threadId)?.requests.length).toBe(1))
     gate.release()
-    await expect.poll(() => f.control.watcherRecord().operations.find(item => item.id === operationId)?.deliveryState).toBe('failed')
+    await expect.poll(() => f.control.watcherRecords.copy().operations.find(item => item.id === operationId)?.deliveryState).toBe('failed')
     olderProjection.release()
     await reconciliation
     const refused = await lateQuestion
@@ -893,7 +1009,7 @@ async function fullAccessHostThread(f: Awaited<ReturnType<typeof master>>) {
     // Models come only when asked for (#1191).
     const projects = await f.call('list_projects', { ...input, includeModels: true })
     if (projects.status !== 'ok') throw new Error('list-refused')
-    return projects.projects.find(item => item.target.hostId === f.pairing.hostId)?.workers?.find(item => item.modelId === f.model.id)?.defaultPermission
+    return projects.workersByHost?.find(item => item.hostId === f.pairing.hostId)?.workers.find(item => item.modelId === f.model.id)?.defaultPermission
   }
   const send = (text: string) => f.call('send_to_thread', { requestId: f.requestId, retryKey: randomUUID(), target, text, delivery: 'now' })
   const startFullAccess = () => f.call('start_thread', { ...f.start(), permission: { kind: 'runtime', mode: 'full-access' } })
@@ -937,7 +1053,7 @@ it('sends to a full-access thread on a paired host where this computer may not a
   const writes = vi.spyOn(f.socket, 'watcherControl')
   expect(await startFullAccess()).toMatchObject(held)
   expect(writes).not.toHaveBeenCalled()
-  // A send gives the thread nothing it did not have, so the host takes it: a paired desktop may send there without Can answer.
+  // A send gives the thread nothing it did not have, so the host takes it: a paired desktop may send there without an answers grant.
   const sent = await send('Synthetic send where this computer may not answer')
   expect(sent, JSON.stringify(sent)).toMatchObject({ status: 'ok' })
   expect(writes).toHaveBeenCalledOnce()
@@ -963,7 +1079,7 @@ it('refuses a model without an asking mode on a host where this computer may not
   }
   const projects = await f.call('list_projects', { hostId: f.pairing.hostId, includeModels: true })
   if (projects.status !== 'ok') throw new Error('list-refused')
-  expect(projects.projects[0]?.workers?.find(item => item.modelId === f.model.id)).toMatchObject({ defaultPermission: null, permissionComparable: false })
+  expect(projects.workersByHost?.[0]?.workers.find(item => item.modelId === f.model.id)).toMatchObject({ defaultPermission: null, permissionComparable: false })
   const writes = vi.spyOn(f.socket, 'watcherControl')
   expect(await f.call('start_thread', f.start())).toMatchObject({ status: 'refused', code: 'PERMISSION_TOO_WIDE', message: expect.stringContaining('does not let this computer answer') })
   expect(writes).not.toHaveBeenCalled()
@@ -1012,7 +1128,7 @@ it('keeps remote Stop all ownership while desktop room IPC is held and flushes b
   for (const run of timers.splice(0)) run()
   expect(sent).toHaveBeenCalledTimes(count)
   expect(writes.mock.calls.filter(([packet]) => packet.call.name === 'stop_thread')).toHaveLength(1)
-  expect(await f.socket.watcherRead({ master: f.control.watcherRecord().current!, call: { name: 'read_operation', input: { operationId: stopId! } } })).toMatchObject({ status: 'ok', receipt: { operationId: stopId, deliveryState: 'accepted' } })
+  expect(await f.socket.watcherRead({ master: f.control.watcherRecords.copy().current!, call: { name: 'read_operation', input: { operationId: stopId! } } })).toMatchObject({ status: 'ok', receipt: { operationId: stopId, deliveryState: 'accepted' } })
 })
 
 it('keeps a remote Stop all in flight while reconciliation reads the owning host', async () => {
@@ -1031,7 +1147,7 @@ it('keeps a remote Stop all in flight while reconciliation reads the owning host
     return original(packet)
   })
   expect(await f.watcher.stopAll(confirmation.confirmationId)).toMatchObject({ status: 'ok', results: [{ target: started.target, status: expect.stringMatching(/stopped|requested/u) }] })
-  expect(await f.socket.watcherRead({ master: f.control.watcherRecord().current!, call: { name: 'read_operation', input: { operationId: stopId! } } })).toMatchObject({ status: 'ok', receipt: { operationId: stopId, deliveryState: 'accepted' } })
+  expect(await f.socket.watcherRead({ master: f.control.watcherRecords.copy().current!, call: { name: 'read_operation', input: { operationId: stopId! } } })).toMatchObject({ status: 'ok', receipt: { operationId: stopId, deliveryState: 'accepted' } })
   expect(f.watcher.state().requests.find(item => item.id === f.requestId)?.state).toBe('stopped')
 })
 
@@ -1052,7 +1168,7 @@ it('reconciles a remote Stop all after its acknowledgement is lost without sendi
   })
   expect(await f.watcher.stopAll(confirmation.confirmationId)).toMatchObject({ status: 'ok', results: [{ target: started.target, status: 'uncertain' }] })
   await (f.watcher as unknown as { reconcileRemote(hostId: string): Promise<void> }).reconcileRemote(started.target.hostId)
-  await vi.waitFor(() => expect(f.control.watcherRecord().operations.find(item => item.id === stopId)?.deliveryState).toBe('accepted'))
+  await vi.waitFor(() => expect(f.control.watcherRecords.copy().operations.find(item => item.id === stopId)?.deliveryState).toBe('accepted'))
   expect(writes).toHaveBeenCalledTimes(1)
 })
 
@@ -1072,7 +1188,7 @@ it('releases an uncertain remote Stop all so an exact absent receipt can settle 
   })
   expect(await f.watcher.stopAll(confirmation.confirmationId)).toMatchObject({ status: 'ok', results: [{ target: started.target, status: 'uncertain' }] })
   await (f.watcher as unknown as { reconcileRemote(hostId: string): Promise<void> }).reconcileRemote(started.target.hostId)
-  await vi.waitFor(() => expect(f.control.watcherRecord().operations.find(item => item.id === stopPacket!.operation.id)).toMatchObject({ deliveryState: 'failed', refusalCode: 'OPERATION_NOT_RECORDED' }))
+  await vi.waitFor(() => expect(f.control.watcherRecords.copy().operations.find(item => item.id === stopPacket!.operation.id)).toMatchObject({ deliveryState: 'failed', refusalCode: 'OPERATION_NOT_RECORDED' }))
   expect(await original(stopPacket!)).toMatchObject({ status: 'refused', code: 'OPERATION_NOT_RECORDED' })
   expect(writes).toHaveBeenCalledTimes(1)
 })
@@ -1089,11 +1205,11 @@ it.each(['queued', 'dispatching'])('rechecks a revoked phone after remote Stop a
   cleanups.push(async () => peer.frames.close())
   await peer.call('hello', { op: 'hello', accepts: ['watcher-phone', 'watcher-phone-stop-all'] })
   const preview = await peer.call('preview', { op: 'watcher-phone-prepare-stop-all' })
-  const held = heldOperation(), original = f.control.updateWatcher.bind(f.control)
+  const held = heldOperation(), original = f.control.watcherRecords.update.bind(f.control.watcherRecords)
   let paused = false
-  vi.spyOn(f.control, 'updateWatcher').mockImplementation(async update => {
+  vi.spyOn(f.control.watcherRecords, 'update').mockImplementation(async update => {
     await original(update)
-    if (!paused && f.control.watcherRecord().operations.some(operation => operation.action === 'stop' && operation.deliveryState === phase)) {
+    if (!paused && f.control.watcherRecords.copy().operations.some(operation => operation.action === 'stop' && operation.deliveryState === phase)) {
       paused = true; await held.wait()
     }
   })
@@ -1111,7 +1227,7 @@ it('refuses closed remote entry points with the same code as local tools and no 
   let packet: WatcherHostControl | undefined
   vi.spyOn(f.socket, 'watcherControl').mockImplementation(async request => { packet = request; return original(request) })
   expect((await f.call('start_thread', f.start())).status).toBe('ok')
-  const state = f.watcher.state(), guard = vi.fn(), update = vi.spyOn(f.control, 'updateWatcher')
+  const state = f.watcher.state(), guard = vi.fn(), update = vi.spyOn(f.control.watcherRecords, 'update')
   f.watcher.close()
   expect(await f.watcher.admitRemote(packet!, f.pairing.clientId, guard)).toMatchObject({ code: 'NOT_CURRENT_WATCHER' })
   expect(await f.watcher.readRemote({ master: packet!.master }, f.pairing.clientId)).toMatchObject({ code: 'NOT_CURRENT_WATCHER' })
@@ -1123,9 +1239,9 @@ it('refuses closed remote entry points with the same code as local tools and no 
 
 it('refuses a remote mutation before transmission when the master closes during dispatch persistence', async () => {
   const f = await master(), gate = heldOperation(), writes = vi.spyOn(f.socket, 'watcherControl')
-  const update = f.control.updateWatcher.bind(f.control)
+  const update = f.control.watcherRecords.update.bind(f.control.watcherRecords)
   let held = false
-  vi.spyOn(f.control, 'updateWatcher').mockImplementation(async mutator => {
+  vi.spyOn(f.control.watcherRecords, 'update').mockImplementation(async mutator => {
     const result = await update(mutator)
     if (!held && f.watcher.state().receipts.some(item => item.deliveryState === 'dispatching' && item.target.hostId === f.pairing.hostId)) {
       held = true; await gate.wait()
@@ -1227,9 +1343,9 @@ it('resets paired quiet progress when an owning-host plan step completes without
 
 it.each(['stopped', 'closed'] as const)('fences a request %s during remote dispatch persistence before the wire', async state => {
   const f = await master(), gate = heldOperation(), writes = vi.spyOn(f.socket, 'watcherControl')
-  const update = f.control.updateWatcher.bind(f.control)
+  const update = f.control.watcherRecords.update.bind(f.control.watcherRecords)
   let held = false
-  vi.spyOn(f.control, 'updateWatcher').mockImplementation(async mutator => {
+  vi.spyOn(f.control.watcherRecords, 'update').mockImplementation(async mutator => {
     const result = await update(mutator)
     if (!held && f.watcher.state().receipts.some(item => item.deliveryState === 'dispatching' && item.target.hostId === f.pairing.hostId)) {
       held = true; await gate.wait()
@@ -1310,7 +1426,7 @@ it('keeps operation-specific restart fences when another receipt or a new operat
   worker = new WatcherService({ ordinaryBatch: SHORT_BATCH, directory: f.root, host: workspace.host, control, historyEnabled: () => true, workerHost: true })
   await control.start(); await control.commandShell({ type: 'connect', provider: 'codex' }); await worker.recover()
   const code = (id: string) => { try { worker.guardOperation(id); return undefined } catch (error) { return (error as { result?: { code: string } }).result?.code } }
-  expect(control.watcherRecord().operations.find(item => item.id === queued.operation.id)?.deliveryState).toBe('queued')
+  expect(control.watcherRecords.copy().operations.find(item => item.id === queued.operation.id)?.deliveryState).toBe('queued')
   expect(code(queued.operation.id)).toBe('HOST_DISCONNECTED')
   expect(await worker.admitRemote(start, clientId, () => undefined)).toMatchObject({ receipt: { operationId: start.operation.id } })
   expect(code(queued.operation.id)).toBe('HOST_DISCONNECTED')
@@ -1367,7 +1483,7 @@ it.each(['retention', 'project filter', 'settlement', 'protection', 'queue prese
   const shell = f.control.shell()
   vi.spyOn(f.control, 'shell').mockReturnValue({ ...shell, host: { ...shell.host, projects: [...shell.host.projects, project] } })
   if (check === 'queue preservation') {
-    await f.control.updateWatcher(record => { record.requests.find(request => request.id === f.requestId)!.participants[0]!.automationStopped = true })
+    await f.control.watcherRecords.update(record => { record.requests.find(request => request.id === f.requestId)!.participants[0]!.automationStopped = true })
     expect(f.watcher.preserveUserQueue(twin.id)).toBe(false)
     return
   }
@@ -1432,11 +1548,11 @@ it('uses a fresh scoped connection for an admitted queue without renewing a rest
   await f.socket.close()
   const socket = new SocketHostService({ url: remote.url, token: f.pairing.token, watcherEnabled: true }); remote.clients.push(socket)
   await socket.connect()
-  await socket.watcherRead({ master: f.control.watcherRecord().current! })
+  await socket.watcherRead({ master: f.control.watcherRecords.copy().current! })
   const worker = (remote.host.service as unknown as { options: { watcher: WatcherService } }).options.watcher
   expect(() => worker.guardOperation(queued.receipt!.operationId)).not.toThrow()
   await native.script({ holdReply: 'turn/start', suppressNotifications: true })
-  const readReceipt = () => socket.watcherRead({ master: f.control.watcherRecord().current!,
+  const readReceipt = () => socket.watcherRead({ master: f.control.watcherRecords.copy().current!,
     call: { name: 'read_operation', input: { operationId: queued.receipt!.operationId } } })
   const identity = { operationId: queued.receipt!.operationId, requestId: f.requestId, target: first.target }
   let releaseAction: string | undefined
@@ -1468,9 +1584,9 @@ it('refunds only an exact fenced absence and rejects a late packet for that oper
   expect(await f.call('start_thread', f.start())).toMatchObject({ code: 'DELIVERY_UNCERTAIN' })
   expect(f.watcher.startsInFlight()).toBe(1)
   await (f.watcher as unknown as { reconcileRemote(): Promise<void> }).reconcileRemote()
-  expect(f.control.watcherRecord().operations.find(item => item.id === packet!.operation.id)).toMatchObject({ deliveryState: 'failed', refusalCode: 'OPERATION_NOT_RECORDED' })
+  expect(f.control.watcherRecords.copy().operations.find(item => item.id === packet!.operation.id)).toMatchObject({ deliveryState: 'failed', refusalCode: 'OPERATION_NOT_RECORDED' })
   expect(f.watcher.startsInFlight()).toBe(0)
-  expect(f.control.watcherRecord().requests[0]!.participants[0]!.promptCount).toBe(0)
+  expect(f.control.watcherRecords.copy().requests[0]!.participants[0]!.promptCount).toBe(0)
   expect(await original(packet!)).toMatchObject({ code: 'OPERATION_NOT_RECORDED' })
   expect(remote.host.service.state().host.threads.some(thread => thread.title === 'Synthetic remote worker')).toBe(false)
   await f.socket.close(); await remote.host.close()
@@ -1481,52 +1597,102 @@ it('refunds only an exact fenced absence and rejects a late packet for that oper
   expect(await socket.watcherControl(packet!)).toMatchObject({ code: 'OPERATION_NOT_RECORDED' })
 })
 
-it('reads a replaced Watcher’s unconfirmed start under that Watcher’s own identity (#1325)', async () => {
+it('hands a replaced Watcher’s threads on a host that lists watcher-new-owner to the new one, which reads and stops them there (#1325, #1735)', async () => {
   const f = await master(), original = f.socket.watcherControl.bind(f.socket), read = f.socket.watcherRead.bind(f.socket)
   // The host admits the start and its reply is lost, and no read reaches the host until Watcher has been replaced.
   let packet: WatcherHostControl | undefined
   vi.spyOn(f.socket, 'watcherControl').mockImplementation(async input => { packet = input; await original(input); throw new Error('synthetic-lost-reply') })
   const reads = vi.spyOn(f.socket, 'watcherRead').mockRejectedValue(new Error('synthetic-read-held'))
   expect(await f.call('start_thread', f.start())).toMatchObject({ code: 'DELIVERY_UNCERTAIN' })
-  expect(f.control.watcherRecord().operations.find(item => item.id === packet!.operation.id)!.deliveryState).toBe('uncertain')
-  // Watcher's turn ends with its start unconfirmed. While the thread it started there may still be working, a provider
-  // change waits: a host stops a thread only for the Watcher that started it.
   const binding = f.workspace.registry.byThread(f.id)!
   const native = f.workspace.adapters.codex.state.threads.find(thread => thread.id === binding.sessionId)!
   native.status = 'idle'; native.lastTurn = { id: randomUUID(), status: 'completed' }; f.workspace.adapters.codex.emit()
   await f.control.commandShell({ type: 'refresh', provider: 'codex' })
   await f.control.commandShell({ type: 'connect', provider: 'claude' })
   const claude = f.control.watcherSnapshot().models.find(item => item.providerId === 'claude' && item.ready)!
-  expect(await f.watcher.open({ provider: 'claude', modelId: claude.id })).toMatchObject({ status: 'refused', code: 'THREAD_BUSY',
-    message: 'A thread Watcher started on another computer is still working, and only this Watcher can stop it there. Wait for it to finish, or stop it with Stop all, then change its provider. Nothing was changed.' })
-  // Its slot freed, as when that thread finishes, the move goes through with the start still unconfirmed.
-  await f.control.updateWatcher(record => { record.reservations = [] })
+  // The host hears of the thread's standing watch under the Watcher that started it.
+  const last = f.watcher.state().current!
+  reads.mockImplementation(read)
+  await vi.waitFor(async () => {
+    await (f.watcher as unknown as { reconcileRemote(): Promise<void> }).reconcileRemote()
+    expect((await read({ master: last, adopt: true }) as WatcherHostProjection).standingWatches?.map(watch => watch.target)).toContainEqual(packet!.operation.target)
+  })
+  reads.mockRejectedValue(new Error('synthetic-read-held'))
+  // Its thread there may still be working, and nothing of that holds the change any more.
+  expect(f.control.watcherRecords.copy().reservations.some(item => item.target.hostId === f.pairing.hostId)).toBe(true)
   expect(await f.watcher.open({ provider: 'claude', modelId: claude.id })).toMatchObject({ status: 'ok', state: { current: { provider: 'claude' } } })
   expect(f.watcher.state().history.at(-1)!.target.threadId).toBe(f.id)
-  // The host keeps the start under the Watcher that made it, so it is read under that one, and its receipt comes back.
+  // The host can take the last Watcher's requests over, so the new Watcher's note names nothing it cannot stop.
+  expect(f.watcher.state().carried).toBeUndefined()
+  // A bare read that asks the host to move them moves the standing watch of the thread it started too, in the same write,
+  // so nothing queued for it is refused in between for an older watch.
+  const current = f.watcher.state().current!
+  const bare = await read({ master: current, adopt: true }) as WatcherHostProjection
+  expect(bare.requests.find(request => request.id === packet!.request.id)?.watcher).toEqual(current.target)
+  expect(bare.standingWatches?.map(watch => watch.target)).toContainEqual(packet!.operation.target)
+  // Every read now asks the host to move them first, and the start is read under the new Watcher.
   reads.mockImplementation(read)
   await (f.watcher as unknown as { reconcileRemote(): Promise<void> }).reconcileRemote()
-  expect(f.control.watcherRecord().operations.find(item => item.id === packet!.operation.id)!.deliveryState).toBe('accepted')
+  expect(reads.mock.calls.every(([request]) => request.adopt === true)).toBe(true)
+  expect(f.control.watcherRecords.copy().operations.find(item => item.id === packet!.operation.id)!.deliveryState).toBe('accepted')
+  // The host now keeps that request under the new Watcher: its projection for the new one lists it.
+  const projection = await read({ master: current, adopt: true }) as WatcherHostProjection
+  expect(projection.requests.find(request => request.id === packet!.request.id)?.watcher).toEqual(current.target)
+  // A start the last Watcher made under the same turn budget, still on its way at the replacement, reaches the host under
+  // the new Watcher with that budget, which moved with the request, so it is taken rather than refused as another's.
+  expect(packet!.operation.promptTurnId).toBeDefined()
+  const lateInput = { ...packet!.call.input, retryKey: randomUUID(), title: 'Synthetic late worker' }
+  const late = { ...packet!, master: current, request: { ...packet!.request, watcher: current.target },
+    operation: { ...packet!.operation, id: randomUUID(), retryKey: lateInput.retryKey, receiptId: randomUUID(), cardId: randomUUID(), creationReceiptId: randomUUID(), firstPromptReceiptId: randomUUID(),
+      draftId: randomUUID(), messageId: randomUUID(), digest: createHash('sha256').update(JSON.stringify([packet!.call.name, lateInput])).digest('hex') },
+    call: { ...packet!.call, input: lateInput } } as WatcherHostControl
+  expect(await original(late)).not.toMatchObject({ code: 'RETRY_KEY_CONFLICT' })
+  // The last Watcher can no longer direct anything there: its own packet, sent again, is refused as replaced.
+  expect(await original({ ...packet!, operation: { ...packet!.operation, id: randomUUID(), retryKey: randomUUID() } })).toMatchObject({ status: 'refused', code: 'NOT_CURRENT_WATCHER' })
+  // Stop all reaches the thread the last Watcher started there, from the new one, but only once the host has answered
+  // that it took the request over: a hand-over read that is lost sends nothing.
+  vi.mocked(f.socket.watcherControl).mockImplementation(original)
+  const controls = vi.mocked(f.socket.watcherControl).mock.calls.length
+  reads.mockImplementation(async request => request.adopt && !request.standingWatches && !request.call ? Promise.reject(new Error('synthetic-lost-hand-over')) : read(request))
+  expect(await f.watcher.invoke(current.target.threadId, 'stop_thread', { requestId: packet!.request.id, retryKey: randomUUID(), target: packet!.operation.target }))
+    .toMatchObject({ status: 'refused', code: 'TARGET_CHANGED' })
+  expect(vi.mocked(f.socket.watcherControl).mock.calls.length).toBe(controls)
+  expect(f.control.watcherRecords.copy().operations.filter(item => item.action === 'stop').map(item => [item.deliveryState, item.refusalCode])).toEqual([['failed', 'TARGET_CHANGED']])
+  reads.mockImplementation(read)
+  const preview = f.watcher.prepareStopAll()
+  if (preview.status !== 'ok') throw new Error('preview refused')
+  expect(preview.targets).toContainEqual(packet!.operation.target)
+  const stopped = await f.watcher.stopAll(preview.confirmationId)
+  expect(stopped).toMatchObject({ status: 'ok', results: [{ target: packet!.operation.target, status: expect.stringMatching(/^(stopped|requested)$/u) }] })
+  expect(f.control.watcherRecords.copy().operations.filter(item => item.action === 'stop').map(item => [item.deliveryState, item.refusalCode])).toEqual([['failed', 'TARGET_CHANGED'], ['accepted', undefined]])
 })
 
-it.each(['Stop', 'Stop all'])('%s fences the owning request and removes its admitted machine queue', async action => {
-  const native = await codexFixture(undefined, false); cleanups.push(native.cleanup)
-  const f = await master(native.adapter), first = await f.call('start_thread', f.start())
-  if (first.status !== 'ok') throw new Error('start-refused')
-  await vi.waitFor(() => expect(f.socket.shell().host.threads.some(thread => thread.id === first.target.threadId)).toBe(true))
-  const queued = await f.call('send_to_thread', { requestId: f.requestId, retryKey: randomUUID(), target: first.target, delivery: 'queue', text: 'Synthetic stopped machine queue' })
-  expect(queued).toMatchObject({ status: 'ok', receipt: { deliveryState: 'queued' } })
-  if (action === 'Stop') await f.control.commandShell({ type: 'interrupt', threadId: f.id })
-  else {
-    const preview = f.watcher.prepareStopAll()
-    if (preview.status !== 'ok') throw new Error('stop-preview-refused')
-    expect(await f.watcher.stopAll(preview.confirmationId)).toMatchObject({ status: 'ok' })
-  }
-  const worker = (remote.host.service as unknown as { options: { watcher: WatcherService } }).options.watcher
-  await vi.waitFor(() => expect(worker.remoteProjection(f.control.watcherRecord().current!, f.pairing.clientId).requests.find(request => request.id === f.requestId)?.state).toBe('stopped'))
-  expect(remote.host.service.state().followups?.some(item => item.draftId === queued.receipt!.draftId)).toBe(false)
-  expect(worker.remoteProjection(f.control.watcherRecord().current!, f.pairing.clientId).operations.find(item => item.id === queued.receipt!.operationId)).toMatchObject({ deliveryState: 'failed', refusalCode: 'REQUEST_NOT_ACTIVE' })
-  expect((await native.driver.requests()).filter(item => item.method === 'turn/start')).toHaveLength(1)
+it('starts a new Watcher beside a thread on an older host, says it cannot stop it there, and reads its start under the last Watcher (#1325, #1735)', async () => {
+  vi.spyOn(SocketHostService.prototype, 'supportsWatcherNewOwner', 'get').mockReturnValue(false)
+  const f = await master(), read = f.socket.watcherRead.bind(f.socket)
+  const reads = vi.spyOn(f.socket, 'watcherRead').mockRejectedValue(new Error('synthetic-read-held'))
+  const started = await f.call('start_thread', f.start())
+  if (started.status !== 'ok' || !('target' in started)) throw new Error('start refused')
+  const operationId = started.receipt.operationId
+  await f.control.watcherRecords.update(record => { record.operations.find(item => item.id === operationId)!.deliveryState = 'uncertain' })
+  const binding = f.workspace.registry.byThread(f.id)!
+  const native = f.workspace.adapters.codex.state.threads.find(thread => thread.id === binding.sessionId)!
+  native.messages.push({ id: randomUUID(), role: 'assistant', text: 'Started the remote worker.', createdAt: new Date().toISOString() })
+  native.status = 'idle'; native.lastTurn = { id: randomUUID(), status: 'completed' }; f.workspace.adapters.codex.emit()
+  await f.control.commandShell({ type: 'refresh', provider: 'codex' })
+  expect(await f.watcher.startNew()).toMatchObject({ status: 'ok' })
+  // The new Watcher's note and its handover both say which thread it cannot direct there until that host is updated.
+  expect(f.watcher.state().carried).toEqual({ questionClosed: false, moved: 0, unconfirmed: false, draftMoved: false,
+    cannotStop: [{ host: 'Synthetic remote', count: 1, titles: ['Synthetic remote worker'] }] })
+  const handover = f.watcher.readHandover()
+  if (handover.status !== 'ok') throw new Error('handover unreadable')
+  expect(handover.text).toContain('That computer runs an older Sotto, so you cannot stop, settle or send to them there until it is updated:')
+  expect(handover.text).toContain('- “Synthetic remote worker” on Synthetic remote')
+  // That host keeps the start under the Watcher that made it, so it is read under that one, and its receipt comes back.
+  reads.mockImplementation(read)
+  await (f.watcher as unknown as { reconcileRemote(): Promise<void> }).reconcileRemote()
+  expect(reads.mock.calls.some(([request]) => request.adopt !== undefined)).toBe(false)
+  expect(f.control.watcherRecords.copy().operations.find(item => item.id === operationId)!.deliveryState).toBe('accepted')
 })
 
 it('rechecks the owning stopped request just before a prepared paired provider write', async () => {
@@ -1545,7 +1711,7 @@ it('rechecks the owning stopped request just before a prepared paired provider w
     await gate.entered
     await f.control.commandShell({ type: 'interrupt', threadId: f.id })
     const worker = (remote.host.service as unknown as { options: { watcher: WatcherService } }).options.watcher
-    await vi.waitFor(() => expect(worker.remoteProjection(f.control.watcherRecord().current!, f.pairing.clientId).requests.find(request => request.id === f.requestId)?.state).toBe('stopped'))
+    await vi.waitFor(() => expect(worker.remoteProjection(f.control.watcherRecords.copy().current!, f.pairing.clientId).requests.find(request => request.id === f.requestId)?.state).toBe('stopped'))
     gate.release()
     expect(await send).toMatchObject({ code: 'REQUEST_NOT_ACTIVE' })
     expect((await native.driver.requests()).filter(item => item.method === 'turn/start')).toHaveLength(1)
@@ -1575,8 +1741,8 @@ it('reads a paired worker\'s outcome and reply through exact host reads, and an 
   await vi.waitFor(async () => expect(await read()).toMatchObject({ outcome: 'answered', reference: { target: first.target, turnMessageId: brief.id },
     reply: { from: 'worker', text: 'Synthetic remote reply' } }))
   // The desktop keeps the host's outcome as identities only.
-  expect(f.control.watcherRecord().operations.find(item => item.id === operationId)).toMatchObject({ outcome: 'answered', turnMessageId: brief.id })
-  expect(JSON.stringify(f.control.watcherRecord())).not.toContain('Synthetic remote reply')
+  expect(f.control.watcherRecords.copy().operations.find(item => item.id === operationId)).toMatchObject({ outcome: 'answered', turnMessageId: brief.id })
+  expect(JSON.stringify(f.control.watcherRecords.copy())).not.toContain('Synthetic remote reply')
   // A host that does not list watcher-outcomes is not asked for them, and its accepted brief reads as unknown.
   vi.spyOn(f.socket, 'supportsWatcherOutcomes', 'get').mockReturnValue(false)
   const second = await f.call('send_to_thread', { requestId: f.requestId, retryKey: randomUUID(), target: first.target, text: 'Synthetic second brief', delivery: 'now' })
@@ -1640,8 +1806,10 @@ async function acrossMachines(setting: WorkerMachineSetting = 'this-computer') {
   await origin(f.project.path, 'https://github.com/millZach/Sotto')
   // A start that stays on This computer names a model ready here; one placed on the paired machine names one ready there.
   const here = f.control.shell().host.models.find(item => item.providerId === 'codex' && item.ready)!
-  return { ...f, local, choice, onThisComputer: () => ({ ...f.start(), project: { hostId: f.control.hostId()!, projectId: local.id } }),
-    staysHere: () => ({ ...f.start(), project: { hostId: f.control.hostId()!, projectId: local.id }, modelId: here.id }),
+  // This computer's copy is a Git project, so a start these tests keep on its shared checkout says why (#2235).
+  const shared = { sharedReason: 'Synthetic reason the user gave for the shared checkout.' }
+  return { ...f, local, choice, onThisComputer: () => ({ ...f.start(), ...shared, project: { hostId: f.control.hostId()!, projectId: local.id } }),
+    staysHere: () => ({ ...f.start(), ...shared, project: { hostId: f.control.hostId()!, projectId: local.id }, modelId: here.id }),
     // `call` waits for a started thread on the paired host; a start that stays here is read as Watcher reads it.
     startHere: async (input: unknown) => watcherToolSchemas.start_thread.output.parse(await f.watcher.invoke(f.id, 'start_thread', input)) }
 }
@@ -1674,6 +1842,117 @@ it('starts a worker on the paired machine new workers start on, in its copy of t
   expect(here).toMatchObject({ status: 'ok', target: { hostId: f.control.hostId() }, placement: { hostId: f.control.hostId(), name: 'This computer', awayFromDefault: false } })
   expect(await f.call('start_thread', { ...f.onThisComputer(), machine: f.pairing.hostId, title: 'Synthetic named worker' })).toMatchObject({ status: 'ok',
     target: { hostId: f.pairing.hostId }, placement: { hostId: f.pairing.hostId, awayFromDefault: true } })
+})
+
+it('places starts made together one at a time under Watcher\'s choice, so each counts the ones before it in each machine\'s headroom (#1694)', async () => {
+  const f = await acrossMachines('watcher')
+  const GIB = 1024 ** 3, fresh = () => new Date().toISOString()
+  const load = (cpuBusyPercent: number, availableMemoryBytes: number) => ({ observedAt: fresh(), windowMs: 2_000, cpuBusyPercent, loadAverage: null,
+    availableMemoryBytes, windowStartAvailableMemoryBytes: availableMemoryBytes, memoryPressurePercent: null })
+  // This computer is busy: no headroom. The paired machine has room for two workers by memory, less what is on its way there.
+  vi.spyOn(HostFactsSource.prototype, 'load').mockImplementation(async () => load(99, 16 * GIB))
+  const report = f.socket.hostFacts.bind(f.socket)
+  vi.spyOn(f.socket, 'hostFacts').mockImplementation(async () => {
+    const real = await report()
+    return { ...real, facts: { ...real.facts, logicalCpuCount: 64, totalMemoryBytes: 64 * GIB }, load: load(1, 2 * GIB + 2 * 1.5 * GIB + GIB / 2) }
+  })
+  const listed = await f.call('list_machines', {})
+  if (listed.status !== 'ok') throw new Error('list-refused')
+  expect(listed.machines.map(machine => machine.headroom)).toEqual([0, 2])
+  // Hold every start on its way to the paired machine, so its readings cannot see them and only the counting can.
+  const gate = deferred(), control = f.socket.watcherControl!.bind(f.socket)
+  let held = 0
+  vi.spyOn(f.socket, 'watcherControl').mockImplementation(async (...args) => { held += 1; await gate.promise; return control(...args) })
+  const placement = f.watcher.placement.bind(f.watcher), placements: string[] = []
+  vi.spyOn(f.watcher, 'placement').mockImplementation(async (...args) => {
+    const placed = await placement(...args)
+    if (!('status' in placed)) placements.push(placed.hostId)
+    return placed
+  })
+  const starts = [1, 2, 3].map(index => f.watcher.invoke(f.id, 'start_thread', { ...f.onThisComputer(), title: `Synthetic batch worker ${index}` }))
+  await vi.waitFor(() => expect(held).toBe(2))
+  gate.resolve()
+  const placed = (await Promise.all(starts)).map(result => watcherToolSchemas.start_thread.output.parse(result))
+  const there = placed.filter(result => result.status === 'ok' && 'placement' in result && result.placement?.hostId === f.pairing.hostId)
+  expect(there).toHaveLength(2)
+  for (const result of there) expect(result).toMatchObject({ placement: { note: 'This computer is busy, so Sotto started this one on Synthetic remote, which has more room for workers.' } })
+  // The third found both machines with none, and was placed where its project is. This computer's fixture has no model of
+  // the paired machine's, which every start here names, so admission then refuses it there for the model alone.
+  expect(placements.toSorted()).toEqual([f.control.hostId(), f.pairing.hostId, f.pairing.hostId].toSorted())
+  expect(placed.filter(result => !there.includes(result))).toEqual([expect.objectContaining({ status: 'refused', code: 'PROVIDER_UNAVAILABLE', message: 'Choose a ready worker model. Sotto will not switch accounts.' })])
+  expect(held).toBe(2)
+})
+
+it('counts a start against its machine\'s headroom for a minute after its first prompt went, by this computer\'s clock (#1694)', async () => {
+  const f = await acrossMachines('watcher')
+  const GIB = 1024 ** 3
+  // A host whose clock runs half a minute ahead: its readings must not be what decides when a start stops counting.
+  const ahead = 30_000
+  const load = (cpuBusyPercent: number, availableMemoryBytes: number) => ({ observedAt: new Date(Date.now() + ahead).toISOString(), windowMs: 2_000, cpuBusyPercent,
+    loadAverage: null, availableMemoryBytes, windowStartAvailableMemoryBytes: availableMemoryBytes, memoryPressurePercent: null })
+  vi.spyOn(HostFactsSource.prototype, 'load').mockImplementation(async () => ({ ...load(99, 16 * GIB), observedAt: new Date().toISOString() }))
+  const report = f.socket.hostFacts.bind(f.socket)
+  vi.spyOn(f.socket, 'hostFacts').mockImplementation(async () => {
+    const real = await report()
+    return { ...real, facts: { ...real.facts, logicalCpuCount: 64, totalMemoryBytes: 64 * GIB }, load: load(1, 2 * GIB + 2 * 1.5 * GIB + GIB / 2) }
+  })
+  const headroom = async () => { const listed = await f.call('list_machines', {}); if (listed.status !== 'ok') throw new Error('list-refused'); return listed.machines[1]!.headroom }
+  expect(await headroom()).toBe(2)
+  // The start reaches the paired machine and its first prompt is accepted there, so it is no longer on its way; the
+  // readings cannot show it yet, so it still counts.
+  const started = await f.call('start_thread', { ...f.onThisComputer(), title: 'Synthetic counted worker' })
+  expect(started).toMatchObject({ status: 'ok', target: { hostId: f.pairing.hostId } })
+  const onItsWay = () => (f.watcher as unknown as { startsNotYetSentOn(hostId: string): string[] }).startsNotYetSentOn(f.pairing.hostId)
+  await expect.poll(onItsWay).toEqual([])
+  expect(await headroom()).toBe(1)
+  // A minute after its start call ended, by this computer's clock, the readings are taken to show what it uses.
+  const now = Date.now()
+  vi.spyOn(Date, 'now').mockReturnValue(now + MACHINE_START_SETTLES_MS + 1)
+  expect(await headroom()).toBe(2)
+})
+
+it('keeps counting a check waiting its turn until it is sent, and forgets a start whose first prompt failed (#1694)', async () => {
+  const f = await acrossMachines('watcher')
+  type Reserved = { target: WatcherThreadTarget; operationId: string; notYetSent: boolean; failed: boolean }
+  const books = f.watcher as unknown as { notePlaced(target: WatcherThreadTarget, operationId: string): void; noteStartEnded(target: WatcherThreadTarget, failed: boolean): void
+    placedSince(hostId: string): string[]; reservedStarts(): readonly Reserved[] }
+  const host = f.pairing.hostId, check = { hostId: host, threadId: 'synthetic-waiting-check' }, failing = { hostId: host, threadId: 'synthetic-failed-start' }
+  let reserved: Reserved[] = [{ target: check, operationId: randomUUID(), notYetSent: true, failed: false }]
+  vi.spyOn(books, 'reservedStarts').mockImplementation(() => reserved)
+  const now = Date.now(), clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+  // A check's call answers while it waits its turn; it is still on its way, so its minute has not begun.
+  books.notePlaced(check, randomUUID()); books.noteStartEnded(check, false)
+  clock.mockReturnValue(now + 10 * MACHINE_START_SETTLES_MS)
+  expect(books.placedSince(host)).toEqual([check.threadId])
+  // Sent at last: it counts for a minute from when Sotto saw it go.
+  reserved = [{ ...reserved[0]!, notYetSent: false }]
+  expect(books.placedSince(host)).toEqual([check.threadId])
+  clock.mockReturnValue(now + 11 * MACHINE_START_SETTLES_MS)
+  expect(books.placedSince(host)).toEqual([check.threadId])
+  clock.mockReturnValue(now + 11 * MACHINE_START_SETTLES_MS + 1)
+  expect(books.placedSince(host)).toEqual([])
+  // A start whose call answered that it failed started nothing; one that fails later, while still reserved, too.
+  books.notePlaced(failing, randomUUID()); books.noteStartEnded(failing, true)
+  expect(books.placedSince(host)).toEqual([])
+  books.notePlaced(failing, randomUUID())
+  reserved = [{ target: failing, operationId: randomUUID(), notYetSent: false, failed: true }]
+  expect(books.placedSince(host)).toEqual([])
+  // A start whose reservation was let go of once its first prompt failed, such as a check whose turn came, counts no
+  // more: its operation, read where it sits in the record, says so.
+  const view = vi.spyOn(f.control.watcherRecords, 'view')
+  const lost = { hostId: host, threadId: 'synthetic-failed-check' }, operationId = randomUUID()
+  view.mockReturnValue({ ...f.control.watcherRecords.view(), operations: [{ id: operationId, target: lost, deliveryState: 'queued' }] } as never)
+  books.notePlaced(lost, operationId)
+  expect(books.placedSince(host)).toEqual([lost.threadId])
+  view.mockReturnValue({ ...f.control.watcherRecords.view(), operations: [{ id: operationId, target: lost, deliveryState: 'failed' }] } as never)
+  expect(books.placedSince(host)).toEqual([])
+  view.mockRestore()
+  // One start noted twice is kept once, so the minute that ends it ends all of it.
+  reserved = []
+  books.notePlaced(check, randomUUID()); books.notePlaced(check, randomUUID())
+  expect(books.placedSince(host)).toEqual([check.threadId])
+  clock.mockReturnValue(now + 13 * MACHINE_START_SETTLES_MS)
+  expect(books.placedSince(host)).toEqual([])
 })
 
 it('starts on This computer and says why when the paired machine new workers start on is not connected (#1032)', async () => {
@@ -1714,14 +1993,20 @@ it('keeps a start that reuses a worktree or a base branch read here on This comp
   expect(f.socket.shell().host.threads.filter(thread => ['Synthetic reused worktree', 'Synthetic base branch', 'Synthetic named machine'].includes(thread.title))).toEqual([])
 })
 
-it('refuses in plain words a machine with no copy of the project, and sends it nothing (#1032)', async () => {
+it('refuses in plain words a machine with no copy of the project whose Sotto cannot set one up, and sends it nothing (#1032, #1690)', async () => {
   const f = await acrossMachines()
+  expect(f.hello.features).toContain('project-setup')
   await git('git', ['-C', f.project.path, 'remote', 'set-url', 'origin', 'https://github.com/someone/Elsewhere.git'])
+  // As an older host that lists no project-setup: a host that does would clone the repository from GitHub.
+  const socket = f.socket as unknown as { features: readonly string[] }
+  socket.features = socket.features.filter(feature => feature !== 'project-setup')
+  expect(f.router.watcherHosts().hosts()[0]).toMatchObject({ origins: true, setUp: false })
   const writes = vi.spyOn(f.socket, 'watcherControl')
   const refused = await f.call('start_thread', { ...f.onThisComputer(), machine: f.pairing.hostId })
-  expect(refused).toMatchObject({ status: 'refused', code: 'UNKNOWN_TARGET', message: `Synthetic remote has no copy of ${f.local.title}. Add the project on Synthetic remote first. Nothing was started.` })
+  expect(refused).toMatchObject({ status: 'refused', code: 'HOST_FEATURE_UNAVAILABLE',
+    message: `Synthetic remote has no copy of ${f.local.title}, and its Sotto is too old to set one up. Update Sotto on it, or add the project there. Nothing was started.` })
   expect(writes).not.toHaveBeenCalled()
-  expect(f.control.watcherRecord().operations).toHaveLength(0)
+  expect(f.control.watcherRecords.copy().operations).toHaveLength(0)
 })
 
 it('takes explicit placement on an older host that reports no facts, and says to update it for a project it cannot match (#1032)', async () => {
@@ -1742,12 +2027,12 @@ it('starts a worker that names a system on a machine of it, and refuses one no c
   f.choice.setting = f.pairing.hostId
   // Both machines run this system here; the machine new workers start on comes first.
   expect(await f.call('start_thread', { ...f.onThisComputer(), os: family })).toMatchObject({ status: 'ok', target: { hostId: f.pairing.hostId } })
-  const other = family === 'macos' ? 'linux' : 'macos', writes = vi.spyOn(f.socket, 'watcherControl'), before = f.control.watcherRecord().operations.length
+  const other = family === 'macos' ? 'linux' : 'macos', writes = vi.spyOn(f.socket, 'watcherControl'), before = f.control.watcherRecords.copy().operations.length
   expect(await f.call('start_thread', { ...f.onThisComputer(), os: other })).toMatchObject({ status: 'refused', code: 'HOST_DISCONNECTED',
     message: other === 'macos' ? 'No Mac is connected. Connect a Mac, or run this on This computer. Nothing was started.'
       : 'No Linux machine is connected. Connect a Linux machine, or run this on This computer. Nothing was started.' })
   expect(writes).not.toHaveBeenCalled()
-  expect(f.control.watcherRecord().operations).toHaveLength(before)
+  expect(f.control.watcherRecords.copy().operations).toHaveLength(before)
 })
 
 // Starting from a thread's branch (#1033): This computer's project is a repository with a branch, and a thread works in it.
@@ -1813,6 +2098,8 @@ it('refuses a start from a thread with uncommitted work in the move’s words, a
   expect(await f.run('stash', 'list')).toBe('')
   // Watcher never names a move itself.
   expect(await f.startHere({ ...f.staysHere(), workingCopy: { kind: 'new-worktree' }, fromMove: randomUUID() })).toMatchObject({ status: 'refused', code: 'INVALID_INPUT' })
+  // Nor the fetched branch a copy Sotto set up starts from (#1690).
+  expect(await f.startHere({ ...f.staysHere(), workingCopy: { kind: 'new-worktree' }, fromOrigin: 'main' })).toMatchObject({ status: 'refused', code: 'INVALID_INPUT' })
 })
 
 for (const where of ['paired', 'here'] as const) {
@@ -1823,7 +2110,7 @@ for (const where of ['paired', 'here'] as const) {
     const forStart = vi.spyOn(DesktopBranchMoves.prototype, 'forStart').mockImplementation(async function (this: DesktopBranchMoves, input) {
       const moved = await move.call(this, input)
       expect(moved.type).toBe('moved')
-      await f.control.updateWatcher(record => {
+      await f.control.watcherRecords.update(record => {
         for (const request of record.requests) if (request.state === 'active') { request.state = 'stopped'; request.closedAt = new Date().toISOString() }
       })
       return moved
@@ -1874,8 +2161,14 @@ for (const answer of ['accepted', 'uncertain'] as const) {
       expect(await control(request, ...rest)).toMatchObject({ status: 'ok' })
       throw new Error('synthetic-lost-answer')
     })
-    // The paired machine's receipt for the start reads as `answer`: the stand-in provider never confirms a first prompt,
-    // so a real start there reads uncertain, and an accepted one is staged.
+    // The paired machine's receipt for the start reads as `answer`. For uncertain, its provider answers the first prompt
+    // uncertain and never shows it in the thread, so the host's own receipt stays uncertain however often it looks again;
+    // the stand-in would otherwise show it, and any later pass on the host, as one a provider connecting late brings
+    // (Cursor's stand-in, since every Owl feature went to stable), reads it accepted. An accepted one is staged.
+    if (answer === 'uncertain') {
+      const execute = remote.native.execute.bind(remote.native)
+      vi.spyOn(remote.native, 'execute').mockImplementation(async command => command.type === 'send' ? { accepted: false, uncertain: true } : execute(command))
+    }
     const read = f.socket.watcherRead.bind(f.socket)
     let operationId: string | undefined
     const reported = (value: unknown): unknown => {
@@ -1892,7 +2185,7 @@ for (const answer of ['accepted', 'uncertain'] as const) {
       reads.mockClear()
       await watcher.reconcileRemote(f.pairing.hostId)
       expect(reads).toHaveBeenCalled()
-      expect((f.watcher as unknown as { record(): { operations: { id: string; deliveryState: string }[] } }).record().operations
+      expect((f.watcher as unknown as { view(): { operations: { id: string; deliveryState: string }[] } }).view().operations
         .find(operation => operation.id === operationId)?.deliveryState).toBe(answer)
       // An accepted start's thread owns the branch, and its entry is done with. An uncertain one may yet have made the
       // thread, so its entry waits for a later reconcile. Either way the branch stays.
@@ -1906,6 +2199,14 @@ it('lets go of a timed-out start’s moved branch once the paired machine shows 
   const f = await fromBranch()
   const refs = async () => (await git('git', ['-C', f.project.path, 'for-each-ref', 'refs/sotto'])).stdout.trim()
   const watcher = f.watcher as unknown as { lostStartMoves: Map<string, unknown>; timedOutStarts: Set<string> }
+  const allowRemoval = deferred(), forgotten = deferred(), release = deferred()
+  const branchMove = f.socket.branchMove.bind(f.socket)
+  vi.spyOn(f.socket, 'branchMove').mockImplementation(async request => {
+    if (request.action === 'forget') await allowRemoval.promise
+    const result = await branchMove(request)
+    if (request.action === 'forget') { forgotten.resolve(); await release.promise }
+    return result
+  })
   // The request for the start times out before it reaches the paired machine, which so never makes the thread.
   vi.spyOn(f.socket, 'watcherControl').mockImplementationOnce(async () => { throw Object.assign(new Error('synthetic-timeout'), { timedOut: true }) })
   try {
@@ -1913,9 +2214,15 @@ it('lets go of a timed-out start’s moved branch once the paired machine shows 
     expect(started).toMatchObject({ status: 'refused', code: 'DELIVERY_UNCERTAIN' })
     expect(watcher.timedOutStarts.size).toBe(1)
     expect(await refs()).not.toBe('')
-    await expect.poll(refs, { timeout: 30_000 }).toBe('')
-    expect(watcher.lostStartMoves.size).toBe(0)
-  } finally { vi.restoreAllMocks() }
+    // Watcher reconciles by itself after the timed-out start; nothing here asks it to.
+    allowRemoval.resolve()
+    await forgotten.promise
+    // Git has removed the ref, but its RPC reply has not arrived: local bookkeeping is still pending.
+    expect(await refs()).toBe('')
+    expect(watcher.lostStartMoves.size).toBe(1)
+    release.resolve()
+    await vi.waitFor(() => expect(watcher.lostStartMoves.size).toBe(0))
+  } finally { allowRemoval.resolve(); release.resolve(); vi.restoreAllMocks() }
 }, 60_000)
 
 it('keeps a lost start’s moved branch for the next reconcile when this computer has no host ID for a moment (#1033)', async () => {
@@ -2017,7 +2324,7 @@ it('counts a started worker the paired machine lists by its own turn, so one fin
   if (first.status !== 'ok' || !('target' in first)) throw new Error('first-start-refused')
   expect(first).not.toHaveProperty('warning')
   finished.threadId = first.target.threadId
-  await expect.poll(() => f.control.watcherRecord().reservations.some(item => item.target.threadId === first.target.threadId)).toBe(true)
+  await expect.poll(() => f.control.watcherRecords.copy().reservations.some(item => item.target.threadId === first.target.threadId)).toBe(true)
   // Nine working and the new start make ten: the finished worker is counted by its turn, not as a start.
   const second = await f.call('start_thread', held())
   expect(second).toMatchObject({ status: 'ok', target: { hostId } })
@@ -2044,12 +2351,12 @@ it('does not count a start that never reached the paired machine among its worki
   const lost = await f.call('start_thread', held())
   expect(lost).toMatchObject({ status: 'refused', code: 'DELIVERY_UNCERTAIN' })
   const operationId = 'receipt' in lost ? lost.receipt?.operationId : undefined
-  expect(f.control.watcherRecord().operations.find(item => item.id === operationId)?.deliveryState).toBe('uncertain')
+  expect(f.control.watcherRecords.copy().operations.find(item => item.id === operationId)?.deliveryState).toBe('uncertain')
   // Nine working and the new start make ten: an unconfirmed delivery alone is not a working thread.
   const next = await f.call('start_thread', held())
   expect(next).toMatchObject({ status: 'ok', target: { hostId } })
   expect(next).not.toHaveProperty('warning')
-  expect(f.control.watcherRecord().operations.find(item => item.id === operationId)?.deliveryState).toBe('uncertain')
+  expect(f.control.watcherRecords.copy().operations.find(item => item.id === operationId)?.deliveryState).toBe('uncertain')
 })
 
 it('reads the paired machine’s list once for every start it counts, rather than once per start (#1032)', async () => {
@@ -2123,7 +2430,7 @@ it('does not take an answer about another operation as the paired machine having
   const mismatched = await f.call('start_thread', held())
   expect(mismatched).toMatchObject({ status: 'refused', code: 'DELIVERY_UNCERTAIN' })
   const operationId = 'receipt' in mismatched ? mismatched.receipt?.operationId : undefined
-  expect(f.control.watcherRecord().operations.find(item => item.id === operationId)?.deliveryState).toBe('uncertain')
+  expect(f.control.watcherRecords.copy().operations.find(item => item.id === operationId)?.deliveryState).toBe('uncertain')
   // Nine working and the new start make ten: an answer that was not about the first start proves nothing of it.
   const next = await f.call('start_thread', held())
   expect(next).toMatchObject({ status: 'ok', target: { hostId } })
@@ -2136,7 +2443,7 @@ it('counts a start the paired machine lists before its first prompt is confirmed
   const real = remoteHosts.snapshot.bind(remoteHosts), shape = f.control.shell().host.threads.find(thread => thread.kind === 'watcher')!
   const nine = Array.from({ length: 9 }, (_, index) => ({ ...shape, id: `synthetic-working-${index}`, kind: undefined, status: 'running' as const, title: 'Synthetic busy thread' }))
   // The machine lists a start's thread, idle with no turn yet, while its first prompt is still on its way: neither accepted nor answered.
-  const waiting = () => f.control.watcherRecordView().operations.filter(item => item.action === 'start' && item.target.hostId === hostId && item.deliveryState === 'dispatching')
+  const waiting = () => f.control.watcherRecords.view().operations.filter(item => item.action === 'start' && item.target.hostId === hostId && item.deliveryState === 'dispatching')
     .map(item => ({ ...shape, id: item.target.threadId, kind: undefined, status: 'idle' as const, lastTurn: undefined, messages: [], summary: undefined, title: 'Synthetic waiting worker' }))
   vi.spyOn(remoteHosts, 'snapshot').mockImplementation(id => {
     const snapshot = real(id)
@@ -2156,8 +2463,9 @@ it('counts a start the paired machine lists before its first prompt is confirmed
 })
 
 it('refuses a machine or system while Work across machines is off, and lists no default (#1032)', async () => {
-  const f = await master()
+  const f = await master(undefined, false, undefined, HOLDS_CROSS_MACHINE)
   expect(f.hello.features).not.toContain('project-origins')
+  expect(f.hello.features).not.toContain('project-setup')
   expect(await f.call('start_thread', { ...f.start(), machine: f.pairing.hostId })).toMatchObject({ status: 'refused', code: 'INVALID_INPUT' })
   expect(await f.call('start_thread', { ...f.start(), os: family })).toMatchObject({ status: 'refused', code: 'INVALID_INPUT' })
   // Nor a thread's branch to start from, or a test run (#1033).
@@ -2170,8 +2478,8 @@ it('refuses a machine or system while Work across machines is off, and lists no 
   expect(room.status === 'ok' && room.state.receiptPlacements).toBeFalsy()
 })
 
-it('refuses a start that names a move on a Stable host, even from a desktop that sends one (#1033)', async () => {
-  const f = await master()
+it('refuses a start that names a move on a host that holds Work across machines, even from a desktop that sends one (#1033)', async () => {
+  const f = await master(undefined, false, undefined, HOLDS_CROSS_MACHINE)
   // A desktop that puts a move in the start it sends, with the digest made to match, as only Owl's Watcher would.
   const control = f.socket.watcherControl.bind(f.socket)
   vi.spyOn(f.socket, 'watcherControl').mockImplementation(async (request, ...rest) => {
@@ -2219,7 +2527,7 @@ it('runs Watcher’s checks on This computer one at a time, answers a waiting on
   // The user's Stop takes the waiting checks out of the queue: they read stopped, are never made, and the branch the second
   // would have started from is let go. The check running keeps its place until it is seen to end.
   await f.control.commandShell({ type: 'interrupt', threadId: f.id })
-  const outcome = (operationId: string) => f.watcher.outcomeOf(f.control.watcherRecord().operations.find(item => item.id === operationId)!)
+  const outcome = (operationId: string) => f.watcher.outcomeOf(f.control.watcherRecords.copy().operations.find(item => item.id === operationId)!)
   await vi.waitFor(() => expect([outcome(second.receipt.operationId), outcome(third.receipt.operationId)]).toEqual(['stopped', 'stopped']))
   const queue = (f.watcher as unknown as { options: { checks: CheckQueue } }).options.checks
   await vi.waitFor(() => expect(queue.ids()).toHaveLength(1))
@@ -2272,7 +2580,7 @@ it('sends a check to a host that keeps its own queue, which answers a waiting on
   const sent = raw.mock.calls.map(([request]) => request.call.input as Record<string, unknown>)
   expect(sent.every(input => input['check'] === true && !('testRun' in input))).toBe(true)
   expect(f.socket.shell().host.threads.some(thread => thread.id === second.target.threadId)).toBe(false)
-  expect(f.control.watcherRecord().operations.find(item => item.id === second.receipt.operationId)?.deliveryState).toBe('queued')
+  expect(f.control.watcherRecords.copy().operations.find(item => item.id === second.receipt.operationId)?.deliveryState).toBe('queued')
   // The host's provider ends the first check's turn, and the host makes the second.
   const native = (await remote.native.snapshot()).threads.find(item => item.title === 'Synthetic first remote check')!
   const brief = native.messages.find(message => message.role === 'user')!
@@ -2305,17 +2613,17 @@ it('starts a waiting Watcher check once the one ahead ends, and Watcher’s stop
   // Watcher stops the third before its thread exists: it reads stopped, its branch goes, and the second moves up nothing.
   const stopped = await f.watcher.invoke(f.id, 'stop_thread', { requestId: f.requestId, retryKey: randomUUID(), target: third.target })
   expect(stopped).toMatchObject({ status: 'ok', stopRequested: true, receipt: { operationId: third.receipt.operationId, deliveryState: 'failed' } })
-  expect(f.watcher.outcomeOf(f.control.watcherRecord().operations.find(item => item.id === third.receipt.operationId)!)).toBe('stopped')
+  expect(f.watcher.outcomeOf(f.control.watcherRecords.copy().operations.find(item => item.id === third.receipt.operationId)!)).toBe('stopped')
   await vi.waitFor(async () => expect(await refs()).toBe(''))
   const read = watcherToolSchemas.read_operation.output.parse(await f.watcher.invoke(f.id, 'read_operation', { operationId: second.receipt.operationId }))
   expect(read).toMatchObject({ outcome: 'working', outcomeNote: expect.stringMatching(/^Waiting for This computer's check to finish\. 1 ahead\./u) })
   // The first check's turn is answered, and the second is made and sent its first prompt.
-  await f.control.updateWatcher(record => {
+  await f.control.watcherRecords.update(record => {
     const own = record.operations.find(item => item.id === first.receipt.operationId)!
     own.outcome = 'answered'; own.outcomeAt = new Date().toISOString()
   })
   await vi.waitFor(() => expect(made(second.target.threadId)).toBe(true))
-  await vi.waitFor(() => expect(f.control.watcherRecord().operations.find(item => item.id === second.receipt.operationId)?.deliveryState).toBe('accepted'))
+  await vi.waitFor(() => expect(f.control.watcherRecords.copy().operations.find(item => item.id === second.receipt.operationId)?.deliveryState).toBe('accepted'))
   expect(made(third.target.threadId)).toBe(false)
 })
 
@@ -2375,7 +2683,7 @@ it('keeps the branch a stopped check waiting on a paired host would have started
   const read = vi.spyOn(f.socket, 'watcherRead').mockRejectedValue(new Error('synthetic lost read'))
   const forget = vi.spyOn(DesktopBranchMoves.prototype, 'forget')
   await f.control.commandShell({ type: 'interrupt', threadId: f.id })
-  await vi.waitFor(() => expect(f.watcher.outcomeOf(f.control.watcherRecord().operations.find(item => item.id === waiting.receipt!.operationId)!)).toBe('stopped'))
+  await vi.waitFor(() => expect(f.watcher.outcomeOf(f.control.watcherRecords.copy().operations.find(item => item.id === waiting.receipt!.operationId)!)).toBe('stopped'))
   await vi.waitFor(() => expect(read).toHaveBeenCalled())
   expect(forget).not.toHaveBeenCalled()
   expect((await refs()).split('\n')).toContain(landed[0])
@@ -2386,11 +2694,289 @@ it('keeps the branch a stopped check waiting on a paired host would have started
 })
 
 it('has a host whose Owl answer is off refuse a start marked as a check, starting nothing (#1312)', async () => {
-  const f = await master()
+  const f = await master(undefined, false, undefined, HOLDS_CROSS_MACHINE)
   expect(f.hello.features).not.toContain('watcher-check-queue')
   // A stable desktop never sends the flag; this one is made to, as an older Owl desktop could.
   const mutate = (f.watcher as unknown as { mutate(threadId: string, name: string, input: unknown): Promise<unknown> }).mutate.bind(f.watcher)
-  const refused = watcherToolSchemas.start_thread.output.parse(await mutate(f.id, 'start_thread', { ...f.start(), title: 'Synthetic stable check', check: true }))
+  // Below where a start's sharedReason is taken off, so it is left out here.
+  const { sharedReason: _reason, ...start } = f.start(); void _reason
+  const refused = watcherToolSchemas.start_thread.output.parse(await mutate(f.id, 'start_thread', { ...start, title: 'Synthetic stable check', check: true }))
   expect(refused).toMatchObject({ status: 'refused', code: 'HOST_FEATURE_UNAVAILABLE' })
   expect(f.socket.shell().host.threads.some(thread => thread.title === 'Synthetic stable check')).toBe(false)
+})
+
+// Watcher's stop_thread reaches a check waiting in a paired host's own queue (#1637).
+async function waitingOnHost() {
+  const f = await fromBranch()
+  await writeFile(join(f.local.path, 'new.txt'), 'new\n')
+  vi.spyOn(f.socket, 'supportsWatcherCheckQueue', 'get').mockReturnValue(true)
+  const start = async (title: string, input: Record<string, unknown> = {}) => {
+    const started = watcherToolSchemas.start_thread.output.parse(await f.watcher.invoke(f.id, 'start_thread', { ...f.start(), title, testRun: true, ...input }))
+    if (started.status !== 'ok' || !('target' in started)) throw new Error(`${title}-refused`)
+    return started
+  }
+  const first = await start('Synthetic first remote check')
+  await expect.poll(() => f.socket.shell().host.threads.some(thread => thread.id === first.target.threadId)).toBe(true)
+  const refs = async () => (await git('git', ['-C', f.project.path, 'for-each-ref', '--format=%(refname)', 'refs/sotto'])).stdout.trim()
+  const before = new Set((await refs()).split('\n'))
+  const waiting = await start('Synthetic waiting remote check', { ...f.onThisComputer(), machine: f.pairing.hostId, workingCopy: { kind: 'new-worktree' }, fromThread: f.fromThread })
+  const landed = (await refs()).split('\n').filter(ref => ref && !before.has(ref))
+  expect(landed).toHaveLength(1)
+  const made = (threadId: string) => f.socket.shell().host.threads.some(thread => thread.id === threadId)
+  const operation = (operationId: string) => f.control.watcherRecords.copy().operations.find(item => item.id === operationId)!
+  // The host's own copy of a start, as its projection gives it to this desktop.
+  const there = async (operationId: string) => watcherHostProjectionSchema.parse(await f.socket.watcherRead({ master: f.watcher.state().current! })).operations.find(item => item.id === operationId)
+  const stop = (target: { hostId: string; threadId: string }, retryKey: string = randomUUID()) => f.watcher.invoke(f.id, 'stop_thread', { requestId: f.requestId, retryKey, target })
+  return { ...f, start, first, waiting, landed: landed[0]!, refs, made, operation, there, stop }
+}
+
+it('has Watcher’s stop_thread take a check out of a paired host’s queue: it starts nothing there, reads stopped, and its branch goes once the host has failed it (#1637)', async () => {
+  const f = await waitingOnHost()
+  expect(f.hello.features).toContain('watcher-check-stop')
+  expect(f.router.watcherHosts().hosts()[0]).toMatchObject({ checks: true, checkStop: true })
+  // Its waiting words now say what This computer's do.
+  expect(f.waiting.check).toEqual({ ahead: 1, note: 'Waiting for Synthetic remote\'s check to finish. 1 ahead. One check runs at a time on a machine, so its outcome stays working until it has run. Its thread is made when its turn comes. stop_thread on its target, or the user\'s Stop, takes it out of the queue.' })
+  const forget = vi.spyOn(DesktopBranchMoves.prototype, 'forget')
+  const stopped = await f.stop(f.waiting.target)
+  expect(stopped).toMatchObject({ status: 'ok', stopRequested: true, receipt: { deliveryState: 'accepted', target: f.waiting.target } })
+  // The host failed its start in the change that accepted the stop, and this desktop reads it stopped.
+  expect(await f.there(f.waiting.receipt!.operationId)).toMatchObject({ deliveryState: 'failed', refusalCode: 'REQUEST_NOT_ACTIVE' })
+  await vi.waitFor(() => expect(f.watcher.outcomeOf(f.operation(f.waiting.receipt!.operationId))).toBe('stopped'))
+  await expect.poll(f.refs, { timeout: 10_000 }).not.toContain(f.landed)
+  expect(forget).toHaveBeenCalledTimes(1)
+  // It holds no place there: a check asked now has only the running one ahead, and is made when that one ends, while the
+  // stopped one never is.
+  const third = await f.start('Synthetic third remote check')
+  expect(third.check?.ahead).toBe(1)
+  const native = (await remote.native.snapshot()).threads.find(item => item.title === 'Synthetic first remote check')!
+  const brief = native.messages.find(message => message.role === 'user')!
+  remote.native.event({ type: 'ready', threadId: native.id, text: 'Synthetic verdict: passed',
+    activities: markTurnActivity([], { provider: 'codex', turnId: brief.id, status: 'completed' }) })
+  await f.socket.command({ type: 'refresh', provider: 'codex' })
+  await expect.poll(() => f.made(third.target.threadId), { timeout: 5_000 }).toBe(true)
+  expect(f.made(f.waiting.target.threadId)).toBe(false)
+  // A check whose turn has come and whose first prompt has gone is stopped as any thread is, by a stop of its own: its
+  // start stands. Its thread is made before its first prompt goes, so the host's record of the start is what says the
+  // prompt went; a stop before that cancels it (the next test).
+  await vi.waitFor(async () => expect(['queued', 'dispatching']).not.toContain((await f.there(third.receipt!.operationId))?.deliveryState), { timeout: 10_000 })
+  const running = await f.stop(third.target)
+  const ownStop = f.control.watcherRecords.copy().operations.filter(item => item.action === 'stop' && item.target.threadId === third.target.threadId)
+  expect(ownStop).toHaveLength(1)
+  expect((running as { receipt?: { operationId: string } }).receipt?.operationId).toBe(ownStop[0]!.id)
+  expect(f.operation(third.receipt!.operationId).deliveryState).not.toBe('failed')
+})
+
+it('has Watcher’s stop of a check whose thread is made but whose first prompt has not gone stop it as any thread, cancelling that prompt (#1637)', async () => {
+  const f = await waitingOnHost()
+  // The host makes the waiting check's thread when its turn comes; its first prompt is held on the way.
+  const control = Object.getPrototypeOf(f.control) as { commandFromWatcher: (...args: unknown[]) => Promise<unknown> }
+  const commandFromWatcher = control.commandFromWatcher
+  const reached = deferred<void>(), held = deferred<void>()
+  vi.spyOn(control, 'commandFromWatcher').mockImplementation(async function (this: unknown, ...args: unknown[]) {
+    const command = args[0] as { type: string; threadId?: string }
+    if (command.type === 'manual-send' && command.threadId === f.waiting.target.threadId) { reached.resolve(); await held.promise }
+    return commandFromWatcher.apply(this, args)
+  })
+  const native = (await remote.native.snapshot()).threads.find(item => item.title === 'Synthetic first remote check')!
+  const brief = native.messages.find(message => message.role === 'user')!
+  remote.native.event({ type: 'ready', threadId: native.id, text: 'Synthetic verdict: passed',
+    activities: markTurnActivity([], { provider: 'codex', turnId: brief.id, status: 'completed' }) })
+  await f.socket.command({ type: 'refresh', provider: 'codex' })
+  await reached.promise
+  await expect.poll(() => f.made(f.waiting.target.threadId), { timeout: 5_000 }).toBe(true)
+  // The host decides: the check is no longer waiting, so the stop takes the normal path. It stops the thread, and the first
+  // prompt still on its way is cancelled with it, as a stop cancels any prompt waiting for its thread.
+  expect(await f.there(f.waiting.receipt!.operationId)).toMatchObject({ deliveryState: 'dispatching' })
+  const fast = vi.spyOn(WatcherService.prototype as unknown as { stopQueuedCheck(stop: unknown): Promise<boolean> }, 'stopQueuedCheck')
+  await f.stop(f.waiting.target)
+  // The host did not take it out as a waiting check: it was no longer one.
+  expect(fast).toHaveBeenCalled()
+  expect(await Promise.all(fast.mock.results.map(result => result.value as Promise<boolean>))).toEqual(fast.mock.results.map(() => false))
+  held.resolve()
+  expect(f.control.watcherRecords.copy().operations.filter(item => item.action === 'stop' && item.target.threadId === f.waiting.target.threadId)).toHaveLength(1)
+  await vi.waitFor(async () => expect(await f.there(f.waiting.receipt!.operationId)).toMatchObject({ deliveryState: 'failed', refusalCode: 'REQUEST_NOT_ACTIVE' }), { timeout: 10_000 })
+  await vi.waitFor(() => expect(f.watcher.outcomeOf(f.operation(f.waiting.receipt!.operationId))).toBe('stopped'), { timeout: 10_000 })
+  const made = (await remote.native.snapshot()).threads.find(item => item.title === 'Synthetic waiting remote check')
+  expect(made?.messages.some(message => message.role === 'user') ?? false).toBe(false)
+})
+
+it('reads back a Watcher stop of a check on a paired host whose answer was lost, so the check is neither left queued nor stopped twice (#1637)', async () => {
+  const f = await waitingOnHost()
+  const control = f.socket.watcherControl.bind(f.socket)
+  const lost = vi.spyOn(f.socket, 'watcherControl').mockImplementationOnce(async (...args) => { await control(...args); throw new Error('synthetic lost answer') })
+  const retryKey = randomUUID()
+  expect(await f.stop(f.waiting.target, retryKey)).toMatchObject({ status: 'refused', code: 'DELIVERY_UNCERTAIN' })
+  lost.mockRestore()
+  // The host stopped it; reconciling reads that, and the branch goes.
+  expect(await f.there(f.waiting.receipt!.operationId)).toMatchObject({ deliveryState: 'failed', refusalCode: 'REQUEST_NOT_ACTIVE' })
+  await vi.waitFor(() => expect(f.watcher.outcomeOf(f.operation(f.waiting.receipt!.operationId))).toBe('stopped'), { timeout: 10_000 })
+  await expect.poll(f.refs, { timeout: 10_000 }).not.toContain(f.landed)
+  // The same call again answers with the one stop's receipt, and sends nothing new.
+  const sent = vi.spyOn(f.socket, 'watcherControl')
+  const again = await f.stop(f.waiting.target, retryKey)
+  expect(again).toMatchObject({ status: 'ok', stopRequested: true, receipt: { deliveryState: 'accepted' } })
+  expect(sent).not.toHaveBeenCalled()
+  expect(f.control.watcherRecords.copy().operations.filter(item => item.action === 'stop')).toHaveLength(1)
+})
+
+it('keeps a host check’s waiting words on the user’s Stop, and refuses Watcher’s stop_thread as before, for a host without watcher-check-stop (#1637)', async () => {
+  vi.spyOn(SocketHostService.prototype, 'supportsWatcherCheckStop', 'get').mockReturnValue(false)
+  const f = await waitingOnHost()
+  expect(f.waiting.check?.note).toMatch(/Its thread is made when its turn comes\. The user's Stop takes it out of the queue\.$/u)
+  const sent = vi.spyOn(f.socket, 'watcherControl')
+  expect(await f.stop(f.waiting.target)).toMatchObject({ status: 'refused', code: 'UNKNOWN_TARGET' })
+  expect(sent).not.toHaveBeenCalled()
+  expect(await f.there(f.waiting.receipt!.operationId)).toMatchObject({ deliveryState: 'queued' })
+  expect(f.operation(f.waiting.receipt!.operationId).deliveryState).toBe('queued')
+  expect(await f.refs()).toContain(f.landed)
+})
+
+it('refuses Watcher’s stop of a check waiting on a paired host when its Watcher was replaced while the stop was being admitted, leaving the check waiting (#1637)', async () => {
+  const f = await waitingOnHost()
+  // The host's own Watcher holds the stop between admitting it and acting on it; meanwhile the host hears of a newer
+  // Watcher conversation on this desktop, so the old one's authority is gone.
+  type HostWatcher = { view(): { remoteMasters?: { clientId: string; masterHostId: string; createdAt: string }[]; operations: { id: string; deliveryState: string }[] }
+    options: { control: { watcherRecords: { update(update: (record: { remoteMasters?: { clientId: string; masterHostId: string; creationOperationId: string; createdAt: string }[] }) => void): Promise<void> } } } }
+  const prototype = WatcherService.prototype as unknown as { stopQueuedCheck(this: HostWatcher, stop: unknown): Promise<boolean> }
+  const original = prototype.stopQueuedCheck, reached = deferred<HostWatcher>(), held = deferred<void>()
+  vi.spyOn(prototype, 'stopQueuedCheck').mockImplementation(async function (this: HostWatcher, stop) { reached.resolve(this); await held.promise; return original.call(this, stop) })
+  const stopping = f.stop(f.waiting.target)
+  const host = await reached.promise
+  const master = f.watcher.state().current!
+  await host.options.control.watcherRecords.update(record => {
+    const later = new Date(Date.parse(master.createdAt) + 60_000).toISOString()
+    const retained = record.remoteMasters?.find(item => item.clientId === f.pairing.clientId && item.masterHostId === master.target.hostId)
+    if (retained) { retained.createdAt = later; retained.creationOperationId = randomUUID() }
+    else (record.remoteMasters ??= []).push({ clientId: f.pairing.clientId, masterHostId: master.target.hostId, creationOperationId: randomUUID(), createdAt: later })
+  })
+  held.resolve()
+  expect(await stopping).toMatchObject({ status: 'refused', code: 'NOT_CURRENT_WATCHER' })
+  // The check still waits there, and its branch stays.
+  expect(host.view().operations.find(item => item.id === f.waiting.receipt!.operationId)?.deliveryState).toBe('queued')
+  expect(await f.refs()).toContain(f.landed)
+})
+
+it('stops a check waiting on a paired host whose start’s answer was lost, once reconciling reads it queued: it never starts, and its branch goes once (#1637)', async () => {
+  const f = await fromBranch()
+  await writeFile(join(f.local.path, 'new.txt'), 'new\n')
+  vi.spyOn(f.socket, 'supportsWatcherCheckQueue', 'get').mockReturnValue(true)
+  const first = watcherToolSchemas.start_thread.output.parse(await f.watcher.invoke(f.id, 'start_thread', { ...f.start(), title: 'Synthetic first remote check', testRun: true }))
+  if (first.status !== 'ok' || !('target' in first)) throw new Error('first-refused')
+  await expect.poll(() => f.socket.shell().host.threads.some(thread => thread.id === first.target.threadId)).toBe(true)
+  const refs = async () => (await git('git', ['-C', f.project.path, 'for-each-ref', '--format=%(refname)', 'refs/sotto'])).stdout.trim()
+  const before = new Set((await refs()).split('\n'))
+  // The host queues the second check, and its answer is lost on the way back.
+  const control = f.socket.watcherControl.bind(f.socket)
+  vi.spyOn(f.socket, 'watcherControl').mockImplementationOnce(async (...args) => { await control(...args); throw new Error('synthetic lost answer') })
+  const lost = watcherToolSchemas.start_thread.output.parse(await f.watcher.invoke(f.id, 'start_thread', { ...f.onThisComputer(), machine: f.pairing.hostId,
+    title: 'Synthetic lost remote check', workingCopy: { kind: 'new-worktree' }, fromThread: f.fromThread, testRun: true }))
+  expect(lost).toMatchObject({ status: 'refused', code: 'DELIVERY_UNCERTAIN' })
+  const operationId = lost.receipt!.operationId, target = lost.receipt!.target
+  const landed = (await refs()).split('\n').filter(ref => ref && !before.has(ref))
+  expect(landed).toHaveLength(1)
+  // Reconciling reads the host's receipt: the check waits there.
+  await vi.waitFor(() => expect(f.control.watcherRecords.copy().operations.find(item => item.id === operationId)?.deliveryState).toBe('queued'), { timeout: 10_000 })
+  const forget = vi.spyOn(DesktopBranchMoves.prototype, 'forget')
+  expect(await f.watcher.invoke(f.id, 'stop_thread', { requestId: f.requestId, retryKey: randomUUID(), target })).toMatchObject({ status: 'ok', stopRequested: true })
+  await vi.waitFor(() => expect(f.watcher.outcomeOf(f.control.watcherRecords.copy().operations.find(item => item.id === operationId)!)).toBe('stopped'))
+  await expect.poll(refs, { timeout: 10_000 }).not.toContain(landed[0])
+  // The check ahead ends; a check asked after the stopped one is made, and the stopped one never is.
+  const third = watcherToolSchemas.start_thread.output.parse(await f.watcher.invoke(f.id, 'start_thread', { ...f.start(), title: 'Synthetic third remote check', testRun: true }))
+  if (third.status !== 'ok' || !('target' in third)) throw new Error('third-refused')
+  expect(third.check?.ahead).toBe(1)
+  const native = (await remote.native.snapshot()).threads.find(item => item.title === 'Synthetic first remote check')!
+  const brief = native.messages.find(message => message.role === 'user')!
+  remote.native.event({ type: 'ready', threadId: native.id, text: 'Synthetic verdict: passed',
+    activities: markTurnActivity([], { provider: 'codex', turnId: brief.id, status: 'completed' }) })
+  await f.socket.command({ type: 'refresh', provider: 'codex' })
+  await expect.poll(() => f.socket.shell().host.threads.some(thread => thread.id === third.target.threadId), { timeout: 5_000 }).toBe(true)
+  expect(f.socket.shell().host.threads.some(thread => thread.id === target.threadId)).toBe(false)
+  expect(forget).toHaveBeenCalledTimes(1)
+})
+
+// ADR-0073, November 12, 2026, and Bug Bot on #2519, L3: add_project on a paired machine runs that machine's own
+// create-project, and an add whose answer never came back may have happened there.
+it('makes a project with Git on a paired machine that start_thread uses, and says an unanswered add may have happened', async () => {
+  const f = await master()
+  const path = join(remote.root, 'Fresh Index')
+  const made = await f.call('add_project', { requestId: f.requestId, retryKey: randomUUID(), hostId: f.pairing.hostId, path, newFolder: true, gitInit: true })
+  if (made.status !== 'ok') throw new Error(made.message)
+  expect(made).toMatchObject({ folderMade: true, gitInitialized: true, alreadyAdded: false, project: { target: { hostId: f.pairing.hostId }, displayRoot: path } })
+  expect((await stat(join(path, '.git'))).isDirectory()).toBe(true)
+  expect(await f.call('start_thread', { ...f.start(), project: made.project.target })).toMatchObject({ status: 'ok' })
+  vi.spyOn(f.socket, 'command').mockRejectedValueOnce(new HostRequestUnanswered('Synthetic closed connection', 'closed'))
+  expect(await f.call('add_project', { requestId: f.requestId, retryKey: randomUUID(), hostId: f.pairing.hostId, path: join(remote.root, 'Lost'), newFolder: true }))
+    .toMatchObject({ status: 'refused', code: 'DELIVERY_UNCERTAIN', retryable: true, message: expect.stringContaining('list_projects') })
+})
+
+it('discovers qualified Antigravity Neon on a paired host past 100 earlier ready models, starts it with exact first prompt delivery, and preserves retry receipts', async () => {
+  const antigravity = await antigravityFixture(undefined, 10_000)
+  cleanups.push(antigravity.cleanup)
+  await antigravity.script({ newModels: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon', thinking: ['low', 'high'] }] })
+  // Populate >100 ready models ahead of Antigravity on the paired host to exercise both socket qualification and 100-row starvation together.
+  const manyClaude = new FakeProviderHost({
+    ...EMPTY_AGENT_HOST, name: 'Claude Code', version: '1', connected: true,
+    capabilities: { ...EMPTY_AGENT_HOST.capabilities, projects: true, threads: true, submit: true, observe: true, questions: true, permissions: true, interrupt: true },
+    models: Array.from({ length: 105 }, (_, index) => ({ id: `claude-model-${index}`, name: `Claude Model ${index}`, provider: 'Claude Code', ready: true,
+      runtimeModes: ['approval-required', 'auto-accept-edits', 'auto', 'full-access'] })),
+  })
+  await remote.host.close()
+  remote.host = await startFixtureHeadlessHost({ dataDirectory: remote.root, port: 0, providers: { codex: remote.native, claude: manyClaude, antigravity: antigravity.adapter } })
+  remote.url = 'http://127.0.0.1:' + remote.host.descriptor!.port
+
+  const f = await master()
+  await allowAnswers(f, true)
+  await f.control.commandShell({ type: 'configure', patch: { newThreadRuntimeMode: 'full-access' } })
+  await f.socket.command({ type: 'connect', provider: 'claude' })
+  await f.socket.command({ type: 'connect', provider: 'antigravity' })
+  const neonId = 'native:antigravity:model:gemini-4-neon'
+  await expect.poll(() => f.socket.shell().host.models.some(item => item.id === neonId && item.ready)).toBe(true)
+  expect(f.socket.shell().host.models.some(item => item.providerId === 'antigravity' && item.id.includes('claude'))).toBe(false)
+
+  const antigravityPath = join(remote.root, 'antigravity-worker-project')
+  await mkdir(antigravityPath, { recursive: true })
+  await f.socket.command({ type: 'create-project', provider: 'antigravity', title: 'Antigravity remote project', path: antigravityPath, useExisting: true })
+  await expect.poll(() => f.socket.shell().host.projects.some(item => item.path === antigravityPath)).toBe(true)
+  const remoteProject = f.socket.shell().host.projects.find(item => item.path === antigravityPath)!
+
+  const all = await f.call('list_projects', { hostId: f.pairing.hostId, includeModels: true })
+  if (all.status !== 'ok') throw new Error('list_projects refused')
+  const discovered = all.workersByHost!.find(item => item.hostId === f.pairing.hostId)!
+  expect(discovered.workers).toHaveLength(100)
+  expect(discovered.workers.some(item => item.provider === 'antigravity' && item.modelId === neonId)).toBe(true)
+
+  const narrowed = await f.call('list_projects', { hostId: f.pairing.hostId, includeModels: true, provider: 'antigravity' })
+  if (narrowed.status !== 'ok') throw new Error('narrowed list_projects refused')
+  expect(narrowed.workersByHost!.find(item => item.hostId === f.pairing.hostId)!.workers.every(item => item.provider === 'antigravity')).toBe(true)
+
+  const retryKey = randomUUID()
+  const firstPrompt = 'Synthetic paired host Neon prompt.'
+  const startInput = {
+    requestId: f.requestId, retryKey, project: { hostId: f.pairing.hostId, projectId: remoteProject.id },
+    modelId: neonId, title: 'Paired Neon worker', workingCopy: { kind: 'shared' as const },
+    sharedReason: 'Synthetic paired host test folder.', firstPrompt,
+  }
+  const started = await f.call('start_thread', startInput)
+  if (started.status !== 'ok' || !('target' in started)) throw new Error(`paired Neon refused: ${started.status === 'refused' ? started.message : ''}`)
+  expect(started.effectiveChoices.modelId).toBe(neonId)
+  await expect.poll(async () => (await antigravity.requests()).filter(record => record.method === 'session/prompt').length).toBe(1)
+  const sent = (await antigravity.requests()).find(record => record.method === 'session/prompt')!
+  expect(JSON.stringify(sent.params?.prompt)).toContain(firstPrompt)
+
+  const retry = await f.call('start_thread', startInput)
+  expect(retry).toEqual(started)
+  expect((await antigravity.requests()).filter(record => record.method === 'session/prompt')).toHaveLength(1)
+}, 90_000)
+
+it('strips local-only parked flags when syncing standing watches to a paired host', async () => {
+  const f = await master()
+  const started = await f.call('start_thread', f.start())
+  if (started.status !== 'ok' || !('target' in started)) throw new Error('start refused')
+  const parked = await f.tools.call(f.id, 'park_thread', { target: started.target, parked: true })
+  expect(parked.structuredContent).toEqual({ status: 'ok', target: started.target, parked: true })
+  const reads = vi.spyOn(f.socket, 'watcherRead')
+  // A watch on a paired host syncs standingWatches over socket without sending `parked` (rejected by strict v1 schema).
+  await f.watcher.watchThread({ target: started.target })
+  const sentWatches = reads.mock.calls.flatMap(call => (call[0] as { standingWatches?: Record<string, unknown>[] }).standingWatches ?? [])
+  expect(sentWatches.every(watch => !('parked' in watch))).toBe(true)
 })

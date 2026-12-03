@@ -20,6 +20,17 @@ variant c, "Steps".
 Amended October 21, 2026: a new version of Sotto has every machine check its clients afresh (decision 6), so their
 updates are listed in the same card rather than after the restart.
 
+Amended November 10, 2026, by the owner's choice: Sotto checks for its own update once an hour rather than every four
+minutes (ADR-0042, November 10 amendment), so the releases page, asked about a host archive at each check, is asked
+again 4, 8 and 16 minutes after it answers 404 or gives no answer, and then at the next check, rather than only at the
+next check (decision 6). A release's host archives are uploaded just after the desktop's files, so a 404 right after a
+new version is found is ordinary.
+
+Amended December 1, 2026: a paired host that is briefly reconnecting while Sotto still holds its threads on screen keeps
+its client and host update steps in the Updates card rather than dropping them during the reconnect, and pressing an
+update action while it reconnects waits up to 2.5 seconds for the connection to return before refusing as disconnected
+(decisions 1 and 2). A host that is switched off or stops retrying leaves the card as before.
+
 ## Context
 
 Three things in Sotto go out of date, and each had its own place: the update control for Sotto itself (Windows only),
@@ -36,6 +47,12 @@ corner, where the client update card was, whenever any of these is true: Sotto h
 downloading one or has one ready to install; a client on this computer or on a connected host is behind; or a host
 runs an older Sotto than this computer asks for. It pops up by itself when something new appears. Its chevron folds it
 into a pill that says where things stand, and Not now hides it until something new is published or Sotto restarts.
+
+December 1, 2026 amendment: while a paired host is briefly reconnecting and Sotto still holds its threads on screen, its
+offered client updates (from its last shell) and its offered, waiting or confirmable host update stay in the card, so
+the list does not drop paired hosts on a brief connection blip. A step already seen running in the host's client line
+still reads "Waiting to hear from forge…" and records the drop. Once the host is switched off or stops retrying, its
+offered rows leave the card as before.
 
 October 14, 2026 amendment: the list is the press's steps, in the order it runs them, as an ordered list with a thin
 rail between the marks that turns green once a step is done. **Download Sotto Owl** (its detail begins "This computer
@@ -56,6 +73,10 @@ letters wide.
 line (on this computer and on each connected host that offers client updates), and updates each host that needs it.
 A host's own update waits until the clients it was asked to update have finished, so its restart does not cut one
 off. Everything else runs side by side, each in the updater that already owned it.
+
+December 1, 2026 amendment: if a host is briefly reconnecting when an update action (`Update all`, `Try again`,
+`Update when they finish`, `Stop N threads and update` or a client update press) runs, Sotto waits up to 2.5 seconds
+for the host's connection to return before refusing the step as disconnected.
 
 October 16, 2026 amendment: the wait is now kept by the host update itself (`HostUpdates` in main), whatever starts it.
 Only the card's first press kept it before, and on October 16 Try again on forge's host restarted it while Codex was
@@ -149,7 +170,9 @@ and says "Sotto did not restart while it was updating the host on forge. Nothing
 update has finished." A quit stops a host download, as Cancel update would, and leaves an update the host has begun to
 unpack to its launch script, which finishes the install and restart on the host after the connection closes. The page is asked again when the update
 moves to another phase (never for a download's progress), so a host archive uploaded after the installer is found at
-the next check. An update already under way keeps the version it started with, and a host newer than
+the next check, within the hour. Between checks, an archive the page answered 404 for or gave no answer about is asked
+again 4, 8 and then 16 minutes later while that version still waits, each archive counting its own three, so one
+uploaded a moment after the desktop's files is offered within minutes. An update already under way keeps the version it started with, and a host newer than
 the target is never taken down, with one exception: when the pending version goes away or changes, a host update still
 downloading it stops, as Cancel update would, and the host is offered its new target. One the host has begun to unpack
 finishes, and its step says "forge was already installing X when this computer stopped updating to it, so it finished.

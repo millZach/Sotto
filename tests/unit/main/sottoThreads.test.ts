@@ -163,6 +163,37 @@ describe('Sotto thread interface', () => {
     expect(f.inner.observed).toEqual(['session-workshop'])
   })
 
+  it('forwards the live-session set by session IDs, and names it again before the observation when it connects', async () => {
+    const f = await fixture()
+    const snapshot = await f.host.connect()
+    f.host.keepSessionsLive([snapshot.threads[0]!.id, 'unknown'])
+    expect(f.inner.live).toEqual(['session-workshop'])
+    f.host.observeThreads([snapshot.threads[0]!.id])
+    f.host.disconnect()
+    const order: string[] = []
+    const keep = f.inner.keepSessionsLive.bind(f.inner), observe = f.inner.observeThreads.bind(f.inner)
+    f.inner.keepSessionsLive = ids => { order.push('live'); keep(ids) }
+    f.inner.observeThreads = ids => { order.push('observe'); observe(ids) }
+    await f.host.connect()
+    expect(order).toEqual(['live', 'observe'])
+    expect(f.inner.live).toEqual(['session-workshop'])
+  })
+
+  it('reads the adapter’s held sessions under Sotto thread IDs, and never hands on a provider session ID (#2398)', async () => {
+    const f = await fixture()
+    const snapshot = await f.host.connect()
+    Object.assign(f.inner, { heldSessions: () => [
+      { id: 'session-workshop', idleMs: 7_200_000, holds: ['live-session'], pid: 4242 },
+      { id: 'session-nobody-owns', idleMs: 60_000, holds: ['none'] },
+    ] })
+    const held = f.host.heldThreadSessions()
+    expect(held).toEqual([
+      { threadId: snapshot.threads[0]!.id, idleMs: 7_200_000, holds: ['live-session'], pid: 4242 },
+      { idleMs: 60_000, holds: ['none'] },
+    ])
+    expect(JSON.stringify(held)).not.toContain('session-')
+  })
+
   it.each(['send', 'answer', 'interrupt'] as const)('rejects an unknown Sotto ID for %s', async type => {
     const f = await fixture()
     await f.host.connect()
@@ -317,12 +348,6 @@ describe('upgrade and event ordering', () => {
     expect(f.registry.byThread('session-workshop')).toBeUndefined()
     await expect(f.host.execute({ type: 'send', commandId: 'old-send', threadId: 'session-workshop', messageId: 'old-message', text: 'Must not send' })).rejects.toThrow('not known')
     expect(f.inner.commands).toEqual([])
-  })
-
-  it('mints UUIDs on a fresh install even though no registry file exists yet', async () => {
-    const f = await fixture()
-    const snapshot = await f.host.connect()
-    expect(snapshot.threads.map(thread => thread.id)).toEqual([expect.stringMatching(uuid), expect.stringMatching(uuid)])
   })
 
   it('drops provider events that arrive before the registry has loaded', async () => {

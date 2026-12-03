@@ -1,19 +1,29 @@
 // @vitest-environment node
 // #1032: where a new worker starts, from what the start asked, where new workers start and what each machine reports.
 import { describe, expect, it, vi } from 'vitest'
-import { PlacementRefusal, placeWorker, type PlacementMachine, type PlacementSources } from '../../../src/main/agents/workerPlacement'
+import { PlacementRefusal, placeWorker, type MachineHeadroom, type PlacementMachine, type PlacementSources } from '../../../src/main/agents/workerPlacement'
 import type { HostOsFamily } from '../../../src/shared/hostFacts'
-import type { ProjectOrigins } from '../../../src/shared/workerMachine'
+import type { ProjectOrigins, ProjectSetupRequest, ProjectSetupResult } from '../../../src/shared/workerMachine'
 
 const LAPTOP = '11111111-1111-4111-8111-111111111111', FORGE = '22222222-2222-4222-8222-222222222222', MAC = '33333333-3333-4333-8333-333333333333'
 const sotto = { host: 'github.com', owner: 'millZach', name: 'Sotto' }
 
-interface Machine { machine: PlacementMachine; system: HostOsFamily | null; projects: { id: string; title: string }[]; origins?: ProjectOrigins['projects'] | 'fails' | undefined }
-function sources(machines: Machine[]): PlacementSources & { originReads: string[] } {
-  const originReads: string[] = []
+interface Machine { machine: PlacementMachine; system: HostOsFamily | null; projects: { id: string; title: string }[]; origins?: ProjectOrigins['projects'] | 'fails' | undefined
+  /** What setting up a copy there answers (#1690): undefined for an older host, 'fails' for one out of reach. */
+  setUp?: ProjectSetupResult | 'fails' | undefined
+  headroom?: MachineHeadroom | null }
+function sources(machines: Machine[]): PlacementSources & { originReads: string[]; setUps: [string, ProjectSetupRequest][] } {
+  const originReads: string[] = [], setUps: [string, ProjectSetupRequest][] = []
   const find = (hostId: string) => machines.find(item => item.machine.hostId === hostId)
   return {
-    originReads,
+    originReads, setUps,
+    setUp: async (hostId, request) => {
+      setUps.push([hostId, request])
+      const answer = find(hostId)?.setUp
+      if (answer === 'fails') throw new Error('unreachable')
+      return answer
+    },
+    headroom: async hostId => find(hostId)?.headroom ?? null,
     machines: () => machines.map(item => item.machine),
     system: async hostId => find(hostId)?.system ?? null,
     projects: hostId => find(hostId)?.projects ?? [],
@@ -94,11 +104,47 @@ describe('a start that names a machine', () => {
     expect(await placeWorker({ machine: LAPTOP }, FORGE, { hostId: FORGE, projectId: 'forge-sotto' }, sources([laptop(), forge()]))).toMatchObject({ hostId: LAPTOP, projectId: 'laptop-sotto',
       receipt: { awayFromDefault: true } })
   })
-  it('refuses in plain words a machine with no copy, and never clones', async () => {
-    expect(await refusal(placeWorker({ machine: MAC }, 'this-computer', onLaptop, sources([laptop(), mac()])))).toEqual({ code: 'UNKNOWN_TARGET', retryable: false,
-      message: 'Studio has no copy of Sotto. Add the project on Studio first. Nothing was started.' })
-    expect(await refusal(placeWorker({ machine: FORGE }, 'this-computer', onLaptop, sources([laptop(), forge({ projects: [{ id: 'forge-other', title: 'Other' }] })]))))
-      .toMatchObject({ message: 'Forge has no copy of Sotto. Add the project on forge first. Nothing was started.' })
+  it('has a machine with no copy set one up, and says in the receipt how (#1690)', async () => {
+    const cloned: ProjectSetupResult = { ok: true, projectId: 'mac-sotto', title: 'Sotto', path: '/Users/zach/Projects/Sotto', how: 'cloned', current: true }
+    const read = sources([laptop(), mac({ setUp: cloned })])
+    expect(await placeWorker({ machine: MAC }, 'this-computer', onLaptop, read)).toEqual({ hostId: MAC, projectId: 'mac-sotto',
+      receipt: { hostId: MAC, name: 'Studio', awayFromDefault: true, defaultName: 'This computer', setUp: { how: 'cloned', path: '/Users/zach/Projects/Sotto', current: true },
+        note: 'Studio had no copy of Sotto, so Sotto cloned millZach/Sotto into /Users/zach/Projects/Sotto there.' } })
+    // It is asked for the repository and the project's title, never a path or a URL.
+    expect(read.setUps).toEqual([[MAC, { repository: sotto, title: 'Sotto' }]])
+    const added = (current: boolean, reason?: string, fetched?: string): Machine => forge({ projects: [{ id: 'forge-other', title: 'Other' }],
+      setUp: { ok: true, projectId: 'forge-sotto', title: 'Sotto', path: '/home/zach/Projects/Sotto', how: 'added', current, ...reason ? { reason } : {}, ...fetched ? { fetched } : {} } })
+    expect((await placeWorker({ machine: FORGE }, 'this-computer', onLaptop, sources([laptop(), added(true)]))).receipt).toMatchObject({
+      setUp: { how: 'added', path: '/home/zach/Projects/Sotto', current: true },
+      note: 'Sotto added the copy of Sotto already at /home/zach/Projects/Sotto to forge\'s projects and brought it up to date.' })
+    expect((await placeWorker({ machine: FORGE }, 'this-computer', onLaptop, sources([laptop(), added(false, 'it has uncommitted changes')]))).receipt).toMatchObject({
+      setUp: { how: 'added', current: false },
+      note: 'Sotto added the copy of Sotto already at /home/zach/Projects/Sotto to forge\'s projects; it was left as it was because it has uncommitted changes, so the worker starts from that checkout\'s commit.' })
+    // Fetched all the same: a new worktree starts from origin's branch as just fetched, and the checkout stays as it is (Zach, October 27).
+    const fresh = await placeWorker({ machine: FORGE, newWorktree: true }, 'this-computer', onLaptop, sources([laptop(), added(false, 'it is on another branch', 'main')]))
+    expect(fresh.fromOrigin).toBe('main')
+    expect(fresh.receipt).toMatchObject({ setUp: { how: 'added', current: false, startsFrom: 'origin/main' },
+      note: 'Sotto added the copy of Sotto already at /home/zach/Projects/Sotto to forge\'s projects; it was left as it was because it is on another branch, so the worker\'s new worktree starts from origin/main as just fetched.' })
+    // A worker in the checkout itself, or one whose fetch failed, starts from the checkout's commit.
+    const shared = await placeWorker({ machine: FORGE }, 'this-computer', onLaptop, sources([laptop(), added(false, 'it is on another branch', 'main')]))
+    expect(shared.fromOrigin).toBeUndefined()
+    expect(shared.receipt.note).toMatch(/so the worker starts from that checkout's commit\.$/u)
+    expect((await placeWorker({ machine: FORGE, newWorktree: true }, 'this-computer', onLaptop, sources([laptop(), added(false, 'Sotto could not fetch it from GitHub')]))).fromOrigin).toBeUndefined()
+  })
+  it('joins the sentence of the setup to the one saying why Sotto placed it there', async () => {
+    const cloned: ProjectSetupResult = { ok: true, projectId: 'mac-sotto', title: 'Sotto', path: '/Users/zach/Projects/Sotto', how: 'cloned', current: true }
+    expect((await placeWorker({}, 'watcher', onLaptop, sources([laptop({ headroom: { headroom: 0, busy: true, short: false } }),
+      mac({ setUp: cloned, headroom: { headroom: 4, busy: false, short: false } })]))).receipt.note)
+      .toBe('This computer is busy, so Sotto started this one on Studio, which has more room for workers. Studio had no copy of Sotto, so Sotto cloned millZach/Sotto into /Users/zach/Projects/Sotto there.')
+  })
+  it('refuses in plain words when a machine with no copy cannot set one up', async () => {
+    expect(await refusal(placeWorker({ machine: MAC }, 'this-computer', onLaptop, sources([laptop(), mac()])))).toEqual({ code: 'HOST_FEATURE_UNAVAILABLE', retryable: false,
+      message: 'Studio has no copy of Sotto, and its Sotto is too old to set one up. Update Sotto on it, or add the project there. Nothing was started.' })
+    const occupied = 'There is already a folder named Sotto in /home/zach/Projects that is not a copy of millZach/Sotto. Clone millZach/Sotto there under another name yourself, or name another machine.'
+    expect(await refusal(placeWorker({ machine: FORGE }, 'this-computer', onLaptop, sources([laptop(), forge({ projects: [{ id: 'forge-other', title: 'Other' }], setUp: { ok: false, message: occupied } })]))))
+      .toEqual({ code: 'UNKNOWN_TARGET', retryable: false, message: `Forge has no copy of Sotto, and Sotto could not set one up. ${occupied} Nothing was started.` })
+    expect(await refusal(placeWorker({ machine: FORGE }, 'this-computer', onLaptop, sources([laptop(), forge({ projects: [{ id: 'forge-other', title: 'Other' }], setUp: 'fails' })]))))
+      .toEqual({ code: 'HOST_DISCONNECTED', retryable: true, message: 'Forge has no copy of Sotto, and Sotto could not reach it to set one up. Nothing was started. Try again.' })
   })
   it('refuses one it does not know or that is not connected', async () => {
     expect(await refusal(placeWorker({ machine: MAC }, 'this-computer', onLaptop, sources([laptop(), forge()])))).toMatchObject({ code: 'UNKNOWN_TARGET' })
@@ -127,6 +173,73 @@ describe('a start that names a machine', () => {
       message: 'Forge runs Linux, not Windows. Name a Windows machine, or leave the system out. Nothing was started.' })
     expect(await refusal(placeWorker({ machine: FORGE, os: 'linux' }, 'this-computer', onLaptop, sources([laptop(), forge({ system: null })])))).toMatchObject({ code: 'HOST_FEATURE_UNAVAILABLE',
       message: 'Forge does not say what system it runs. Update Sotto on it, or leave the system out. Nothing was started.' })
+  })
+})
+
+describe('Watcher\'s own choice by headroom (#1694)', () => {
+  const room = (headroom: number | null, state: Partial<MachineHeadroom> = {}): MachineHeadroom => ({ headroom, busy: false, short: false, ...state })
+  const busy = room(0, { busy: true })
+  it('starts on the connected machine with the most headroom, and says why', async () => {
+    const box = { machine: { hostId: MAC, name: 'box', thisComputer: false, connected: true }, system: 'linux' as const, projects: [{ id: 'box-sotto', title: 'Sotto' }],
+      origins: [{ projectId: 'box-sotto', repository: sotto }], headroom: room(2) }
+    expect(await placeWorker({}, 'watcher', onLaptop, sources([laptop({ headroom: busy }), forge({ headroom: room(5) }), box]))).toEqual({ hostId: FORGE, projectId: 'forge-sotto',
+      receipt: { hostId: FORGE, name: 'forge', awayFromDefault: false, note: 'This computer is busy, so Sotto started this one on forge, which has more room for workers.' } })
+    expect((await placeWorker({}, 'watcher', onLaptop, sources([laptop({ headroom: room(0, { short: true }) }), forge({ headroom: room(1) })]))).receipt.note)
+      .toBe('This computer is short on memory, so Sotto started this one on forge, which has more room for workers.')
+    expect((await placeWorker({}, 'watcher', onLaptop, sources([laptop({ headroom: room(0, { busy: true, short: true }) }), forge({ headroom: room(3) })]))).receipt.note)
+      .toBe('This computer is busy and short on memory, so Sotto started this one on forge, which has more room for workers.')
+    // Nothing wrong here, but less headroom than another: most headroom wins (Zach, October 29, 2026). The figure itself is
+    // Watcher's alone, so the words the card shows never carry it.
+    expect((await placeWorker({}, 'watcher', onLaptop, sources([laptop({ headroom: room(1) }), forge({ headroom: room(6) })]))).receipt.note)
+      .toBe('Forge has more room for workers than This computer, so Sotto started this one there.')
+  })
+  it('moves a project named on another machine to one with more headroom too', async () => {
+    const onForge = { hostId: FORGE, projectId: 'forge-sotto' }
+    expect(await placeWorker({}, 'watcher', onForge, sources([laptop({ headroom: room(4) }), forge({ headroom: busy })]))).toEqual({ hostId: LAPTOP, projectId: 'laptop-sotto',
+      receipt: { hostId: LAPTOP, name: 'This computer', awayFromDefault: false, note: 'Forge is busy, so Sotto started this one on This computer, which has more room for workers.' } })
+  })
+  it('stays where its project is on a tie, or when a headroom it needs is unknown', async () => {
+    const stays = async (machines: Machine[]) => (await placeWorker({}, 'watcher', onLaptop, sources(machines))).receipt
+    expect(await stays([laptop({ headroom: room(3) }), forge({ headroom: room(3) })])).toEqual({ hostId: LAPTOP, name: 'This computer', awayFromDefault: false })
+    expect(await stays([laptop({ headroom: room(4) }), forge({ headroom: room(3) })])).toEqual({ hostId: LAPTOP, name: 'This computer', awayFromDefault: false })
+    expect(await stays([laptop({ headroom: busy }), forge({ headroom: busy })])).toMatchObject({ hostId: LAPTOP })
+    expect(await stays([laptop({ headroom: null }), forge({ headroom: room(9) })])).toMatchObject({ hostId: LAPTOP })
+    expect(await stays([laptop({ headroom: room(null, { busy: true }) }), forge({ headroom: room(9) })])).toMatchObject({ hostId: LAPTOP })
+    expect(await stays([laptop({ headroom: busy }), forge({ headroom: room(null) })])).toMatchObject({ hostId: LAPTOP })
+    expect(await stays([laptop({ headroom: busy }), forge({ headroom: room(9), machine: { hostId: FORGE, name: 'forge', thisComputer: false, connected: false } })])).toMatchObject({ hostId: LAPTOP })
+  })
+  it('comes back where its project is, and says so, when the machine Sotto chose cannot take it', async () => {
+    const read = sources([laptop({ headroom: busy }), forge({ headroom: room(5), projects: [{ id: 'forge-other', title: 'Other' }], setUp: { ok: false, message: 'Git could not clone it.' } })])
+    expect(await placeWorker({}, 'watcher', onLaptop, read)).toEqual({ hostId: LAPTOP, projectId: 'laptop-sotto', receipt: { hostId: LAPTOP, name: 'This computer', awayFromDefault: false,
+      note: 'Sotto tried forge, which has more room for workers than This computer, but could not start this one there, so it started on This computer.' } })
+    expect(read.setUps).toHaveLength(1)
+  })
+  it('takes the machine of a named system with the most headroom, in the usual order on a tie or where none is known', async () => {
+    const box = (headroom: MachineHeadroom | null): Machine => ({ machine: { hostId: MAC, name: 'box', thisComputer: false, connected: true }, system: 'linux',
+      projects: [{ id: 'box-sotto', title: 'Sotto' }], origins: [{ projectId: 'box-sotto', repository: sotto }], headroom })
+    const on = async (machines: Machine[], setting: 'watcher' | 'this-computer' = 'watcher') => (await placeWorker({ os: 'linux' }, setting, onLaptop, sources(machines))).hostId
+    expect(await on([laptop(), forge({ headroom: room(1) }), box(room(4))])).toBe(MAC)
+    expect(await on([laptop(), forge({ headroom: room(4) }), box(room(4))])).toBe(FORGE)
+    expect(await on([laptop(), forge({ headroom: null }), box(null)])).toBe(FORGE)
+    expect(await on([laptop(), forge({ headroom: null }), box(room(0))])).toBe(MAC)
+    // Moved off the machine the project was named on, it says why, and comes back there when the other cannot take it.
+    const linuxHere = laptop({ system: 'linux', headroom: busy })
+    expect((await placeWorker({ os: 'linux' }, 'watcher', onLaptop, sources([linuxHere, forge({ headroom: room(2) })]))).receipt)
+      .toMatchObject({ hostId: FORGE, note: 'This computer is busy, so Sotto started this one on forge, which has more room for workers.' })
+    const noCopy = forge({ headroom: room(2), projects: [{ id: 'forge-other', title: 'Other' }], setUp: { ok: false, message: 'Git could not clone it.' } })
+    expect(await placeWorker({ os: 'linux' }, 'watcher', onLaptop, sources([linuxHere, noCopy]))).toMatchObject({ hostId: LAPTOP, projectId: 'laptop-sotto',
+      receipt: { note: 'Sotto tried forge, which has more room for workers than This computer, but could not start this one there, so it started on This computer.' } })
+    // A machine Settings chose, or This computer, keeps the order; headroom is Watcher's choice only.
+    expect(await on([laptop(), forge({ headroom: room(1) }), box(room(4))], 'this-computer')).toBe(FORGE)
+  })
+  it('moves nothing that was asked for, pinned where it was named, or set elsewhere', async () => {
+    const machines = () => [laptop({ headroom: busy }), forge({ headroom: room(5) })]
+    expect((await placeWorker({ machine: LAPTOP }, 'watcher', onLaptop, sources(machines()))).hostId).toBe(LAPTOP)
+    expect((await placeWorker({ os: 'windows' }, 'watcher', onLaptop, sources(machines()))).hostId).toBe(LAPTOP)
+    expect((await placeWorker({ pinnedBy: 'existing-worktree' }, 'watcher', onLaptop, sources(machines()))).hostId).toBe(LAPTOP)
+    expect((await placeWorker({ pinnedBy: 'base-branch' }, 'watcher', { hostId: FORGE, projectId: 'forge-sotto' }, sources([laptop({ headroom: room(5) }), forge({ headroom: busy })]))).hostId).toBe(FORGE)
+    expect((await placeWorker({}, 'this-computer', onLaptop, sources(machines()))).hostId).toBe(LAPTOP)
+    expect((await placeWorker({}, FORGE, onLaptop, sources([laptop({ headroom: room(9) }), forge({ headroom: busy })]))).hostId).toBe(FORGE)
   })
 })
 

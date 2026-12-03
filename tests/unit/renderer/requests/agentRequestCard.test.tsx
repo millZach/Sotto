@@ -10,9 +10,9 @@ import { ThreadWebLinks } from '../../../../src/renderer/src/tools/webLinks'
 import type { ToolsPanelStore } from '../../../../src/renderer/src/tools/toolsPanelStore'
 import type { BrowserBridge, BrowserPage } from '../../../../src/shared/browser'
 import { textLinks } from '../../../../src/renderer/src/agents/requests/LinkedText'
-import { linkPlace, messageLinks } from '../../../../src/renderer/src/agents/requests/messageLinks'
-import { claudePending } from '../../../../src/main/agents/claudeRequests'
-import { pendingRequest } from '../../../../src/main/agents/codexRequests'
+import { messageLinks } from '../../../../src/renderer/src/agents/requests/messageLinks'
+import { claudePending } from '../../../../src/main/agents/providers/claude/claudeRequests'
+import { pendingRequest } from '../../../../src/main/agents/providers/codex/codexRequests'
 import { grokPending } from '../../../../src/main/agents/grokRequests'
 import {
   answerProgress, buildQuestionAnswers, EMPTY_SELECTION, isAnswered, isRequired, permissionAnswer, permissionSummary, pickOption, pickOther,
@@ -213,6 +213,47 @@ describe('AgentRequestCard', () => {
     expect(onSubmit).toHaveBeenCalledWith({ answer: 'Reject', approved: false, permissionChoice: 'no' })
   })
 
+  it('leads a command with the model’s summary as its own words, then the command, and no raw input (ADR-0185)', () => {
+    const request: AgentRequest = { id: 'perm-s', kind: 'permission', text: 'Run a command: Download the runs\ngh run download', options: [],
+      context: { toolName: 'Bash', command: 'gh run download', summary: 'Download the runs', details: 'It also asks to run outside the sandbox.' } }
+    const { container } = render(<AgentRequestCard ownerId="thread" ownerTitle="Compare runs" request={request} blocked={null} onSubmit={vi.fn(async () => ({ error: null }))} providerId="claude" store={new RequestAnswerStore()} />)
+    expect(screen.getByText('Run a command')).toBeTruthy()
+    const summary = container.querySelector('.agent-request__summary')!
+    expect(summary.textContent).toBe('Claude Code saysDownload the runs')
+    expect(summary.compareDocumentPosition(container.querySelector('.agent-request__command')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(container.querySelector('.agent-request__details')).toBeNull()
+    expect(container.querySelector('.agent-request__also')!.textContent).toBe('It also asks to run outside the sandbox.')
+  })
+
+  it('says a command came with no summary, and only a command', () => {
+    const command: AgentRequest = { id: 'perm-n', kind: 'permission', text: 'npm test', options: [], context: { toolName: 'item/commandExecution/requestApproval', command: 'npm test' } }
+    const first = render(<AgentRequestCard ownerId="thread" ownerTitle="Compare runs" request={command} blocked={null} onSubmit={vi.fn(async () => ({ error: null }))} providerId="codex" store={new RequestAnswerStore()} />)
+    expect(screen.getByText('Codex gave no summary of this command.')).toBeTruthy()
+    // A protocol method's name is no word for the user.
+    expect(first.container.querySelector('.agent-request__tag')).toBeNull()
+    first.unmount()
+    const edit: AgentRequest = { id: 'perm-e', kind: 'permission', text: 'Edit a file: /a.ts', options: [], context: { toolName: 'Edit', action: 'Edit a file', target: '/a.ts', details: '- one\n+ two' } }
+    const { container } = render(<AgentRequestCard ownerId="thread" ownerTitle="Compare runs" request={edit} blocked={null} onSubmit={vi.fn(async () => ({ error: null }))} providerId="claude" store={new RequestAnswerStore()} />)
+    expect(screen.queryByText(/no summary/u)).toBeNull()
+    expect(screen.getByText('Edit a file')).toBeTruthy()
+    expect(container.querySelector('.agent-request__target')!.textContent).toBe('/a.ts')
+    expect(container.querySelector('.agent-request__details')!.textContent).toBe('- one\n+ two')
+    expect(container.querySelector('.agent-request__command')).toBeNull()
+  })
+
+  it('says what became of a summary Sotto asked for, without holding the answer back (ADR-0185)', () => {
+    const card = (context: NonNullable<AgentRequest['context']>) => render(<AgentRequestCard ownerId="thread" ownerTitle="Compare runs" request={{ id: 'perm-a', kind: 'permission', text: 'npm test', options: [], context: { command: 'npm test', ...context } }} blocked={null} onSubmit={vi.fn(async () => ({ error: null }))} providerId="codex" store={new RequestAnswerStore()} />)
+    const waiting = card({ summaryAsk: 'waiting' })
+    expect(screen.getByRole('status').textContent).toBe('Asking Codex for a summary…')
+    expect((screen.getByRole('button', { name: 'Allow' }) as HTMLButtonElement).disabled).toBe(false)
+    waiting.unmount()
+    const answered = card({ summaryAsk: 'answered', summary: 'Runs the tests.' })
+    expect(answered.container.querySelector('.agent-request__summary')!.textContent).toBe('Sotto asked Codex what this doesRuns the tests.')
+    answered.unmount()
+    card({ summaryAsk: 'failed' })
+    expect(screen.getByText('Codex couldn’t give a summary of this command.')).toBeTruthy()
+  })
+
   it('keeps a refused answer answerable and holds an unconfirmed one until checked', async () => {
     const refused = setup({ id: 'perm-2', kind: 'permission', text: 'Allow?', options: [] }, { outcome: { error: 'The request is no longer pending.' } })
     await refused.user.click(screen.getByRole('button', { name: 'Allow' }))
@@ -255,11 +296,23 @@ const optionalMode: StructuredQuestion = { id: 'mode', header: 'Mode', question:
   options: [{ id: 'quick', label: 'Quick check' }, { id: 'full', label: 'Full check' }] }
 const optionalNote: StructuredQuestion = { id: 'note', question: 'Anything else?', multiSelect: false, allowFreeText: true, options: [], required: false }
 const requiredName: StructuredQuestion = { id: 'name', question: 'Project name', multiSelect: false, allowFreeText: true, options: [], required: true }
-const nativeOnly = 'This field needs the native Codex client; Sotto cannot submit this field type or its validation rules.'
+const nativeOnly = 'Sotto can’t show this kind of field. Decline it, or answer it in Codex if your Codex app can.'
 const optionalCount: StructuredQuestion = { id: 'count', question: 'How many workers?', multiSelect: false, allowFreeText: false, options: [], required: false, unavailableReason: nativeOnly }
 const requiredCode: StructuredQuestion = { id: 'code', header: 'Code', question: 'Uppercase code', multiSelect: false, allowFreeText: false, options: [], unavailableReason: nativeOnly }
 
 describe('optional and unavailable native fields', () => {
+  // Issue #2155: Codex 0.166.0 sends a question without choices as `isOther: false, options: null`.
+  it('gives a Codex question without choices a text box and sends what was typed', async () => {
+    const request = pendingRequest('u-2155', 'item/tool/requestUserInput', { threadId: 't', itemId: 'i', questions: [
+      { id: 'q', header: 'Test', question: 'Enter a test value', isSecret: false, isOther: false, options: null },
+    ] }, 't')!.request
+    const { user, onSubmit } = setup(request)
+    expect(screen.queryByText('This question has no choices Sotto can show.')).toBeNull()
+    await user.type(screen.getByRole('textbox', { name: 'Test' }), 'fake-value-123')
+    await user.click(screen.getByRole('button', { name: /^Send answer/u }))
+    expect(onSubmit).toHaveBeenCalledWith({ answer: '', questionAnswers: { q: { optionIds: [], text: 'fake-value-123' } } })
+  })
+
   it('omits unanswered optional fields, keeps exact option IDs, and treats absent required as required', () => {
     const name = { optionIds: [], other: false, text: 'Sotto' }
     expect(buildQuestionAnswers([requiredName, optionalMode, optionalNote], { name })).toEqual({ name: { optionIds: [], text: 'Sotto' } })
@@ -556,11 +609,6 @@ describe('links from the message before a question', () => {
     expect(messageLinks([said('m1', 'assistant', 'file:///c/x, mailto:a@b.c and javascript:alert(1)')])).toEqual([])
   })
 
-  it('names where each link goes by its host, port and path', () => {
-    expect(linkPlace('http://localhost:8075/')).toBe('localhost:8075')
-    expect(linkPlace('https://example.com/a/b?c=d')).toBe('example.com/a/b')
-  })
-
   it('shows each link as a row between the question and its choices, and opens it without picking a choice, even while the choices are unavailable', () => {
     const openExternalLink = vi.fn(async () => ({ ok: true }))
     window.sotto = { openExternalLink } as unknown as NonNullable<typeof window.sotto>
@@ -775,5 +823,130 @@ describe('skipping a question', () => {
   it('shows one Skip when the send button already skips optional questions', () => {
     setup({ ...structured([{ ...single, required: false }]), skippable: true })
     expect(screen.getAllByRole('button', { name: 'Skip question' })).toHaveLength(1)
+  })
+})
+
+// Zach's pick on November 6, 2026 (ADR-0135): a Skip on each question of several, Skip the rest once one is answered.
+describe('skipping one question of several', () => {
+  const each = (question: StructuredQuestion): StructuredQuestion => ({ ...question, skippable: true })
+  const several = (skippable = true): AgentRequest => ({ ...structured([each(single), each(multi), each(textual)]), ...(skippable ? { skippable: true } : {}) })
+
+  it('folds a skipped question to one line, sends the rest with it marked skipped, and says how many were skipped', async () => {
+    const { user, onSubmit } = setup(several())
+    await user.click(screen.getByRole('radio', { name: /Postgres/ }))
+    await user.click(screen.getByRole('button', { name: 'Skip this question: Which features?' }))
+    expect(screen.getByText('The agent will use its own judgement.')).toBeInTheDocument()
+    expect(screen.queryByRole('checkbox', { name: 'Auth' })).toBeNull()
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Answer this question: Which features?' })).toHaveFocus())
+    await user.type(screen.getByRole('textbox', { name: 'Name the service' }), 'ledger')
+    expect(screen.getByText('Ready to send · 1 skipped')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Send answers' }))
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith({ answer: '', questionAnswers: { 'q-db': { optionIds: ['pg'] }, 'q-feat': { optionIds: [], skipped: true }, 'q-name': { optionIds: [], text: 'ledger' } } })
+    expect(await screen.findByText('Answers sent. You skipped 1 question.')).toBeInTheDocument()
+  })
+
+  it('brings a skipped question back with Answer it', async () => {
+    const { user } = setup(several())
+    await user.click(screen.getByRole('button', { name: 'Skip this question: Which features?' }))
+    await user.click(screen.getByRole('button', { name: 'Answer this question: Which features?' }))
+    expect(screen.getByRole('checkbox', { name: 'Auth' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Skip this question: Which features?' })).toBeInTheDocument()
+  })
+
+  it('offers Skip the rest only once a question is answered, and it skips every question still open', async () => {
+    const { user, onSubmit } = setup(several())
+    expect(screen.queryByRole('button', { name: 'Skip the rest' })).toBeNull()
+    await user.click(screen.getByRole('radio', { name: /SQLite/ }))
+    await user.click(screen.getByRole('button', { name: 'Skip the rest' }))
+    expect(screen.getAllByText('Skipped.')).toHaveLength(2)
+    expect(screen.queryByRole('button', { name: 'Skip the rest' })).toBeNull()
+    await user.click(screen.getByRole('button', { name: 'Send answers' }))
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith({ answer: '', questionAnswers: { 'q-db': { optionIds: ['lite'] }, 'q-feat': { optionIds: [], skipped: true }, 'q-name': { optionIds: [], skipped: true } } })
+  })
+
+  it('takes a question left unfinished with Skip the rest, and hands focus on to sending', async () => {
+    const { user } = setup(several())
+    await user.click(screen.getByRole('radio', { name: /Postgres/ }))
+    await user.click(screen.getByRole('checkbox', { name: 'Auth' }))
+    await user.click(screen.getByRole('button', { name: 'Skip the rest' }))
+    expect(screen.getAllByText('Skipped.')).toHaveLength(1)
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Send answers' })).toHaveFocus())
+    cleanup()
+    const second = setup(several())
+    await second.user.click(screen.getByRole('radio', { name: /Postgres/ }))
+    await second.user.click(screen.getByRole('button', { name: 'Skip the rest' }))
+    expect(screen.getAllByText('Skipped.')).toHaveLength(2)
+  })
+
+  it('keeps each Skip still while the card cannot be answered', () => {
+    setup(several(), { blocked: 'Sotto is reconnecting.' })
+    expect(screen.getByRole('button', { name: 'Skip this question: Which features?' })).toBeDisabled()
+  })
+
+  it('sends the card’s own skip once every question is skipped one at a time', async () => {
+    const { user, onSubmit } = setup(several())
+    for (const name of ['Which database?', 'Which features?', 'Name the service']) await user.click(screen.getByRole('button', { name: `Skip this question: ${name}` }))
+    expect(screen.getAllByRole('button', { name: 'Skip questions' })).toHaveLength(1)
+    await user.click(screen.getByRole('button', { name: 'Skip questions' }))
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith({ answer: '', skipped: true })
+    expect(await screen.findByText('Questions skipped.')).toBeInTheDocument()
+  })
+
+  it('skips each question where the provider takes no skip of the whole card, as Grok Build does', async () => {
+    const { user, onSubmit } = setup(several(false))
+    await user.click(screen.getByRole('button', { name: 'Skip questions' }))
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith({ answer: '', questionAnswers: { 'q-db': { optionIds: [], skipped: true }, 'q-feat': { optionIds: [], skipped: true }, 'q-name': { optionIds: [], skipped: true } } })
+  })
+
+  it('gives no question its own Skip where its adapter did not mark it, or where the card has one question', () => {
+    setup({ ...structured([single, each(multi)]), skippable: true })
+    expect(screen.queryByRole('button', { name: 'Skip this question: Which database?' })).toBeNull()
+    expect(screen.getByRole('button', { name: 'Skip this question: Which features?' })).toBeInTheDocument()
+    cleanup()
+    setup({ ...structured([each(single)]), skippable: true })
+    expect(screen.queryByRole('button', { name: /Skip this question/ })).toBeNull()
+  })
+})
+
+// Issue #2149: a confirmation (CONTEXT.md) pops up from the top of the composer, the way a question does (Zach's pick,
+// November 4, 2026), and is answered with Allow once or Deny.
+describe('a confirmation', () => {
+  const confirmation = (): AgentRequest => pendingRequest(7, 'mcpServer/elicitation/request', { threadId: 'native-thread', serverName: 'node_repl', mode: 'form',
+    message: 'Allow Computer Use to use "Sotto"?', requestedSchema: { type: 'object', properties: {} } }, 'thread')!.request
+
+  it('docks above the composer, headed by what Codex is about to use, with Codex’s words as words rather than a command', () => {
+    render(<AgentRequestCard placement="composer" ownerId="thread-a" ownerTitle="Workshop" request={confirmation()} blocked={null}
+      onSubmit={vi.fn(async () => ({ error: null }))} store={new RequestAnswerStore()} providerId="codex" />)
+    const card = screen.getByRole('region', { name: 'Codex is asking before it uses Computer Use.' })
+    expect(card).toHaveAttribute('data-placement', 'composer')
+    expect(card).toHaveAttribute('data-kind', 'permission')
+    expect(within(card).getByText('Allow Computer Use to use "Sotto"?').tagName).toBe('P')
+    expect(card.querySelector('pre, code')).toBeNull()
+    expect(within(card).queryByRole('button', { name: 'Write an answer' })).toBeNull()
+  })
+
+  it('reaches Allow once first by keyboard, sends the choice with its approval, and folds away on Escape like a docked question', async () => {
+    const onSubmit = vi.fn(async () => ({ error: null }))
+    render(<AgentRequestCard placement="composer" ownerId="thread-a" ownerTitle="Workshop" request={confirmation()} blocked={null}
+      onSubmit={onSubmit} store={new RequestAnswerStore()} />)
+    const user = userEvent.setup()
+    const choices = screen.getAllByRole('button').filter(button => button.hasAttribute('data-choice-kind'))
+    expect(choices.map(button => button.textContent)).toEqual(['Allow once', 'Deny'])
+    await user.tab(); await user.tab()
+    expect(screen.getByRole('button', { name: 'Allow once' })).toHaveFocus()
+    await user.keyboard('{Escape}')
+    expect(screen.getByRole('button', { name: 'Show permission request' })).toHaveFocus()
+    expect(screen.queryByRole('button', { name: 'Allow once' })).toBeNull()
+    await user.click(screen.getByRole('button', { name: 'Show permission request' }))
+    await user.click(screen.getByRole('button', { name: 'Deny' }))
+    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ approved: false, permissionChoice: 'decline' }))
+  })
+
+  it('leaves a command’s permission in place even when asked to dock', () => {
+    const command: AgentRequest = { id: 'perm-cmd', kind: 'permission', text: 'npm test', options: [], context: { command: 'npm test' },
+      permissionChoices: [{ id: 'accept', label: 'Allow once', kind: 'allow-once' }, { id: 'decline', label: 'Deny', kind: 'deny' }] }
+    render(<AgentRequestCard placement="composer" ownerId="thread-a" ownerTitle="Workshop" request={command} blocked={null}
+      onSubmit={vi.fn(async () => ({ error: null }))} store={new RequestAnswerStore()} />)
+    expect(document.querySelector('.agent-request')).not.toHaveAttribute('data-placement')
   })
 })

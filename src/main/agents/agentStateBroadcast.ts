@@ -2,7 +2,8 @@ import { isDeepStrictEqual } from 'node:util'
 import { clientCatalogKey, hostCatalogKey } from '../../shared/agents'
 import { threadsReplacedSince } from '../../shared/threadListPatches'
 import { ThreadChangesDrift, verifyingThreadChanges } from './threadChanges'
-import type { AgentClientHost, AgentCommandReceipt, AgentModel, AgentModelCatalogBroadcast, AgentModelCatalogRevision, AgentState, AgentStateBroadcast, AgentThread, AgentThreadsBroadcast } from '../../shared/agents'
+import type { KeptPartsBase, KeptPartsShell, WatcherConversationDelta, WatcherConversationMessage, WatcherPhoneWireParts, WatcherReceiptGroupLike, WatcherReceiptGroupsDelta } from '../../shared/keptParts'
+import type { AgentClientHost, AgentCommandReceipt, AgentCommandChangedThreadRecordsReceipt, AgentModel, AgentModelCatalogBroadcast, AgentModelCatalogRevision, AgentState, AgentStateBroadcast, CompleteAgentStateBroadcast, AgentThread, AgentThreadsBroadcast, KeptHostPart, KeptPart } from '../../shared/agents'
 
 type EncodedClientHost<Catalog> = Omit<AgentClientHost, 'models'> & { models: Catalog }
 type EncodedState<Catalog> = Omit<AgentState, 'host'> & {
@@ -27,6 +28,9 @@ interface CatalogSnapshot {
 export class ModelCatalogRevisions {
   private readonly catalogs = new Map<string, CatalogSnapshot>()
   private lastComparison: { stored: readonly AgentModel[]; incoming: readonly AgentModel[]; lengths: [number, number]; equal: boolean } | null = null
+
+  /** The revision `key`'s catalog has now, without comparing anything or moving it: undefined before it has one. */
+  current(key: string): number | undefined { return this.catalogs.get(key)?.revision }
 
   /** The revision `models` has under `key`: the one it last had when its content is unchanged, otherwise the next. */
   revisionFor(key: string, models: readonly AgentModel[]): number {
@@ -107,6 +111,151 @@ export function samePlainData(previous: unknown, next: unknown, depth = 0): bool
   return keys === 0
 }
 
+/** The `host` fields a main-window broadcast always sends, being sent by change already: the threads. */
+const BROADCAST_HOST_SENT = new Set(['threads'])
+
+/**
+ * `whole` with its kept parts left out and named in `kept` (ADR-0028, October 30 kept parts): each part, at its top and in
+ * its `host` but the threads, that holds the same data as in `parts`. The parts around the threads are the drafts,
+ * receipts, deliveries, projects, providers, paired hosts and settings. Most of them do not change from one broadcast to
+ * the next, and they were resent whole on every one, up to seventeen a second while a reply streamed. A part is compared
+ * with `samePlainData`, identity first, so a part handed over unchanged costs one comparison.
+ *
+ * A host's shell push to a socket client that accepted `kept-parts` is made the same way (ADR-0028, November 10 amendment),
+ * with `hostSent` naming the catalog's fields as well as the threads: they have forms of their own and always go as made.
+ */
+export function withKeptParts(whole: CompleteAgentStateBroadcast, parts: KeptPartsBase, hostSent?: ReadonlySet<string>): AgentStateBroadcast
+export function withKeptParts<Whole extends { readonly host: object }>(whole: Whole, parts: KeptPartsBase, hostSent: ReadonlySet<string>): KeptPartsShell<Whole>
+export function withKeptParts(whole: { readonly host: object }, parts: KeptPartsBase, hostSent: ReadonlySet<string> = BROADCAST_HOST_SENT): object {
+  const top: Record<string, unknown> = {}
+  const host: Record<string, unknown> = {}
+  const kept: KeptPart[] = [], hostKept: KeptHostPart[] = []
+  for (const [key, value] of Object.entries(whole)) {
+    if (key === 'host') continue
+    // A part that is undefined is never named: a push read off the wire never carried it, so a client holds nothing to put back.
+    if (value !== undefined && Object.hasOwn(parts.top, key) && samePlainData(parts.top[key], value)) kept.push(key as KeptPart)
+    else top[key] = value
+  }
+  for (const [key, value] of Object.entries(whole.host)) {
+    if (value !== undefined && !hostSent.has(key) && Object.hasOwn(parts.host, key) && samePlainData(parts.host[key], value)) hostKept.push(key as KeptHostPart)
+    else host[key] = value
+  }
+  if (hostKept.length) host.kept = hostKept
+  // The parts left out are absent: the page puts them back from the broadcast it holds before anything reads the state.
+  return { ...top, ...kept.length ? { kept } : {}, host }
+}
+
+function sameMessageExceptText(before: WatcherConversationMessage, after: WatcherConversationMessage): boolean {
+  const left = before as unknown as Readonly<Record<string, unknown>>
+  const right = after as unknown as Readonly<Record<string, unknown>>
+  let keys = 0
+  for (const key in right) {
+    if (key === 'text') continue
+    keys++
+    const a = left[key], b = right[key]
+    if (a === b ? a === undefined && !Object.hasOwn(left, key) : !samePlainData(a, b)) return false
+  }
+  for (const key in left) if (key !== 'text') keys--
+  return keys === 0
+}
+
+function diffWatcherConversation(
+  prev: { readonly messages: readonly WatcherConversationMessage[]; readonly earlierAvailable: boolean; readonly revision: number },
+  next: { readonly messages: readonly WatcherConversationMessage[]; readonly earlierAvailable: boolean; readonly revision: number },
+): WatcherConversationDelta | undefined {
+  const prevMsgs = prev.messages, nextMsgs = next.messages
+  if (!prevMsgs.length || !nextMsgs.length) return undefined
+  const firstId = nextMsgs[0]!.id
+  const dropHead = prevMsgs[0]!.id === firstId ? 0 : prevMsgs.findIndex(message => message.id === firstId)
+  if (dropHead < 0) return undefined
+  let keep = 0
+  while (dropHead + keep < prevMsgs.length && keep < nextMsgs.length && samePlainData(prevMsgs[dropHead + keep], nextMsgs[keep])) keep++
+  let appendLastText: string | undefined
+  if (dropHead + keep < prevMsgs.length && keep < nextMsgs.length) {
+    const before = prevMsgs[dropHead + keep]!, after = nextMsgs[keep]!
+    if (sameMessageExceptText(before, after) && after.text.length > before.text.length && after.text.startsWith(before.text)) {
+      appendLastText = after.text.slice(before.text.length)
+      keep++
+    }
+  }
+  if (keep === 0) return undefined
+  return { dropHead, keep, ...(appendLastText !== undefined ? { appendLastText } : {}), tail: nextMsgs.slice(keep),
+    earlierAvailable: next.earlierAvailable, revision: next.revision }
+}
+
+function receiptGroupKey(group: WatcherReceiptGroupLike): string {
+  return `${group.requestId}\0${group.replyMessageId ?? ''}`
+}
+
+function diffWatcherReceiptGroups<Group extends WatcherReceiptGroupLike>(
+  prev: readonly Group[],
+  next: readonly Group[],
+): WatcherReceiptGroupsDelta<Group> | undefined {
+  if (!prev.length || !next.length) return undefined
+  const firstKey = receiptGroupKey(next[0]!)
+  const dropHead = receiptGroupKey(prev[0]!) === firstKey
+    ? 0
+    : prev.findIndex(group => receiptGroupKey(group) === firstKey)
+  if (dropHead < 0) return undefined
+  let keep = 0
+  const replaced: { readonly index: number; readonly group: Group }[] = []
+  while (dropHead + keep < prev.length && keep < next.length && receiptGroupKey(prev[dropHead + keep]!) === receiptGroupKey(next[keep]!)) {
+    if (!samePlainData(prev[dropHead + keep], next[keep])) {
+      replaced.push({ index: keep, group: next[keep]! })
+    }
+    keep++
+  }
+  if (keep === 0) return undefined
+  const tail = next.slice(keep)
+  // Fall back to whole `receiptGroups` when the delta carries as many groups as the full array.
+  if (replaced.length + tail.length >= next.length) return undefined
+  return {
+    dropHead,
+    keep,
+    ...(replaced.length > 0 ? { replaced } : {}),
+    tail,
+  }
+}
+
+/**
+ * Encodes a changed Watcher phone page against the last pushed page `prev` (`watcher-phone-parts`): unchanged sub-parts
+ * are named in `kept` and omitted, a changed `conversation` that shares messages with `prev` goes as `conversationDelta`,
+ * and when `receiptDeltas` is enabled (`watcher-phone-receipt-deltas`) a changed `receiptGroups` goes as `receiptGroupsDelta`.
+ */
+export function withWatcherPhoneParts<
+  Page extends {
+    readonly conversation: { readonly messages: readonly WatcherConversationMessage[]; readonly earlierAvailable: boolean; readonly revision: number }
+    readonly receiptGroups?: readonly WatcherReceiptGroupLike[] | undefined
+  },
+>(next: Page, prev: Page, options?: { readonly receiptDeltas?: boolean }): WatcherPhoneWireParts<Page> {
+  const prevRecord = prev as unknown as Readonly<Record<string, unknown>>
+  const out: Record<string, unknown> = {}
+  const kept: string[] = []
+  const useReceiptDeltas = options?.receiptDeltas === true
+  for (const [key, value] of Object.entries(next as unknown as Readonly<Record<string, unknown>>)) {
+    if (key === 'conversation') continue
+    if (useReceiptDeltas && key === 'receiptGroups') continue
+    if (value !== undefined && Object.hasOwn(prevRecord, key) && samePlainData(prevRecord[key], value)) kept.push(key)
+    else out[key] = value
+  }
+  if (samePlainData(prev.conversation, next.conversation)) kept.push('conversation')
+  else {
+    const delta = diffWatcherConversation(prev.conversation, next.conversation)
+    if (delta !== undefined) out.conversationDelta = delta
+    else out.conversation = next.conversation
+  }
+  if (useReceiptDeltas && next.receiptGroups !== undefined) {
+    if (prev.receiptGroups !== undefined && samePlainData(prev.receiptGroups, next.receiptGroups)) kept.push('receiptGroups')
+    else {
+      const delta = prev.receiptGroups !== undefined ? diffWatcherReceiptGroups(prev.receiptGroups, next.receiptGroups) : undefined
+      if (delta !== undefined) out.receiptGroupsDelta = delta
+      else out.receiptGroups = next.receiptGroups
+    }
+  }
+  if (kept.length) out.kept = kept
+  return out as WatcherPhoneWireParts<Page>
+}
+
 interface ThreadBase {
   readonly revision: number
   /**
@@ -119,6 +268,9 @@ interface ThreadBase {
   readonly overrides: ReadonlyMap<string, AgentThread>
   readonly order: readonly string[]
 }
+
+/** Records an answer lists whole, held under `revision` once `commit()` says the answer was delivered. */
+export interface ThreadRecordsSeed { readonly revision: number; readonly commit: () => void }
 
 /** The most records sent over a whole walk's before they are folded into a map of their own, which reads no thread. */
 const MAX_OVERRIDES = 64
@@ -171,8 +323,8 @@ export class ThreadRecordsBroadcast {
    * `threads` encoded against what the window was last sent, and the commit that makes it the base once delivered.
    * `host`, when given, is the object `threads` was listed from, whose notes say how its list was made.
    */
-  encode(threads: readonly AgentThread[], host?: object): { payload: AgentThreadsBroadcast; commit: () => void } {
-    const revision = ++this.revision
+  encode(threads: readonly AgentThread[], host?: object, taken?: number): { payload: AgentThreadsBroadcast; commit: () => void } {
+    const revision = taken ?? ++this.revision
     const base = this.base
     const resets = this.resets
     const replaced = base?.host !== undefined && host !== undefined ? threadsReplacedSince(host, base.host) : undefined
@@ -203,6 +355,34 @@ export class ThreadRecordsBroadcast {
 
   /** The next broadcast lists every record: the window holds none it can measure from. */
   reset(): void { this.base = null; this.resets++ }
+
+  /**
+   * `threads`, which an answer lists whole, as the base the next broadcast is measured from once that answer is delivered
+   * (ADR-0028, November 1 amendment): the client holds them under the revision returned, so the broadcast after the answer
+   * carries only what changed since it rather than every record again. Committing voids any earlier send that has not
+   * become the base yet, as `reset()` does: the client read past it. Undefined, leaving everything as it was, when two
+   * records share an ID and cannot be told apart.
+   */
+  seed(threads: readonly AgentThread[]): ThreadRecordsSeed | undefined {
+    const revision = ++this.revision
+    const walked = walk(threads, revision, null)
+    if (!walked.unique) return undefined
+    return { revision, commit: () => { this.resets++; this.base = { revision, host: undefined, records: walked.records, overrides: NO_OVERRIDES, order: walked.order } } }
+  }
+  /**
+   * The next revision, for a command's reply as main builds it (#306): the reply is measured and encoded later, but it
+   * holds the state of this moment, so it is numbered against the broadcasts by when that state was taken.
+   */
+  take(): number { return ++this.revision }
+
+  /** The revision of the broadcast the next is measured from, or null when the next lists every record. */
+  get baseRevision(): number | null { return this.base?.revision ?? null }
+
+  /**
+   * `threads` measured from what the window was last sent, as a broadcast would be, for a command's reply: nothing is
+   * made the base, so the next broadcast is measured from the same place and carries the same changes (#1330's shape).
+   */
+  peek(threads: readonly AgentThread[], host?: object, taken?: number): AgentThreadsBroadcast { return this.encode(threads, host, taken).payload }
 
   /** Verifying mode: a broadcast read in part, against the whole walk from the same base. */
   private verifyPatched(threads: readonly AgentThread[], base: ThreadBase, payload: AgentThreadsBroadcast): void {
@@ -280,6 +460,26 @@ export class AgentStateBroadcaster {
   private readonly revisions = new ModelCatalogRevisions()
   private readonly sent = new Map<string, number>()
   private readonly threads = new ThreadRecordsBroadcast()
+  /**
+   * The parts of the broadcast the next one's threads are measured from, as that broadcast was encoded, under its thread
+   * revision: the kept parts' base. It moves with the threads' base, and only to a broadcast delivered.
+   */
+  private parts: { readonly revision: number; readonly top: Readonly<Record<string, unknown>>; readonly host: Readonly<Record<string, unknown>> } | null = null
+  /**
+   * The thread revision each command reply took as the router built it (#306), by the reply's `host`, which the router's
+   * top-level additions to a reply leave in place. Held beside the state, so a reply is never copied to carry it.
+   */
+  private readonly taken = new WeakMap<object, number>()
+  /**
+   * The newest thread revision sent to a window: the last broadcast delivered, or a reply encoded after it that the router
+   * built later. A reply built before it is older than the window's state, whichever of the two carried that state.
+   */
+  private newest = 0
+  /**
+   * The main window's last whole read (`readWhole`): the number its answer named and its records by ID, until a complete
+   * list delivered after it has marked the records it repeats from it.
+   */
+  private read: { readonly revision: number; readonly records: ReadonlyMap<string, AgentThread> } | null = null
 
   /** Encodes `state` for the main window and hands it to `deliver`; only a delivery `deliver` reports as
    * successful (its return value) is remembered, so a window that was not actually listening is sent the
@@ -294,11 +494,20 @@ export class AgentStateBroadcaster {
       return { revision, models: models as AgentModel[] }
     })
     const threads = this.threads.encode(state.host.threads, state.host)
-    const payload: AgentStateBroadcast = { ...encoded, host: { ...encoded.host, threads: threads.payload } }
+    const listed = this.withRepeats(threads.payload)
+    const whole: CompleteAgentStateBroadcast = { ...encoded, host: { ...encoded.host, threads: listed } }
+    // Measured from the broadcast the window last applied, which it holds the parts of: what did not change is left out.
+    const parts = this.parts
+    const payload = threads.payload.base !== null && parts?.revision === threads.payload.base ? withKeptParts(whole, parts) : whole
     const delivered = deliver(payload)
     if (delivered) {
+      if (threads.payload.revision > this.newest) this.newest = threads.payload.revision
       for (const [key, revision] of confirmed) this.sent.set(key, revision)
       threads.commit()
+      // A complete list delivered has marked what it repeats from the read; every broadcast after is measured from it.
+      if (listed.base === null) this.read = null
+      // The parts go with the threads' base: a read while this was delivered leaves neither.
+      this.parts = this.threads.baseRevision === threads.payload.revision ? { revision: threads.payload.revision, top: whole, host: whole.host } : null
     }
     return delivered
   }
@@ -310,7 +519,43 @@ export class AgentStateBroadcaster {
    *
    * An arrow property, so `registerAgentIpc` can be handed it on its own.
    */
-  readonly windowRead = (): void => { this.threads.reset() }
+  readonly windowRead = (): void => { this.threads.reset(); this.parts = null }
+
+  /**
+   * The main window read the whole state (`AGENT_GET`): `windowRead`, and `state`, the state it is answered with, named by
+   * a number of its own (`readRevision`). The next broadcast still lists every record, so it can be taken in whatever
+   * order it and the answer reach the window, but it marks the records whose content is the same as the read's
+   * (`AgentThreadsBroadcast.repeats`), and a page holding the read keeps its own copies of those rather than taking 1,070
+   * records in anew, as the owner's window did after each of 26 whole reads in a minute on November 20, 2026 (#2733). An
+   * arrow property, so `registerAgentIpc` can be handed it on its own.
+   */
+  readonly readWhole = (state: AgentState): AgentState => {
+    this.windowRead()
+    const records = new Map<string, AgentThread>()
+    for (const thread of state.host.threads) records.set(thread.id, thread)
+    const revision = this.threads.take()
+    this.read = { revision, records }
+    return { ...state, readRevision: revision }
+  }
+
+  /** A complete list after the main window's whole read, with the positions whose record has the read's content marked. */
+  private withRepeats(threads: AgentThreadsBroadcast): AgentThreadsBroadcast {
+    const read = this.read
+    if (read === null || threads.base !== null) return threads
+    const positions: number[] = []
+    threads.changed.forEach((thread, position) => {
+      const sent = read.records.get(thread.id)
+      if (sent !== undefined && samePlainData(sent, thread)) positions.push(position)
+    })
+    return positions.length ? { ...threads, repeats: { read: read.revision, positions } } : threads
+  }
+
+  /**
+   * The router built `state` to answer a command (#306): it takes the next thread revision now, which its reply carries
+   * however much later it is encoded, so the window orders it against the broadcasts by when its state was taken. One
+   * counter step and one weak entry, with nothing read from the state. An arrow property, so the router can be handed it.
+   */
+  readonly replyBuilt = (state: AgentState): void => { this.taken.set(state.host, this.threads.take()) }
 
   /** The broadcasts whose threads were read only where their host's notes say they were replaced, and those verified (#925 step 6). */
   get threadEncodes(): { readonly patched: number; readonly verified: number } { return { patched: this.threads.patchedEncodes, verified: this.threads.verifiedEncodes } }
@@ -323,15 +568,36 @@ export class AgentStateBroadcaster {
    *
    * It is not a pure encoder. Naming a catalog's revision goes through `revisionFor`, which advances the
    * counter the window uses and stores `state`'s catalog as the current content when that content
-   * differs from what the counter last held. A reply shell built before a catalog change and encoded after
-   * its broadcast therefore takes a revision of its own for the old content, and the next broadcast takes
-   * another for the new content and sends it in full to the window (ADR-0028's
-   * September 26 amendment).
+   * differs from what the counter last held. A reply the router built before a broadcast the window was delivered, or
+   * before a reply already encoded (`replyBuilt`), does not: it is older than the window's state, so its catalogs are named by the revisions they hold
+   * now, and the window resolves the newer catalog it holds (ADR-0028, November 5 amendment). A reply nobody numbered
+   * as it was built, such as one a test encodes directly, is encoded as before.
    *
    * An arrow property rather than a method, so `registerAgentIpc` can be handed it on its own.
    */
-  readonly encodeReceipt = (state: AgentState): AgentCommandReceipt =>
-    this.encode(state, (key, models): AgentModelCatalogRevision => ({ revision: this.revisionFor(key, models), omitted: true }))
+  readonly encodeReceipt = (state: AgentState): AgentCommandReceipt => {
+    // A reply built before a broadcast the window was delivered, or before another command's reply already encoded, is
+    // older than the window's state (#306), and the window drops it. Its catalogs are named by the revisions they hold now
+    // without moving the counter: the window resolves the newer one it holds, and neither it nor the next broadcast pays
+    // for a catalog only this reply held. Concurrent commands can finish out of the order the router built their replies.
+    const taken = this.taken.get(state.host)
+    const older = taken !== undefined && taken < this.newest
+    if (taken !== undefined && !older) this.newest = taken
+    return this.encode(state, (key, models): AgentModelCatalogRevision => ({ revision: (older ? this.revisions.current(key) : undefined) ?? this.revisionFor(key, models), omitted: true }))
+  }
+
+  /**
+   * A command's reply to a window that asked for its threads as changed thread records (ADR-0028, October 30 amendment): `encodeReceipt`'s,
+   * with the thread records that changed since the last broadcast the window was sent in place of every one. The window
+   * puts the whole array back from that broadcast's records; one that holds another broadcast reads the whole state.
+   * Nothing is recorded as sent, so the next broadcast is measured from the same broadcast and carries the same changes.
+   *
+   * An arrow property, so `registerAgentIpc` can be handed it on its own.
+   */
+  readonly encodeChangedThreadRecordsReceipt = (state: AgentState): AgentCommandChangedThreadRecordsReceipt => {
+    const receipt = this.encodeReceipt(state)
+    return { ...receipt, host: { ...receipt.host, threads: this.withRepeats(this.threads.peek(state.host.threads, state.host, this.taken.get(state.host))) } }
+  }
 
   /** `state` with `host.models` and every `host.clientHosts[].models` replaced by what `catalog` makes of it. */
   private encode<Catalog>(state: AgentState, catalog: (key: string, models: readonly AgentModel[]) => Catalog): EncodedState<Catalog> {

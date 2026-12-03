@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
+import { isBuiltin } from 'node:module'
 import { join, resolve } from 'node:path'
 import process from 'node:process'
 import { pathToFileURL } from 'node:url'
@@ -35,7 +36,10 @@ export const NOTICE_COMPONENTS = Object.freeze([
   // The interface language (ADR-0123), compiled into main and both windows.
   packageComponent('@lingui/core', '6.10.1', 'MIT', 'Tomáš Ehrlich; Crowdin'),
   packageComponent('@lingui/react', '6.10.1', 'MIT', 'Tomáš Ehrlich; Crowdin'),
-  packageComponent('zod', '4.4.3', 'MIT', 'Colin McDonnell'),
+  packageComponent('zod', '4.6.7', 'MIT', 'Colin McDonnell'),
+  // Compiled into the headless host's picture worker, so they ship in the host archive (ADR-0203).
+  packageComponent('jpeg-js', '0.4.4', 'BSD-3-Clause', 'Eugene Ware; notmasteryet'),
+  packageComponent('pngjs', '7.0.0', 'MIT', 'Luke Page and Original Contributors; Kuba Niegowski'),
   packageComponent('@anthropic-ai/claude-agent-sdk', '0.3.270', 'SEE LICENSE IN README.md', 'Anthropic PBC'),
   packageComponent('@xterm/xterm', '6.0.0', 'MIT', 'The xterm.js authors; SourceLair Private Company; Christopher Jeffrey'),
   packageComponent('@xterm/addon-fit', '0.11.0', 'MIT', 'The xterm.js authors'),
@@ -202,10 +206,13 @@ export const NOTICE_COMPONENTS = Object.freeze([
   packageComponent('stylis', '4.4.0', 'MIT', 'Sultan Tarimo'),
   packageComponent('ts-dedent', '2.3.0', 'MIT', 'Tamino Martinius'),
   packageComponent('uuid', '14.0.2', 'MIT', 'Robert Kieffer and other contributors'),
+  // A 3D model's turnable view in its thread (ADR-0141), bundled into a renderer chunk loaded when a view opens.
+  packageComponent('three', '0.187.0', 'MIT', 'three.js authors'),
   Object.freeze({ name: 'Manrope', nameSuffix: ' (font, latin + latin-ext woff2 subsets)', version: 'v20 (Google Fonts static serving)', license: 'OFL-1.1', attribution: 'The Manrope Project Authors' }),
   Object.freeze({ name: 'Spline Sans Mono', nameSuffix: ' (font, latin woff2 subset)', version: 'v13 (Google Fonts static serving)', license: 'OFL-1.1', attribution: 'The Spline Sans Mono Project Authors' }),
   Object.freeze({ name: 'Figtree', nameSuffix: ' (font, latin + latin-ext woff2 subsets)', version: 'v9 (Google Fonts static serving)', license: 'OFL-1.1', attribution: 'The Figtree Project Authors' }),
   Object.freeze({ name: 'T3 Code', nameSuffix: ' (provider icon paths adapted in ProviderMark.tsx)', version: 'd1d15c67 (apps/web/src/components/Icons.tsx)', license: 'MIT', attribution: 'T3 Tools Inc.' }),
+  Object.freeze({ name: 'Hermes Agent', nameSuffix: ' (Nous girl provider artwork, cropped PNGs)', version: 'v0.23.0', license: 'MIT', attribution: 'Nous Research' }),
   Object.freeze({ name: 'T3 Code', nameSuffix: ' (theme palettes, file format, editor, inspector and Open VSX client adapted in src/shared/themes, src/main/themes and settings/themes)', version: 'd1d15c67 (packages/shared/src/themePalettes.ts, apps/web/src/themePalette.ts, apps/web/src/components/settings/Theme*.tsx, themeInspector.ts, apps/web/src/openVsxThemes.ts, apps/web/src/vscodeThemeImport.ts)', license: 'MIT', attribution: 'T3 Tools Inc.' }),
 ])
 
@@ -269,8 +276,9 @@ export async function verifyThirdPartyNotices(options = {}) {
   const hostInventoryPath = join(hostOutDir, 'external-dependencies.json')
   if (existsSync(hostInventoryPath)) {
     const inventory = JSON.parse(await readFile(hostInventoryPath, 'utf8'))
+    // A builtin is Node's, however it is spelled: pngjs's `require('zlib')` reaches the same module as `node:zlib`.
     for (const name of [...inventory.imports, ...inventory.dynamicImports]) {
-      if (!name.startsWith('node:') && !names.has(name)) fail(`host dependency is not inventoried: ${name}`)
+      if (!name.startsWith('node:') && !isBuiltin(name) && !names.has(name)) fail(`host dependency is not inventoried: ${name}`)
     }
     const bundledPath = join(hostOutDir, 'bundled-dependencies.json')
     for (const name of JSON.parse(await readFile(bundledPath, 'utf8')).packages) {
@@ -300,6 +308,7 @@ export async function verifyThirdPartyNotices(options = {}) {
     '## Mermaid diagram MIT licenses',
     'Copyright (c) 2014 - 2022 Knut Sveidqvist',
     '## Mermaid diagram ISC licenses',
+    '## three.js MIT license',
     '## DOMPurify Apache License 2.0',
     '## marked license',
     'Copyright © 2004, John Gruber',
@@ -313,6 +322,10 @@ export async function verifyThirdPartyNotices(options = {}) {
     'Copyright (c) 2016, Daniel Imms',
     'Copyright (c) 2017 [Node.js API collaborators]',
     'Copyright (c) 2026 T3 Tools Inc.',
+    '## Headless host picture decoder licenses',
+    'Copyright (c) 2014, Eugene Ware',
+    'Copyright 2011 notmasteryet',
+    'pngjs original work Copyright (c) 2015 Luke Page & Original Contributors',
     'Copyright 2022 The Figtree Project Authors (https://github.com/erikdkennedy/figtree)',
   ]) if (!notices.includes(requiredText)) fail(`missing required license text: ${requiredText}`)
 

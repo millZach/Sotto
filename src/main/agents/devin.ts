@@ -5,33 +5,37 @@ import { z } from 'zod'
 import { version as appVersion } from '../../../package.json'
 import { attachmentReferences, agentAttachmentReferenceSchema, agentProjectSchema, type AgentHostSnapshot, type AgentMessage, type AgentProviderMode, type AgentRuntimeMode, type AgentThread } from '../../shared/agents'
 import { mergeAgentActivities } from '../../shared/agentActivity'
-import { AtomicJsonStore } from '../storage/atomicJsonStore'
+import { AtomicJsonStore, parseEntries } from '../storage/atomicJsonStore'
 import { ProviderUnavailable } from './providerProblem'
-import type { ActivitySubscriptionOptions, AgentHost, AgentHostCommand, AgentHostResult, ThreadHistorySource, ThreadHostEvent, ThreadReadPurpose } from './host'
+import type { ActivitySubscriptionOptions, ProviderHost, AgentHostCommand, AgentHostResult, ThreadHistorySource, ThreadHostEvent, ThreadReadPurpose } from './host'
 import { ThreadMessageLog } from './threadMessageLog'
 import { cloneHostSnapshot } from './cloneHostSnapshot'
 import { ActivitySubscribers, certifyActivityView, cloneActivitySnapshot } from './activitySnapshots'
 import { adapterItemCount, ProviderSnapshotPublisher } from './providerSnapshotPublisher'
 import { AdapterThreadChanges, restOf, ThreadMarkingMap } from './adapterThreadChanges'
+import type { MediaCapture } from './threadMedia'
 import type { ActivityChangesListener, ActivityChangesSubscription } from './threadChanges'
-import { SessionReaper } from './sessionReaper'
+import { SessionReaper, busyHolds, type HeldSession } from './sessionReaper'
 import { existingWorkingDirectory } from './threadWorktrees'
 import { deliverAttachments, readBackUserText, withAttachedFilesNote } from './attachedFiles'
+import { markThreadRunningAfterAnswer } from './postAnswerRunning'
 import { validatePromptAttachments, validateThreadOptions } from './threadOptions'
 import { verifyFileMentions } from './promptFiles'
 import { markTurnActivity } from './turnActivity'
 import { DEVIN_OPEN_FAILED } from '../../shared/threadFailures'
 import { DEVIN_THINKING_ID_PREFIX, devinActivities } from './devinActivity'
 import { settledThinking, thinkingSettledAs } from './thinkingActivity'
-import { devinActionScope, devinPending, devinAnswer, devinDecline, devinMcpToolName, type DevinPending } from './devinRequests'
+import { devinActionScope, devinPending, devinAnswer, devinDecline, devinMcpToolName, isDevinElicitationMethod, type DevinPending } from './devinRequests'
+import { unreadableRequest } from './nativeRequests'
 import { markSendStage } from './sendStages'
 import type { ThreadLaunchProfiles } from './host'
 import { WatcherProfileRefusal } from './watcherProfile'
-import { prepareDevinPolicy, verifyDevinPolicy, assertDevinNoIntegrations, settleInOrder, type DevinAllowance, type DevinProfile } from './devinPolicy'
+import { prepareDevinPolicy, verifyDevinPolicy, assertDevinIntegrationsAllowed, assertDevinSkillGrantsNothing, settleInOrder, type DevinAllowance, type DevinProfile } from './devinPolicy'
 import { compareClientVersions } from './clientVersions'
-import { DevinRpc, DevinRejected, DevinUncertain, DEVIN_CLI_VERSION, DEVIN_ACP_VERSION, devinEnvironment, findDevinExecutable, readDevinVersion, type DevinFrame } from './devinRpc'
+import { DevinRpc, DevinRefusal, DevinRejected, DevinUncertain, DEVIN_CLI_VERSION, DEVIN_ACP_VERSION, devinEnvironment, findDevinExecutable, readDevinVersion, type DevinFrame } from './devinRpc'
 import type { BrowserAgentTools } from './browserAgentServer'
 import { scopedThreadServers, type ScopedThreadTools, type ThreadMcpServer } from './threadToolServer'
+import { DEVIN_THINKING_OPTION, DevinThinkingLevels, readThinkingLevels, thinkingConfig, withLevels, type DevinLevels } from './devinThinking'
 
 const MAX_TRANSCRIPT_BYTES = 16 * 1024 * 1024
 const MAX_TOOL_BYTES = 8 * 1024 * 1024
@@ -50,8 +54,12 @@ const aliasSchema = z.object({
   answeredRequestIds: z.array(z.string()).default([]),
   /** Absent on a thread made before permission modes existed, which keeps the asking default. */
   providerMode: z.string().optional(),
+  /** The thinking level chosen for the thread; absent where none was, so it runs at Devin's default for its model. */
+  reasoningEffort: z.string().optional(),
 })
 type Alias = z.infer<typeof aliasSchema>
+/** Reads `devin-threads.json`. Exported for the cross-engine rollback test, which proves a Rust host's save of it reads here (ADR-0214). */
+export const parseDevinThreadStore = parseEntries(aliasSchema)
 type Origin = z.infer<typeof originSchema>
 const optionSchema = z.object({ value: z.string().min(1), name: z.string().min(1), description: z.string().max(2_000).optional() })
 const configSchema = z.object({
@@ -59,6 +67,15 @@ const configSchema = z.object({
   options: z.array(z.union([optionSchema, z.object({ group: z.string(), name: z.string(), options: z.array(optionSchema) })])).optional(),
 })
 const sessionSchema = z.object({ configOptions: z.array(configSchema) })
+const initializeSchema = z.object({
+  protocolVersion: z.literal(DEVIN_ACP_VERSION),
+  agentCapabilities: z.object({ loadSession: z.literal(true), mcpCapabilities: z.object({ http: z.boolean().optional() }).optional() }),
+  authMethods: z.array(z.object({ id: z.string() })),
+})
+const newSessionSchema = z.object({ sessionId: z.string().min(1) })
+const promptResponseSchema = z.object({ stopReason: z.string() })
+/** The ID Devin gives a user message, read for every chunk of one in a thread's history. */
+const clientMessageIdSchema = z.string().uuid()
 function sessionModeConfig(value: unknown) {
   const mode = sessionSchema.parse(value).configOptions.find(option => option.id === 'mode')
   if (!mode) throw new Error('Devin did not report its permission modes. Your threads are kept. Use a Devin CLI version Sotto has checked, then reconnect.')
@@ -132,6 +149,8 @@ interface Connection {
   replaying: boolean
   /** The Devin mode confirmed on this process. Any other mode it announces after that is its own change. */
   mode: string | undefined
+  /** The thinking level Devin last said this process's session is on; null where its model offers none, undefined before it said. */
+  thinking: string | null | undefined
   intentionalClose: boolean
   /** The number of the last profile and integrations check this process passed (see `checksStarted`). */
   passedCheck: number
@@ -139,6 +158,13 @@ interface Connection {
   httpToolServers: boolean
   /** The Sotto tools this process's session was opened with, by the names Devin's permission rules use. */
   sottoTools: ReadonlySet<string>
+  /**
+   * The skills this process listed, by name, with the session it listed them for; undefined until it lists its commands.
+   * Devin lists them before it answers `session/new`, so before Sotto knows the session's ID.
+   */
+  skills: { readonly sessionId: string; readonly names: ReadonlySet<string> } | undefined
+  /** Wakes the sends waiting for the session to list its commands. */
+  skillsListed: (() => void)[]
 }
 interface ActiveTurn {
   origin: Origin
@@ -159,6 +185,19 @@ interface ActiveTurn {
 const TURN_WORK = new Set(['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'plan'])
 /** Whether a session update of this kind, streamed while a prompt is out, shows Devin took the prompt. */
 export const isDevinTurnWork = (kind: unknown): boolean => typeof kind === 'string' && TURN_WORK.has(kind)
+/**
+ * The commands a Devin session lists (`available_commands_update`). Devin 3000.14 lists its own commands, such as
+ * `/bypass`, which changes the permission mode, and `/share` and `/handoff`, which send the session to Devin's cloud,
+ * beside the user's skills, and marks each skill with the category `Skills`.
+ */
+const commandsSchema = z.array(z.object({ name: z.string().min(1).max(256), _meta: z.record(z.string(), z.unknown()).optional() }))
+const DEVIN_SKILL_CATEGORY = 'Skills'
+/** The word a prompt starts with when it starts with a slash, which Devin reads as a command or a skill. */
+const LEADING_SLASH_WORD = /^\s*\/([a-z][\w:.-]*)(?:\s|$)/iu
+/** How long a send that starts with a slash word waits for a session that has not listed its commands yet. */
+const SKILLS_LISTED_MS = 5_000
+const SLASH_REFUSED = 'Devin runs a slash word at the start of a prompt only when it names one of Devin’s skills, and this one does not. Nothing was sent. Remove the slash, or start with a skill Devin lists.'
+const SKILLS_UNLISTED = 'Devin did not list its skills for this thread in time, so Sotto could not check the slash word this prompt starts with. Nothing was sent. Try again, or remove the slash.'
 /** How long a send waits on its thread's own stream before it also reads the replay for its dispatch identity. */
 const ACCEPTANCE_GRACE_MS = 1_500
 /** The read pace of a held thread with a prompt Devin has not yet shown it took, and the replay fallback's pace. */
@@ -177,6 +216,8 @@ const HISTORY_UNCHECKED = 'Devin history could not be checked. Your thread is ke
 const promptTaken = (turn: ActiveTurn): boolean => turn.streamed || turn.origin.confirmed
 /** The turn's prompt has its answer, or the turn was settled without one: wake the send waiting on it. */
 const endTurn = (turn: ActiveTurn): void => { turn.ended = true; turn.wake?.() }
+/** A tool Devin says has ended, by the status ACP gives a finished one. */
+const settledTool = (status: unknown): boolean => status === 'completed' || status === 'failed'
 export interface DevinAcpOptions {
   executable?: string
   /** Arguments before native flags, used by the scripted provider. */
@@ -189,10 +230,12 @@ export interface DevinAcpOptions {
   acceptanceGraceMs?: number
   reaperSweepMs?: number
   sessionIdleMs?: number
+  /** The thread media store's capture (ADR-0170), given only with the Owl feature `inline-media` on: a tool's pictures become handles on its step. */
+  captureMedia?: MediaCapture
 }
 
 /** Devin owns its account and tools. Sotto saves only session/dispatch identities in this adapter. */
-export class DevinAcpHost implements AgentHost {
+export class DevinAcpHost implements ProviderHost {
   private launchProfiles: ThreadLaunchProfiles | undefined
   useLaunchProfiles(profiles: ThreadLaunchProfiles): void { this.launchProfiles = profiles }
   profileRefusalHandler(id: string) {
@@ -238,6 +281,8 @@ export class DevinAcpHost implements AgentHost {
     return Promise.resolve()
   }
   private readonly aliasStore: AtomicJsonStore<Record<string, Alias>>
+  /** Each model's thinking levels as Devin last said them, kept for one Devin version. */
+  private readonly levels: DevinThinkingLevels
   private readonly projectStore: AtomicJsonStore<AgentHostSnapshot['projects']>
   private aliases: Record<string, Alias> = {}
   /** Whether `this.aliases` reflects the store: false until a connection has loaded it once (ADR-0140). */
@@ -251,6 +296,11 @@ export class DevinAcpHost implements AgentHost {
   private readonly reading = new Map<string, Promise<void>>()
   private readonly stopping = new Map<string, Promise<void>>()
   private readonly lastReadAt = new Map<string, number>()
+  /**
+   * The threads with a dispatch no replay has confirmed yet: the one thing a held thread is read for (#992). Kept as
+   * dispatches are added, confirmed and taken back, so the poll asks a set rather than walk every thread's dispatches.
+   */
+  private readonly unconfirmed = new Set<string>()
   private readonly active = new Map<string, ActiveTurn>()
   private readonly pending = new Map<string, { decision: DevinPending; connection: Connection; fingerprint: string }>()
   private readonly dispatching = new Set<string>()
@@ -276,7 +326,7 @@ export class DevinAcpHost implements AgentHost {
     connected: false, name: 'Devin', version: '', projects: [], models: [], threads: [],
     capabilities: { projects: true, threads: true, submit: true, observe: true, questions: true,
       permissions: true, interrupt: true, messageOrigin: true, reconcile: true,
-      configureThread: true, configureThreadModel: false, skills: false, steer: false, compact: false },
+      configureThread: true, configureThreadModel: false, configureThreadEffort: true, skills: false, steer: false, compact: false },
   }
   private executable = ''
   private generation = 0
@@ -291,16 +341,31 @@ export class DevinAcpHost implements AgentHost {
    */
   private checksStarted = 0
   constructor(private readonly userDataDirectory: string, private readonly options: DevinAcpOptions = {}) {
-    this.aliasStore = new AtomicJsonStore(join(userDataDirectory, 'devin-threads.json'), z.record(z.string(), aliasSchema).parse, () => ({}))
+    this.aliasStore = new AtomicJsonStore(join(userDataDirectory, 'devin-threads.json'), parseDevinThreadStore, () => ({}))
     this.projectStore = new AtomicJsonStore(join(userDataDirectory, 'devin-projects.json'), z.array(agentProjectSchema).parse, () => [])
+    this.levels = new DevinThinkingLevels(join(userDataDirectory, 'devin'))
     this.reaper = new SessionReaper({
       ...(options.reaperSweepMs === undefined ? {} : { sweepEveryMs: options.reaperSweepMs }),
       ...(options.sessionIdleMs === undefined ? {} : { idleAfterMs: options.sessionIdleMs }),
       isWatched: id => this.observed.has(id),
-      isBusy: id => this.dispatching.has(id) || this.active.has(id) || this.loading.has(id) || this.reading.has(id) || this.thread(id).requests.length > 0,
+      // Both read the thread as it is held: `thread(id)` makes a missing one and marks it changed, and neither a sweep
+      // nor saying why a session is held changes anything. A thread not held has no request.
+      isBusy: id => this.working(id) || this.asking(id),
+      whyBusy: id => busyHolds({ busy: this.working(id), request: this.asking(id) }),
       stop: id => this.stopSession(id),
     })
   }
+  /** Whether a request on this connection is still waiting about this tool, which needs the tool's details to answer it. */
+  private requestWaitsOn(connection: Connection, toolCallId: string): boolean {
+    for (const saved of this.pending.values()) if (saved.connection === connection && saved.decision.toolCallId === toolCallId) return true
+    return false
+  }
+  /** An unanswered request on the thread as it is held. */
+  private asking(id: string): boolean { return (this.threads.get(id)?.requests.length ?? 0) > 0 }
+  /** A dispatch, a prompt, a load or a read: everything that holds a session open but an unanswered request. */
+  private working(id: string): boolean { return this.dispatching.has(id) || this.active.has(id) || this.loading.has(id) || this.reading.has(id) }
+  /** The sessions the reaper tracks, why each is held, and each one's process (#2398). */
+  heldSessions(): HeldSession[] { return this.reaper.held(id => this.connections.get(id)?.rpc.pid) }
   private persist(): Promise<void> {
     this.writing = this.aliasStore.write(structuredClone(this.aliases))
     return this.writing
@@ -332,7 +397,7 @@ export class DevinAcpHost implements AgentHost {
     this.reading.delete(id)
     this.log.forget(id)
     this.threads.delete(id)
-    delete this.aliases[id]
+    delete this.aliases[id]; this.unconfirmed.delete(id)
     await this.persist()
     if (this.state.connected) this.emit()
   }
@@ -343,6 +408,7 @@ export class DevinAcpHost implements AgentHost {
     if (!thread) {
       thread = { id, projectId: alias.projectId, title: alias.title, workingDirectory: alias.cwd,
         modelId: alias.modelId, providerMode: modeOf(alias.providerMode).id, runtimeMode: RUNTIME_OF_ALLOWANCE[modeOf(alias.providerMode).allows],
+        ...(alias.reasoningEffort ? { reasoningEffort: alias.reasoningEffort } : {}),
         // This adapter gives Devin Sotto's servers; a host that predates it says nothing, which reads as none.
         sottoToolsGiven: true,
         status: alias.devinSessionId && alias.settingsConfirmed ? 'idle' : 'error', messages: [], requests: [] }
@@ -427,12 +493,12 @@ export class DevinAcpHost implements AgentHost {
     const check = ++this.checksStarted
     const profile = await prepareDevinPolicy(this.userDataDirectory, allows, cwd, this.options.nativeConfigDirectory)
     // Before the process exists: an integration it would load is refused before it can start.
-    await assertDevinNoIntegrations(this.executable, [...(this.options.args ?? []), '--config', profile.path], devinEnvironment(this.options.environment), cwd)
+    await assertDevinIntegrationsAllowed(this.executable, [...(this.options.args ?? []), '--config', profile.path], devinEnvironment(this.options.environment), cwd)
     if (generation !== this.generation) throw new DevinUncertain('Devin connection changed.')
     const connection: Connection = {
       rpc: undefined as unknown as DevinRpc, nonce: randomUUID(), profile, fresh: false, tools: new Map(), toolBytes: 0,
-      transcript: { messages: [], bytes: 0 }, replaying: observer, mode: undefined, intentionalClose: false, passedCheck: 0,
-      httpToolServers: false, sottoTools: new Set(),
+      transcript: { messages: [], bytes: 0 }, replaying: observer, mode: undefined, thinking: undefined, intentionalClose: false, passedCheck: 0,
+      httpToolServers: false, sottoTools: new Set(), skills: undefined, skillsListed: [],
     }
     const rpc: DevinRpc = new DevinRpc(this.executable, [...(this.options.args ?? []), '--config', profile.path, 'acp'], cwd,
       devinEnvironment(this.options.environment), this.options.requestTimeoutMs ?? 15_000,
@@ -452,11 +518,7 @@ export class DevinAcpHost implements AgentHost {
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, elicitation: { form: {} } },
         clientInfo: { name: 'sotto', version: appVersion },
       }, value => {
-        const result = z.object({
-          protocolVersion: z.literal(DEVIN_ACP_VERSION),
-          agentCapabilities: z.object({ loadSession: z.literal(true), mcpCapabilities: z.object({ http: z.boolean().optional() }).optional() }),
-          authMethods: z.array(z.object({ id: z.string() })),
-        }).parse(value)
+        const result = initializeSchema.parse(value)
         if (!result.authMethods.some(method => method.id === 'devin-browser')) throw new Error('Native Devin sign-in is required.')
         connection.httpToolServers = result.agentCapabilities.mcpCapabilities?.http === true
       })
@@ -477,7 +539,7 @@ export class DevinAcpHost implements AgentHost {
       // The process is already running, so the integration lists and its own reading of the profile are
       // independent and run side by side. Both must pass; the lists are judged first so a refusal reads the same.
       await settleInOrder(
-        assertDevinNoIntegrations(this.executable, [...(this.options.args ?? []), '--config', profile.path], devinEnvironment(this.options.environment), cwd),
+        assertDevinIntegrationsAllowed(this.executable, [...(this.options.args ?? []), '--config', profile.path], devinEnvironment(this.options.environment), cwd),
         connection.rpc.request('_cognition.ai/config/read', {}, value => { current(); verifyDevinPolicy(value, profile) }),
       )
       current()
@@ -542,7 +604,7 @@ export class DevinAcpHost implements AgentHost {
     if (!isAbsolute(this.executable)) throw new ProviderUnavailable('not-installed', 'Install Devin CLI and run devin auth login, then connect again. Your threads and drafts are kept.')
     const version = await readDevinVersion(this.executable, this.options.args ?? [], devinEnvironment(this.options.environment))
     if (compareClientVersions(version, DEVIN_CLI_VERSION) < 0) throw new ProviderUnavailable('too-old', 'This Devin version is older than the one Sotto checked. Your threads are kept. Use Devin CLI ' + DEVIN_CLI_VERSION + ' or newer before connecting.', version, DEVIN_CLI_VERSION)
-    const [aliases, projects] = await Promise.all([this.aliasStore.read(), this.projectStore.read()])
+    const [aliases, projects] = await Promise.all([this.aliasStore.read(), this.projectStore.read(), this.levels.load(version)])
     if (generation !== this.generation) throw new DevinUncertain('Devin connection changed.')
     const catalog = await this.start(this.catalogDirectory, 'nothing')
     try {
@@ -550,13 +612,14 @@ export class DevinAcpHost implements AgentHost {
       let disposableSession: string | undefined
       await catalog.rpc.request('session/new', { cwd: this.catalogDirectory, mcpServers: [] }, value => {
         if (generation !== this.generation) throw new DevinUncertain('Devin connection changed.')
-        disposableSession = z.object({ sessionId: z.string().min(1) }).parse(value).sessionId
+        disposableSession = newSessionSchema.parse(value).sessionId
         const model = modelConfig(value)
         const providerModes = offeredModes(sessionModeConfig(value).reported)
-        this.state.models = model.models.map(option => ({
-          id: option.value, name: option.name, provider: 'Devin', ready: true, providerModes,
-          supportsImages: false, reasoningEfforts: [],
-        }))
+        // The catalog session is on Devin's default model, so its levels come with it; the rest are read after connecting.
+        this.levels.set(model.current, thinkingConfig(value)?.levels ?? { levels: [] })
+        this.state.models = model.models.map(option => withLevels({
+          id: option.value, name: option.name, provider: 'Devin', ready: true, providerModes, supportsImages: false,
+        }, this.levels.get(option.value)))
       })
       await this.revalidate(catalog, this.catalogDirectory, generation)
       // This empty session belongs only to discovery; no inference runs at connect.
@@ -570,6 +633,8 @@ export class DevinAcpHost implements AgentHost {
     // rather than publishing empty ones over a history Sotto already had.
     for (const forgottenId of this.forgottenAliasIds) delete aliases[forgottenId]
     this.aliases = aliases; this.aliasesLoaded = true; this.state.projects = projects
+    this.unconfirmed.clear()
+    for (const [id, alias] of Object.entries(aliases)) this.countUnconfirmed(id, alias)
     this.threads.clear(); this.threadChanges.markAll(); this.log.forgetAll()
     for (const id of Object.keys(this.aliases)) {
       this.thread(id); this.log.seed(id, this.history?.messageIdentities(id) ?? [])
@@ -591,7 +656,102 @@ export class DevinAcpHost implements AgentHost {
     this.pollTimer = setInterval(() => { void this.poll().catch(() => {
       this.state.error = HISTORY_UNCHECKED; this.emit()
     }) }, this.options.pollIntervalMs ?? AWAITING_READ_MS)
-    this.pollTimer.unref(); this.emit(); return this.current()
+    this.pollTimer.unref(); this.emit()
+    void this.readLevels(generation)
+    return this.current()
+  }
+  /**
+   * Reads the levels of every model Sotto has none saved for, in catalog processes of its own, after connecting: Devin
+   * says a model's levels only once a session is on it. The threads' own models go first, then Devin's order. Each model
+   * read joins the catalog as it comes, and what was read is saved for this Devin version.
+   */
+  private async readLevels(generation: number): Promise<void> {
+    const current = (): boolean => generation === this.generation
+    const inUse = new Set(Object.values(this.aliases).map(alias => alias.modelId))
+    const unread = this.state.models.map(model => model.id).filter(id => !this.levels.get(id))
+    const models = [...unread.filter(id => inUse.has(id)), ...unread.filter(id => !inUse.has(id))]
+    if (!models.length) return
+    let shown = Date.now()
+    await readThinkingLevels({
+      models, current,
+      open: async () => {
+        const lane = await this.start(this.catalogDirectory, 'nothing')
+        const close = async (): Promise<void> => { lane.intentionalClose = true; lane.rpc.close(); await lane.rpc.closed }
+        let sessionId = ''
+        try { await lane.rpc.request('session/new', { cwd: this.catalogDirectory, mcpServers: [] }, value => { sessionId = newSessionSchema.parse(value).sessionId }) }
+        catch (error) { await close(); throw error }
+        // The session belongs only to the reading, and no prompt runs in it.
+        return { sessionId, request: (method, params, apply) => lane.rpc.request(method, params, apply),
+          close: async () => { await lane.rpc.request('session/delete', { sessionId }).catch(() => undefined); await close() } }
+      },
+      found: (modelId, levels) => {
+        if (!this.learnLevels(modelId, levels)) return
+        // Joined to the catalog as read, and shown about once a second rather than once a model.
+        if (Date.now() - shown >= 1_000) { shown = Date.now(); this.emit() }
+      },
+    })
+    if (!current()) return
+    this.emit()
+    await this.levels.save().catch(() => undefined)
+  }
+  /** What Devin said of a model's levels joins the catalog; true when that changed it. */
+  private learnLevels(modelId: string, levels: DevinLevels): boolean {
+    if (!this.levels.set(modelId, levels)) return false
+    const index = this.state.models.findIndex(model => model.id === modelId)
+    if (index < 0) return false
+    this.state.models = this.state.models.with(index, withLevels(this.state.models[index]!, levels))
+    return true
+  }
+  /** A session just switched to the thread's model says that model's levels too, which keeps the saved ones true. */
+  private noteModelLevels(connection: Connection, modelId: string, value: unknown): void {
+    const thinking = thinkingConfig(value)
+    connection.thinking = thinking?.current ?? null
+    if (this.learnLevels(modelId, thinking?.levels ?? { levels: [] })) { this.emit(); void this.levels.save().catch(() => undefined) }
+  }
+  /**
+   * Puts a loaded session back on the thread's own model, as its mode is put back. Devin saves a session's model and mode
+   * only when its process ends cleanly, so a session whose process was stopped mid-turn loads on Devin's default model
+   * (#2747). The model the thread records is the one the user chose, so setting it back substitutes nothing. Devin must
+   * echo it; a model Devin no longer offers is refused, and Sotto never chooses another.
+   */
+  private async restoreModel(connection: Connection, alias: Alias, current: () => void): Promise<void> {
+    // Which words depend on whether the models Devin listed at connect still include the thread's.
+    const refusal = this.state.models.some(model => model.id === alias.modelId)
+      ? 'Devin did not put this thread back on its model. Your thread and draft are kept. Reconnect Devin and try again; Sotto will not substitute another model.'
+      : 'Devin no longer offers this thread’s model. Your thread and draft are kept. Start a new thread to choose another model; Sotto will not substitute one.'
+    let answer: unknown
+    try {
+      await connection.rpc.request('session/set_config_option', { sessionId: alias.devinSessionId, configId: 'model', value: alias.modelId }, value => { current(); answer = value })
+    } catch (error) {
+      if (error instanceof DevinRejected) throw new Error(refusal, { cause: error })
+      throw error
+    }
+    // Judged once the answer is in: a refusal thrown while reading it would stop the process along with it.
+    let echoed: string | undefined
+    try { echoed = modelConfig(answer).current } catch { throw new Error(refusal) }
+    if (echoed !== alias.modelId) throw new Error(refusal)
+    this.noteModelLevels(connection, alias.modelId, answer)
+  }
+  /** Puts the session on the thread's thinking level, where one was chosen, and refuses the thread unless Devin echoes it back. */
+  private async applyThinking(id: string, connection: Connection, alias: Alias, current: () => void): Promise<void> {
+    const level = alias.reasoningEffort
+    if (!level || connection.thinking === level) return
+    // A model Devin no longer gives levels runs at its own setting, so the saved level is let go rather than refused.
+    if (connection.thinking === null) {
+      delete alias.reasoningEffort; await this.persist()
+      delete this.thread(id).reasoningEffort; this.emit()
+      return
+    }
+    let echoed: string | null = null
+    await connection.rpc.request('session/set_config_option', {
+      sessionId: alias.devinSessionId, configId: DEVIN_THINKING_OPTION, value: level,
+    }, value => {
+      current()
+      echoed = thinkingConfig(value)?.current ?? null
+    })
+    // Judged once the answer is in: a refusal thrown while reading it would stop the process along with it.
+    connection.thinking = echoed
+    if (echoed !== level) throw new DevinRefusal('Devin did not confirm the selected effort. Your thread is kept on its earlier level.')
   }
   /** Sets the session's conversation mode and refuses the thread unless Devin echoes it back. */
   private async applyMode(connection: Connection, alias: Alias, mode: DevinMode, current: () => void): Promise<void> {
@@ -655,12 +815,13 @@ export class DevinAcpHost implements AgentHost {
       const mcpServers = await this.toolServers(id, connection, generation)
       await connection.rpc.request('session/new', { cwd: alias.cwd, mcpServers }, async value => {
         if (generation !== this.generation || this.connections.get(id) !== connection) throw new DevinUncertain('Devin connection changed.')
-        alias.devinSessionId = z.object({ sessionId: z.string().min(1) }).parse(value).sessionId
+        alias.devinSessionId = newSessionSchema.parse(value).sessionId
         alias.emptyReleased = false; connection.fresh = true; await this.persist()
       })
       await connection.rpc.request('session/set_config_option', { sessionId: alias.devinSessionId, configId: 'model', value: alias.modelId }, value => {
         if (generation !== this.generation || this.connections.get(id) !== connection) throw new DevinUncertain('Devin connection changed.')
         if (modelConfig(value).current !== alias.modelId) throw new Error('Devin did not confirm the model for this thread. Your thread and draft are kept. Reconnect Devin, or start a new thread.')
+        this.noteModelLevels(connection, alias.modelId, value)
       })
     }
     try {
@@ -672,13 +833,20 @@ export class DevinAcpHost implements AgentHost {
           await connection.rpc.request('session/load', { sessionId: alias.devinSessionId, cwd: alias.cwd, mcpServers }, value => {
             if (generation !== this.generation || this.connections.get(id) !== connection) throw new DevinUncertain('Devin connection changed.')
             loadedModel = modelConfig(value).current
+            connection.thinking = thinkingConfig(value)?.current ?? null
           })
         } catch (error) {
           if (!(error instanceof DevinRejected && error.code === -32016 && neverSent())) throw error
           await renew(); loadedModel = alias.modelId
         }
-        if (loadedModel !== alias.modelId) throw new Error('Devin changed the saved model. Your thread and draft are kept. Restore the original model in Devin and reconnect, or start a new thread. Sotto will not substitute it.')
+        if (loadedModel !== alias.modelId) await this.restoreModel(connection, alias, () => {
+          if (generation !== this.generation || this.connections.get(id) !== connection) throw new DevinUncertain('Devin connection changed.')
+        })
       }
+      // The thread's level is set back on the session, which may have been made again or left on another.
+      await this.applyThinking(id, connection, alias, () => {
+        if (generation !== this.generation || this.connections.get(id) !== connection) throw new DevinUncertain('Devin connection changed.')
+      })
       // A session opens on Devin's own default mode, whether it was loaded or made again, so the mode this
       // thread records is set back on it before anything runs under it.
       await this.applyMode(connection, alias, mode, () => {
@@ -719,6 +887,10 @@ export class DevinAcpHost implements AgentHost {
     })
   }
   async snapshot(): Promise<AgentHostSnapshot> { if (this.state.connected) await this.poll(); return this.current() }
+  /** Whether `id` has a dispatch no replay has confirmed: asked when one is confirmed or taken back, never on a poll tick. */
+  private countUnconfirmed(id: string, alias: { readonly origins: readonly { readonly confirmed?: boolean }[] }): void {
+    if (alias.origins.some(origin => !origin.confirmed)) this.unconfirmed.add(id); else this.unconfirmed.delete(id)
+  }
   private poll(): Promise<void> {
     if (this.polling) return this.polling
     const now = Date.now()
@@ -727,8 +899,12 @@ export class DevinAcpHost implements AgentHost {
       if (this.loading.has(id)) return false
       const active = this.active.get(id)
       const busy = active !== undefined || this.thread(id).requests.length > 0
-      // Every thread polled here is held by its own process, whose stream carries its turn once Devin has shown it
-      // took the prompt. Until then only a replay can confirm it, so that is the one wait read at the busy pace.
+      // Every thread polled here is held by its own process. While it holds the session Devin refuses it to every other
+      // client (-32015), so nothing changes the thread unseen and its stream carries every turn once Devin has shown it
+      // took the prompt. A replay then adds only the confirmation of a dispatch nothing has confirmed yet, so only a thread
+      // with one is read (#992); each read started a `devin acp` of its own and replayed the whole conversation, every
+      // 15 s for every idle thread on screen.
+      if (!this.unconfirmed.has(id)) return false
       const interval = devinReadInterval(active !== undefined && !promptTaken(active), this.options.pollIntervalMs)
       return (this.observed.has(id) || busy) && now - (this.lastReadAt.get(id) ?? 0) >= interval
     })
@@ -768,9 +944,10 @@ export class DevinAcpHost implements AgentHost {
     const observer = await this.start(alias.cwd, modeOf(alias.providerMode).allows, id, true)
     try {
       try {
-        await observer.rpc.request('session/load', { sessionId: alias.devinSessionId, cwd: alias.cwd, mcpServers: [] }, value => {
-          if (modelConfig(value).current !== alias.modelId) throw new Error('Devin changed this thread’s model.')
-        })
+        // A read never prompts, so the model the session reports is not its concern: a session whose process was stopped
+        // mid-turn loads on Devin's default model, and its replay still confirms what was sent. The owner's open sets the
+        // thread's model back before anything runs on it (#2747).
+        await observer.rpc.request('session/load', { sessionId: alias.devinSessionId, cwd: alias.cwd, mcpServers: [] })
       } catch (error) {
         // The native process replays history before reporting that the session is locked.
         // Only our still-live owner can explain that lock for a send or guarded follow-up.
@@ -792,7 +969,7 @@ export class DevinAcpHost implements AgentHost {
     const alias = this.aliases[id]!
     if (update.sessionUpdate === 'user_message_chunk') {
       const meta = record(update._meta)
-      const nativeId = z.string().uuid().parse(meta?.['cognition.ai/clientMessageId'])
+      const nativeId = clientMessageIdSchema.parse(meta?.['cognition.ai/clientMessageId'])
       const origin = alias.origins.find(item => item.nativeMessageId === nativeId)
       const messageId = origin?.messageId ?? 'devin-user-' + nativeId
       let message = transcript.messages.find(message => message.id === messageId)
@@ -830,7 +1007,7 @@ export class DevinAcpHost implements AgentHost {
       if (message.role === 'assistant' && previous?.text.startsWith(message.text)) continue
       this.log.add(id, message)
     }
-    if (changed) await this.persist()
+    if (changed) { this.countUnconfirmed(id, alias); await this.persist() }
     this.publishActive(id); this.emit()
   }
   /** The thread's own stream showed Devin working on this turn's prompt: mark it taken, show it, and wake the send. */
@@ -850,8 +1027,19 @@ export class DevinAcpHost implements AgentHost {
     if (!alias || connection.intentionalClose) return
     const params = record(frame.params)
     if (frame.method === 'session/update') {
+      const update = record(params?.update)
+      if (update?.sessionUpdate === 'available_commands_update' && typeof params?.sessionId === 'string') {
+        // A list that does not read is no skills, so a slash word is refused rather than guessed at.
+        const commands = commandsSchema.safeParse(update.availableCommands)
+        const listed = commands.success ? commands.data : []
+        const isSkill = (command: (typeof listed)[number]): boolean => command._meta?.['cognition.ai/category'] === DEVIN_SKILL_CATEGORY
+        // A skill named as one of Devin's own commands, such as `share`, may run the command instead, so it is not one.
+        const own = new Set(listed.flatMap(command => isSkill(command) ? [] : [command.name]))
+        connection.skills = { sessionId: params.sessionId, names: new Set(listed.flatMap(command => isSkill(command) && !own.has(command.name) ? [command.name] : [])) }
+        for (const wake of connection.skillsListed.splice(0)) wake()
+        return
+      }
       if (!params || params.sessionId !== alias.devinSessionId) return
-      const update = record(params.update)
       if (!update) throw new Error('Invalid Devin update.')
       if (!connection.replaying && alias.settingsConfirmed && update.sessionUpdate === 'config_option_update' && modelConfig(update).current !== alias.modelId) throw new Error('Devin changed the selected model.')
       // Devin announces every mode it is set to, the thread's own included. Until it confirms the mode Sotto set
@@ -860,12 +1048,20 @@ export class DevinAcpHost implements AgentHost {
       if (update.sessionUpdate === 'current_mode_update' && connection.mode !== undefined && update.currentModeId !== connection.mode) throw new Error('Devin changed the session mode.')
       if (connection.replaying) { this.consume(id, connection.transcript, update); return }
       if (typeof update.toolCallId === 'string') {
-        if (connection.tools.size >= 1000 && !connection.tools.has(update.toolCallId)) throw new Error('Too many pending Devin tools.')
         const old = connection.tools.get(update.toolCallId)
-        const tool = { ...old, ...update }
-        connection.toolBytes += Buffer.byteLength(JSON.stringify(tool)) - (old ? Buffer.byteLength(JSON.stringify(old)) : 0)
-        if (connection.toolBytes > MAX_TOOL_BYTES) throw new Error('Devin tool details exceed the supported limit.')
-        connection.tools.set(update.toolCallId, tool)
+        const oldBytes = old ? Buffer.byteLength(JSON.stringify(old)) : 0
+        // A tool's details are kept for the request that may ask about it. Once Devin says the tool ended they are needed
+        // only by a request still waiting on it, so the bounds count the tools still running, not every tool of a long
+        // turn: a turn of edits to a large file sends that file twice on every result, and once passed 8 MiB (#2747).
+        if (settledTool(update.status) && !this.requestWaitsOn(connection, update.toolCallId)) {
+          connection.tools.delete(update.toolCallId); connection.toolBytes -= oldBytes
+        } else {
+          if (connection.tools.size >= 1000 && !old) throw new Error('Too many pending Devin tools.')
+          const tool = { ...old, ...update }
+          connection.toolBytes += Buffer.byteLength(JSON.stringify(tool)) - oldBytes
+          if (connection.toolBytes > MAX_TOOL_BYTES) throw new Error('Devin tool details exceed the supported limit.')
+          connection.tools.set(update.toolCallId, tool)
+        }
       }
       const active = this.active.get(id)
       if (active && !active.streamed && isDevinTurnWork(update.sessionUpdate) && this.connections.get(id) === connection) this.markTaken(id, active)
@@ -883,7 +1079,7 @@ export class DevinAcpHost implements AgentHost {
         const thread = this.thread(id)
         thread.activities = mergeAgentActivities(thread.activities ?? [], devinActivities(update, {
           turnId: active.origin.messageId, afterMessageId: active.origin.messageId, cwd: alias.cwd,
-        }, thread.activities, true))
+        }, thread.activities, true, this.options.captureMedia))
       }
       this.emit(true); return
     }
@@ -893,10 +1089,24 @@ export class DevinAcpHost implements AgentHost {
       // Ordinary requests stay on the synchronous path; lifecycle checks still refuse promotion.
       if (generation !== this.generation || connection.intentionalClose
         || !observer && this.connections.get(id) !== connection) return
-      if (observer || !params || params.sessionId !== alias.devinSessionId) { this.unsupported(connection.rpc, frame); return }
+      const elicitation = isDevinElicitationMethod(frame.method)
+      if (observer || !params || (params.sessionId !== undefined ? params.sessionId !== alias.devinSessionId : !elicitation)) { this.unsupported(connection.rpc, frame); return }
       try {
         const toolId = record(params.toolCall)?.toolCallId
-        const decision = devinPending(frame.id, frame.method, params, id, typeof toolId === 'string' ? connection.tools.get(toolId) : undefined, connection.sottoTools)
+        let decision: DevinPending | undefined
+        try {
+          decision = devinPending(frame.id, frame.method, params, id, typeof toolId === 'string' ? connection.tools.get(toolId) : undefined, connection.sottoTools)
+        } catch (error) {
+          if (elicitation) {
+            connection.rpc.write({ jsonrpc: '2.0', id: frame.id, error: { code: -32602, message: 'Unsupported elicitation request' } })
+            const notice = unreadableRequest('Devin'), thread = this.thread(id)
+            if (this.state.error !== notice || thread.requestNotice !== notice) {
+              thread.requestNotice = notice; this.state.error = notice; this.changed(id); this.emit()
+            }
+            return
+          }
+          throw error
+        }
         if (!decision) { this.unsupported(connection.rpc, frame); return }
         decision.request.id = 'devin-request-' + digest(JSON.stringify([id, connection.nonce, frame.id]))
         const fingerprint = digest(JSON.stringify([frame.method, params, typeof toolId === 'string' ? connection.tools.get(toolId)?.rawInput : null]))
@@ -916,10 +1126,39 @@ export class DevinAcpHost implements AgentHost {
         this.reaper.touch(id); this.emit()
       } catch {
         connection.rpc.write({ jsonrpc: '2.0', id: frame.id, error: { code: -32602, message: 'Unsupported request' } })
+        this.clearRequests(id)
         this.state.error = 'Devin requested an action Sotto cannot safely present. Stop the turn and review it in Devin.'
         connection.rpc.close(); this.emit()
       }
     }
+  }
+  /**
+   * A started thread's thinking level, changed while it rests (main holds a change made while it works, ADR-0192). An open
+   * session is put on it now and Devin must echo it; a closed one is put on it when it next opens.
+   */
+  private async changeEffort(id: string, alias: Alias, effort: string, generation: number): Promise<void> {
+    validateThreadOptions(this.state, { reasoningEffort: effort }, alias.modelId)
+    if (alias.reasoningEffort === effort) return
+    // The history read a finished turn starts is not work the change must wait behind: it waits for the read, as an open does.
+    await this.reading.get(id)?.catch(() => undefined)
+    if (generation !== this.generation) throw new DevinUncertain('Devin connection changed.')
+    if (this.dispatching.has(id) || this.active.has(id) || this.loading.has(id) || this.asking(id)) {
+      throw new Error('Devin is working on this thread. Your effort is unchanged. Change it once the thread is idle.')
+    }
+    const connection = this.connections.get(id)
+    const previous = alias.reasoningEffort
+    const restore = (): void => { if (previous === undefined) delete alias.reasoningEffort; else alias.reasoningEffort = previous }
+    // Saved before Devin is told, so a level Devin runs at is never one Sotto failed to record.
+    alias.reasoningEffort = effort
+    try { await this.persist() } catch (error) { restore(); throw error }
+    if (connection) {
+      try {
+        await this.applyThinking(id, connection, alias, () => {
+          if (generation !== this.generation || this.connections.get(id) !== connection) throw new DevinUncertain('Devin connection changed.')
+        })
+      } catch (error) { restore(); await this.persist().catch(() => undefined); throw error }
+    }
+    this.thread(id).reasoningEffort = effort; this.emit()
   }
   async execute(command: AgentHostCommand): Promise<AgentHostResult> {
     return this.executeGuarded(command)
@@ -955,7 +1194,8 @@ export class DevinAcpHost implements AgentHost {
         const mode = modeOf(command.providerMode)
         const alias: Alias = { projectId: project.id, cwd: await existingWorkingDirectory(command.workingDirectory ?? project.path),
           title: command.title, modelId: command.modelId, providerMode: mode.id, createdAt: new Date().toISOString(),
-          settingsConfirmed: false, ephemeral: true, emptyReleased: false, origins: [], answeredRequestIds: [] }
+          settingsConfirmed: false, ephemeral: true, emptyReleased: false, origins: [], answeredRequestIds: [],
+          ...(command.reasoningEffort ? { reasoningEffort: command.reasoningEffort } : {}) }
         if (generation !== this.generation) throw new DevinUncertain('Devin connection changed.')
         this.aliases[command.threadId] = alias; await this.persist()
         if (generation !== this.generation) throw new DevinUncertain('Devin connection changed.')
@@ -966,7 +1206,7 @@ export class DevinAcpHost implements AgentHost {
         const mcpServers = await this.toolServers(command.threadId, connection, generation)
         await connection.rpc.request('session/new', { cwd: alias.cwd, mcpServers }, async value => {
           if (generation !== this.generation || this.connections.get(command.threadId) !== connection) throw new DevinUncertain('Devin connection changed.')
-          alias.devinSessionId = z.object({ sessionId: z.string().min(1) }).parse(value).sessionId
+          alias.devinSessionId = newSessionSchema.parse(value).sessionId
           connection.fresh = true
           await this.persist()
         })
@@ -975,6 +1215,10 @@ export class DevinAcpHost implements AgentHost {
         }, async value => {
           if (generation !== this.generation || this.connections.get(command.threadId) !== connection) throw new DevinUncertain('Devin connection changed.')
           if (modelConfig(value).current !== alias.modelId) throw new Error('Devin did not confirm the selected model.')
+          this.noteModelLevels(connection, alias.modelId, value)
+        })
+        await this.applyThinking(command.threadId, connection, alias, () => {
+          if (generation !== this.generation || this.connections.get(command.threadId) !== connection) throw new DevinUncertain('Devin connection changed.')
         })
         // Devin opens a session in its own default mode, which is not the one the user chose.
         await this.applyMode(connection, alias, mode, () => {
@@ -988,11 +1232,13 @@ export class DevinAcpHost implements AgentHost {
         this.log.pin(command.threadId); this.reaper.touch(command.threadId); this.lastReadAt.set(command.threadId, Date.now())
         this.thread(command.threadId).status = 'idle'
       } else if (command.type === 'configure-thread') {
-        if (command.modelId !== undefined || command.reasoningEffort !== undefined || command.runtimeMode !== undefined) {
-          throw new Error('Devin can only change this thread\u2019s permissions. Start a new thread to choose a model.')
-        }
         const alias = this.aliases[command.threadId]
+        if ((command.modelId !== undefined && command.modelId !== alias?.modelId) || command.runtimeMode !== undefined) {
+          throw new Error('Devin can only change this thread\u2019s effort and permissions. Start a new thread to choose a model.')
+        }
         if (!alias?.devinSessionId) throw new Error('Devin did not confirm this session. Your thread is kept.')
+        if (command.reasoningEffort !== undefined) await this.changeEffort(command.threadId, alias, command.reasoningEffort, generation)
+        if (command.reasoningEffort !== undefined && command.providerMode === undefined) return { accepted: true, snapshot: this.current(command.historyFromEvents) }
         const mode = DEVIN_MODES.find(candidate => candidate.id === command.providerMode)
         if (!mode) throw new Error('Devin does not offer that permission setting.')
         // Already the recorded mode: the snapshot says so, and nothing is stopped or read.
@@ -1047,8 +1293,10 @@ export class DevinAcpHost implements AgentHost {
           }
           if (this.pending.get(command.requestId) !== saved || this.connections.get(id) !== connection) return { accepted: false, uncertain: true }
           checkScope()
-          try { await connection.rpc.reply(decision.wireId, answer); this.removeRequest(command.requestId) }
+          try { await connection.rpc.reply(decision.wireId, answer); this.removeRequest(command.requestId, false) }
           catch { decision.request.delivery = 'uncertain'; this.changed(id); this.emit(); return { accepted: false, uncertain: true } }
+          const activeTurn = this.active.get(id)
+          if (markThreadRunningAfterAnswer(this.threads.get(id), activeTurn && !activeTurn.ended ? activeTurn.origin.messageId : undefined)) this.changed(id)
         } else if (command.type === 'interrupt') {
           for (const [requestId, saved] of this.pending) if (!watcherGuard && saved.decision.threadId === id && !saved.decision.answering) {
             await connection.rpc.reply(saved.decision.wireId, devinDecline(saved.decision)); this.removeRequest(requestId)
@@ -1077,13 +1325,35 @@ export class DevinAcpHost implements AgentHost {
     }
     validatePromptAttachments(this.state, alias.modelId, command.attachments, { workingDirectory: alias.cwd })
     if (command.skills?.length) throw new Error('Devin skill selection is not supported.')
-    if (/^\s*\/[a-z][\w-]*(?:\s|$)/iu.test(command.text)) throw new Error('Devin slash commands are not supported here. Send a text prompt instead.')
     verifyFileMentions(command.text, command.files)
+    // A retry of a send Sotto already dispatched is reconciled from the history, never checked again as a new prompt:
+    // a check that failed now would say nothing was sent of a turn Devin may have taken (#2781).
     const previous = alias.origins.find(origin => origin.commandId === command.commandId || origin.messageId === command.messageId)
     if (previous) {
       if (previous.digest !== digest(command.text) || previous.messageId !== command.messageId || previous.commandId !== command.commandId) throw new Error('This Devin dispatch identity is already in use.')
       await this.readHistory(id)
       return previous.confirmed ? { accepted: true } : { accepted: false, uncertain: true }
+    }
+    // A slash word Devin reads ahead of the prompt runs only when it names a skill the session listed. Devin's own
+    // commands change its settings or send the session elsewhere outside Sotto's permissions, so they are refused.
+    const slashWord = LEADING_SLASH_WORD.exec(command.text)?.[1]
+    const listed = (): ReadonlySet<string> | undefined => { const skills = connection.skills; return skills && skills.sessionId === alias.devinSessionId ? skills.names : undefined }
+    if (slashWord !== undefined) {
+      // A list for another session wakes the wait too, so it waits on until this session's list or the deadline.
+      const deadline = Date.now() + SKILLS_LISTED_MS
+      while (!listed() && Date.now() < deadline) await new Promise<void>(resolve => {
+        const timer = setTimeout(done, deadline - Date.now())
+        function done(): void { clearTimeout(timer); connection.skillsListed = connection.skillsListed.filter(wake => wake !== done); resolve() }
+        connection.skillsListed.push(done)
+      })
+      checkConnection()
+      const skills = listed()
+      if (!skills) throw new Error(SKILLS_UNLISTED)
+      if (!skills.has(slashWord)) throw new Error(SLASH_REFUSED)
+      // A skill can grant tools while it runs, so it runs only when its frontmatter grants nothing (ADR-0017).
+      await assertDevinSkillGrantsNothing(this.executable, [...(this.options.args ?? []), '--config', connection.profile.path],
+        devinEnvironment(this.options.environment), slashWord, alias.cwd)
+      checkConnection()
     }
     // Devin reads no images, so every attachment here is a file: saved into the thread's folder and named in a note after
     // the user's words (ADR-0131). The origin's digest is the words alone, as the replay is read without the note.
@@ -1097,14 +1367,16 @@ export class DevinAcpHost implements AgentHost {
     // are the whole history, so the stale-input check below needs nothing more.
     if (connection.passedCheck <= checksBefore) await this.revalidate(connection, alias.cwd, generation)
     checkConnection()
+    // Devin may list its commands again while the checks run; a skill it no longer lists is not sent.
+    if (slashWord !== undefined && !listed()?.has(slashWord)) throw new Error(SLASH_REFUSED)
     if (command.expectedLastUserMessageId !== undefined && (this.log.lastUserMessageId(id) ?? null) !== command.expectedLastUserMessageId) throw new Error('The Devin thread changed before this follow-up. Review the newest input first.')
     if (this.active.has(id) || this.thread(id).requests.length) throw new Error('Devin is still working. Queue this follow-up.')
     const origin: Origin = { nativeMessageId: randomUUID(), messageId: command.messageId, commandId: command.commandId,
       digest: digest(command.text), createdAt: new Date().toISOString(), confirmed: false,
       ...(command.attachments?.length ? { attachments: attachmentReferences(command.attachments) } : {}) }
-    alias.origins.push(origin); alias.ephemeral = false; await this.persist()
+    alias.origins.push(origin); alias.ephemeral = false; this.unconfirmed.add(id); await this.persist()
     checkConnection()
-    try { watcherGuard?.() } catch (error) { alias.origins = alias.origins.filter(item => item !== origin); await this.persist(); throw error }
+    try { watcherGuard?.() } catch (error) { alias.origins = alias.origins.filter(item => item !== origin); this.countUnconfirmed(id, alias); await this.persist(); throw error }
     const turn: ActiveTurn = { origin, text: command.text, assistant: '', streamed: false, ended: false, wake: undefined }
     this.active.set(id, turn)
     this.thread(id).status = 'running'
@@ -1128,7 +1400,7 @@ export class DevinAcpHost implements AgentHost {
       _meta: { 'cognition.ai/clientMessageId': origin.nativeMessageId },
     }, async value => {
       if (superseded()) { endTurn(turn); return }
-      const stopReason = z.object({ stopReason: z.string() }).parse(value).stopReason
+      const stopReason = promptResponseSchema.parse(value).stopReason
       // A completion alone is not taken as acceptance: one with no work streamed is checked against the replay.
       this.publishActive(id); this.active.delete(id); endTurn(turn); this.clearRequests(id); connection.tools.clear(); connection.toolBytes = 0
       const status = stopReason === 'end_turn' ? 'completed' : stopReason === 'cancelled' ? 'interrupted' : 'failed'
@@ -1181,9 +1453,15 @@ export class DevinAcpHost implements AgentHost {
       })
     }
   }
-  private removeRequest(id: string): void {
+  private removeRequest(id: string, emit = true): void {
     const saved = this.pending.get(id); if (!saved) return
-    this.pending.delete(id); this.thread(saved.decision.threadId).requests = this.thread(saved.decision.threadId).requests.filter(request => request.id !== id); this.emit()
+    this.pending.delete(id); this.thread(saved.decision.threadId).requests = this.thread(saved.decision.threadId).requests.filter(request => request.id !== id)
+    // A tool that ended while this request waited was kept for it alone, and is let go with it.
+    const toolId = saved.decision.toolCallId, tool = toolId === undefined ? undefined : saved.connection.tools.get(toolId)
+    if (toolId !== undefined && tool && settledTool(tool.status) && !this.requestWaitsOn(saved.connection, toolId)) {
+      saved.connection.tools.delete(toolId); saved.connection.toolBytes -= Buffer.byteLength(JSON.stringify(tool))
+    }
+    if (emit) this.emit()
   }
   private clearRequests(id: string): void {
     for (const [requestId, saved] of this.pending) if (saved.decision.threadId === id) this.pending.delete(requestId)

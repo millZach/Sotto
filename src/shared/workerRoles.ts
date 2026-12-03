@@ -1,6 +1,7 @@
 import { z } from 'zod'
-import { agentRuntimeModeSchema, everyProvider, parsePublicProviderEntityId, PROVIDER_LABELS, type AgentModel, type AgentRuntimeMode, type ProviderId } from './agents'
+import { agentRuntimeModeSchema, agentSpeedSchema, everyProvider, parsePublicProviderEntityId, PROVIDER_LABELS, type AgentModel, type AgentRuntimeMode, type AgentSpeed, type ProviderId } from './agents'
 import { resolveModel } from './modelCatalog'
+import { modelInForce } from './modelLineup'
 import { watcherProviderIds } from './providerProfile'
 import { nearestRuntimeMode, RUNTIME_MODE_ORDER } from './newThreadDefaults'
 import { effortKey, effortRank } from './reasoningEfforts'
@@ -20,18 +21,42 @@ export const workerRoleIdSchema = z.enum(WORKER_ROLE_IDS)
 export type WorkerKind = z.infer<typeof workerKindSchema>
 export type WorkerRoleId = z.infer<typeof workerRoleIdSchema>
 
+/** Bound one request's identities and receipt before allocation. Capacity still queues every valid angle. */
+export const WORKER_COUNT_MAX = 1_000
+/** Angle workers, excluding the lead. A request's own count may exceed the role's automatic range. */
+export const workerCountSchema = z.object({
+  usual: z.number().int().positive().max(WORKER_COUNT_MAX),
+  upTo: z.number().int().positive().max(WORKER_COUNT_MAX),
+}).strict().refine(value => value.usual <= value.upTo, { message: 'Usual must not exceed Up to.', path: ['usual'] })
+export type WorkerCount = z.infer<typeof workerCountSchema>
+export const WORKER_COUNTS: Readonly<Record<WorkerKind, WorkerCount>> = {
+  research: { usual: 1, upTo: 8 },
+  'code-review': { usual: 1, upTo: 4 },
+  building: { usual: 1, upTo: 2 },
+  ui: { usual: 1, upTo: 2 },
+  'computer-use': { usual: 1, upTo: 1 },
+}
+
 /**
- * A row as the user chose it. The whole row counts as their choice once any of its three settings changed, and it stays
+ * A row as the user chose it. The whole row counts as their choice once any of its settings changed, and it stays
  * until they reset it. Orchestrating saves no permission: Watcher's permission is its own, chosen in its room.
  */
 export const workerRoleChoiceSchema = z.object({
   modelId: z.string().min(1).max(512),
   reasoningEffort: z.string().min(1).max(64).nullable(),
+  speed: agentSpeedSchema.nullable().optional(),
   runtimeMode: agentRuntimeModeSchema.optional(),
+  // A damaged count never throws away the row's other choices.
+  workers: workerCountSchema.optional().catch(undefined),
 }).strict()
 export type WorkerRoleChoice = z.infer<typeof workerRoleChoiceSchema>
 export const workerRoleChoicesSchema = z.partialRecord(workerRoleIdSchema, workerRoleChoiceSchema)
 export type WorkerRoleChoices = z.infer<typeof workerRoleChoicesSchema>
+
+/** Counts survive a provider disconnect: they belong to the role, not its available model. */
+export function workerCounts(role: WorkerKind, choices: WorkerRoleChoices): WorkerCount {
+  return choices[role]?.workers ?? WORKER_COUNTS[role]
+}
 
 /** Read leniently, one row at a time, so a damaged or retired row costs the user only that row. */
 export function parseWorkerRoleChoices(input: unknown): WorkerRoleChoices {
@@ -40,8 +65,9 @@ export function parseWorkerRoleChoices(input: unknown): WorkerRoleChoices {
   for (const [key, value] of Object.entries(input)) {
     const role = workerRoleIdSchema.safeParse(key), choice = workerRoleChoiceSchema.safeParse(value)
     if (!role.success || !choice.success) continue
-    const { runtimeMode, ...rest } = choice.data
-    choices[role.data] = role.data === 'orchestrating' || runtimeMode === undefined ? rest : { ...rest, runtimeMode }
+    const { runtimeMode, workers, ...rest } = choice.data
+    choices[role.data] = role.data === 'orchestrating' ? rest
+      : { ...rest, ...runtimeMode === undefined ? {} : { runtimeMode }, ...workers === undefined ? {} : { workers } }
   }
   return choices
 }
@@ -85,7 +111,7 @@ const WONDER = muse('Muse Wonder', ['muse-wonder', 'muse-wonder-1*'])
 /**
  * The roles, each with its defaults in order (decided October 14, 2026, from the prototype at
  * `prototype/watcher-worker-roles`). With Claude Code, Codex, Muse and Grok Build connected: Orchestrating on Opus,
- * Building and UI on Opus at Extra high, Code review on Muse Wonder Full at Extra high, Research on Haiku, Computer use on
+ * Building and UI on Opus at XHigh, Code review on Muse Wonder Full at XHigh, Research on Haiku, Computer use on
  * GPT-6 Astra with Full access, which the new-thread default still caps. With one provider, its own models.
  */
 export const WORKER_ROLES: readonly WorkerRole[] = [
@@ -126,7 +152,7 @@ export function watcherProvidersInWords(held: ReadonlySet<ProviderId>): string {
  * The order a role with no ready default looks through for one of a provider's own models. OpenCode comes last: a fresh
  * one offers only OpenCode Zen's free models, which no role names as a default.
  */
-const PROVIDER_ORDER = everyProvider(['claude', 'codex', 'grok', 'muse', 'devin', 'opencode', 'cursor', 'deepseek'])
+const PROVIDER_ORDER = everyProvider(['claude', 'codex', 'grok', 'muse', 'devin', 'opencode', 'cursor', 'antigravity', 'deepseek', 'hermes'])
 /** Whether a role can run on a model: Orchestrating only on a provider Watcher can run on. */
 export function roleCanUse(role: WorkerRoleId, model: Pick<AgentModel, 'providerId'>): boolean {
   return role !== 'orchestrating' || (model.providerId !== undefined && WATCHER_PROVIDERS.has(model.providerId))
@@ -163,6 +189,13 @@ export function fitEffort(wanted: string | null | undefined, model: AgentModel |
   }
   return best ?? model?.defaultReasoningEffort ?? null
 }
+/** A saved speed runs only where the model offers it; Standard leaves the saved choice whole. */
+export function fitSpeed(wanted: AgentSpeed | null | undefined, model: AgentModel | undefined): AgentSpeed | null {
+  if (!wanted || !model) return null
+  return (model.speeds?.some(speed => speed.id === wanted) ?? (wanted === 'fast' && model.fastMode !== undefined)) ? wanted : null
+}
+const speedName = (speed: AgentSpeed | null, model?: AgentModel): string => speed
+  ? model?.speeds?.find(item => item.id === speed)?.name ?? (speed === 'fast' ? 'Fast' : 'Ultrafast') : 'Standard'
 /** A wanted mode as a model can take it: the nearest it offers, none for a provider with its own permission profiles. */
 export function fitRuntimeMode(wanted: AgentRuntimeMode | null | undefined, model: AgentModel | undefined): AgentRuntimeMode | undefined {
   if (!wanted || !model || model.providerModes?.length) return undefined
@@ -178,6 +211,7 @@ export interface RoleDefaultInForce {
   readonly index: number
   readonly model: AgentModel
   readonly reasoningEffort: string | null
+  readonly speed: AgentSpeed | null
   readonly runtimeMode: AgentRuntimeMode | undefined
 }
 /**
@@ -188,12 +222,12 @@ export function roleDefaultInForce(id: WorkerRoleId, models: readonly AgentModel
   const role = workerRole(id)
   for (const [index, entry] of role.defaults.entries()) {
     const model = defaultModel(entry, models)
-    if (usable(id, model)) return { index, model, reasoningEffort: fitEffort(entry.effort, model), runtimeMode: fitRuntimeMode(role.permission, model) }
+    if (usable(id, model)) return { index, model, reasoningEffort: fitEffort(entry.effort, model), speed: null, runtimeMode: fitRuntimeMode(role.permission, model) }
   }
   for (const provider of PROVIDER_ORDER) {
     const ready = models.filter(model => model.providerId === provider && usable(id, model))
     const model = ready.find(item => item.recommended) ?? ready[0]
-    if (model) return { index: -1, model, reasoningEffort: fitEffort(null, model), runtimeMode: fitRuntimeMode(role.permission, model) }
+    if (model) return { index: -1, model, reasoningEffort: fitEffort(null, model), speed: null, runtimeMode: fitRuntimeMode(role.permission, model) }
   }
   return undefined
 }
@@ -215,18 +249,21 @@ export interface RoleStartChoice {
   /** The ID to start on: a choice's own, which may name a long-context variant the catalog lists under its base. */
   readonly modelId: string
   readonly reasoningEffort: string | null
+  readonly speed: AgentSpeed | null
   readonly runtimeMode: AgentRuntimeMode | undefined
   readonly from: 'choice' | 'default'
 }
 export function roleInForce(id: WorkerRoleId, choices: WorkerRoleChoices, models: readonly AgentModel[]): RoleInForce {
   const role = workerRole(id), choice = choices[id], fallback = roleDefaultInForce(id, models)
-  const chosen = choice ? resolveModel(models, choice.modelId) : undefined
+  // A choice of a model its provider has retired runs on the newest of that model's line (ADR-0171).
+  const chosenId = choice ? modelInForce(models, choice.modelId) : undefined
+  const chosen = chosenId ? resolveModel(models, chosenId) : undefined
   const choiceReady = usable(id, chosen)
   const start: RoleStartChoice | undefined = choice && choiceReady
-    ? { model: chosen!, modelId: choice.modelId, reasoningEffort: fitEffort(choice.reasoningEffort, chosen), runtimeMode: fitRuntimeMode(choice.runtimeMode ?? role.permission, chosen), from: 'choice' }
+    ? { model: chosen!, modelId: chosenId!, reasoningEffort: fitEffort(choice.reasoningEffort, chosen), speed: fitSpeed(choice.speed, chosen), runtimeMode: fitRuntimeMode(choice.runtimeMode ?? role.permission, chosen), from: 'choice' }
     // While a chosen model's provider is away, the default in force starts on the permission the user chose, as near as
     // its model offers at or below it, never on the role's own wider one.
-    : fallback ? { model: fallback.model, modelId: fallback.model.id, reasoningEffort: fallback.reasoningEffort,
+    : fallback ? { model: fallback.model, modelId: fallback.model.id, reasoningEffort: fallback.reasoningEffort, speed: fitSpeed(choice?.speed, fallback.model),
       runtimeMode: choice ? fitRuntimeMode(choice.runtimeMode ?? role.permission, fallback.model) : fallback.runtimeMode, from: 'default' } : undefined
   return { role, choice, choiceReady, fallback, start }
 }
@@ -234,8 +271,11 @@ export function roleInForce(id: WorkerRoleId, choices: WorkerRoleChoices, models
 /** Whether a row as it would be saved is the role's default in force exactly, so it follows the defaults again. */
 export function isRoleDefault(id: WorkerRoleId, row: WorkerRoleChoice, models: readonly AgentModel[]): boolean {
   const fallback = roleDefaultInForce(id, models)
-  if (!fallback || row.modelId !== fallback.model.id || (row.reasoningEffort ?? null) !== fallback.reasoningEffort) return false
-  return id === 'orchestrating' || (row.runtimeMode ?? workerRole(id).permission) === (fallback.runtimeMode ?? workerRole(id).permission)
+  if (!fallback || row.modelId !== fallback.model.id || (row.reasoningEffort ?? null) !== fallback.reasoningEffort || (row.speed ?? null) !== fallback.speed) return false
+  if (id === 'orchestrating') return true
+  const counts = row.workers ?? WORKER_COUNTS[id], defaults = WORKER_COUNTS[id]
+  return counts.usual === defaults.usual && counts.upTo === defaults.upTo
+    && (row.runtimeMode ?? workerRole(id).permission) === (fallback.runtimeMode ?? workerRole(id).permission)
 }
 
 /**
@@ -253,14 +293,16 @@ export function withRoleRow(choices: WorkerRoleChoices, id: WorkerRoleId, row: W
 export interface RoleStartRequest {
   readonly modelId?: string | undefined
   readonly reasoningEffort?: string | undefined
+  readonly speed?: AgentSpeed | null | undefined
   readonly runtimeMode?: AgentRuntimeMode | undefined
 }
-export type RoleField = 'model' | 'effort' | 'permission'
-/** A start by role: the role's model, effort and permission, with whatever the request named in their place. */
+export type RoleField = 'model' | 'effort' | 'speed' | 'permission'
+/** A start by role: the role's model, effort, speed and permission, with whatever the request named in their place. */
 export interface RoleStart {
   readonly role: WorkerKind
   readonly modelId: string | undefined
   readonly reasoningEffort: string | undefined
+  readonly speed: AgentSpeed | null
   /** Before the new-thread default caps it. */
   readonly runtimeMode: AgentRuntimeMode | undefined
   /** What the request named itself. */
@@ -275,14 +317,15 @@ export interface RoleStart {
  */
 export function startFromRole(role: WorkerKind, choices: WorkerRoleChoices, models: readonly AgentModel[], request: RoleStartRequest = {}): RoleStart {
   const inForce = roleInForce(role, choices, models).start
-  const named: RoleField[] = [...(request.modelId ? ['model' as const] : []), ...(request.reasoningEffort ? ['effort' as const] : []), ...(request.runtimeMode ? ['permission' as const] : [])]
+  const named: RoleField[] = [...(request.modelId ? ['model' as const] : []), ...(request.reasoningEffort ? ['effort' as const] : []), ...(request.speed !== undefined ? ['speed' as const] : []), ...(request.runtimeMode ? ['permission' as const] : [])]
   const modelId = request.modelId ?? inForce?.modelId
   const model = modelId ? resolveModel(models, modelId) : undefined
   const sameModel = inForce !== undefined && model !== undefined && model.id === inForce.modelId
   const reasoningEffort = request.reasoningEffort ?? (sameModel ? inForce.reasoningEffort : fitEffort(inForce?.reasoningEffort, model)) ?? undefined
+  const speed = request.speed !== undefined ? request.speed : fitSpeed(choices[role]?.speed, model)
   const wanted = choices[role]?.runtimeMode ?? workerRole(role).permission
   const runtimeMode = request.runtimeMode ?? (sameModel ? inForce.runtimeMode : fitRuntimeMode(wanted, model))
-  return { role, modelId, reasoningEffort, runtimeMode, named, roleModelId: inForce?.modelId }
+  return { role, modelId, reasoningEffort, speed, runtimeMode, named, roleModelId: inForce?.modelId }
 }
 
 /**
@@ -314,16 +357,17 @@ const HELD_BY: Readonly<Record<NonNullable<HeldPermission['by']>, string>> = {
 export function roleStartNote(start: RoleStart, models: readonly AgentModel[], held?: HeldPermission): string {
   const role = workerRole(start.role)
   const name = (id: string | undefined) => id ? resolveModel(models, id)?.name ?? id : 'no model'
-  const words: Record<RoleField, string> = { model: 'model', effort: 'effort', permission: 'permission' }
-  const rest = (['model', 'effort', 'permission'] as const).filter(field => !start.named.includes(field)).map(field => words[field])
+  const words: Record<RoleField, string> = { model: 'model', effort: 'effort', speed: 'speed', permission: 'permission' }
+  const rest = (['model', 'effort', 'speed', 'permission'] as const).filter(field => !start.named.includes(field)).map(field => words[field])
   const list = (items: readonly string[]) => items.length < 2 ? items.join('') : `${items.slice(0, -1).join(', ')} and ${items.at(-1)}`
   const parts = [`Started as ${role.name}, a worker role in the user's Settings.`]
-  if (!start.named.length) parts.push(`Its model, ${name(start.modelId)}, its effort and its permission came from that role.`)
+  if (!start.named.length) parts.push(`Its model, ${name(start.modelId)}, its effort, speed and permission came from that role.`)
   else {
     const model = start.named.includes('model') ? ` (${name(start.modelId)}, where ${role.name} uses ${name(start.roleModelId)})` : ''
     parts.push(`This request named its ${list(start.named.map(field => words[field]))}${model}, which overrides ${role.name} for this start only.`)
     if (rest.length) parts.push(`Its ${list(rest)} came from the role.`)
   }
+  parts.push(`Its speed is ${speedName(start.speed, start.modelId ? resolveModel(models, start.modelId) : undefined)}.`)
   if (held) {
     const wanted = RUNTIME_MODE_WORDS[held.wanted], startedOn = RUNTIME_MODE_WORDS[held.startedOn]
     parts.push(held.unoffered ? `Its permission, ${wanted}, was held to ${startedOn}: ${HELD_BY[held.by ?? 'new-thread-default']} is ${RUNTIME_MODE_WORDS[held.unoffered]}, which this model does not offer, so it starts on the nearest mode the model does.`
@@ -335,6 +379,38 @@ export function roleStartNote(start: RoleStart, models: readonly AgentModel[], h
         : `Its permission, ${wanted}, was held to the user's new-thread default, ${startedOn}.`)
   }
   return parts.join(' ')
+}
+
+/** Words a model's name can carry that say nothing of which model it is, so a message saying one names none. */
+const GENERAL_MODEL_WORDS: ReadonlySet<string> = new Set(['auto', 'build', 'claude', 'code', 'deepseek', 'fast', 'full', 'gemini', 'glm', 'gpt', 'grok', 'high', 'kimi', 'large', 'lite', 'low', 'max', 'medium', 'mini', 'model', 'muse', 'nano', 'other', 'plus', 'preview', 'pro', 'small', 'synthetic', 'test', 'thinking', 'turbo'])
+/** Text as lowercase words between spaces, whichever way it was typed or dictated, keeping the point in "6.1". */
+const spokenWords = (text: string): string => ` ${text.toLowerCase().replace(/[^\p{L}\p{N}.]+|\.(?!\p{N})/gu, ' ').trim().replace(/ +/gu, ' ')} `
+/**
+ * Whether the user's message names a model (#1202): its name, its ID, a word of its name that is its own ("Sol", "Opus"),
+ * or its provider ("have Codex review this"). The text is the user's own, from Sotto's record, never an agent's word for
+ * what the user said.
+ */
+export function messageNamesModel(text: string, model: Pick<AgentModel, 'id' | 'name' | 'providerId'>): boolean {
+  const said = spokenWords(text)
+  const says = (phrase: string): boolean => phrase.trim() !== '' && spokenWords(phrase).trim() !== '' && said.includes(spokenWords(phrase))
+  if (says(model.name) || says(parsePublicProviderEntityId(model.id)?.value ?? model.id)) return true
+  if (model.providerId && (says(model.providerId) || says(PROVIDER_LABELS[model.providerId]))) return true
+  return spokenWords(model.name).trim().split(' ').some(word => word.length >= 3 && /^\p{L}+$/u.test(word) && !GENERAL_MODEL_WORDS.has(word) && says(word))
+}
+/**
+ * Whether a role holds against the model a start names (#1202), which `delegate` asks (Watcher's own starts do not, since
+ * November 29, 2026, ADR-0091): the role's model and what the receipt says, for the agent to pass on. Undefined where the start stands: it names the role's own
+ * model, the role has no model, or `userNames` finds that model in the user's own words.
+ */
+export function roleHold(role: WorkerKind, choices: WorkerRoleChoices, models: readonly AgentModel[], named: { readonly id: string; readonly providerId?: ProviderId | undefined },
+  userNames: (model: Pick<AgentModel, 'id' | 'name' | 'providerId'>) => boolean): { readonly model: AgentModel; readonly note: string } | undefined {
+  const inForce = roleInForce(role, choices, models).start
+  const model = inForce && resolveModel(models, inForce.modelId)
+  const asked = resolveModel(models, named.id)
+  if (!model || asked?.id === model.id) return undefined
+  const askedName = asked?.name ?? named.id
+  if (userNames(asked ?? { id: named.id, name: named.id, ...named.providerId ? { providerId: named.providerId } : {} })) return undefined
+  return { model, note: `This call named ${askedName}, but the user's ${workerRole(role).name} role starts on ${model.name}, and the user's own newest message does not name ${askedName}, so this start is on ${model.name}. The user chooses this in Settings, or by naming a model in a message.` }
 }
 
 /** The roles in a line, for instructions that name them. */
@@ -357,6 +433,8 @@ export interface SubagentRole {
   /** The model as the user knows it. */
   readonly modelName: string
   readonly reasoningEffort: string | null
+  readonly speed: AgentSpeed | null
+  readonly speedName?: string
   /** Before the thread's own permission caps it; undefined for a model with its own permission profiles. */
   readonly runtimeMode: AgentRuntimeMode | undefined
 }
@@ -370,7 +448,7 @@ export function subagentRoleTable(choices: WorkerRoleChoices, models: readonly A
     if (!start || !provider) return []
     const role = workerRole(kind)
     return [{ kind, name: role.name, what: role.what, provider, model: parsePublicProviderEntityId(start.modelId)?.value ?? start.modelId,
-      modelName: start.model.name, reasoningEffort: start.reasoningEffort, runtimeMode: start.runtimeMode }]
+      modelName: start.model.name, reasoningEffort: start.reasoningEffort, speed: start.speed, speedName: speedName(start.speed, start.model), runtimeMode: start.runtimeMode }]
   })
 }
 
@@ -389,13 +467,16 @@ export const roleWork = (role: Pick<WorkerRole, 'what'>): string => `${role.what
 const atEffort = (effort: string | null): string => effort ? ` at ${effort} effort` : ''
 /** One role's line: which agent, which model on this provider, or the delegation that reaches another provider. */
 function reachLine(role: SubagentRole, reach: SubagentReach): string {
-  const name = subagentName(role.kind), on = `${role.modelName}${atEffort(role.reasoningEffort)}`
+  const speed = `${role.speedName ?? speedName(role.speed)} speed`
+  const name = subagentName(role.kind), on = `${role.modelName}${atEffort(role.reasoningEffort)}, ${speed}`
   if (reach.agents.has(role.kind)) return reach.agentTool === 'codex'
     ? `call spawn_agent with agent_type "${name}" (${on}).`
     : `use the Agent tool with subagent_type "${name}" (${on}).`
+  if (role.provider === reach.provider && reach.canDelegate) return `${on}: call delegate with work "${role.kind}" so it starts at the role's speed.`
+  if (role.provider === reach.provider && (role.provider === 'claude' || role.provider === 'codex' && role.speed)) return `${on}, which this thread cannot start: do that work yourself.`
   if (role.provider === reach.provider) return reach.agentTool === 'codex'
-    ? `call spawn_agent with model "${role.model}"${role.reasoningEffort ? ` and reasoning_effort "${role.reasoningEffort}"` : ''}.`
-    : `start your sub-agent on ${role.model}${atEffort(role.reasoningEffort)} when you can choose its model.`
+    ? `call spawn_agent with model "${role.model}"${role.reasoningEffort ? ` and reasoning_effort "${role.reasoningEffort}"` : ''} (${speed}).`
+    : `start your sub-agent on ${role.model}${atEffort(role.reasoningEffort)}, ${speed} when you can choose its model.`
   return reach.canDelegate
     ? `${on} on ${PROVIDER_LABELS[role.provider]}, another provider: call delegate with work "${role.kind}".`
     : `${on} on ${PROVIDER_LABELS[role.provider]}, which this thread cannot start: do that work yourself.`
@@ -408,8 +489,8 @@ function reachLine(role: SubagentRole, reach: SubagentReach): string {
 export function subagentRoleInstructions(table: readonly SubagentRole[], reach: SubagentReach): string | undefined {
   if (!table.length) return undefined
   return [
-    'The user\'s Settings give each kind of work a worker role and the model it runs on. When you hand part of your work to a sub-agent or another thread, follow them:',
+    'The user\'s Settings give each kind of work a worker role and the model, effort and speed it runs on. When you hand part of your work to a sub-agent or another thread, follow them:',
     ...table.map(role => `- ${role.name} (${roleWork(role)}): ${reachLine(role, reach)}`),
-    'A model, effort or permission the user names for a request wins over the role. Work you do yourself needs no role.',
+    'A model, effort, speed or permission the user names for a request wins over the role. Work you do yourself needs no role.',
   ].join('\n')
 }

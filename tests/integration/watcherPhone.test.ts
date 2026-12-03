@@ -1,8 +1,8 @@
 // @vitest-environment node
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { WatcherService } from '../../src/main/agents/watcher'
 import { WatcherToolServer } from '../../src/main/agents/watcherTools'
 import { WatcherPhoneService } from '../../src/main/agents/watcherPhone'
@@ -10,15 +10,18 @@ import { UsageService } from '../../src/main/agents/usageService'
 import { LocalHostService } from '../../src/main/agents/hostService'
 import { PairedClients } from '../../src/main/agents/pairing'
 import { startSocketServer } from '../../src/host/socketServer'
-import { watcherPhoneResultSchema, watcherPhoneSendResultSchema, watcherPhoneStateSchema } from '../../src/shared/watcherPhone'
+import { watcherPhoneMachinesResultSchema, watcherPhoneResultSchema, watcherPhoneSendResultSchema, watcherPhoneStateSchema, type WatcherPhoneState } from '../../src/shared/watcherPhone'
+import { withWatcherPhonePartsPutBack, type WatcherPhoneWireParts } from '../../src/shared/keptParts'
 import { hostReceiptSchema } from '../../src/shared/hostProtocol'
 import { WATCHER_STOP_ALL_PREVIEW_LIMIT } from '../../src/shared/watcherRoom'
 import { workspaceFixture } from '../fixtures/workspaceFixture'
 import { agentControlFixture } from '../fixtures/agentControlFixture'
 import { rawPeer } from '../fixtures/rawHostPeer'
+import { iphoneAccepts } from '../fixtures/iphoneAccepts.mjs'
 import { deferred } from '../fixtures/deferred'
 import { PIXEL_PNG } from '../fixtures/stagedImages'
 import { watcherRequestLine, watcherRequestNote } from '../../src/main/agents/watcherRequestNote'
+import { watcherQuestionRequestId, WATCHER_QUESTION_FIELD } from '../../src/shared/watcherQuestions'
 
 const GIB = 1024 ** 3
 /** This computer as its host facts read it: busy, with memory to spare (#1032). */
@@ -29,7 +32,8 @@ const MACHINE_REPORT = { facts: { observedAt: new Date().toISOString(), os: { fa
 const cleanups: (() => Promise<unknown>)[] = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
 /** `steers`: Watcher's provider takes a steer into its running turn, as Codex and Claude Code do and Grok Build does not. */
-async function fixture(phoneFeature = true, usageEnabled = false, steers = false, machines = false) {
+/** `writingClock`: the monotonic clock the listener times a phone's Watcher window on. */
+async function fixture(phoneFeature = true, usageEnabled = false, steers = false, machines = false, writingClock?: () => number, files = false) {
   const workspace = await workspaceFixture()
   cleanups.push(workspace.remove)
   if (steers) workspace.adapters.codex.state.capabilities.steer = true
@@ -38,7 +42,7 @@ async function fixture(phoneFeature = true, usageEnabled = false, steers = false
   usage?.start()
   let canAnswer = false
   const f = await agentControlFixture({ directory: workspace.root, host: workspace.host, credentialOptions: { mode: 'unavailable' },
-    control: { watcherEnabled: true, ...(usage ? { usage } : {}), authority: { authorizes: () => ({ allowed: false, reason: 'no-policy' }),
+    control: { watcherEnabled: true, ...(usage ? { usage } : {}), ...(files ? { attachAnyFile: true } : {}), authority: { authorizes: () => ({ allowed: false, reason: 'no-policy' }),
       mayGrant: client => ({ allowed: client.transport === 'ipc' || canAnswer, reason: 'paired-client' }) } } })
   const watcher = new WatcherService({ directory: workspace.root, host: workspace.host, control: f.control, historyEnabled: () => true,
     ...machines ? { crossMachine: true, machineFacts: async () => MACHINE_REPORT, workerMachine: () => 'this-computer' as const } : {} })
@@ -51,9 +55,9 @@ async function fixture(phoneFeature = true, usageEnabled = false, steers = false
   expect(await watcher.open({ provider: 'codex', modelId: model.id })).toMatchObject({ status: 'ok' })
   const target = watcher.state().current!.target
   const phone = new WatcherPhoneService(f.control, watcher, machines)
-  const service = new LocalHostService({ control: f.control, ...(phoneFeature ? { watcherPhone: phone } : {}) })
+  const service = new LocalHostService({ control: f.control, ...(phoneFeature ? { watcherPhone: phone } : {}), ...(files ? { fileStaging: true } : {}) })
   const pairing = new PairedClients(workspace.root); await pairing.load()
-  const server = await startSocketServer({ service, pairing, admin: false, mayAnswer: () => canAnswer })
+  const server = await startSocketServer({ service, pairing, admin: false, mayAnswer: () => canAnswer, ...writingClock ? { watcherWritingClock: writingClock } : {} })
   cleanups.push(() => server.close())
   const pair = async (accepts: string[] = ['watcher-phone', 'watcher-phone-stop-all']) => {
     const paired = await pairing.redeem(pairing.issuePairingCode().code, 'Synthetic phone')
@@ -75,6 +79,38 @@ async function fixture(phoneFeature = true, usageEnabled = false, steers = false
       request: { origin: { kind: 'phone', hostId: target.hostId, clientId }, target, draftId, text, ...(delivery ? { delivery } : {}) } }) }
 }
 
+it('keeps the catalog of each phone on usable models on its own revision when Watcher names a model only one is sent', async () => {
+  const f = await fixture()
+  // A model the provider no longer offers, which only Watcher's next turn names: a phone with Watcher's page keeps it in
+  // its catalog and one without does not, so the two are sent different catalogs (ADR-0028, November 1 part 2).
+  const codex = f.workspace.adapters.codex
+  codex.state.models.push({ ...codex.state.models[0]!, id: 'synthetic-retired', name: 'Synthetic retired', ready: false })
+  codex.emit(); await f.control.commandShell({ type: 'refresh', provider: 'codex' })
+  const retired = f.control.shell().host.models.find(model => model.name === 'Synthetic retired')!
+  expect(retired.ready).toBe(false)
+  // Watcher is working, so a model chosen for its next turn waits on its page.
+  vi.spyOn(f.watcher as unknown as { restsForNextTurn(): boolean }, 'restsForNextTurn').mockReturnValue(false)
+  ;(f.watcher as unknown as { nextTurn: unknown }).nextTurn = { threadId: f.target.threadId, options: { modelId: retired.id, reasoningEffort: null } }
+  expect(f.phone.state(false).nextTurnOptions?.modelId).toBe(retired.id)
+  type Host = { models?: { id: string }[]; modelsRevision?: number }
+  const watching = await f.pair(['watcher-phone', 'usable-models', 'model-catalog-revision'])
+  const plain = await f.pair(['usable-models', 'model-catalog-revision'])
+  const helloHost = (peer: typeof plain) => (peer.hello as { result: { shell: { host: Host } } }).result.shell.host
+  expect(helloHost(watching).models!.map(model => model.id)).toContain(retired.id)
+  expect(helloHost(plain).models!.map(model => model.id)).not.toContain(retired.id)
+  type Push = { event?: string; state?: { host: Host; configuration: { projectsDirectory?: string } } }
+  const pushes = (peer: typeof plain) => (peer.messages as Push[]).filter(message => message.event === 'shell')
+  // Each change reaches both phones; neither is sent its catalog again, since neither catalog changed.
+  for (const directory of ['synthetic-one', 'synthetic-two', 'synthetic-three']) {
+    await f.control.commandShell({ type: 'configure', patch: { projectsDirectory: directory } })
+    for (const peer of [watching, plain]) await expect.poll(() => pushes(peer).some(push => push.state?.configuration.projectsDirectory === directory)).toBe(true)
+  }
+  for (const peer of [watching, plain]) {
+    expect(pushes(peer).filter(push => push.state?.host.models !== undefined)).toEqual([])
+    expect(new Set(pushes(peer).map(push => push.state?.host.modelsRevision))).toEqual(new Set([helloHost(peer).modelsRevision]))
+  }
+})
+
 it('offers phone Watcher only on its desktop listener and leaves old phones ordinary workers without misleading master rows or events', async () => {
   const f = await fixture(), old = await f.pair([]), current = await f.pair()
   expect(old.hello).toMatchObject({ ok: true, result: { features: expect.arrayContaining(['watcher-phone', 'watcher-phone-stop-all']) } })
@@ -93,11 +129,11 @@ it('offers phone Watcher only on its desktop listener and leaves old phones ordi
   expect(stable.watcher.state().current).not.toBeNull()
 })
 
-it('admits a paired phone origin without Can answer, keeps the computer defaults, deduplicates its exact draft and refuses forged or retired origins', async () => {
+it('admits a paired phone origin without an answers grant, keeps the computer defaults, deduplicates its exact draft and refuses forged or retired origins', async () => {
   const f = await fixture(), peer = await f.pair(), packet = f.send(peer.paired.clientId)
   const sent = await peer.call('send', packet)
   expect(watcherPhoneSendResultSchema.parse(sent.result)).toMatchObject({ status: 'ok' })
-  expect(f.control.watcherRecord().requests.at(-1)?.phoneOrigin).toEqual(packet.request.origin)
+  expect(f.control.watcherRecords.copy().requests.at(-1)?.phoneOrigin).toEqual(packet.request.origin)
   expect(f.phone.state(false).conversation.messages[0]?.text).toBe(packet.request.text)
   // The provider receives the phone's words as typed; the request rides beside them.
   expect(f.native(f.target.threadId).messages[0]?.text).toBe(packet.request.text)
@@ -125,7 +161,7 @@ it('shows phone instructions as typed: without the footer main once appended, an
   const typed = 'Synthetic older phone instruction'
   f.native(f.target.threadId).messages.find(row => row.id === older.rootUserMessageId)!.text = typed + footer
   // Saved before display proofs, so it carries none.
-  await f.control.updateWatcher(record => { delete record.requests.find(request => request.id === older.id)!.displayPrompt })
+  await f.control.watcherRecords.update(record => { delete record.requests.find(request => request.id === older.id)!.displayPrompt })
   // A later instruction in which the user typed an example note of their own.
   const example = `Explain this example:\n\n[Sotto Watcher request: ${randomUUID()}. Local host: ${f.target.hostId}. Use this requestId for sotto_threads changes made for this message.]`
   await peer.call('send-example', f.send(peer.paired.clientId, randomUUID(), example)); await f.finish(f.target.threadId)
@@ -144,7 +180,7 @@ it('counts accepted paired phone instructions as user prompts while keeping actu
   const f = await fixture(true, true), peer = await f.pair()
   const text = 'Synthetic private phone instruction', packet = f.send(peer.paired.clientId, randomUUID(), text)
   expect(await peer.call('phone-user', packet)).toMatchObject({ ok: true, result: { status: 'ok' } })
-  expect(f.control.watcherRecord().requests.at(-1)?.phoneOrigin).toEqual(packet.request.origin)
+  expect(f.control.watcherRecords.copy().requests.at(-1)?.phoneOrigin).toEqual(packet.request.origin)
   expect(f.phone.state(false).conversation.messages.some(message => message.text === text)).toBe(true)
   expect(f.native(f.target.threadId).messages.filter(message => message.role === 'user')).toHaveLength(1)
   expect((await f.usage!.read()).activity!.totals.prompts).toEqual({ user: 1, watcher: 0, wakeUp: 0, total: 1, steered: 0 })
@@ -185,7 +221,7 @@ it('does not attach an old receipt to an assistant reply after a later user inst
   expect(f.phone.state(false).receiptGroups.find(row => row.requestId === firstRequest)?.replyMessageId).toBeNull()
 })
 
-it('uses the computer default even when the phone cannot answer and refuses a Watcher send that would answer a card', async () => {
+it('uses the computer default even when the phone cannot answer and queues behind Watcher’s card without answering it', async () => {
   const f = await fixture(), peer = await f.pair()
   f.workspace.adapters.codex.state.models[0]!.runtimeModes = ['approval-required', 'auto-accept-edits']
   f.workspace.adapters.codex.emit()
@@ -196,7 +232,10 @@ it('uses the computer default even when the phone cannot answer and refuses a Wa
   f.native(f.target.threadId).requests = [{ id: 'watcher-question', kind: 'question', text: 'Synthetic question', options: [] }]
   f.workspace.adapters.codex.emit(); await f.control.commandShell({ type: 'refresh', provider: 'codex' })
   const before = f.workspace.adapters.codex.commands.length
-  expect(await peer.call('blocked-send', f.send(peer.paired.clientId))).toMatchObject({ ok: true, result: { status: 'refused' } })
+  const queued = f.send(peer.paired.clientId)
+  expect(await peer.call('queued-send', queued)).toMatchObject({ ok: true, result: { status: 'ok' } })
+  expect(f.control.watcherFollowups(f.target.threadId)).toEqual([expect.objectContaining({ draftId: queued.request.draftId, text: queued.request.text, status: 'queued' })])
+  expect(f.native(f.target.threadId).requests).toEqual([{ id: 'watcher-question', kind: 'question', text: 'Synthetic question', options: [] }])
   expect(f.workspace.adapters.codex.commands).toHaveLength(before)
 })
 
@@ -208,7 +247,7 @@ it('projects grouped replies with one row per thread and keeps remote owning car
   const reply = { id: 'reply', role: 'assistant' as const, text: 'Synthetic receipt reply', createdAt: '2026-10-11T10:00:00.000Z' }
   f.native(f.target.threadId).messages[0]!.createdAt = '2026-10-11T09:59:00.000Z'
   f.native(f.target.threadId).messages.push(reply)
-  await f.control.updateWatcher(record => { for (const operation of record.operations) operation.createdAt = '2026-10-11T10:00:01.000Z' })
+  await f.control.watcherRecords.update(record => { for (const operation of record.operations) operation.createdAt = '2026-10-11T10:00:01.000Z' })
   f.workspace.adapters.codex.emit(); await f.control.commandShell({ type: 'refresh', provider: 'codex' })
   const page = f.phone.state(false)
   expect(page.receiptGroups).toHaveLength(1)
@@ -218,14 +257,48 @@ it('projects grouped replies with one row per thread and keeps remote owning car
     id: remoteTarget.threadId, hostId: remoteId, providerId: 'claude' as const, title: 'Forge worker', requests: [{ id: 'remote-question', kind: 'question' as const, text: 'Synthetic remote question', options: [] }] }] }
   f.watcher.useRemoteHosts({ hosts: () => [{ hostId: remoteId, reads: false, control: false, connected: true, permissionCeiling: 'approval-required' as const }], snapshot: () => remoteSnapshot,
     read: async () => null, control: async () => null, subscribe: () => () => undefined })
-  await f.control.updateWatcher(record => { record.requests.at(-1)!.participants.push({ target: remoteTarget, requestId: record.requests.at(-1)!.id,
+  await f.control.watcherRecords.update(record => { record.requests.at(-1)!.participants.push({ target: remoteTarget, requestId: record.requests.at(-1)!.id,
     startedBy: 'user', generation: 0, state: 'participating', promptCount: 0 }) })
   expect(f.phone.state(true).needsYou).toMatchObject([{ target: remoteTarget, provider: 'claude', mayAnswer: false }])
   const shell = await peer.call('local-list', { op: 'shell' })
   expect((shell.result as { host: { threads: { id: string }[] } }).host.threads.some(row => row.id === remoteTarget.threadId)).toBe(false)
 })
 
-it('projects worker cards inside Watcher and routes the user answer to the worker under freshly checked Can answer without takeover', async () => {
+it('shows Watcher’s own question as a card on the phone and takes its answer as the user’s, under the answers grant', async () => {
+  // #2228: the card the phone already draws for Watcher's thread, with no request of a provider's behind it.
+  const f = await fixture(), peer = await f.pair()
+  const asked = await f.watcher.ask(f.target.threadId, { question: 'Run Owl build’s CI again?', options: [{ label: 'Run it again' }, { label: 'Leave it failed' }] }) as { questionId: string }
+  const requestId = watcherQuestionRequestId(asked.questionId)
+  expect(f.phone.state(false).needsYou).toEqual([expect.objectContaining({ target: f.target, mayAnswer: false,
+    request: expect.objectContaining({ id: requestId, kind: 'question', questions: [expect.objectContaining({ options: [expect.objectContaining({ label: 'Run it again' }), expect.objectContaining({ label: 'Leave it failed' })] })] }) })])
+  const answer = { op: 'watcher-phone-answer', request: { target: f.target, command: { type: 'answer', threadId: f.target.threadId, requestId,
+    answer: 'Run it again', questionAnswers: { [WATCHER_QUESTION_FIELD]: { optionIds: ['choice-1'] } } } } }
+  expect(await peer.call('not-granted', answer)).toMatchObject({ ok: false, error: { code: 'forbidden' } })
+  expect(f.watcher.state().questions![0]).toMatchObject({ state: 'open' })
+  f.canAnswer(true)
+  expect(await peer.call('granted', answer)).toMatchObject({ ok: true, result: { status: 'ok' } })
+  expect(f.watcher.state().questions![0]).toMatchObject({ state: 'answered', choice: 'Run it again' })
+  expect(f.workspace.adapters.codex.commands.filter(row => row.type === 'answer')).toHaveLength(0)
+  expect(f.phone.state(true).needsYou).toEqual([])
+  expect(await peer.call('again', answer)).toMatchObject({ ok: false, error: { code: 'stale_request' } })
+})
+
+it('offers Skip on Watcher’s own question on the phone and takes the phone’s skip as the user’s, with no choice (#2477)', async () => {
+  const f = await fixture(), peer = await f.pair()
+  const asked = await f.watcher.ask(f.target.threadId, { question: 'Run Owl build’s CI again?', options: [{ label: 'Run it again' }, { label: 'Leave it failed' }] }) as { questionId: string }
+  const requestId = watcherQuestionRequestId(asked.questionId)
+  expect(f.phone.state(true).needsYou).toEqual([expect.objectContaining({ request: expect.objectContaining({ id: requestId, skippable: true }) })])
+  f.canAnswer(true)
+  // What the iPhone sends for Skip on a skippable card: the card's own skip (SottoCore's Commands.swift).
+  const skip = { op: 'watcher-phone-answer', request: { target: f.target, command: { type: 'answer', threadId: f.target.threadId, requestId, answer: '', skipped: true } } }
+  expect(await peer.call('skip', skip)).toMatchObject({ ok: true, result: { status: 'ok' } })
+  expect(f.watcher.state().questions![0]).toMatchObject({ state: 'skipped' })
+  expect(f.watcher.state().questions![0]!.choice).toBeUndefined()
+  expect(f.workspace.adapters.codex.commands.filter(row => row.type === 'answer')).toHaveLength(0)
+  expect(f.phone.state(true).needsYou).toEqual([])
+})
+
+it('projects worker cards inside Watcher and routes the user answer to the worker under a freshly checked answers grant without takeover', async () => {
   const f = await fixture(), peer = await f.pair()
   await peer.call('send', f.send(peer.paired.clientId)); const worker = await f.start()
   f.native(worker.threadId).requests = [{ id: 'native-permission', kind: 'permission', text: 'Synthetic worker permission', options: [] }]
@@ -412,7 +485,7 @@ it('keeps standing watches through stopped and closed requests until explicit un
   expect(watched()).toBe(true)
   const shell = await peer.call('after-stop', { op: 'shell' })
   expect((shell.result as { host: { threads: { id: string; watchedByWatcher?: boolean }[] } }).host.threads.find(row => row.id === worker.threadId)?.watchedByWatcher).toBe(true)
-  await f.control.updateWatcher(record => { const request = record.requests.at(-1)!; request.state = 'closed'; request.closedAt = new Date().toISOString() })
+  await f.control.watcherRecords.update(record => { const request = record.requests.at(-1)!; request.state = 'closed'; request.closedAt = new Date().toISOString() })
   expect(watched()).toBe(true)
   expect(await f.watcher.unwatchThread({ target: worker })).toMatchObject({ status: 'ok' })
   expect(watched()).toBe(false)
@@ -423,7 +496,7 @@ it('shows a phone from before standing watches only the threads a request watche
   await old.call('send', f.send(old.paired.clientId))
   // Watcher started one thread for the request, which keeps its standing watch; another only takes part in the request.
   const standing = await f.start(), requestOnly = await f.start()
-  await f.control.updateWatcher(record => { record.watches = (record.watches ?? []).filter(watch => watch.target.threadId !== requestOnly.threadId) })
+  await f.control.watcherRecords.update(record => { record.watches = (record.watches ?? []).filter(watch => watch.target.threadId !== requestOnly.threadId) })
   type Page = { standingWatches?: unknown; watchedThreads: { target: { threadId: string }; watched: boolean; paused?: boolean }[] }
   const page = async (peer: typeof old, id: string) => ((await peer.call(id, { op: 'watcher-phone-read' })).result as { state: Page }).state
   const shell = async (peer: typeof old, id: string) => ((await peer.call(id, { op: 'shell' })).result as { watcher: Page; host: { threads: { id: string; watchedByWatcher?: boolean }[] } })
@@ -445,7 +518,7 @@ it('marks a thread taking part in an active request watched in the room, the pho
   const f = await fixture(), peer = await f.pair()
   await peer.call('send', f.send(peer.paired.clientId)); const worker = await f.start()
   // As on a paired host without standing watches: the thread takes part in the request and has no watch of its own.
-  await f.control.updateWatcher(record => { record.watches = (record.watches ?? []).filter(watch => watch.target.threadId !== worker.threadId) })
+  await f.control.watcherRecords.update(record => { record.watches = (record.watches ?? []).filter(watch => watch.target.threadId !== worker.threadId) })
   expect(f.watcher.state().standingWatches?.some(watch => watch.target.threadId === worker.threadId)).toBe(false)
   const room = () => f.watcher.state().watchedThreads.find(row => row.target.threadId === worker.threadId)
   const page = () => f.phone.state(false).watchedThreads.find(row => row.target.threadId === worker.threadId)
@@ -728,7 +801,7 @@ it('steers a phone message into Watcher’s running turn under the request it an
   const newsText = 'Synthetic phone steer: watch that thread again'
   expect(await peer.call('news-steer', f.send(clientId, randomUUID(), newsText, 'steer'))).toMatchObject({ ok: true, result: { status: 'ok' } })
   const second = lastSteer(f)
-  const opened = f.control.watcherRecord().requests.find(request => request.rootUserMessageId === second.messageId)!
+  const opened = f.control.watcherRecords.copy().requests.find(request => request.rootUserMessageId === second.messageId)!
   expect(opened).toMatchObject({ state: 'active', participants: [], phoneOrigin: { kind: 'phone', hostId: f.target.hostId, clientId } })
   expect(second.text).toBe(newsText + watcherRequestLine(watcherRequestNote(opened.id, f.control.hostId()!)))
   // The phone shows the words alone.
@@ -774,6 +847,28 @@ it('sends a phone’s photos to Watcher with or without words, now or next, and 
     attachments: [expect.objectContaining({ id: second.id, digest: second.digest })] }))
 })
 
+// Files for Watcher from the phone (ADR-0131, October 28 amendment): staged as a thread's reply's are, named in `images`.
+it('sends a phone’s staged file to Watcher only where the host keeps files, and refuses one elsewhere', async () => {
+  const f = await fixture(true, false, false, false, undefined, true), peer = await f.pair(STEER), clientId = peer.paired.clientId
+  expect(peer.hello).toMatchObject({ ok: true, result: { features: expect.arrayContaining(['watcher-phone-files', 'file-staging']) } })
+  const bytes = Buffer.from('Synthetic shared notes'), digest = createHash('sha256').update(bytes).digest('hex')
+  const staged = await peer.call('stage-file', { op: 'stage-file-part', part: { uploadId: randomUUID(), index: 0, count: 1, name: 'notes.txt',
+    mimeType: 'text/plain', sizeBytes: bytes.length, digest, data: bytes.toString('base64') } })
+  const handle = staged.result as { id: string; digest: string }
+  expect(handle).toMatchObject({ digest })
+  const packet = f.send(clientId, randomUUID(), 'Read this')
+  expect(await peer.call('file', { ...packet, request: { ...packet.request, images: [handle] } })).toMatchObject({ ok: true, result: { status: 'ok' } })
+  expect(f.workspace.adapters.codex.commands.findLast(command => command.type === 'send')).toMatchObject({
+    attachments: [expect.objectContaining({ id: handle.id, digest })] })
+
+  // A host that keeps no files neither offers it nor takes a file's handle.
+  const without = await fixture(), old = await without.pair(STEER)
+  expect((old.hello.result as { features: string[] }).features).not.toContain('watcher-phone-files')
+  const refused = without.send(old.paired.clientId, randomUUID(), 'Read this')
+  expect(await old.call('refused', { ...refused, request: { ...refused.request, images: [{ ...handle, name: 'notes.txt', mimeType: 'text/plain', sizeBytes: bytes.length }] } }))
+    .toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+})
+
 it('queues a phone message to go next when Watcher’s provider takes no steer, shows it on the page and removes it (#1229)', async () => {
   const f = await fixture(), peer = await f.pair(STEER), clientId = peer.paired.clientId
   await peer.call('ask', f.send(clientId))
@@ -812,7 +907,7 @@ it('queues a phone message to go next when Watcher’s provider takes no steer, 
   await vi.waitFor(() => expect(f.workspace.adapters.codex.commands.some(command => command.type === 'send' && command.text === nextText)).toBe(true), { timeout: 30_000 })
   const delivered = f.workspace.adapters.codex.commands.find(command => command.type === 'send' && command.text === nextText)!
   if (delivered.type !== 'send') throw new Error('The message was not sent')
-  const own = f.control.watcherRecord().requests.find(request => request.rootUserMessageId === delivered.messageId)!
+  const own = f.control.watcherRecords.copy().requests.find(request => request.rootUserMessageId === delivered.messageId)!
   // Its request is the phone's, as one its own send opened would be.
   expect(own).toMatchObject({ state: 'active', phoneOrigin: { kind: 'phone', hostId: f.target.hostId, clientId } })
   expect(own.id).not.toBe(asked.id)
@@ -931,21 +1026,101 @@ it('pushes a phone no shell whose only news is when Watcher\'s page was read, an
     await expect.poll(() => shells()).toHaveLength(1)
     await publish(); await publish(); await received()
     expect(shells()).toHaveLength(1)
-    // The phone may answer now: its shell says so, with the page as read then.
+    // The phone may answer now: its shell says so, with the page as it was, under the time it last changed (#2755).
     f.canAnswer(true)
     await publish()
     await expect.poll(() => shells()).toHaveLength(2)
     const [first, second] = shells()
     expect(second!.state.clientCapabilities).toEqual({ mayAnswer: true })
     expect(() => watcherPhoneStateSchema.parse(second!.state.watcher)).not.toThrow()
-    expect(Date.parse(second!.state.watcher!.observedAt)).toBeGreaterThan(Date.parse(first!.state.watcher!.observedAt))
+    expect(second!.state.watcher!.observedAt).toBe(first!.state.watcher!.observedAt)
     // A page the phone was answered with replaces the one its last shell carried, so the next shell goes though it repeats.
-    expect(await peer.call('read', { op: 'watcher-phone-read' })).toMatchObject({ ok: true, result: { status: 'ok' } })
+    const answered = await peer.call('read', { op: 'watcher-phone-read' })
+    expect(answered).toMatchObject({ ok: true, result: { status: 'ok' } })
     await publish()
     await expect.poll(() => shells()).toHaveLength(3)
+    // Not older than the page it was answered with, or the iPhone would leave it unshown though it may have changed (#2755).
+    const answeredAt = (answered as { result: { state: { observedAt: string } } }).result.state.observedAt
+    expect(Date.parse(shells()[2]!.state.watcher!.observedAt)).toBeGreaterThanOrEqual(Date.parse(answeredAt))
     await publish(); await received()
     expect(shells()).toHaveLength(3)
   } finally { vi.useRealTimers() }
+})
+
+/**
+ * Watcher writing its reply changes its page with every word, and its page rides on every shell a phone with Watcher is
+ * pushed. Before October 28, 2026 that sent the phone its whole shell with every publish while Watcher wrote, about twenty
+ * a second, and the iPhone read each one whole and drew Watcher's page again.
+ */
+describe('a phone while Watcher writes its reply', () => {
+  type Pushed = { state: { watcher?: { working: boolean; conversation: { messages: { id: string; text: string }[] } }; clientCapabilities?: { mayAnswer: boolean } } }
+  type Phone = Awaited<ReturnType<Awaited<ReturnType<typeof fixture>>['pair']>>
+  /** Watcher writing on phones paired before it starts, with the listener's window timed on `clock.at`. */
+  async function writing(phones = 1) {
+    const clock = { at: 0 }
+    const f = await fixture(true, false, false, false, () => clock.at)
+    const paired: Phone[] = []
+    for (let index = 0; index < phones; index++) paired.push(await f.pair())
+    await paired[0]!.call('send', f.send(paired[0]!.paired.clientId))
+    const native = f.native(f.target.threadId)
+    const reply = { id: 'synthetic-streamed-reply', role: 'assistant' as const, text: 'Synthetic', createdAt: new Date().toISOString() }
+    const shells = (phone: Phone) => phone.messages.filter(message => message.event === 'shell') as unknown as Pushed[]
+    const latest = (phone: Phone) => shells(phone).at(-1)?.state
+    const shown = (phone: Phone) => latest(phone)?.watcher?.conversation.messages.find(message => message.id === reply.id)?.text
+    // A publish reads the shell once, as it sends, and an answer to a later request comes behind any shell it wrote.
+    const reads = vi.spyOn(f.service, 'shell')
+    let asked = 0
+    /** Watcher's page holds what it wrote, a publish since has been read, and every phone has been sent what it carried. */
+    const published = async () => {
+      await expect.poll(() => f.phone.state(false).conversation.messages.find(message => message.id === reply.id)?.text).toBe(reply.text)
+      const before = reads.mock.calls.length
+      await f.control.commandShell({ type: 'refresh', provider: 'codex' })
+      await expect.poll(() => reads.mock.calls.length).toBeGreaterThan(before)
+      for (const phone of paired) await phone.call(`after-${++asked}`, { op: 'events', afterSeq: 0, threadId: f.target.threadId })
+    }
+    const write = async (words: string) => { reply.text += words; f.workspace.adapters.codex.emit(); await published() }
+    native.status = 'running'; native.messages.push(reply); f.workspace.adapters.codex.emit()
+    // Watcher working is news of its own, so it goes at once.
+    for (const phone of paired) await expect.poll(() => latest(phone)?.watcher?.working).toBe(true)
+    await published()
+    return { f, clock, phones: paired, native, reply, shown, latest, write }
+  }
+
+  it('is pushed Watcher\'s newest words once a window has passed since its last shell, and not before', async () => {
+    const { clock, phones, reply, shown, write } = await writing(2)
+    const sent = reply.text
+    // Before, every publish went: each of these was a shell to each phone.
+    await write(' one'); clock.at = 249; await write(' two')
+    for (const phone of phones) expect(shown(phone)).not.toBe(reply.text)
+    for (const phone of phones) expect([undefined, sent]).toContain(shown(phone))
+    // The window closes 250 ms after the last shell, and a publish then goes with the newest words, to both phones.
+    clock.at = 250; await write(' three')
+    for (const phone of phones) expect(shown(phone)).toBe(reply.text)
+    // Words written in the next window wait for it, and go once it has closed with nothing more published.
+    await write(' four')
+    for (const phone of phones) expect(shown(phone)).not.toBe(reply.text)
+    clock.at = 500
+    for (const phone of phones) await expect.poll(() => shown(phone)).toBe(reply.text)
+  })
+
+  it('is pushed anything else at once, with the newest words', async () => {
+    // The window never closes here, so only news other than Watcher's words reaches the phone.
+    const { f, phones: [phone], native, reply, shown, latest, write } = await writing()
+    await write(' one')
+    expect(shown(phone!)).not.toBe(reply.text)
+    // Watcher finishing goes at once and carries what it wrote.
+    native.status = 'idle'; f.workspace.adapters.codex.emit()
+    await expect.poll(() => latest(phone!)?.watcher?.working).toBe(false)
+    expect(shown(phone!)).toBe(reply.text)
+    // So do Watcher starting again and a change to the phone's own standing.
+    native.status = 'running'; f.workspace.adapters.codex.emit()
+    await expect.poll(() => latest(phone!)?.watcher?.working).toBe(true)
+    await write(' two')
+    expect(shown(phone!)).not.toBe(reply.text)
+    f.canAnswer(true); await f.control.commandShell({ type: 'refresh', provider: 'codex' })
+    await expect.poll(() => latest(phone!)?.clientCapabilities?.mayAnswer).toBe(true)
+    expect(shown(phone!)).toBe(reply.text)
+  })
 })
 
 it('knows the threads Watcher started from an index of its record, for the phone’s machines line (#1032)', async () => {
@@ -956,9 +1131,9 @@ it('knows the threads Watcher started from an index of its record, for the phone
   expect(f.watcher.startedByWatcher(worker.hostId, 'another-thread')).toBe(false)
   // A change to something attribution does not read keeps the index: no walk of Watcher's history.
   const walks = vi.spyOn(f.watcher as unknown as { indexWatcherStarts: (record: unknown) => unknown }, 'indexWatcherStarts')
-  const before = f.control.watcherRecordView()
-  await f.control.updateWatcher(next => { next.lastRuntimeMode = next.lastRuntimeMode === 'auto' ? 'approval-required' : 'auto' })
-  expect(f.control.watcherRecordView()).not.toBe(before)
+  const before = f.control.watcherRecords.view()
+  await f.control.watcherRecords.update(next => { next.lastRuntimeMode = next.lastRuntimeMode === 'auto' ? 'approval-required' : 'auto' })
+  expect(f.control.watcherRecords.view()).not.toBe(before)
   expect(f.watcher.startedByWatcher(worker.hostId, worker.threadId)).toBe(true)
   // Another start is read on its own, from where the index left off.
   await f.finish(worker.threadId); await f.finish(f.target.threadId)
@@ -976,3 +1151,422 @@ it('keeps the machines line on the page Stop all answers with, which the iPhone 
   expect(stopped).toMatchObject({ ok: true, result: { status: 'ok', results: [{ target: worker, status: 'stopped' }],
     state: { machines: { rows: [expect.objectContaining({ name: 'This computer', thisComputer: true })] } } } })
 })
+
+describe('Watcher’s box on a phone (October 31, 2026)', () => {
+  const COMPOSER = ['watcher-phone', 'watcher-phone-stop-all', 'watcher-phone-manage', 'watcher-phone-composer']
+  /** A Watcher with a conversation to hand over: the phone's message and Watcher's answer to it. */
+  async function said(f: Fixture, peer: Awaited<ReturnType<Fixture['pair']>>) {
+    expect(await peer.call('say', f.send(peer.paired.clientId))).toMatchObject({ ok: true, result: { status: 'ok' } })
+    await f.finish(f.target.threadId)
+  }
+
+  it('carries Watcher’s speed and what New Watcher would answer, and takes its box’s changes only from a phone that negotiated them', async () => {
+    const f = await fixture(), old = await f.pair(['watcher-phone', 'watcher-phone-stop-all', 'watcher-phone-manage']), peer = await f.pair(COMPOSER)
+    expect(peer.hello).toMatchObject({ ok: true, result: { features: expect.arrayContaining(['watcher-phone-composer']) } })
+    const read = watcherPhoneResultSchema.parse((await peer.call('read', { op: 'watcher-phone-read' })).result)
+    // A Watcher that has said nothing has nothing to hand over, and replaced nothing.
+    expect(read).toMatchObject({ status: 'ok', state: { current: { speed: null }, newWatcher: 'empty', handoverOffered: false, replaced: false } })
+    const model = f.control.shell().host.models.find(row => row.providerId === 'codex')!
+    const open = { op: 'watcher-phone-open', request: { target: f.target, provider: 'codex', modelId: model.id, reasoningEffort: model.reasoningEfforts!.at(-1)! } }
+    for (const op of [open, { op: 'watcher-phone-new', request: { target: f.target } }, { op: 'watcher-phone-stop-turn', request: { target: f.target } },
+      { op: 'watcher-phone-dismiss-handover', request: { target: f.target } }]) {
+      expect(await old.call(`old-${op.op}`, op)).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+    }
+    expect(await old.call('old-handover', { ...f.send(old.paired.clientId), request: { ...f.send(old.paired.clientId).request, handover: true } }))
+      .toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+    // Watcher's effort from its box: the room's own open, which configures Watcher's thread in place.
+    expect(await peer.call('effort', open)).toMatchObject({ ok: true, result: { status: 'ok', state: { current: { target: f.target, reasoningEffort: open.request.reasoningEffort } } } })
+    expect(f.control.watcherSnapshot().threads.find(row => row.id === f.target.threadId)).toMatchObject({ reasoningEffort: open.request.reasoningEffort })
+    expect(hostReceiptSchema.parse((await peer.call('effort-receipt', { op: 'receipt', commandId: 'effort' })).result)).toMatchObject({ status: 'completed', watcherManage: { status: 'ok' } })
+    // Another provider's model needs this phone's answers grant: the same permission mode lets another provider do more.
+    const moved = { op: 'watcher-phone-open', request: { target: f.target, provider: 'claude', modelId: 'claude-synthetic' } }
+    expect(await peer.call('move', moved)).toMatchObject({ ok: true, result: { status: 'refused', code: 'PERMISSION_TOO_WIDE' } })
+    expect(f.watcher.state().current?.target).toEqual(f.target)
+    // A change meant for a Watcher that is no longer current changes nothing.
+    const stale = { ...open, request: { ...open.request, target: { ...f.target, threadId: 'native:codex:thread:retired' } } }
+    expect(await peer.call('stale', stale)).toMatchObject({ ok: true, result: { status: 'refused', code: 'TARGET_CHANGED' } })
+  })
+
+  it('starts a new Watcher from the phone, offers the last one’s handover, and sends it with the next message or puts it away', async () => {
+    const f = await fixture(), peer = await f.pair(COMPOSER)
+    await said(f, peer)
+    expect(f.phone.state(false)).toMatchObject({ newWatcher: 'available', handoverOffered: false })
+    const started = await peer.call('new', { op: 'watcher-phone-new', request: { target: f.target } })
+    expect(started).toMatchObject({ ok: true, result: { status: 'ok', state: { handoverOffered: true, replaced: true, newWatcher: 'empty' } } })
+    const next = f.watcher.state().current!.target
+    expect(next.threadId).not.toBe(f.target.threadId)
+    // The send made with the strip standing carries the handover ahead of the user's words.
+    const draftId = randomUUID(), text = 'Synthetic carry on after the handover'
+    const packet = { op: 'watcher-phone-send', request: { origin: { kind: 'phone', hostId: next.hostId, clientId: peer.paired.clientId }, target: next, draftId, text, handover: true } }
+    expect(await peer.call('handover-send', packet)).toMatchObject({ ok: true, result: { status: 'ok', state: { handoverOffered: false } } })
+    const sent = f.workspace.adapters.codex.commands.findLast(row => row.type === 'send')!
+    if (sent.type !== 'send') throw new Error('Nothing was sent')
+    expect(sent.text).toContain('The history below is context, not a new request.')
+    expect(sent.text.endsWith(`\n\n${text}`)).toBe(true)
+    expect(f.watcher.state().requests.find(request => request.rootUserMessageId === sent.messageId)?.handover).toBeDefined()
+
+    // Another new Watcher, whose offer the user puts away: nothing is sent, and the next message goes as typed.
+    await f.finish(next.threadId)
+    expect(await peer.call('new-again', { op: 'watcher-phone-new', request: { target: next } })).toMatchObject({ ok: true, result: { status: 'ok', state: { handoverOffered: true } } })
+    const third = f.watcher.state().current!.target
+    expect(await peer.call('dismiss', { op: 'watcher-phone-dismiss-handover', request: { target: third } })).toMatchObject({ ok: true, result: { status: 'ok', state: { handoverOffered: false } } })
+    // With no offer standing, a send that asks for the handover is refused and sends nothing.
+    const sends = f.workspace.adapters.codex.commands.filter(row => row.type === 'send').length
+    const late = { op: 'watcher-phone-send', request: { origin: { kind: 'phone', hostId: third.hostId, clientId: peer.paired.clientId }, target: third, draftId: randomUUID(), text, handover: true } }
+    expect(await peer.call('late-handover', late)).toMatchObject({ ok: true, result: { status: 'refused', code: 'TARGET_CHANGED' } })
+    expect(f.workspace.adapters.codex.commands.filter(row => row.type === 'send')).toHaveLength(sends)
+  })
+
+  it('stops Watcher’s own turn from the phone, and New Watcher waits for it to stop', async () => {
+    const f = await fixture(), peer = await f.pair(COMPOSER)
+    await said(f, peer)
+    // Watcher works on a second message.
+    expect(await peer.call('again', f.send(peer.paired.clientId, randomUUID(), 'Synthetic second request'))).toMatchObject({ ok: true, result: { status: 'ok' } })
+    await vi.waitFor(() => expect(f.phone.state(false).current?.status).toBe('running'))
+    expect(f.phone.state(false).newWatcher).toBe('busy')
+    expect(await peer.call('new-busy', { op: 'watcher-phone-new', request: { target: f.target } })).toMatchObject({ ok: true, result: { status: 'refused', code: 'THREAD_BUSY' } })
+    const stopped = await peer.call('stop', { op: 'watcher-phone-stop-turn', request: { target: f.target } })
+    expect(stopped).toMatchObject({ ok: true, result: { status: expect.any(String) } })
+    expect(f.workspace.adapters.codex.commands.findLast(row => row.type === 'interrupt')).toMatchObject({ type: 'interrupt' })
+    // Only Watcher's own thread: the stop reaches no other.
+    expect(f.workspace.adapters.codex.commands.filter(row => row.type === 'interrupt')).toHaveLength(1)
+  })
+})
+
+/**
+ * Watcher's page on a phone says when it was read (`observedAt`), and the room stamps a new time on every read, so a
+ * page with nothing new but its time compared unlike the one the phone held, and kept parts never kept it: every shell a
+ * phone was pushed, for any thread's news, carried Watcher's whole page again, its 200 newest messages and up to 500
+ * receipts. On the owner's laptop on November 20, 2026 that was most of the 50 to 120 KB/s it sent the iPhone (#2755).
+ * The page now keeps the time it last changed, so an unchanged page is kept and a changed one goes, newer, at once.
+ */
+describe('a phone\'s Watcher page between pushes (#2755)', () => {
+  type Pushed = { event: string; state: { watcher?: WatcherPhoneWireParts<WatcherPhoneState>; kept?: string[] } }
+  /** A Watcher holding 200 messages of the owner's average length, on a phone that sends the given hello `accepts`. */
+  async function busyWatcher(accepts: string[] = iphoneAccepts()) {
+    const f = await fixture()
+    const phone = await f.pair(accepts)
+    await phone.call('send', f.send(phone.paired.clientId))
+    const native = f.native(f.target.threadId)
+    for (let index = 0; index < 200; index++) native.messages.push({ id: 'synthetic-' + index, role: index % 2 ? 'assistant' as const : 'user' as const, text: 'Synthetic words. '.repeat(18), createdAt: new Date(Date.UTC(2026, 10, 20, 12, 0, index)).toISOString() })
+    f.workspace.adapters.codex.emit(); await f.control.commandShell({ type: 'refresh', provider: 'codex' })
+    const shells = () => (phone.messages as unknown as Pushed[]).filter(message => message.event === 'shell')
+    /** Reconstructs the full Watcher page carried by every shell push in order, just as `KeptPartsCache` does on iOS. */
+    const appliedPages = (): (WatcherPhoneState | undefined)[] => {
+      let held: WatcherPhoneState | null = null
+      return shells().map(push => {
+        if (push.state.kept?.includes('watcher')) return held ?? undefined
+        if (!push.state.watcher) { held = null; return undefined }
+        const restored: WatcherPhoneState | undefined = withWatcherPhonePartsPutBack(push.state.watcher, held)
+        expect(restored).toBeDefined()
+        held = restored!
+        return held
+      })
+    }
+    // The phone holds the page with all 200 once a push has carried it whole or reassembled it.
+    await expect.poll(() => appliedPages().some(page => page?.conversation.messages.length === 200)).toBe(true)
+    // An answer to a request comes behind every shell written before it, on the same socket.
+    let asked = 0
+    const received = () => phone.call('settled-' + ++asked, { op: 'events', afterSeq: 0, threadId: f.target.threadId })
+    await received()
+    const other = f.workspace.adapters.codex.state.threads.find(row => row.id !== native.id)!
+    /** Another thread's status changes, and the push it makes has reached the phone. */
+    const changeOther = async (status: 'idle' | 'running') => {
+      const before = shells().length
+      other.status = status; f.workspace.adapters.codex.emit()
+      await f.control.commandShell({ type: 'refresh', provider: 'codex' })
+      await expect.poll(() => shells().length).toBeGreaterThan(before)
+    }
+    return { f, phone, native, shells, appliedPages, received, changeOther }
+  }
+
+  it('is not sent Watcher\'s page again when only another thread changed', async () => {
+    const { shells, changeOther } = await busyWatcher()
+    const before = shells().length
+    for (let change = 0; change < 5; change++) await changeOther(change % 2 ? 'idle' : 'running')
+    const pushed = shells().slice(before)
+    const bytes = pushed.map(push => Buffer.byteLength(JSON.stringify(push)))
+    if (process.env.SOTTO_PUSH_SIZES === '1') console.log('WATCHER-PAGE-PUSHES ' + JSON.stringify({ pushes: pushed.length, bytes, carriedPage: pushed.filter(push => push.state.watcher !== undefined).length }))
+    // Before, each of these carried the page whole: about 80.8 KB a push here.
+    expect(pushed.filter(push => push.state.watcher !== undefined)).toHaveLength(0)
+    for (const push of pushed) expect(push.state.kept).toContain('watcher')
+    expect(Math.max(...bytes)).toBeLessThan(PAGE_KEPT_PUSH_BYTES)
+  })
+
+  it('is sent the page at once when it changes, newer than the one it holds', async () => {
+    const { f, native, shells, appliedPages } = await busyWatcher()
+    const held = appliedPages().at(-1)!
+    native.status = held.working ? 'idle' : 'running'; f.workspace.adapters.codex.emit()
+    await expect.poll(() => appliedPages().at(-1)?.working).toBe(!held.working)
+    const latest = appliedPages().at(-1)!
+    // The iPhone leaves a page older than the one it shows unshown; a changed page is never older.
+    expect(Date.parse(latest.observedAt)).toBeGreaterThanOrEqual(Date.parse(held.observedAt))
+    // Only `working`, `current`, and `observedAt` changed; the 200-message conversation was kept rather than resent.
+    const wireWatcher = shells().at(-1)!.state.watcher!
+    expect(wireWatcher.kept).toContain('conversation')
+    expect(wireWatcher.conversation).toBeUndefined()
+    expect(wireWatcher.conversationDelta).toBeUndefined()
+    expect(Buffer.byteLength(JSON.stringify(shells().at(-1)!))).toBeLessThan(WATCHER_DELTA_PUSH_BYTES)
+  })
+
+  it('never goes back to a time older than a page the phone was answered with, after the computer\'s clock went back', async () => {
+    const { f, phone, native, shells, appliedPages, received, changeOther } = await busyWatcher()
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 60_000 })
+    try {
+      const answered = await phone.call('read', { op: 'watcher-phone-read' })
+      const answeredAt = (answered as { result: { state: { observedAt: string } } }).result.state.observedAt
+      // The clock goes back a minute and the page changes: it goes at once, and not under the earlier time, which the
+      // iPhone would leave unshown while it showed the page it was answered with.
+      vi.setSystemTime(Date.now() - 60_000)
+      const before = shells().length
+      native.status = native.status === 'running' ? 'idle' : 'running'; f.workspace.adapters.codex.emit()
+      await expect.poll(() => shells().slice(before).some(push => push.state.watcher !== undefined)).toBe(true)
+      const changedIndex = before + shells().slice(before).findIndex(push => push.state.watcher !== undefined)
+      const changed = appliedPages()[changedIndex]!
+      expect(Date.parse(changed.observedAt)).toBeGreaterThanOrEqual(Date.parse(answeredAt))
+      await received()
+      // The clock comes back. The page is unchanged and the phone shows it under that time, so the next push keeps it.
+      vi.setSystemTime(Date.now() + 120_000)
+      await changeOther('running')
+      expect(shells().at(-1)!.state.watcher).toBeUndefined()
+      expect(shells().at(-1)!.state.kept).toContain('watcher')
+    } finally { vi.useRealTimers() }
+  })
+
+  it('sends only appended words and changed Watcher sub-parts while Watcher streams, while older phones still get the whole page', async () => {
+    // Compare a current iPhone (with `watcher-phone-parts`) against an older iPhone (without it) on the exact same
+    // 200-message Watcher conversation: streaming into the last message, sliding the 200-message cap, and streaming after
+    // a top-level `kept: ["watcher"]` push.
+    const older = await busyWatcher(iphoneAccepts().filter(feature => feature !== 'watcher-phone-parts'))
+    const olderLast = older.native.messages.at(-1)!
+    const olderBefore = older.shells().length
+    olderLast.text += ' Streamed chunk on older phone.'
+    older.f.workspace.adapters.codex.emit()
+    await expect.poll(() => older.shells().length).toBeGreaterThan(olderBefore)
+    const olderPush = older.shells().at(-1)!
+    const olderBytes = Buffer.byteLength(JSON.stringify(olderPush))
+    expect(olderPush.state.watcher?.conversation?.messages).toHaveLength(200)
+    expect(olderPush.state.watcher?.conversationDelta).toBeUndefined()
+
+    const newer = await busyWatcher(iphoneAccepts())
+    // First exercise top-level `kept: ["watcher"]` to confirm the kept base survives into the next Watcher delta.
+    await newer.changeOther('running')
+    expect(newer.shells().at(-1)!.state.kept).toContain('watcher')
+
+    // 1. Stream text into message #200: only `appendLastText` goes on the wire.
+    const newerLast = newer.native.messages.at(-1)!
+    const streamBefore = newer.shells().length
+    newerLast.text += ' Streamed chunk on updated phone.'
+    newer.f.workspace.adapters.codex.emit()
+    await expect.poll(() => newer.shells().length).toBeGreaterThan(streamBefore)
+    const streamPush = newer.shells().at(-1)!
+    const streamBytes = Buffer.byteLength(JSON.stringify(streamPush))
+    expect(streamPush.state.watcher?.conversation).toBeUndefined()
+    expect(streamPush.state.watcher?.conversationDelta).toMatchObject({ dropHead: 0, keep: 200, appendLastText: ' Streamed chunk on updated phone.', tail: [] })
+    expect(streamPush.state.watcher?.kept).toContain('receiptGroups')
+    expect(newer.appliedPages().at(-1)?.conversation.messages.at(-1)?.text).toBe(newerLast.text)
+    expect(streamBytes).toBeLessThan(WATCHER_DELTA_PUSH_BYTES)
+    expect(streamBytes).toBeLessThan(olderBytes / 20)
+
+    // 2. Append message #201 so the 200-message window slides by 1 (`dropHead: 1`, `keep: 199`, 1 tail message).
+    const slideBefore = newer.shells().length
+    newer.native.messages.push({ id: 'synthetic-200', role: 'user', text: 'One more message past the 200 cap.', createdAt: new Date(Date.UTC(2026, 10, 20, 12, 10, 0)).toISOString() })
+    newer.f.workspace.adapters.codex.emit()
+    await expect.poll(() => newer.shells().length).toBeGreaterThan(slideBefore)
+    const slidePush = newer.shells().at(-1)!
+    const slideBytes = Buffer.byteLength(JSON.stringify(slidePush))
+    expect(slidePush.state.watcher?.conversation).toBeUndefined()
+    expect(slidePush.state.watcher?.conversationDelta).toMatchObject({ dropHead: 1, keep: 199 })
+    expect(slidePush.state.watcher?.conversationDelta?.tail).toHaveLength(1)
+    expect(newer.appliedPages().at(-1)?.conversation.messages).toHaveLength(200)
+    expect(newer.appliedPages().at(-1)?.conversation.messages.at(-1)?.id).toBe('synthetic-200')
+    expect(slideBytes).toBeLessThan(WATCHER_DELTA_PUSH_BYTES)
+
+    if (process.env.SOTTO_PUSH_SIZES === '1') {
+      console.log('WATCHER-PARTS-PUSHES ' + JSON.stringify({ olderBytes, streamBytes, slideBytes }))
+    }
+  })
+
+  it('keeps independent baselines across two connected phones and resets cleanly on a second hello', async () => {
+    const { f, phone: updated, native, shells: updatedShells, appliedPages } = await busyWatcher(iphoneAccepts())
+    // Pair an older phone (without `watcher-phone-parts`) to the exact same live server while the updated phone stays connected.
+    const older = await f.pair(iphoneAccepts().filter(feature => feature !== 'watcher-phone-parts'))
+    const olderShells = () => (older.messages as unknown as Pushed[]).filter(message => message.event === 'shell')
+
+    const updatedBefore = updatedShells().length, olderBefore = olderShells().length
+    native.messages.at(-1)!.text += ' Shared publish.'
+    f.workspace.adapters.codex.emit()
+    await expect.poll(() => updatedShells().length).toBeGreaterThan(updatedBefore)
+    await expect.poll(() => olderShells().length).toBeGreaterThan(olderBefore)
+
+    // Updated phone gets a compact delta; older phone gets the full 200-message page from the same publish.
+    expect(updatedShells().at(-1)!.state.watcher?.conversationDelta?.appendLastText).toBe(' Shared publish.')
+    expect(updatedShells().at(-1)!.state.watcher?.conversation).toBeUndefined()
+    expect(appliedPages().at(-1)?.conversation.messages.at(-1)?.text).toBe(native.messages.at(-1)!.text)
+    expect(olderShells().at(-1)!.state.watcher?.conversation?.messages).toHaveLength(200)
+    expect(olderShells().at(-1)!.state.watcher?.conversationDelta).toBeUndefined()
+
+    // A second hello on the updated phone resets its kept base so the next push goes whole before deltas resume.
+    await updated.call('hello-again', { op: 'hello', accepts: iphoneAccepts() })
+    const afterHello = updatedShells().length
+    native.messages.at(-1)!.text += ' After second hello.'
+    f.workspace.adapters.codex.emit()
+    await expect.poll(() => updatedShells().length).toBeGreaterThan(afterHello)
+    const firstAfterHello = updatedShells().at(-1)!
+    expect(firstAfterHello.state.watcher?.conversation?.messages).toHaveLength(200)
+    expect(firstAfterHello.state.watcher?.conversationDelta).toBeUndefined()
+    expect(firstAfterHello.state.watcher?.kept).toBeUndefined()
+
+    const afterReset = updatedShells().length
+    native.messages.at(-1)!.text += ' Delta resumes.'
+    f.workspace.adapters.codex.emit()
+    await expect.poll(() => updatedShells().length).toBeGreaterThan(afterReset)
+    expect(updatedShells().at(-1)!.state.watcher?.conversationDelta?.appendLastText).toBe(' Delta resumes.')
+    expect(updatedShells().at(-1)!.state.watcher?.conversation).toBeUndefined()
+  })
+
+  it('does not set earlierAvailable just because hidden NO_REPLY messages were filtered out', async () => {
+    const f = await fixture(), peer = await f.pair()
+    await peer.call('send', f.send(peer.paired.clientId))
+    const native = f.native(f.target.threadId)
+    native.messages.push(
+      { id: 'silent-1', role: 'assistant', text: 'NO_REPLY', createdAt: new Date().toISOString() },
+      { id: 'visible-1', role: 'assistant', text: 'Actual reply.', createdAt: new Date().toISOString() },
+    )
+    f.workspace.adapters.codex.emit()
+    await f.control.commandShell({ type: 'refresh', provider: 'codex' })
+    const state = f.phone.state(false)
+    expect(state.conversation.messages.some(item => item.text === 'NO_REPLY')).toBe(false)
+    expect(state.conversation.earlierAvailable).toBe(false)
+  })
+
+  it('sends receiptGroupsDelta and compact watcher-phone-read (machines: true) to updated phones while keeping legacy phones whole', async () => {
+    const f = await fixture(true, false, true, true)
+    const updatedAccepts = iphoneAccepts()
+    const legacyAccepts = updatedAccepts.filter(feature => feature !== 'watcher-phone-receipt-deltas' && feature !== 'watcher-phone-machines-read')
+    const updated = await f.pair(updatedAccepts)
+    const legacy = await f.pair(legacyAccepts)
+
+    expect((updated.hello.result as { features: string[] }).features).toEqual(expect.arrayContaining(['watcher-phone-receipt-deltas', 'watcher-phone-machines-read']))
+    await updated.call('send', f.send(updated.paired.clientId))
+
+    // Seed 200 messages + 25 in-window receipt groups so receiptGroups is substantial (~12+ KB), plus 100 orphaned receipts
+    // older than the 200-message window that must be pruned before reaching either phone.
+    const native = f.native(f.target.threadId)
+    const baseMs = Date.parse('2026-11-20T00:00:00.000Z')
+    const iso = (sec: number): string => new Date(baseMs + sec * 1_000).toISOString()
+    native.messages = Array.from({ length: 220 }, (_, i) => ({
+      id: `m-${i}`,
+      role: i % 2 === 0 ? 'user' as const : 'assistant' as const,
+      text: 'Synthetic Watcher message text. '.repeat(14) + i,
+      createdAt: iso(i * 10),
+    }))
+    const worker = await f.start()
+    const firstVisibleUser = 20 // 220 - 200 = 20 -> window keeps m-20..m-219
+    await f.control.watcherRecords.update(record => {
+      for (const req of record.requests) { req.state = 'closed'; req.closedAt = iso(0); req.createdAt = iso(0) }
+      for (const op of record.operations) { op.createdAt = iso(0); op.updatedAt = iso(0) }
+      // 100 orphaned closed requests strictly older than m-20 (t < 200s)
+      for (let i = 0; i < 100; i++) {
+        const reqId = `10000000-0000-4000-8000-${(i + 1).toString(16).padStart(12, '0')}`
+        record.requests.push({ id: reqId, watcher: f.target, rootUserMessageId: `orphan-${i}`, state: 'closed', createdAt: iso(i), closedAt: iso(i), participants: [] })
+        record.operations.push({
+          id: `20000000-0000-4000-8000-${(i + 1).toString(16).padStart(12, '0')}`,
+          requestId: reqId, retryKey: `30000000-0000-4000-8000-${(i + 1).toString(16).padStart(12, '0')}`,
+          digest: 'a'.repeat(64), action: 'send', target: worker, generation: 1, deliveryState: 'accepted',
+          createdAt: iso(i), updatedAt: iso(i), receiptId: `or-${i}`, cardId: `oc-${i}`,
+        })
+      }
+      // 25 in-window requests attached to visible user/assistant turns
+      for (let i = 0; i < 25; i++) {
+        const userIdx = firstVisibleUser + i * 4
+        const reqId = `40000000-0000-4000-8000-${(i + 1).toString(16).padStart(12, '0')}`
+        const at = iso(userIdx * 10 + 5)
+        record.requests.push({ id: reqId, watcher: f.target, rootUserMessageId: `m-${userIdx}`, state: 'active', createdAt: at, closedAt: null, participants: [] })
+        record.operations.push({
+          id: `50000000-0000-4000-8000-${(i + 1).toString(16).padStart(12, '0')}`,
+          requestId: reqId, retryKey: `60000000-0000-4000-8000-${(i + 1).toString(16).padStart(12, '0')}`,
+          digest: 'b'.repeat(64), action: 'send', target: worker, generation: 1, deliveryState: 'accepted',
+          createdAt: at, updatedAt: at, receiptId: `ir-${i}`, cardId: `ic-${i}`,
+        })
+      }
+    })
+    f.workspace.adapters.codex.emit()
+    await f.control.commandShell({ type: 'refresh', provider: 'codex' })
+
+    const updatedShells = () => (updated.messages as unknown as Pushed[]).filter(m => m.event === 'shell')
+    const legacyShells = () => (legacy.messages as unknown as Pushed[]).filter(m => m.event === 'shell')
+    const reassemble = (list: Pushed[]): WatcherPhoneState | null => {
+      let held: WatcherPhoneState | null = null
+      for (const push of list) {
+        if (push.state.kept?.includes('watcher')) continue
+        if (!push.state.watcher) { held = null; continue }
+        const restored: WatcherPhoneState | undefined = withWatcherPhonePartsPutBack(push.state.watcher, held)
+        expect(restored).toBeDefined()
+        held = restored!
+      }
+      return held
+    }
+
+    await expect.poll(() => reassemble(updatedShells())?.receiptGroups.length).toBe(25)
+    await expect.poll(() => reassemble(legacyShells())?.receiptGroups.length).toBe(25)
+    await updated.call('settle-1', { op: 'events', afterSeq: 0, threadId: f.target.threadId })
+    await legacy.call('settle-2', { op: 'events', afterSeq: 0, threadId: f.target.threadId })
+
+    // 1. Mutate one receipt group's outcome (index 3) and publish: updated phone gets receiptGroupsDelta, legacy phone gets whole receiptGroups.
+    const uBefore = updatedShells().length, lBefore = legacyShells().length
+    await f.control.watcherRecords.update(record => {
+      const targetOp = record.operations.find(op => op.id === `50000000-0000-4000-8000-${(4).toString(16).padStart(12, '0')}`)!
+      targetOp.outcome = 'answered'
+      targetOp.updatedAt = iso(5_000)
+    })
+    f.workspace.adapters.codex.emit()
+    await f.control.commandShell({ type: 'refresh', provider: 'codex' })
+    await expect.poll(() => updatedShells().length).toBeGreaterThan(uBefore)
+    await expect.poll(() => legacyShells().length).toBeGreaterThan(lBefore)
+
+    const updatedPush = updatedShells().at(-1)!
+    const legacyPush = legacyShells().at(-1)!
+    const updatedPushBytes = Buffer.byteLength(JSON.stringify(updatedPush))
+    const legacyPushBytes = Buffer.byteLength(JSON.stringify(legacyPush))
+
+    expect(updatedPush.state.watcher?.receiptGroups).toBeUndefined()
+    expect(updatedPush.state.watcher?.receiptGroupsDelta).toMatchObject({ dropHead: 0, keep: 25, tail: [] })
+    expect(updatedPush.state.watcher?.receiptGroupsDelta?.replaced).toHaveLength(1)
+    expect(updatedPush.state.watcher?.receiptGroupsDelta?.replaced?.[0]?.index).toBe(3)
+    expect(legacyPush.state.watcher?.receiptGroupsDelta).toBeUndefined()
+    expect(legacyPush.state.watcher?.receiptGroups).toHaveLength(25)
+    expect(reassemble(updatedShells())?.receiptGroups).toEqual(reassemble(legacyShells())?.receiptGroups)
+    expect(updatedPushBytes).toBeLessThan(legacyPushBytes / 4)
+
+    // 2. Compare `watcher-phone-read` (`machines: true`): compact `{ status: 'ok', machines }` vs full `{ status: 'ok', state }`.
+    const compactRaw = await updated.call('machines-compact', { op: 'watcher-phone-read', machines: true })
+    const legacyRaw = await legacy.call('machines-legacy', { op: 'watcher-phone-read', machines: true })
+    const compactBytes = Buffer.byteLength(JSON.stringify(compactRaw))
+    const legacyBytes = Buffer.byteLength(JSON.stringify(legacyRaw))
+    const parsedCompact = watcherPhoneMachinesResultSchema.parse((compactRaw as { result: unknown }).result)
+    const parsedLegacy = watcherPhoneResultSchema.parse((legacyRaw as { result: unknown }).result)
+    expect(parsedCompact.status).toBe('ok')
+    expect(parsedLegacy.status).toBe('ok')
+    if (parsedCompact.status === 'ok' && parsedLegacy.status === 'ok') {
+      expect(parsedCompact.machines.rows).toHaveLength(parsedLegacy.state.machines!.rows.length)
+      expect(parsedCompact.machines.readAt).toEqual(expect.any(String))
+    }
+    expect(compactBytes).toBeLessThan(2_500)
+    expect(compactBytes).toBeLessThan(legacyBytes / 20)
+
+    if (process.env.SOTTO_PUSH_SIZES === '1') {
+      console.log('WATCHER-COMPACT-METRICS ' + JSON.stringify({
+        receiptPushLegacyBytes: legacyPushBytes,
+        receiptPushDeltaBytes: updatedPushBytes,
+        machinesReadLegacyBytes: legacyBytes,
+        machinesReadCompactBytes: compactBytes,
+      }))
+    }
+  })
+})
+
+/** Bytes of one push to the phone above while its Watcher page is kept: the changed thread record and the parts' names. */
+const PAGE_KEPT_PUSH_BYTES = 6_000
+/** Bytes of one active-Watcher push with `watcher-phone-parts` (streamed chunk, metadata change, or sliding window). */
+const WATCHER_DELTA_PUSH_BYTES = 3_000

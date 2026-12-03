@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { createAgentControl } from '../fixtures/agentControlFixture'
 import { testCredentials } from '../fixtures/testCredentials'
+import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -8,7 +9,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { AgentControl } from '../../src/main/agents/control'
 
 import { codexFixture, nativeRequestId, rolloutLine } from '../fixtures/codexFixture'
-import type { CodexProcess } from '../../src/main/agents/codexProcess'
+import type { CodexProcess } from '../../src/main/agents/providers/codex/codexProcess'
 import { immediatePublishScheduler } from '../fixtures/publishScheduler'
 import { promptImageOf } from '../fixtures/stagedImages'
 
@@ -29,8 +30,9 @@ async function create(f: Awaited<ReturnType<typeof fixture>>, threadId = randomU
   return { threadId, result }
 }
 /** The thread's own app-server process, for a test that holds its pipes. */
+/** The thread's app-server process. Under the test runner the provider launcher has no worker, so it is the `spawn` child. */
 function threadChild(f: Awaited<ReturnType<typeof codexFixture>>, threadId: string) {
-  return (f.adapter as unknown as { runtimes: Map<string, { server: CodexProcess }> }).runtimes.get(threadId)!.server['child']
+  return (f.adapter as unknown as { runtimes: Map<string, { server: CodexProcess }> }).runtimes.get(threadId)!.server['child'] as unknown as ChildProcessWithoutNullStreams
 }
 async function startControl(f: Awaited<ReturnType<typeof fixture>>) {
   const credentials = await testCredentials(join(f.root, 'vault'), { mode: 'plain' })
@@ -427,6 +429,8 @@ describe('Codex App Server provider adapter', () => {
     await f.script({ reject: 'turn/start', delay: { method: 'turn/start', ms: 3000 } })
     expect(await f.host.execute({ type: 'send', threadId, commandId: 'send', messageId: 'message', text: 'Rejected input' })).toEqual({ accepted: false, uncertain: true })
     await expect.poll(async () => JSON.parse(await readFile(join(f.root, 'codex-threads.json'), 'utf8'))[threadId].origins.length).toBe(0)
+    // Looked at, so its rollout is read each second (#992).
+    f.host.observeThreads?.([threadId])
     const directory = join(f.root, 'home', 'sessions', '2026', '09', '10'); await mkdir(directory, { recursive: true })
     await writeFile(join(directory, `rollout-2026-09-10-${await f.realId(threadId)}.jsonl`), JSON.stringify({
       timestamp: new Date().toISOString(), ordinal: 1, type: 'event_msg', payload: { type: 'user_message', message: 'Rejected input' },
@@ -482,6 +486,42 @@ describe('Codex App Server provider adapter', () => {
     await f.host.execute({ ...command, approved: false })
     await expect.poll(async () => (await f.driver.requests()).some(r => r.id !== undefined && r.result !== undefined)).toBe(true)
     expect((await f.driver.requests()).some(r => r.result?.decision === 'accept')).toBe(false)
+  })
+  // Issue #2149: a form with nothing to fill in is a confirmation. Words never answer it; Deny declines and Allow once accepts.
+  it('answers an empty Codex form only with Allow once or Deny', async () => {
+    const f = await fixture(); const { threadId } = await create(f)
+    const confirm = { questions: [], mode: 'form', serverName: 'node_repl', message: 'Allow Computer Use to use "Sotto"?', requestedSchema: { type: 'object', properties: {} } }
+    await f.action(threadId, { type: 'question', text: 'Allow Computer Use to use "Sotto"?', method: 'mcpServer/elicitation/request', params: confirm })
+    await expect.poll(async () => (await f.host.snapshot()).threads[0]!.requests.length).toBe(1)
+    const denied = (await f.host.snapshot()).threads[0]!.requests[0]!
+    expect(denied).toMatchObject({ kind: 'permission', confirmation: true })
+    for (const answer of ['yes', 'no', '{}']) {
+      await expect(f.host.execute({ type: 'answer', commandId: randomUUID(), threadId, requestId: denied.id, answer })).rejects.toThrow('Choose Allow once or Deny.')
+    }
+    expect((await f.driver.requests()).some(r => r.id === nativeRequestId(denied.id) && r.result !== undefined)).toBe(false)
+    await f.host.execute({ type: 'answer', commandId: randomUUID(), threadId, requestId: denied.id, answer: '', approved: false, permissionChoice: 'decline' })
+    await expect.poll(async () => (await f.driver.requests()).find(r => r.id === nativeRequestId(denied.id))?.result).toEqual({ action: 'decline', content: null })
+    await f.action(threadId, { type: 'question', text: 'Allow Computer Use to use "Sotto"?', method: 'mcpServer/elicitation/request', params: confirm })
+    await expect.poll(async () => (await f.host.snapshot()).threads[0]!.requests.length).toBe(1)
+    const allowed = (await f.host.snapshot()).threads[0]!.requests[0]!
+    await f.host.execute({ type: 'answer', commandId: randomUUID(), threadId, requestId: allowed.id, answer: '', approved: true, permissionChoice: 'accept' })
+    await expect.poll(async () => (await f.driver.requests()).find(r => r.id === nativeRequestId(allowed.id))?.result).toEqual({ action: 'accept', content: {} })
+  })
+  // Issue #2154: typed fields reach Codex in their own types, and a refused value sends nothing.
+  it('answers a typed Codex form with a JSON boolean, number and array', async () => {
+    const f = await fixture(); const { threadId } = await create(f)
+    await f.action(threadId, { type: 'question', text: 'Release?', method: 'mcpServer/elicitation/request', params: { questions: [], requestedSchema: { type: 'object', required: ['proceed', 'copies'], properties: {
+      proceed: { type: 'boolean', title: 'Proceed?' }, copies: { type: 'integer', minimum: 1, maximum: 5 }, tags: { type: 'array', items: { type: 'string', enum: ['a', 'b'] } } } } } })
+    await expect.poll(async () => (await f.host.snapshot()).threads[0]!.requests.length).toBe(1)
+    const request = (await f.host.snapshot()).threads[0]!.requests[0]!
+    expect(request.questions!.map(question => [question.id, question.unavailableReason])).toEqual([['proceed', undefined], ['copies', undefined], ['tags', undefined]])
+    await expect(f.host.execute({ type: 'answer', commandId: randomUUID(), threadId, requestId: request.id, answer: '',
+      questionAnswers: { proceed: { optionIds: ['true'] }, copies: { optionIds: [], text: '9' } } })).rejects.toThrow('Answer with a whole number from 1 to 5.')
+    expect((await f.driver.requests()).some(r => r.id === nativeRequestId(request.id) && r.result !== undefined)).toBe(false)
+    await f.host.execute({ type: 'answer', commandId: randomUUID(), threadId, requestId: request.id, answer: '',
+      questionAnswers: { proceed: { optionIds: ['true'] }, copies: { optionIds: [], text: '2' }, tags: { optionIds: ['a', 'b'] } } })
+    await expect.poll(async () => (await f.driver.requests()).find(r => r.id === nativeRequestId(request.id))?.result)
+      .toEqual({ action: 'accept', content: { proceed: true, copies: 2, tags: ['a', 'b'] } })
   })
   it.each(['item/tool/requestUserInput', 'mcpServer/elicitation/request'])('delivers question answers for %s', async method => {
     const f = await fixture(); const { threadId } = await create(f)

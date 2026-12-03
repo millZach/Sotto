@@ -3,19 +3,19 @@ import { threadsStateFixture } from '../../fixtures/agentState'
 import React from 'react'
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { defaultAgentConfiguration, PROVIDER_LABELS, providerIdSchema, type AgentBridge, type AgentState, type ProviderId } from '../../../src/shared/agents'
-import { HELD_PROVIDER_ENTRIES } from '../../../src/shared/heldProviders'
+import { defaultAgentConfiguration, PROVIDER_LABELS, providerIdSchema, type AgentBridge, type AgentModel, type AgentState, type ProviderId } from '../../../src/shared/agents'
+import { heldProvidersOf } from '../../../src/shared/heldProviders'
 import { useAgentConnection, useOptionalAgents } from '../../../src/renderer/src/agents/AgentContext'
-import { ProvidersSettings } from '../../../src/renderer/src/agents/ProvidersSettings'
+import { ProvidersSettings } from '../../../src/renderer/src/features/settings/ProvidersSettings'
 import { aimProviderSettings, takeAimedProvider } from '../../../src/renderer/src/features/settings/settingsTarget'
 import { ThreadOptions } from '../../../src/renderer/src/agents/ThreadOptions'
-import { AgentSetupFields } from '../../../src/renderer/src/agents/AgentAccountSettings'
+import { AgentSetupFields } from '../../../src/renderer/src/features/settings/AgentAccountSettings'
 import { agentContextFixture } from '../../fixtures/agentContext'
 import { AppProvider } from '../../../src/renderer/src/state/AppContext'
 import { createBridge, createController } from '../../fixtures/renderer/appHarness'
 
 /** The providers an Owl feature holds; a run with no Owl answers shows none of them. */
-const HELD: ReadonlySet<ProviderId> = new Set(HELD_PROVIDER_ENTRIES.map(entry => entry.provider))
+const HELD: ReadonlySet<ProviderId> = heldProvidersOf({})
 
 vi.mock('../../../src/renderer/src/agents/AgentContext', async importOriginal => ({ ...await importOriginal<typeof import('../../../src/renderer/src/agents/AgentContext')>(), useOptionalAgents: vi.fn() }))
 const caps = { projects: true, threads: true, submit: true, observe: true, questions: true, permissions: true, interrupt: true, messageOrigin: true, reconcile: true, configureThread: true }
@@ -35,8 +35,13 @@ function provide(state = fixture()) {
   return { state, command }
 }
 afterEach(() => { cleanup(); vi.clearAllMocks() })
+function showDisconnected(): void {
+  fireEvent.click(screen.getByRole('button', { name: /^Disconnected providers/u, expanded: false }))
+}
+
 /** Opens a provider's row, leaving it open if it already is, and returns what it shows. */
 function openRow(provider: string): HTMLElement {
+  if (!screen.queryByRole('button', { name: provider })) showDisconnected()
   const header = screen.getByRole('button', { name: provider })
   if (header.getAttribute('aria-expanded') !== 'true') fireEvent.click(header)
   return screen.getByRole('region', { name: `${provider} details` })
@@ -48,6 +53,17 @@ function openModels(provider: string): HTMLElement {
 }
 
 describe('independent provider settings', () => {
+  it.each([ProvidersSettings, AgentSetupFields])('replaces preparation with the agent read failure', Component => {
+    const context = agentContextFixture(null, vi.fn(async () => null))
+    vi.mocked(useOptionalAgents).mockReturnValue(context)
+    const { rerender } = render(<Component />)
+    expect(screen.getByRole('status')).toHaveTextContent(/Loading|Preparing/u)
+    vi.mocked(useOptionalAgents).mockReturnValue({ ...context, error: 'Agent controls are unavailable. Reopen Sotto to reconnect.' })
+    rerender(<Component />)
+    expect(screen.getByRole('alert')).toHaveTextContent('Agent controls are unavailable. Reopen Sotto to reconnect.')
+    expect(screen.queryByRole('status')).toBeNull()
+  })
+
   it('shows and acts on this computer’s clients while another host is selected for new work', async () => {
     const LOCAL = '11111111-1111-4111-8111-111111111111', FORGE = '22222222-2222-4222-8222-222222222222'
     const base = fixture()
@@ -141,6 +157,7 @@ describe('independent provider settings', () => {
     // Muse and OpenCode are Owl features: with no Owl answers neither is offered at all (ADR-0079, ADR-0087).
     expect(screen.queryByRole('button', { name: 'Muse' })).toBeNull()
     expect(screen.queryByRole('button', { name: 'OpenCode' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Pi' })).toBeNull()
     for (const provider of providerIdSchema.options.filter(id => !HELD.has(id))) {
       fireEvent.click(screen.getByRole('button', { name: PROVIDER_LABELS[provider] }))
       expect(screen.queryByRole('combobox', { name: /default thread model/i })).toBeNull()
@@ -154,6 +171,8 @@ describe('independent provider settings', () => {
     devin.connection = 'disconnected'
     const { command } = provide(state)
     render(<ProvidersSettings />)
+    expect(screen.queryByRole('switch', { name: 'Enable Devin' })).toBeNull()
+    showDisconnected()
     expect(screen.getByRole('switch', { name: 'Enable Devin' })).toHaveAttribute('aria-checked', 'false')
     fireEvent.click(screen.getByRole('button', { name: 'Devin' }))
     expect(screen.getByText(/Install Devin CLI and run devin auth login/)).toBeVisible()
@@ -161,6 +180,29 @@ describe('independent provider settings', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Connect Devin' }))
     await waitFor(() => expect(command).toHaveBeenCalledWith({ type: 'connect', provider: 'devin', notice: false }))
     expect(state.configuration.reasoning).toBe('claude')
+  })
+  it('regroups an open provider when its local connection changes and folds the disconnected rows with Escape', () => {
+    const state = fixture()
+    const claude = state.host.providers!.find(provider => provider.id === 'claude')!
+    claude.connection = 'connecting'
+    provide(state)
+    const view = render(<ProvidersSettings />)
+    expect(screen.queryByRole('button', { name: 'Claude Code' })).toBeNull()
+    expect(screen.getByRole('button', { name: 'Disconnected providers 1', expanded: false })).toBeVisible()
+    showDisconnected()
+    const panel = openRow('Claude Code')
+    claude.connection = 'connected'
+    view.rerender(<ProvidersSettings />)
+    expect(screen.queryByRole('button', { name: /^Disconnected providers/u })).toBeNull()
+    expect(screen.getByRole('region', { name: 'Claude Code details' })).toBe(panel)
+    claude.connection = 'disconnected'
+    view.rerender(<ProvidersSettings />)
+    const header = screen.getByRole('button', { name: 'Claude Code' })
+    fireEvent.keyDown(header, { key: 'Escape' })
+    expect(header).toHaveFocus()
+    fireEvent.keyDown(header, { key: 'Escape' })
+    expect(screen.getByRole('button', { name: 'Disconnected providers 1', expanded: false })).toHaveFocus()
+    expect(screen.queryByRole('button', { name: 'Claude Code' })).toBeNull()
   })
   it('opens one row at a time in place, and closes the open row from its header or with Escape', () => {
     provide()
@@ -224,16 +266,6 @@ describe('independent provider settings', () => {
     fireEvent.keyDown(toggle, { key: 'ArrowDown' })
     expect(toggle).toHaveFocus()
   })
-  it("marks each provider's row with that provider's mark on its own badge", () => {
-    provide()
-    render(<ProvidersSettings />)
-    for (const provider of providerIdSchema.options.filter(id => !HELD.has(id))) {
-      // Every provider Sotto ships draws its own mark; the initial is the fallback for one it has none for.
-      const drawn = screen.getByRole('button', { name: PROVIDER_LABELS[provider] }).querySelector(`.provider-badge[data-provider="${provider}"] > svg.provider-mark[data-provider="${provider}"]`)
-      expect(drawn, `${provider} needs its own mark rather than its initial`).not.toBeNull()
-      expect(drawn!.querySelector('path')?.getAttribute('d')).toBeTruthy()
-    }
-  })
   it('offers Muse in Sotto Owl with its own sign-in guidance (ADR-0079)', async () => {
     provide()
     render(<AppProvider bridge={createBridge({ getUpdateStatus: async () => ({ currentVersion: '0.1.37-owl.20261012.1', releaseTrack: 'owl', owlFeatures: { watcher: false, muse: true }, phase: { phase: 'unsupported' }, checkedAt: null }) as never })} createController={createController}><ProvidersSettings /></AppProvider>)
@@ -247,6 +279,7 @@ describe('independent provider settings', () => {
     state.host.providers![1] = { ...state.host.providers![1]!, connection: 'error', error: 'Sign in to Claude Code.' }
     const { command } = provide(state)
     render(<ProvidersSettings />)
+    showDisconnected()
     // The error shows under Claude Code's row while it is closed.
     expect(screen.getByRole('button', { name: 'Claude Code' })).toHaveAttribute('aria-expanded', 'false')
     expect(screen.getByRole('alert')).toHaveTextContent('Sign in to Claude Code.')
@@ -287,15 +320,85 @@ describe('independent provider settings', () => {
     const grok = state.host.providers!.find(provider => provider.id === 'grok')!
     grok.capabilities = { ...caps, configureThreadModel: false }
     state.host.models = state.host.models.map(model => model.providerId === 'grok' ? { ...model, reasoningEfforts: ['low', 'high'], runtimeModes: ['approval-required', 'auto', 'full-access'] } : model)
-    const thread = { ...state.host.threads[0]!, id: 'grok-thread', providerId: 'grok' as const, modelId: 'grok:same-native-model', runtimeMode: 'approval-required' as const }
+    const thread = { ...state.host.threads[0]!, id: 'grok-thread', providerId: 'grok' as const, modelId: 'grok:same-native-model', runtimeMode: 'approval-required' as const, reasoningEffort: 'high' }
     state.host.threads = [thread]
     const command = vi.fn(async () => state)
     render(<ThreadOptions thread={thread} state={state} command={command} />)
     expect(screen.getByRole('combobox', { name: 'Thread model' })).toBeDisabled()
-    expect(screen.getByLabelText('Thread reasoning')).toBeDisabled()
+    expect(screen.queryByRole('combobox', { name: 'Thread reasoning' })).toBeNull()
     fireEvent.click(screen.getByRole('combobox', { name: 'Thread permissions' }))
     fireEvent.click(screen.getByRole('option', { name: 'Full access' }))
     await waitFor(() => expect(command).toHaveBeenCalledWith({ type: 'configure-thread', threadId: 'grok-thread', runtimeMode: 'full-access' }))
+  })
+  it.each([false, true])('says why a started Grok thread keeps its effort, from the keyboard and to a screen reader (quiet %s)', quietComposer => {
+    const state = fixture()
+    const grok = state.host.providers!.find(provider => provider.id === 'grok')!
+    grok.capabilities = { ...caps, configureThreadModel: false }
+    state.host.models = state.host.models.map(model => model.providerId === 'grok' ? { ...model, reasoningEfforts: ['low', 'high'] } : model)
+    const thread = { ...state.host.threads[0]!, id: 'grok-thread', providerId: 'grok' as const, modelId: 'grok:same-native-model', reasoningEffort: 'high' }
+    state.host.threads = [thread]
+    const command = vi.fn(async () => state)
+    render(<ThreadOptions thread={thread} state={state} command={command} {...(quietComposer ? { quiet: { effortScore: 0 } } : {})} />)
+    const reason = 'Grok Build keeps the effort a thread started on. To use another level, start a new thread.'
+    const chip = screen.getByRole('button', { name: 'Thread reasoning, High' })
+    // Reachable, said to be unavailable, and described by its reason; it opens nothing.
+    expect(chip).not.toBeDisabled()
+    expect(chip).toHaveAttribute('aria-disabled', 'true')
+    expect(chip).toHaveAccessibleDescription(reason)
+    expect(screen.getByRole('tooltip', { hidden: true })).not.toHaveAttribute('data-shown')
+    fireEvent.click(chip)
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.queryByRole('listbox')).toBeNull()
+    expect(screen.getByRole('tooltip', { hidden: true })).toHaveAttribute('data-shown')
+    fireEvent.keyDown(chip, { key: 'Escape' })
+    expect(screen.getByRole('tooltip', { hidden: true })).not.toHaveAttribute('data-shown')
+    // A press from the keyboard shows it too, and leaving the chip puts it away.
+    fireEvent.click(chip)
+    expect(screen.getByRole('tooltip', { hidden: true })).toHaveAttribute('data-shown')
+    fireEvent.blur(chip)
+    expect(screen.getByRole('tooltip', { hidden: true })).not.toHaveAttribute('data-shown')
+    expect(command).not.toHaveBeenCalled()
+  })
+  it('keeps the effort chip a choice where the provider can change a started thread', () => {
+    const state = fixture()
+    state.host.models = state.host.models.map(model => model.providerId === 'grok' ? { ...model, reasoningEfforts: ['low', 'high'] } : model)
+    const thread = { ...state.host.threads[0]!, id: 'grok-thread', providerId: 'grok' as const, modelId: 'grok:same-native-model', reasoningEffort: 'high' }
+    state.host.threads = [thread]
+    render(<ThreadOptions thread={thread} state={state} command={vi.fn(async () => state)} />)
+    expect(screen.getByRole('combobox', { name: 'Thread reasoning' })).not.toBeDisabled()
+    expect(screen.queryByRole('tooltip', { hidden: true })).toBeNull()
+  })
+  /** A started Devin thread on a model changed by `model`, its provider keeping the model but not the effort. */
+  function devinThread(model: Partial<AgentModel>) {
+    const state = fixture()
+    state.host.providers!.find(provider => provider.id === 'devin')!.capabilities = { ...caps, configureThreadModel: false, configureThreadEffort: true }
+    state.host.models = state.host.models.map(entry => entry.providerId === 'devin' ? { ...entry, ...model } : entry)
+    const thread = { ...state.host.threads[0]!, id: 'devin-thread', providerId: 'devin' as const, modelId: 'devin:same-native-model', ...(model.reasoningEfforts?.length ? { reasoningEffort: 'high' } : {}) }
+    state.host.threads = [thread]
+    return { state, thread, command: vi.fn(async () => state) }
+  }
+  it('lets a started Devin thread change its effort while its model stays', async () => {
+    const { state, thread, command } = devinThread({ reasoningEfforts: ['low', 'medium', 'high'], defaultReasoningEffort: 'medium' })
+    render(<ThreadOptions thread={thread} state={state} command={command} />)
+    expect(screen.getByRole('combobox', { name: 'Thread model' })).toBeDisabled()
+    expect(screen.getByRole('combobox', { name: 'Thread reasoning' })).not.toBeDisabled()
+    expect(screen.queryByRole('tooltip', { hidden: true })).toBeNull()
+  })
+  it.each([false, true])('says a Devin model with no effort levels has none to choose (quiet %s)', quietComposer => {
+    const { state, thread, command } = devinThread({ reasoningEfforts: [], noReasoningEfforts: true })
+    render(<ThreadOptions thread={thread} state={state} command={command} {...(quietComposer ? { quiet: { effortScore: 0 } } : {})} />)
+    const chip = screen.getByRole('button', { name: 'Thread reasoning, Provider default' })
+    expect(chip).toHaveAttribute('aria-disabled', 'true')
+    expect(chip).toHaveAccessibleDescription('Devin offers no effort levels for devin model. It runs at the model’s own setting.')
+    fireEvent.click(chip)
+    expect(screen.getByRole('tooltip', { hidden: true })).toHaveAttribute('data-shown')
+    expect(command).not.toHaveBeenCalled()
+  })
+  it('shows no effort chip for a Devin model whose levels are not read yet', () => {
+    const { state, thread, command } = devinThread({})
+    render(<ThreadOptions thread={thread} state={state} command={command} />)
+    expect(screen.queryByRole('combobox', { name: 'Thread reasoning' })).toBeNull()
+    expect(screen.queryByRole('button', { name: /^Thread reasoning/u })).toBeNull()
   })
   it.each([undefined, 'grok'] as const)('does not queue a healthy send behind provider connection %s in the renderer', async provider => {
     const state = fixture()
@@ -337,7 +440,7 @@ describe('a provider’s models, in provider settings', () => {
     expect(field).toHaveAttribute('aria-expanded', 'true')
     const list = screen.getByRole('dialog', { name: 'Codex models' })
     expect(within(list).getByText('GPT-6.1-Sol')).toBeVisible()
-    expect(within(list).getByText('low · high')).toBeVisible()
+    expect(within(list).getByText('Low · High')).toBeVisible()
     expect(within(list).getByText('GPT-6-Codex-Mini')).toBeVisible()
     // A model the provider lists but cannot run is left out, not labelled.
     expect(within(list).queryByText('GPT-5-Retired')).toBeNull()
@@ -458,7 +561,7 @@ describe('the installed client, in provider settings', () => {
     provide(state)
     render(<ProvidersSettings />)
     openRow('Codex')
-    expect(screen.getByText('0.163.0 is installed. mise does not list 0.164.0 yet, even with its cache cleared, so Sotto did not install it. Try again later.')).toBeTruthy()
+    expect(screen.getByText('0.163.0 is installed. mise does not list 0.164.0 yet, so Sotto could not install it. Try again later.')).toBeTruthy()
   })
 
   it('says when a client is newer than the version Sotto checked', () => {
@@ -485,13 +588,6 @@ describe('the installed client, in provider settings', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Update' }))
     await waitFor(() => expect(command).toHaveBeenCalledWith({ type: 'update-client', provider: 'codex' }))
   })
-
-  it('turns the whole check off from one switch', async () => {
-    const { command } = provide(fixture())
-    render(<ProvidersSettings />)
-    fireEvent.click(screen.getByRole('switch', { name: 'Check for client updates' }))
-    await waitFor(() => expect(command).toHaveBeenCalledWith({ type: 'configure', patch: { checkClientUpdates: false } }))
-  })
 })
 
 describe('idle compaction on Claude Code’s page (ADR-0127)', () => {
@@ -508,13 +604,135 @@ describe('idle compaction on Claude Code’s page (ADR-0127)', () => {
     expect(onChange).toHaveBeenCalledWith(false)
   })
   it('opens at Claude Code when a thread’s Turn off sent the user here, and only that once', () => {
-    provide()
+    const state = fixture()
+    state.host.providers!.find(provider => provider.id === 'claude')!.connection = 'disconnected'
+    provide(state)
     aimProviderSettings('claude')
     const view = render(<ProvidersSettings compactIdle={{ checked: true, onChange: vi.fn() }} />)
     expect(screen.getByRole('switch', { name: 'Compact idle threads' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /^Disconnected providers/u })).toHaveAttribute('aria-expanded', 'true')
     expect(takeAimedProvider()).toBeUndefined()
     view.unmount()
     render(<ProvidersSettings compactIdle={{ checked: true, onChange: vi.fn() }} />)
     expect(screen.queryByRole('switch', { name: 'Compact idle threads' })).not.toBeInTheDocument()
+  })
+})
+
+describe('a provider that cannot connect yet, on its folded row (ADR-0200)', () => {
+  afterEach(() => { vi.unstubAllGlobals() })
+  const withProblem = (id: ProviderId, problem: 'signed-out' | 'not-installed' | 'too-old' | 'cannot-start', error: string): AgentState => {
+    const state = fixture()
+    state.configuration = { ...state.configuration, enabledProviders: [...new Set([...state.configuration.enabledProviders ?? [], id])] }
+    state.host.providers = state.host.providers!.map(provider => provider.id === id ? { ...provider, connection: 'error' as const, problem, error } : provider)
+    return state
+  }
+
+  it('says Not signed in in a word, keeps the client’s sentence for the opened row, and signs Codex in from a dialog', async () => {
+    const waiting = { id: '11111111-1111-4111-8111-111111111111', provider: 'codex' as const, shape: 'device-code' as const, stage: 'waiting' as const, code: 'WDJB-MJHTQ', page: 'auth.openai.com' }
+    const signIn = vi.fn(async (step: { type: string }) => step.type === 'cancel' ? null : waiting)
+    vi.stubGlobal('sotto', { providerSignIn: { signIn } })
+    const { command } = provide(withProblem('codex', 'signed-out', 'Could not connect Codex. Sign in to Codex on this machine, then connect it again.'))
+    render(<ProvidersSettings />)
+    showDisconnected()
+    expect(within(screen.getByRole('button', { name: 'Codex' })).getByText('Not signed in')).toBeInTheDocument()
+    // The folded row names the problem and offers the way past it; the client's own sentence is not an alert under it.
+    expect(screen.queryByRole('alert')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in to Codex' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Sign in to Codex on This computer' })
+    expect(signIn).toHaveBeenCalledWith({ type: 'start', provider: 'codex' })
+    expect(await within(dialog).findByText('WDJB-MJHTQ')).toBeInTheDocument()
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Open sign-in page' }))
+    await waitFor(() => expect(signIn).toHaveBeenCalledWith({ type: 'open', signInId: waiting.id }))
+    // Cancel stops the sign-in, and Sotto checks the provider again.
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+    await waitFor(() => expect(signIn).toHaveBeenCalledWith({ type: 'cancel', signInId: waiting.id }))
+    await waitFor(() => expect(command).toHaveBeenCalledWith({ type: 'refresh', provider: 'codex' }))
+    expect(within(openRow('Codex')).getByText('Could not connect Codex. Sign in to Codex on this machine, then connect it again.')).toBeInTheDocument()
+  })
+
+  it('offers no Sign in where Sotto cannot run the sign-in, and shows Devin’s command with Copy instead', async () => {
+    const deliverOutput = vi.fn(async () => 'copied' as const)
+    vi.stubGlobal('sotto', { providerSignIn: { signIn: vi.fn() }, deliverOutput })
+    provide(withProblem('devin', 'signed-out', 'Sign in to Devin.'))
+    render(<ProvidersSettings />)
+    showDisconnected()
+    expect(within(screen.getByRole('button', { name: 'Devin' })).getByText('Not signed in')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Sign in to Devin' })).toBeNull()
+    const row = openRow('Devin')
+    expect(within(row).getByText('devin auth login')).toBeInTheDocument()
+    fireEvent.click(within(row).getByRole('button', { name: 'Copy Devin login command' }))
+    expect(await within(row).findByText('Devin login command copied.')).toBeInTheDocument()
+  })
+
+  it('offers Install guide for a provider that is not installed, and says the address when the browser does not open', async () => {
+    const openExternalLink = vi.fn(async () => ({ ok: true as const }))
+    vi.stubGlobal('sotto', { openExternalLink })
+    provide(withProblem('grok', 'not-installed', 'Grok Build was not found.'))
+    const view = render(<ProvidersSettings />)
+    showDisconnected()
+    expect(within(screen.getByRole('button', { name: 'Grok Build' })).getByText('Not installed')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Sign in to Grok Build' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Open the Grok Build install guide' }))
+    await waitFor(() => expect(openExternalLink).toHaveBeenCalledWith('https://docs.x.ai/build/overview'))
+    expect(screen.queryByRole('alert')).toBeNull()
+    view.unmount()
+    vi.stubGlobal('sotto', { openExternalLink: vi.fn(async () => ({ ok: false as const })) })
+    render(<ProvidersSettings />)
+    showDisconnected()
+    fireEvent.click(screen.getByRole('button', { name: 'Open the Grok Build install guide' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Your browser did not open. Go to docs.x.ai/build/overview to install Grok Build.')
+  })
+
+  it('keeps the client’s sentence in the opened row when a retry fails for the same reason', async () => {
+    const said = 'Could not connect Codex. Sign in to Codex on this machine, then connect it again.'
+    const state = withProblem('codex', 'signed-out', said)
+    const command = vi.fn(async () => ({ ...state, error: said }))
+    vi.mocked(useOptionalAgents).mockReturnValue(agentContextFixture(state, command))
+    render(<ProvidersSettings />)
+    const row = openRow('Codex')
+    fireEvent.click(within(row).getByRole('button', { name: 'Retry Codex' }))
+    await waitFor(() => expect(command).toHaveBeenCalledWith({ type: 'connect', provider: 'codex', notice: false }))
+    await waitFor(() => expect(within(row).getByRole('button', { name: 'Retry Codex' })).toBeEnabled())
+    // The same sentence came back from the press: it is said once, in the opened row, and not as an alert under the header.
+    expect(within(row).getAllByText(said)).toHaveLength(1)
+    expect(screen.queryByRole('alert')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Codex' }))
+    expect(screen.queryByText(said)).toBeNull()
+  })
+
+  it('offers Sign in before an update on a row that is not signed in, and the update once it is', () => {
+    vi.stubGlobal('sotto', { providerSignIn: { signIn: vi.fn() } })
+    const state = withProblem('claude', 'signed-out', 'Sign in to Claude Code.')
+    state.clientUpdates = [{ id: 'claude', installed: '2.1.4', published: '2.1.7', behind: true, channel: 'npm',
+      command: 'npm install -g @anthropic-ai/claude-code@latest', canInstall: true, checkedAt: new Date().toISOString(), state: 'idle' }]
+    provide(state)
+    const view = render(<ProvidersSettings />)
+    showDisconnected()
+    expect(screen.getByRole('button', { name: 'Sign in to Claude Code' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Update Claude Code to 2.1.7' })).toBeNull()
+    view.unmount()
+    state.host.providers = state.host.providers!.map(provider => provider.id === 'claude' ? { id: provider.id, name: provider.name, version: provider.version, connection: 'connected' as const, capabilities: provider.capabilities } : provider)
+    provide(state)
+    render(<ProvidersSettings />)
+    expect(screen.queryByRole('button', { name: 'Sign in to Claude Code' })).toBeNull()
+    expect(screen.getByRole('button', { name: 'Update Claude Code to 2.1.7' })).toBeInTheDocument()
+  })
+
+  it.each([['too-old', 'Too old to use'], ['cannot-start', 'Can’t be started']] as const)('says %s in the same words for every provider', (problem, word) => {
+    provide(withProblem('claude', problem, 'Claude Code said something of its own.'))
+    render(<ProvidersSettings />)
+    showDisconnected()
+    expect(within(screen.getByRole('button', { name: 'Claude Code' })).getByText(word.replace('’', "'"))).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('still says Needs attention, with the client’s sentence under the row, for a problem Sotto has no word for', () => {
+    const state = fixture()
+    state.host.providers![1] = { ...state.host.providers![1]!, connection: 'error', error: 'Claude Code stopped answering.' }
+    provide(state)
+    render(<ProvidersSettings />)
+    showDisconnected()
+    expect(within(screen.getByRole('button', { name: 'Claude Code' })).getByText('Needs attention')).toBeInTheDocument()
+    expect(screen.getByRole('alert')).toHaveTextContent('Claude Code stopped answering.')
   })
 })

@@ -16,6 +16,16 @@ msgstr ""
 msgid "“{reason}”"
 msgstr ""
 
+#. placeholder {0}: hold.tries + 1
+#: src/renderer/src/watcher/WatcherHoldBand.tsx
+msgid "{0, plural, =1 {Failing since {since}} other {Failing since {since} · # tries}}"
+msgstr ""
+
+#. placeholder {0}: models.length
+#: src/renderer/src/features/models3d/ModelsPage.tsx
+msgid "{0, plural, one {# 3D model} other {# 3D models}}"
+msgstr ""
+
 #. placeholder {0}: entry.starting
 #: src/renderer/src/watcher/WatcherMachines.tsx
 msgid "{0, plural, one {# placed here, starting} other {# placed here, starting}}"
@@ -26,6 +36,123 @@ msgstr ""
 msgid "{0, plural, one {and # more} other {and # more}}"
 msgstr ""
 
+#. placeholder {0}: failures.length
+#: src/renderer/src/watcher/WatcherGlance.tsx
+msgid "{0, plural, one {Dismiss the failed turn in {threads} thread} other {Dismiss the failed turns in {threads} threads}}"
+msgstr ""
+
+#. placeholder {0}: carried.moved
+#: src/renderer/src/watcher/WatcherNew.tsx
+msgid "{0, plural, one {It is in the queue below, paused.} other {They are in the queue below, paused.}}"
+msgstr ""
+
+#. placeholder {0}: chosen.length
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "{0, plural, one {Move # thread} other {Move # threads}}"
+msgstr ""
+
+#. placeholder {0}: carried.moved
+#: src/renderer/src/watcher/WatcherNew.tsx
+msgid "{0, plural, one {One message you wrote had not sent.} other {# messages you wrote had not sent.}}"
+msgstr ""
+
+#. placeholder {0}: going.length
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "{0, plural, one {Watcher proposes moving # thread to {machine}. Nothing moves until you press Move.} other {Watcher proposes moving # threads to {machine}. Nothing moves until you press Move.}}"
+msgstr ""
+
+#. placeholder {0}: proposal.threads.filter(item => item.ticked).length
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "{0, plural, one {You chose # of the threads Watcher proposed moving to {machine}.} other {You chose # of the threads Watcher proposed moving to {machine}.}}"
+msgstr ""
+
+#. placeholder {0}: hold.pullRequests
+#: src/renderer/src/watcher/WatcherHoldBand.tsx
+msgid "{0, plural, other {All # from pull requests.}}"
+msgstr ""
+
+#. placeholder {0}: record.completedTurns
+#. placeholder {1}: planned ?? '∞'
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "{0} / {1} turns"
+msgstr ""
+
+#. placeholder {0}: item.letter
+#. placeholder {1}: item.first
+#. placeholder {2}: item.of
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "{0} by {1} of {2}"
+msgstr ""
+
+#. placeholder {0}: item.finding
+#. placeholder {1}: item.confirmed
+#. placeholder {2}: item.rejected
+#. placeholder {3}: item.unchecked
+#. placeholder {4}: item.of
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "{0} confirmed by {1}, rejected by {2}, unchecked by {3} of {4}"
+msgstr ""
+
+#. placeholder {0}: card.machine
+#. placeholder {1}: card.model.instead
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "{0} doesn’t have {1}"
+msgstr ""
+
+#. placeholder {0}: preview.files
+#. placeholder {1}: preview.bytes
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "{0} files · {1} bytes"
+msgstr ""
+
+#. placeholder {0}: item.finding
+#. placeholder {0}: item.letter
+#. placeholder {1}: item.count
+#. placeholder {2}: item.of
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "{0} for {1} of {2}"
+msgstr ""
+
+#. How the news Sotto holds for Watcher splits.
+#. placeholder {0}: hold.pullRequests
+#: src/renderer/src/watcher/WatcherHoldBand.tsx
+msgid "{0} from pull requests, {threads} from threads."
+msgstr ""
+
+#. placeholder {0}: planned.words ?? ''
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "{0} It waits on its card in Watcher’s conversation for your press before it moves."
+msgstr ""
+
+#. The model a moved thread runs on there, and the machine
+#. placeholder {0}: planned.model.name
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "{0} on {machine}"
+msgstr ""
+
+#. placeholder {0}: referencePreview.files
+#. placeholder {1}: referencePreview.bytes
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "{0} reference files · {1} bytes"
+msgstr ""
+
+#. placeholder {0}: objection.seat
+#. placeholder {1}: objection.passage
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "{0} says this passage misstates it: “{1}”"
+msgstr ""
+
+#. The model a moved thread runs on the other machine
+#. placeholder {0}: card.model.name
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "{0} there"
+msgstr ""
+
+#. placeholder {0}: other.name
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "{0}, shared from another tailnet"
+msgstr ""
+
 #: src/renderer/src/features/help/HelpView.tsx
 msgid "{about}, {system}. No account with Sotto and no telemetry.<0/>Transcription runs on this computer; AI cleanup uses your OpenRouter account."
 msgstr ""
@@ -34,12 +161,32 @@ msgstr ""
 msgid "{activeThreads, plural, one {{detail} · {sessions} provider session} other {{detail} · {sessions} provider sessions}}"
 msgstr ""
 
+#: src/renderer/src/watcher/checkQueueWords.ts
+msgid "{ahead, plural, one {Waiting for {machine}’s check to finish. # ahead.} other {Waiting for {machine}’s checks to finish. # ahead.}}"
+msgstr ""
+
+#: src/renderer/src/watcher/checkQueueWords.ts
+msgid "{ahead, plural, one {Waiting for this computer’s check to finish. # ahead.} other {Waiting for this computer’s checks to finish. # ahead.}}"
+msgstr ""
+
 #: src/renderer/src/features/usage/UsageOverview.tsx
 msgid "{all} tokens in all"
 msgstr ""
 
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "{answers} of {cap} today, on your own provider account."
+msgstr ""
+
+#: src/renderer/src/watcher/checkQueueWords.ts
+msgid "{at, plural, one {# ahead} other {# ahead}}"
+msgstr ""
+
 #: src/renderer/src/features/memory/MemoryInspector.tsx
 msgid "{authority} (memory does not grant permission)"
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherReceipts.tsx
+msgid "{branch} is red: checks failed on {head}, its newest commit whose checks have finished."
 msgstr ""
 
 #: src/renderer/src/features/usage/UsageOverview.tsx
@@ -58,6 +205,11 @@ msgstr ""
 msgid "{clients, plural, one {# client} other {# clients}}"
 msgstr ""
 
+#. {cost} is what a 3D model being made has cost so far, such as "20 credits".
+#: src/renderer/src/features/models3d/ModelsPage.tsx
+msgid "{cost}, counted while it is made"
+msgstr ""
+
 #: src/renderer/src/watcher/WatcherOwnChange.tsx
 msgid "{count, plural, =1 {Hide the file} other {Hide the {files} files}}"
 msgstr ""
@@ -74,6 +226,10 @@ msgstr ""
 msgid "{count, plural, one {{name}, # thread} other {{name}, # threads}}"
 msgstr ""
 
+#: src/renderer/src/watcher/WatcherOwnChange.tsx
+msgid "{count, plural, one {{overseer} changed {files} file itself.} other {{overseer} changed {files} files itself.}}"
+msgstr ""
+
 #: src/renderer/src/features/usage/UsageOverview.tsx
 msgid "{count, plural, one {{range}: {shown} prompt} other {{range}: {shown} prompts}}"
 msgstr ""
@@ -82,12 +238,36 @@ msgstr ""
 msgid "{count, plural, one {{shown} prompt in this range} other {{shown} prompts in this range}}"
 msgstr ""
 
+#: src/renderer/src/watcher/checkQueueWords.ts
+msgid "{count, plural, one {# check waiting} other {# checks waiting}}"
+msgstr ""
+
 #: src/renderer/src/watcher/machineWords.ts
 msgid "{count, plural, one {# more machine. Show every machine} other {# more machines. Show every machine}}"
 msgstr ""
 
 #: src/renderer/src/watcher/machineWords.ts
 msgid "{count, plural, one {# more} other {# more}}"
+msgstr ""
+
+#: src/renderer/src/watcher/checkQueueWords.ts
+msgid "{count, plural, one {# waiting} other {# waiting}}"
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherQuestions.tsx
+msgid "{count, plural, one {↑ Watcher’s question} other {↑ # questions from Watcher}}"
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherNew.tsx
+msgid "{count, plural, one {It can’t stop one thread on {host}} other {It can’t stop # threads on {host}}}"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "{count, plural, one {Move # thread to {named}?} other {Move # threads to {named}?}}"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "{count, plural, one {Move # thread} other {Move # threads}}"
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherStopAll.tsx
@@ -106,8 +286,24 @@ msgstr ""
 msgid "{count, plural, one {Watcher changed {files} file itself.} other {Watcher changed {files} files itself.}}"
 msgstr ""
 
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "{count, plural, one {You asked to move # thread to {machine}. Sotto reports its move here.} other {You asked to move # threads to {machine}. Sotto reports each move here.}}"
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherAsks.tsx
+msgid "{count, plural, other {# choices}}"
+msgstr ""
+
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "{count} of {total}"
+msgstr ""
+
 #: src/renderer/src/watcher/WatcherMachines.tsx
 msgid "{cpus, plural, one {# CPU} other {# CPUs}}"
+msgstr ""
+
+#: src/renderer/src/features/models3d/ModelsPage.tsx
+msgid "{credits, plural, one {# credit this month} other {# credits this month}}"
 msgstr ""
 
 #: src/renderer/src/features/dictate/JournalStats.tsx
@@ -166,6 +362,14 @@ msgstr ""
 msgid "{files, plural, one {{fileCount} file, {size}} other {{fileCount} files, {size}}}"
 msgstr ""
 
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "{finding} cites a source though the question needs no research, unchecked"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "{finding} rests on a command, unchecked"
+msgstr ""
+
 #: src/renderer/src/features/updates/updateAll.ts
 msgid "{finished} of {total} done"
 msgstr ""
@@ -199,6 +403,30 @@ msgstr ""
 
 #: src/renderer/src/watcher/machineWords.ts
 msgid "{free} of {all} available. Short on memory"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveSuggestion.tsx
+msgid "{fromName} is busy and short on memory, and {toName} has room."
+msgstr ""
+
+#: src/renderer/src/watcher/MoveSuggestion.tsx
+msgid "{fromName} is busy, and {toName} has room."
+msgstr ""
+
+#: src/renderer/src/watcher/MoveSuggestion.tsx
+msgid "{fromName} is short on memory, and {toName} has room."
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherHoldBand.tsx
+msgid "{held, plural, =0 {Sotto holds news until then.} other {Sotto is holding # news until then.}}"
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherHoldBand.tsx
+msgid "{held, plural, other {Sotto holds news and tries again every few minutes. Holding # so far.}}"
+msgstr ""
+
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "{host} is added."
 msgstr ""
 
 #: src/renderer/src/features/updates/updateAll.ts
@@ -258,16 +486,16 @@ msgstr ""
 msgid "{language}, {model}. Kept on this computer only."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "{languages}. {size}, from GitHub."
-msgstr ""
-
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "{languages}. Ready."
-msgstr ""
-
 #: src/renderer/src/features/performance/MainActivityParts.tsx
 msgid "{left} seconds left"
+msgstr ""
+
+#: src/renderer/src/features/usage/UsageCharts.tsx
+msgid "{length, plural, one {No prompts for # day} other {No prompts for # days}}"
+msgstr ""
+
+#: src/renderer/src/features/usage/UsageCharts.tsx
+msgid "{length, plural, one {No tokens for # day} other {No tokens for # days}}"
 msgstr ""
 
 #: src/renderer/src/features/dictate/journalFacts.ts
@@ -300,6 +528,15 @@ msgstr ""
 msgid "{lower} window"
 msgstr ""
 
+#. placeholder {0}: planned.model.instead
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "{machine} doesn’t have {0}"
+msgstr ""
+
+#: src/renderer/src/watcher/checkQueueWords.ts
+msgid "{machine} runs one check at a time. The rest wait here in the order they were asked for, whoever asked."
+msgstr ""
+
 #: src/renderer/src/watcher/machineWords.ts
 msgid "{machines, plural, one {# machine} other {# machines}}"
 msgstr ""
@@ -320,6 +557,11 @@ msgstr ""
 msgid "{model}, from {provider}"
 msgstr ""
 
+#. The model offers no reasoning effort levels
+#: src/renderer/src/features/council/CouncilSeats.tsx
+msgid "{modelName} has none"
+msgstr ""
+
 #: src/renderer/src/components/SpeechModelStatus.tsx
 msgid "{modelName} on this computer"
 msgstr ""
@@ -335,6 +577,10 @@ msgstr ""
 
 #: src/renderer/src/watcher/WatcherGlance.tsx
 msgid "{more} more need you. Show all threads"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamDesks.tsx
+msgid "{more} more threads did not fit."
 msgstr ""
 
 #: src/renderer/src/watcher/machineWords.ts
@@ -361,8 +607,16 @@ msgstr ""
 msgid "{name} does not report the memory a new process could have, so Watcher treats its memory as unknown, not plentiful."
 msgstr ""
 
+#: src/renderer/src/watcher/TeamDesks.tsx
+msgid "{name} has no threads to show."
+msgstr ""
+
 #: src/renderer/src/features/usage/usagePresentation.ts
 msgid "{name} hasn't reported its limits on {host} yet."
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherReceipts.tsx
+msgid "{name} in “{title}” has checks running."
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherMachines.tsx
@@ -377,12 +631,29 @@ msgstr ""
 msgid "{name} is offline. Its figures appear when it reconnects."
 msgstr ""
 
+#. Watcher's provider fails every turn. {name} is a provider, such as Claude Code.
+#: src/renderer/src/watcher/WatcherHoldBand.tsx
+msgid "{name} isn’t answering."
+msgstr ""
+
 #: src/renderer/src/features/usage/usagePresentation.ts
 msgid "{name} isn't connected on {host}."
 msgstr ""
 
 #: src/renderer/src/features/usage/UsageView.tsx
 msgid "{name} limits read just now"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "{name} pressed Link again. Press it too to keep the link."
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "{name} read your desk {count} times, from {from}, while their desks were open."
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "{name} read your desk."
 msgstr ""
 
 #: src/renderer/src/features/usage/usagePresentation.ts
@@ -393,16 +664,16 @@ msgstr ""
 msgid "{name} runs an older Sotto host that does not report its load. Watcher treats it as unknown, never idle. Update it in Settings, under Hosts & phones."
 msgstr ""
 
+#: src/renderer/src/features/council/CouncilSeats.tsx
+msgid "{Name} runs in the cloud, so its claims about the code will be unchecked."
+msgstr ""
+
 #: src/renderer/src/features/updates/updateAll.ts
 msgid "{name} runs Sotto host {to}."
 msgstr ""
 
 #: src/renderer/src/features/updates/updateAll.ts
 msgid "{name} was not updated."
-msgstr ""
-
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "{name}, by {maker}"
 msgstr ""
 
 #. A filter on the Usage page and its current choice: "Date range: Last 30 days"
@@ -430,6 +701,50 @@ msgstr ""
 msgid "{name}: use not reported, the {noun} resets {resetsLong}"
 msgstr ""
 
+#: src/renderer/src/watcher/TeamDesks.tsx
+msgid "{name}'s"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "{name}'s computer can't reach this one."
+msgstr ""
+
+#: src/renderer/src/watcher/TeammateMessages.tsx
+msgid "{name}'s computer did not answer. Nothing is waiting to send. Ask again when it is on."
+msgstr ""
+
+#: src/renderer/src/watcher/TeammateMessages.tsx
+msgid "{name}'s computer has answered as many asks as it takes today. Nothing was run. Ask again tomorrow."
+msgstr ""
+
+#: src/renderer/src/watcher/TeammateMessages.tsx
+msgid "{name}'s computer has taken a lot of asks in the last few minutes. Nothing was run. Ask again in ten minutes."
+msgstr ""
+
+#: src/renderer/src/watcher/TeammateMessages.tsx
+msgid "{name}'s computer is still answering another ask. Nothing was run. Ask again in a minute."
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "{name}'s computer may be off, or not shared with you. {name} shares it from Tailscale's Machines page. Then check again."
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "{name}'s computer may be off. Check again when it is on."
+msgstr ""
+
+#: src/renderer/src/watcher/TeammateMessages.tsx
+msgid "{name}'s computer no longer has this link. Nothing was asked. Make a new code on the Teams tab to link again."
+msgstr ""
+
+#: src/renderer/src/watcher/TeammateMessages.tsx
+msgid "{name}'s computer turned this ask down. Nothing was run."
+msgstr ""
+
+#: src/renderer/src/watcher/TeamDesks.tsx
+msgid "{name}'s desk"
+msgstr ""
+
 #: src/renderer/src/features/usage/UsageOverview.tsx
 #: src/renderer/src/features/usage/UsageView.tsx
 msgid "{name}'s history appears after its host update."
@@ -455,6 +770,22 @@ msgstr ""
 msgid "{name}’s memory changed during the reading, so Watcher treats it as unknown until the next one."
 msgstr ""
 
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "{name}'s Sotto is too old to check a link. Asks and desks still work. Ask {name} to update it, then check again."
+msgstr ""
+
+#: src/renderer/src/watcher/TeammateMessages.tsx
+msgid "{name}'s Watcher"
+msgstr ""
+
+#: src/renderer/src/watcher/TeammateMessages.tsx
+msgid "{name}'s Watcher asked about merge priority."
+msgstr ""
+
+#: src/renderer/src/watcher/TeammateMessages.tsx
+msgid "{name}'s Watcher asked what you are working on."
+msgstr ""
+
 #: src/renderer/src/features/usage/usagePresentation.ts
 msgid "{named} window"
 msgstr ""
@@ -463,8 +794,17 @@ msgstr ""
 msgid "{oldCount, plural, one {{oldNames} counts only its Sotto threads until its host update.} other {{oldNames} count only their Sotto threads until their hosts update.}}"
 msgstr ""
 
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "{one} can’t move to {named} now"
+msgstr ""
+
 #: src/renderer/src/features/starting/startingView.ts
 msgid "{pendingCount, plural, one {{names} has not answered in 10 seconds. Sotto keeps trying in the background.} other {{names} have not answered in 10 seconds. Sotto keeps trying in the background.}}"
+msgstr ""
+
+#. {percent} is Meshy's percent for the step it is on; {step} is that step, such as "Step 2 of 2: painting the texture".
+#: src/renderer/src/features/models3d/modelPanels.tsx
+msgid "{percent}% · {step}"
 msgstr ""
 
 #: src/renderer/src/features/updates/UpdateAllCard.tsx
@@ -477,6 +817,10 @@ msgstr ""
 
 #: src/renderer/src/features/usage/UsageOverview.tsx
 msgid "{placeTokens} tokens"
+msgstr ""
+
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "{project} is added."
 msgstr ""
 
 #: src/renderer/src/features/usage/UsageModels.tsx
@@ -503,12 +847,21 @@ msgstr ""
 msgid "{provider} doesn't report tokens."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/AgentsStep.tsx
-msgid "{ready} of {total} ready. Settings › Providers manages them later."
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "{readyName} is ready."
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "{refused} turned down."
 msgstr ""
 
 #: src/renderer/src/features/usage/UsageOverview.tsx
 msgid "{rest} more in <0>Models</0>"
+msgstr ""
+
+#. {reveal} is "Show in File Explorer" or the like; {file} is a file's name.
+#: src/renderer/src/features/models3d/ModelsPage.tsx
+msgid "{reveal}: {file}"
 msgstr ""
 
 #: src/renderer/src/features/usage/UsageOverview.tsx
@@ -547,10 +900,6 @@ msgstr ""
 msgid "{shown}. Show this computer’s load and what runs there."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/ThreadsTour.tsx
-msgid "{shownStop} of {shownStops}"
-msgstr ""
-
 #: src/renderer/src/components/CleanupModelFields.tsx
 msgid "{slug} on {server}"
 msgstr ""
@@ -571,8 +920,20 @@ msgstr ""
 msgid "{text} for {model}"
 msgstr ""
 
+#: src/renderer/src/features/models3d/ModelsPage.tsx
+msgid "{threads, plural, one {from # thread} other {from # threads}}"
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherHoldBand.tsx
+msgid "{threads, plural, other {All # from threads.}}"
+msgstr ""
+
 #: src/renderer/src/features/usage/UsageSubscriptions.tsx
 msgid "{timePercent}% of the time left"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveSuggestion.tsx
+msgid "{title} can’t move to {toName} now. Nothing was moved."
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherStopAll.tsx
@@ -580,11 +941,24 @@ msgid "{title} may still be running."
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherAsks.tsx
+msgid "{title} no longer waits on you"
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherAsks.tsx
 msgid "{title} no longer waits on you."
+msgstr ""
+
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "{title}: {where}"
 msgstr ""
 
 #: src/renderer/src/features/usage/UsageOverview.tsx
 msgid "{topShare} of prompts"
+msgstr ""
+
+#. {total} is "90 credits this month"; {where} lists computers, as in "this computer and forge".
+#: src/renderer/src/features/models3d/ModelsPage.tsx
+msgid "{total}, across {where}"
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherOwnChange.tsx
@@ -615,6 +989,14 @@ msgstr ""
 msgid "{waiting, plural, one {# needs you} other {# need you}}"
 msgstr ""
 
+#: src/renderer/src/watcher/WatcherGlance.tsx
+msgid "{waiting, plural, one {Show # thread that needs you} other {Show # threads that need you}}"
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherGlance.tsx
+msgid "{waiting, plural, one {Show what needs you} other {Show the # things that need you}}"
+msgstr ""
+
 #: src/renderer/src/watcher/WatcherStopAll.tsx
 msgid "{waitingCount, plural, =1 {One is waiting on {hosts} to confirm.} other {# are waiting on {hosts} to confirm.}}"
 msgstr ""
@@ -641,6 +1023,19 @@ msgstr ""
 
 #: src/renderer/src/features/usage/usagePresentation.ts
 msgid "{when}, in {away}"
+msgstr ""
+
+#. A Council figure's button: its letter or Chair, its model, what it is doing, then what a press does
+#: src/renderer/src/features/council/CouncilChamber.tsx
+msgid "{who}, {model}, {now}. Open its thread"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "{who}, {when}"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "{who}’s model, {model}, holds less than this conversation and may lose its start."
 msgstr ""
 
 #. A computer's, in "Still reading {scanningList} history"
@@ -720,48 +1115,130 @@ msgstr ""
 msgid "<0>{sottoShare}</0> of tokens and <1>{sottoPromptShare}</1> of prompts were in Sotto."
 msgstr ""
 
+#: src/renderer/src/features/help/HelpView.tsx
+msgid "<0>Parakeet Ultra</0>, by Moondream. Setup suggests it."
+msgstr ""
+
+#: src/renderer/src/features/help/HelpView.tsx
+msgid "<0>Parakeet v3</0> or <1>v2</1>, by NVIDIA."
+msgstr ""
+
 #: src/renderer/src/components/SpeechModelStatus.tsx
 msgid "<0>Ready.</0> {size} on this computer."
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "0: unusable; 5: useful with substantial gaps; 10: fully meets the goal with specific evidence."
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "10,000 files · 100 MiB per capture · 20 MiB per binary · 1 GiB retained per Climb."
+msgstr ""
+
+#: src/renderer/src/features/models3d/ModelsPage.tsx
+msgid "3D model · Meshy · made from a photo"
+msgstr ""
+
+#. {computer} is the name of the paired host that holds the 3D model, as in forge.
+#: src/renderer/src/features/models3d/ModelsPage.tsx
+msgid "3D model · Meshy · made from a photo · on {computer}"
+msgstr ""
+
+#: src/renderer/src/features/models3d/ModelsPage.tsx
+msgid "3D model · Meshy · made from words"
+msgstr ""
+
+#. {computer} is the name of the paired host that holds the 3D model, as in forge.
+#: src/renderer/src/features/models3d/ModelsPage.tsx
+msgid "3D model · Meshy · made from words · on {computer}"
+msgstr ""
+
+#. A Settings page, named in its rail and its heading: every 3D model Meshy made for a thread. Other messages name it as "Settings > 3D models".
+#: src/renderer/src/features/models3d/ModelsPage.tsx
+msgid "3D models"
+msgstr ""
+
+#: src/renderer/src/watcher/checkQueueWords.ts
+msgid "A check"
 msgstr ""
 
 #: src/renderer/src/features/usage/UsageOverview.tsx
 msgid "A dash means the provider didn't report that number. It isn't zero. A ≥ means some records left a number out, so the figure is at least that."
 msgstr ""
 
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "a decision"
+msgstr ""
+
 #: src/renderer/src/components/SpeechModelStatus.tsx
 msgid "A downloaded file did not match the published one, so Sotto deleted it."
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "a fact to check"
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherReceipts.tsx
 msgid "a new thread"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "A project is a folder your agents work in, usually a Git repository. Threads start in it."
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "A project is a folder your agents work in, usually a Git repository. Open the sidebar, press Add project and choose one."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "A safe local field for testing your clipboard or shortcut."
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "A project is a folder your agents work in, usually a Git repository. Press Add project and choose one."
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherReceipts.tsx
+msgid "A pull request in “{title}” has checks running."
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "A question whose words are not kept"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "a review"
+msgstr ""
+
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "A speech model is chosen. Dictation works as soon as it is ready."
 msgstr ""
 
 #: src/renderer/src/features/help/HelpView.tsx
-msgid "A speech model transcribes your speech on this computer. Choose it in Settings → Dictation, under Speech model: Parakeet Ultra, by Moondream, which setup suggests, or Parakeet v3 or v2, by NVIDIA, each downloaded once (about 670 MB) when you choose it, and on an Apple silicon Mac the Core ML models FluidAudio keeps are offered too. Settings shows whether the chosen one is ready."
+msgid "A speech model transcribes your speech on this computer. Choose it in Settings → Dictation, under Speech model."
+msgstr ""
+
+#: src/renderer/src/watcher/TeammateMessages.tsx
+msgid "A teammate's message. It changes nothing here. Your Watcher reads it with your next message."
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherAsks.tsx
 msgid "A thread"
 msgstr ""
 
+#: src/renderer/src/watcher/MoveThreads.tsx
 #: src/renderer/src/watcher/WatcherReceipts.tsx
 msgid "a thread no longer here"
 msgstr ""
 
+#: src/renderer/src/watcher/MoveThreads.tsx
 #: src/renderer/src/watcher/WatcherStopAll.tsx
 msgid "A thread no longer here"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/ThreadsTour.tsx
-msgid "A thread shows the agent's work, and the questions and permissions it asks you to answer."
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "A thread runs on an agent you already have. These are the ones Sotto looked for on this computer. Sign in opens that agent’s own sign-in."
+msgstr ""
+
+#: src/renderer/src/features/models3d/ModelsPage.tsx
+msgid "A thread that is no longer listed"
+msgstr ""
+
+#. Whose a check is: a thread delegated it.
+#: src/renderer/src/watcher/checkQueueWords.ts
+msgid "A thread’s"
 msgstr ""
 
 #. Heading over the running version and what Sotto sends where
@@ -781,8 +1258,17 @@ msgstr ""
 msgid "About <0>{perPrompt}</0> tokens per prompt"
 msgstr ""
 
+#. {name} is the name of a 3D model, such as Oak barrel.
+#: src/renderer/src/features/models3d/ModelsPage.tsx
+msgid "About the {name}"
+msgstr ""
+
 #: src/renderer/src/features/usage/UsageOverview.tsx
 msgid "About these numbers"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Absolute score"
 msgstr ""
 
 #. The macOS Privacy & Security pane, as System Settings names it
@@ -792,10 +1278,6 @@ msgstr ""
 
 #: src/renderer/src/features/usage/UsageOverview.tsx
 msgid "Account-wide, as each provider reports it."
-msgstr ""
-
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Active shortcut"
 msgstr ""
 
 #: src/renderer/src/features/usage/UsageOverview.tsx
@@ -814,29 +1296,28 @@ msgstr ""
 msgid "Activity recording saved. Show it"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/ComputersStep.tsx
-msgid "Add a computer"
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Add a project folder"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/ComputersStep.tsx
-msgid "Add another computer"
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Add criterion"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/ProjectStep.tsx
-msgid "Add another folder"
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Add host lists the computers on your tailnet and in your SSH configuration, and sets Sotto up on the one you choose."
+msgstr ""
+
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Add project, in the sidebar"
 msgstr ""
 
 #: src/renderer/src/features/performance/MainActivityParts.tsx
 msgid "Added to a new thread's composer. It is sent when you send."
 msgstr ""
 
-#. First-run setup: the group of steps about coding agents
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Agents"
-msgstr ""
-
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "AI cleanup is optional; turn it on in Settings → Cleanup."
+#: src/renderer/src/watcher/TeamDesks.tsx
+msgid "Advice from both desks: checks passed first, then oldest. Nothing merges from this, and it cannot see which files pull requests share."
 msgstr ""
 
 #. The Journal chip that shows transcripts from every app
@@ -874,6 +1355,10 @@ msgstr ""
 msgid "All time"
 msgstr ""
 
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Allow fix briefs to this builder within these limits."
+msgstr ""
+
 #: src/renderer/src/platformCopy.ts
 msgid "Allow microphone access if asked"
 msgstr ""
@@ -898,8 +1383,13 @@ msgstr ""
 msgid "Allowed: {action}"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Already on this computer:"
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Also answer again as"
+msgstr ""
+
+#. Heading over the threads working on a machine besides its checks.
+#: src/renderer/src/watcher/WatcherMachines.tsx
+msgid "Also working"
 msgstr ""
 
 #: src/renderer/src/features/memory/MemoryInspector.tsx
@@ -910,9 +1400,33 @@ msgstr ""
 msgid "Always confirm: {confirmed}."
 msgstr ""
 
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "An agent is ready."
+msgstr ""
+
 #. Mid-sentence, after the dictation language: "English, an earlier model."
 #: src/renderer/src/features/dictate/journalFacts.ts
 msgid "an earlier model"
+msgstr ""
+
+#: src/renderer/src/features/owlets/OwletsView.tsx
+msgid "An owlet is a helper you name and give a role. It keeps one thread in a folder of its own on one computer, with the same tools and cards as any thread. It runs when you talk to it."
+msgstr ""
+
+#: src/renderer/src/features/owlets/OwletSetup.tsx
+msgid "An owlet lives on one computer. If that computer is asleep, it can't run."
+msgstr ""
+
+#: src/renderer/src/features/owlets/OwletSetup.tsx
+msgid "An owlet on this computer already has that name."
+msgstr ""
+
+#: src/renderer/src/features/owlets/OwletSetup.tsx
+msgid "An owlet on this computer has that name, or a folder by that name. Choose another name. Nothing was changed."
+msgstr ""
+
+#: src/renderer/src/features/owlets/OwletSetup.tsx
+msgid "An owlet runs on Claude Code or Codex, whose own memory Sotto turns off. Choose one of their models. Nothing was changed."
 msgstr ""
 
 #: src/renderer/src/features/usage/UsageCharts.tsx
@@ -924,13 +1438,50 @@ msgstr ""
 msgid "an unreported share"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Answer your threads from your iPhone"
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Answer"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Answer again as"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Answer again with outside research"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Answer again with these criteria"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Answer again without outside research"
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherNew.tsx
+msgid "Answer it here instead; the handover carries it."
+msgstr ""
+
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Answer threads from your iPhone"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Answer to objections"
 msgstr ""
 
 #. Mid-sentence, after "Always confirm:" or in a list joined by semicolons, so it starts in lower case where the language has one
 #: src/renderer/src/features/memory/questions.ts
 msgid "answering permissions from a paired client"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilChamber.tsx
+msgid "answering the fairness check"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilGrid.tsx
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Answers"
 msgstr ""
 
 #: src/renderer/src/features/memory/Questionnaire.tsx
@@ -941,12 +1492,12 @@ msgstr ""
 msgid "Any dictation or agent work in progress will be interrupted. Make sure you are ready before continuing."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/ThreadsTour.tsx
-msgid "Anything you skipped in setup waits here, with your shortcut, microphone and keys."
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Appearance"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/LookStep.tsx
-msgid "Appearance"
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Approve & start round 0"
 msgstr ""
 
 #: src/renderer/src/platformCopy.ts
@@ -957,8 +1508,101 @@ msgstr ""
 msgid "Approve access in Windows"
 msgstr ""
 
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Artifact files (one absolute path per line)"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamDesks.tsx
+msgid "As of {when}"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamDesks.tsx
+msgid "As of {when}, again every 2 minutes while open"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Ask"
+msgstr ""
+
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "Ask {threadName}"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Ask a follow-up"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Ask chair for proposal"
+msgstr ""
+
+#. placeholder {0}: thread.title
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Ask from another thread. Now {0}"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Ask the Council"
+msgstr ""
+
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "Ask this thread"
+msgstr ""
+
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "Ask Watcher"
+msgstr ""
+
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "Ask Watcher instead"
+msgstr ""
+
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "Ask Watcher…"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbGrid.tsx
+#: src/renderer/src/features/council/CouncilView.tsx
+#: src/renderer/src/features/council/SeatGrid.tsx
+msgid "Asked again"
+msgstr ""
+
+#. Under a Council an agent started at the user's request, when the user's words are not kept.
+#: src/renderer/src/features/council/AskedByLine.tsx
+msgid "Asked by {provider}"
+msgstr ""
+
+#. Under a Council an agent started at the user's request; the provider's name, then the user's own message quoted.
+#: src/renderer/src/features/council/AskedByLine.tsx
+msgid "Asked by {provider}: “{words}”"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Asking {machine}"
+msgstr ""
+
+#: src/renderer/src/watcher/TeammateMessages.tsx
+msgid "Asking {name}'s computer…"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Asking the Council…"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamDesks.tsx
+msgid "Asks still go through Watcher. {name}'s Teams tab lists the reads, and their left-out projects never come. Leave and come back: the desks stay open."
+msgstr ""
+
 #: src/renderer/src/watcher/WatcherPermissionChip.tsx
 msgid "Asks you before it edits a file or runs a command that changes something."
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Asks you first"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "assumed"
 msgstr ""
 
 #. Before a token figure some records left out
@@ -983,8 +1627,20 @@ msgstr ""
 msgid "At least <0>{perPrompt}</0> tokens per prompt"
 msgstr ""
 
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "Attach images"
+msgstr ""
+
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "Attach images, or paste or drop them"
+msgstr ""
+
 #: src/renderer/src/features/performance/MainActivityParts.tsx
 msgid "Attach to a thread"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Attempts"
 msgstr ""
 
 #: src/renderer/src/features/help/HelpView.tsx
@@ -1013,17 +1669,54 @@ msgid "Automation"
 msgstr ""
 
 #: src/renderer/src/features/memory/Questionnaire.tsx
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-#: src/renderer/src/features/onboarding/ThreadsTour.tsx
+#: src/renderer/src/features/setup/SetupWalk.tsx
 msgid "Back"
+msgstr ""
+
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Back to setup"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamDesks.tsx
+msgid "Back to Teams"
 msgstr ""
 
 #: src/renderer/src/features/usage/UsagePerDay.tsx
 msgid "Bars"
 msgstr ""
 
+#: src/renderer/src/features/council/ClimbGrid.tsx
+msgid "Baseline"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Better scores"
+msgstr ""
+
 #: src/renderer/src/features/performance/MainActivityParts.tsx
 msgid "blocked"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamDesks.tsx
+msgid "both of you"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Branch sent"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbGrid.tsx
+msgid "Builder"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Building"
+msgstr ""
+
+#. The kind of work a delegated thread or check was asked for.
+#: src/renderer/src/watcher/checkQueueWords.ts
+msgctxt "kind of work"
+msgid "Building"
 msgstr ""
 
 #: src/renderer/src/features/usage/UsageOverview.tsx
@@ -1065,10 +1758,6 @@ msgstr ""
 msgid "Cache write"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/AgentsStep.tsx
-msgid "Can't be started"
-msgstr ""
-
 #: src/renderer/src/watcher/WatcherOverview.tsx
 msgid "Can’t reach it"
 msgstr ""
@@ -1077,13 +1766,16 @@ msgstr ""
 msgid "Can't read limits"
 msgstr ""
 
+#: src/renderer/src/features/council/CouncilView.tsx
 #: src/renderer/src/features/memory/MemoryInspector.tsx
 #: src/renderer/src/features/omarchy/OmarchySetup.tsx
+#: src/renderer/src/features/owlets/OwletSetup.tsx
+#: src/renderer/src/watcher/MoveThreads.tsx
 #: src/renderer/src/watcher/WatcherStopAll.tsx
 msgid "Cancel"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/PhoneStep.tsx
+#: src/renderer/src/watcher/TeamsPage.tsx
 msgid "Cancel code"
 msgstr ""
 
@@ -1103,8 +1795,30 @@ msgstr ""
 msgid "Cancelled."
 msgstr ""
 
+#: src/renderer/src/features/council/ClimbGrid.tsx
+msgid "Candidate"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Capturing baseline"
+msgstr ""
+
 #: src/renderer/src/watcher/WatcherHandover.tsx
 msgid "Carried {carried}."
+msgstr ""
+
+#. The Council's chair, as a seat's label
+#. The Council's chair, on its plate in the chamber
+#: src/renderer/src/features/council/ClimbGrid.tsx
+#: src/renderer/src/features/council/CouncilChamber.tsx
+#: src/renderer/src/features/council/CouncilGrid.tsx
+#: src/renderer/src/features/council/CouncilSeats.tsx
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Chair"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Chair’s proposal"
 msgstr ""
 
 #: src/renderer/src/features/memory/Questionnaire.tsx
@@ -1115,12 +1829,25 @@ msgstr ""
 msgid "Change {topic} answer"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/LookStep.tsx
-msgid "Change it any time, or make your own theme, in Settings › Appearance."
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Change the criteria"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Change these on the Teams tab in Watcher's room."
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherMachines.tsx
 msgid "Change where new workers start"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+#: src/renderer/src/features/council/SeatGrid.tsx
+msgid "Changed its answer"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Changed their answers: {changed}."
 msgstr ""
 
 #: src/renderer/src/App.tsx
@@ -1131,23 +1858,31 @@ msgstr ""
 msgid "ChatGPT through Codex"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/AgentsStep.tsx
+#: src/renderer/src/watcher/TeamsPage.tsx
 msgid "Check again"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Check both ways"
 msgstr ""
 
 #: src/renderer/src/features/updates/updateControlLogic.ts
 msgid "Check for updates"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Check that the microphone above is the one you speak into, then say something."
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Check it works both ways"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Check that this computer is on and that your tailnet's access rules let {name} reach it. Then check again."
 msgstr ""
 
 #: src/renderer/src/features/updates/updateAll.ts
 msgid "Check the download"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
+#: src/renderer/src/features/setup/SetupWalk.tsx
 msgid "Check your microphone"
 msgstr ""
 
@@ -1161,10 +1896,6 @@ msgstr ""
 
 #: src/renderer/src/features/updates/updateControlLogic.ts
 msgid "Checking for updates…"
-msgstr ""
-
-#: src/renderer/src/features/onboarding/PhoneStep.tsx
-msgid "Checking Tailscale on this computer…"
 msgstr ""
 
 #: src/renderer/src/features/updates/updateAll.ts
@@ -1183,28 +1914,52 @@ msgstr ""
 msgid "Checking which threads are Watcher’s…"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/AgentsStep.tsx
-msgid "Checking…"
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Checking which threads can move…"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamDesks.tsx
+msgid "checks failed"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamDesks.tsx
+msgid "checks not read"
+msgstr ""
+
+#: src/renderer/src/watcher/checkQueueWords.ts
+msgid "Checks on {machine}, one at a time"
+msgstr ""
+
+#: src/renderer/src/watcher/checkQueueWords.ts
+msgid "Checks on this computer, one at a time"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamDesks.tsx
+msgid "checks passed"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamDesks.tsx
+msgid "checks running"
+msgstr ""
+
+#: src/renderer/src/watcher/checkQueueWords.ts
+msgid "Checks, one at a time"
 msgstr ""
 
 #: src/renderer/src/languages.ts
 msgid "Chinese"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/ProjectStep.tsx
-msgid "Choose a folder"
-msgstr ""
-
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Choose a project folder"
-msgstr ""
-
 #: src/renderer/src/features/usage/UsageOverview.tsx
 msgid "Choose a range of a year or less to see each day. The totals still cover the whole range."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
+#: src/renderer/src/features/setup/SetupWalk.tsx
 msgid "Choose a speech model"
+msgstr ""
+
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "Choose a thread"
 msgstr ""
 
 #: src/renderer/src/features/dictate/Journal.tsx
@@ -1215,20 +1970,52 @@ msgstr ""
 msgid "Choose an end date on or after the start date."
 msgstr ""
 
-#: src/renderer/src/features/usage/UsageView.tsx
-msgid "Choose dates"
+#: src/renderer/src/features/owlets/OwletsView.tsx
+msgid "Choose an owlet to open its thread."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Choose how Sotto looks"
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Choose another model for {who}"
+msgstr ""
+
+#: src/renderer/src/features/usage/UsageView.tsx
+msgid "Choose dates"
 msgstr ""
 
 #: src/renderer/src/features/dictate/DictateRoom.tsx
 msgid "Choose one in Settings → Dictation, under Speech model."
 msgstr ""
 
+#: src/renderer/src/features/council/CouncilSeats.tsx
+msgid "Choose the model for {name}. Now {modelName}"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilSeats.tsx
+msgid "Choose the reasoning effort for {name}. Now {effortNow}"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Choose threads to move to {named}"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveSuggestion.tsx
+msgid "Choose threads to move to {toName}"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveSuggestion.tsx
+msgid "Choose threads…"
+msgstr ""
+
+#: src/renderer/src/features/owlets/OwletSetup.tsx
+msgid "Claude Code or Codex. Sotto turns off their own memory in the owlet's folder."
+msgstr ""
+
 #: src/renderer/src/features/usage/usagePresentation.ts
 msgid "Claude Code subscription"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Claude or Codex receives complete text and up to eight images: 400,000 text characters, 10 MiB per image and 50 MiB total. A larger or unsupported selection pauses; nothing is truncated."
 msgstr ""
 
 #: src/renderer/src/components/CleanupModelFields.tsx
@@ -1260,6 +2047,7 @@ msgid "Clear saved usage?"
 msgstr ""
 
 #: src/renderer/src/features/dictate/Journal.tsx
+#: src/renderer/src/features/models3d/ModelsPage.tsx
 msgid "Clear search"
 msgstr ""
 
@@ -1267,7 +2055,12 @@ msgstr ""
 msgid "Clear usage…"
 msgstr ""
 
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Climb"
+msgstr ""
+
 #: src/renderer/src/features/performance/MainFreezeNotice.tsx
+#: src/renderer/src/watcher/MoveThreads.tsx
 #: src/renderer/src/watcher/WatcherStopAll.tsx
 msgid "Close"
 msgstr ""
@@ -1292,6 +2085,12 @@ msgstr ""
 msgid "Close: the recording stays in its folder"
 msgstr ""
 
+#. The kind of work a delegated thread or check was asked for.
+#: src/renderer/src/watcher/checkQueueWords.ts
+msgctxt "kind of work"
+msgid "Code review"
+msgstr ""
+
 #: src/renderer/src/features/usage/usagePresentation.ts
 msgid "Codex app"
 msgstr ""
@@ -1304,21 +2103,20 @@ msgstr ""
 msgid "Codex plugin in Claude Code"
 msgstr ""
 
-#: src/renderer/src/watcher/WatcherView.tsx
+#: src/renderer/src/watcher/watcherProviders.ts
 msgid "Codex, Claude Code or Grok Build"
 msgstr ""
 
-#: src/renderer/src/watcher/WatcherView.tsx
+#: src/renderer/src/watcher/watcherProviders.ts
 msgid "Codex, Claude Code, Grok Build or Muse"
-msgstr ""
-
-#: src/renderer/src/features/onboarding/AgentsStep.tsx
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Coding agents"
 msgstr ""
 
 #: src/renderer/src/features/updates/UpdateAllCard.tsx
 msgid "comes last"
+msgstr ""
+
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "Commands"
 msgstr ""
 
 #: src/renderer/src/features/memory/questions.ts
@@ -1345,6 +2143,14 @@ msgstr ""
 msgid "Compacting."
 msgstr ""
 
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Compare with fixed evidence"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbGrid.tsx
+msgid "Completed / planned"
+msgstr ""
+
 #: src/renderer/src/features/dictate/DictateRoom.tsx
 msgid "Completed dictation text"
 msgstr ""
@@ -1365,32 +2171,23 @@ msgstr ""
 msgid "Computer {number}"
 msgstr ""
 
+#. The kind of work a delegated thread or check was asked for.
+#: src/renderer/src/watcher/checkQueueWords.ts
+msgctxt "kind of work"
+msgid "Computer use"
+msgstr ""
+
 #: src/renderer/src/features/memory/MemoryInspector.tsx
 msgid "Confidence"
-msgstr ""
-
-#: src/renderer/src/features/onboarding/AgentsStep.tsx
-msgid "Connect"
-msgstr ""
-
-#: src/renderer/src/features/onboarding/AgentsStep.tsx
-msgid "Connect {provider}"
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherView.tsx
 msgid "Connect {providers} in Settings, under Providers, to start Watcher."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/ProjectStep.tsx
-msgid "Connect a coding agent first: a project starts its threads with one. Go back to Coding agents, or skip this and add a project from the sidebar later."
-msgstr ""
-
-#: src/renderer/src/features/onboarding/ProjectStep.tsx
-msgid "Connect a coding agent to add another project. Go back to Coding agents, or add one from the sidebar later."
-msgstr ""
-
-#: src/renderer/src/features/onboarding/AgentsStep.tsx
-msgid "Connect it to use it on this computer."
+#. {home} is a computer, such as "This computer" or "forge".
+#: src/renderer/src/features/owlets/OwletSetup.tsx
+msgid "Connect Claude Code or Codex on {home} to make an owlet there. Owlets run only on those two, whose own memory Sotto turns off."
 msgstr ""
 
 #: src/renderer/src/platformCopy.ts
@@ -1413,10 +2210,6 @@ msgstr ""
 msgid "Connecting {connecting}"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/AgentsStep.tsx
-msgid "Connecting the agents on this computer…"
-msgstr ""
-
 #: src/renderer/src/features/dictate/DictateRoom.tsx
 msgid "Connecting to your microphone."
 msgstr ""
@@ -1425,9 +2218,17 @@ msgstr ""
 msgid "Connecting..."
 msgstr ""
 
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Constraints"
+msgstr ""
+
 #. Follows a token count: how much of the model’s context Watcher uses
 #: src/renderer/src/watcher/WatcherContextTile.tsx
 msgid "context"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Context for the setup chair (optional)"
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherContextTile.tsx
@@ -1435,17 +2236,45 @@ msgid "context, compacts at {point}"
 msgstr ""
 
 #: src/renderer/src/features/memory/Questionnaire.tsx
-#: src/renderer/src/features/onboarding/Onboarding.tsx
+#: src/renderer/src/features/setup/SetupWalk.tsx
 msgid "Continue"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Continue Climb"
+msgstr ""
+
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Continue to dictation"
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherView.tsx
 msgid "Continue with the handover"
 msgstr ""
 
+#. placeholder {0}: link(moved, moved.title ?? title)
+#. placeholder {1}: card.machine
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Continued in {0} on {1}."
+msgstr ""
+
+#. placeholder {0}: card.machine
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Continued on {0}."
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Continued on {machine}"
+msgstr ""
+
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "Conversation with {where}"
+msgstr ""
+
 #. A transcript copy button, after it copied
 #: src/renderer/src/features/dictate/Journal.tsx
 #: src/renderer/src/features/updates/UpdateAllCard.tsx
+#: src/renderer/src/watcher/TeamsPage.tsx
 msgid "Copied"
 msgstr ""
 
@@ -1456,6 +2285,10 @@ msgstr ""
 #. Copies a transcript
 #: src/renderer/src/features/dictate/Journal.tsx
 msgid "Copy"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Copy code"
 msgstr ""
 
 #: src/renderer/src/features/updates/UpdateAllCard.tsx
@@ -1486,6 +2319,11 @@ msgstr ""
 msgid "Copy transcript"
 msgstr ""
 
+#. A 3D model's fact: the credits it cost.
+#: src/renderer/src/features/models3d/ModelsPage.tsx
+msgid "Cost"
+msgstr ""
+
 #: src/renderer/src/features/updates/useUpdateFlow.ts
 msgid "Could not check for updates"
 msgstr ""
@@ -1500,6 +2338,10 @@ msgstr ""
 
 #: src/renderer/src/features/updates/useUpdateFlow.ts
 msgid "Could not install update"
+msgstr ""
+
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "Could not load this thread’s messages. Open it in Sotto or reopen the popup to try again."
 msgstr ""
 
 #: src/renderer/src/components/OpenRouterKeyField.tsx
@@ -1538,6 +2380,10 @@ msgstr ""
 msgid "Could not stop"
 msgstr ""
 
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Council mode"
+msgstr ""
+
 #: src/renderer/src/watcher/WatcherMachines.tsx
 msgid "Counted, so the next start sees it"
 msgstr ""
@@ -1546,8 +2392,27 @@ msgstr ""
 msgid "CPU"
 msgstr ""
 
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Criteria, one to five, one on each line"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilGrid.tsx
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Crux check"
+msgstr ""
+
+#. placeholder {0}: round.crux.test
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Crux check, a lookup: {0}"
+msgstr ""
+
+#. placeholder {0}: round.crux.test
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Crux check: {0}"
+msgstr ""
+
 #. Colour scheme
-#: src/renderer/src/features/onboarding/LookStep.tsx
+#: src/renderer/src/features/setup/SetupWalk.tsx
 msgid "Dark"
 msgstr ""
 
@@ -1579,6 +2444,10 @@ msgstr ""
 
 #: src/renderer/src/components/CleanupModelFields.tsx
 msgid "Default is the model Sotto tested for cleanup. If the chosen one fails or runs long, Mercury 2 steps in, or Default when Mercury 2 is the one chosen."
+msgstr ""
+
+#: src/renderer/src/watcher/checkQueueWords.ts
+msgid "Delegated by {by}"
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherMachines.tsx
@@ -1623,6 +2492,10 @@ msgstr ""
 msgid "Deleting or making irreversible changes"
 msgstr ""
 
+#: src/renderer/src/watcher/WatcherHoldBand.tsx
+msgid "Details"
+msgstr ""
+
 #: src/renderer/src/features/usage/usagePresentation.ts
 msgid "Devin account"
 msgstr ""
@@ -1644,9 +2517,7 @@ msgstr ""
 msgid "Dictate something and it will be kept here, on this computer."
 msgstr ""
 
-#. First-run setup: the group of steps about dictation
 #: src/renderer/src/features/dictate/DictateRoom.tsx
-#: src/renderer/src/features/onboarding/Onboarding.tsx
 msgid "Dictation"
 msgstr ""
 
@@ -1671,10 +2542,18 @@ msgid "Disconnected"
 msgstr ""
 
 #: src/renderer/src/App.tsx
+#: src/renderer/src/components/ToastRegion.tsx
 #: src/renderer/src/features/dictate/DictateRoom.tsx
 #: src/renderer/src/features/updates/UpdateAllCard.tsx
+#: src/renderer/src/popup/PopupApp.tsx
 #: src/renderer/src/watcher/WatchControls.tsx
+#: src/renderer/src/watcher/WatcherGlance.tsx
 msgid "Dismiss"
+msgstr ""
+
+#. {failedCount} is how many threads whose last turn failed, in Watcher's needs-you list.
+#: src/renderer/src/watcher/WatcherGlance.tsx
+msgid "Dismiss {failedCount} failed"
 msgstr ""
 
 #: src/renderer/src/App.tsx
@@ -1683,6 +2562,11 @@ msgstr ""
 
 #: src/renderer/src/features/dictate/DictateRoom.tsx
 msgid "Dismiss text"
+msgstr ""
+
+#. placeholder {0}: thread.title
+#: src/renderer/src/watcher/WatcherGlance.tsx
+msgid "Dismiss the failed turn in {0}"
 msgstr ""
 
 #: src/renderer/src/features/updates/UpdateAllCard.tsx
@@ -1697,22 +2581,31 @@ msgstr ""
 msgid "Do you prefer particular agents for certain work?"
 msgstr ""
 
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "does not match what it quoted"
+msgstr ""
+
 #: src/renderer/src/watcher/WatcherHandover.tsx
 msgid "Don’t hand over: start the new Watcher without it"
 msgstr ""
 
 #. Read after an update step's title: the step has finished
+#: src/renderer/src/features/council/CouncilChamber.tsx
 #: src/renderer/src/features/updates/UpdateAllCard.tsx
 msgid "done"
 msgstr ""
 
 #. An Omarchy setup piece that is set up
+#. Closes a dialog.
+#: src/renderer/src/features/council/ClimbGrid.tsx
+#: src/renderer/src/features/council/CouncilView.tsx
+#: src/renderer/src/features/council/SeatGrid.tsx
 #: src/renderer/src/features/omarchy/OmarchySetup.tsx
-#: src/renderer/src/features/onboarding/ThreadsTour.tsx
+#: src/renderer/src/features/setup/SetupWalk.tsx
+#: src/renderer/src/watcher/TeamsPage.tsx
 msgid "Done"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
 #: src/renderer/src/features/updates/updateAll.ts
 msgid "Download {name}"
 msgstr ""
@@ -1757,6 +2650,10 @@ msgstr ""
 msgid "Downloads now, and installs when Sotto restarts."
 msgstr ""
 
+#: src/renderer/src/watcher/TeamDesks.tsx
+msgid "draft"
+msgstr ""
+
 #: src/renderer/src/watcher/WatcherBeside.tsx
 msgid "Drag to resize · Double-click to even"
 msgstr ""
@@ -1785,6 +2682,10 @@ msgstr ""
 msgid "Each model's provider, and what Other holds"
 msgstr ""
 
+#: src/renderer/src/features/help/HelpView.tsx
+msgid "Each Parakeet model is downloaded once, about 670 MB, when you choose it. Settings shows whether the chosen one is ready."
+msgstr ""
+
 #: src/renderer/src/features/usage/UsagePerDay.tsx
 msgid "Each provider, {valuesWhen}"
 msgstr ""
@@ -1797,12 +2698,29 @@ msgstr ""
 msgid "Each stops its current turn and keeps the work it has done. Threads you started or took over keep running."
 msgstr ""
 
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Each thread is settled where it is once its new thread’s first turn ends, and its worktree is kept there."
+msgstr ""
+
 #: src/renderer/src/features/memory/MemoryInspector.tsx
 msgid "Edit"
 msgstr ""
 
+#. placeholder {0}: editing.name
+#: src/renderer/src/features/owlets/OwletSetup.tsx
+msgid "Edit {0}"
+msgstr ""
+
+#: src/renderer/src/features/owlets/OwletsView.tsx
+msgid "Edit {name}"
+msgstr ""
+
 #: src/renderer/src/features/memory/MemoryInspector.tsx
 msgid "Edit memory"
+msgstr ""
+
+#: src/renderer/src/features/owlets/OwletsView.tsx
+msgid "Edit owlet"
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherPermissionChip.tsx
@@ -1813,11 +2731,6 @@ msgstr ""
 msgid "Edits files without asking. Asks before a command that changes something."
 msgstr ""
 
-#. First-run setup: the group of steps about other computers and the iPhone
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Elsewhere"
-msgstr ""
-
 #: src/renderer/src/languages.ts
 msgid "English"
 msgstr ""
@@ -1826,16 +2739,33 @@ msgstr ""
 msgid "Enter your OpenRouter API key first."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Every step after this one can be skipped and finished later in Settings."
+#: src/renderer/src/features/models3d/ModelsPage.tsx
+msgid "Every 3D model"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Every read of your desk ({reads})"
+msgstr ""
+
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Everything in the walk is set up."
 msgstr ""
 
 #: src/renderer/src/features/usage/UsageView.tsx
 msgid "Everywhere"
 msgstr ""
 
+#: src/renderer/src/features/council/ClimbPanel.tsx
 #: src/renderer/src/features/memory/MemoryInspector.tsx
 msgid "Evidence"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Exclude paths or globs"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Exclusions and limits"
 msgstr ""
 
 #: src/renderer/src/features/memory/MemoryInspector.tsx
@@ -1844,6 +2774,31 @@ msgstr ""
 
 #: src/renderer/src/features/memory/MemoryInspector.tsx
 msgid "Expires"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Export round"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Export to a new folder"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilChamber.tsx
+msgid "failed"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Failed"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilGrid.tsx
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Fairness check"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Fairness check pending"
 msgstr ""
 
 #: src/renderer/src/components/CleanupModelFields.tsx
@@ -1858,6 +2813,22 @@ msgstr ""
 msgid "Fastest: thinking off, {time} s."
 msgstr ""
 
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Favourites: {liked}."
+msgstr ""
+
+#: src/renderer/src/features/models3d/ModelsPage.tsx
+msgid "Files"
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherOwnChange.tsx
+msgid "Files {overseer} changed"
+msgstr ""
+
+#: src/renderer/src/features/models3d/ModelsPage.tsx
+msgid "Files gone"
+msgstr ""
+
 #: src/renderer/src/watcher/WatcherOwnChange.tsx
 msgid "Files Watcher changed"
 msgstr ""
@@ -1866,12 +2837,32 @@ msgstr ""
 msgid "Filter threads"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Finish setup"
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Find a thread"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "First project"
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Findings: {found}."
+msgstr ""
+
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Finish here"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Finished"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "First question"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "First turn ended"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Fixed reference (optional)"
 msgstr ""
 
 #: src/renderer/src/features/updates/UpdateAllCard.tsx
@@ -1880,6 +2871,14 @@ msgstr ""
 
 #: src/renderer/src/features/updates/UpdateAllCard.tsx
 msgid "Fold updates into a button"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Folder"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Folder path"
 msgstr ""
 
 #: src/renderer/src/platformCopy.ts
@@ -1892,6 +2891,32 @@ msgstr ""
 
 #: src/renderer/src/platformCopy.ts
 msgid "Follow Windows or minimize non-essential motion."
+msgstr ""
+
+#. placeholder {0}: round.index
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Follow-up {0}"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Follow-up: {question}"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Framed as {kinds}."
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilGrid.tsx
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Framing"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilChamber.tsx
+msgid "framing the question"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilChamber.tsx
+msgid "Framing the question"
 msgstr ""
 
 #: src/renderer/src/components/SpeechModelStatus.tsx
@@ -1923,28 +2948,68 @@ msgstr ""
 msgid "From the last Watcher, on {provider}. Context, not a new request."
 msgstr ""
 
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Frozen evidence and Climb results are kept on this computer while local history is on. Judge copies are temporary."
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Gain over baseline"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Gain over reference"
+msgstr ""
+
 #: src/renderer/src/languages.ts
 msgid "German"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Get started"
+#: src/renderer/src/watcher/TeamDesks.tsx
+msgid "Get {name}'s desk"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/PhoneStep.tsx
-msgid "Get the iPhone beta"
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Get the beta from TestFlight, turn on Let phones connect, then show a pairing code and enter it in the app."
+msgstr ""
+
+#: src/renderer/src/watcher/TeamDesks.tsx
+msgid "Getting {name}'s desk…"
 msgstr ""
 
 #: src/renderer/src/features/help/HelpView.tsx
 msgid "Getting started"
 msgstr ""
 
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Git working folder"
+msgstr ""
+
 #: src/renderer/src/features/omarchy/OmarchySetup.tsx
 msgid "Give F9 to Sotto"
 msgstr ""
 
+#: src/renderer/src/features/owlets/OwletSetup.tsx
+msgid "Give the owlet a name."
+msgstr ""
+
+#: src/renderer/src/features/owlets/OwletSetup.tsx
+msgid "Give the owlet a name. Nothing was changed."
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilChamber.tsx
+msgid "giving its review"
+msgstr ""
+
 #: src/renderer/src/features/help/HelpView.tsx
 msgid "Global shortcut"
+msgstr ""
+
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "Go back to the thread"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Go on without it"
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherGlance.tsx
@@ -1955,8 +3020,28 @@ msgstr ""
 msgid "Go to the question from {title} in this conversation"
 msgstr ""
 
+#: src/renderer/src/features/models3d/ModelsPage.tsx
+msgid "Go to thread"
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherGlance.tsx
+msgid "Go to Watcher’s question in this conversation: {asked}"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Goal"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Got a code from your teammate?"
+msgstr ""
+
 #: src/renderer/src/features/usage/usagePresentation.ts
 msgid "Grok subscription"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Guardrail"
 msgstr ""
 
 #. The tag on a message that carries a handover
@@ -1974,6 +3059,10 @@ msgstr ""
 
 #: src/renderer/src/watcher/WatcherHandover.tsx
 msgid "Handover of the last Watcher"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Held"
 msgstr ""
 
 #. The page link: the Help page
@@ -1998,12 +3087,24 @@ msgstr ""
 msgid "Hide the handover"
 msgstr ""
 
+#: src/renderer/src/watcher/WatcherGlance.tsx
+msgid "Hide threads that need you"
+msgstr ""
+
 #: src/renderer/src/watcher/WatcherAsks.tsx
 msgid "Hide what it said"
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherAsks.tsx
 msgid "Hide what it said, {title}"
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherGlance.tsx
+msgid "Hide what needs you"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Higher"
 msgstr ""
 
 #: src/renderer/src/features/dictate/Journal.tsx
@@ -2016,6 +3117,10 @@ msgstr ""
 
 #: src/renderer/src/features/dictate/Journal.tsx
 msgid "History is off. New dictations keep their numbers only."
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "History is off. Temporary evidence is written to disk while this Climb runs, then removed at Settle, quit or the next start. Its text and results are not retained."
 msgstr ""
 
 #: src/renderer/src/features/omarchy/OmarchySetup.tsx
@@ -2034,16 +3139,28 @@ msgstr ""
 msgid "Hold {hold} to talk, or press {press} to start and stop, once Sotto’s compositor bindings are installed in Hyprland. The dictation button works too. To stop without transcribing, press Cancel on the floating widget."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Hold F9 to talk, then release it. Sotto copies your text, then pastes into the focused app or terminal. If paste does not get through, use Super+V, Omarchy’s universal paste."
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Hold F9, say something, and let go. Your words arrive wherever you were typing."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Hold F9 to try it"
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Holding sends"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilChamber.tsx
+msgid "holding up the verdict"
+msgstr ""
+
+#: src/renderer/src/features/owlets/OwletSetup.tsx
+msgid "Home computer"
 msgstr ""
 
 #: src/renderer/src/features/memory/questions.ts
 msgid "How do you like work to get started?"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilSeats.tsx
+msgid "How many panelists"
 msgstr ""
 
 #: src/renderer/src/components/CleanupModelFields.tsx
@@ -2058,13 +3175,31 @@ msgstr ""
 msgid "How should Sotto keep you in the loop?"
 msgstr ""
 
+#: src/renderer/src/features/help/HelpView.tsx
+#: src/renderer/src/watcher/WatcherView.tsx
+msgid "How Watcher works"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "How your teammate shares theirs"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "ideas"
+msgstr ""
+
 #. A group of threads in Watcher’s room, and a thread’s status
+#: src/renderer/src/watcher/TeamDesks.tsx
 #: src/renderer/src/watcher/WatcherOverview.tsx
 msgid "Idle"
 msgstr ""
 
 #: src/renderer/src/features/help/HelpView.tsx
 msgid "If another application owns a shortcut, Sotto keeps your previous working shortcut active. In Settings › Dictation, press the shortcut, then hold the keys you want instead and let go."
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherNew.tsx
+msgid "If it arrived, it is in the last conversation."
 msgstr ""
 
 #: src/renderer/src/platformCopy.ts
@@ -2087,6 +3222,10 @@ msgstr ""
 msgid "Importing past conversations, retention, export, and deletion. This answer does not enable imports or change your settings."
 msgstr ""
 
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Improve the clarity, hierarchy and usability of the selected design while preserving its purpose."
+msgstr ""
+
 #: src/renderer/src/features/updates/UpdateAllCard.tsx
 msgid "in progress"
 msgstr ""
@@ -2100,17 +3239,21 @@ msgstr ""
 msgid "In Sotto"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/PhoneStep.tsx
-msgid "In the app, tap Add computer, enter {machine}, then this code. It works once and expires in {expiresIn}."
-msgstr ""
-
-#: src/renderer/src/features/onboarding/PhoneStep.tsx
-msgid "In the app, tap Add computer, enter this computer’s name on your tailnet, then this code. It works once and expires in {expiresIn}."
-msgstr ""
-
 #. Follows “Open” and a pull request’s title: where it opens
 #: src/renderer/src/watcher/WatcherBeside.tsx
 msgid "in Tools on the Threads page"
+msgstr ""
+
+#: src/renderer/src/features/help/HelpView.tsx
+msgid "In Watcher’s room, pick its model and what it may do without asking in its composer, then send what you want done first. That message starts it."
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherAsks.tsx
+msgid "in your own words"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbGrid.tsx
+msgid "Incumbent"
 msgstr ""
 
 #. After a token figure
@@ -2150,14 +3293,6 @@ msgstr ""
 msgid "Install failed for {version}. Click to retry."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/AgentsStep.tsx
-msgid "Install guide"
-msgstr ""
-
-#: src/renderer/src/features/onboarding/PhoneStep.tsx
-msgid "Install the beta"
-msgstr ""
-
 #: src/renderer/src/platformCopy.ts
 msgid "Install the next sotto-bin package with sudo pacman -U. Once sotto-bin is in a package repository, omarchy update brings it."
 msgstr ""
@@ -2166,20 +3301,32 @@ msgstr ""
 msgid "Install update {version} and restart Sotto?"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/AgentsStep.tsx
-msgid "Installed, but Sotto could not start it."
+#: src/renderer/src/watcher/checkQueueWords.ts
+msgid "installing packages first, because package-lock.json changed"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/AgentsStep.tsx
-msgid "Installed. Sign in to it, then check again."
+#: src/renderer/src/watcher/checkQueueWords.ts
+msgid "Installing packages first, because package-lock.json changed since the last check on {machine}. The checks start when that finishes."
+msgstr ""
+
+#: src/renderer/src/watcher/checkQueueWords.ts
+msgid "Installing packages first, because package-lock.json changed since the last check on this computer. The checks start when that finishes."
 msgstr ""
 
 #: src/renderer/src/features/updates/updateAll.ts
 msgid "Installs {ready}."
 msgstr ""
 
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "is not in the snapshot"
+msgstr ""
+
 #: src/renderer/src/watcher/WatcherContextTile.tsx
 msgid "Issues filed"
+msgstr ""
+
+#: src/renderer/src/features/owlets/OwletSetup.tsx
+msgid "It can use the plugin accounts kept for every project. To give it an account kept to chosen projects, choose its folder for that account in Settings, under Plugins."
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherHandover.tsx
@@ -2190,11 +3337,36 @@ msgstr ""
 msgid "It carries {carried}."
 msgstr ""
 
+#: src/renderer/src/features/models3d/modelPanels.tsx
+msgid "It changed meanwhile, so it stays."
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "It continues on {named} as a new thread, in the same project, on the same provider, with a handover of the thread where it is. Its first turn starts at once. Watcher’s conversation reports the move."
+msgstr ""
+
+#: src/renderer/src/features/models3d/modelPanels.tsx
+msgid "It could not be removed. Nothing was changed."
+msgstr ""
+
 #: src/renderer/src/watcher/WatcherOwnChange.tsx
 msgid "It gave no reason."
 msgstr ""
 
-#: src/renderer/src/watcher/WatcherView.tsx
+#: src/renderer/src/watcher/MoveSuggestion.tsx
+msgid "It is between turns."
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherNew.tsx
+msgid "It is in the box below, not sent."
+msgstr ""
+
+#. placeholder {0}: agoWords(now - at)
+#: src/renderer/src/watcher/MoveSuggestion.tsx
+msgid "It last worked {0} and is between turns."
+msgstr ""
+
+#: src/renderer/src/features/help/HelpView.tsx
 msgid "It runs on your own {providers} account, with that provider’s own tools. It hands changes to your threads rather than making them itself, and only you answer a thread’s questions and permissions."
 msgstr ""
 
@@ -2202,12 +3374,54 @@ msgstr ""
 msgid "It stopped at {progress}."
 msgstr ""
 
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "It takes no sends here while it moves."
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "It takes no sends on {from} while it moves."
+msgstr ""
+
 #: src/renderer/src/features/performance/MainFreezeNotice.tsx
 msgid "It was blocked {blocked} of the last minute. The longest freeze was {longest}. Threads, typing and the window may lag until it recovers."
 msgstr ""
 
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "It was on “{title}”. Come back to it when you are ready."
+msgstr ""
+
 #: src/renderer/src/languages.ts
 msgid "Italian"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Its branch is on {machine}. Starting the new thread there…"
+msgstr ""
+
+#: src/renderer/src/features/models3d/modelPanels.tsx
+#: src/renderer/src/features/models3d/ModelsPage.tsx
+msgid "Its files are gone"
+msgstr ""
+
+#: src/renderer/src/features/models3d/modelPanels.tsx
+msgid "Its files are gone."
+msgstr ""
+
+#: src/renderer/src/features/models3d/modelPanels.tsx
+msgid "Its files are there again, so it stays."
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Its first turn on {machine} ended. Settling the thread here…"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Its first turn on {machine} ended. Settling the thread on {from}…"
+msgstr ""
+
+#. {folder} is like "Owlets/Tawny"; {home} is a computer, such as "This computer".
+#: src/renderer/src/features/owlets/OwletSetup.tsx
+msgid "Its folder: {folder} on {home}. Sotto makes it, and its thread and its files live there."
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherOverview.tsx
@@ -2230,6 +3444,14 @@ msgstr ""
 msgid "Its provider has not reported its context yet."
 msgstr ""
 
+#: src/renderer/src/watcher/WatcherNew.tsx
+msgid "Its question to you may still be open in the last conversation."
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherNew.tsx
+msgid "Its question to you was closed."
+msgstr ""
+
 #: src/renderer/src/watcher/WatcherOwnChange.tsx
 msgid "Its reason:"
 msgstr ""
@@ -2238,8 +3460,42 @@ msgstr ""
 msgid "Japanese"
 msgstr ""
 
+#. placeholder {0}: index + 1
+#: src/renderer/src/features/council/CouncilSeats.tsx
+msgid "Judge {0}"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbGrid.tsx
+msgid "Judge 1"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbGrid.tsx
+msgid "Judge 2"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbGrid.tsx
+msgid "Judge 3"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Judging"
+msgstr ""
+
 #: src/renderer/src/features/dictate/Journal.tsx
 msgid "Keep history"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Keep it"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Keep it here"
+msgstr ""
+
+#. placeholder {0}: card.from
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Keep it on {0}"
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherHandover.tsx
@@ -2250,12 +3506,40 @@ msgstr ""
 msgid "Keep local history was off, so it held only what Sotto had kept since it last started."
 msgstr ""
 
+#: src/renderer/src/features/owlets/OwletSetup.tsx
+msgid "Keep the name to 40 characters."
+msgstr ""
+
+#: src/renderer/src/features/owlets/OwletSetup.tsx
+msgid "Keep the name to 40 characters. Nothing was changed."
+msgstr ""
+
+#: src/renderer/src/features/owlets/OwletSetup.tsx
+msgid "Keep the role to 200 characters. Nothing was changed."
+msgstr ""
+
 #: src/renderer/src/features/dictate/Journal.tsx
 msgid "Keep transcript"
 msgstr ""
 
 #: src/renderer/src/features/usage/UsageView.tsx
 msgid "Keep usage"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Keeping it here"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Keeping it on {from}"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Kept here"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Kept on {from}"
 msgstr ""
 
 #: src/renderer/src/components/OpenRouterKeyField.tsx
@@ -2268,6 +3552,10 @@ msgstr ""
 
 #: src/renderer/src/features/help/HelpView.tsx
 msgid "Keyboard"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Kind"
 msgstr ""
 
 #. A group of threads in Watcher’s room, and a thread’s status: its work is being merged
@@ -2291,10 +3579,17 @@ msgstr ""
 msgid "Last confirmed"
 msgstr ""
 
+#. When Sotto last tried Watcher's failing provider, as in "Last try 2:44 pm".
+#. placeholder {0}: clock(hold.lastTryAt)
+#: src/renderer/src/watcher/WatcherHoldBand.tsx
+msgid "Last try {0}"
+msgstr ""
+
 #: src/renderer/src/watcher/WatcherGlance.tsx
 msgid "last turn failed"
 msgstr ""
 
+#: src/renderer/src/watcher/TeamDesks.tsx
 #: src/renderer/src/watcher/WatcherOverview.tsx
 msgid "Last turn failed"
 msgstr ""
@@ -2304,8 +3599,21 @@ msgstr ""
 msgid "Last used"
 msgstr ""
 
+#. placeholder {0}: whenOf(link.lastUsedAt, Date.now())
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "last used {0}"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Last used {used}."
+msgstr ""
+
 #: src/renderer/src/features/updates/updateAll.ts
 msgid "Last. Sotto asks before it restarts."
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Lasts until {until}."
 msgstr ""
 
 #: src/renderer/src/features/updates/UpdateAllCard.tsx
@@ -2314,6 +3622,10 @@ msgstr ""
 
 #: src/renderer/src/features/updates/UpdateAllCard.tsx
 msgid "Later: fold this card. The update control keeps the download."
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Latest"
 msgstr ""
 
 #: src/renderer/src/platformCopy.ts
@@ -2357,17 +3669,13 @@ msgstr ""
 msgid "Less"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/PhoneStep.tsx
-msgid "Let phones connect"
-msgstr ""
-
-#: src/renderer/src/features/onboarding/PhoneStep.tsx
-msgid "Lets your iPhone reach this computer over your tailnet. Only phones you pair can connect."
-msgstr ""
-
 #. Colour scheme
-#: src/renderer/src/features/onboarding/LookStep.tsx
+#: src/renderer/src/features/setup/SetupWalk.tsx
 msgid "Light"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Limits"
 msgstr ""
 
 #: src/renderer/src/features/usage/UsageSubscriptions.tsx
@@ -2382,12 +3690,41 @@ msgstr ""
 msgid "Lines"
 msgstr ""
 
-#: src/renderer/src/features/dictate/DictateRoom.tsx
-msgid "Listening."
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Link"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Listening. Say something."
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Link again"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Link another teammate"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Link with {name}"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Link with a code"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Link with a teammate"
+msgstr ""
+
+#. A file a reply linked, shown beside Watcher.
+#: src/renderer/src/watcher/WatcherBeside.tsx
+msgid "Linked file"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilChamber.tsx
+msgid "listening"
+msgstr ""
+
+#: src/renderer/src/features/dictate/DictateRoom.tsx
+msgid "Listening."
 msgstr ""
 
 #: src/renderer/src/watcher/machineWords.ts
@@ -2410,13 +3747,12 @@ msgstr ""
 msgid "longest freeze"
 msgstr ""
 
-#. First-run setup: the step that chooses how Sotto looks
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Look"
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Looking at this computer's Tailscale…"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Looking for speech models on this computer…"
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Lower"
 msgstr ""
 
 #: src/renderer/src/features/usage/UsageOverview.tsx
@@ -2429,6 +3765,11 @@ msgstr ""
 
 #: src/renderer/src/platformCopy.ts
 msgid "macOS may ask for access."
+msgstr ""
+
+#. A 3D model's fact: when it was made.
+#: src/renderer/src/features/models3d/ModelsPage.tsx
+msgid "Made"
 msgstr ""
 
 #: src/renderer/src/features/dictate/journalFacts.ts
@@ -2467,8 +3808,28 @@ msgstr ""
 msgid "Main was blocked {blocked} of the last minute. The longest freeze was {longest}. Threads, typing and the window may lag until it recovers."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/LookStep.tsx
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Make a code"
+msgstr ""
+
+#: src/renderer/src/features/owlets/OwletSetup.tsx
+msgid "Make owlet"
+msgstr ""
+
+#: src/renderer/src/features/owlets/OwletSetup.tsx
+msgid "Making the owlet…"
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherBeside.tsx
+msgid "Markdown file"
+msgstr ""
+
+#: src/renderer/src/features/setup/SetupWalk.tsx
 msgid "Match {system}"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "matches"
 msgstr ""
 
 #: src/renderer/src/components/WindowControls.tsx
@@ -2480,8 +3841,16 @@ msgstr ""
 msgid "Maximize Sotto"
 msgstr ""
 
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Maximum score"
+msgstr ""
+
 #: src/renderer/src/watcher/machineWords.ts
 msgid "may slow down"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Meaningful gain"
 msgstr ""
 
 #: src/renderer/src/components/CleanupModelFields.tsx
@@ -2514,24 +3883,29 @@ msgstr ""
 msgid "Memory is unavailable. Restart Sotto and try again."
 msgstr ""
 
-#. First-run setup: the microphone step
-#. The macOS Privacy & Security pane, as System Settings names it
-#. The microphone picker
-#: src/renderer/src/components/OpenSystemSettingsButton.tsx
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Microphone"
+#: src/renderer/src/watcher/TeamDesks.tsx
+msgid "Merge order"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Microphone {number}"
+#: src/renderer/src/watcher/WatcherReceipts.tsx
+msgid "Merge turn given early. {held} Watcher’s reason: {reason}"
+msgstr ""
+
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "Message {where}"
+msgstr ""
+
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "Message Watcher"
+msgstr ""
+
+#. The macOS Privacy & Security pane, as System Settings names it
+#: src/renderer/src/components/OpenSystemSettingsButton.tsx
+msgid "Microphone"
 msgstr ""
 
 #: src/renderer/src/features/help/HelpView.tsx
 msgid "Microphone access"
-msgstr ""
-
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Microphone access is blocked."
 msgstr ""
 
 #: src/renderer/src/platformCopy.ts
@@ -2558,24 +3932,12 @@ msgstr ""
 msgid "Microphone activity"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Microphone level"
-msgstr ""
-
 #: src/renderer/src/features/dictate/DictateRoom.tsx
 msgid "Microphone needed"
 msgstr ""
 
 #: src/renderer/src/features/dictation/dictationController.ts
 msgid "Microphone permission was denied."
-msgstr ""
-
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Microphone test skipped. Dictation waits until you run the test in Settings."
-msgstr ""
-
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Microphone test skipped. Run it in Settings when you want to dictate."
 msgstr ""
 
 #: src/renderer/src/platformCopy.ts
@@ -2594,6 +3956,10 @@ msgstr ""
 msgid "Minimize Sotto"
 msgstr ""
 
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Minimum score"
+msgstr ""
+
 #. How OpenRouter picks a host for cleanup
 #. How OpenRouter picks a host for cleanup
 #. The room switch between Dictate, Watcher and Threads
@@ -2602,8 +3968,13 @@ msgstr ""
 msgid "Mode"
 msgstr ""
 
+#: src/renderer/src/features/owlets/OwletSetup.tsx
 #: src/renderer/src/features/usage/UsageModels.tsx
 msgid "Model"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Model turns"
 msgstr ""
 
 #: src/renderer/src/features/usage/UsageOverview.tsx
@@ -2648,33 +4019,150 @@ msgstr ""
 msgid "Most used model"
 msgstr ""
 
+#. placeholder {0}: request.title
+#. placeholder {1}: phase.machine.name
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Move {0} to {1}?"
+msgstr ""
+
+#. placeholder {0}: request.title
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Move {0} to which machine?"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Move {one} to {named}?"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveSuggestion.tsx
+msgid "Move <0>{title}</0> there?"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Move it anyway"
+msgstr ""
+
+#. placeholder {0}: card.startsOn
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Move it on {0}"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Move it to {named}"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Move threads"
+msgstr ""
+
+#. placeholder {0}: phase.machine.name
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Move threads to {0}?"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Move threads to another machine"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Move threads to which machine?"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveSuggestion.tsx
+msgid "Move to {toName}"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Moved"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Moves now"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Moves to {machine}"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Moving"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveSuggestion.tsx
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Moving…"
+msgstr ""
+
 #: src/renderer/src/features/usage/usagePresentation.ts
 msgid "Muse subscription"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+#: src/renderer/src/features/owlets/OwletSetup.tsx
+msgid "Name"
 msgstr ""
 
 #: src/renderer/src/features/memory/questions.ts
 msgid "Name a model and the work it suits, or say you have no preference."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/AgentsStep.tsx
-msgid "Needs attention"
+#: src/renderer/src/watcher/TeamDesks.tsx
+msgid "Needs {name}'s desk first."
+msgstr ""
+
+#: src/renderer/src/watcher/TeamDesks.tsx
+msgid "Needs {name}'s desk first. Your own, for now: {own}."
 msgstr ""
 
 #. A group of threads in Watcher’s room: they wait on the user
+#: src/renderer/src/features/council/ClimbGrid.tsx
+#: src/renderer/src/features/council/SeatGrid.tsx
+#: src/renderer/src/features/owlets/OwletsView.tsx
+#: src/renderer/src/watcher/TeamsPage.tsx
 #: src/renderer/src/watcher/WatcherOverview.tsx
 msgid "Needs you"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilChamber.tsx
+msgid "needs your answer"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilChamber.tsx
+msgid "Needs your answer"
 msgstr ""
 
 #: src/renderer/src/features/omarchy/OmarchySetup.tsx
 msgid "Needs your choice"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/ThreadsTour.tsx
+#: src/renderer/src/watcher/TeamDesks.tsx
+msgid "Neither of you has an open pull request here."
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "New criterion"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "New folder path"
+msgstr ""
+
+#: src/renderer/src/features/owlets/OwletSetup.tsx
+#: src/renderer/src/features/owlets/OwletsView.tsx
+msgid "New owlet"
+msgstr ""
+
+#: src/renderer/src/popup/PopupApp.tsx
 msgid "New thread"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/ProjectStep.tsx
-msgid "New threads share the project folder. Choose New worktree when you start one to give it a checkout of its own."
+#. placeholder {0}: project.title
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "New thread in {0}"
+msgstr ""
+
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "New thread, in the sidebar"
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherNew.tsx
@@ -2685,12 +4173,33 @@ msgstr ""
 msgid "New Watcher on {model}."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/ThreadsTour.tsx
-msgid "Next"
+#. {query} is what was typed in the search box.
+#: src/renderer/src/features/models3d/ModelsPage.tsx
+msgid "No 3D models match “{query}”"
+msgstr ""
+
+#: src/renderer/src/features/models3d/ModelsPage.tsx
+msgid "No 3D models yet"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "No answer came."
 msgstr ""
 
 #: src/renderer/src/features/dictate/JournalStats.tsx
 msgid "No app noted yet. Sotto notes the app it pastes into."
+msgstr ""
+
+#: src/renderer/src/features/owlets/OwletSetup.tsx
+msgid "No computer here can make owlets. Owlets need Sotto Owl on the computer they live on."
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilSeats.tsx
+msgid "No connected provider"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilSeats.tsx
+msgid "No connected provider can fill the seat of {name}. Connect one in Settings, under Providers."
 msgstr ""
 
 #: src/renderer/src/features/memory/MemoryInspector.tsx
@@ -2717,16 +4226,16 @@ msgstr ""
 msgid "No input tokens in this range, so none came from cache."
 msgstr ""
 
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "No limit"
+msgstr ""
+
 #: src/renderer/src/features/usage/UsageOverview.tsx
 msgid "No limits read"
 msgstr ""
 
 #: src/renderer/src/features/dictate/DictateRoom.tsx
 msgid "No microphone is set up."
-msgstr ""
-
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "No microphone was found."
 msgstr ""
 
 #: src/renderer/src/components/CleanupModelFields.tsx
@@ -2745,12 +4254,37 @@ msgstr ""
 msgid "No models yet."
 msgstr ""
 
+#. placeholder {0}: machine.name
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "No open thread on another machine can move to {0}."
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "No open thread on this computer"
+msgstr ""
+
 #: src/renderer/src/watcher/WatcherOverview.tsx
 msgid "No other threads yet. Threads you or Watcher start show here."
 msgstr ""
 
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "No outside research."
+msgstr ""
+
+#: src/renderer/src/features/owlets/OwletsView.tsx
+msgid "No owlet matches."
+msgstr ""
+
+#: src/renderer/src/features/owlets/OwletsView.tsx
+msgid "No owlets yet. Make one with New owlet."
+msgstr ""
+
 #: src/renderer/src/features/memory/Questionnaire.tsx
 msgid "No preference"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "No projects yet."
 msgstr ""
 
 #: src/renderer/src/features/usage/UsageCharts.tsx
@@ -2769,12 +4303,22 @@ msgstr ""
 msgid "No prompts yet"
 msgstr ""
 
+#: src/renderer/src/features/council/CouncilSeats.tsx
+msgid "No provider is connected. Connect one in Settings, under Providers."
+msgstr ""
+
 #: src/renderer/src/features/usage/UsageOverview.tsx
 msgid "No reading from {from}"
 msgstr ""
 
 #: src/renderer/src/features/usage/usagePresentation.ts
 msgid "No reading yet. Muse reports its limits after a Muse turn runs on {host}."
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbGrid.tsx
+#: src/renderer/src/features/council/CouncilView.tsx
+#: src/renderer/src/features/council/SeatGrid.tsx
+msgid "No result"
 msgstr ""
 
 #: src/renderer/src/features/memory/MemoryInspector.tsx
@@ -2785,8 +4329,8 @@ msgstr ""
 msgid "No setting passed the test cleanups on {chosenName}, so Mercury 2 cleans up instead. Change the server, then measure again."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "No Sotto account, no telemetry"
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "No Sotto account. No telemetry."
 msgstr ""
 
 #: src/renderer/src/components/SpeechModelStatus.tsx
@@ -2818,8 +4362,24 @@ msgstr ""
 msgid "No subscription readings on the selected computers."
 msgstr ""
 
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "No thread can move to {named} now"
+msgstr ""
+
 #: src/renderer/src/watcher/WatcherOverview.tsx
 msgid "No thread matches “{typed}”."
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "No thread matches."
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherStopAll.tsx
+msgid "No thread Watcher started is running"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamDesks.tsx
+msgid "No threads to show right now."
 msgstr ""
 
 #: src/renderer/src/features/usage/UsageCharts.tsx
@@ -2850,22 +4410,32 @@ msgstr ""
 msgid "No transcripts from {chosenApp}."
 msgstr ""
 
+#: src/renderer/src/features/usage/UsageOverview.tsx
+msgid "No usage yet"
+msgstr ""
+
 #. A group of Watcher’s state with nothing in it
+#. No second kind for a Council question
+#: src/renderer/src/features/council/CouncilView.tsx
 #: src/renderer/src/features/memory/MemoryInspector.tsx
 #: src/renderer/src/watcher/WatcherContextTile.tsx
 msgid "None"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/AgentsStep.tsx
-msgid "None ready yet. Threads need at least one; Settings › Providers has them later too."
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "None is ready yet. A thread needs one."
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Not a Git repository, so Sotto can’t check cited lines."
 msgstr ""
 
 #: src/renderer/src/features/starting/StartingScreen.tsx
 msgid "not answering"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/AgentsStep.tsx
-msgid "Not checked yet"
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Not checked yet. A check reaches each computer once and carries nothing."
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherReceipts.tsx
@@ -2877,7 +4447,7 @@ msgstr ""
 msgid "not connected"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/AgentsStep.tsx
+#: src/renderer/src/watcher/MoveThreads.tsx
 msgid "Not connected"
 msgstr ""
 
@@ -2885,12 +4455,8 @@ msgstr ""
 msgid "Not everything updated"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/AgentsStep.tsx
-msgid "Not found on this computer."
-msgstr ""
-
-#: src/renderer/src/features/onboarding/AgentsStep.tsx
-msgid "Not installed"
+#: src/renderer/src/features/models3d/ModelsPage.tsx
+msgid "not found"
 msgstr ""
 
 #: src/renderer/src/features/usage/UsageOverview.tsx
@@ -2901,11 +4467,25 @@ msgstr ""
 msgid "Not measured yet. Measure again finds the fastest setting for this server."
 msgstr ""
 
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Not moved"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Not moved yet"
+msgstr ""
+
 #: src/renderer/src/App.tsx
 #: src/renderer/src/features/memory/Questionnaire.tsx
 #: src/renderer/src/features/performance/MainFreezeNotice.tsx
 #: src/renderer/src/features/updates/UpdateAllCard.tsx
+#: src/renderer/src/watcher/MoveSuggestion.tsx
+#: src/renderer/src/watcher/MoveThreads.tsx
 msgid "Not now"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveSuggestion.tsx
+msgid "Not now, until {fromName} reads fine again"
 msgstr ""
 
 #: src/renderer/src/features/updates/UpdateAllCard.tsx
@@ -2941,16 +4521,12 @@ msgstr ""
 msgid "Not reported yet."
 msgstr ""
 
+#: src/renderer/src/features/owlets/OwletsView.tsx
+msgid "Not run yet"
+msgstr ""
+
 #: src/renderer/src/features/omarchy/OmarchySetup.tsx
 msgid "Not set up"
-msgstr ""
-
-#: src/renderer/src/features/onboarding/AgentsStep.tsx
-msgid "Not signed in"
-msgstr ""
-
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Not tested yet."
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherNightScene.tsx
@@ -2969,8 +4545,8 @@ msgstr ""
 msgid "Nothing answered at {server}. Nothing was changed. Check the server is on and this computer can reach it, then measure again."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Nothing heard yet."
+#: src/renderer/src/watcher/TeamDesks.tsx
+msgid "Nothing from {name} yet."
 msgstr ""
 
 #: src/renderer/src/features/dictate/Journal.tsx
@@ -2993,6 +4569,10 @@ msgstr ""
 msgid "Nothing matches “{searched}”."
 msgstr ""
 
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Nothing moves: each thread says why it stays."
+msgstr ""
+
 #: src/renderer/src/features/updates/updateAll.ts
 msgid "Nothing needs a restart."
 msgstr ""
@@ -3005,8 +4585,32 @@ msgstr ""
 msgid "Nothing recorded yet"
 msgstr ""
 
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "Nothing to show in Sotto yet. Send a prompt first."
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Nothing was moved"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Nothing was sent to {machine}. You can send here as before."
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Nothing was sent to {machine}. You can send to it on {from} as before."
+msgstr ""
+
 #: src/renderer/src/watcher/WatcherStopAll.tsx
 msgid "Nothing was stopped"
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherHoldBand.tsx
+msgid "Nothing yet. Watcher gets what comes in one message at the reset. A message you send goes first."
+msgstr ""
+
+#: src/renderer/src/watcher/TeamDesks.tsx
+msgid "Now"
 msgstr ""
 
 #: src/renderer/src/features/updates/updateAll.ts
@@ -3029,10 +4633,6 @@ msgstr ""
 msgid "of tokens · {sottoPromptShare} of prompts"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Omarchy defaults"
-msgstr ""
-
 #: src/renderer/src/features/omarchy/OmarchySetup.tsx
 msgid "Omarchy in both columns of Settings › Appearance, with Match Linux."
 msgstr ""
@@ -3041,13 +4641,32 @@ msgstr ""
 msgid "Omarchy setup"
 msgstr ""
 
+#. An owlet's home computer, such as "On forge" or "On this computer".
+#. placeholder {0}: owletHomeName(state, row.thread.hostId, true)
+#: src/renderer/src/features/owlets/OwletsView.tsx
+msgid "On {0}"
+msgstr ""
+
 #. Follows a thread’s name: the computer it runs on
 #: src/renderer/src/watcher/WatcherStopAll.tsx
 msgid "on {computer}"
 msgstr ""
 
+#. {home} is the owlet's home computer, such as "This computer" or "forge".
+#: src/renderer/src/features/owlets/OwletSetup.tsx
+msgid "On {home}. Change its model and permission mode in its thread, as any thread's."
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherView.tsx
+msgid "On {modelName}, with your own {accountProvider} account."
+msgstr ""
+
 #: src/renderer/src/features/usage/UsageSubscriptions.tsx
 msgid "On {where}: <0>{left}%</0> left, {windowName} · {age}"
+msgstr ""
+
+#: src/renderer/src/features/help/HelpView.tsx
+msgid "On a Mac with Apple silicon, the <0>Core ML models</0> that FluidAudio keeps."
 msgstr ""
 
 #: src/renderer/src/features/omarchy/OmarchySetup.tsx
@@ -3062,12 +4681,8 @@ msgstr ""
 msgid "One line by provider: {names}."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "One shortcut from speech to text"
-msgstr ""
-
-#: src/renderer/src/features/onboarding/ComputersStep.tsx
-msgid "Only using this computer? Skip this. Settings › Hosts & phones adds one any time."
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "One of you makes a code and sends it however you like, and the other pastes it. One code links both ways. It works once, for 30 minutes."
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherAsks.tsx
@@ -3076,10 +4691,16 @@ msgctxt "Open a thread"
 msgid "Open"
 msgstr ""
 
+#. placeholder {0}: card.machine
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Open {label} on {0} beside Watcher"
+msgstr ""
+
 #: src/renderer/src/watcher/WatcherOverview.tsx
 msgid "Open {title} at its failed turn"
 msgstr ""
 
+#: src/renderer/src/watcher/MoveThreads.tsx
 #: src/renderer/src/watcher/WatcherAsks.tsx
 #: src/renderer/src/watcher/WatcherNightScene.tsx
 #: src/renderer/src/watcher/WatcherOverview.tsx
@@ -3100,10 +4721,6 @@ msgstr ""
 msgid "Open {title} to answer its question"
 msgstr ""
 
-#: src/renderer/src/watcher/WatcherOverview.tsx
-msgid "Open {title} to review its prototype"
-msgstr ""
-
 #: src/renderer/src/platformCopy.ts
 msgid "Open directly in the menu bar when Sotto launches."
 msgstr ""
@@ -3114,6 +4731,10 @@ msgstr ""
 
 #: src/renderer/src/watcher/WatcherBeside.tsx
 msgid "Open in Threads"
+msgstr ""
+
+#: src/renderer/src/features/owlets/OwletSetup.tsx
+msgid "Open Plugins"
 msgstr ""
 
 #: src/renderer/src/features/dictate/DictateRoom.tsx
@@ -3138,32 +4759,36 @@ msgstr ""
 msgid "Open System Settings at Privacy & Security, {paneName}"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/AgentsStep.tsx
-msgid "Open the {provider} install guide"
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Open Tailscale's Machines"
 msgstr ""
 
-#: src/renderer/src/watcher/WatcherOverview.tsx
-msgid "Open the prototype"
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Open the new thread"
 msgstr ""
 
-#: src/renderer/src/watcher/WatcherOverview.tsx
-msgid "Open the prototype, {name}"
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Open the sidebar and press New thread."
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Open thread"
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherOverview.tsx
 msgid "Open to answer"
 msgstr ""
 
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Open two desks"
+msgstr ""
+
 #: src/renderer/src/platformCopy.ts
 msgid "Open Windows Settings > Privacy & security > Microphone, allow desktop apps, then try again."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/PhoneStep.tsx
-msgid "Opened in your browser"
-msgstr ""
-
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Opening the microphone…"
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Opening Teams…"
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherView.tsx
@@ -3190,8 +4815,9 @@ msgstr ""
 msgid "OpenRouter returned an error."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/PhoneStep.tsx
-msgid "Opens Apple's TestFlight page in your browser. Install TestFlight on the iPhone first."
+#. Mid-sentence, after the dictation language: "English, OpenRouter speech model." The dictation was transcribed through OpenRouter.
+#: src/renderer/src/features/dictate/journalFacts.ts
+msgid "OpenRouter speech model"
 msgstr ""
 
 #: src/renderer/src/features/dictate/DictateRoom.tsx
@@ -3214,8 +4840,16 @@ msgstr ""
 msgid "Other apps"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Other computers"
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Other apps hold the tailnet ports a team link uses (8445 to 8447), so {names} can't reach this computer. Free one; Sotto looks again every 30 seconds."
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Other apps hold the tailnet ports a team link uses (8445 to 8447). Free one, then make or paste the code again."
+msgstr ""
+
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Other computers and your iPhone reach this computer over Tailscale. Only using this computer? Skip the next three."
 msgstr ""
 
 #: src/renderer/src/features/usage/UsagePerDay.tsx
@@ -3238,6 +4872,14 @@ msgstr ""
 msgid "Output is unavailable."
 msgstr ""
 
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Outside research: {reason}"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Outside research."
+msgstr ""
+
 #: src/renderer/src/features/usage/UsageOverview.tsx
 #: src/renderer/src/features/usage/UsageView.tsx
 msgid "Outside Sotto"
@@ -3245,6 +4887,22 @@ msgstr ""
 
 #: src/renderer/src/features/usage/UsageView.tsx
 msgid "Overview"
+msgstr ""
+
+#: src/renderer/src/features/owlets/OwletsView.tsx
+msgid "Owlet"
+msgstr ""
+
+#: src/renderer/src/features/owlets/OwletsView.tsx
+msgid "Owlets"
+msgstr ""
+
+#: src/renderer/src/features/owlets/OwletSetup.tsx
+msgid "Owlets are available in Sotto Owl. Nothing was changed."
+msgstr ""
+
+#: src/renderer/src/features/owlets/OwletSetup.tsx
+msgid "Owlets are unavailable on this computer. Update Sotto there. Nothing was changed."
 msgstr ""
 
 #: src/renderer/src/components/AppShell.tsx
@@ -3256,20 +4914,29 @@ msgstr ""
 msgid "Paired computer"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/PhoneStep.tsx
-msgid "Paired phones, and the name they show for this computer, are in Settings › Hosts & phones."
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Paired machine"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/PhoneStep.tsx
-msgid "Pairing code"
+#. placeholder {0}: seat + 1
+#: src/renderer/src/features/council/CouncilSeats.tsx
+msgid "Panelist {0}"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/PhoneStep.tsx
-msgid "Pairing code {spokenCode}"
+#: src/renderer/src/features/council/CouncilSeats.tsx
+msgid "Panelists"
 msgstr ""
 
 #: src/renderer/src/features/dictate/journalFacts.ts
 msgid "Parakeet model"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Partial: a result was unavailable."
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "past the stage deadline"
 msgstr ""
 
 #: src/renderer/src/features/help/HelpView.tsx
@@ -3280,16 +4947,12 @@ msgstr ""
 msgid "Paste manually"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Paste or type here"
-msgstr ""
-
 #: src/renderer/src/features/help/HelpView.tsx
 msgid "Paste permissions"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Paste test"
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Paste their code"
 msgstr ""
 
 #: src/renderer/src/features/dictate/DictateRoom.tsx
@@ -3320,6 +4983,10 @@ msgstr ""
 msgid "Permission boundaries"
 msgstr ""
 
+#: src/renderer/src/features/owlets/OwletSetup.tsx
+msgid "Permission mode"
+msgstr ""
+
 #: src/renderer/src/watcher/WatcherContextTile.tsx
 msgid "Permission request"
 msgstr ""
@@ -3332,24 +4999,12 @@ msgstr ""
 msgid "Permission request in a thread it delegated to"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/PhoneStep.tsx
-msgid "Phone access could not be changed. Nothing was changed. Try again."
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Phones you pair can connect."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/PhoneStep.tsx
-msgid "Phone access could not be saved. Nothing was changed. Try again."
-msgstr ""
-
-#: src/renderer/src/features/onboarding/PhoneStep.tsx
-msgid "Phone access needs the local host, which is off. Turn on Run the local host in Settings › Hosts & phones, then restart Sotto."
-msgstr ""
-
-#: src/renderer/src/watcher/WatcherView.tsx
-msgid "Pick its model and what it may do without asking below, then send what you want done first. That message starts it."
-msgstr ""
-
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Pick light or dark and a theme. The window and the owl follow your choice."
+#: src/renderer/src/features/models3d/ModelsPage.tsx
+msgid "Photo sent"
 msgstr ""
 
 #: src/renderer/src/features/memory/questions.ts
@@ -3380,8 +5035,20 @@ msgstr ""
 msgid "Preferences stay on this computer. Sotto does not send them to any provider."
 msgstr ""
 
+#: src/renderer/src/features/owlets/OwletsView.tsx
+msgid "Preparing agent controls…"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Preparing proposal"
+msgstr ""
+
 #: src/renderer/src/App.tsx
 msgid "Preparing Sotto..."
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Preparing the Council…"
 msgstr ""
 
 #: src/renderer/src/features/help/HelpView.tsx
@@ -3404,20 +5071,32 @@ msgstr ""
 msgid "Press {pressed} to start and stop."
 msgstr ""
 
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Press {shortcut}, say something, and press it again. Your words arrive wherever you were typing."
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Press ••• beside {machine}, then Share."
+msgstr ""
+
 #: src/renderer/src/features/help/HelpView.tsx
 msgid "Press <0/> anywhere to begin, then press it again to finish. Press Escape to cancel an active recording without transcribing."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Press a shortcut and speak, and your words arrive as text wherever you were typing. Sotto also runs Codex, Claude Code, Grok Build and Devin threads in one window, on this computer or another."
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Press New thread."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Press it to start and again to finish. Your text is always copied before Sotto pastes it."
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Press New thread. It opens in {project}."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Press Test microphone, then say a few words."
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Press Open Tailscale's Machines."
+msgstr ""
+
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Press Test microphone and say a few words. Sotto opens the microphone only while you dictate or run this test."
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherNightScene.tsx
@@ -3432,8 +5111,12 @@ msgstr ""
 msgid "Presses Ctrl+V in the app you were using. Some apps block it."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Previous microphone (unavailable)"
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Preview capture"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Preview reference"
 msgstr ""
 
 #: src/renderer/src/features/help/HelpView.tsx
@@ -3442,14 +5125,6 @@ msgstr ""
 
 #: src/renderer/src/features/memory/MemoryInspector.tsx
 msgid "Project: {scope}"
-msgstr ""
-
-#: src/renderer/src/features/onboarding/ProjectStep.tsx
-msgid "Projects"
-msgstr ""
-
-#: src/renderer/src/features/onboarding/ThreadsTour.tsx
-msgid "Projects and threads"
 msgstr ""
 
 #: src/renderer/src/features/usage/usageChartSeries.ts
@@ -3479,24 +5154,23 @@ msgid "Prompts per day, {range}."
 msgstr ""
 
 #: src/renderer/src/features/usage/UsageOverview.tsx
+msgid "Prompts you send from Sotto, and from your providers' own apps on this computer, show here with their tokens and limits. Filters appear once there is something to filter."
+msgstr ""
+
+#: src/renderer/src/features/usage/UsageOverview.tsx
 msgid "Prompts you sent, by weekday and hour. Use the arrow keys to read one hour."
 msgstr ""
 
-#: src/renderer/src/watcher/WatcherGlance.tsx
-msgid "prototype to review"
-msgstr ""
-
-#: src/renderer/src/watcher/WatcherContextTile.tsx
-#: src/renderer/src/watcher/WatcherOverview.tsx
-msgid "Prototype to review"
-msgstr ""
-
-#: src/renderer/src/watcher/WatcherContextTile.tsx
-msgid "Prototype to review in a thread it delegated to"
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Proposed moves to {machine}"
 msgstr ""
 
 #: src/renderer/src/features/usage/UsageView.tsx
 msgid "Provider"
+msgstr ""
+
+#: src/renderer/src/components/CleanupModelFields.tsx
+msgid "Provider and reasoning settings come from this preset."
 msgstr ""
 
 #: src/renderer/src/features/usage/UsageModels.tsx
@@ -3520,14 +5194,22 @@ msgstr ""
 msgid "Pull request open"
 msgstr ""
 
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Quality"
+msgstr ""
+
+#. The kind of request a card in Watcher’s conversation holds
 #. The kind of request a card in Watcher’s conversation holds
 #. Why a thread needs the user, after its name
 #: src/renderer/src/watcher/WatcherAsks.tsx
 #: src/renderer/src/watcher/WatcherGlance.tsx
+#: src/renderer/src/watcher/WatcherQuestions.tsx
 msgid "question"
 msgstr ""
 
+#. The question put to the Council
 #. What a thread waits on the user for, in Watcher’s state
+#: src/renderer/src/features/council/CouncilView.tsx
 #: src/renderer/src/watcher/WatcherContextTile.tsx
 msgid "Question"
 msgstr ""
@@ -3540,13 +5222,33 @@ msgstr ""
 msgid "Question from {title}"
 msgstr ""
 
+#: src/renderer/src/watcher/WatcherQuestions.tsx
+msgid "Question from Watcher"
+msgstr ""
+
 #: src/renderer/src/watcher/WatcherContextTile.tsx
 msgid "Question in a thread it delegated to"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbGrid.tsx
+msgid "Queued"
 msgstr ""
 
 #. A group of threads in Watcher’s room, and a thread’s status: nothing has happened for a while
 #: src/renderer/src/watcher/WatcherOverview.tsx
 msgid "Quiet"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Ran out on {until}."
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Ran out on {until}. {name} cannot ask until you both press Link again."
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Ranked first: {ranked}."
 msgstr ""
 
 #: src/renderer/src/features/usage/UsageOverview.tsx
@@ -3587,6 +5289,10 @@ msgstr ""
 msgid "Read {name} limits again"
 msgstr ""
 
+#: src/renderer/src/features/council/SeatGrid.tsx
+msgid "Read {stage} from {seat}, {model}, {state}"
+msgstr ""
+
 #: src/renderer/src/features/usage/UsageSubscriptions.tsx
 msgid "Read again"
 msgstr ""
@@ -3616,12 +5322,24 @@ msgstr ""
 msgid "Reading {name} limits"
 msgstr ""
 
+#: src/renderer/src/features/council/CouncilChamber.tsx
+msgid "Reading answers {letters}"
+msgstr ""
+
 #: src/renderer/src/features/usage/UsagePerDay.tsx
 msgid "Reading each model's days…"
 msgstr ""
 
 #: src/renderer/src/features/usage/UsagePerDay.tsx
 msgid "Reading each provider's days…"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilChamber.tsx
+msgid "reading every answer and review"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilChamber.tsx
+msgid "Reading every answer and review"
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherHandover.tsx
@@ -3636,8 +5354,41 @@ msgstr ""
 msgid "Reading memory…"
 msgstr ""
 
+#: src/renderer/src/features/council/CouncilChamber.tsx
+msgid "reading the conversation"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilChamber.tsx
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Reading the conversation"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Reading the Councils…"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilChamber.tsx
+msgid "reading the other answers"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilChamber.tsx
+msgid "Reading the other answers"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilChamber.tsx
+msgid "reading the verdict"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilChamber.tsx
+msgid "Reading the verdict"
+msgstr ""
+
 #: src/renderer/src/features/usage/UsageView.tsx
 msgid "Reading usage…"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamDesks.tsx
+msgid "Reading your threads…"
 msgstr ""
 
 #: src/renderer/src/features/usage/UsageSubscriptions.tsx
@@ -3651,9 +5402,7 @@ msgstr ""
 msgid "ready"
 msgstr ""
 
-#. A coding agent on this computer is connected
 #. The starting screen once every provider and host has connected
-#: src/renderer/src/features/onboarding/AgentsStep.tsx
 #: src/renderer/src/features/starting/startingView.ts
 msgid "Ready"
 msgstr ""
@@ -3740,6 +5489,10 @@ msgstr ""
 msgid "Recovered transcript"
 msgstr ""
 
+#: src/renderer/src/features/council/ClimbGrid.tsx
+msgid "Reference"
+msgstr ""
+
 #: src/renderer/src/features/memory/MemoryInspector.tsx
 msgid "Refresh memory"
 msgstr ""
@@ -3768,12 +5521,36 @@ msgstr ""
 msgid "Remove all"
 msgstr ""
 
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Remove criterion"
+msgstr ""
+
+#: src/renderer/src/features/models3d/modelPanels.tsx
+msgid "Remove from 3D models"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Remove link"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Remove the link with {name}"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Remove the link with {name}? Nothing is sent to them. Their next ask will say the link is gone."
+msgstr ""
+
 #: src/renderer/src/features/usage/UsageView.tsx
 msgid "Remove the usage figures saved on {clearingList}?"
 msgstr ""
 
 #: src/renderer/src/features/omarchy/OmarchySetup.tsx
 msgid "Removing"
+msgstr ""
+
+#: src/renderer/src/features/models3d/modelPanels.tsx
+msgid "Removing it takes it off this list. It deletes no file."
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherNew.tsx
@@ -3790,6 +5567,20 @@ msgstr ""
 
 #: src/renderer/src/features/memory/MemoryInspector.tsx
 msgid "Replacement memory"
+msgstr ""
+
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "Reply to this thread…"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilChamber.tsx
+msgid "reporting the crux check"
+msgstr ""
+
+#. The kind of work a delegated thread or check was asked for.
+#: src/renderer/src/watcher/checkQueueWords.ts
+msgctxt "kind of work"
+msgid "Research"
 msgstr ""
 
 #: src/renderer/src/features/help/HelpView.tsx
@@ -3861,12 +5652,37 @@ msgstr ""
 msgid "Restore Sotto"
 msgstr ""
 
+#. placeholder {0}: round.crux.result
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Result: {0}"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Retry"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Review"
+msgstr ""
+
 #: src/renderer/src/features/memory/MemoryInspector.tsx
 msgid "Review current replacement"
 msgstr ""
 
+#: src/renderer/src/features/council/CouncilGrid.tsx
+msgid "Reviews"
+msgstr ""
+
 #: src/renderer/src/features/memory/MemoryInspector.tsx
 msgid "Revoked"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Right after linking, each computer reaches the other once, carrying nothing. Your teammate's card then says whether it works both ways, and what to share if it doesn't."
+msgstr ""
+
+#: src/renderer/src/features/owlets/OwletSetup.tsx
+msgid "Role"
 msgstr ""
 
 #: src/renderer/src/features/usage/UsageOverview.tsx
@@ -3877,8 +5693,38 @@ msgstr ""
 msgid "Room left on each subscription"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Run agents on another computer"
+#: src/renderer/src/features/council/ClimbGrid.tsx
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Round"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbGrid.tsx
+msgid "Round {id}"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbGrid.tsx
+msgid "Round 0 · Baseline"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Round exported to a new folder."
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Rubric and scoring anchors"
+msgstr ""
+
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Run threads on another computer"
+msgstr ""
+
+#. The check whose turn it is on its machine.
+#: src/renderer/src/watcher/checkQueueWords.ts
+msgid "running"
+msgstr ""
+
+#: src/renderer/src/features/owlets/OwletSetup.tsx
+msgid "Save"
 msgstr ""
 
 #: src/renderer/src/features/memory/MemoryInspector.tsx
@@ -3927,30 +5773,87 @@ msgstr ""
 msgid "Saved usage figures were cleared on the selected computers."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
+#: src/renderer/src/features/setup/SetupWalk.tsx
 msgid "Saving setup..."
 msgstr ""
 
 #: src/renderer/src/features/memory/MemoryInspector.tsx
 #: src/renderer/src/features/memory/Questionnaire.tsx
+#: src/renderer/src/features/owlets/OwletSetup.tsx
 msgid "Saving…"
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherView.tsx
-msgid "Say what to start or check. Sending starts Watcher."
+msgid "Say what to start or check."
 msgstr ""
 
 #: src/renderer/src/features/memory/MemoryInspector.tsx
 msgid "Scope"
 msgstr ""
 
+#: src/renderer/src/watcher/WatcherQuestions.tsx
+msgid "Scroll up to Watcher’s question"
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherQuestions.tsx
+msgid "Scroll up to Watcher’s questions"
+msgstr ""
+
+#: src/renderer/src/features/models3d/ModelsPage.tsx
+msgid "Search 3D models"
+msgstr ""
+
 #: src/renderer/src/components/CleanupModelFields.tsx
-msgid "Search models"
+msgid "Search models or paste @preset/…"
+msgstr ""
+
+#: src/renderer/src/features/owlets/OwletsView.tsx
+msgid "Search owlets"
 msgstr ""
 
 #: src/renderer/src/features/dictate/Journal.tsx
 #: src/renderer/src/features/help/HelpView.tsx
 msgid "Search transcripts"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Selected artifacts"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Selected paths (one per line; blank selects the folder)"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Selected text"
+msgstr ""
+
+#: src/renderer/src/features/council/SeatGrid.tsx
+msgid "Selected turn"
+msgstr ""
+
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "Send"
+msgstr ""
+
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "Send (Return)"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Send this to your teammate. It works once, until {expires}."
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Send to {title}"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Send your teammate the link. They open it and accept."
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbGrid.tsx
+msgid "Sending"
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherHandover.tsx
@@ -3995,16 +5898,12 @@ msgstr ""
 msgid "Set up by hand"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
+#: src/renderer/src/features/help/HelpView.tsx
+msgid "Set up Sotto"
+msgstr ""
+
+#: src/renderer/src/features/setup/SetupWalk.tsx
 msgid "Set up Sotto in Omarchy"
-msgstr ""
-
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Set up Sotto in Omarchy in the next step, then hold F9 to talk. Sotto copies your words, then pastes them into the focused app or terminal. Sotto also runs Codex, Claude Code, Grok Build and Devin threads in one window, on this computer or another."
-msgstr ""
-
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Set up the keys in Settings › Dictation when you’re ready. You can still dictate with Sotto’s button. If paste does not get through, use Super+V, Omarchy’s universal paste."
 msgstr ""
 
 #: src/renderer/src/features/memory/MemoryInspector.tsx
@@ -4016,21 +5915,51 @@ msgid "Setting up"
 msgstr ""
 
 #. The page link: the Settings page
-#. The page link: the Settings page
 #: src/renderer/src/components/AppShell.tsx
-#: src/renderer/src/features/onboarding/ThreadsTour.tsx
 msgid "Settings"
+msgstr ""
+
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Settings › Dictation"
+msgstr ""
+
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Settings › Hosts & phones"
+msgstr ""
+
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Settings › Providers"
 msgstr ""
 
 #: src/renderer/src/features/dictation/dictationController.ts
 msgid "Settings are unavailable."
 msgstr ""
 
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Settings has how Sotto looks, and each part of this walk. Set up Sotto, in Help, starts the walk again."
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Settle"
+msgstr ""
+
 #. Before a thread’s name on a receipt card
 #. The fold of finished threads at the end of Idle
+#: src/renderer/src/features/council/ClimbPanel.tsx
+#: src/renderer/src/features/council/CouncilView.tsx
 #: src/renderer/src/watcher/WatcherOverview.tsx
 #: src/renderer/src/watcher/WatcherReceipts.tsx
 msgid "Settled"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Settled here, and its worktree is kept."
+msgstr ""
+
+#. placeholder {0}: card.from
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Settled on {0}, and its worktree is kept there."
 msgstr ""
 
 #. Before a thread’s name on a receipt card
@@ -4038,12 +5967,29 @@ msgstr ""
 msgid "Settling"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
+#: src/renderer/src/features/council/ClimbGrid.tsx
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Setup"
+msgstr ""
+
+#: src/renderer/src/features/setup/SetupWalk.tsx
 msgid "Setup could not be saved. Your choices are intact; please try again."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Setup progress: step {stepNumber} of {stepCount}"
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Setup is waiting"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Share this computer with {name} in Tailscale: on Machines, press ••• beside {machine}, then Share, and send {name} the link. Then check again."
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Share this computer with your teammate"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Sharing goes one way. Seeing your teammate's computer doesn't let them reach yours, so share yours back. If your teammate is on your own tailnet, there's nothing to share."
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherOverview.tsx
@@ -4058,17 +6004,12 @@ msgstr ""
 msgid "Short or detailed replies, spoken summaries, progress updates, and when to interrupt you."
 msgstr ""
 
-#. First-run setup: the dictation shortcut step
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Shortcut"
-msgstr ""
-
 #: src/renderer/src/features/help/HelpView.tsx
 msgid "Shortcut conflicts"
 msgstr ""
 
 #: src/renderer/src/features/help/HelpView.tsx
-msgid "Shortcuts for working in threads — New thread, Settle, and the rest — are listed in Settings › Keyboard, where each can be changed."
+msgid "Shortcuts for switching pages and working in threads — New thread, Settle, and the rest — are listed in Settings › Keyboard, where each can be changed."
 msgstr ""
 
 #: src/renderer/src/App.tsx
@@ -4084,16 +6025,20 @@ msgctxt "Usage chart"
 msgid "Show"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/PhoneStep.tsx
-msgid "Show a pairing code"
-msgstr ""
-
 #: src/renderer/src/watcher/WatcherNightScene.tsx
 msgid "Show all threads"
 msgstr ""
 
 #: src/renderer/src/features/performance/MainActivityParts.tsx
 msgid "Show in folder"
+msgstr ""
+
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "Show in Sotto"
+msgstr ""
+
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "Show it in Sotto"
 msgstr ""
 
 #: src/renderer/src/features/usage/UsagePerDay.tsx
@@ -4112,8 +6057,16 @@ msgstr ""
 msgid "Show the files it changes"
 msgstr ""
 
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "Show this thread in Sotto"
+msgstr ""
+
 #: src/renderer/src/features/dictate/Journal.tsx
 msgid "Show transcripts from"
+msgstr ""
+
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "Show Watcher’s room in Sotto"
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherAsks.tsx
@@ -4128,8 +6081,8 @@ msgstr ""
 msgid "Shows a notice in the window's top row while main is blocked for more than half of the last minute."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/AgentsStep.tsx
-msgid "Signed in"
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Sign in to a coding agent"
 msgstr ""
 
 #: src/renderer/src/features/usage/usagePresentation.ts
@@ -4152,12 +6105,12 @@ msgstr ""
 msgid "Since this window began: nothing on {computer}."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
+#: src/renderer/src/features/setup/SetupWalk.tsx
 msgid "Skip for now"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/ThreadsTour.tsx
-msgid "Skip tour"
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Skip setup"
 msgstr ""
 
 #. Mid-sentence, after "Always confirm:" or in a list joined by semicolons, so it starts in lower case where the language has one
@@ -4197,12 +6150,12 @@ msgstr ""
 msgid "Sort by"
 msgstr ""
 
-#: src/renderer/src/components/AppShell.tsx
-msgid "Sotto application"
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Sotto answers your teammate on your tailnet only, never the internet."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Sotto can run threads on another PC, a Mac or a Linux box over Tailscale or SSH, and show them here."
+#: src/renderer/src/components/AppShell.tsx
+msgid "Sotto application"
 msgstr ""
 
 #: src/renderer/src/features/usage/usagePresentation.ts
@@ -4221,6 +6174,10 @@ msgstr ""
 msgid "Sotto can’t tell what stopped"
 msgstr ""
 
+#: src/renderer/src/features/models3d/modelPanels.tsx
+msgid "Sotto cannot draw 3D models on this computer, so this is the still picture."
+msgstr ""
+
 #: src/renderer/src/features/updates/updateAll.ts
 msgid "Sotto cannot install these itself."
 msgstr ""
@@ -4231,10 +6188,6 @@ msgstr ""
 
 #: src/renderer/src/watcher/WatcherContextTile.tsx
 msgid "Sotto compacts Watcher’s conversation once it passes {point}, between turns."
-msgstr ""
-
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Sotto connects every agent installed on this computer, each signed in with your own account."
 msgstr ""
 
 #: src/renderer/src/App.tsx
@@ -4249,16 +6202,32 @@ msgstr ""
 msgid "Sotto copies your text, then pastes into the focused window on Hyprland, terminals included. If paste does not get through, use Super+V, Omarchy’s universal paste for apps and terminals. Release any held keys first."
 msgstr ""
 
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Sotto could not ask the Council. Nothing was started. Try again."
+msgstr ""
+
 #: src/renderer/src/features/omarchy/OmarchySetup.tsx
 msgid "Sotto could not check Omarchy setup. Your files were left alone. Try again."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/AgentsStep.tsx
-msgid "Sotto could not check your coding agents. Nothing was changed. Press Check again."
+#: src/renderer/src/watcher/MoveSuggestion.tsx
+msgid "Sotto could not check whether {title} can move. Nothing was moved. Try again."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/AgentsStep.tsx
-msgid "Sotto could not connect it."
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Sotto could not check which threads can move. Nothing was moved. Try again."
+msgstr ""
+
+#: src/renderer/src/watcher/TeamDesks.tsx
+msgid "Sotto could not do that. Nothing changed. Try again."
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Sotto could not do that. Nothing was changed. Try again."
+msgstr ""
+
+#: src/renderer/src/features/models3d/ModelsPage.tsx
+msgid "Sotto could not find that file. It may have been moved or deleted."
 msgstr ""
 
 #: src/renderer/src/components/CleanupModelFields.tsx
@@ -4267,6 +6236,10 @@ msgstr ""
 
 #: src/renderer/src/App.tsx
 msgid "Sotto could not finish starting"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Sotto could not finish that change. It may have partly taken effect. Check Teams before trying again."
 msgstr ""
 
 #: src/renderer/src/features/updates/UpdateAllCard.tsx
@@ -4279,6 +6252,10 @@ msgstr ""
 
 #: src/renderer/src/watcher/WatcherHandover.tsx
 msgid "Sotto could not put the handover away, so it still goes with your next message. Nothing was sent. Press X to try again."
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Sotto could not reach the move. Nothing changed. Try again."
 msgstr ""
 
 #: src/renderer/src/features/updates/UpdateAllCard.tsx
@@ -4313,6 +6290,10 @@ msgstr ""
 msgid "Sotto could not reach Watcher, so nothing was started. Try again."
 msgstr ""
 
+#: src/renderer/src/watcher/WatcherHoldBand.tsx
+msgid "Sotto could not reach Watcher. Nothing was sent. Press Try now again."
+msgstr ""
+
 #: src/renderer/src/watcher/WatcherStopAll.tsx
 msgid "Sotto could not reach Watcher. Nothing was stopped. Try again."
 msgstr ""
@@ -4325,8 +6306,12 @@ msgstr ""
 msgid "Sotto could not read its saved keys. The encrypted file was preserved. Add your keys again in Settings."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/PhoneStep.tsx
-msgid "Sotto could not read phone access. Nothing was changed. You can turn it on later in Settings › Hosts & phones."
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Sotto could not read the Climbs. Open the Council again."
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Sotto could not read the Councils. Nothing was changed. Open the Council again."
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherContextTile.tsx
@@ -4335,6 +6320,10 @@ msgstr ""
 
 #: src/renderer/src/watcher/WatcherHandover.tsx
 msgid "Sotto could not read the handover. Nothing was sent. Press Read it to try again."
+msgstr ""
+
+#: src/renderer/src/components/OpenRouterKeyField.tsx
+msgid "Sotto could not read the saved key. Enter it again."
 msgstr ""
 
 #: src/renderer/src/platformCopy.ts
@@ -4349,6 +6338,10 @@ msgstr ""
 msgid "Sotto could not read the saved OpenRouter key. Nothing was deleted. Unlock your keyring and reopen Sotto, or enter the key again in Settings → Cleanup."
 msgstr ""
 
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "Sotto could not read the threads. Reopen the popup and try again."
+msgstr ""
+
 #: src/renderer/src/watcher/machineWords.ts
 msgid "Sotto could not read this computer’s load just now. Watcher treats it as unknown, never idle. It reads again when you open this."
 msgstr ""
@@ -4357,16 +6350,20 @@ msgstr ""
 msgid "Sotto could not read Watcher. Nothing was changed. Reopen Sotto to try again."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/ComputersStep.tsx
-msgid "Sotto could not read your hosts. Nothing was changed. You can add a computer later in Settings › Hosts & phones."
-msgstr ""
-
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Sotto could not save that microphone. The previous one is still selected."
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "Sotto could not read Watcher’s room. Reopen the popup and try again."
 msgstr ""
 
 #: src/renderer/src/components/SpeechModelStatus.tsx
 msgid "Sotto could not save the model on this computer."
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Sotto could not save the verdict in the thread’s message box. Nothing was sent. Try again."
+msgstr ""
+
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "Sotto could not show it. Open Sotto and choose it there."
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherContextTile.tsx
@@ -4381,16 +6378,20 @@ msgstr ""
 msgid "Sotto could not switch to that model, so nothing changed. It may no longer be on this computer; choose it again or another one."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/AgentsStep.tsx
-msgid "Sotto could not switch to this computer, so it checked nothing. Press Check again."
-msgstr ""
-
 #: src/renderer/src/App.tsx
 msgid "Sotto could not use wl-clipboard. It used its own clipboard instead, so other apps may not see the text. Install wl-clipboard, then copy again."
 msgstr ""
 
+#: src/renderer/src/features/owlets/OwletSetup.tsx
+msgid "Sotto did not hear back, so the owlet may or may not have been made. Check the list before trying again."
+msgstr ""
+
 #: src/renderer/src/features/updates/updateAll.ts
 msgid "Sotto did not start the host on {name}, so it cannot restart it. Update it there with these commands."
+msgstr ""
+
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "Sotto didn’t confirm the prompt. It is back in the box; check the thread before you send it again."
 msgstr ""
 
 #: src/renderer/src/features/usage/UsageSubscriptions.tsx
@@ -4401,16 +6402,16 @@ msgstr ""
 msgid "Sotto has no saved memories yet."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/AgentsStep.tsx
-msgid "Sotto has no word yet on this computer’s agents. Press Check again."
-msgstr ""
-
 #: src/renderer/src/features/starting/startingView.ts
 msgid "Sotto has not loaded your threads in 10 seconds. It keeps trying."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
+#: src/renderer/src/features/setup/SetupWalk.tsx
 msgid "Sotto heard you. Your microphone works."
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherHoldBand.tsx
+msgid "Sotto holds news and tries again every few minutes."
 msgstr ""
 
 #: src/renderer/src/features/omarchy/OmarchySetup.tsx
@@ -4426,15 +6427,24 @@ msgid "Sotto is clipboard first: successful text is always copied. Automatic pas
 msgstr ""
 
 #: src/renderer/src/features/omarchy/OmarchySetup.tsx
+#: src/renderer/src/features/setup/SetupWalk.tsx
 msgid "Sotto is set up in Omarchy."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/ComputersStep.tsx
-msgid "Sotto lists the computers on your tailnet and the hosts in your SSH configuration, and sets Sotto up on the one you choose."
+#: src/renderer/src/features/owlets/OwletSetup.tsx
+msgid "Sotto is stopping. Nothing more was made."
 msgstr ""
 
 #: src/renderer/src/platformCopy.ts
 msgid "Sotto looks for new releases on GitHub and installs them itself."
+msgstr ""
+
+#: src/renderer/src/watcher/MoveSuggestion.tsx
+msgid "Sotto lost the answer, so {title} may be moving. Its card in Watcher’s conversation says where it stands."
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Sotto lost the answer, so some threads may be moving. Each move’s card in Watcher’s conversation says where it stands."
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherStopAll.tsx
@@ -4445,24 +6455,62 @@ msgstr ""
 msgid "Sotto never updates itself on Linux. New versions come through pacman."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Sotto opens the microphone only while you dictate or run this test."
+#: src/renderer/src/features/models3d/modelPanels.tsx
+msgid "Sotto no longer has a record of it."
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Sotto restarted while Keep local history was off, so this Council’s words are gone and it cannot go on."
 msgstr ""
 
 #: src/renderer/src/App.tsx
 msgid "Sotto restored default settings after a local settings file could not be read. The original file was preserved."
 msgstr ""
 
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Sotto runs {agentNames} threads in one window, and turns your voice into text on this computer. This walk sets up your first thread, then dictation, other computers and your iPhone. Skip any part. First, pick how Sotto looks."
+msgstr ""
+
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Sotto runs {agentNames} threads in one window, and turns your voice into text. This walk sets up your first thread, then dictation, other computers and your iPhone. Skip any part. First, pick how Sotto looks."
+msgstr ""
+
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Sotto runs {agentNames} threads in one window. This walk sets up your first thread, then other computers and your iPhone. Skip any part. First, pick how Sotto looks."
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Sotto says nothing to a teammate's computer until one of you asks, checks or reads a desk, so this page never says who is online."
+msgstr ""
+
 #: src/renderer/src/App.tsx
 msgid "Sotto started with an empty history after its local history file could not be read. The original file was preserved."
+msgstr ""
+
+#. placeholder {0}: card.machine
+#. placeholder {1}: card.machine
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Sotto stops it and settles it on {0}, and this thread takes sends again once {1} says so."
 msgstr ""
 
 #: src/renderer/src/features/usage/usagePresentation.ts
 msgid "Sotto threads"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Sotto turns your voice into text on this computer. Your audio never leaves it."
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Sotto turns it on when you make or paste a code, on your tailnet only, never the internet. If your tailnet has Serve off, this step says so."
+msgstr ""
+
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Sotto turns your voice into text on this computer, and your audio never leaves it. Choose a model here; Sotto suggests {suggestedSpeechModel}. One that is not on this computer yet downloads when you choose it, and you can carry on while it does."
+msgstr ""
+
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Sotto turns your voice into text on this computer, and your audio never leaves it. Choose a model here. One that is not on this computer yet downloads when you choose it, and you can carry on while it does."
+msgstr ""
+
+#: src/renderer/src/App.tsx
+msgid "Sotto's background engine stopped unexpectedly. Your saved threads and settings are still on disk. Restart Sotto to reconnect."
 msgstr ""
 
 #: src/renderer/src/components/CleanupModelFields.tsx
@@ -4489,20 +6537,17 @@ msgstr ""
 msgid "Sotto's subagents"
 msgstr ""
 
+#: src/renderer/src/features/council/ClimbPanel.tsx
 #: src/renderer/src/features/memory/MemoryInspector.tsx
 msgid "Source"
 msgstr ""
 
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Sources:"
+msgstr ""
+
 #: src/renderer/src/languages.ts
 msgid "Spanish"
-msgstr ""
-
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Speak, then paste into any window"
-msgstr ""
-
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Speech model"
 msgstr ""
 
 #: src/renderer/src/components/SpeechModelStatus.tsx
@@ -4545,9 +6590,17 @@ msgstr ""
 msgid "Stacked by provider: {names}."
 msgstr ""
 
-#. First-run setup: the group of steps that begins it
-#: src/renderer/src/features/onboarding/Onboarding.tsx
+#: src/renderer/src/features/council/CouncilGrid.tsx
+msgid "Stage"
+msgstr ""
+
+#. Starts first-run setup’s walk.
+#: src/renderer/src/features/setup/SetupWalk.tsx
 msgid "Start"
+msgstr ""
+
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "Start a new thread"
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherNew.tsx
@@ -4574,9 +6627,17 @@ msgstr ""
 msgid "Start Watcher and send"
 msgstr ""
 
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Start your first thread"
+msgstr ""
+
 #. Before a thread’s name on a receipt card
 #: src/renderer/src/watcher/WatcherReceipts.tsx
 msgid "Started"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Started on {machine}"
 msgstr ""
 
 #. Before a thread’s name on a receipt card
@@ -4621,14 +6682,6 @@ msgstr ""
 msgid "Starting…"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/ThreadsTour.tsx
-msgid "Starts a thread in the selected project. Type your message, or hold F9 to speak it with Sotto’s Hyprland bindings."
-msgstr ""
-
-#: src/renderer/src/features/onboarding/ThreadsTour.tsx
-msgid "Starts a thread in the selected project. Type your message, or press {shortcut} and speak it."
-msgstr ""
-
 #: src/renderer/src/platformCopy.ts
 msgid "Starts and stops dictation from anywhere in macOS."
 msgstr ""
@@ -4639,6 +6692,30 @@ msgstr ""
 
 #: src/renderer/src/features/memory/MemoryInspector.tsx
 msgid "State"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilChamber.tsx
+msgid "state unknown"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Stayed here"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Stayed on {from}"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Stays here"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Stays on {from}"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Stays where it is"
 msgstr ""
 
 #: src/renderer/src/features/updates/updateAll.ts
@@ -4653,10 +6730,6 @@ msgstr ""
 msgid "Step {number} of 4 · {title} once its clients have"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Step {stepNumber} of {stepCount} · {stepTitle}"
-msgstr ""
-
 #: src/renderer/src/features/updates/UpdateAllCard.tsx
 msgid "Steps, in order"
 msgstr ""
@@ -4669,9 +6742,19 @@ msgstr ""
 msgid "Still reading {scanningList} history. The figures fill in as it reads."
 msgstr ""
 
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Still to do:"
+msgstr ""
+
 #. Stops the dictation that is recording
+#: src/renderer/src/features/council/ClimbPanel.tsx
+#: src/renderer/src/features/council/CouncilView.tsx
 #: src/renderer/src/features/dictate/DictateRoom.tsx
 msgid "Stop"
+msgstr ""
+
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "Stop (Esc)"
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherStopAll.tsx
@@ -4683,11 +6766,24 @@ msgid "Stop all threads Watcher started"
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherStopAll.tsx
+msgid "Stop all threads Watcher started. None is running."
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherStopAll.tsx
 msgid "Stop all, show its progress"
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherStopAll.tsx
 msgid "Stop all, show what it did"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Stop it there and keep this one"
+msgstr ""
+
+#. placeholder {0}: card.from
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Stop it there and keep this one on {0}"
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherStopAll.tsx
@@ -4706,8 +6802,30 @@ msgstr ""
 msgid "Stop requested. Waiting on {computer} to confirm."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Stop test"
+#. placeholder {0}: card.machine
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Stop the new thread on {0} and keep this one here?"
+msgstr ""
+
+#. placeholder {0}: card.machine
+#. placeholder {1}: card.from
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Stop the new thread on {0} and keep this one on {1}?"
+msgstr ""
+
+#. placeholder {0}: card.machine
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Stop the new thread on {0} if it made one, and keep this one here?"
+msgstr ""
+
+#. placeholder {0}: card.machine
+#. placeholder {1}: card.from
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Stop the new thread on {0} if it made one, and keep this one on {1}?"
+msgstr ""
+
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "Stop the running turn"
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherStopAll.tsx
@@ -4723,7 +6841,13 @@ msgstr ""
 msgid "Stop without saving"
 msgstr ""
 
+#: src/renderer/src/features/council/CouncilChamber.tsx
+msgid "stopped"
+msgstr ""
+
 #. Before a thread’s name on a receipt card
+#: src/renderer/src/features/council/ClimbPanel.tsx
+#: src/renderer/src/features/council/CouncilView.tsx
 #: src/renderer/src/watcher/WatcherReceipts.tsx
 msgid "Stopped"
 msgstr ""
@@ -4770,6 +6894,11 @@ msgstr ""
 msgid "Subscriptions"
 msgstr ""
 
+#. {ghostText} is the suggested message to Watcher.
+#: src/renderer/src/watcher/WatcherView.tsx
+msgid "Suggested first message: {ghostText}. Press Tab to take it."
+msgstr ""
+
 #: src/renderer/src/features/memory/MemoryInspector.tsx
 msgid "Supersede"
 msgstr ""
@@ -4790,40 +6919,139 @@ msgstr ""
 msgid "Tags"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Tailscale couldn't set up this computer's address, so {names} can't reach it. Sotto looks again every 30 seconds."
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Tailscale doesn't show anyone else's computer yet. If your teammate has their own tailnet, they share their computer with you, and you accept."
+msgstr ""
+
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Tailscale is not installed on this computer."
+msgstr ""
+
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Tailscale is off on this computer."
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Tailscale is on"
+msgstr ""
+
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Tailscale is on."
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Tailscale isn't installed on this computer. Install it from tailscale.com and sign in, then check again."
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Tailscale isn't running on this computer, so {names} can't reach it. Start Tailscale; Sotto looks again every 30 seconds."
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Tailscale isn't running on this computer. Start it and sign in, then check again."
+msgstr ""
+
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Tailscale joins your devices"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Tailscale sees {othersText}."
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Tailscale Serve is allowed"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Tailscale won't let this account change Serve, so {names} can't reach this computer. Run tailscale set --operator=$USER on it."
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Tailscale won't let this account change Serve. Run tailscale set --operator=$USER on this computer, then make or paste the code again."
+msgstr ""
+
+#: src/renderer/src/features/setup/SetupWalk.tsx
 msgid "Talk to your computer and your coding agents"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilChamber.tsx
+msgid "talking"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Target"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbGrid.tsx
+msgid "Target met"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Target type"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Team links"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Teammates"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamDesks.tsx
+#: src/renderer/src/watcher/WatcherView.tsx
+msgid "Teams"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Teams has unsaved changes. They are active here, but may be lost when Sotto closes."
 msgstr ""
 
 #: src/renderer/src/features/performance/PerformanceSettings.tsx
 msgid "Tell me when main freezes"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Test again"
-msgstr ""
-
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Test again after changing the microphone."
-msgstr ""
-
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Test microphone"
-msgstr ""
-
 #: src/renderer/src/features/memory/questions.ts
 msgid "Tests, visual checks, and the evidence you want before calling work finished."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/LookStep.tsx
+#: src/renderer/src/features/setup/SetupWalk.tsx
 msgid "That look could not be saved. Your previous look is still on. Choose it again to retry."
+msgstr ""
+
+#: src/renderer/src/features/owlets/OwletSetup.tsx
+msgid "That model or its options are not ready on that computer. Choose a ready model. Nothing was made."
 msgstr ""
 
 #: src/renderer/src/components/CleanupModelFields.tsx
 msgid "That server or model is no longer in Your own model servers, so Mercury 2 cleans up instead. Choose another."
 msgstr ""
 
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "That worked."
+msgstr ""
+
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "That’s setup"
+msgstr ""
+
 #: src/renderer/src/features/updates/updateAll.ts
 msgid "The {name} update on {host} stopped before it finished. Nothing was changed. Try again."
+msgstr ""
+
+#. {name} is the name of a 3D model; {where} is a folder, such as models/; {computer} is the paired host it was made on, as in forge.
+#: src/renderer/src/features/models3d/modelPanels.tsx
+msgid "The {name}’s files are no longer in {where} in its thread’s folder on {computer}: they were moved, renamed or deleted."
+msgstr ""
+
+#. {name} is the name of a 3D model; {where} is a folder, such as models/.
+#: src/renderer/src/features/models3d/modelPanels.tsx
+msgid "The {name}’s files are no longer in {where} in its thread’s folder: they were moved, renamed or deleted."
 msgstr ""
 
 #: src/renderer/src/features/performance/MainFreezeNotice.tsx
@@ -4838,8 +7066,46 @@ msgstr ""
 msgid "The API key could not be saved."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "The beta reads and answers threads on your computers, questions included. It needs Tailscale on the iPhone and on this computer."
+#. The Council's chair, in the middle of a sentence
+#: src/renderer/src/features/council/CouncilSeats.tsx
+msgid "the chair"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "The chair amended it."
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "The chair has not answered it."
+msgstr ""
+
+#. placeholder {0}: objection.reason ?? ''
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "The chair let it stand: {0}"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "The chair’s framing could not be read, so the panel answers the question alone, as {kinds}."
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "The Climb could not continue."
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbGrid.tsx
+msgid "The Climb needs you."
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "The Climb's reply was lost. Read its status before trying again."
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilGrid.tsx
+msgid "The Council needs you."
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "The Council went on without {leftOut}."
 msgstr ""
 
 #: src/renderer/src/features/dictate/DictateRoom.tsx
@@ -4848,6 +7114,10 @@ msgstr ""
 
 #: src/renderer/src/features/dictation/dictationController.ts
 msgid "The desktop clipboard could not be updated. Your text is kept in Sotto. Open Dictate to copy it again or select it."
+msgstr ""
+
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "the Dictate page"
 msgstr ""
 
 #: src/renderer/src/features/updates/updateAll.ts
@@ -4860,6 +7130,19 @@ msgstr ""
 
 #: src/renderer/src/components/SpeechModelStatus.tsx
 msgid "The download stopped: Sotto could not reach GitHub, or GitHub did not send the file."
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "The evidence supports: {supported}."
+msgstr ""
+
+#. {where} is a folder, such as models/.
+#: src/renderer/src/features/models3d/ModelsPage.tsx
+msgid "The files go to {where} in the thread’s folder when it is done."
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherNew.tsx
+msgid "The handover carries it."
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherHandover.tsx
@@ -4899,16 +7182,20 @@ msgstr ""
 msgid "The microphone could not be started."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "The microphone test could not start."
-msgstr ""
-
 #: src/renderer/src/components/SpeechModelStatus.tsx
 msgid "The model is downloaded, but the speech engine would not start on this computer."
 msgstr ""
 
+#: src/renderer/src/features/council/CouncilSeats.tsx
+msgid "the model’s default"
+msgstr ""
+
 #: src/renderer/src/components/SpeechModelStatus.tsx
 msgid "The model’s files are no longer on this computer."
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "The new thread on {machine} is working from its handover. This one is settled once that first turn ends."
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherNew.tsx
@@ -4940,8 +7227,28 @@ msgstr ""
 msgid "The owl watches a thread until you press it again."
 msgstr ""
 
+#: src/renderer/src/features/owlets/OwletSetup.tsx
+msgid "The owlet's folder did not appear as a project. Its folder was kept. Try again."
+msgstr ""
+
+#: src/renderer/src/watcher/TeamDesks.tsx
+msgid "The projects you left out are not here, as they are not on {name}'s desks."
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilSeats.tsx
+msgid "The provider of {name} is not connected. Choose another model, or connect it in Settings, under Providers."
+msgstr ""
+
+#: src/renderer/src/App.tsx
+msgid "The record of plugin use could not be cleared. Its file was left in place. Repair local storage, then save Settings or restart Sotto to try again."
+msgstr ""
+
 #: src/renderer/src/features/dictation/dictationController.ts
 msgid "The recording could not be completed."
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "The reference could not be previewed."
 msgstr ""
 
 #: src/renderer/src/features/dictation/dictationController.ts
@@ -4964,13 +7271,18 @@ msgstr ""
 msgid "The speech model is not ready yet."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "The test passes once Sotto hears your voice."
-msgstr ""
-
 #. A piece of the Omarchy setup, named inside "Set up …", "Remove …" and "Try … again"
 #: src/renderer/src/features/omarchy/OmarchySetup.tsx
 msgid "the theme"
+msgstr ""
+
+#: src/renderer/src/features/models3d/modelPanels.tsx
+#: src/renderer/src/features/models3d/ModelsPage.tsx
+msgid "the thread’s folder"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "The thread’s message box holds an answer to its question. Send or clear it, then try again. Nothing was put there."
 msgstr ""
 
 #: src/renderer/src/features/dictation/dictationController.ts
@@ -4981,6 +7293,14 @@ msgstr ""
 msgid "The transcript was delivered but history could not be updated."
 msgstr ""
 
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "The verdict and what the message box holds are too long together for one message. Nothing was put there."
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "The verdict’s words are not kept while Keep local history is off."
+msgstr ""
+
 #: src/renderer/src/features/usage/usagePresentation.ts
 msgid "The window {host} last read ended at {clock}. Read again for the new one."
 msgstr ""
@@ -4989,12 +7309,37 @@ msgstr ""
 msgid "The window {host} last read ended on {day}. Read again for the new one."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/LookStep.tsx
-msgid "Theme"
+#: src/renderer/src/App.tsx
+msgid "The words sent for 3D models could not be removed from their record. Its file was left in place. Repair local storage, then save Settings or restart Sotto to try again."
+msgstr ""
+
+#: src/renderer/src/App.tsx
+msgid "The words sent for sounds could not be removed from their record. Its file was left in place. Repair local storage, then save Settings or restart Sotto to try again."
+msgstr ""
+
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "There is no project to start a thread in. Add one in Sotto, then send again."
 msgstr ""
 
 #: src/renderer/src/features/memory/Questionnaire.tsx
 msgid "These choices become explicit policies. Leaving a box unchecked grants no permission."
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "They open Tailscale's admin console and go to Machines."
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "They press ••• beside their computer, then Share, and send you the link."
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilChamber.tsx
+msgid "thinking"
+msgstr ""
+
+#. A Council figure's thought bubble while its thread works
+#: src/renderer/src/features/council/CouncilChamber.tsx
+msgid "Thinking"
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherView.tsx
@@ -5005,18 +7350,30 @@ msgstr ""
 msgid "This clears every date, provider, model and app on those computers, including figures outside the current filters. Thread history, subscription limits and the clients' own records stay as they are."
 msgstr ""
 
+#. An owlet's home computer inside a sentence, when it is the one the window runs on, as in "Its folder is on this computer".
 #. This computer, in the middle of a sentence
+#: src/renderer/src/features/models3d/ModelsPage.tsx
+#: src/renderer/src/features/owlets/OwletSetup.tsx
 #: src/renderer/src/features/usage/usagePresentation.ts
+#: src/renderer/src/watcher/TeamsPage.tsx
 msgid "this computer"
 msgstr ""
 
+#. An owlet's home computer when it is the one the window runs on.
+#: src/renderer/src/features/owlets/OwletSetup.tsx
 #: src/renderer/src/features/updates/updateAll.ts
 #: src/renderer/src/features/usage/usagePresentation.ts
 #: src/renderer/src/features/usage/UsageView.tsx
 #: src/renderer/src/watcher/machineWords.ts
+#: src/renderer/src/watcher/MoveThreads.tsx
+#: src/renderer/src/watcher/TeamsPage.tsx
 #: src/renderer/src/watcher/WatcherAsks.tsx
 #: src/renderer/src/watcher/WatcherView.tsx
 msgid "This computer"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "This computer couldn't reach {name}'s."
 msgstr ""
 
 #: src/renderer/src/watcher/machineWords.ts
@@ -5027,20 +7384,32 @@ msgstr ""
 msgid "This computer does not report the memory a new process could have, so Watcher treats its memory as unknown, not plentiful."
 msgstr ""
 
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "This computer is {machine} on your tailnet."
+msgstr ""
+
 #: src/renderer/src/watcher/machineWords.ts
 msgid "This computer runs an older Sotto host that does not report its load. Watcher treats it as unknown, never idle. Update it in Settings, under Hosts & phones."
+msgstr ""
+
+#: src/renderer/src/watcher/checkQueueWords.ts
+msgid "This computer runs one check at a time. The rest wait here in the order they were asked for, whoever asked."
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherMachines.tsx
 msgid "This computer’s load and what runs there"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/AgentsStep.tsx
-msgid "This computer’s local host is off, so Sotto can’t run agents here and checked nothing. Turn on Run the local host in Settings › Hosts & phones, then restart Sotto."
-msgstr ""
-
 #: src/renderer/src/watcher/machineWords.ts
 msgid "This computer’s memory changed during the reading, so Watcher treats it as unknown until the next one."
+msgstr ""
+
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "This is a thread"
+msgstr ""
+
+#: src/renderer/src/watcher/TeammateMessages.tsx
+msgid "This link has run out on {name}'s computer. Press Link again on the Teams tab."
 msgstr ""
 
 #: src/renderer/src/features/memory/MemoryInspector.tsx
@@ -5051,8 +7420,16 @@ msgstr ""
 msgid "This memory was deleted. Your unsaved wording is still here to copy."
 msgstr ""
 
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "This model does not read images"
+msgstr ""
+
 #: src/renderer/src/features/dictate/JournalStats.tsx
 msgid "This month"
+msgstr ""
+
+#: src/renderer/src/features/owlets/OwletSetup.tsx
+msgid "This owlet already exists. Nothing was changed."
 msgstr ""
 
 #: src/renderer/src/features/dictate/Journal.tsx
@@ -5063,6 +7440,14 @@ msgstr ""
 msgid "This removes the transcript and its numbers from this computer. It cannot be undone."
 msgstr ""
 
+#: src/renderer/src/features/owlets/OwletSetup.tsx
+msgid "This thread is not an owlet. Nothing was changed."
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "This thread is waiting for {waitsOn} to answer about its move. Nothing was lost."
+msgstr ""
+
 #: src/renderer/src/watcher/WatcherNew.tsx
 msgid "This Watcher is new, so there is nothing to hand over yet."
 msgstr ""
@@ -5071,15 +7456,20 @@ msgstr ""
 msgid "This work wasn't matched to a model."
 msgstr ""
 
+#. A 3D model's fact: the thread that made it.
+#: src/renderer/src/features/models3d/ModelsPage.tsx
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "Thread"
+msgstr ""
+
 #: src/renderer/src/features/memory/MemoryInspector.tsx
 msgid "Thread {threadId}: {ref}"
 msgstr ""
 
 #. The room switch and page links: the Threads page
 #. The room switch and page links: the Threads page
-#. The room switch and page links: the Threads page
 #: src/renderer/src/components/AppShell.tsx
-#: src/renderer/src/features/onboarding/ThreadsTour.tsx
+#: src/renderer/src/popup/PopupApp.tsx
 msgid "Threads"
 msgstr ""
 
@@ -5087,8 +7477,12 @@ msgstr ""
 msgid "Threads keep working while clients update."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Three changes to your Omarchy settings. Remove any of them later in Settings › Dictation."
+#: src/renderer/src/watcher/WatcherGlance.tsx
+msgid "Threads that need you"
+msgstr ""
+
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Three changes to your Omarchy settings: the F9 and Super+Ctrl+X keys, the owl in the bar, and the theme. Remove any of them later here."
 msgstr ""
 
 #: src/renderer/src/features/usage/UsageView.tsx
@@ -5099,8 +7493,20 @@ msgstr ""
 msgid "Through {through}"
 msgstr ""
 
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Tick each thread to move. Each continues on {named} as a new thread, in the same project, on the same provider, with a handover of the thread where it is. Its first turn starts at once. Watcher’s conversation reports each move."
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "to"
+msgstr ""
+
 #: src/renderer/src/features/updates/UpdateAllCard.tsx
 msgid "to do"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "To do"
 msgstr ""
 
 #: src/renderer/src/features/dictate/journalFacts.ts
@@ -5148,8 +7554,8 @@ msgstr ""
 msgid "Tokens per prompt"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/AgentsStep.tsx
-msgid "Too old to use"
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Tolerance"
 msgstr ""
 
 #: src/renderer/src/features/usage/UsagePerDay.tsx
@@ -5160,8 +7566,8 @@ msgstr ""
 msgid "Total tokens are input plus output. Cache reads and writes are part of input, not extra."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Transcribed on this computer by the speech model you choose"
+#: src/renderer/src/features/dictate/DictateRoom.tsx
+msgid "Transcribe on this computer"
 msgstr ""
 
 #: src/renderer/src/platformCopy.ts
@@ -5215,7 +7621,6 @@ msgstr ""
 #: src/renderer/src/components/SpeechModelStatus.tsx
 #: src/renderer/src/features/dictate/DictateRoom.tsx
 #: src/renderer/src/features/omarchy/OmarchySetup.tsx
-#: src/renderer/src/features/onboarding/PhoneStep.tsx
 #: src/renderer/src/features/updates/UpdateAllCard.tsx
 #: src/renderer/src/features/usage/UsagePerDay.tsx
 #: src/renderer/src/features/usage/UsageView.tsx
@@ -5251,10 +7656,6 @@ msgstr ""
 msgid "Try again, or check its provider in Settings, under Providers."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Try again, or choose another microphone."
-msgstr ""
-
 #: src/renderer/src/features/dictate/Journal.tsx
 msgid "Try another word, or choose All."
 msgstr ""
@@ -5263,33 +7664,75 @@ msgstr ""
 msgid "Try another word, or clear the search."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Try microphone again"
+#: src/renderer/src/watcher/WatcherHoldBand.tsx
+msgid "Try now"
+msgstr ""
+
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Try the shortcut"
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherNew.tsx
 msgid "Trying again…"
 msgstr ""
 
-#: src/renderer/src/platformCopy.ts
-msgid "Turn on Sotto in System Settings > Privacy & Security > Microphone, then test again."
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Turn on Serve in Tailscale"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/AgentsStep.tsx
-msgid "Turned off"
+#: src/renderer/src/platformCopy.ts
+msgid "Turn on Sotto in System Settings > Privacy & Security > Microphone, then test again."
 msgstr ""
 
 #: src/renderer/src/features/dictate/DictateRoom.tsx
 msgid "Turning speech into text."
 msgstr ""
 
+#: src/renderer/src/features/council/ClimbGrid.tsx
+msgid "Turns by round and seat"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilGrid.tsx
+msgid "Turns by stage and seat"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamDesks.tsx
+msgid "Two desks with {name}"
+msgstr ""
+
 #: src/renderer/src/features/memory/MemoryInspector.tsx
 msgid "Type"
+msgstr ""
+
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Type what you want done, or hold F9 and say it. The agent’s work shows here, and it asks you before anything that needs your say."
+msgstr ""
+
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Type what you want done, or press {shortcut} and say it. The agent’s work shows here, and it asks you before anything that needs your say."
+msgstr ""
+
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Type what you want done. The agent’s work shows here, and it asks you before anything that needs your say."
+msgstr ""
+
+#. The kind of work a delegated thread or check was asked for.
+#: src/renderer/src/watcher/checkQueueWords.ts
+msgctxt "kind of work"
+msgid "UI work"
 msgstr ""
 
 #: src/renderer/src/features/usage/UsageCharts.tsx
 #: src/renderer/src/features/usage/UsageModels.tsx
 msgid "Uncached input"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "unchecked"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbGrid.tsx
+msgid "Unconfirmed"
 msgstr ""
 
 #: src/renderer/src/features/usage/UsageOverview.tsx
@@ -5316,12 +7759,32 @@ msgstr ""
 msgid "unknown"
 msgstr ""
 
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Unknown"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbGrid.tsx
+msgid "Unmeasurable"
+msgstr ""
+
+#: src/renderer/src/features/owlets/OwletsView.tsx
+msgid "Unread"
+msgstr ""
+
 #: src/renderer/src/App.tsx
 msgid "Unsent remote draft storage could not be updated. Draft text may not be saved, and older disk copies may remain. Keep a copy before quitting. Repair local storage, then save Settings or restart Sotto to try again."
 msgstr ""
 
 #: src/renderer/src/App.tsx
 msgid "Unsent remote drafts could not be read. The original file was preserved. Repair local storage, then restart Sotto to try again."
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherNew.tsx
+msgid "until {host} is updated: {named}."
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherNew.tsx
+msgid "until {host} is updated."
 msgstr ""
 
 #: src/renderer/src/features/updates/updateAll.ts
@@ -5365,8 +7828,8 @@ msgstr ""
 msgid "Update it yourself with {command}."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/AgentsStep.tsx
-msgid "Update it, then check again."
+#: src/renderer/src/watcher/TeamDesks.tsx
+msgid "Update now"
 msgstr ""
 
 #: src/renderer/src/features/omarchy/OmarchySetup.tsx
@@ -5460,8 +7923,16 @@ msgstr ""
 msgid "Usage views"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Use {name}"
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Use another model"
+msgstr ""
+
+#: src/renderer/src/features/owlets/OwletSetup.tsx
+msgid "Use letters, numbers, spaces and hyphens in the name."
+msgstr ""
+
+#: src/renderer/src/features/owlets/OwletSetup.tsx
+msgid "Use letters, numbers, spaces and hyphens in the name. Nothing was changed."
 msgstr ""
 
 #: src/renderer/src/features/usage/UsageOverview.tsx
@@ -5470,6 +7941,10 @@ msgstr ""
 
 #: src/renderer/src/features/usage/UsageOverview.tsx
 msgid "Use not reported · resets {resets}"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Use the Design goal"
 msgstr ""
 
 #: src/renderer/src/components/OpenRouterKeyField.tsx
@@ -5484,6 +7959,13 @@ msgstr ""
 msgid "Valid until"
 msgstr ""
 
+#. The title on the chair's verdict scroll when its words are not kept
+#: src/renderer/src/features/council/CouncilChamber.tsx
+#: src/renderer/src/features/council/CouncilGrid.tsx
+#: src/renderer/src/features/council/CouncilView.tsx
+msgid "Verdict"
+msgstr ""
+
 #: src/renderer/src/components/OpenRouterKeyField.tsx
 msgid "Verify key"
 msgstr ""
@@ -5496,26 +7978,49 @@ msgstr ""
 msgid "Voxtype has these keys now. Sotto takes them over; Voxtype stays installed."
 msgstr ""
 
-#: src/renderer/src/watcher/WatcherNew.tsx
-msgid "Wait for Watcher to finish before starting a new one."
+#: src/renderer/src/features/omarchy/OmarchySetup.tsx
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "Waiting"
 msgstr ""
 
-#: src/renderer/src/features/omarchy/OmarchySetup.tsx
-msgid "Waiting"
+#. placeholder {0}: card.waitingOn ?? machine
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Waiting for {0}"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Waiting for {name} to press Link again."
 msgstr ""
 
 #: src/renderer/src/features/starting/startingView.ts
 msgid "Waiting for {names}"
 msgstr ""
 
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Waiting for {waitsOn}"
+msgstr ""
+
+#: src/renderer/src/features/council/ClimbPanel.tsx
+msgid "Waiting for approval"
+msgstr ""
+
 #: src/renderer/src/features/updates/UpdateAllCard.tsx
 msgid "waiting for its threads"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Waiting for the answer."
 msgstr ""
 
 #: src/renderer/src/features/updates/updateAll.ts
 msgid "Waiting for the update before it."
 msgstr ""
 
+#: src/renderer/src/watcher/TeamDesks.tsx
+msgid "Waiting on its owner"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilView.tsx
 #: src/renderer/src/watcher/WatcherContextTile.tsx
 msgid "Waiting on you"
 msgstr ""
@@ -5530,6 +8035,14 @@ msgstr ""
 
 #: src/renderer/src/watcher/WatcherContextTile.tsx
 msgid "Waits for Watcher’s turn to end"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Waits for you"
+msgstr ""
+
+#: src/renderer/src/features/help/HelpView.tsx
+msgid "Walk through setup again: your first thread, dictation, other computers and your iPhone."
 msgstr ""
 
 #: src/renderer/src/watcher/WatchControls.tsx
@@ -5557,8 +8070,21 @@ msgstr ""
 msgid "Watched: Watcher watches this thread from your first message. Press again to leave it unwatched"
 msgstr ""
 
+#: src/renderer/src/watcher/WatcherGlance.tsx
+#: src/renderer/src/watcher/WatcherQuestions.tsx
+msgid "Watcher asks"
+msgstr ""
+
 #: src/renderer/src/watcher/WatcherNew.tsx
 msgid "Watcher could not be started. Nothing was sent."
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherHoldBand.tsx
+msgid "Watcher gets it in one message at the reset. A message you send goes first."
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherHoldBand.tsx
+msgid "Watcher gets what Sotto held in one message now."
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherStopAll.tsx
@@ -5569,20 +8095,80 @@ msgstr ""
 msgid "Watcher has no running threads to stop."
 msgstr ""
 
-#: src/renderer/src/watcher/WatcherView.tsx
+#: src/renderer/src/features/help/HelpView.tsx
 msgid "Watcher is a thread that starts and briefs your other threads, and keeps an eye on them while they work."
+msgstr ""
+
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "Watcher is offering the last Watcher’s handover. Open Watcher’s room to continue with it or put it away, then send again."
 msgstr ""
 
 #: src/renderer/src/watcher/WatchControls.tsx
 msgid "Watcher is watching <0>{title}</0>."
 msgstr ""
 
+#: src/renderer/src/watcher/WatcherNew.tsx
+msgid "Watcher is working. Stop its turn to start a new one."
+msgstr ""
+
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "Watcher isn’t running, so the popup is on your thread."
+msgstr ""
+
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "Watcher isn’t running. Start it in Sotto, then switch again."
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherQuestions.tsx
+msgid "Watcher keeps working while this waits"
+msgstr ""
+
 #: src/renderer/src/watcher/WatcherView.tsx
 msgid "Watcher message"
 msgstr ""
 
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Watcher proposed moving threads to {machine}, but none can move now. Each says why."
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherView.tsx
+msgid "Watcher starts your other threads, briefs them and keeps an eye on them while they work."
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherView.tsx
+msgid "Watcher starts your other threads, briefs them and keeps an eye on them while they work. Your first message starts it."
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Watcher stays on This computer. It watches your threads from here, wherever they run."
+msgstr ""
+
 #: src/renderer/src/watcher/WatchControls.tsx
 msgid "Watcher stopped watching <0>{title}</0>."
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "Watcher watches it there now."
+msgstr ""
+
+#. Whose a check is: Watcher started it.
+#: src/renderer/src/watcher/checkQueueWords.ts
+msgid "Watcher’s"
+msgstr ""
+
+#. {name} is a provider, such as Claude Code.
+#: src/renderer/src/watcher/WatcherHoldBand.tsx
+msgid "Watcher’s {name} limit has reset."
+msgstr ""
+
+#. {name} is a provider, such as Devin.
+#: src/renderer/src/watcher/WatcherHoldBand.tsx
+msgid "Watcher’s {name} limit is used up, and {name} didn’t say when it resets."
+msgstr ""
+
+#. {name} is a provider, such as Claude Code; {when} is "at 3:00 pm", "tomorrow at 3:00 pm" or "Monday at 3:00 pm".
+#: src/renderer/src/watcher/WatcherHoldBand.tsx
+msgid "Watcher’s {name} limit resets {when}."
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherContextTile.tsx
@@ -5599,6 +8185,10 @@ msgstr ""
 
 #: src/renderer/src/watcher/WatcherPermissionChip.tsx
 msgid "Watcher’s permissions"
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherView.tsx
+msgid "Watcher's room"
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherView.tsx
@@ -5627,15 +8217,6 @@ msgstr ""
 msgid "weekly window"
 msgstr ""
 
-#. First-run setup: the first step
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Welcome"
-msgstr ""
-
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Welcome to Sotto"
-msgstr ""
-
 #: src/renderer/src/watcher/WatcherAsks.tsx
 msgid "What {title} said last"
 msgstr ""
@@ -5644,8 +8225,24 @@ msgstr ""
 msgid "What are your preferences for keeping history?"
 msgstr ""
 
+#: src/renderer/src/features/owlets/OwletSetup.tsx
+msgid "What it does for you, in a few words, such as \"Keeps my inbox\"."
+msgstr ""
+
+#: src/renderer/src/features/owlets/OwletSetup.tsx
+msgid "What it may do without asking, as for any thread. It asks you about everything else, and never answers its own cards."
+msgstr ""
+
 #: src/renderer/src/features/memory/questions.ts
 msgid "What makes a change ready for you?"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "What moves and what stays"
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherGlance.tsx
+msgid "What needs you"
 msgstr ""
 
 #: src/renderer/src/features/memory/Questionnaire.tsx
@@ -5662,6 +8259,26 @@ msgstr ""
 
 #: src/renderer/src/watcher/WatcherReceipts.tsx
 msgid "What Watcher did"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "What you share"
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherNew.tsx
+msgid "What you were writing moved here."
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherHoldBand.tsx
+msgid "What’s held"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "When a teammate asks or reads your desk, your computer tells them each thread's title, project and where it stands, and its open pull requests and how their checks stand. Never its messages, code or file names. Thread titles come from your words, so untick any project they should not see."
+msgstr ""
+
+#: src/renderer/src/features/models3d/ModelsPage.tsx
+msgid "When a thread makes one with Meshy, it shows here, with its files and the thread it came from."
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherPermissionChip.tsx
@@ -5687,6 +8304,10 @@ msgstr ""
 
 #: src/renderer/src/features/dictate/JournalStats.tsx
 msgid "Where, last 30 days"
+msgstr ""
+
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "Who to ask"
 msgstr ""
 
 #: src/renderer/src/features/usage/UsagePerDay.tsx
@@ -5725,12 +8346,25 @@ msgstr ""
 msgid "Words per minute on the {dayCount} of the last 30 days you dictated, from {slowestWpm} to {fastestWpm}, fastest on {fastestDay}."
 msgstr ""
 
+#: src/renderer/src/features/models3d/ModelsPage.tsx
+msgid "Words sent"
+msgstr ""
+
 #: src/renderer/src/features/dictate/JournalStats.tsx
 msgid "words so far"
 msgstr ""
 
+#: src/renderer/src/features/dictate/JournalStats.tsx
+msgid "Words, speed, streak and where your words went show here once you have dictated on two days."
+msgstr ""
+
 #. A group of threads in Watcher’s room, and a thread’s status
 #. A thread’s status
+#: src/renderer/src/features/council/ClimbGrid.tsx
+#: src/renderer/src/features/council/CouncilView.tsx
+#: src/renderer/src/features/council/SeatGrid.tsx
+#: src/renderer/src/popup/PopupApp.tsx
+#: src/renderer/src/watcher/TeamDesks.tsx
 #: src/renderer/src/watcher/WatcherNightScene.tsx
 #: src/renderer/src/watcher/WatcherOverview.tsx
 msgid "Working"
@@ -5739,6 +8373,18 @@ msgstr ""
 #: src/renderer/src/features/memory/MemoryInspector.tsx
 #: src/renderer/src/features/memory/Questionnaire.tsx
 msgid "Working preferences"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilChamber.tsx
+msgid "working: {what}"
+msgstr ""
+
+#: src/renderer/src/popup/PopupApp.tsx
+msgid "Working…"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Works both ways. Checked {when}."
 msgstr ""
 
 #: src/renderer/src/features/dictate/JournalStats.tsx
@@ -5757,9 +8403,25 @@ msgstr ""
 msgid "Write what Watcher should do first"
 msgstr ""
 
+#: src/renderer/src/features/council/CouncilChamber.tsx
+msgid "writing its answer"
+msgstr ""
+
+#: src/renderer/src/features/council/CouncilChamber.tsx
+msgid "writing the verdict"
+msgstr ""
+
 #: src/renderer/src/features/dictate/journalFacts.ts
 #: src/renderer/src/features/usage/usagePresentation.ts
 msgid "Yesterday"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamDesks.tsx
+msgid "You and {name}"
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherAsks.tsx
+msgid "You answered {title}"
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherAsks.tsx
@@ -5774,16 +8436,41 @@ msgstr ""
 msgid "You answered {title}."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/ProjectStep.tsx
-msgid "You can add more projects from the sidebar at any time."
+#. placeholder {0}: question.choice
+#: src/renderer/src/watcher/WatcherQuestions.tsx
+msgid "You answered: {0}."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "You can continue while it downloads. Dictation works as soon as it finishes. AI cleanup is optional; turn it on in Settings → Cleanup."
+#: src/renderer/src/watcher/TeammateMessages.tsx
+msgid "You asked {name} about merge priority."
+msgstr ""
+
+#: src/renderer/src/watcher/TeammateMessages.tsx
+msgid "You asked {name} what they are working on."
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "You can read {name}'s desk, but {name} can't read yours or ask your Watcher."
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "You chose not to move these threads to {machine}. Nothing was moved."
 msgstr ""
 
 #: src/renderer/src/features/memory/MemoryInspector.tsx
 msgid "You chose this in working preferences"
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "You chose to keep this thread here. Sotto asks {machine} to call the move off, and to stop and settle the new thread if it made one, as soon as {machine} answers. This thread takes no sends until then. Nothing was lost."
+msgstr ""
+
+#: src/renderer/src/watcher/MoveThreads.tsx
+msgid "You chose to keep this thread on {from}. Sotto asks {machine} to call the move off, and to stop and settle the new thread if it made one, as soon as {machine} answers. This thread takes no sends until then. Nothing was lost."
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "You open the link and accept. Then check again here."
 msgstr ""
 
 #: src/renderer/src/features/usage/UsageOverview.tsx
@@ -5799,7 +8486,15 @@ msgid "You set this policy"
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherAsks.tsx
+msgid "You skipped {title}’s question"
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherAsks.tsx
 msgid "You skipped {title}’s question."
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherQuestions.tsx
+msgid "You skipped this question."
 msgstr ""
 
 #: src/renderer/src/features/memory/MemoryInspector.tsx
@@ -5810,44 +8505,40 @@ msgstr ""
 msgid "You took over {thread}. Watcher stopped sending to it."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/AgentsStep.tsx
-msgid "You turned it off on this computer. Connect it to use it here."
-msgstr ""
-
-#: src/renderer/src/features/omarchy/OmarchySetup.tsx
-msgid "You’ll try F9 in the Shortcut step, once the speech model is downloaded."
-msgstr ""
-
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Your audio never leaves this computer"
-msgstr ""
-
-#: src/renderer/src/features/onboarding/AgentsStep.tsx
-msgid "Your browser did not open. Go to {guide} to install it."
-msgstr ""
-
-#: src/renderer/src/features/onboarding/PhoneStep.tsx
-msgid "Your browser did not open. On your iPhone, go to {betaAddress} instead."
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Your audio never leaves this computer. No Sotto account. No telemetry."
 msgstr ""
 
 #: src/renderer/src/features/dictate/JournalStats.tsx
 msgid "your busiest hour"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Your coding agents"
-msgstr ""
-
 #: src/renderer/src/features/dictate/DictateRoom.tsx
 msgid "Your completed text is below. Copy it again, or select and copy it yourself."
 msgstr ""
 
-#: src/renderer/src/features/onboarding/ComputersStep.tsx
-msgid "Your computers"
+#: src/renderer/src/watcher/TeammateMessages.tsx
+msgid "Your computer answered with a plain list:"
+msgstr ""
+
+#: src/renderer/src/watcher/TeammateMessages.tsx
+msgid "Your computer answered:"
+msgstr ""
+
+#: src/renderer/src/watcher/TeammateMessages.tsx
+msgid "Your computer is answering from your thread list."
+msgstr ""
+
+#: src/renderer/src/watcher/TeammateMessages.tsx
+msgid "Your computer turned this down and ran nothing."
 msgstr ""
 
 #: src/renderer/src/App.tsx
 msgid "Your data was not changed. Close and reopen Sotto, then try again."
+msgstr ""
+
+#: src/renderer/src/watcher/TeamDesks.tsx
+msgid "Your desk"
 msgstr ""
 
 #: src/renderer/src/features/dictate/JournalStats.tsx
@@ -5858,8 +8549,20 @@ msgstr ""
 msgid "Your existing permission boundaries stay in place."
 msgstr ""
 
-#: src/renderer/src/watcher/WatcherView.tsx
-msgid "Your first message starts Watcher on {modelName}, with your own {accountProvider} account."
+#: src/renderer/src/features/setup/SetupWalk.tsx
+msgid "Your first thread is open. The rest is optional."
+msgstr ""
+
+#: src/renderer/src/watcher/WatcherNew.tsx
+msgid "Your last message was not confirmed."
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Your name, as your teammate sees it"
+msgstr ""
+
+#: src/renderer/src/features/dictate/JournalStats.tsx
+msgid "Your numbers"
 msgstr ""
 
 #: src/renderer/src/components/CleanupModelFields.tsx
@@ -5868,10 +8571,6 @@ msgstr ""
 
 #: src/renderer/src/App.tsx
 msgid "Your preferences, with their history."
-msgstr ""
-
-#: src/renderer/src/features/onboarding/ThreadsTour.tsx
-msgid "Your projects and their threads are listed here. Add project brings in another folder."
 msgstr ""
 
 #: src/renderer/src/watcher/WatcherContextTile.tsx
@@ -5886,6 +8585,18 @@ msgstr ""
 msgid "Your subscriptions, and the work on each computer, in Sotto and outside it."
 msgstr ""
 
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Your tailnet has Serve turned off, so {names} can't reach this computer."
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Your tailnet hasn't turned on Serve, which carries your teammate's asks to Sotto on your tailnet only."
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Your teammate's computer is on your tailnet"
+msgstr ""
+
 #: src/renderer/src/features/dictate/DictateRoom.tsx
 msgid "Your text is still here"
 msgstr ""
@@ -5894,12 +8605,20 @@ msgstr ""
 msgid "your thread"
 msgstr ""
 
-#: src/renderer/src/features/onboarding/Onboarding.tsx
-msgid "Your threads go only to each agent's own provider"
-msgstr ""
-
 #: src/renderer/src/features/dictate/Journal.tsx
 msgid "Your transcripts on this computer are being read."
+msgstr ""
+
+#: src/renderer/src/watcher/TeamsPage.tsx
+msgid "Your Watcher and a teammate's can ask each other what you're working on, and you can open your desks side by side. Both of you need Tailscale and a current Sotto, and each of you does these steps."
+msgstr ""
+
+#: src/renderer/src/watcher/TeamDesks.tsx
+msgid "yours"
+msgstr ""
+
+#: src/renderer/src/watcher/TeamDesks.tsx
+msgid "Yours"
 msgstr ""
 
 #: src/renderer/src/features/updates/UpdateAllCard.tsx

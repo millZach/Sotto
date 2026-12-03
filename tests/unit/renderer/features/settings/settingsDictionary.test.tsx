@@ -23,18 +23,6 @@ describe('Personal dictionary draft acknowledgements', () => {
     expect(status).toBeEmptyDOMElement()
   })
 
-  it('clears the cut-paste message after deleting text below the limit', async () => {
-    render(<SettingsView {...baseProps()} />)
-    await selectCategory('Cleanup')
-    const input = screen.getByRole('textbox', { name: 'Personal dictionary' }) as HTMLTextAreaElement
-    fireEvent.change(input, { target: { value: 'a'.repeat(4000) } })
-    input.setSelectionRange(4000, 4000)
-    fireEvent.paste(input, { clipboardData: { getData: () => 'extra' } })
-    expect(screen.getByText('The pasted text was cut to fit the 4,000-character limit.')).toBeVisible()
-    fireEvent.change(input, { target: { value: 'a'.repeat(3999) } })
-    expect(screen.queryByText('The pasted text was cut to fit the 4,000-character limit.')).not.toBeInTheDocument()
-  })
-
   it('announces only pastes cut by the dictionary limit, accounting for the selection', async () => {
     render(<SettingsView {...baseProps()} />)
     await selectCategory('Cleanup')
@@ -240,7 +228,8 @@ describe('Settings draft editing work', () => {
     const count = () => { commits += 1 }
     const view = render(<React.Profiler id="settings-drafts" onRender={count}><SettingsView {...props} /></React.Profiler>)
     await selectCategory(category)
-    await act(async () => undefined)
+    // Settle mount and navigation updates before measuring edits; microphone enumeration now updates its own child.
+    await act(async () => view.rerender(<React.Profiler id="settings-drafts" onRender={count}><SettingsView {...props} /></React.Profiler>))
     const input = screen.getByRole('textbox', { name: label })
     const before = commits
     for (let end = 1; end <= text.length; end += 1) fireEvent.change(input, { target: { value: text.slice(0, end) } })

@@ -1,72 +1,93 @@
+import { assertCouncilJudgeDirectory } from '../council/councilJudge'
+import { OWLETS_HELD, owletInstructions, type AgentOwlet } from '../../shared/owlets'
+import { assertOwletModel } from './owlets'
+import { supportsClimbJudging } from '../../shared/councilClimb'
 import { annotateWatcherOwnChanges } from './watcherOwnChanges'
+import { whyNotRouted } from '../../shared/modelRouter'
+import { dynamicNoteText, dynamicSessionAfterCompaction, isDynamicThread, overseerInstructions, overseerNoteFor, overseerSend, whyNotDynamic, type DynamicSession, type OverseerUserNote } from '../../shared/dynamicThreads'
+import { compactionPending } from '../../shared/compaction'
 import { withKeptMessageMetadata } from '../../shared/agents'
 import type { AgentThreadPrompts } from '../../shared/threadPrompts'
+import type { AgentThreadWords } from '../../shared/threadWords'
 import { watcherAsksSchema, type WatcherAsk } from '../../shared/watcherAsks'
 import { catalogWithoutHeld, heldProviderOfThreadRecord } from './heldProviderGate'
 import { heldProviderRefusal, heldProvidersOf, type HeldProviders } from '../../shared/heldProviders'
 import { summarizePullRequestChecks } from './pullRequestCheckState'
 import type { PullRequestObservation } from './watcherEvidence'
 import { threadsInCheckout } from './checkoutCandidates'
-import { CheckoutMutations, checkoutMutationRefusal, type CheckoutHolder, type CheckoutPendingWork } from './checkoutMutations'
+import { CheckoutHeldRefusal, CheckoutMutations, checkoutMutationRefusal, type CheckoutHolder, type CheckoutPendingWork } from './checkoutMutations'
 import { loadHostIdentity, migrateWorkspaceHost, stampHostSnapshot, stampHostThread } from './hostIdentity'
 import { ThreadChangesPublisher, ThreadMap, inPlacingOrder, orderBetween, threadChangesBetween, verifyingThreadChanges, type ActivityChangesListener, type ActivityChangesSubscription, type AgentHostChanges, type ThreadChangeSet, type ThreadPlacement } from './threadChanges'
 import type { BrowserAgentTools } from './browserAgentServer'
 import type { ScopedThreadTools } from './threadToolServer'
 import { createHash, randomUUID } from 'node:crypto'
+import { shownMedia, type ShownMediaStore, type ShownRefusal } from './shownMedia'
+import { writtenMedia, type WrittenMedia, type WrittenMediaStore } from './writtenMedia'
+import { withDetachedRuns, type DetachedRunWatch } from './detachedRuns'
+import { placeCallouts, type CalloutRefusal, type CalloutRequest } from './shownCallouts'
+import { SHOWN_STEP_PREFIX, WRITTEN_STEP_PREFIX } from '../../shared/agentActivity'
 import { isDeepStrictEqual } from 'node:util'
 import { cloneHostSnapshot } from './cloneHostSnapshot'
 import { sameSnapshot } from './sameSnapshot'
+import { WorkspaceText } from './workspaceText'
 import { immutableActivities, immutableModels, immutableUpdates, isImmutableActivities, isImmutableModels, subscribeActivitySnapshots } from './activitySnapshots'
 import { readdir, stat, unlink } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { z } from 'zod'
-import { agentHostSnapshotSchema, dropLiveThreadState, EMPTY_AGENT_HOST, NO_LIVE_THREAD_STATE, isThreadProviderConnected, threadTakesSottoTools, PROVIDER_LABELS, isVisualMessage, RESTORE_BRANCH_NEEDS_CONFIRMATION, summarizeThread, THREAD_CONTINUED_IN_MAX, WAKE_UP_MESSAGE_IDS_MAX, type ThreadContinuedFrom, type ThreadContinuedIn, type WorktreeReclaimPreview, type AgentWorkingCopyOptions, type AgentWorkingCopySelection, type AgentHostSnapshot, type AgentModel, type AgentProject, type AgentMessage, type AgentThread, type AgentThreadStart, type AgentThreadSummary, type AgentWorktree, type ProviderId } from '../../shared/agents'
+import { agentHostSnapshotSchema, dropLiveThreadState, threadProviderOf, EMPTY_AGENT_HOST, NO_LIVE_THREAD_STATE, isThreadProviderConnected, threadTakesSottoTools, PROVIDER_LABELS, isVisualMessage, RESTORE_BRANCH_NEEDS_CONFIRMATION, runningTurnStart, summarizeThread, THREAD_CONTINUED_IN_MAX, WAKE_UP_MESSAGE_IDS_MAX, type ThreadContinuedFrom, type ThreadContinuedIn, type WorktreeReclaimPreview, type AgentWorkingCopyOptions, type AgentWorkingCopySelection, type AgentHostSnapshot, type AgentModel, type AgentProject, type AgentMessage, type AgentThread, type AgentThreadStart, type AgentThreadSummary, type AgentWorktree, type ProviderId } from '../../shared/agents'
 import type { AgentSkillReference } from '../../shared/agentSkills'
 import { isUsageProviderId, type UsageQuotaRead, type UsageTokenObservation } from '../../shared/usageDashboard'
 import { isUsageHistoryThreadId, mappedSink, type UsageHistorySink, type UsageRecordedUserMessage } from './usageHistory/sink'
 import type { UserMessageInstantSource } from './usageHistory/sottoPrompts'
 import { threadEventSchema, type AnswerGivenEvent, type StoredThreadEvent, type ThreadEvent } from '../../shared/threadEvents'
 import { AtomicJsonStore } from '../storage/atomicJsonStore'
-import { confirmedSettingsSnapshot, type ActivitySubscriptionOptions, type AgentContinuation, type AgentHost, type ReplyFork, type AgentHostCommand, type AgentHostResult, type ShortTextPrompt, type StartHandoverSent, type StoredMessageIdentity, type ThreadReadPurpose, type ThreadRenameSource } from './host'
+import { samePlainData } from './agentStateBroadcast'
+import { confirmedSettingsSnapshot, type ActivitySubscriptionOptions, type AgentContinuation, type AgentHost, type ProviderHost, type ReplyFork, type AgentHostCommand, type AgentHostResult, type ShortTextPrompt, type ShortTextTarget, type StartHandoverSent, type StoredMessageIdentity, type ThreadReadPurpose, type ThreadRenameSource } from './host'
 import { agentHandover, type AgentHandover } from './agentHandover'
 import { AGENT_HANDOVER_UNAVAILABLE, AGENT_NOT_SEEN_FINISHING, AGENT_STILL_WORKING, FORK_REPLY_GONE, FORK_TURN_RUNNING, NATIVE_FORKS } from '../../shared/threadStarts'
+import { slowStoreReads } from './slowStoreReads'
 import { EMPTY_WINDOW, FIRST_WINDOW_TURNS, LATER_WINDOW_TURNS, RECORDED_USER_MESSAGES_MAX, replacementEvents, summaryOf, ThreadStore, type RecordedUserMessageIdentity, type StoredVisual, type ThreadMessageWindow } from './threadStore'
 import { BUILT_STORE_WORKER, CLOSE_LIMIT_MS, type StoreWorkerOptions } from './storeWorker'
-import { NO_EVENTS, throwIfFailed, writeFailed, ThreadStoreWriterOnWorker, type ActivityReadBack, type ThreadStoreWrite, type ThreadStoreWriteOutcome, type ThreadStoreWriter } from './threadStoreWriter'
+import { NO_EVENTS, throwIfFailed, writeFailed, ThreadStoreWriterOnWorker, type ActivityReadBack, type ThreadStoreWrite, type ThreadStoreWriteOutcome, type ThreadStoreWriter, type WindowReadBack } from './threadStoreWriter'
+import type { WindowReadData } from './storeWorkerProtocol'
 import { applyEventsToIdentities, applyEventsToMessage, applyEventsToSummary, applyEventsToWindow, keepsPositions, pageWithEvents } from './storeOverlay'
 import { readHandover, type Handover, type HandoverStore } from './handover'
 import { continuedPromptWords, continuedWordsOnly } from './continueThread'
 import { handoverCounts } from './watcherHandover'
+import { watcherWakeUpShown } from './watcherNews'
+import { firstMessageTitle } from '../../shared/threadTitle'
 import { placeVisuals } from './visualPlacement'
-import { visualFromInput, VISUALS_PER_THREAD_MAX, VISUALS_PER_TURN_MAX, type AgentVisual, type VisualInput } from '../../shared/visuals'
+import { isSottoLineKind, visualFromInput, VISUALS_PER_THREAD_MAX, VISUALS_PER_TURN_MAX, type AgentVisual, type ModelVisualInput, type SoundVisualInput, type VisualInput } from '../../shared/visuals'
 import { SubagentStore, subagentActivityClassification } from './subagentStore'
 import { observedSubagentStatus, EMPTY_SUBAGENT_SUMMARY, type SubagentChange, type SubagentRow, type SubagentSummary, type SubagentPageRequest, type SubagentAssignmentsRequest } from '../../shared/subagents'
 import { validateThreadOptions } from './threadOptions'
-import { resolveModel } from '../../shared/modelCatalog'
+import { resolveModel, servedModelName } from '../../shared/modelCatalog'
+import { LINEUP_PROVIDERS, namesOwnModel, retiredModelSuccessor } from '../../shared/modelLineup'
 import { resolveThreadWorkingDirectory } from '../../shared/threadWorkingDirectory'
-import { isThreadArchived, isThreadSettled, isWorkspaceThreadSettled } from '../../shared/threadActivity'
+import { isThreadArchived, isThreadClosed, isThreadSettled, isWorkspaceThreadSettled } from '../../shared/threadActivity'
 import { delegatedThreadsBelow } from '../../shared/delegation'
 import { npmCi, preparePackages, type PackageInstaller } from './checkWorktree'
-import { checkoutIdentity, existingWorkingDirectory, movedBranchRef, runWorktreeGit, ThreadWorktrees } from './threadWorktrees'
-import { claudeSkillFolder, claudeSkillPath } from './claudeSkills'
+import { checkoutIdentity, existingWorkingDirectory, movedBranchRef, runWorktreeGit, ThreadWorktrees, type WorktreeReclaimOptions } from './threadWorktrees'
+import { claudeSkillFolder, claudeSkillPath } from './providers/claude/claudeSkills'
 import { providerTakesNoSkills } from './providerSwitch'
 import { gitStatusFingerprint, type GitStatus } from '../../shared/gitStatus'
-import type { GitStatusSource } from './gitStatus'
-import { BringBackRefusal, GitActionRefusal, type BringBackOutcome, type GitActionEvent, type GitActions } from './gitActions'
+import type { GitStatusSource } from './git/gitStatus'
+import { BringBackRefusal, GitActionRefusal, type BringBackOutcome, type GitActionEvent, type GitActions } from './git/gitActions'
 import { BRING_BACK_FROM_DESKTOP, BRING_BACK_NO_TARGET, BRING_BACK_OFF, BRING_BACK_QUESTION_GONE, bringBackTarget, incomingRefBranch, type BringBack, type BringBackAway, type WorktreeMadeFrom } from '../../shared/bringChangesBack'
 import type { GitActionProgress, GitPullResult, GitStackedAction } from '../../shared/gitActions'
 import type { GitRefsPage, GitRefsRequest } from '../../shared/gitRefs'
 import type { GitChangedFiles, GitChangedFilesRequest } from '../../shared/gitChangedFiles'
-import { branchPullRequestUrl, GIT_PULL_REQUEST_LINKS_MAX, parsePullRequestReference, pullRequestAddress, pullRequestKey, type GitPullRequestAction, type GitPullRequestDetail, type GitPullRequestLink, type GitPullRequestLinkSource, type GitPullRequestMergeMethod, type GitPullRequestRead, type GitPullRequestRequest } from '../../shared/gitPullRequests'
-import { GitPullRequestLimited, GitPullRequestRefusal, PULL_REQUEST_ACTION_DONE, type GitPullRequests, type GitPullRequestView } from './gitPullRequests'
-import { MAX_AGENT_ACTIVITIES, isTerminalActivity, mergeAgentActivities, wordlessReasoningSummary, type AgentActivity } from '../../shared/agentActivity'
+import { branchPullRequestUrl, GIT_PULL_REQUEST_LINKS_MAX, parsePullRequestReference, pullRequestAddress, pullRequestKey, type GitPullRequestDetail, type GitPullRequestLink, type GitPullRequestLinkSource, type GitPullRequestListRead, type GitPullRequestListRequest, type GitPullRequestPress, type GitPullRequestRead, type GitPullRequestRequest } from '../../shared/gitPullRequests'
+import { GitPullRequestLimited, GitPullRequestRefusal, PULL_REQUEST_ACTION_DONE, type GitPullRequests, type GitPullRequestView } from './git/gitPullRequests'
+import { createdPullRequestUrls, endedTurn, OPENED_PULL_REQUESTS_MAX, openedDuringTurn, pullRequestUrlsIn } from './openedPullRequests'
+import { MAX_AGENT_ACTIVITIES, isTerminalActivity, mergeAgentActivities, withoutCutActivities, wordlessReasoningSummary, type AgentActivity } from '../../shared/agentActivity'
 import { markSendStage } from './sendStages'
 import { babysitRecordSchema, publishedBabysitting, type BabysitRecord } from './babysitNews'
 import type { BabysitStore, BabysitThread } from './babysitting'
 import { BABYSITTING_PER_THREAD_MAX, type BabysitEndedReason } from '../../shared/babysitting'
 import { migrateWorkspaceThreadKinds } from './watcherRecords'
 import { WatcherLaunchProfiles, WATCHER_DISABLED } from './watcherLaunchProfiles'
-import { WatcherProfileRefusal } from './watcherProfile'
+import { WatcherHistoryRefusal, WatcherProfileRefusal } from './watcherProfile'
 import { assertWatcherPermission } from './watcherProviderTools'
 import type { WatcherProfileTools, WorkerRoleSource } from './host'
 import type { ThreadClearKeptReason } from '../../shared/threadClear'
@@ -145,13 +166,21 @@ function settledHeadMoved(before: readonly AgentActivity[] | undefined, after: r
   return [...settledHeadMovers(after)].some(id => !settled.has(id))
 }
 
-/** A stored thread's records on their way back from the store worker for a window (`readBack`). */
+/** A stored thread's records on their way back from the store worker, for a window (`readBack`) or a record (`mergeActivities`). */
 interface ActivityRead {
-  /** Each record the thread's provider published meanwhile, merged onto the list in the order it came once it is here. */
-  readonly held: AgentThread[]
+  /** Each record the thread's provider published, or a read of it brought, meanwhile, merged onto the list in the order it came once it is here. */
+  readonly held: HeldActivityInput[]
+  /**
+   * Started by a record its provider published, not by a window: each held record merges as it did when such a list was
+   * read on main at once, a read's as a read (#1645).
+   */
+  readonly forRecord: boolean
   /** Settles once the read has been dealt with: arrived, let go, or waited out behind a clear. */
   readonly done: Promise<void>
 }
+
+/** A thread as its provider published it while its stored list was on its way, and whether a read brought it. */
+interface HeldActivityInput { readonly thread: AgentThread; readonly read: boolean }
 
 /**
  * The turn still being worked: the latest running turn record's, or, with none and the thread running, the
@@ -167,8 +196,36 @@ function liveTurn(activities: readonly AgentActivity[], status: AgentThread['sta
   return latest?.turnId ?? (status === 'running' ? newest?.turnId : undefined)
 }
 
+/** The running turn's start for each frozen list of records, which is never written into, so a list published again is read once. */
+const runningTurnStarts = new WeakMap<readonly AgentActivity[], { readonly startedAt: string | undefined }>()
+/**
+ * `summary` with the running turn the thread now says: the start of its turn's running activity record while the thread is
+ * running, and none once it is not. A provider ends a turn in its status and its records, in one update or in two, and a
+ * summary kept from before them would go on saying the turn runs until the thread's history next changed (#2697). The same
+ * summary while it already says that, so a thread record whose turn did not change stays the record it was.
+ */
+function withRunningTurn(summary: AgentThreadSummary, thread: Pick<AgentThread, 'status' | 'activities'>): AgentThreadSummary {
+  const { activities } = thread
+  let startedAt: string | undefined
+  if (thread.status === 'running') {
+    let held = activities && isImmutableActivities(activities) ? runningTurnStarts.get(activities) : undefined
+    if (!held) {
+      held = { startedAt: runningTurnStart(activities) }
+      if (activities && isImmutableActivities(activities)) runningTurnStarts.set(activities, held)
+    }
+    startedAt = held.startedAt
+  }
+  if (summary.runningTurnStartedAt === startedAt) return summary
+  if (startedAt !== undefined) return { ...summary, runningTurnStartedAt: startedAt }
+  const ended = { ...summary }
+  delete ended.runningTurnStartedAt
+  return ended
+}
+
 /** Said when the branch on a working-copy record could not be written; the folder itself was verified. */
 const BRANCH_SAVE_ERROR = 'The branch name could not be saved. Restore local storage and refresh.'
+/** Status reads whose changes are saved and published together: the save now waiting to run, and every save so far. */
+interface StatusesTogether { saving?: Promise<void>; saved?: Promise<void> }
 /** What a deletion that failed after its folders went says of them (ADR-0140 decision 5). */
 const DELETION_FOLDERS_WORDS = 'Worktree folders it already removed stay removed; their branches and commits stay.'
 /** Said when a thread's own history could not be written. The thread still works; what it said is at risk. */
@@ -185,6 +242,13 @@ const ACTIVITY_READ_ERROR = 'Thread activity could not be read. Saved activity r
  * What became of a visual an agent asked to draw (ADR-0056): kept and shown, with where it went, or why nothing was drawn.
  * `anchor` is who wrote the message it sits under: the agent's own words, the user's message, or nothing yet.
  */
+/** What showing pictures in a thread came to (ADR-0170, request-only): how many were shown, and each file refused with why. */
+export type ShownMediaResult =
+  | { readonly shown: true; readonly count: number; readonly refused: readonly { readonly path: string; readonly reason: ShownRefusal }[]
+    /** The callouts placed on the pictures (ADR-0170, part 6), and each one refused with why. */
+    readonly callouts: number; readonly calloutsRefused: readonly { readonly note: string; readonly reason: CalloutRefusal }[] }
+  | { readonly shown: false; readonly reason: 'unknown-thread' }
+  | { readonly shown: false; readonly reason: 'nothing-shown'; readonly refused: readonly { readonly path: string; readonly reason: ShownRefusal }[] }
 export type VisualAddition =
   | { readonly added: true; readonly visual: AgentVisual; readonly anchor: 'assistant' | 'user' | 'none' }
   | { readonly added: false; readonly reason: 'unknown-thread' | 'history-unavailable' | 'turn-limit' | 'thread-limit' }
@@ -222,30 +286,16 @@ function retainedActivities(activities: AgentActivity[]): AgentActivity[] {
   return retained
 }
 
-/** Where the serialized catalog goes in a saved workspace built without it, spliced back from its cache. */
-const CATALOG_PLACEHOLDER = 'sotto-catalog-placeholder-v1'
-const modelProviderKey = (model: AgentModel): string => model.providerId ?? model.provider
-/**
- * The catalog as `workspace.json` keeps it with cheaper publish windows on: a provider's permission
- * modes are the same list on every one of its models (Devin's, today), so they are stored once, on
- * the first model that carries them, and read back onto the rest. A model whose modes differ from
- * its provider's first keeps its own.
- */
-function catalogModelsForSave(models: readonly AgentModel[]): AgentModel[] {
-  const first = new Map<string, string>()
-  return models.map(model => {
-    if (model.providerModes === undefined) return model
-    const key = modelProviderKey(model)
-    const modes = JSON.stringify(model.providerModes)
-    if (first.get(key) === modes) {
-      const { providerModes, ...rest } = model
-      void providerModes
-      return rest
-    }
-    if (!first.has(key)) first.set(key, modes)
-    return model
-  })
+/** `records`, with each one that holds the same data as the record of its ID in `held` replaced by that record. */
+function keepingHeld(records: AgentActivity[], held: readonly AgentActivity[]): AgentActivity[] {
+  const byId = new Map(held.map(record => [record.id, record]))
+  return records.map(record => { const was = byId.get(record.id); return was !== undefined && was !== record && samePlainData(was, record) ? was : record })
 }
+
+const modelProviderKey = (model: AgentModel): string => model.providerId ?? model.provider
+/** Settled, by the provider or in Sotto (a project's settling reaches its threads' own record), or archived. */
+const closedHere = (thread: AgentThread): boolean => isThreadClosed(thread) || Boolean(thread.workspaceSettledAt)
+
 /** Give every model its provider's stored modes back, sharing the one list, as the adapters publish it. */
 function expandProviderModes(models: AgentModel[]): void {
   const byProvider = new Map<string, NonNullable<AgentModel['providerModes']>>()
@@ -274,10 +324,11 @@ const sameCheckout = async (left: string, right: string): Promise<boolean> => {
  * cannot take them, text-free for subagents, unless `keepTaskWords`: the roster, the words' only other copy, lacks
  * them or is not on the disk, so the file keeps them as it had them.
  */
-function organizationOnly(thread: AgentThread, keepActivities = false, keepTaskWords = false): AgentThread {
+function organizationOnly(thread: AgentThread, keepActivities = false, keepTaskWords = false, stripWindowLoading = false): AgentThread {
   // A bring-back outcome and the question it may hold are never saved (#1030): a restart forgets both.
   const { summary, earlierAvailable, monitoring, backgroundWork, subagentSummary, activities, lastUserMessageId, providerSessionOpen, sottoToolsWithheld, sottoToolsGiven, bringBack, broughtBack, ...rest } = thread
   void summary; void earlierAvailable; void monitoring; void backgroundWork; void subagentSummary; void lastUserMessageId; void providerSessionOpen; void sottoToolsWithheld; void sottoToolsGiven; void bringBack; void broughtBack
+  if (stripWindowLoading && rest.historyStatus === 'loading') delete rest.historyStatus
   return { ...rest, messages: [], ...(keepActivities && activities ? { activities: keepTaskWords ? activities : retainedActivities(activities) } : {}) }
 }
 
@@ -309,8 +360,31 @@ const workspaceSchema = z.object({
   creations: z.array(z.object({ threadId: z.string(), projectId: z.string(), commandId: z.string(), phase: z.enum(['unstarted', 'starting', 'retryable', 'started']) })),
   /** The Sotto thread IDs of cleared threads (ADR-0140 decision 6): IDs alone, never a title or a word. */
   clearedThreadIds: z.array(z.string().min(1).max(512)).default([]),
+  unlinkedPullRequests: z.array(z.object({
+    threadId: z.string().min(1).max(512),
+    keys: z.array(z.string().min(1).max(512)).max(GIT_PULL_REQUEST_LINKS_MAX),
+  }).strict()).max(10_000).optional(),
 })
 type Workspace = z.infer<typeof workspaceSchema>
+/** Reads `workspace.json`. Exported for the cross-engine rollback test, which proves a Rust host's save of it reads here (ADR-0214). */
+export const parseWorkspaceFile = workspaceSchema.parse
+
+/** Construction policies, read once; omitted choices keep the existing workspace defaults. */
+export interface WorkspaceOptions {
+  readonly historyEnabled?: () => boolean
+  readonly worktreeRefreshDelayMs?: number
+  readonly watcherEnabled?: boolean
+  /** The providers held to Owl on this run. Absent holds every table provider. */
+  readonly heldProviders?: HeldProviders
+  readonly streamingPublishCostEnabled?: boolean
+  /** All thread-store writes go through this writer. */
+  readonly storeWriter?: (store: ThreadStore) => ThreadStoreWriter
+  /** The built worker by default; null explicitly writes on main. */
+  readonly storeWorker?: string | StoreWorkerOptions | null
+  readonly councilEnabled?: boolean
+  /** Owlets' Owl answer (ADR-0213): off, an owlet's thread is dormant, kept whole and out of view, history clearing included. */
+  readonly owletsEnabled?: boolean
+}
 /**
  * What each thread babysits as `workspace.json` keeps it (ADR-0061 decision 10): on the thread's record, the published
  * fields beside what the thread was last told. Read from the file before the thread schema, which keeps only the published
@@ -421,18 +495,36 @@ const PUBLISH_WINDOW_MS = 16
 /** How long a provider-driven cache write waits for the state to settle. A user command never
  * waits this out: it writes through `flush()` and returns after its own write. */
 const WRITE_WINDOW_MS = 250
+/** What a bring-back refused because a thread holds a folder says in place of the guard's "Nothing was changed." (#1866). */
+const NOTHING_BROUGHT_BACK = 'Nothing was brought back.'
 
 /** Durable Sotto organization above the existing native identity/transport boundary.
  * Only an unstarted local thread can change provider. Native bindings are never rewritten. */
 export class WorkspaceHost implements AgentHost, BabysitStore {
   private watcherPrObserver: ((read: PullRequestObservation) => void) | undefined
   setWatcherPrObserver(observer: (read: PullRequestObservation) => void): void { if (this.watcherEnabled) this.watcherPrObserver = observer }
+  private threadWordsAccelerator: ((query: string) => Promise<AgentThreadWords | undefined>) | undefined
+  useThreadWordsAccelerator(accelerator: ((query: string) => Promise<AgentThreadWords | undefined>) | undefined): void {
+    this.threadWordsAccelerator = accelerator
+  }
+  private gitRefsAccelerator: ((folder: string, options: Omit<GitRefsRequest, 'threadId'>) => Promise<GitRefsPage | undefined>) | undefined
+  private readonly gitRefsAcceleratedAtChange = new Map<string, number>()
+  useGitRefsAccelerator(accelerator: ((folder: string, options: Omit<GitRefsRequest, 'threadId'>) => Promise<GitRefsPage | undefined>) | undefined): void {
+    this.gitRefsAccelerator = accelerator
+    this.gitRefsAcceleratedAtChange.clear()
+  }
+  private gitChangedFilesAccelerator: ((folder: string) => Promise<GitChangedFiles | undefined>) | undefined
+  useGitChangedFilesAccelerator(accelerator: ((folder: string) => Promise<GitChangedFiles | undefined>) | undefined): void {
+    this.gitChangedFilesAccelerator = accelerator
+  }
   private observePullRequest(view: GitPullRequestView): void {
     if (view.state === 'merged') this.pullRequestMerged(view.url)
     if (!this.watcherPrObserver) return
-    const checks = summarizePullRequestChecks(view.headId, view.checks, view.checksUnknown)
+    // Only a read that knows the required checks tells a pass (#2116). This one does not, so checks it saw all finish are
+    // left to the background read, which does.
+    const summary = summarizePullRequestChecks(view.headId, view.checks, view.checksUnknown), checks = summary === 'passed' ? undefined : summary
     this.watcherPrObserver({ url: view.url, head: view.headId ?? null, observedAt: view.observedAt ?? new Date().toISOString(),
-      state: view.state, availability: 'available', checks, ...(checks !== 'unknown' ? { checkCount: view.checks.length } : {}),
+      state: view.state, availability: 'available', ...checks ? { checks } : {}, ...(checks !== undefined && checks !== 'unknown' ? { checkCount: view.checks.length } : {}),
       reviewApproved: view.reviewDecision === 'approved', changesRequested: view.reviewDecision === 'changes_requested', autoMerge: view.autoMerge !== null,
       ...(view.mergeable !== 'unknown' ? { conflicting: view.mergeable === 'conflicting' } : {}) })
   }
@@ -451,8 +543,10 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
   /** Disabled records are carried through saves exactly as read, outside the active projection. */
   private readonly preservedDormantThreads = new Map<string, AgentThread>()
   private readonly retainedWatcherIds = new Set<string>()
+  /** Pull request keys explicitly unlinked per thread in this process so branch switches do not re-promote them (#2063). */
+  private readonly unlinkedPullRequests = new Map<string, Set<string>>()
   private visible(thread: AgentThread): boolean {
-    return (this.watcherEnabled || !this.retainedWatcherIds.has(thread.id) && thread.kind !== 'watcher' && thread.kind !== 'watcher-history')
+    return (this.councilEnabled || !thread.councilJudge) && (this.owletsEnabled || thread.owlet === undefined) && (this.watcherEnabled || !this.retainedWatcherIds.has(thread.id) && thread.kind !== 'watcher' && thread.kind !== 'watcher-history')
       && heldProviderOfThreadRecord(thread, this.held) === undefined
   }
   /**
@@ -465,11 +559,11 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
   /** `touch`, answering the thread, for a write made on the spot: `this.touched(thread).title = title`. */
   private touched(thread: AgentThread): AgentThread { this.touch(thread.id); return thread }
   /** The next publication, save and release look at this thread again. An accept marks what it merged this way. */
-  private markChanged(id: string): void { this.unpublished.add(id); this.unsaved.add(id); this.releasable.add(id) }
+  private markChanged(id: string): void { this.unpublished.add(id); this.unsaved.add(id); this.releasable.add(id); this.text.invalidate(id); this.watcherMarked.delete(id) }
   /** Anything about any thread may have changed: the next accept takes the inner host's publication in whole. */
   private touchAll(): void { this.remergeAll = true; this.markAllChanged() }
   /** The next publication, save and release look at every thread. */
-  private markAllChanged(): void { this.unpublishedAll = true; this.unsavedAll = true; this.releasableAll = true }
+  private markAllChanged(): void { this.unpublishedAll = true; this.unsavedAll = true; this.releasableAll = true; this.text.invalidateAll(); this.watcherMarked.clear() }
   /**
    * Where the state lists a thread, without walking the list. The index is read again whenever the list is another or a
    * different length, and when what it names is not there; a thread taken in place keeps its place.
@@ -524,21 +618,29 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     return (this.watcherEnabled || !this.retainedWatcherIds.has(id)) && (!thread || this.visible(thread))
   }
   private visibleSnapshot(snapshot: AgentHostSnapshot): AgentHostSnapshot {
-    if (this.watcherEnabled && !this.held.size) return snapshot
+    // A run with Owlets off copies the list only while an owlet is in it.
+    if (this.watcherEnabled && !this.held.size && (this.owletsEnabled || this.owlets().size === 0)) return snapshot
     return { ...snapshot, threads: snapshot.threads.filter(thread => this.visible(thread)),
       ...(this.held.size ? catalogWithoutHeld(snapshot, this.held) : {}) }
   }
   watcherCreationPhase(threadId: string): 'unstarted' | 'starting' | 'retryable' | 'started' | undefined { return this.creationOf(threadId)?.phase }
   async watcherRead(threadId: string, afterPosition?: number, limit = 50) {
     if (!this.watcherEnabled) throw new Error(WATCHER_DISABLED)
-    await this.refreshThread(threadId)
+    const before = this.thread(threadId)
+    // refreshThread answers from the cache while creation is pending or its provider is disconnected.
+    const live = before.nativeSessionStarted !== false && (this.creationOf(threadId)?.phase ?? 'started') === 'started'
+      && isThreadProviderConnected(this.state.snapshot, before) && before.clientConnected !== false
+    // A provider that cannot read the thread back leaves Sotto's own record of it to read, as unavailable (#2268).
+    const refreshed = await this.refreshThread(threadId).then(() => true, () => false)
     const thread = this.thread(threadId)
     this.applyEvents()
     // Positions and the epoch are the store's own, so the read waits for what was posted for the thread.
     await this.settled(threadId)
-    if (this.storeUnavailable || thread.historyStatus === 'error' || thread.historyStatus === 'loading') return undefined
+    if (this.storeUnavailable || thread.historyStatus === 'loading') return undefined
     const epoch = this.threadStore.readMessageEpoch(threadId)
-    return { historyEpoch: epoch?.epoch ?? String(epoch?.sequence ?? 0), ...this.threadStore.readForwardMessages(threadId, afterPosition, limit),
+    // A provider that said it could not read the history leaves Sotto's record of it, which is read as unavailable.
+    return { availability: live && refreshed && thread.historyStatus !== 'error' && isThreadProviderConnected(this.state.snapshot, thread) && thread.clientConnected !== false ? 'available' as const : 'unavailable' as const,
+      historyEpoch: epoch?.epoch ?? String(epoch?.sequence ?? 0), ...this.threadStore.readForwardMessages(threadId, afterPosition, limit),
       activities: this.threadStore.readActivities(threadId, { keep: false }).slice(-100).map(({ id, kind, status, title, startedAt, completedAt }) => ({
         id, kind, status, title: title.slice(0, 2_000), ...(startedAt ? { startedAt } : {}), ...(completedAt ? { completedAt } : {}) })) }
   }
@@ -819,7 +921,34 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
   }
   useWatcherTools(tools: WatcherProfileTools): void { this.launchProfiles.useTools(tools) }
   useBrowserTools(tools: BrowserAgentTools): void { this.inner.useBrowserTools?.(tools) }
-  useWorkerRoles(roles: WorkerRoleSource): void { this.inner.useWorkerRoles?.(roles) }
+  useWorkerRoles(roles: WorkerRoleSource): void {
+    if (!this.dynamicThreads) { this.inner.useWorkerRoles?.(roles); return }
+    this.inner.useWorkerRoles?.({ table: () => roles.table(), onChange: listener => roles.onChange(listener),
+      overseer: threadId => {
+        const thread = this.threadById(threadId)
+        if (!thread || !isDynamicThread(thread, this.dynamicThreads)) return undefined
+        // What this launch read, for a first message that may go to a process started before the note changed.
+        const note = this.dynamicNote()
+        this.dynamicNoteAtLaunch.set(thread.id, note?.digest)
+        return overseerInstructions(note?.text)
+      },
+      overseerNote: threadId => { const thread = this.threadById(threadId); return thread && overseerNoteFor(thread, this.dynamicThreads, this.dynamicNote()) } })
+  }
+  /** Dynamic threads' Owl answer (ADR-0191), given once at start, and where **your note** is read each time it is needed. */
+  private dynamicThreads = false
+  private dynamicNoteSource: (() => string | undefined) | undefined
+  /** The last **your note** read, words and digest, so its digest is worked out again only when the words change. */
+  private cachedDynamicNote: OverseerUserNote | undefined
+  /** By thread, the digest of the note an overseer's launch read, until its first message goes: in memory only. */
+  private readonly dynamicNoteAtLaunch = new Map<string, string | undefined>()
+  allowDynamicThreads(note?: () => string | undefined): void { this.dynamicThreads = true; this.dynamicNoteSource = note }
+  /** **Your note** as it stands, with the digest a session's record keeps in place of its words. */
+  private dynamicNote(): OverseerUserNote | undefined {
+    const text = dynamicNoteText(this.dynamicNoteSource?.())
+    if (text === undefined) return undefined
+    if (this.cachedDynamicNote?.text !== text) this.cachedDynamicNote = { text, digest: createHash('sha256').update(text).digest('hex').slice(0, 16) }
+    return this.cachedDynamicNote
+  }
   useThreadTools(tools: readonly ScopedThreadTools[]): void { this.inner.useThreadTools?.(this.watcherEnabled ? tools : tools.filter(tool => tool.name !== 'sotto_threads')) }
   readonly concurrentProviders: boolean
   readonly subscribeUsage?: (listener: (record: UsageTokenObservation) => void) => () => void
@@ -875,8 +1004,7 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
   private savedOrganization: Workspace | undefined
   /** The same, as the compact text the cheaper flush last wrote; comparing text replaces cloning. */
   private savedOrganizationText: string | undefined
-  /** The catalog's serialized form, kept while the certified catalog array itself is unchanged. */
-  private catalogTextCache: { readonly models: readonly AgentModel[]; readonly text: string } | undefined
+  private readonly text = new WorkspaceText()
   /** A failed activity migration keeps the legacy JSON payload recoverable this run. */
   private activityStoreUnavailable = false
   /** Once retention is disabled, the live timeline must never become a plaintext fallback. */
@@ -956,8 +1084,19 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
    * merged onto the list once it is here, so it keeps its sequence. `done` settles once the read has been dealt with.
    */
   private readonly activityReads = new Map<string, ActivityRead>()
+  /** Watched threads whose pane message windows are loading off main on the store worker (#2733). */
+  private readonly windowReads = new Map<string, { readonly turns: number; readonly markedLoading: boolean; readonly generation: number; readonly done: Promise<void> }>()
+  /** Threads currently carrying a temporary `'loading'` status owned by an off-main window read; never persisted to disk. */
+  private readonly windowLoadingMarked = new Set<string>()
+  /** Per-thread monotonic counter bumped whenever events, history writes, visuals, or wake-ups mutate stored thread state. */
+  private readonly windowGenerations = new Map<string, number>()
   /** The threads the window last said it looks at, which their provider is told once no read holds one back. */
   private observation: ReadonlySet<string> = new Set()
+  /**
+   * The live-session set the coordinator last named (CONTEXT.md). The provider is told the threads of it it observes, less
+   * those whose records are still on their way, with the observation. Undefined until the coordinator names one.
+   */
+  private liveSessions: ReadonlySet<string> | undefined
   /**
    * How many reads in `activityReads` are of threads in `observation`. The provider is told the observation once this
    * comes to nought, so a window opening many stored threads tells it once for them all, not once for each (`endRead`).
@@ -1114,6 +1253,11 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
   private historyRetryDelay = 1_000
   /** The threads whose window and summary the next publish has to read again. */
   private readonly eventChanged = new Set<string>()
+  /**
+   * Watcher threads out of view whose stored window was marked (`markWatcherReplies`) since anything of theirs last changed:
+   * a change marks the thread (`markChanged`), and an event names it (`eventChanged`), and either lets it go from here.
+   */
+  private readonly watcherMarked = new Set<string>()
 
   private workingCopyDefault: (projectId: string) => 'independent' | 'shared' = () => 'shared'
   private branchNameWriter: ((threadId: string, prompt: string) => Promise<string | null>) | undefined
@@ -1155,13 +1299,32 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     const folder = this.threadRepositoryFolder(request.threadId, 'branches')
     const options = { ...request } as Partial<GitRefsRequest>
     delete options.threadId
+    if (this.gitRefsAccelerator) {
+      const changeEpoch = this.gitChanges
+      const forceRefresh = options.refresh === true || this.gitRefsAcceleratedAtChange.get(folder) !== changeEpoch
+      const accelerated = await this.gitRefsAccelerator(folder, forceRefresh ? { ...options, refresh: true } : options).catch(() => undefined)
+      if (accelerated !== undefined) {
+        this.gitRefsAcceleratedAtChange.set(folder, changeEpoch)
+        return accelerated
+      }
+    }
     return this.gitStatus.listRefs(folder, options)
   }
   /** The changed files of the folder a thread works in, for the commit dialog; a draft's folder answers too, as it does for branches. */
   async listThreadChangedFiles(request: GitChangedFilesRequest): Promise<GitChangedFiles> {
     await this.initialize()
     if (!this.gitStatus?.listChangedFiles) throw new Error('Changed files are unavailable on this host.')
-    return this.gitStatus.listChangedFiles(this.threadRepositoryFolder(request.threadId, 'changed files'))
+    const folder = this.threadRepositoryFolder(request.threadId, 'changed files')
+    if (this.gitChangedFilesAccelerator) {
+      // Track accelerated reads under `gitStatus.runInFolder` so `idle()` waits before worktree
+      // reclaim (#766) and a held folder skips starting Rust git.
+      const run = (): Promise<GitChangedFiles | undefined> =>
+        this.gitChangedFilesAccelerator!(folder).catch(() => undefined)
+      const tracked = this.gitStatus.runInFolder ? this.gitStatus.runInFolder(folder, run) : run()
+      const accelerated = tracked ? await tracked : undefined
+      if (accelerated !== undefined) return accelerated
+    }
+    return this.gitStatus.listChangedFiles(folder)
   }
   /** The folder a thread's repository reads come from: its ready worktree, the worktree a draft points at, or its project's folder. */
   private threadRepositoryFolder(threadId: string, what: string): string {
@@ -1262,18 +1425,25 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
   /**
    * Keep main up to date moved the checkout at `folder` (ADR-0142): each thread working in it, or in a folder inside it,
    * reads its Git status again, so its branch stops saying it is behind. Matched by path alone, so it costs no Git.
+   *
+   * The threads of one folder take one read of it, begun after the move, and are saved and published together. Each
+   * used to read the folder for itself, about five Git processes and a save a thread: with 392 threads in the project's
+   * folder, 391 of them settled, main was blocked for 1.1 to 1.6 s after every merge (November 12, 2026). Automatically
+   * pull is still decided for each thread from what the read found, as it was.
    */
   async projectCheckoutMoved(folder: string): Promise<void> {
+    this.gitChanges++
     const key = (path: string): string => path.replace(/[\\/]+$/u, '').replace(/\\/gu, '/').toLowerCase()
-    const root = key(folder)
+    const root = key(folder), movedAt = performance.now(), together: StatusesTogether = {}
     const reads: Promise<void>[] = []
     for (const thread of this.state.snapshot.threads) {
       const own = this.statusFolder(thread.id)
       if (own === undefined) continue
       const path = key(own)
-      if (path === root || path.startsWith(`${root}/`)) reads.push(this.onLane(thread.id, () => this.readGitStatus(thread.id, true)).catch(() => undefined))
+      if (path === root || path.startsWith(`${root}/`)) reads.push(this.onLane(thread.id, () => this.readGitStatus(thread.id, false, { startedAfter: movedAt, together })).catch(() => undefined))
     }
     await Promise.all(reads)
+    await together.saved
   }
   private pullRequestMergedListener: ((url: string) => void) | undefined
   /** Told of each pull request a read finds merged, for Keep main up to date (ADR-0142); one listener, set by the runtime. */
@@ -1413,6 +1583,13 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
       await this.followGitChange(threadId)
     }), () => this.workspaceSnapshot())
   }
+  /**
+   * No thread has the folder yet, so it holds no thread's Git lane: GitActions keeps one init to a folder at a time. Not
+   * `init`, which refuses a folder inside another repository; a folder create-project just made is always its own.
+   */
+  initProjectFolder(path: string): Promise<void> {
+    return this.gitActionsOrRefuse().initNewFolder(path)
+  }
   publishThreadRepository(threadId: string, options: { repository: string; visibility: 'private' | 'public' }): Promise<{ snapshot: AgentHostSnapshot; url: string }> {
     return this.thenReadRemoteStatus(threadId, this.onGitLane(threadId, async () => {
       const { url } = await this.gitActionsOrRefuse().publish(await this.gitActionFolder(threadId), options)
@@ -1422,7 +1599,245 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
   }
   /** Bringing changes back (#1030), on only where Work across machines is on, read once at start. */
   private bringBackAllowed = false
+  /**
+   * A bring-back press on its thread's lane, which holds that thread's own folder as any Git command's does: the child's
+   * worktree, or for a child on another machine the parent's folder, where the commits go. A thread whose work holds that
+   * folder refuses the press before Git runs, as a hold in the guard's words that says nothing was brought back, and the
+   * reply names that thread (`checkoutHold`, #1866). A hold no thread caused keeps its words.
+   */
+  private onBringBackLane(threadId: string, operation: () => Promise<void>): Promise<void> {
+    return this.onGitLane(threadId, operation).catch((error: unknown) => {
+      if (error instanceof CheckoutHeldRefusal && error.threadId !== undefined) throw new CheckoutHeldRefusal(error.withOutcome(NOTHING_BROUGHT_BACK), error.threadId)
+      throw error
+    })
+  }
   allowBringBack(): void { this.bringBackAllowed = true }
+  /**
+   * Keeps the pictures and videos an agent shows when the user asks (ADR-0170, request-only amendment): given once, at
+   * start, only with the Owl feature `inline-media` on. Absent, no thread is offered `sotto_media`.
+   */
+  private shownMediaStore: ShownMediaStore | undefined
+  keepShownMedia(store: ShownMediaStore): void { this.shownMediaStore = store }
+  /**
+   * Keeps the pictures and videos each turn writes in its folder (ADR-0170, parts 4 and 7): given once, at start, only with
+   * the Owl feature `inline-media` on. Absent, or with `wanted` saying **Show every picture and video an agent makes** is off, a turn's end
+   * looks at nothing.
+   */
+  private writtenMediaKept: { readonly store: WrittenMediaStore; readonly wanted: () => boolean } | undefined
+  /**
+   * Each turn under way that may have written pictures, by thread: when it was sent, the folder it went to, its message,
+   * and the newest record's sequence then, when its records were in memory to say. Its end looks for what changed since,
+   * once, off the update path.
+   */
+  private readonly turnStarts = new Map<string, { at: number; folder: string; messageId: string; sequence: number | undefined }>()
+  keepWrittenMedia(store: WrittenMediaStore, wanted: () => boolean): void { this.writtenMediaKept = { store, wanted } }
+  private detachedRuns: DetachedRunWatch | undefined
+  /**
+   * The runs this host's threads detach (#2476, ADR-0204): each thread's are laid over its background work, so every rule
+   * that reads background work reads them too, and the watch looks again a few seconds after any turn ends.
+   */
+  watchDetachedRuns(watch: DetachedRunWatch): void {
+    this.detachedRuns = watch
+    watch.subscribe(threadIds => this.detachedRunsChanged(threadIds))
+    watch.start()
+  }
+  /** The watch's latest look changed these threads' runs: their records take them now, and the next merge keeps them. */
+  private detachedRunsChanged(threadIds: readonly string[]): void {
+    if (!this.ready) return
+    let changed = false
+    for (const id of threadIds) {
+      const thread = this.threadById(id)
+      if (!thread || !this.visible(thread)) continue
+      const work = withDetachedRuns(thread.backgroundWork, this.detachedRuns?.runsFor(id))
+      if (work === thread.backgroundWork) continue
+      if (work) this.touched(thread).backgroundWork = work; else delete this.touched(thread).backgroundWork
+      changed = true
+    }
+    if (changed) this.publish()
+  }
+  /**
+   * A thread's live state goes when its provider is not connected, but not its detached runs: they run on their own, and
+   * their row is their only Stop, so they stay until the watch sees them end.
+   */
+  private dropLive(thread: AgentThread): void {
+    dropLiveThreadState(thread)
+    const runs = this.detachedRuns?.runsFor(thread.id)
+    if (runs?.length) thread.backgroundWork = [...runs]
+  }
+  /** Stops one of a thread's detached runs, because the user pressed its Stop. */
+  async stopDetachedRun(threadId: string, runId: string): Promise<void> {
+    await this.initialize(); this.thread(threadId)
+    if (!this.detachedRuns) throw new Error('This computer is not looking for detached runs. Nothing was stopped.')
+    await this.detachedRuns.stop(threadId, runId)
+  }
+  /** A turn that may have written pictures ended: what it wrote is found off the update path and becomes a step of its own. */
+  private turnEnded(threadId: string): void {
+    this.detachedRuns?.turnEnded()
+    this.followTurnPullRequests(threadId)
+    const start = this.turnStarts.get(threadId)
+    const kept = this.writtenMediaKept
+    if (!start || !kept) return
+    this.turnStarts.delete(threadId)
+    // Turned off while the turn worked: the switch says now, as it does for the turn's pictures.
+    if (!kept.wanted()) return
+    void writtenMedia(start.folder, start.at, kept.store).then(found => { if (found) this.addWrittenStep(threadId, start, found) }).catch(() => undefined)
+  }
+  /**
+   * A turn ended: the pull requests it opened are linked to its thread as ones it created, and its branch's own pull
+   * request is asked of GitHub (`openedPullRequests.ts`). Without this a thread that opens one from its own shell, on a
+   * branch nobody has open, has neither, so read_state, the merge queue and Watcher's pull request news never see it. The
+   * turn's records are read now, before an idle thread's are let go; its reply and GitHub after, off the update path and
+   * outside the thread's lane, which only the links' write takes. Never rejects.
+   */
+  private followTurnPullRequests(threadId: string): void {
+    const thread = this.threadById(threadId)
+    if (!thread || this.stopping || !this.visible(thread) || thread.kind === 'watcher' || thread.kind === 'watcher-history' || thread.councilJudge) return
+    // What the open thread's timer asks, for a thread nobody has open: a lookup kept fresh is not asked again (#820). Only a
+    // thread whose last Git read found a pushed-to remote and a branch other than the default is asked, so a thread on the
+    // default branch adds no GitHub read to every turn.
+    const git = thread.worktree?.git
+    if (git?.isRepository && git.hasRemote && git.branch && !git.isDefaultBranch) void this.readRemoteStatus(threadId, { background: true })
+    const service = this.gitPullRequests
+    if (!service) return
+    const turn = endedTurn(thread.activities)
+    const created = createdPullRequestUrls(turn.records)
+    void (async () => {
+      await Promise.resolve()
+      const replyWindow = this.turnReplyWindow(threadId)
+      const startedAt = turn.startedAt ?? replyWindow.startedAt
+      // Opened during the turn is the test for both signals: a command that ran gh pr create may print another pull request too.
+      if (startedAt === undefined) return
+      const linked = new Set((this.threadById(threadId)?.pullRequests ?? []).map(link => pullRequestKey(link.url)))
+      const wanted = [...new Set([...created, ...pullRequestUrlsIn(replyWindow.replyText)])]
+        .filter(url => {
+          const key = pullRequestKey(url)
+          return key !== null && !linked.has(key) && !this.isPullRequestUnlinked(threadId, url)
+        }).slice(0, OPENED_PULL_REQUESTS_MAX)
+      if (!wanted.length) return
+      let folder: string
+      try { folder = this.threadRepositoryFolder(threadId, 'pull requests') } catch { return }
+      const found: GitPullRequestView[] = []
+      for (const url of wanted) {
+        if (this.stopping) return
+        let view: GitPullRequestView
+        try { view = await service.view(folder, url) } catch { continue }
+        this.observePullRequest(view)
+        if (openedDuringTurn(view.createdAt, startedAt)) found.push(view)
+      }
+      if (!found.length || this.stopping) return
+      let linkedViews: GitPullRequestView[] = []
+      await this.onLane(threadId, async () => {
+        let changed = false
+        const eligible = found.filter(view => !this.isPullRequestUnlinked(threadId, view.url))
+        for (const view of eligible) changed = this.linkPullRequestRecord(threadId, view, 'created') !== null || changed
+        linkedViews = eligible
+        if (!changed) return
+        await this.saveLinks()
+        this.publish()
+      })
+      // Told again now they are linked: Watcher takes a read only for a pull request a thread already has (#2430).
+      for (const view of linkedViews) this.observePullRequest(view)
+    })().catch(() => undefined)
+  }
+  /** The newest turn's assistant reply text and earliest message timestamp when activity timing is absent. */
+  private turnReplyWindow(threadId: string): { replyText: string; startedAt: number | undefined } {
+    const messages = this.readWindow(threadId, 1)?.messages ?? []
+    const replyText = messages.filter(message => message.role === 'assistant').map(message => message.text).join('\n')
+    let startedAt: number | undefined
+    for (const message of messages) {
+      const time = Date.parse(message.createdAt)
+      if (Number.isFinite(time) && (startedAt === undefined || time < startedAt)) startedAt = time
+    }
+    return { replyText, startedAt }
+  }
+  /**
+   * The step that shows what a turn wrote: placed with the turn's first record when it has one, else after the message
+   * that began it, and made once per turn, so a turn read again keeps it.
+   */
+  private addWrittenStep(threadId: string, start: { messageId: string; sequence: number | undefined }, found: WrittenMedia): void {
+    const thread = this.threadById(threadId)
+    if (!thread || !this.visible(thread)) return
+    this.holdActivities(thread)
+    // Without the sequence, the turn's records are the ones named after its message or placed after it.
+    const first = thread.activities?.find(record => start.sequence !== undefined ? record.sequence > start.sequence
+      : record.turnId === start.messageId || record.afterMessageId === start.messageId)
+    const turnId = first?.turnId ?? start.messageId
+    const record: AgentActivity = { id: `${WRITTEN_STEP_PREFIX}${createHash('sha256').update(`${threadId}\n${turnId}`).digest('hex').slice(0, 32)}`, turnId,
+      afterMessageId: first ? first.afterMessageId ?? start.messageId : start.messageId, sequence: 0, kind: 'file-change', status: 'completed',
+      title: 'Pictures and videos it wrote', completedAt: new Date().toISOString(), changes: found.changes, media: found.media }
+    this.touched(thread).activities = immutableActivities(mergeAgentActivities(thread.activities, [record]))
+    this.dirty = true
+    this.publish()
+  }
+  /** Whether an agent in this thread is offered `sotto_media`: a thread this host holds, on a provider that takes Sotto's tools. */
+  /** Whether an agent in this thread is offered `sotto_watcher`: an ordinary thread this host holds, on a provider that takes Sotto's tools. */
+  admitsTellWatcher(threadId: string): boolean {
+    const thread = this.threadById(threadId)
+    // An owlet is kept apart from Watcher both ways (ADR-0213), so it has no way to message it either.
+    return thread !== undefined && this.visible(thread) && thread.kind !== 'watcher' && thread.kind !== 'watcher-history' && thread.owlet === undefined && threadTakesSottoTools(thread)
+  }
+  /** Whether an agent in this thread is offered `sotto_plugins` (ADR-0205): a thread this host holds, Watcher among them, on a provider that takes Sotto's tools. */
+  admitsPluginTools(threadId: string): boolean {
+    const thread = this.threadById(threadId)
+    return thread !== undefined && this.visible(thread) && threadTakesSottoTools(thread)
+  }
+  /**
+   * Whether an agent in this thread is offered `sotto_secrets` (ADR-0219): as `sotto_plugins`, except on Antigravity,
+   * whose `agy` silently drops a tool once a session's tools pass about 58 KB (`antigravityToolBudget.test.ts`).
+   */
+  admitsSecretRequests(threadId: string): boolean {
+    const thread = this.threadById(threadId)
+    return thread !== undefined && this.visible(thread) && threadTakesSottoTools(thread) && thread.providerId !== 'antigravity'
+  }
+  admitsShownMedia(threadId: string): boolean {
+    if (!this.shownMediaStore) return false
+    const thread = this.threadById(threadId)
+    return thread !== undefined && this.visible(thread) && threadTakesSottoTools(thread)
+  }
+  /**
+   * Shows the pictures and videos an agent named in its thread (ADR-0170, request-only): each file is kept by handle, and
+   * the call becomes a step of its own, titled in the agent's words, placed with the turn under way: after its newest
+   * record, or after the user's newest message. Nothing is shown when no file is a picture or video Sotto shows. The
+   * callouts the agent gave go on the pictures they name (ADR-0170, part 6).
+   */
+  async showMedia(threadId: string, input: { readonly paths: readonly string[]; readonly title: string; readonly callouts?: readonly CalloutRequest[] | undefined }): Promise<ShownMediaResult> {
+    const store = this.shownMediaStore
+    if (!store || !this.admitsShownMedia(threadId)) return { shown: false, reason: 'unknown-thread' }
+    const thread = this.threadById(threadId)!
+    let folder: string | undefined
+    try { folder = this.threadFolder(thread) } catch { folder = undefined }
+    const found = await shownMedia(folder, input.paths, store)
+    if (!found.media.length) return { shown: false, reason: 'nothing-shown', refused: found.refused }
+    // The agent's callouts go on the pictures it named, by the files they were read from (ADR-0170, part 6).
+    const placed = placeCallouts(folder, input.callouts ?? [], found.shown)
+    // What the provider said before the call is committed first, so the newest message read below is the turn's own.
+    await this.settled(threadId, true)
+    const current = this.threadById(threadId)
+    if (!current || !this.visible(current)) return { shown: false, reason: 'unknown-thread' }
+    this.holdActivities(current)
+    // With the user's newest message's turn: beside its newest record when it has one, else after that message. The
+    // newest message is read from the thread's history, since a thread no window observes holds few messages in memory.
+    let stored: { readonly userMessageId: string | null } = { userMessageId: null }
+    try { stored = this.threadStore.newestMessages(threadId) } catch { /* the window's messages answer instead */ }
+    const sent = (id: string | undefined): string | undefined => {
+      if (!id) return undefined
+      try { return this.threadStore.message(threadId, id)?.createdAt ?? current.messages.find(message => message.id === id)?.createdAt } catch { return current.messages.find(message => message.id === id)?.createdAt }
+    }
+    // The window's newest user message wins when it is newer than the history's, as one not yet written is.
+    const live = current.messages.findLast(message => message.role === 'user')
+    const userMessageId = live && (!stored.userMessageId || (sent(stored.userMessageId) ?? '') < live.createdAt) ? live.id : stored.userMessageId ?? undefined
+    const last = current.activities?.at(-1), userAt = sent(userMessageId), lastAt = sent(last?.afterMessageId)
+    // A record of an earlier turn, before this turn's first one exists, is not this turn's.
+    const inTurn = last !== undefined && (last.turnId === userMessageId || last.afterMessageId === userMessageId || (lastAt !== undefined && userAt !== undefined && lastAt >= userAt))
+    const turnId = inTurn ? last.turnId : userMessageId ?? 'shown'
+    const afterMessageId = inTurn ? last.afterMessageId : userMessageId
+    const record: AgentActivity = { id: `${SHOWN_STEP_PREFIX}${randomUUID()}`, turnId, ...afterMessageId ? { afterMessageId } : {},
+      sequence: 0, kind: 'tool', status: 'completed', title: input.title, completedAt: new Date().toISOString(), media: placed.media }
+    this.touched(current).activities = immutableActivities(mergeAgentActivities(current.activities, [record]))
+    this.dirty = true
+    this.publish()
+    return { shown: true, count: found.media.length, refused: found.refused, callouts: placed.placed, calloutsRefused: placed.refused }
+  }
   /**
    * How a check installs packages first, present only while Work across machines is on (#1312, ADR-0072): main turns it on
    * once, at start. Absent, a check's new worktree is made as any new worktree is.
@@ -1447,7 +1862,7 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
    */
   async bringChangesBack(command: { readonly threadId: string; readonly actionId: string; readonly mergeCommit?: string | undefined; readonly away?: BringBackAway | undefined }): Promise<AgentHostSnapshot> {
     if (command.away) return this.bringChangesArrived({ ...command, away: command.away })
-    await this.onGitLane(command.threadId, async () => {
+    await this.onBringBackLane(command.threadId, async () => {
       if (!this.bringBackAllowed) throw new GitActionRefusal(BRING_BACK_OFF)
       const thread = this.thread(command.threadId)
       // A child of a thread on another machine moves its branch there first, which only the desktop does.
@@ -1471,7 +1886,15 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
           parentCheckout: folder => sameCheckout(folder, parentFolder),
           holdCheckout: async folder => {
             // Every thread that works where the target is checked out, the one it began from first, must be at rest.
-            const release = await this.acquireCheckoutMutationInFolder(thread.id, folder, { kind: 'git-action' })
+            let release: () => void
+            try { release = await this.acquireCheckoutMutationInFolder(thread.id, folder, { kind: 'git-action' }) }
+            catch (error) {
+              // A thread whose work holds that folder is a hold (#1866): the record names it, so the strip offers to open it.
+              if (error instanceof CheckoutHeldRefusal && error.threadId !== undefined) {
+                throw new BringBackRefusal('busy', error.withOutcome(NOTHING_BROUGHT_BACK), { checkout: folder, heldBy: error.threadId })
+              }
+              throw error
+            }
             try {
               if (this.mutationGuard && !await this.mutationGuard(thread.id, folder)) throw new GitActionRefusal(`Wait for the work where ${found.target} is checked out to finish, then try again. Nothing changed.`)
               return release
@@ -1510,7 +1933,7 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     const repository = named ? this.state.snapshot.projects.find(item => item.id === named.projectId)?.path : undefined
     const arrived = repository ? await movedBranchRef(repository, away.moveId).then(ref => ({ repository, ref }), () => undefined) : undefined
     try {
-      await this.onGitLane(command.threadId, async () => {
+      await this.onBringBackLane(command.threadId, async () => {
         if (!this.bringBackAllowed) throw new GitActionRefusal(BRING_BACK_OFF)
         const parent = this.thread(command.threadId)
         if (!repository) throw new GitActionRefusal(BRING_BACK_NO_TARGET)
@@ -1551,13 +1974,17 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     }
     return this.workspaceSnapshot()
   }
-  /** A refusal's record: why, how many files, Git's own words, where the target is, and Sotto's sentence where it has no plainer one. */
+  /**
+   * A refusal's record: why, how many files, Git's own words, where the target is, the thread holding that folder when one
+   * does, and Sotto's sentence where it has no plainer one.
+   */
   private async bringBackRefused(base: Pick<BringBack, 'actionId' | 'target' | 'branch' | 'at'> & { readonly from?: string }, error: unknown, projectPath: string | undefined): Promise<BringBack> {
     const refusal = error instanceof BringBackRefusal ? error : undefined
     return { ...base, status: 'refused', refusal: refusal?.reason ?? 'git',
       ...(refusal?.detail.files !== undefined ? { files: refusal.detail.files } : {}),
       ...(refusal?.detail.gitSaid ? { gitSaid: refusal.detail.gitSaid } : {}),
       ...(refusal?.detail.checkout !== undefined ? { checkedOut: await this.checkoutPlace(refusal.detail.checkout, projectPath) } : {}),
+      ...(refusal?.detail.heldBy !== undefined ? { heldBy: refusal.detail.heldBy } : {}),
       ...(!refusal || refusal.reason === 'busy' || refusal.reason === 'git' || refusal.reason === 'ignored' ? { message: (error instanceof Error ? error.message : 'Git did not answer.').slice(0, 1_000) } : {}) }
   }
   private bringBackRecord(outcome: BringBackOutcome, checkedOut: NonNullable<BringBack['checkedOut']>): Omit<BringBack, 'actionId' | 'target' | 'branch' | 'at'> {
@@ -1587,7 +2014,10 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
       if (checkout === null) continue
       try { if (sameFolder(resolveThreadWorkingDirectory(thread, projects.get(thread.projectId)), checkout)) ids.push(thread.id) } catch { /* A thread with no folder reads nothing. */ }
     }
-    if (checkout !== null) this.gitStatus?.invalidate(checkout)
+    if (checkout !== null) {
+      this.gitChanges++
+      this.gitStatus?.invalidate(checkout)
+    }
     for (const id of ids) void this.onLane(id, () => this.followGitChange(id)).catch(() => undefined)
   }
   private pullRequestsOrRefuse(): GitPullRequests {
@@ -1601,10 +2031,42 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     const branch = branchPullRequestUrl(thread)
     return (branch !== undefined && pullRequestKey(branch) === key) || (thread.pullRequests ?? []).some(link => pullRequestKey(link.url) === key)
   }
+  private isPullRequestUnlinked(threadId: string, url: string): boolean {
+    const key = pullRequestKey(url)
+    return key !== null && (this.unlinkedPullRequests.get(threadId)?.has(key) ?? false)
+  }
+  private syncUnlinkedPullRequestsState(): void {
+    const entries: { threadId: string; keys: string[] }[] = []
+    for (const [threadId, set] of this.unlinkedPullRequests) {
+      if (set.size) entries.push({ threadId, keys: [...set].slice(-GIT_PULL_REQUEST_LINKS_MAX) })
+    }
+    if (entries.length) this.state.unlinkedPullRequests = entries.slice(-10_000)
+    else delete this.state.unlinkedPullRequests
+  }
+  private rememberUnlinkedPullRequest(threadId: string, url: string): void {
+    const key = pullRequestKey(url)
+    if (!key) return
+    let set = this.unlinkedPullRequests.get(threadId)
+    if (!set) { set = new Set(); this.unlinkedPullRequests.set(threadId, set) }
+    const had = set.has(key)
+    set.delete(key); set.add(key)
+    while (set.size > GIT_PULL_REQUEST_LINKS_MAX) set.delete(set.values().next().value!)
+    this.syncUnlinkedPullRequestsState()
+    if (!had) this.dirty = true
+  }
+  private clearUnlinkedPullRequest(threadId: string, url: string): void {
+    const key = pullRequestKey(url)
+    if (!key) return
+    const set = this.unlinkedPullRequests.get(threadId)
+    if (!set?.delete(key)) return
+    if (!set.size) this.unlinkedPullRequests.delete(threadId)
+    this.syncUnlinkedPullRequestsState()
+    this.dirty = true
+  }
   /**
    * Adds a pull request to the thread's links, or brings a link it has up to date with what GitHub said. A link
-   * keeps how it was first made. The oldest goes when the list is full. Callers hold the thread's lane, or run
-   * where nothing else changes the record; the caller saves.
+   * keeps how it was first made. Settled links are evicted before open ones when full. Callers hold the thread's lane,
+   * or run where nothing else changes the record; the caller saves.
    */
   private linkPullRequestRecord(threadId: string, pullRequest: Pick<GitPullRequestLink, 'number' | 'url' | 'title' | 'state' | 'draft'>, source: GitPullRequestLinkSource): GitPullRequestLink | null {
     const thread = this.threadById(threadId)
@@ -1620,9 +2082,12 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
       if (isDeepStrictEqual(existing, link)) return existing
       links[index] = link
     } else {
+      while (links.length >= GIT_PULL_REQUEST_LINKS_MAX) {
+        const settledIndex = links.findIndex(item => item.state !== 'open')
+        links.splice(settledIndex >= 0 ? settledIndex : 0, 1)
+      }
       link = { ...snapshot, source, linkedAt: new Date().toISOString() }
       links.push(link)
-      while (links.length > GIT_PULL_REQUEST_LINKS_MAX) links.shift()
     }
     this.touched(thread).pullRequests = links
     this.dirty = true
@@ -1633,19 +2098,37 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
    * Brings a link a thread has up to date with the state GitHub just gave Sotto through a read of its own, as the branch's
    * Git read or babysitting makes (#1147). Otherwise a link keeps the state it had when the user last opened it, and lists
    * a pull request merged long ago as open. Merged is final, so no read moves a merged link. Callers hold the thread's lane.
+   * The branch's own pull request on the record follows an ending too (#2019): a thread with no link to it holds it there
+   * alone, and with no one looking at the thread no Git read comes to say it merged.
    */
   private followPullRequestState(threadId: string, url: string, state: GitPullRequestLink['state']): boolean {
-    const link = this.threadById(threadId)?.pullRequests?.find(item => pullRequestKey(item.url) === pullRequestKey(url))
-    if (!link || link.state === state || link.state === 'merged') return false
-    return this.linkPullRequestRecord(threadId, { ...link, state }, link.source) !== null
+    const thread = this.threadById(threadId), key = pullRequestKey(url)
+    let moved = false
+    if (thread && this.branchPullRequestEnds(thread, key, state)) {
+      const worktree = thread.worktree!, git = worktree.git!
+      this.touched(thread).worktree = { ...worktree, git: { ...git, pullRequest: { ...git.pullRequest!, state } } }
+      this.dirty = true
+      this.publishSoon()
+      if (state === 'merged') this.pullRequestMerged(url)
+      moved = true
+    }
+    const link = thread?.pullRequests?.find(item => pullRequestKey(item.url) === key)
+    if (!link || link.state === state || link.state === 'merged') return moved
+    return this.linkPullRequestRecord(threadId, { ...link, state }, link.source) !== null || moved
+  }
+  /** Whether a read saying `state` of the pull request `key` ends the thread's branch's own. Only an ending moves it: an open read leaves it to the Git read. */
+  private branchPullRequestEnds(thread: AgentThread, key: string | null, state: GitPullRequestLink['state']): boolean {
+    const branch = thread.worktree?.git?.pullRequest
+    return state !== 'open' && branch !== null && branch !== undefined && branch.state !== state && branch.state !== 'merged' && pullRequestKey(branch.url) === key
   }
   /** A pull request read Sotto made outside a thread's own Pull request surface, such as babysitting's (#1147). */
   notePullRequestState(read: PullRequestObservation): void {
     if (read.availability !== 'available' || read.state === undefined || this.stopping) return
     const key = pullRequestKey(read.url), state = read.state
+    if (state !== 'open') this.gitStatus?.notePullRequestEnded?.(read.url, state)
     for (const thread of this.state.snapshot.threads) {
       const link = thread.pullRequests?.find(item => pullRequestKey(item.url) === key)
-      if (!link || link.state === state || link.state === 'merged') continue
+      if ((!link || link.state === state || link.state === 'merged') && !this.branchPullRequestEnds(thread, key, state)) continue
       void this.onLane(thread.id, async () => { if (this.followPullRequestState(thread.id, read.url, state)) await this.saveLinks() }).catch(() => undefined)
     }
   }
@@ -1680,21 +2163,61 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     const branch = branchPullRequestUrl(current)
     return this.detailOf(view, link?.source ?? null, branch !== undefined && pullRequestKey(branch) === key)
   }
+  /**
+   * The open pull requests of the repository a thread's folder belongs to, read through gh when the Pull request surface's
+   * list is opened or refreshed. Null where the folder has no GitHub remote. Nothing in it is kept on the record.
+   */
+  async listThreadRepositoryPullRequests(request: GitPullRequestListRequest): Promise<GitPullRequestListRead> {
+    await this.initialize()
+    const service = this.pullRequestsOrRefuse()
+    this.thread(request.threadId)
+    try { return await service.list(this.threadRepositoryFolder(request.threadId, 'pull requests')) }
+    catch (error) { if (error instanceof GitPullRequestLimited) return { limited: { retryAt: new Date(error.retryAt).toISOString() } }; throw error }
+  }
   private detailOf(view: GitPullRequestView, linked: GitPullRequestLinkSource | null, branch: boolean): GitPullRequestDetail {
     return { ...view, linked, branch }
   }
   /** A press on the Pull request surface, for a pull request the thread knows. GitHub moved, so the badge and the Git action read it again. */
-  runPullRequestAction(command: { threadId: string; url: string; action: GitPullRequestAction; method?: GitPullRequestMergeMethod | undefined }): Promise<{ snapshot: AgentHostSnapshot; notice: string }> {
+  runPullRequestAction(command: GitPullRequestPress & { readonly threadId: string }): Promise<{ snapshot: AgentHostSnapshot; notice: string }> {
     return this.thenReadRemoteStatus(command.threadId, this.onLane(command.threadId, async () => {
       await this.initialize()
       const service = this.pullRequestsOrRefuse()
       if (!this.knowsPullRequest(this.thread(command.threadId), command.url)) throw new GitPullRequestRefusal('Link this pull request to the thread before acting on it.')
-      const after = await service.act(this.threadRepositoryFolder(command.threadId, 'pull requests'), command.url, command.action, command.method)
+      const { threadId, ...press } = command
+      const after = await service.act(this.threadRepositoryFolder(threadId, 'pull requests'), press)
       const link = this.thread(command.threadId).pullRequests?.find(item => pullRequestKey(item.url) === pullRequestKey(command.url))
       if (after) this.observePullRequest(after)
       if (after && link) { this.linkPullRequestRecord(command.threadId, after, link.source); await this.saveLinks() }
       this.invalidateGitStatus(command.threadId)
     }), () => ({ snapshot: this.workspaceSnapshot(), notice: `${PULL_REQUEST_ACTION_DONE[command.action]}.` }))
+  }
+  /**
+   * The pull request a thread's READY TO MERGE names (`ready_to_merge`, #2430), linked to it once GitHub says it is open, so
+   * Sotto holds it in the merge train and its pull request news reaches Watcher even when neither the thread's branch nor
+   * its turns named it: one opened from another branch, by a subagent, or in another repository. The worker named it as
+   * its own; GitHub only confirms it exists. One already linked is brought up to what GitHub says, such as a draft made
+   * ready since, and keeps how it was first made; one not yet in the thread's durable links is added as `'linked'` so
+   * switching branches retains it too. GitHub's answer is told after
+   * the link, since Watcher takes a read only for a pull request a thread already has. Never rejects.
+   */
+  async linkReadyPullRequest(threadId: string, url: string): Promise<void> {
+    const thread = this.threadById(threadId), service = this.gitPullRequests
+    if (!thread || !service || this.stopping || !this.visible(thread)) return
+    try {
+      const view = await service.view(this.threadRepositoryFolder(threadId, 'pull requests'), url)
+      if (this.stopping) return
+      await this.onLane(threadId, async () => {
+        const current = this.threadById(threadId)
+        if (!current) return
+        const link = current.pullRequests?.find(item => pullRequestKey(item.url) === pullRequestKey(view.url))
+        if (!link && view.state !== 'open') return
+        this.clearUnlinkedPullRequest(threadId, view.url)
+        if (!this.linkPullRequestRecord(threadId, view, link?.source ?? 'linked')) return
+        await this.saveLinks()
+        this.publish()
+      })
+      this.observePullRequest(view)
+    } catch { /* GitHub could not be asked: the READY TO MERGE goes all the same, and says where the train stands. */ }
   }
   /** Link pull request: a GitHub URL or `#42`, read through gh first so the link names a pull request that exists. */
   linkThreadPullRequest(threadId: string, reference: string): Promise<{ snapshot: AgentHostSnapshot; link: GitPullRequestLink }> {
@@ -1703,6 +2226,7 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
       const service = this.pullRequestsOrRefuse()
       if (!parsePullRequestReference(reference)) throw new GitPullRequestRefusal('Use a pull request URL, 123, or #123.')
       const view = await service.view(this.threadRepositoryFolder(threadId, 'pull requests'), reference)
+      this.clearUnlinkedPullRequest(threadId, view.url)
       const link = this.linkPullRequestRecord(threadId, view, 'linked')
       if (!link) throw new GitPullRequestRefusal('Sotto links pull requests from GitHub only.')
       await this.saveLinks()
@@ -1715,6 +2239,7 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
       await this.initialize()
       const thread = this.thread(threadId)
       const key = pullRequestKey(url)
+      this.rememberUnlinkedPullRequest(threadId, url)
       const links = (thread.pullRequests ?? []).filter(link => pullRequestKey(link.url) !== key)
       if (links.length !== (thread.pullRequests ?? []).length) {
         if (links.length) this.touched(thread).pullRequests = links; else delete this.touched(thread).pullRequests
@@ -1866,8 +2391,8 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
    * may follow ran outside the lane. `afterRemote` is a read taking what a fetch brought, which pulls a clean
    * default branch only behind its upstream when Automatically pull is on.
    */
-  private async readGitStatus(threadId: string, afterRemote: boolean, options: { readonly startedAfter?: number } = {}): Promise<void> {
-    if (!this.gitStatus || this.stopping) return
+  private async readGitStatus(threadId: string, afterRemote: boolean, options: { readonly startedAfter?: number; readonly together?: StatusesTogether } = {}): Promise<void> {
+    if (!this.gitStatus || this.stopping || this.threadById(threadId)?.councilJudge) return
     const folder = this.statusFolder(threadId)
     if (folder === undefined) return
     let status: GitStatus
@@ -1875,17 +2400,46 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     // A trailing re-read takes any read of the folder begun since its timer fired (`refreshWorktreeRecord`).
     const share = afterRemote ? { fresh: true } : options.startedAfter !== undefined ? { startedAfter: options.startedAfter } : {}
     try { status = await this.gitStatus.read(folder, { remote: false, ...share }) } catch { return }
-    if (afterRemote && this.mayAutoPull(status)) status = await this.autoPull(threadId, folder) ?? status
+    // A moved checkout's threads share their read (`together`) and still decide a pull, each for its own folder: a
+    // repository of its own inside the moved one may be behind an upstream already fetched. `autoPull` decides again
+    // from a read of its own, so a shared one never pulls on what another thread's read found.
+    if ((afterRemote || options.together) && this.mayAutoPull(status)) status = await this.autoPull(threadId, folder) ?? status
     const current = this.threadById(threadId)
     if (!current?.worktree || current.worktree.status !== 'ready' || this.stopping) return
     if (gitStatusFingerprint(current.worktree.git) === gitStatusFingerprint(status)) return
-    if (status.pullRequest?.state === 'merged' && current.worktree.git?.pullRequest?.state !== 'merged') this.pullRequestMerged(status.pullRequest.url)
+    const previousPr = current.worktree.git?.pullRequest
+    const previousBranch = current.worktree.git?.branch
+    const switchedBranch = Boolean(previousBranch && status.branch && previousBranch !== status.branch)
+    if (status.pullRequest?.state === 'merged' && previousPr?.state !== 'merged') this.pullRequestMerged(status.pullRequest.url)
     this.touched(current).worktree = { ...current.worktree, git: status }
+    // Switching branches inside an owned worktree keeps earlier open PRs in durable links (#2063).
+    if (current.worktree.mode === 'independent' && switchedBranch && previousPr?.state === 'open'
+      && pullRequestKey(previousPr.url) !== (status.pullRequest ? pullRequestKey(status.pullRequest.url) : null)
+      && !this.isPullRequestUnlinked(threadId, previousPr.url)
+      && !current.pullRequests?.some(link => pullRequestKey(link.url) === pullRequestKey(previousPr.url))) {
+      this.linkPullRequestRecord(threadId, previousPr, 'linked')
+    }
     // The branch's own pull request, as this read found it, brings the thread's link to it up to date (#1147).
     if (status.pullRequest) this.followPullRequestState(threadId, status.pullRequest.url, status.pullRequest.state)
     this.dirty = true
+    if (options.together) { this.saveStatusesTogether(options.together); return }
     try { await this.flush() } catch { this.saveError = BRANCH_SAVE_ERROR }
     this.publish()
+  }
+  /**
+   * One save and one publication for every thread whose status changed in the same turn of the loop, as the threads of one
+   * folder do when they take the same read (`projectCheckoutMoved`): a save and a publication each was 392 of both for one
+   * moved checkout. A thread whose lane was busy reads later and is saved with whoever reads beside it then.
+   */
+  private saveStatusesTogether(together: StatusesTogether): void {
+    if (together.saving) return
+    const saving = new Promise<void>(resolve => setImmediate(resolve)).then(async () => {
+      if (together.saving === saving) delete together.saving
+      try { await this.flush() } catch { this.saveError = BRANCH_SAVE_ERROR }
+      this.publish()
+    })
+    together.saving = saving
+    together.saved = Promise.all([together.saved, saving]).then(() => undefined)
   }
   /** The folder whose Git status the thread shows: a ready record's, not reclaimed, or none. */
   private statusFolder(threadId: string): string | undefined {
@@ -1944,11 +2498,17 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
       return { ...facts, ignored: [...facts.ignored], items: [...facts.items], repositories: [...facts.repositories], untracked: [...facts.untracked] }
     })
   }
-  async reclaimThreadWorktree(threadId: string, options: { withUncommittedChanges?: boolean; automatic?: boolean; confirmedIgnored?: readonly string[]; confirmedItems?: readonly { path: string; fileCount: number }[]; confirmedRepositories?: WorktreeReclaimPreview['repositories']; expectedMergedTip?: string } = {}): Promise<AgentHostSnapshot> {
+  async reclaimThreadWorktree(threadId: string, options: WorktreeReclaimOptions & {
+    expectedMergedTip?: string
+    stillEligible?: (thread: AgentThread) => boolean
+  } = {}): Promise<AgentHostSnapshot> {
     return this.onLane(threadId, async () => {
       await this.initialize()
       const thread = this.thread(threadId)
       const worktree = thread.worktree
+      const { stillEligible, ...removal } = options
+      const canRemove = stillEligible ? () => stillEligible(this.thread(threadId)) : undefined
+      if (canRemove && !canRemove()) return this.workspaceSnapshot()
       if (worktree?.mode !== 'independent' || !worktree.path || worktree.reused) throw new Error('This thread has no worktree of its own to remove.')
       if (worktree.reclaimedAt) return this.workspaceSnapshot()
       if (thread.status === 'running' || thread.requests.length || this.preparations.has(threadId)) throw new Error('This thread is still working. Wait for it to finish and answer its requests before removing its folder.')
@@ -1963,7 +2523,8 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
         if (options.expectedMergedTip && (await runWorktreeGit(worktree.path!, ['rev-parse', '--verify', 'HEAD^{commit}'])).trim() !== options.expectedMergedTip) {
           throw new Error('This branch changed after its merged pull request was checked. Its folder stays.')
         }
-        const reclaimed = await this.worktrees.reclaim(worktree, options)
+        const reclaimed = await this.worktrees.reclaim(worktree, canRemove ? { ...removal, canRemove } : removal)
+        if (!reclaimed.reclaimedAt) return this.workspaceSnapshot()
         this.touched(this.thread(threadId)).worktree = reclaimed
         this.dirty = true
         try { await this.flush() } catch { this.saveError = BRANCH_SAVE_ERROR }
@@ -1997,9 +2558,10 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
   }
   /**
    * Why the thread's own worktree keeps the thread, read from the folder (ADR-0140 decision 3), with the facts read. A
-   * folder another thread or a terminal uses, one with uncommitted changes, and one with a link out of it are always
-   * kept; ignored files besides dependencies and nested work keep it only for a rule or Clear now (`automatic`), since
-   * Delete thread… lists them for the user to tick.
+   * folder another thread or a terminal uses, one with uncommitted changes, one with a link out of it and one on a
+   * detached HEAD whose commit no branch or remote branch has are always kept, and for Delete thread… any detached HEAD,
+   * since its question has no words for one yet. Ignored files besides dependencies and regenerable build output, and
+   * nested work, keep it only for a rule or Clear now (`automatic`), since Delete thread… lists them for the user to tick.
    */
   private async worktreeDeletionHold(thread: AgentThread, worktree: AgentWorktree, automatic: boolean): Promise<{ reason: ThreadClearKeptReason | null; facts?: WorktreeReclaimPreview }> {
     if (!await this.ownsCheckoutAlone(thread.id) || this.worktreeInUse(thread.id)) return { reason: 'worktree-in-use' }
@@ -2009,8 +2571,10 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
       facts = { ...read, ignored: [...read.ignored], items: [...read.items], repositories: [...read.repositories], untracked: [...read.untracked] }
     } catch { return { reason: 'worktree-error' } }
     if (facts.dirty) return { reason: 'uncommitted', facts }
-    if (facts.outsideLink || !facts.branch) return { reason: 'worktree-error', facts }
-    if (automatic && (facts.ignored.length || facts.repositories.length)) return { reason: 'worktree-files', facts }
+    // A rule or Clear now takes a detached HEAD's folder only when a branch or remote branch has its commit (ADR-0041).
+    if (facts.outsideLink || (!facts.branch && !(automatic && await this.worktrees.keptDetachedCommit(facts.path).catch(() => undefined)))) return { reason: 'worktree-error', facts }
+    // A rule or Clear now takes ignored dependencies and build output a build makes again, and nothing else ignored.
+    if (automatic && (facts.repositories.length || (await this.worktrees.ruleKeptIgnored(facts.path, facts.ignored)).length)) return { reason: 'worktree-files', facts }
     return { reason: null, facts }
   }
   /**
@@ -2113,6 +2677,7 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
       this.clearedIds.add(threadId)
       this.forgetting.delete(threadId)
       this.pendingEvents.delete(threadId); this.inFlight.delete(threadId); this.failedEventThreads.delete(threadId); this.recordsFailed.delete(threadId); this.recordsOwed.delete(threadId); this.invalidEventThreads.delete(threadId); this.eventChanged.delete(threadId)
+      this.windowReads.delete(threadId); this.windowLoadingMarked.delete(threadId); this.windowGenerations.delete(threadId)
     }
     this.forgetEnded(deleted)
     this.state.snapshot.threads = this.state.snapshot.threads.flatMap(thread => {
@@ -2138,7 +2703,8 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     this.babysitRecords.delete(threadId); this.wakeUpRecords.delete(threadId); this.hiddenWakeUpRecords.delete(threadId); this.wakeUpAskRecords.delete(threadId)
     this.privateLegacyMessages.delete(threadId); this.storedActivity.delete(threadId); this.storedInputs.delete(threadId); this.heldForInput.delete(threadId); this.letReadGo(threadId)
     this.activityInputs.delete(threadId); this.known.delete(threadId); this.watched.delete(threadId); this.hidden.delete(threadId)
-    this.storedAnchors.delete(threadId); this.inspectionsQueued.delete(threadId); this.fullCheckDue.delete(threadId)
+    this.storedAnchors.delete(threadId); this.inspectionsQueued.delete(threadId); this.fullCheckDue.delete(threadId); this.unlinkedPullRequests.delete(threadId)
+    this.syncUnlinkedPullRequestsState()
     this.subagentSummaries.delete(threadId); this.subagentInputs.delete(threadId); this.subagentChanges.delete(threadId); this.subagentLiveSince.delete(threadId)
   }
   async workingCopyOptions(projectId: string): Promise<AgentWorkingCopyOptions> {
@@ -2319,7 +2885,7 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
   }
   private async discoverWorkingCopy(threadId: string): Promise<void> {
     const thread = this.thread(threadId)
-    if (thread.worktree || thread.nativeSessionStarted === false) return
+    if (thread.councilJudge || thread.worktree || thread.nativeSessionStarted === false) return
     const project = this.state.snapshot.projects.find(item => item.id === thread.projectId)
     const directory = thread.workingDirectory ?? project?.path
     if (!directory) throw new Error('This thread’s working folder is unavailable.')
@@ -2352,6 +2918,7 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     this.post({ kind: 'visuals-removed', threadId, userMessageIds }, outcome => {
       if (outcome.error !== undefined) { this.saveError = HISTORY_SAVE_ERROR; return }
       if (!outcome.removed) return
+      this.bumpWindowGeneration(threadId)
       this.eventChanged.add(threadId)
       this.publishSoon()
     })
@@ -2360,9 +2927,11 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
    * Keeps a visual an agent drew in this thread and shows it where the thread stood when the call arrived: under the
    * newest message the store holds, in the newest user message's turn (ADR-0056). Whatever the provider said before the
    * call is written first, so the visual lands after those words and before anything said after it. Nothing is shown
-   * that was not kept; with Keep local history off the store is in memory, so the visual lasts this run alone.
+   * that was not kept; with Keep local history off the store is in memory, so the visual lasts this run alone. A 3D
+   * model Meshy is making for the thread is placed the same way (ADR-0141), by `make_3d_model`, and a sound ElevenLabs is
+   * making for it by `make_sound` (ADR-0205), never by an agent.
    */
-  async addVisual(threadId: string, input: VisualInput): Promise<VisualAddition> {
+  async addVisual(threadId: string, input: VisualInput | ModelVisualInput | SoundVisualInput): Promise<VisualAddition> {
     if (!this.threadVisible(threadId)) return { added: false, reason: 'unknown-thread' }
     await this.initialize()
     if (!this.ready || this.stopping || this.threadById(threadId) === undefined) return { added: false, reason: 'unknown-thread' }
@@ -2373,14 +2942,19 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     let stored: StoredVisual
     try {
       const newest = this.threadStore.newestMessages(threadId)
-      const visuals = this.threadStore.readVisuals(threadId)
-      if (visuals.length >= VISUALS_PER_THREAD_MAX) return { added: false, reason: 'thread-limit' }
-      if (visuals.filter(item => item.anchorUserMessageId === newest.userMessageId).length >= VISUALS_PER_TURN_MAX) return { added: false, reason: 'turn-limit' }
+      // The limits are on what agents draw. A 3D model's or a sound's line is Sotto's, for something the user already
+      // pays for, so it neither meets them nor counts toward them; the account's monthly limit bounds how many there are.
+      if (!isSottoLineKind(input.kind)) {
+        const drawn = this.threadStore.readVisuals(threadId).filter(item => !isSottoLineKind(item.visual.kind))
+        if (drawn.length >= VISUALS_PER_THREAD_MAX) return { added: false, reason: 'thread-limit' }
+        if (drawn.filter(item => item.anchorUserMessageId === newest.userMessageId).length >= VISUALS_PER_TURN_MAX) return { added: false, reason: 'turn-limit' }
+      }
       stored = { visual: visualFromInput(randomUUID(), input), createdAt: new Date().toISOString(), anchorMessageId: newest.messageId, anchorUserMessageId: newest.userMessageId }
       // Nothing is shown that was not kept: the visual is drawn once the writer says it committed.
       await this.waited(this.commit({ kind: 'visual', threadId, stored }))
     } catch { return { added: false, reason: 'history-unavailable' } }
     const anchor = stored.anchorMessageId === null ? 'none' : this.threadStore.message(threadId, stored.anchorMessageId)?.role ?? 'none'
+    this.bumpWindowGeneration(threadId)
     this.eventChanged.add(threadId)
     this.publishSoon()
     return { added: true, visual: stored.visual, anchor }
@@ -2412,8 +2986,16 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
   openPullRequestUrls(threadId: string): string[] {
     const thread = this.threadVisible(threadId) ? this.threadById(threadId) : undefined
     if (!thread) return []
+    const urls: string[] = [], seen = new Set<string>()
+    const add = (url: string | undefined): void => {
+      const key = url ? pullRequestKey(url) : null
+      if (!key || seen.has(key)) return
+      seen.add(key); urls.push(url!)
+    }
     const branch = thread.worktree?.git?.pullRequest
-    return [...branch?.state === 'open' ? [branch.url] : [], ...(thread.pullRequests ?? []).flatMap(link => link.state === 'open' ? [link.url] : [])]
+    if (branch?.state === 'open') add(branch.url)
+    for (const link of thread.pullRequests ?? []) if (link.state === 'open') add(link.url)
+    return urls
   }
   /** One visual this thread holds, as the store keeps it: what an interactive visual's page is served from (ADR-0060). */
   visual(threadId: string, visualId: string): AgentVisual | undefined {
@@ -2426,10 +3008,16 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
    * each wake-up marked as Sotto's from the host's own records of sending it (ADR-0061 decision 8). Both are put on as
    * the window is read, so a history read again from the provider gets them again.
    */
-  private withVisuals(threadId: string, messages: readonly AgentMessage[], windowStartsThread: boolean): AgentMessage[] {
-    return this.withWakeUps(threadId, this.placedVisuals(threadId, messages, windowStartsThread))
+  private withVisuals(threadId: string, messages: readonly AgentMessage[], windowStartsThread: boolean, preloaded?: {
+    readonly visuals: readonly StoredVisual[]
+    readonly wakeUps: ReadonlySet<string>
+    readonly wakeUpAsks: ReadonlyMap<string, readonly WatcherAsk[]>
+    readonly hiddenWakeUps: ReadonlySet<string>
+  }): AgentMessage[] {
+    return this.withWakeUps(threadId, this.placedVisuals(threadId, messages, windowStartsThread, preloaded?.visuals), preloaded)
   }
-  private placedVisuals(threadId: string, messages: readonly AgentMessage[], windowStartsThread: boolean): AgentMessage[] {
+  private placedVisuals(threadId: string, messages: readonly AgentMessage[], windowStartsThread: boolean, preloadedVisuals?: readonly StoredVisual[]): AgentMessage[] {
+    if (preloadedVisuals !== undefined) return placeVisuals(messages, preloadedVisuals, windowStartsThread)
     if (this.storeUnavailable) return [...messages]
     let visuals: readonly StoredVisual[]
     try { visuals = this.threadStore.readVisuals(threadId) } catch { return [...messages] }
@@ -2439,13 +3027,23 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
    * The thread's record keeps its newest thousand wake-ups whatever Keep local history says, and with history on the
    * thread store keeps every one, so a wake-up stays Sotto's after a restart. The record alone answers when the store cannot.
    */
-  private withWakeUps(threadId: string, messages: AgentMessage[]): AgentMessage[] {
+  private withWakeUps(threadId: string, messages: AgentMessage[], preloaded?: {
+    readonly wakeUps: ReadonlySet<string>
+    readonly wakeUpAsks: ReadonlyMap<string, readonly WatcherAsk[]>
+    readonly hiddenWakeUps: ReadonlySet<string>
+  }): AgentMessage[] {
     const recorded = this.wakeUpRecords.get(threadId) ?? []
     const recordedHidden = this.hiddenWakeUpRecords.get(threadId) ?? []
     let stored: ReadonlySet<string> = new Set()
     let storedHidden: ReadonlySet<string> = new Set()
     let storedAsks = NO_ASKS
-    if (!this.storeUnavailable) try { stored = this.threadStore.wakeUps(threadId); storedAsks = this.threadStore.wakeUpAsks(threadId); storedHidden = this.threadStore.hiddenWakeUps(threadId) } catch { /* The record still answers. */ }
+    if (preloaded !== undefined) {
+      stored = preloaded.wakeUps
+      storedAsks = preloaded.wakeUpAsks
+      storedHidden = preloaded.hiddenWakeUps
+    } else if (!this.storeUnavailable) {
+      try { stored = this.threadStore.wakeUps(threadId); storedAsks = this.threadStore.wakeUpAsks(threadId); storedHidden = this.threadStore.hiddenWakeUps(threadId) } catch { /* The record still answers. */ }
+    }
     // A wake-up of delegation news alone stays hidden past the record's newest thousand: the thread store keeps every mark.
     const hidden: ReadonlySet<string> = recordedHidden.length ? new Set([...storedHidden, ...recordedHidden]) : storedHidden
     if (!recorded.length && !stored.size) return messages
@@ -2473,8 +3071,21 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     for (const thread of this.state.snapshot.threads.filter(thread => this.visible(thread))) {
       const ids = this.wakeUpRecords.get(thread.id)
       // A store that refuses them leaves the record to mark its own.
-      if (ids?.length) this.post({ kind: 'wake-ups', threadId: thread.id, messageIds: ids, asks: this.wakeUpAskRecords.get(thread.id), hidden: this.hiddenWakeUpRecords.get(thread.id) ?? [] })
+      if (ids?.length) {
+        this.bumpWindowGeneration(thread.id)
+        this.post({ kind: 'wake-ups', threadId: thread.id, messageIds: ids, asks: this.wakeUpAskRecords.get(thread.id), hidden: this.hiddenWakeUpRecords.get(thread.id) ?? [] })
+      }
     }
+  }
+  /**
+   * A message Sotto sends a thread that is not the user's, such as a Council's prompt (ADR-0177), recorded as Sotto's
+   * before the provider hears it, the way a wake-up is: every client shows it as Sotto's from its first echo, after a
+   * restart and after its history is read again, never as the user's.
+   */
+  async recordSottoMessage(threadId: string, messageId: string): Promise<void> {
+    await this.initialize()
+    await this.recordWakeUp(threadId, messageId)
+    this.publish()
   }
   /**
    * Records a wake-up's message ID on its thread's record, and in the thread store, before the provider hears the
@@ -2494,7 +3105,10 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     const parsed = watcherAsksSchema.safeParse(asks)
     const kept = parsed.success && parsed.data.length ? parsed.data : undefined
     // A store that refuses it leaves the record below to name it, and the record marks it until the store holds it.
-    if (!this.storeUnavailable) this.post({ kind: 'wake-up', threadId, messageId, asks: kept, hidden })
+    if (!this.storeUnavailable) {
+      this.bumpWindowGeneration(threadId)
+      this.post({ kind: 'wake-up', threadId, messageId, asks: kept, hidden })
+    }
     const recorded = this.wakeUpRecords.get(threadId) ?? []
     const askRecord = this.wakeUpAskRecords.get(threadId)
     if (recorded.includes(messageId) && (kept === undefined || askRecord?.has(messageId))) return
@@ -2508,25 +3122,35 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
       next.set(messageId, kept)
       while (next.size > WAKE_UP_ASKS_KEPT) next.delete(next.keys().next().value!)
       this.wakeUpAskRecords.set(threadId, next)
+      // Only `workspace.json` carries the asks, so only its save must look at the thread again (#1332).
+      this.text.invalidate(threadId)
     }
     this.dirty = true
     await this.flush()
   }
 
-  constructor(private readonly inner: AgentHost, private readonly directory: string, private readonly historyEnabled: () => boolean = () => true,
-    private readonly worktreeRefreshDelayMs: number = WORKTREE_REFRESH_DELAY_MS, private readonly watcherEnabled = false,
-    /** The providers held to Owl on this run (ADR-0072), or, from before the held set, Muse's answer alone. Absent holds every one. */
-    heldProviders: HeldProviders | boolean = false,
-    /** The Owl list's answer for cheaper publish windows (#991), read once by the process owner. Absent fails closed. */
-    private readonly streamingPublishCostEnabled = false,
-    /**
-     * The writer every thread-store write goes through (#1457). Absent, the store worker's, which commits off main where the
-     * built worker sits beside this module and on main at once where it does not, as under the test runner.
-     */
-    storeWriter: (store: ThreadStore) => ThreadStoreWriter = store => new ThreadStoreWriterOnWorker(store),
-    /** The built store worker, or null to write on main; absent, the file beside this module, which the test runner lacks. */
-    storeWorker: string | StoreWorkerOptions | null = BUILT_STORE_WORKER) {
-    this.held = typeof heldProviders === 'boolean' ? heldProvidersOf({ muse: heldProviders }) : heldProviders
+  private readonly historyEnabled: () => boolean
+  private readonly worktreeRefreshDelayMs: number
+  private readonly watcherEnabled: boolean
+  private readonly streamingPublishCostEnabled: boolean
+  private readonly councilEnabled: boolean
+  private readonly owletsEnabled: boolean
+
+  constructor(private readonly inner: ProviderHost, private readonly directory: string, {
+    historyEnabled = () => true, worktreeRefreshDelayMs = WORKTREE_REFRESH_DELAY_MS, watcherEnabled = false,
+    heldProviders = heldProvidersOf({}), streamingPublishCostEnabled = false,
+    storeWriter = (store: ThreadStore) => new ThreadStoreWriterOnWorker(store), storeWorker = BUILT_STORE_WORKER,
+    councilEnabled = false, owletsEnabled = false,
+  }: WorkspaceOptions = {}) {
+    this.historyEnabled = historyEnabled
+    this.worktreeRefreshDelayMs = worktreeRefreshDelayMs
+    this.watcherEnabled = watcherEnabled
+    this.streamingPublishCostEnabled = streamingPublishCostEnabled
+    this.councilEnabled = councilEnabled
+    this.owletsEnabled = owletsEnabled
+    // An owlet is told its name and role at each launch (ADR-0213), on every host that has Owlets, worker roles or none.
+    if (owletsEnabled) inner.useOwletInstructions?.(threadId => { const own = this.threadById(threadId)?.owlet; return own ? owletInstructions(own) : undefined })
+    this.held = heldProviders
     this.concurrentProviders = inner.concurrentProviders === true
     if (inner.subscribeUsage) this.subscribeUsage = listener => inner.subscribeUsage!(record => {
       if (this.ready && this.threadVisible(record.threadId)) listener(record)
@@ -2546,14 +3170,15 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
       id => this.threadById(id), watcherEnabled)
     inner.useLaunchProfiles?.({ profileFor: async id => { await this.initialize(); return this.launchProfiles.profileFor(id) } })
     this.worktrees = new ThreadWorktrees(directory)
-    const preserveThread = watcherEnabled && !this.held.size ? undefined : (id: string): boolean => !this.threadVisible(id)
+    const preserveThread = watcherEnabled && this.councilEnabled && !this.held.size ? undefined : (id: string): boolean => !this.threadVisible(id)
     this.threadStore = new ThreadStore(join(directory, 'threads.sqlite'), preserveThread, storeWorker)
+    this.threadStore.onSlowRead(slowStoreReads(directory))
     this.writes = storeWriter(this.threadStore)
     this.subagentStore = new SubagentStore(join(directory, 'subagents.sqlite'), preserveThread)
-    const parseWorkspace = (input: unknown): Workspace => { this.babysitRecords = savedBabysitting(input); this.wakeUpRecords = savedWakeUps(input); this.hiddenWakeUpRecords = savedHiddenWakeUps(input); this.wakeUpAskRecords = savedWakeUpAsks(input); const parsed = workspaceSchema.parse(input);
+    const parseWorkspace = (input: unknown): Workspace => { this.text.invalidateAll(); this.babysitRecords = savedBabysitting(input); this.wakeUpRecords = savedWakeUps(input); this.hiddenWakeUpRecords = savedHiddenWakeUps(input); this.wakeUpAskRecords = savedWakeUpAsks(input); const parsed = workspaceSchema.parse(input);
       // Whichever track wrote the file, every model reads back with its provider's modes on it.
       expandProviderModes(parsed.snapshot.models)
-      if (!this.watcherEnabled || this.held.size) {
+      if (!this.watcherEnabled || !this.councilEnabled || this.held.size) {
         const original = input as { snapshot: AgentHostSnapshot }
         this.preservedDormantThreads.clear()
         for (const thread of original.snapshot.threads) if (!this.visible(thread)) this.preservedDormantThreads.set(thread.id, structuredClone(thread))
@@ -2626,6 +3251,12 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
       if (this.clearedIds.size && this.state.snapshot.threads.some(thread => this.clearedIds.has(thread.id))) {
         this.state.snapshot.threads = this.state.snapshot.threads.filter(thread => !this.clearedIds.has(thread.id))
       }
+      for (const entry of this.state.unlinkedPullRequests ?? []) {
+        if (this.clearedIds.has(entry.threadId)) continue
+        const set = new Set(entry.keys.slice(-GIT_PULL_REQUEST_LINKS_MAX))
+        if (set.size) this.unlinkedPullRequests.set(entry.threadId, set)
+      }
+      this.syncUnlinkedPullRequestsState()
       try { this.threadStore.open({ ephemeral: !this.historyEnabled() }) }
       catch { this.storeUnavailable = true; this.saveError = HISTORY_OPEN_ERROR }
       try { this.subagentStore.open({ ephemeral: !this.historyEnabled() }) }
@@ -2649,7 +3280,7 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
       snapshot.models.forEach(model => { model.ready = false; if (model.provider === 'claude') model.provider = PROVIDER_LABELS.claude })
       snapshot.providers?.forEach(provider => { provider.connection = 'disconnected'; delete provider.error })
       delete snapshot.error
-      for (const thread of snapshot.threads.filter(thread => this.visible(thread))) dropLiveThreadState(thread)
+      for (const thread of snapshot.threads.filter(thread => this.visible(thread))) this.dropLive(thread)
       if (!this.historyEnabled()) {
         this.activityJsonFallbackAllowed = false
         for (const thread of snapshot.threads.filter(thread => this.visible(thread))) {
@@ -2671,6 +3302,19 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
         thread.subagentSummary = this.subagentSummaries.get(thread.id) ?? EMPTY_SUBAGENT_SUMMARY
       }
       await this.adoptSavedMessages(snapshot)
+      // Older builds named Watcher from its first internal news delivery. Repair only that recorded automatic
+      // title, before any surface sees it; a name the user typed, even the same words, stays theirs.
+      if (!this.storeUnavailable) for (const thread of snapshot.threads.filter(thread => this.visible(thread))) {
+        if ((thread.kind !== 'watcher' && thread.kind !== 'watcher-history') || !thread.titledFromFirstMessage
+          || thread.titleSource === 'user' || thread.titleSource === 'generated') continue
+        // Read the opening alone, not the conversation's growing history.
+        const first = this.withWakeUps(thread.id, this.threadStore.readForwardMessages(thread.id, -1, 1).messages.map(item => item.message))[0]
+        const shown = first && watcherWakeUpShown(first)
+        if (!first || shown === first || firstMessageTitle(first.text) !== thread.title) continue
+        thread.title = shown ? firstMessageTitle(shown.text) ?? 'Watcher' : 'Watcher'
+        if (!shown) delete thread.titledFromFirstMessage
+        this.dirty = true
+      }
       if (!this.storeUnavailable) this.inner.useThreadHistory?.(this)
       await this.inner.initialize?.()
       // The store below is what a provider's own transcript would otherwise be re-read to rebuild.
@@ -2867,11 +3511,29 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
    */
   private readBack(thread: AgentThread): void {
     if (this.activityReads.has(thread.id)) return
-    const answer = this.writes.readActivities?.(thread.id)
-    if (!answer) { this.holdActivities(thread); return }
-    const held: AgentThread[] = []
-    const read: ActivityRead = { held, done: answer.then(result => this.activitiesArrived(thread.id, read, result)).catch(() => { console.warn('thread-activity-read-back-failed') }) }
-    this.activityReads.set(thread.id, read)
+    if (!this.readOnWorker(thread.id, false)) this.holdActivities(thread)
+  }
+  /**
+   * Starts reading a stored thread's records back on the store worker, and answers the read; undefined where it cannot:
+   * with no worker, with writes waiting unsent that the read must follow, or while closing, whose last save must keep what
+   * the provider publishes now. The caller then reads on main.
+   */
+  private readOnWorker(threadId: string, forRecord: boolean): ActivityRead | undefined {
+    if (this.stopping) return undefined
+    const answer = this.writes.readActivities?.(threadId)
+    if (!answer) return undefined
+    const read: ActivityRead = { held: [], forRecord, done: answer.then(result => this.activitiesArrived(threadId, read, result)).catch(() => { console.warn('thread-activity-read-back-failed') }) }
+    this.activityReads.set(threadId, read)
+    return read
+  }
+  /**
+   * Whether a record for a thread whose list is on its way must wait to merge. A window's read takes the same array
+   * published again once. A read a record started keeps every merge main made when it read the list at once: the same
+   * certified array published again gave the merge it gave last time, and anything else merged again, a read's whole.
+   */
+  private mergesAgain(read: ActivityRead, input: readonly AgentActivity[]): boolean {
+    if (read.held.at(-1)?.thread.activities !== input) return true
+    return read.forRecord && (this.acceptingRead || !isImmutableActivities(input))
   }
   /**
    * A read that will not be used. The provider is told the observation once no observed thread's read is on its way: the
@@ -2925,10 +3587,19 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
       const stored = 'activities' in result ? (): readonly AgentActivity[] => result.activities
         : 'unreadable' in result ? (): never => { throw new Error('Thread activity could not be read') } : undefined
       const before = this.holdActivities(thread, stored)
-      for (const record of read.held) {
-        const current = this.threadById(threadId)!
-        this.touched(current).activities = this.mergeActivities(record, current)
-      }
+      // Each record that comes out of the merge the same as the one read is that one, as from a read (`keepingHeld`), so the
+      // next save sends the store worker only what changed since its read (#1645).
+      const accepting = this.acceptingRead
+      this.mergingReadBack = true
+      try {
+        for (const held of read.held) {
+          const current = this.threadById(threadId)!
+          this.acceptingRead = read.forRecord && held.read
+          const touched = this.touched(current)
+          touched.activities = this.mergeActivities(held.thread, current)
+          if (touched.summary) touched.summary = withRunningTurn(touched.summary, touched)
+        }
+      } finally { this.mergingReadBack = false; this.acceptingRead = accepting }
       if (read.held.length) {
         // A record the provider settled while the list was on its way may have moved the thread's branch (`refreshIfHeadMoved`).
         if (settledHeadMoved(before, this.threadById(threadId)!.activities)) this.scheduleWorktreeRefresh(threadId)
@@ -2940,12 +3611,25 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     // A window opening many stored threads publishes their records as a burst does, not once for each.
     if (keeps && !this.stopping) this.publishSoon(wanted)
   }
-  /** The provider hears which threads the window looks at, less those whose records are still on their way. */
+  /** The provider hears which threads the window looks at, less those whose records are still on their way, and which keep a live session. */
   private tellObservation(): void {
-    // A thread cleared since the window last said what it shows is left out: a read let go with the clear tells the provider
-    // again before the window does. A thread the workspace does not hold yet still goes, as the window names it.
-    this.inner.observeThreads?.([...this.observation].filter(id => !this.activityReads.has(id) && !this.forgetting.has(id)
-      && !this.clearedIds.has(id) && this.threadById(id)?.nativeSessionStarted !== false))
+    this.inner.observeThreads?.([...this.observation].filter(id => this.tellable(id)))
+    this.tellLiveSessions()
+  }
+  /**
+   * The provider hears which of the threads it observes keep a live session. One not observed yet, or whose records are
+   * still on their way, is told with its observation, so a session it starts merges onto them.
+   */
+  private tellLiveSessions(): void {
+    if (this.liveSessions) this.inner.keepSessionsLive?.([...this.liveSessions].filter(id => this.observation.has(id) && this.tellable(id)))
+  }
+  /**
+   * Whether the provider may hear of this thread now. A thread cleared since the window last said what it shows is left
+   * out: a read let go with the clear tells the provider again before the window does. A thread the workspace does not
+   * hold yet still goes, as the window names it.
+   */
+  private tellable(id: string): boolean {
+    return !this.activityReads.has(id) && !this.forgetting.has(id) && !this.clearedIds.has(id) && this.threadById(id)?.nativeSessionStarted !== false
   }
   /**
    * A record read back may still carry subagent task words from before the roster held them, when the start that moved
@@ -3019,9 +3703,14 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
   }
   /**
    * The sidebar's facts about a thread. With the history in hand they come from it; without it they come
-   * from the store's projection, with the activity counted from the records the thread still carries.
+   * from the store's projection, with the activity counted from the records the thread still carries. A turn runs in it
+   * only while the thread does (`withRunningTurn`).
    */
   private threadSummary(thread: AgentThread, messages?: readonly AgentMessage[]): AgentThreadSummary {
+    return withRunningTurn(this.historySummary(thread, messages), thread)
+  }
+  /** The sidebar's facts as the thread's history and records give them, before its status has its say. */
+  private historySummary(thread: AgentThread, messages?: readonly AgentMessage[]): AgentThreadSummary {
     const beside = this.withStoredCount(thread, summarizeThread({ messages: [], activities: thread.activities }))
     if (messages !== undefined) return this.withStoredCount(thread, summarizeThread({ messages: [...messages], activities: thread.activities }))
     if (this.storeUnavailable) return beside
@@ -3090,6 +3779,7 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     const waiting = this.pendingEvents.get(threadId)
     if (waiting) waiting.push(event)
     else this.pendingEvents.set(threadId, [event])
+    this.bumpWindowGeneration(threadId)
     this.eventChanged.add(threadId)
     if (this.ready) this.publishSoon(event.kind === 'message-added' && this.inView(threadId))
   }
@@ -3189,6 +3879,7 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
       this.noteWritten(threadId, events)
       this.recordOwed(threadId)
       this.markChanged(threadId)
+      this.bumpWindowGeneration(threadId)
       this.eventChanged.add(threadId)
       this.known.delete(threadId)
       if (events.some(event => event.kind === 'messages-reset')) this.hidden.delete(threadId)
@@ -3372,35 +4063,59 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     const changed = [...this.eventChanged]
     this.eventChanged.clear()
     for (const id of changed) {
+      this.watcherMarked.delete(id)
       const thread = this.threadById(id)
       if (!thread) continue
       if (this.watched.has(id) || !this.declared) this.loadWindow(id)
       else { this.touched(thread).messages = []; delete thread.earlierAvailable; thread.summary = this.threadSummary(thread) }
+      // A Dynamic thread's overseer is marked as Watcher is, once a turn has ended rather than on every update (ADR-0191).
+      if (isDynamicThread(thread, this.dynamicThreads) && thread.status !== 'running' && this.markOwnChanges(thread)) this.writeEvents()
     }
     this.markWatcherReplies()
   }
-  /** Retain observed changes from history even while no pane holds Watcher's message window. */
+  /**
+   * Retain observed changes from history even while no pane holds Watcher's message window. Out of view, Watcher's window
+   * is read from the store to be marked, so it is read again only once something of Watcher's has changed since its last
+   * mark (`watcherMarked`): a publish for another thread reads none of it. Every publish read it until November 17, 2026,
+   * when one of the owner's main freezes was caught inside that read.
+   */
   private markWatcherReplies(): void {
     if (!this.eventSourced || !this.watcherEnabled) return
     let changed = false
-    for (const thread of this.state.snapshot.threads) if (thread.kind === 'watcher') {
-      // Pane visibility cannot decide whether early edits survive the activity window. This temporary
-      // history read includes the current user turn without putting a background transcript in the shell.
-      const messages = thread.messages.length ? thread.messages : this.readWindow(thread.id, FIRST_WINDOW_TURNS)?.messages
-      if (!messages?.length) continue
-      const annotated = annotateWatcherOwnChanges({ ...thread, messages })
-      let replaced = false
-      for (const [index, message] of annotated.entries()) if (message !== messages[index]) {
-        this.recordEvent(thread.id, { kind: 'message-replaced', at: new Date().toISOString(), message })
-        changed = true; replaced = true
-      }
-      if (thread.messages.length) {
-        // The same messages again are no change to the record; a message annotated afresh is.
-        if (replaced || annotated.length !== thread.messages.length) this.touch(thread.id)
-        thread.messages = annotated
-      }
+    for (const thread of this.state.snapshot.threads) {
+      if (thread.kind !== 'watcher') continue
+      if (thread.messages.length) { if (this.markOwnChangesIn(thread, thread.messages)) changed = true; continue }
+      if (this.watcherMarked.has(thread.id)) continue
+      const window = this.readWindow(thread.id, FIRST_WINDOW_TURNS)
+      if (!window) continue
+      if (this.markOwnChangesIn(thread, window.messages)) changed = true
+      // A mark's own replacements come back as an event, which reads it once more and finds nothing more to mark.
+      this.watcherMarked.add(thread.id)
     }
     if (changed) this.writeEvents()
+  }
+  /** One thread's replies marked for the files its turn changed. Whether anything changed, for the caller to write. */
+  private markOwnChanges(thread: AgentThread): boolean {
+    // Pane visibility cannot decide whether early edits survive the activity window. This temporary
+    // history read includes the current user turn without putting a background transcript in the shell.
+    const messages = thread.messages.length ? thread.messages : this.readWindow(thread.id, FIRST_WINDOW_TURNS)?.messages
+    return messages ? this.markOwnChangesIn(thread, messages) : false
+  }
+  /** `markOwnChanges` over a window already in hand: the thread's own, or one read from the store. */
+  private markOwnChangesIn(thread: AgentThread, messages: AgentMessage[]): boolean {
+    if (!messages.length) return false
+    const annotated = annotateWatcherOwnChanges({ ...thread, messages })
+    let replaced = false
+    for (const [index, message] of annotated.entries()) if (message !== messages[index]) {
+      this.recordEvent(thread.id, { kind: 'message-replaced', at: new Date().toISOString(), message })
+      replaced = true
+    }
+    if (thread.messages.length) {
+      // The same messages again are no change to the record; a message annotated afresh is.
+      if (replaced || annotated.length !== thread.messages.length) this.touch(thread.id)
+      thread.messages = annotated
+    }
+    return replaced
   }
   /** Every message the store holds for a thread, for an adapter about to read its provider's history. */
   messageIdentities(threadId: string): readonly StoredMessageIdentity[] {
@@ -3504,10 +4219,12 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     if (events.length) {
       let failed = false
       this.recordsInFlight.add(thread.id)
+      this.bumpWindowGeneration(thread.id)
       this.post({ kind: 'events', threadId: thread.id, events }, (outcome, late) => {
         this.recordsInFlight.delete(thread.id)
         if (!writeFailed(outcome)) {
           this.recordsFailed.delete(thread.id)
+          this.bumpWindowGeneration(thread.id)
           this.noteWritten(thread.id, events)
           // What the host published meanwhile is compared with the store as this write left it, and posted in turn.
           this.recordOwed(thread.id)
@@ -3585,39 +4302,206 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     }
     return privateMessages ? messages.filter(message => !privateMessages.has(message.id)) : messages
   }
+  private bumpWindowGeneration(threadId: string): void {
+    this.windowGenerations.set(threadId, (this.windowGenerations.get(threadId) ?? 0) + 1)
+  }
+  /** Clears temporary `'loading'` status owned by an off-main window read. */
+  private clearWindowLoading(threadId: string, thread = this.threadById(threadId)): void {
+    if (!this.windowLoadingMarked.delete(threadId)) return
+    if (thread?.historyStatus === 'loading') delete this.touched(thread).historyStatus
+  }
+  /** Cancels any in-flight off-main window read for `threadId` and clears temporary loading state if set by it. */
+  private clearWindowRead(threadId: string, thread = this.threadById(threadId)): void {
+    const prior = this.windowReads.get(threadId)
+    if (prior) this.windowReads.delete(threadId)
+    if (prior?.markedLoading || this.windowLoadingMarked.has(threadId)) this.clearWindowLoading(threadId, thread)
+  }
+  /** Applies a loaded window (from main or from the store worker) onto `thread`. */
+  private applyLoadedWindow(thread: AgentThread, window: ThreadMessageWindow, preloaded?: WindowReadData): void {
+    this.hidden.set(thread.id, Math.max(0, window.firstPosition))
+    const annotations = preloaded === undefined ? undefined : {
+      visuals: preloaded.visuals,
+      wakeUps: new Set(preloaded.wakeUps),
+      wakeUpAsks: new Map(preloaded.wakeUpAsks),
+      hiddenWakeUps: new Set(preloaded.hiddenWakeUps),
+    }
+    this.touched(thread).messages = this.withVisuals(thread.id, window.messages, !window.earlierAvailable, annotations)
+    if (window.earlierAvailable) thread.earlierAvailable = true
+    else delete thread.earlierAvailable
+    if (window.earlierAvailable && preloaded?.summary !== undefined) {
+      const beside = this.withStoredCount(thread, summarizeThread({ messages: [], activities: thread.activities }))
+      const stored = summaryOf(preloaded.summary)
+      thread.summary = withRunningTurn({
+        ...stored,
+        activityCount: beside.activityCount,
+        ...(beside.runningTurnStartedAt === undefined ? {} : { runningTurnStartedAt: beside.runningTurnStartedAt }),
+      }, thread)
+    } else {
+      thread.summary = this.threadSummary(thread, window.earlierAvailable ? undefined : window.messages)
+    }
+  }
   /** Puts this thread's current window into memory: what the pane draws, and how much sits before it. */
   private loadWindow(threadId: string): void {
     const thread = this.threadById(threadId)
     if (!thread || !this.visible(thread)) return
+    this.clearWindowRead(threadId, thread)
     const window = this.readWindow(threadId, this.watched.get(threadId) ?? FIRST_WINDOW_TURNS)
     if (!window) return
-    this.hidden.set(threadId, Math.max(0, window.firstPosition))
-    this.touched(thread).messages = this.withVisuals(threadId, window.messages, !window.earlierAvailable)
-    if (window.earlierAvailable) thread.earlierAvailable = true
-    else delete thread.earlierAvailable
-    thread.summary = this.threadSummary(thread, window.earlierAvailable ? undefined : window.messages)
+    this.applyLoadedWindow(thread, window)
+  }
+  /**
+   * Loads a watched thread's message window off main on the store worker (#2733), falling back to a synchronous read
+   * when no worker is available or writes are held unsent.
+   */
+  private loadWindowOffMain(threadId: string, publishOnArrival: boolean): { readonly done: Promise<void> } | undefined {
+    const thread = this.threadById(threadId)
+    if (!thread || !this.visible(thread)) return undefined
+    if (this.storeUnavailable || this.stopping) { this.loadWindow(threadId); return undefined }
+    this.writeEvents()
+    const generation = this.windowGenerations.get(threadId) ?? 0
+    const turns = this.watched.get(threadId) ?? FIRST_WINDOW_TURNS
+    const offMain = this.writes.readWindow?.(threadId, turns)
+    if (!offMain) { this.loadWindow(threadId); return undefined }
+    this.clearWindowRead(threadId, thread)
+    const markedLoading = publishOnArrival && thread.messages.length === 0 && (thread.summary?.messageCount ?? 0) > 0 && thread.historyStatus === undefined
+    if (markedLoading) {
+      this.windowLoadingMarked.add(threadId)
+      this.touched(thread).historyStatus = 'loading'
+    }
+    const read: { readonly turns: number; readonly markedLoading: boolean; readonly generation: number; readonly done: Promise<void> } = {
+      turns,
+      markedLoading,
+      generation,
+      done: offMain.then(result => this.windowArrived(threadId, read, result, publishOnArrival))
+        .catch(() => {
+          if (this.windowReads.get(threadId) === read) this.windowReads.delete(threadId)
+          if (read.markedLoading && !this.windowReads.has(threadId)) this.clearWindowLoading(threadId)
+          console.warn('thread-window-read-failed')
+        }),
+    }
+    this.windowReads.set(threadId, read)
+    return read
+  }
+  private async windowArrived(
+    threadId: string,
+    read: { readonly turns: number; readonly markedLoading: boolean; readonly generation: number; readonly done: Promise<void> },
+    result: WindowReadBack,
+    publishOnArrival: boolean,
+  ): Promise<void> {
+    if (this.windowReads.get(threadId) !== read) return
+    this.windowReads.delete(threadId)
+    if ('lost' in result) await this.writes.confirmed(threadId)
+    const superseded = this.windowReads.has(threadId)
+    if (this.stopping || !this.watched.has(threadId) || superseded) {
+      if (read.markedLoading && !superseded) this.clearWindowLoading(threadId)
+      return
+    }
+    const thread = this.threadById(threadId)
+    if (!thread || !this.visible(thread)) {
+      if (read.markedLoading) this.clearWindowLoading(threadId, thread)
+      return
+    }
+    if (read.markedLoading) this.clearWindowLoading(threadId, thread)
+    if ('lost' in result) {
+      this.loadWindow(threadId)
+      if (publishOnArrival) this.publishSoon(true)
+      return
+    }
+    if ('unreadable' in result) {
+      this.saveError = HISTORY_SAVE_ERROR
+      if (publishOnArrival) this.publishSoon(true)
+      return
+    }
+    this.writeEvents()
+    const stale = (this.windowGenerations.get(threadId) ?? 0) !== read.generation
+      || this.eventChanged.has(threadId)
+      || this.heldEvents(threadId, true).length > 0
+    if (stale) this.loadWindow(threadId)
+    else this.applyLoadedWindow(thread, result.data.window, result.data)
+    if (publishOnArrival) this.publishSoon(true)
+  }
+  private async loadWindowAsync(threadId: string): Promise<void> {
+    const read = this.loadWindowOffMain(threadId, false)
+    if (read) await read.done
   }
   /**
    * Every message the user sent before `beforeMessageId`, read from the store for the message scrubber (ADR-0109): the
    * prompts above the window a pane holds. Wake-ups are Sotto's, so they are left out, as the window leaves them unmarked.
    * Read only when a pane asks, and never published. Null when the store cannot answer.
+   *
+   * The query runs on the store worker, behind every write posted before it, so a store that answers slowly holds the
+   * worker rather than main: on November 17, 2026 this read held the owner's main 1.8 s while a pane opened. With no
+   * worker, or with writes held unsent, it reads here, as before.
    */
   async threadPrompts(threadId: string, beforeMessageId: string): Promise<AgentThreadPrompts | null> {
     const thread = this.threadById(threadId)
     if (!thread || !this.visible(thread) || this.storeUnavailable) return null
     await this.settled(threadId)
     if (this.storeUnavailable) return null
+    // This run's own wake-up records are bounded (WAKE_UP_IDS_KEPT); those the store holds grow with the thread, so the
+    // worker reads them on its own connection rather than main copying them to it.
+    const ownWakeUps = new Set([...this.wakeUpRecords.get(threadId) ?? [], ...this.hiddenWakeUpRecords.get(threadId) ?? []])
+    const offMain = this.writes.readPrompts?.(threadId, beforeMessageId, ownWakeUps)
+    if (offMain) {
+      const read = await offMain
+      if ('prompts' in read) return read.prompts
+      if ('unreadable' in read) return null
+      // The worker went before answering: what it had not answered is finished on main, and the read follows it there.
+      await this.settled(threadId)
+      if (this.storeUnavailable) return null
+    }
     try {
-      const skip = new Set([...this.wakeUpRecords.get(threadId) ?? [], ...this.hiddenWakeUpRecords.get(threadId) ?? [],
-        ...this.threadStore.wakeUps(threadId), ...this.threadStore.hiddenWakeUps(threadId)])
+      const skip = new Set([...ownWakeUps, ...this.threadStore.wakeUps(threadId), ...this.threadStore.hiddenWakeUps(threadId)])
       return this.threadStore.promptsBefore(threadId, beforeMessageId, skip)
     } catch { return null }
+  }
+  /**
+   * The threads whose messages hold `query`, for Search threads: the user's messages and the agents' replies, wake-ups
+   * left out, each found thread with a quote of its newest match. Only threads this host lists are named; a thread the
+   * store still holds words of after it was deleted is not. What a publish was still holding is posted first, so the
+   * read finds the messages it just added. A file read (`useThreadWordsAccelerator`) may answer once that has committed,
+   * including the appends a write window was holding, and only while the store can be read. Otherwise the read is on
+   * the store worker, as `threadPrompts` is, and on main only with no worker. Null when the store cannot answer, and
+   * while a worker's writes are held. With Keep local history off the file is not the record, and it is not asked.
+   * Read only when a search asks, and never published.
+   */
+  async threadWords(query: string): Promise<AgentThreadWords | null> {
+    if (this.storeUnavailable || this.writes.writesHeld) return null
+    // What waits to be written is posted first, so the read, behind it, finds the messages a publish just added.
+    // A file read also takes the appends the write window was holding, which are not in the file until then.
+    // Keep local history off, the file is not the record: the messages are in memory, and a file read would miss them.
+    const search = this.historyEnabled() && !this.threadStore.ephemeral ? this.threadWordsAccelerator : undefined
+    await this.settled(undefined, search !== undefined)
+    if (this.storeUnavailable || this.writes.writesHeld) return null
+    let read: AgentThreadWords | null = null
+    if (search) {
+      const accelerated = await search(query).catch(() => undefined)
+      if (accelerated !== undefined) read = accelerated
+    }
+    if (read === null) {
+      const offMain = this.writes.readWords?.(query)
+      if (offMain) {
+        const answer = await offMain
+        if ('words' in answer) read = answer.words
+        else if ('unreadable' in answer) return null
+      }
+    }
+    if (read === null) {
+      if (this.storeUnavailable) return null
+      try { read = this.threadStore.threadWords(query) } catch { return null }
+    }
+    return { found: read.found.filter(match => { const thread = this.threadById(match.threadId); return thread !== undefined && this.visible(thread) }) }
   }
   /** A thread no pane is looking at goes back to its summary alone. */
   private unloadWindow(threadId: string): void {
     const thread = this.threadById(threadId)
     if (!thread) return
-    this.touched(thread).summary = this.threadSummary(thread, thread.earlierAvailable ? undefined : thread.messages)
+    const loading = this.windowReads.has(threadId)
+    this.clearWindowRead(threadId, thread)
+    // If a worker window read was still in flight with empty messages, keep the existing summary rather than overwriting it with 0.
+    if (!loading || thread.messages.length > 0) {
+      this.touched(thread).summary = this.threadSummary(thread, thread.earlierAvailable ? undefined : thread.messages)
+    }
     thread.messages = []
     delete thread.earlierAvailable
   }
@@ -3636,7 +4520,7 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
       try { through = this.threadStore.turnsFrom(threadId, throughMessageId) } catch { this.saveError = HISTORY_SAVE_ERROR }
     }
     this.watched.set(threadId, throughMessageId === undefined ? turns + LATER_WINDOW_TURNS : Math.max(turns, through ?? turns))
-    this.loadWindow(threadId)
+    await this.loadWindowAsync(threadId)
     this.publish()
     return this.workspaceSnapshot()
   }
@@ -3667,20 +4551,60 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     if (!watched) records = activities.filter(record => record.turnId === live)
     else {
       let loaded = this.loadedIds.get(thread.messages)
-      if (!loaded) { loaded = new Set(thread.messages.map(message => message.id)); this.loadedIds.set(thread.messages, loaded) }
+      if (!loaded) {
+        loaded = new Set(thread.messages.flatMap(message => message.role !== 'user' && message.turnMessageId !== undefined ? [message.id, message.turnMessageId] : [message.id]))
+        this.loadedIds.set(thread.messages, loaded)
+      }
       const anchors = new Map<string, Set<string>>()
       for (const record of activities) {
         let ids = anchors.get(record.turnId)
         if (!ids) { ids = new Set(); anchors.set(record.turnId, ids) }
         if (record.afterMessageId !== undefined) ids.add(record.afterMessageId)
       }
+      const loadedTurns = new Set<string>()
       const above = new Set<string>()
       for (const [turnId, ids] of anchors) {
         ids.add(turnId)
-        if (turnId === live || [...ids].some(id => loaded.has(id))) continue
+        if (turnId === live || [...ids].some(id => loaded.has(id))) { loadedTurns.add(turnId); continue }
         const stored = this.storesAny(threadId, ids)
         if (stored === undefined) return activities
         if (stored) above.add(turnId)
+      }
+      if (above.size && activities.some(record => record.parentId !== undefined
+        || record.kind === 'subagent' && record.agents?.some(agent => agent.assignmentId !== undefined && agent.assignmentId !== record.id))) {
+        const byId = new Map(activities.map(record => [record.id, record]))
+        const datedTurns = new Set<string>()
+        for (const record of activities) {
+          if (record.startedAt !== undefined || record.completedAt !== undefined) datedTurns.add(record.turnId)
+        }
+        // Propagate above-window status along direct parent/assignment edges in O(N), stopping at loaded turns.
+        const dependents = new Map<string, Set<string>>()
+        for (const record of activities) {
+          if (above.has(record.turnId) || loadedTurns.has(record.turnId)) continue
+          let owner = record.parentId ? byId.get(record.parentId) : undefined
+          if (!owner && record.kind === 'subagent' && !datedTurns.has(record.turnId) && record.agents?.length) {
+            for (const agent of record.agents) {
+              if (agent.assignmentId && agent.assignmentId !== record.id) {
+                owner = byId.get(agent.assignmentId)
+                if (owner) break
+              }
+            }
+          }
+          if (!owner || loadedTurns.has(owner.turnId) || owner.turnId === record.turnId) continue
+          let children = dependents.get(owner.turnId)
+          if (!children) { children = new Set(); dependents.set(owner.turnId, children) }
+          children.add(record.turnId)
+        }
+        const queue = [...above]
+        for (let index = 0; index < queue.length; index++) {
+          const children = dependents.get(queue[index]!)
+          if (!children) continue
+          for (const childTurn of children) {
+            if (above.has(childTurn)) continue
+            above.add(childTurn)
+            queue.push(childTurn)
+          }
+        }
       }
       records = above.size ? activities.filter(record => !above.has(record.turnId)) : activities
     }
@@ -3783,6 +4707,15 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     }
     return result
   }
+  /**
+   * One thread's whole record of its work, its tool calls among it, whatever the thread holds now: what the Council names
+   * of the origin thread's tool calls (ADR-0177). Read without holding the records; empty for a hidden thread.
+   */
+  threadActivities(threadId: string): readonly AgentActivity[] {
+    if (!this.threadVisible(threadId)) return []
+    if (this.storeUnavailable) return this.threadById(threadId)?.activities ?? []
+    try { return this.threadStore.readActivities(threadId, { keep: false }) } catch { return this.threadById(threadId)?.activities ?? [] }
+  }
   /** One thread's whole history, whatever window is loaded: the store is the record, not the pane. */
   threadMessages(threadId: string): readonly AgentMessage[] {
     if (!this.threadVisible(threadId)) return []
@@ -3790,7 +4723,7 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     const thread = this.threadById(threadId)
     if (this.storeUnavailable) return thread?.messages ?? []
     if (thread && thread.messages.length > 0 && !thread.earlierAvailable) return thread.messages
-    return this.readWindow(threadId)?.messages ?? thread?.messages ?? []
+    return this.withWakeUps(threadId, this.readWindow(threadId)?.messages ?? thread?.messages ?? [])
   }
   /**
    * Records that a request was answered, and by which client, in the thread's own log (ADR-0016). The
@@ -3847,6 +4780,8 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
   /** Finish command lanes before detaching provider delivery and closing SQLite. */
   async close(): Promise<void> {
     this.stopping = true
+    for (const threadId of [...this.windowReads.keys()]) this.clearWindowRead(threadId)
+    for (const threadId of [...this.windowLoadingMarked]) this.clearWindowLoading(threadId)
     // A check's install stops with its whole process tree (#1312), and every working copy's setup, a check's included, ends
     // before the last save below, so nothing of either is still writing once the store closes.
     this.checkInstallsStop.abort()
@@ -4006,7 +4941,7 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     if (creation && (creation.phase === 'unstarted' || creation.phase === 'retryable')) {
       const project = this.state.snapshot.projects.find(project => project.id === thread.projectId)
       if (!project || !thread.providerId) throw new Error('This thread has no available working folder.')
-      return this.withProfileRefusal(threadId, () => this.inner.listThreadSkills!(threadId, forceReload, { providerId: thread.providerId!, workingDirectory }))
+      return this.withProfileRefusal(threadId, () => this.inner.listThreadSkills!(threadId, forceReload, { providerId: thread.providerId!, workingDirectory, projectPath: project.path }))
     }
     return this.withProfileRefusal(threadId, () => this.inner.listThreadSkills!(threadId, forceReload))
   }
@@ -4014,6 +4949,29 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
   preservesDormantThread(threadId: string): boolean { return !this.threadVisible(threadId) }
   dormantThreadIds(): readonly string[] {
     return [...new Set([...(this.watcherEnabled ? [] : this.retainedWatcherIds), ...this.state.snapshot.threads.filter(thread => !this.visible(thread)).map(thread => thread.id)])]
+  }
+  /** The owlets this run keeps out of view because Owlets are off on it (ADR-0213). */
+  dormantOwletIds(): readonly string[] { return this.owletsEnabled ? [] : [...this.owlets().keys()] }
+  /**
+   * Every owlet's thread and its project (ADR-0213), read from the store once it is loaded and kept as owlets are made, so an
+   * update never reads every thread to find them. A deleted owlet may stay listed; nothing reads it as more than a name.
+   */
+  private owletThreads: Map<string, string> | undefined
+  private owletProjects: Set<string> | undefined
+  private owlets(): ReadonlyMap<string, string> {
+    if (this.owletThreads) return this.owletThreads
+    const found = new Map(this.state.snapshot.threads.filter(thread => thread.owlet !== undefined).map(thread => [thread.id, thread.projectId] as const))
+    if (this.ready) this.owletThreads = found
+    return found
+  }
+  private owletIdSet: Set<string> | undefined
+  owletThreadIds(): ReadonlySet<string> {
+    const owlets = this.owlets()
+    return owlets === this.owletThreads ? this.owletIdSet ??= new Set(owlets.keys()) : new Set(owlets.keys())
+  }
+  owletProjectIds(): ReadonlySet<string> {
+    const owlets = this.owlets()
+    return owlets === this.owletThreads ? this.owletProjects ??= new Set(owlets.values()) : new Set(owlets.values())
   }
   dormantThreadProviders(): ReadonlyMap<string, ProviderId> {
     const providers = new Map<string, ProviderId>()
@@ -4033,6 +4991,17 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     if (this.failedEventThreads.size) snapshot.error = HISTORY_SAVE_ERROR
     else if (this.saveError) snapshot.error = this.saveError
     return snapshot
+  }
+  /**
+   * Read-only view of visible projects and threads without copying thread histories or activities.
+   * Returns shallow array copies so sweeps iterating across awaits are unaffected by snapshot swaps.
+   */
+  workspaceView(): Pick<AgentHostSnapshot, 'projects' | 'threads'> {
+    const visible = this.visibleSnapshot(this.state.snapshot)
+    return {
+      projects: [...visible.projects],
+      threads: visible === this.state.snapshot ? [...visible.threads] : visible.threads,
+    }
   }
   private historyNotices(snapshot: AgentHostSnapshot): void {
     for (const thread of snapshot.threads.filter(thread => this.visible(thread))) {
@@ -4194,8 +5163,10 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
       if (old.historyEpoch !== thread.historyEpoch) { this.storedActivity.delete(thread.id); this.letReadGo(thread.id) }
       else if (input !== undefined && input.length > 0 && this.storedInputs.get(thread.id) !== input) {
         // While the store worker reads the list back, the record waits to merge onto it (`activitiesArrived`); the same
-        // array published again is the same input.
-        if (reading) { if (reading.held.at(-1)?.activities !== input) reading.held.push(thread); return undefined }
+        // array published again is the same input. A thread no window looks at reads it there too, so a turn run out of
+        // view holds main for none of the read (#1645).
+        const read = reading ?? this.readOnWorker(thread.id, true)
+        if (read) { if (this.mergesAgain(read, input)) read.held.push({ thread, read: this.acceptingRead }); return undefined }
         this.heldForInput.set(thread.id, this.holdActivities(old))
       } else {
         // The array kept for this comparison is only ever the one the provider is still publishing, which it holds anyway.
@@ -4212,13 +5183,19 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     }
     const previous = this.activityInputs.get(thread.id)
     const stable = isImmutableActivities(input)
-    const reusable = stable && previous && old && previous.epoch === thread.historyEpoch
+    // A read reconciles every record it brings, as it did when reads came as copies: only a publication may take the merge
+    // it gave last time, so a list at the record limit keeps exactly what a read always kept (ADR-0016, October 30).
+    const reusable = !this.acceptingRead && stable && previous && old && previous.epoch === thread.historyEpoch
       && old.historyEpoch === thread.historyEpoch && old.activities === previous.output
     if (reusable && previous.input === input) return previous.output
     const incoming = reusable ? input!.filter(record => previous.records.get(record.id) !== record) : input ?? []
-    const combined = old?.historyEpoch !== thread.historyEpoch ? input ?? [] : mergeAgentActivities(old?.activities, incoming)
+    const combined = old?.historyEpoch !== thread.historyEpoch ? input ?? [] : mergeAgentActivities(old?.activities, withoutCutActivities(old?.activities, input, incoming))
     // A wordless Codex reasoning summary an earlier Sotto saved goes once the thread's activity is read again.
-    const merged = combined.some(wordlessReasoningSummary) ? combined.filter(record => !wordlessReasoningSummary(record)) : combined
+    const reconciled = combined.some(wordlessReasoningSummary) ? combined.filter(record => !wordlessReasoningSummary(record)) : combined
+    // A read's whole reconciliation makes each record again, as does merging onto a list just read back from the store; one
+    // that comes out as the record held is the record held, so what the workspace keeps is what it always kept, and nothing
+    // downstream, the store worker's wire included, sees an unchanged record as new.
+    const merged = (this.acceptingRead || this.mergingReadBack) && old?.activities?.length ? keepingHeld(reconciled, old.activities) : reconciled
     // Legacy input cannot be reused on the next update. Keep its full reconciliation path
     // without adding an ownership copy that every subsequent publication must replace.
     const output = stable ? immutableActivities(merged) : merged
@@ -4293,9 +5270,37 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     if (held && held.incoming === incoming && held.output === previous && isImmutableModels(incoming)) return previous
     const models = new Map(previous.map(model => [model.id, model.ready ? { ...model, ready: false } : model]))
     for (const model of incoming) models.set(model.id, model)
+    const retired = this.dropRetiredModels(models, incoming)
     const output = isImmutableModels(incoming) ? immutableModels([...models.values()]) : [...models.values()]
     this.modelInputs = { incoming, output }
+    // A thread opened before its provider sent this catalog moves now, once the accept that brought it is done.
+    if (retired && this.watched.size) queueMicrotask(() => { if (!this.stopping) this.moveOffRetiredModels([...this.watched.keys()]) })
     return output
+  }
+  /**
+   * Retired models leave the catalog (ADR-0171). A Claude Code or Codex model kept from an earlier catalog is retired once
+   * that provider sends a catalog with ready models that does not name it. It stays, not ready and shown nowhere, only while
+   * an open thread is still on it, so the thread can say what it moved from when it is next opened (`moveOffRetiredModels`).
+   * A settled or archived thread keeps nothing: restored and opened, it moves by its model's ID.
+   * Another provider's kept models, and a provider not connected now, are left as they are. Answers whether any retired
+   * model is still kept for a thread.
+   */
+  private dropRetiredModels(models: Map<string, AgentModel>, incoming: readonly AgentModel[]): boolean {
+    let fresh: Set<ProviderId> | undefined
+    for (const model of incoming) if (model.ready && model.providerId && LINEUP_PROVIDERS.has(model.providerId)) (fresh ??= new Set()).add(model.providerId)
+    if (!fresh) return false
+    let named: Set<string> | undefined
+    let used: Set<string> | undefined
+    let kept = false
+    for (const [id, model] of models) {
+      if (model.ready || !model.providerId || !fresh.has(model.providerId)) continue
+      named ??= new Set(incoming.map(item => item.id))
+      if (named.has(id)) continue
+      used ??= new Set(this.state.snapshot.threads.filter(thread => !closedHere(thread)).map(thread => thread.modelId))
+      if (used.has(id)) kept = true
+      else models.delete(id)
+    }
+    return kept
   }
   /**
    * One publication of the inner host's activity, as thread changes already applied to `incoming` (#925). The threads it
@@ -4374,9 +5379,16 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
       ...(old?.pullRequests ? { pullRequests: old.pullRequests } : {}),
       // The thread that delegated to this one is Sotto's record too (ADR-0081), and so are a continuation's links (ADR-0089) and where it began (#1028).
       ...(old?.delegatedBy ? { delegatedBy: old.delegatedBy } : {}),
+      ...(old?.councilJudge ? { councilJudge: true as const } : {}),
+      ...(old?.dynamic ? { dynamic: old.dynamic } : {}),
+      ...(old?.routed ? { routed: old.routed } : {}),
+      ...(old?.owlet ? { owlet: old.owlet } : {}),
+      // A compaction can lose a note, so one that told this session anything goes again with its next message (ADR-0191).
+      ...(old?.dynamicSession ? { dynamicSession: compactionPending(old.compaction) && thread.compaction?.status === 'completed' ? dynamicSessionAfterCompaction(old.dynamicSession) : old.dynamicSession } : {}),
       ...(old?.continuedFrom ? { continuedFrom: old.continuedFrom } : {}),
       ...(old?.continuedIn ? { continuedIn: old.continuedIn } : {}),
       ...(old?.startedFrom ? { startedFrom: old.startedFrom } : {}),
+      ...(old?.modelMoved ? { modelMoved: old.modelMoved } : {}),
       ...(old?.babysitting ? { babysitting: old.babysitting } : {}),
       ...(old?.babysitEnded ? { babysitEnded: old.babysitEnded } : {}),
       ...(old?.wakeUpMessageIds ? { wakeUpMessageIds: old.wakeUpMessageIds } : {}),
@@ -4387,6 +5399,11 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
       workspaceSettledAt: old?.workspaceSettledAt ?? null, nativeSessionStarted: true }
     // A stored thread keeps no list, not the provider's: an empty one saved over the store would remove every record.
     if (!activities) delete merged.activities
+    // The runs it detached are background work too (#2476); a thread with none keeps its provider's list as it is.
+    const runs = this.detachedRuns?.runsFor(thread.id)
+    if (runs) { const work = withDetachedRuns(thread.backgroundWork, runs); if (work) merged.backgroundWork = work }
+    if (thread.historyStatus !== undefined) this.windowLoadingMarked.delete(thread.id)
+    else if (this.windowReads.get(thread.id)?.markedLoading) merged.historyStatus = 'loading'
     // A provider that is still loading a thread's history has published no history yet, so the
     // store keeps what it already holds and the pane keeps the window it was given.
     if (this.eventSourced) {
@@ -4394,15 +5411,16 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
       // is the window this host loaded, which only an event or an observation changes.
       merged.messages = old?.messages ?? []
       if (old?.earlierAvailable) merged.earlierAvailable = true
-      merged.summary = old?.summary ?? this.threadSummary(merged)
+      // Its history's facts are the summary's; the records just merged say whether a turn still runs.
+      merged.summary = old?.summary ? withRunningTurn(old.summary, merged) : this.threadSummary(merged)
       if (!old) this.eventChanged.add(thread.id)
     } else if ((thread.historyStatus === 'loading' || thread.historyStatus === 'error') && !thread.messages.length) {
       merged.messages = old?.messages ?? []
-      merged.summary = old?.summary ?? this.threadSummary(merged)
+      merged.summary = old?.summary ? withRunningTurn(old.summary, merged) : this.threadSummary(merged)
     } else {
       const nativeMessages = this.legacyMessages(merged, thread.messages)
       const retained = new Map(old?.messages.filter(message => message.watcherOwnChange || message.watcherObservedChanges).map(message => [message.id, message]) ?? [])
-      const messages = merged.kind === 'watcher' ? annotateWatcherOwnChanges({ ...merged, messages: nativeMessages.map(message =>
+      const messages = merged.kind === 'watcher' || merged.dynamic === true ? annotateWatcherOwnChanges({ ...merged, messages: nativeMessages.map(message =>
         withKeptMessageMetadata(message, retained.get(message.id) ?? this.message(merged.id, message.id))) }) : nativeMessages
       merged.messages = this.record(merged, messages, old?.historyEpoch)
       merged.summary = this.threadSummary(merged, this.storeUnavailable ? merged.messages : messages)
@@ -4415,6 +5433,14 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
    * a read the state may say what the inner host's publications have not, so the next publication is taken in whole too.
    */
   private accept(snapshot: AgentHostSnapshot, fromPublication = false): void {
+    this.acceptingRead = !fromPublication
+    try { this.acceptNow(snapshot, fromPublication) } finally { this.acceptingRead = false }
+  }
+  /** A read's accept rather than a publication's: its activity is reconciled whole (`mergeActivities`). */
+  private acceptingRead = false
+  /** Whether records published while a stored thread's list was on its way are being merged onto it (`activitiesArrived`). */
+  private mergingReadBack = false
+  private acceptNow(snapshot: AgentHostSnapshot, fromPublication: boolean): void {
     const previousAcceptAt = this.acceptedAt
     this.acceptedAt = Date.now()
     this.remerge.clear()
@@ -4450,11 +5476,12 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     for (const id of this.activityInputs.keys()) if (!connectedInputs.has(id)) this.activityInputs.delete(id)
     for (const id of this.storedInputs.keys()) if (!connectedInputs.has(id)) this.storedInputs.delete(id)
     this.state.snapshot = stampHostSnapshot({ ...snapshot, models: this.acceptedModels(previous.models, snapshot.models), projects: [...projects.values()], threads: [...threads.values()] }, this.hostId!)
-    for (const thread of this.state.snapshot.threads.filter(thread => this.visible(thread))) if (!isThreadProviderConnected(snapshot, thread)) dropLiveThreadState(thread)
+    for (const thread of this.state.snapshot.threads.filter(thread => this.visible(thread))) if (!isThreadProviderConnected(snapshot, thread)) this.dropLive(thread)
     // An agent that switched branches mid-turn moved HEAD without a send, so finished work asks for a re-read.
     for (const thread of this.state.snapshot.threads.filter(thread => this.visible(thread))) {
       const old = previousThreads.get(thread.id)
       if (old) this.refreshIfHeadMoved(thread, old)
+      if (old?.status === 'running' && thread.status !== 'running') this.turnEnded(thread.id)
     }
     this.heldForInput.clear()
     this.dirty = true
@@ -4505,7 +5532,7 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
       handled++
       const stamped = stampHostThread(next, this.hostId!)
       const visible = this.visible(stamped)
-      if (visible && !isThreadProviderConnected(host, stamped)) dropLiveThreadState(stamped)
+      if (visible && !isThreadProviderConnected(host, stamped)) this.dropLive(stamped)
       if (at === undefined) threads.push(stamped)
       else threads[at] = stamped
       this.markChanged(id)
@@ -4514,6 +5541,7 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
         if (visible) recordsAfter += stamped.activities?.length ?? 0
       }
       if (visible && old) this.refreshIfHeadMoved(stamped, old)
+      if (old?.status === 'running' && stamped.status !== 'running') this.turnEnded(id)
       if (stamped.kind === 'watcher' && this.watcherMoved(stamped, old)) watcher = true
     }
     this.heldForInput.clear()
@@ -4633,17 +5661,6 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     void pending.finally(() => { if (lanes.get(key) === pending) lanes.delete(key) }).catch(() => undefined)
     return pending
   }
-  /**
-   * The catalog's serialized form, remade only when the certified catalog array itself changes, so a
-   * flush that changed nothing about it never serializes it again (#991).
-   */
-  private catalogText(): string {
-    const models = this.state.snapshot.models
-    if (this.catalogTextCache?.models === models) return this.catalogTextCache.text
-    const text = JSON.stringify(catalogModelsForSave(models))
-    this.catalogTextCache = { models, text }
-    return text
-  }
   /** Drain accepted history writes without closing stores still used by shutdown cleanup. */
   flush(): Promise<void> {
     // The write window is where held appends commit; a caller who asks for a flush gets them too.
@@ -4678,33 +5695,29 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
             // The coordinator holds the lists it was last handed, so a release is published for it to let them go too.
             if (this.releaseIdleActivities()) this.publishSoon()
           } catch (error) { this.dirty = true; throw error }
-          const built: Workspace = { ...this.state,
-            snapshot: { ...this.state.snapshot,
-              ...(this.streamingPublishCostEnabled ? { models: CATALOG_PLACEHOLDER as unknown as AgentModel[] } : {}),
-              threads: this.state.snapshot.threads.map(thread => this.preservedDormantThreads.get(thread.id) ?? this.withBabysitting(organizationOnly(thread, this.activityJsonFallbackAllowed && (this.storeUnavailable || this.activityStoreUnavailable), !rosterSafe))) } }
-          const scrub = (saved: Workspace): void => {
-            if (!this.historyEnabled()) for (const thread of saved.snapshot.threads.filter(thread => this.visible(thread))) {
-              thread.requests = []
-              delete thread.activities
-              // The agent a thread was continued from is named by its title, which may be its task's words (#1028).
-              if (thread.startedFrom?.agentTitle !== undefined) { const { agentTitle, ...start } = thread.startedFrom; void agentTitle; thread.startedFrom = start }
-              if (thread.nativeSessionStarted) {
-                thread.historyStatus = 'loading'
-                delete thread.historyError
-              }
+          const keepActivities = this.activityJsonFallbackAllowed && (this.storeUnavailable || this.activityStoreUnavailable)
+          const savedThread = (thread: AgentThread): AgentThread => this.preservedDormantThreads.get(thread.id) ?? this.withBabysitting(organizationOnly(thread, keepActivities, !rosterSafe, this.windowLoadingMarked.has(thread.id)))
+          const scrubThread = (thread: AgentThread): void => {
+            if (this.historyEnabled() || !this.visible(thread)) return
+            thread.requests = []
+            delete thread.activities
+            // The agent a thread was continued from is named by its title, which may be its task's words (#1028).
+            if (thread.startedFrom?.agentTitle !== undefined) { const { agentTitle, ...start } = thread.startedFrom; void agentTitle; thread.startedFrom = start }
+            if (thread.nativeSessionStarted) {
+              thread.historyStatus = 'loading'
+              delete thread.historyError
             }
           }
           try {
             if (this.streamingPublishCostEnabled) {
-              scrub(built)
-              const text = JSON.stringify(built).replace(`"models":"${CATALOG_PLACEHOLDER}"`, `"models":${this.catalogText()}`)
+              const text = this.text.serialize({ state: this.state, preservedDormantThreads: this.preservedDormantThreads, history: this.historyEnabled(), savedThread, scrubThread, keepActivities })
               if (text !== this.savedOrganizationText) {
                 await this.store.writeSerialized(text)
                 this.savedOrganizationText = text
               }
             } else {
-              const saved = structuredClone(built)
-              scrub(saved)
+              const saved = structuredClone({ ...this.state, snapshot: { ...this.state.snapshot, threads: this.state.snapshot.threads.map(savedThread) } })
+              for (const thread of saved.snapshot.threads) scrubThread(thread)
               if (!isDeepStrictEqual(this.savedOrganization, saved)) {
                 await this.store.write(saved)
                 this.savedOrganization = saved
@@ -4827,6 +5840,7 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
         dropped = this.storedActivity.size > 0
         this.storedActivity.clear()
         for (const threadId of [...this.activityReads.keys()]) this.letReadGo(threadId)
+        for (const threadId of [...this.windowReads.keys()]) this.clearWindowRead(threadId)
         this.storedInputs.clear()
         // A visual has no copy but the store's (ADR-0056), so the windows stop showing the ones it no longer holds.
         for (const thread of this.state.snapshot.threads.filter(thread => this.visible(thread))) {
@@ -4849,7 +5863,10 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     }
   }
   async connect(provider?: ProviderId): Promise<AgentHostSnapshot> {
-    await this.initialize(); this.accept(await this.inner.connect(provider)); await this.flush(); return this.workspaceSnapshot()
+    await this.initialize()
+    // Before the providers connect, so work an adapter does once for every saved thread knows which are settled (#992).
+    this.inner.useSettledThreads?.(this.settledThreadIds())
+    this.accept(await this.inner.connect(provider)); await this.flush(); return this.workspaceSnapshot()
   }
   async snapshot(provider?: ProviderId): Promise<AgentHostSnapshot> {
     await this.initialize(); this.accept(await this.inner.snapshot(provider)); await this.flush(); return this.workspaceSnapshot()
@@ -4868,7 +5885,7 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     // Taken after the read, so whatever changed or marked the workspace while it was awaited is the baseline and is
     // kept. `accept` replaces the snapshot but edits the project aliases and creations in place, so those are copied.
     const before = { snapshot: this.state.snapshot, organization: structuredClone([this.state.projectAliases, this.state.creations]), dirty: this.dirty,
-      marks: { remerge: [...this.remerge], remergeAll: this.remergeAll, unpublishedAll: this.unpublishedAll, unsavedAll: this.unsavedAll, releasableAll: this.releasableAll } }
+      marks: { remerge: [...this.remerge], remergeAll: this.remergeAll, unpublishedAll: this.unpublishedAll, unsavedAll: this.unsavedAll, releasableAll: this.releasableAll, unwrittenAll: this.text.allInvalidated } }
     this.accept(read)
     // A read before a send that changed nothing writes and publishes nothing (#765): every send makes one.
     if (purpose?.beforeSend && sameSnapshot(before.snapshot, this.state.snapshot) && sameSnapshot(before.organization, [this.state.projectAliases, this.state.creations])) {
@@ -4878,7 +5895,8 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
       // The state is what it was, so what the next accept, publication, save and release must look at is what it was too (#925).
       const { marks } = before
       for (const id of marks.remerge) this.remerge.add(id)
-      this.remergeAll = marks.remergeAll; this.unpublishedAll = marks.unpublishedAll; this.unsavedAll = marks.unsavedAll; this.releasableAll = marks.releasableAll
+      this.remergeAll = marks.remergeAll; this.unpublishedAll = marks.unpublishedAll; this.unsavedAll = marks.unsavedAll; this.releasableAll = marks.releasableAll; this.text.restoreAllInvalidated(marks.unwrittenAll)
+      this.text.retain(before.snapshot.threads, this.state.snapshot.threads)
       if (this.dirty) this.writeSoon()
       return this.workspaceSnapshot()
     }
@@ -4915,7 +5933,8 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
         if (branch !== options.expectedMergedBranch || tip !== options.expectedMergedTip) {
           throw new Error('This branch changed after its merged pull request was checked. Its thread stays unsettled.')
         }
-        return await this.setWorkspaceSettled(kind, id, settled)
+        // The guard is asked again in the write's own lane, as Auto-settle merged threads asks whether Watcher took the thread.
+        return await this.setWorkspaceSettled(kind, id, settled, undefined, watcherGuard)
       } finally { release() }
     })
     await this.initialize()
@@ -4937,6 +5956,7 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
         const below = new Set(delegatedThreadsBelow(this.state.snapshot.threads, id))
         for (const thread of this.state.snapshot.threads) {
           if (!below.has(thread.id) || thread.projectId !== projectId) continue
+          if (settled && this.swarmCanSettle?.(thread.id) === false) continue
           const own = thread.workspaceSettledAt ?? null
           if (settled ? own !== null : own !== previous) continue
           delegated.set(thread.id, own); this.touched(thread).workspaceSettledAt = entity.workspaceSettledAt
@@ -4989,10 +6009,69 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     if (this.thread(threadId).workspaceSettledAt != null) return this.setWorkspaceSettled('thread', threadId, false, undefined, projectRestored ? undefined : guard)
     return this.workspaceSnapshot()
   }
+  async closeCouncilJudge(threadId: string): Promise<void> {
+    if (!this.thread(threadId).councilJudge) throw new Error('Only a Climb judge can release its evidence workspace.')
+    await this.inner.closeCouncilJudge?.(threadId)
+  }
   /**
-   * The thread's new name, kept in Sotto's own workspace: the provider is never told, and its own
-   * title stops overwriting this one. A blank name is the caller's to refuse before it gets here.
+   * Dynamic on or off for a thread (ADR-0191), Sotto's own record, which the provider never sees. Checked here against the
+   * thread as it stands now, since what the coordinator was last told can be a moment behind a turn that just began.
    */
+  /**
+   * Model routing on or off for a thread (ADR-0207), Sotto's own record, which the provider never sees. Its next send reads
+   * it, so it changes while a turn runs too: a model pressed mid-turn turns routing off before the press is kept.
+   */
+  async setThreadRouted(threadId: string, routed: boolean): Promise<AgentHostSnapshot> {
+    await this.initialize()
+    const thread = this.thread(threadId)
+    if ((thread.routed === true) !== routed) {
+      const refused = routed ? whyNotRouted(thread) : undefined
+      if (refused) throw new Error(refused)
+      if (routed) this.touched(thread).routed = true
+      else delete this.touched(thread).routed
+      this.dirty = true; await this.flush(); this.publish()
+    }
+    return this.workspaceSnapshot()
+  }
+  async setThreadDynamic(threadId: string, dynamic: boolean): Promise<AgentHostSnapshot> {
+    await this.initialize()
+    const thread = this.thread(threadId)
+    if ((thread.dynamic === true) !== dynamic) {
+      const refused = dynamic ? whyNotDynamic(thread) ?? (thread.routed === true ? 'This thread uses model routing. Turn model routing off to make it Dynamic. Nothing changed.' : undefined) : undefined
+      if (refused) throw new Error(refused)
+      if (thread.status === 'running' || thread.requests.length) throw new Error('Wait for this thread to finish and answer its pending requests before changing Dynamic. Nothing changed.')
+      if (dynamic) this.touched(thread).dynamic = true
+      else delete this.touched(thread).dynamic
+      this.dirty = true; await this.flush(); this.publish()
+      await this.inner.threadInstructionsChanged?.(threadId, thread.providerId)
+    }
+    return this.workspaceSnapshot()
+  }
+  /** An owlet's new name and role (ADR-0213). Its thread takes the name as a hand-given title; the provider is not told. */
+  async setThreadOwlet(threadId: string, owlet: AgentOwlet): Promise<AgentHostSnapshot> {
+    await this.initialize()
+    const thread = this.thread(threadId)
+    if (!thread.owlet) throw new Error('This thread is not an owlet. Nothing changed.')
+    if (thread.owlet.name !== owlet.name || thread.owlet.role !== owlet.role || thread.title !== owlet.name) {
+      const previous = { owlet: thread.owlet, title: thread.title, titleSource: thread.titleSource, titledFromFirstMessage: thread.titledFromFirstMessage }
+      const touched = this.touched(thread)
+      touched.owlet = { name: owlet.name, role: owlet.role }
+      touched.title = owlet.name; touched.titleSource = 'user'; delete touched.titledFromFirstMessage
+      this.dirty = true
+      // A save that fails leaves the owlet as it was, so the next save cannot keep a change the user was told failed.
+      try { await this.flush() }
+      catch (error) {
+        const restored = this.touched(this.thread(threadId))
+        Object.assign(restored, { owlet: previous.owlet, title: previous.title, titleSource: previous.titleSource })
+        if (previous.titledFromFirstMessage) restored.titledFromFirstMessage = true
+        throw error
+      }
+      this.publish()
+      // Its next launch is told its new name and role.
+      await this.inner.threadInstructionsChanged?.(threadId, thread.providerId)
+    }
+    return this.workspaceSnapshot()
+  }
   async renameThread(threadId: string, title: string, source: ThreadRenameSource = 'user'): Promise<AgentHostSnapshot> {
     await this.initialize()
     const thread = this.thread(threadId)
@@ -5022,6 +6101,7 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
   private refuseDormantThread(thread: AgentThread): never {
     const held = heldProviderOfThreadRecord(thread, this.held)
     if (held) throw new Error(heldProviderRefusal(held))
+    if (thread.owlet && !this.owletsEnabled) throw new Error(OWLETS_HELD)
     throw new WatcherProfileRefusal(WATCHER_DISABLED)
   }
   /** Starts working-copy setup, or returns the setup already running for this thread.
@@ -5158,6 +6238,10 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     await this.preparations.get(threadId) // A folder question asked during setup waits for its answer.
     await this.discoverWorkingCopy(threadId)
     const thread = this.thread(threadId)
+    if (thread.councilJudge) {
+      await assertCouncilJudgeDirectory(this.directory, thread.workingDirectory!)
+      return thread.workingDirectory!
+    }
     const worktree = thread.worktree
     if (worktree?.path && (worktree.status === 'ready' || worktree.status === 'error')) {
       // A folder that was deleted is put back on its recorded branch before the turn (ADR-0014). A record
@@ -5197,6 +6281,7 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     await this.preparations.get(threadId)
     await this.discoverWorkingCopy(threadId)
     const thread = this.thread(threadId)
+    if (thread.councilJudge) return { folder: await this.threadWorkingDirectory(threadId), inspectAfter: false }
     const worktree = thread.worktree
     if (worktree?.path && worktree.status === 'ready' && !worktree.reclaimedAt && thread.workingDirectory !== undefined && !this.fullCheckDue.has(threadId)) {
       const seen = await this.worktrees.readyOnDisk(worktree)
@@ -5224,6 +6309,9 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
   /** Delegation is on (the Owl list's `thread-delegation`), so settling a thread settles the threads it delegated to. */
   private delegationEnabled = false
   enableDelegation(): void { this.delegationEnabled = true }
+  /** A swarm lead settles only its finished angles; other delegated threads keep their existing cascade. */
+  private swarmCanSettle?: (threadId: string) => boolean
+  useSwarmSettlements(canSettle: (threadId: string) => boolean): void { this.swarmCanSettle = canSettle }
   executeFromWatcher(command: AgentHostCommand, guard: () => void): Promise<AgentHostResult> {
     if (!this.watcherEnabled && !this.delegationGuards) throw new Error(WATCHER_DISABLED)
     this.watcherDispatchGuards.set(command, guard); guard(); return this.execute(command)
@@ -5240,6 +6328,7 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
   }
   private async executeCreationGuarded(command: Extract<AgentHostCommand, { type: 'create-thread' }>): Promise<AgentHostResult> {
     await this.initialize()
+    if (command.councilJudge) return this.executeOne(command)
     const selection = { ...command, workingCopy: command.workingCopy ?? this.workingCopyDefault(command.projectId) }
     const release = await this.reserveWorkingCopySelection(command.projectId, selection, { kind: 'preparation', threadId: command.threadId, title: command.title })
     try { return await this.executeOne(command) } finally { release?.() }
@@ -5257,7 +6346,7 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     try { return await work() }
     catch (error) {
       if (threadId && error instanceof WatcherProfileRefusal) {
-        try { await refuse?.(error.message) }
+        try { await refuse?.(error.message, error instanceof WatcherHistoryRefusal) }
         catch { /* Preserve the definitive refusal even if shutdown cleanup fails. */ }
       }
       throw error
@@ -5285,9 +6374,13 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
         if (model?.providerId !== thread.providerId) throw new Error('Changing Watcher’s provider needs a new watcher conversation. This conversation was kept.')
       }
     }
+    if ('threadId' in command && command.type !== 'create-thread' && this.threadById(command.threadId)?.councilJudge) {
+      if (!['send', 'interrupt'].includes(command.type)) throw new Error('A Climb judge is read-only. Start a new assessment to change its setup.')
+      if (command.type === 'send' && (command.skills?.length || command.files?.length)) throw new Error('A Climb judge reads only its frozen evidence.')
+    }
     let preparedSkills: AgentSkillReference[] | undefined
     let firstSend = false
-    if ('threadId' in command && command.type !== 'create-thread' && command.type !== 'interrupt' && await this.checkpointHooks?.isBlocked(command.threadId)) throw new Error('Wait for Git changes or resolve the interrupted checkpoint revert before changing this thread.')
+    if ('threadId' in command && command.type !== 'create-thread' && command.type !== 'interrupt' && !this.threadById(command.threadId)?.councilJudge && await this.checkpointHooks?.isBlocked(command.threadId)) throw new Error('Wait for Git changes or resolve the interrupted checkpoint revert before changing this thread.')
     if ((command.type === 'send' || command.type === 'steer') && command.skills?.length) {
       const thread = this.thread(command.threadId)
       const capabilities = this.state.snapshot.providers?.find(provider => provider.id === thread.providerId)?.capabilities ?? this.state.snapshot.capabilities
@@ -5313,21 +6406,34 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     if (command.type === 'create-thread') {
       if (this.threadById(command.threadId) !== undefined) throw new Error('This thread already exists. Select it instead of creating it again.')
       if (!this.state.snapshot.projects.some(project => project.id === command.projectId)) throw new Error('Choose an available project.')
-      validateThreadOptions(this.state.snapshot, command)
+      validateThreadOptions(this.state.snapshot, command, undefined, command.keptSpeed)
       const model = resolveModel(this.state.snapshot.models, command.modelId)!
       if (commandProfile) {
         await this.launchProfiles.assertCreationBinding(command.threadId, command.projectId, model.providerId)
       }
       this.requireCreation(model.providerId)
+      if (command.councilJudge) {
+        if (!this.councilEnabled) throw new Error('Climb is unavailable on this release. Its records were kept.')
+        if (!supportsClimbJudging(model.providerId, process.platform) || !command.workingDirectory) throw new Error('This provider has no enforced Climb judge mode on this computer.')
+        await assertCouncilJudgeDirectory(this.directory, command.workingDirectory)
+      }
+      const speed = command.speed !== undefined ? command.speed : command.fastMode ? 'fast' : null
       const thread: AgentThread = { hostId: this.hostId, id: command.threadId, projectId: command.projectId, title: command.title, modelId: command.modelId,
+        ...(speed ? { speed } : {}), ...(speed === 'fast' ? { fastMode: true } : {}),
         ...(commandProfile ? { kind: 'watcher' } : {}),
+        ...(command.councilJudge ? { councilJudge: true as const } : {}),
+        ...(command.owlet ? { owlet: { ...command.owlet } } : {}),
         titleSource: command.titleSource ?? 'default',
         ...(model.providerId ? { providerId: model.providerId } : {}),
         ...(command.reasoningEffort ?? model.defaultReasoningEffort ? { reasoningEffort: command.reasoningEffort ?? model.defaultReasoningEffort! } : {}),
         ...(command.runtimeMode ? { runtimeMode: command.runtimeMode } : {}),
         ...(command.providerMode ? { providerMode: command.providerMode } : {}),
-        worktree: await this.selectedWorkingCopy(command.projectId, { ...command, workingCopy: command.workingCopy ?? this.workingCopyDefault(command.projectId) }),
+        worktree: command.councilJudge ? { mode: 'shared', path: command.workingDirectory!, status: 'ready' } : await this.selectedWorkingCopy(command.projectId, { ...command, workingCopy: command.workingCopy ?? this.workingCopyDefault(command.projectId) }),
         status: 'idle', messages: [], requests: [], workspaceSettledAt: null, nativeSessionStarted: false }
+      if (command.dynamic && whyNotDynamic(thread) === undefined) thread.dynamic = true
+      if (thread.owlet && this.owletThreads) { this.owletThreads.set(thread.id, thread.projectId); this.owletProjects = undefined; this.owletIdSet = undefined }
+      // A thread that starts Dynamic is not routed as well: Dynamic chooses its own models (ADR-0207).
+      if (command.routed && whyNotRouted(thread) === undefined) thread.routed = true
       if (thread.worktree?.mode === 'shared') thread.workingDirectory = thread.worktree.path
       // New work reopens the folder, while the work put aside stays settled.
       // Re-read after working-copy preparation, which can accept a fresh snapshot.
@@ -5370,6 +6476,7 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
       validateThreadOptions(this.state.snapshot, command, thread.modelId)
       const model = resolveModel(this.state.snapshot.models, command.modelId ?? thread.modelId)!
       this.requireCreation(model.providerId)
+      assertOwletModel(thread, model)
       const previous = structuredClone(thread)
       this.touch(thread.id)
       if (command.modelId !== undefined) {
@@ -5384,8 +6491,13 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
       if (command.runtimeMode !== undefined) thread.runtimeMode = command.runtimeMode
       if (command.providerMode !== undefined) thread.providerMode = command.providerMode
       // The choice stays through a change of model (ADR-0143); only the toggle itself sets it.
-      if (command.fastMode === true) thread.fastMode = true
-      else if (command.fastMode === false) delete thread.fastMode
+      if (command.speed !== undefined || command.fastMode !== undefined) {
+        const speed = command.speed !== undefined ? command.speed : command.fastMode ? 'fast' : null
+        if (speed) thread.speed = speed
+        else delete thread.speed
+        if (speed === 'fast') thread.fastMode = true
+        else delete thread.fastMode
+      }
       this.dirty = true
       try { await this.flush() }
       catch (error) { Object.keys(thread).forEach(key => { delete (thread as unknown as Record<string, unknown>)[key] }); Object.assign(this.touched(thread), previous); throw error }
@@ -5411,7 +6523,7 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
           }
           preparedSkills = skills
         }
-        validateThreadOptions(this.state.snapshot, thread)
+        validateThreadOptions(this.state.snapshot, thread, undefined, /* keptSpeed */ true)
         this.requireCreation(thread.providerId)
         const priorPhase = creation.phase
         creation.phase = 'starting'; this.touched(thread).nativeSessionStarted = true; this.dirty = true
@@ -5436,10 +6548,11 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
           const createCommand: AgentHostCommand = { type: 'create-thread', commandId: creation.commandId, threadId: thread.id,
             projectId: thread.projectId, project, title: thread.title, modelId: thread.modelId,
             workingDirectory,
+            ...(thread.councilJudge ? { councilJudge: true as const } : {}),
             ...(thread.reasoningEffort ? { reasoningEffort: thread.reasoningEffort } : {}),
             ...(thread.runtimeMode ? { runtimeMode: thread.runtimeMode } : {}),
             ...(thread.providerMode ? { providerMode: thread.providerMode } : {}),
-            ...(thread.fastMode ? { fastMode: true } : {}) }
+            ...(thread.speed ? { speed: thread.speed } : {}), ...(thread.fastMode ? { fastMode: true } : {}) }
           result = await (watcherGuard && this.inner.executeFromWatcher ? this.inner.executeFromWatcher(createCommand, watcherGuard) : this.inner.execute(createCommand))
         } catch (error) { await rejected(); throw error }
         if (!result.accepted && !result.uncertain) { await rejected(); throw new Error('The provider rejected thread creation. Check its connection and settings, then retry your prompt.') }
@@ -5465,20 +6578,37 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     if (command.type === 'send' || command.type === 'steer') {
       ({ folder: dispatchFolder, inspectAfter } = await this.sendWorkingDirectory(thread.id))
       // The folder was just read, so this is the branch the prompt goes to; the pane compares against it afterwards.
-      await this.recordSentBranch(thread.id)
+      if (!thread.councilJudge) await this.recordSentBranch(thread.id)
     }
     const releaseSend = !checkoutHeld && dispatchFolder
       ? await this.checkoutMutations.acquire(dispatchFolder, 'send', this.checkoutThreadHolder(thread.id, 'send')) : undefined
+    // The start this send kept for what its turn writes, let go again if no turn came of it.
+    let turnStart: { at: number; folder: string; messageId: string; sequence: number | undefined } | undefined
+    let turnBegan = false
     try {
-      if (command.type === 'send') await this.checkpointHooks?.beforeTurn(thread.id)
+      if (command.type === 'send' && !thread.councilJudge) await this.checkpointHooks?.beforeTurn(thread.id)
+      // A turn's start, for the pictures it writes: the first send of a turn holds it until the turn ends.
+      if (command.type === 'send' && !thread.councilJudge && this.writtenMediaKept?.wanted() && dispatchFolder && !this.turnStarts.has(thread.id)) {
+        turnStart = { at: Date.now(), folder: dispatchFolder, messageId: command.messageId, sequence: this.storedActivity.has(thread.id) ? undefined : thread.activities?.at(-1)?.sequence ?? -1 }
+        this.turnStarts.set(thread.id, turnStart)
+      }
       if (command.type === 'send' && command.wakeUp) await this.recordWakeUp(thread.id, command.messageId, command.watcherAsks, command.hiddenWakeUp === true)
-      const dispatched = command.type === 'send' ? withoutWakeUp(preparedSkills ? { ...command, skills: preparedSkills } : command)
+      // A session keeps the instructions it was created with, so a change since then goes as a note with this message (ADR-0191).
+      const userNote = command.type === 'send' && !thread.councilJudge && this.dynamicThreads ? this.dynamicNote() : undefined
+      // A first message's session starts on the instructions its launch read; one with no launch seen read the note as it is now.
+      const launchedNote = this.dynamicNoteAtLaunch.has(thread.id) ? this.dynamicNoteAtLaunch.get(thread.id) : userNote?.digest
+      const owed = command.type === 'send' && !thread.councilJudge ? overseerSend(thread, this.dynamicThreads, userNote, firstSend ? { launchedNote } : undefined) : {}
+      const overseerNote = owed.note
+      const dispatched = command.type === 'send' ? withoutWakeUp({ ...preparedSkills ? { ...command, skills: preparedSkills } : command, ...overseerNote ? { overseerNote } : {} })
         : command.type === 'configure-thread' ? this.hostRead(command) : command
       if (command.type === 'send') markSendStage(command.commandId, 'prepared')
       watcherGuard?.()
       const result = await (watcherGuard && this.inner.executeFromWatcher ? this.inner.executeFromWatcher(dispatched, watcherGuard) : this.inner.execute(dispatched))
+      turnBegan = result.accepted
+      if (command.type === 'send' && !thread.councilJudge && result.accepted && firstSend) this.dynamicNoteAtLaunch.delete(thread.id)
+      if (command.type === 'send' && !thread.councilJudge && result.accepted && owed.session) this.dynamicSessionTold(thread.id, owed.session)
       // A continued thread's first message begins with its handover; its branch is named from the user's words (ADR-0089).
-      if (command.type === 'send' && firstSend && result.accepted) this.nameBranch(thread.id, continuedPromptWords(thread, command.text))
+      if (command.type === 'send' && !thread.councilJudge && firstSend && result.accepted) this.nameBranch(thread.id, continuedPromptWords(thread, command.text))
       if (command.type === 'configure-thread') {
         const [confirmed, snapshot] = confirmedSettingsSnapshot(result)
         if (!snapshot || this.deliveryStopped) return confirmed
@@ -5488,9 +6618,17 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
       }
       return result
     } finally {
+      if (turnStart && !turnBegan && this.turnStarts.get(thread.id) === turnStart) this.turnStarts.delete(thread.id)
       releaseSend?.()
       if (inspectAfter) this.inspectAfterSend(thread.id)
     }
+  }
+  /** What a thread's provider session now knows of Dynamic, from its creation or the note that just went with a send (`overseerSend`). */
+  private dynamicSessionTold(threadId: string, session: DynamicSession): void {
+    this.touched(this.thread(threadId)).dynamicSession = session
+    this.dirty = true; this.writeSoon()
+    // The provider's echo may already have been published before the send returned.
+    this.publish()
   }
   private requireCreation(provider?: ProviderId): void {
     const status = this.state.snapshot.providers?.find(item => item.id === provider)
@@ -5501,13 +6639,26 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
   resolveModelId(id: string): string { return this.inner.resolveModelId?.(id) ?? id }
   providerForThread(id: string): ProviderId | undefined { return this.threadById(id)?.providerId ?? this.inner.providerForThread?.(id) }
   /**
-   * A side call on the thread's own client (ADR-0026). A thread whose native session has not started has
-   * no client, model or folder to ask yet, so it gets nothing rather than a session started for it.
+   * A side call on the thread's own client (ADR-0026). A thread whose native session has not started gets nothing
+   * rather than a session started for it, except its next prompt (ADR-0173), which its provider writes on the model and
+   * in the folder the thread will use, with no session.
    */
   async writeShortText(threadId: string, prompt: ShortTextPrompt, signal?: AbortSignal): Promise<string | null> {
     const thread = this.threadById(threadId)
-    if (!thread || !this.visible(thread) || thread.nativeSessionStarted === false || !this.inner.writeShortText) return null
+    if (!thread || !this.visible(thread) || thread.councilJudge) return null
+    if (thread.nativeSessionStarted === false) {
+      if (prompt.purpose !== 'next-prompt' || !this.inner.writeShortTextOn) return null
+      // In its own folder, or its project's while a new worktree waits for the first send to be made.
+      let cwd: string | undefined
+      try { cwd = this.threadFolder(thread) } catch { cwd = this.state.snapshot.projects.find(project => project.id === thread.projectId)?.path }
+      return this.inner.writeShortTextOn({ modelId: thread.modelId, cwd }, prompt, signal)
+    }
+    if (!this.inner.writeShortText) return null
     return this.withProfileRefusal(threadId, () => this.inner.writeShortText!(threadId, prompt, signal))
+  }
+  /** A side call with no thread behind it (ADR-0173): Watcher's first message, on the model the user picked. */
+  async writeShortTextOn(target: ShortTextTarget, prompt: ShortTextPrompt, signal?: AbortSignal): Promise<string | null> {
+    return await this.inner.writeShortTextOn?.(target, prompt, signal) ?? null
   }
   /**
    * The threads a window says it is looking at. Only those hold their messages in memory: one leaving the
@@ -5555,13 +6706,63 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     if (left) { this.dirty = true; this.writeSoon() }
     for (const id of wanted) if (!this.watched.has(id) && this.threadById(id) !== undefined) {
       this.watched.set(id, FIRST_WINDOW_TURNS)
-      this.loadWindow(id)
+      this.loadWindowOffMain(id, true)
       // A thread just come into view reads its folder at once, locally, so its toolbar has a branch to show
       // before the timer's next remote round; the timer keeps it fresh from there.
       if (this.gitStatus && !this.threadById(id)?.worktree?.git) void this.onLane(id, () => this.readGitStatus(id, false)).catch(() => undefined)
       changed = true
     }
+    this.moveOffRetiredModels(wanted)
     if (changed) this.publish()
+  }
+  /** Threads moving off a retired model now, so a second look while the first change runs sends no second one. */
+  private readonly retiredMoves = new Set<string>()
+  /**
+   * A thread in view on a retired Claude Code or Codex model moves to its successor (ADR-0171), by the same settings change
+   * a press in its composer makes. It happens when the thread is opened, which starts its client anyway, so a thread nobody
+   * opens starts nothing. A thread that is closed, working or waiting on the user is left until it is next opened as it may
+   * be. Where the two models' names differ, the thread keeps a note of the move (`modelMoved`).
+   */
+  private moveOffRetiredModels(ids: Iterable<string>): void {
+    const models = this.state.snapshot.models
+    for (const id of ids) {
+      const thread = this.threadById(id)
+      if (!thread || this.retiredMoves.has(id) || thread.status === 'running' || thread.requests.length || closedHere(thread)) continue
+      // The catalog's own entry, not its base's: a long-context variant the catalog never listed runs as its base does (#346).
+      // A thread whose retired model has left the catalog, having been settled meanwhile, moves by the model's ID.
+      const kept = models.find(model => model.id === thread.modelId)
+      const provider = threadProviderOf(thread)
+      if (kept?.ready || !provider || !LINEUP_PROVIDERS.has(provider) || !kept && (resolveModel(models, thread.modelId) || !namesOwnModel(thread.modelId))) continue
+      const entry = kept ?? { id: thread.modelId, name: servedModelName(provider, thread.modelId).replace(/^Claude /u, '') }
+      const successor = retiredModelSuccessor(models, entry.id, entry.name)
+      if (!successor) continue
+      this.retiredMoves.add(id)
+      void this.execute({ type: 'configure-thread', commandId: randomUUID(), threadId: id, modelId: successor.id }).then(result => {
+        const moved = this.threadById(id)
+        if (!result.accepted || !moved) return
+        if (successor.name !== entry.name) this.touched(moved).modelMoved = { from: entry.name, to: successor.name, at: new Date().toISOString() }
+        // The last thread on the retired model has left it, so it leaves the catalog now rather than at the provider's next.
+        const snapshot = this.state.snapshot
+        if (!snapshot.threads.some(thread => thread.modelId === entry.id)) {
+          snapshot.models = snapshot.models.filter(model => model.id !== entry.id)
+          this.restTouched = true
+        }
+        this.dirty = true
+        this.writeSoon()
+        this.publish()
+      }).catch(() => undefined).finally(() => this.retiredMoves.delete(id))
+    }
+  }
+  /**
+   * The observed threads whose provider session stays running (CONTEXT.md, live-session set). The coordinator names it
+   * just before the observation; a thread that is not observed yet, or whose stored records are on their way, is told
+   * with its observation once they arrive, so a session it starts merges onto them.
+   */
+  keepSessionsLive(ids: readonly string[]): void {
+    if (this.stopping) return
+    if ((!this.watcherEnabled || this.held.size) && !this.ready) { void this.initialize().then(() => this.keepSessionsLive(ids)).catch(() => undefined); return }
+    this.liveSessions = new Set(ids.filter(id => { const thread = this.threadById(id); return !thread || this.visible(thread) }))
+    this.tellLiveSessions()
   }
   /**
    * Early start (#769), on the thread's own lane so it orders with its sends. A started thread's provider session is
@@ -5588,7 +6789,7 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
       const workingDirectory = shared ? await existingWorkingDirectory(resolveThreadWorkingDirectory(thread, project)) : undefined
       return start.call(this.inner, threadId, { modelId: thread.modelId, ...(workingDirectory ? { workingDirectory } : {}),
         ...(thread.reasoningEffort ? { reasoningEffort: thread.reasoningEffort } : {}),
-        ...(thread.runtimeMode ? { runtimeMode: thread.runtimeMode } : {}), ...(thread.fastMode ? { fastMode: true } : {}) })
+        ...(thread.runtimeMode ? { runtimeMode: thread.runtimeMode } : {}), ...(thread.speed ? { speed: thread.speed } : {}), ...(thread.fastMode ? { fastMode: true } : {}) })
     }))
   }
   /**
@@ -5614,7 +6815,7 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     snapshot.models = snapshot.models.map(model => model.ready && (!provider || model.providerId === provider) ? { ...model, ready: false } : model)
     snapshot.connected = snapshot.providers?.some(item => item.connection === 'connected') ?? false
     for (const thread of snapshot.threads.filter(thread => this.visible(thread))) if (!provider || thread.providerId === provider) {
-      dropLiveThreadState(thread)
+      this.dropLive(thread)
       this.trackSubagents(thread, false)
       thread.subagentSummary = this.subagentSummaries.get(thread.id) ?? EMPTY_SUBAGENT_SUMMARY
     }

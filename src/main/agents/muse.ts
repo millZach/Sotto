@@ -3,22 +3,23 @@ import { mkdir } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { z } from 'zod'
 import { version as appVersion } from '../../../package.json'
-import { attachmentReferences, agentProjectSchema, type AgentHostSnapshot, type AgentMessage, type AgentRuntimeMode, type AgentThread, type ProviderId } from '../../shared/agents'
+import { attachmentReferences, agentProjectSchema, NOT_TAKEN_MESSAGE_IDS_MAX, STEER_NOT_TAKEN, type AgentHostSnapshot, type AgentMessage, type AgentRuntimeMode, type AgentThread, type ProviderId } from '../../shared/agents'
 import type { UsageTokens } from '../../shared/threadUsage'
 import type { UsageQuotaRead, UsageTokenObservation } from '../../shared/usageDashboard'
 import { mergeAgentActivities, type AgentActivity } from '../../shared/agentActivity'
 import { orderReasoningEfforts } from '../../shared/reasoningEfforts'
-import { AtomicJsonStore } from '../storage/atomicJsonStore'
+import { AtomicJsonStore, parseEntries } from '../storage/atomicJsonStore'
 import { ActivitySubscribers, certifyActivityView, cloneActivitySnapshot } from './activitySnapshots'
 import { cloneHostSnapshot } from './cloneHostSnapshot'
 import { compareClientVersions } from './clientVersions'
 import { museVersionForExecutable } from './museClientInstall'
-import type { ActivitySubscriptionOptions, AgentHost, AgentHostCommand, AgentHostResult, ShortTextPrompt, ThreadHistorySource, ThreadHostEvent, ThreadLaunchProfiles, ThreadReadPurpose, ThreadSessionDraft, WatcherLaunchProfile } from './host'
+import type { ActivitySubscriptionOptions, ProviderHost, AgentHostCommand, AgentHostResult, ShortTextPrompt, ThreadHistorySource, ThreadHostEvent, ThreadLaunchProfiles, ThreadReadPurpose, ThreadSessionDraft, WatcherLaunchProfile } from './host'
 import { preserveLegacyAliases } from './legacyAliases'
+import { MuseBackgroundWork } from './museBackgroundWork'
 import { museItemActivity, museItemDeltaSchema, museItemEventSchema, museItemSchema, musePlanActivity, museTerminal, museTurnCompletedSchema, museTurnEventSchema, type MuseItem } from './museActivity'
-import { museApprovalChoice, museApprovalDecidedSchema, museApprovalPending, museApprovalRefreshed, museApprovalSchema, museApprovalUpdatedSchema, museServerSuffix, museSessionServerName, museToolAdmission, museToolName, museUserInputAnswers, museUserInputPending, museUserInputSchema, type MuseApproval, type MusePending } from './museRequests'
+import { museApprovalChoice, museApprovalDecidedSchema, museApprovalPending, museApprovalRefreshed, museApprovalSchema, museApprovalUpdatedSchema, museServerSuffix, museSessionServerName, museChildAdmission, museToolAdmission, museToolName, museUserInputAnswers, museUserInputPending, museUserInputSchema, type MuseApproval, type MusePending } from './museRequests'
 import { MUSE_CLI_VERSION, MUSE_MSP_VERSION, MuseRejected, MuseRpc, MuseTooOld, MuseUncertain, MuseUnreadable, MuseUnsupported, findMuseExecutable, museCommandId, museEnvironment, type MuseFrame } from './museRpc'
-import { needsPerson, QUESTION_SKIPPED, unreadableRequest } from './nativeRequests'
+import { needsPerson, QUESTION_SKIPPED, unreadableRequest, WATCHER_QUESTION_TOOL_CLOSED } from './nativeRequests'
 import { tokenCount } from './nativeUsage'
 import { ObservedUsage } from './observedUsage'
 import { exhaustedQuotaReset, parseMuseQuota, unavailableProviderQuota } from './providerQuota'
@@ -31,15 +32,16 @@ import { AdapterThreadChanges, restOf } from './adapterThreadChanges'
 import type { ActivityChangesListener, ActivityChangesSubscription } from './threadChanges'
 import { ReadsBeforeSend } from './readsBeforeSend'
 import { holdTurnEnd, markSendStage, type TurnEndTimings } from './sendStages'
-import { SessionReaper } from './sessionReaper'
+import { SessionReaper, busyHolds, type HeldSession } from './sessionReaper'
 import type { BrowserAgentTools } from './browserAgentServer'
 import { ThreadMessageLog } from './threadMessageLog'
 import { scopedThreadServers, TOOL_WAIT_HEADER, type ScopedThreadTools, type ThreadMcpServer } from './threadToolServer'
 import { deliverAttachments, readBackUserText, withAttachedFilesNote } from './attachedFiles'
 import { effortAfterChange, validatePromptAttachments, validateThreadOptions } from './threadOptions'
 import { existingWorkingDirectory } from './threadWorktrees'
+import { markThreadRunningAfterAnswer } from './postAnswerRunning'
 import { markTurnActivity } from './turnActivity'
-import { WatcherProfileRefusal, validateWatcherProfile } from './watcherProfile'
+import { WatcherHistoryRefusal, WatcherProfileRefusal, validateWatcherProfile } from './watcherProfile'
 import { WATCHER_SYSTEM_PROMPT } from './watcherPrompt'
 import { assertWatcherPermission, assertWatcherPermissionChoice, watcherThreadTools } from './watcherProviderTools'
 import { WATCHER_COMPACTED_NOTE, watcherRequestLine } from './watcherRequestNote'
@@ -56,6 +58,13 @@ const MUSE_DEFAULT_EFFORT = 'high'
 const museRuntimeModes = ['approval-required', 'auto', 'full-access'] as const
 type MuseRuntimeMode = typeof museRuntimeModes[number]
 const museRuntimeModeSchema = z.enum(museRuntimeModes)
+/**
+ * An agent status that says it is still running: Muse's `SubagentControlStatus` before a result, or the generic item
+ * word. Any other, `resultReady`, `timedOut` or `rejected` among them, is an ending a host's loss must not overwrite.
+ */
+const RUNNING_AGENT = new Set(['running', 'accepted', 'starting', 'inProgress'])
+/** The item kinds that can run past their turn (#2636). */
+const BACKGROUND_KINDS = new Set(['toolCall', 'workflow', 'subagent'])
 const MSP_MODE: Readonly<Record<MuseRuntimeMode, string>> = { 'approval-required': 'promptUnmatched', auto: 'onRequest', 'full-access': 'allowAll' }
 function runtimeModeOf(mspMode: string | undefined): MuseRuntimeMode {
   return mspMode === 'allowAll' ? 'full-access' : mspMode === 'onRequest' ? 'auto' : 'approval-required'
@@ -77,6 +86,12 @@ const attachmentRefSchema = z.object({ id: z.string(), name: z.string(), mimeTyp
 const originSchema = z.object({
   messageId: z.string(), commandId: z.string(), nativeCommandId: z.string(), digest: z.string(),
   createdAt: z.string(), confirmed: z.boolean().default(false), attachments: z.array(attachmentRefSchema).default([]),
+  /** A steer's: the turn it was sent into. Muse's acknowledgement of a steer is admission, not delivery (#1408). */
+  steerTurnId: z.string().optional(),
+  /** A steer whose turn ended without taking it. Muse refuses it then, so it was not sent and is never sent again. */
+  notTaken: z.literal(true).optional(),
+  /** Unsettled when the thread moved onto a copy: the copy's rebuilt history can neither confirm it nor prove it absent. */
+  inherited: z.literal(true).optional(),
 })
 type Origin = z.infer<typeof originSchema>
 const aliasSchema = z.object({
@@ -92,6 +107,13 @@ const aliasSchema = z.object({
   forkedMessages: z.array(z.string()).optional(),
 })
 type Alias = z.infer<typeof aliasSchema>
+/** Reads `muse-threads.json`. Exported for the cross-engine rollback test, which proves a Rust host's save of it reads here (ADR-0214). */
+export const parseMuseThreadStore = preserveLegacyAliases(parseEntries(aliasSchema))
+/**
+ * The turn under which an origin saved without one waits in `unsettledSteers`: a steer from before steers recorded their
+ * turn, or a send, which a whole history of a session with no running turn settles (#1408).
+ */
+const UNKNOWN_TURN = ''
 const initializeSchema = z.looseObject({
   serverInfo: z.looseObject({ name: z.string(), version: z.string().min(1).max(64) }),
   schema: z.looseObject({ version: z.number() }),
@@ -121,8 +143,14 @@ const sessionStartSchema = z.looseObject({ session: museSessionSchema, viewCurso
 const sessionReadSchema = z.looseObject({ session: museSessionSchema })
 const historySchema = z.looseObject({
   mode: z.string(), items: z.array(museItemSchema).nullable().default(null),
+  totalItemCount: z.number().optional().catch(undefined), nextCursor: z.string().nullable().optional().catch(undefined),
   snapshot: z.looseObject({ state: z.looseObject({ items: z.array(museItemSchema).default([]) }) }).nullable().default(null),
 })
+/** Whether a read served the session's whole history, not a page of it (#1408). */
+function wholeHistory(history: z.infer<typeof historySchema>): boolean {
+  const items = history.items ?? history.snapshot?.state.items ?? []
+  return !history.nextCursor && (history.totalItemCount ?? items.length) <= items.length
+}
 const sessionResumeSchema = z.looseObject({
   session: museSessionSchema, history: historySchema, viewCursor: z.string().default(''),
   pendingRequests: z.array(z.looseObject({ kind: z.string() })).default([]),
@@ -246,6 +274,11 @@ function startParams(alias: Alias, tools: { config?: unknown }, watcher: boolean
 
 interface ThreadProcess {
   rpc: MuseRpc; ready: Promise<ThreadProcess>; clientRevision: number; turnRevision: number; closing: boolean; lost: boolean; sessionId?: string; resync?: Promise<void>
+  /**
+   * Turns that ended while a gap's read was pending, whose steers wait for it (#1408): the gap may have hidden a steer's
+   * user message, so only the history read after it can say one was not taken. `gapAgain` is a gap that read coalesced.
+   */
+  gapEnded?: Set<string>; gapAgain?: boolean
   /** Whether this host granted `sessionMcp`, so its sessions may be given Sotto's tool servers. */
   sessionMcp?: boolean
   /** Started for Watcher's thread with its launch profile: its session gets Watcher's tools and instructions, never the browser. */
@@ -314,7 +347,7 @@ export interface MuseMspOptions {
 const MUSE_LIMIT_KINDS: ReadonlySet<string> = new Set(['usageLimit', 'usageLimitExceeded', 'usageLimitReached', 'quotaExceeded'])
 
 /** Muse owns its sign-in, tools and durable sessions. Only alias and origin metadata belongs to Sotto. */
-export class MuseMspHost implements AgentHost {
+export class MuseMspHost implements ProviderHost {
   private launchProfiles: ThreadLaunchProfiles | undefined
   /** The last profile main gave each Watcher thread: evidence for stopping it when main no longer resolves one, never a grant. */
   private readonly knownLaunchProfiles = new Map<string, WatcherLaunchProfile>()
@@ -389,6 +422,7 @@ export class MuseMspHost implements AgentHost {
   /** A refusal ends the thread's host and, given the profile, revokes Watcher's tools, even if closing the host would fail. */
   private revokeProfile(id: string, profile: WatcherLaunchProfile | undefined, reason: string): void {
     const entry = this.processes.get(id)
+    this.backgroundGone(id)
     this.processes.delete(id); this.loaded.delete(id); this.outdated.delete(id); this.folds.delete(id); this.reaper.forget(id)
     this.requestChanges.delete(id); this.requestReads.delete(id)
     this.activePrompts.delete(id); this.activeTurns.delete(id); this.turnTimes.delete(id); this.log.release(id)
@@ -450,21 +484,28 @@ export class MuseMspHost implements AgentHost {
     if (!entry.sessionMcp && this.aliases[id]?.kind !== 'personal') thread.sottoToolsWithheld = true
     else delete thread.sottoToolsWithheld
   }
-  /** An approval as it reaches the thread: one for this session's own Sotto tools is answered here, every other is shown. */
+  /**
+   * An approval as it reaches the thread: one for this session's own Sotto tools, or one from a subagent the thread's
+   * mode already allows, is answered here; every other is shown.
+   */
   private present(pending: MusePending, entry: ThreadProcess): void {
-    if (pending.kind === 'approval' && this.admitOwnTool(pending, entry)) return
+    if (pending.kind === 'approval' && this.admit(pending, entry)) return
     this.showRequest(pending, entry)
   }
   /**
-   * Answer Muse's prompt before a call to one of this session's own Sotto tools with its one-time allow (ADR-0079), as
-   * Grok's adapter answers Grok's (ADR-0020, ADR-0035). It admits the agent to Sotto's own endpoint and nothing more; the
-   * tools still ask the user wherever they always do. A request already shown is the user's to answer, and one Sotto
-   * could not answer is shown after all. The decision is not awaited here: its reply comes on the frame queue.
+   * Answer Muse's prompt with its one-time allow (ADR-0079) when it is before a call to one of this session's own Sotto
+   * tools, as Grok's adapter answers Grok's (ADR-0020, ADR-0035), or from a subagent under a mode that would not have
+   * asked. The first admits the agent to Sotto's own endpoint and nothing more; the tools still ask the user wherever they
+   * always do, whoever made the call. The second only applies the mode the user chose and Muse confirmed: a mode change
+   * Muse has not confirmed, and Watcher, admit no subagent on the mode's account. A request already shown, or one the user
+   * answered whose answer Muse may not have received, is the user's to answer, and one Sotto could not answer is shown
+   * after all. The decision is not awaited here: its reply comes on the frame queue.
    */
-  private admitOwnTool(pending: Extract<MusePending, { kind: 'approval' }>, entry: ThreadProcess): boolean {
+  private admit(pending: Extract<MusePending, { kind: 'approval' }>, entry: ThreadProcess): boolean {
     const alias = this.aliases[pending.threadId]
-    if (!alias?.museSessionId || alias.kind === 'personal' || !entry.tools?.size || this.pending.has(pending.request.id)) return false
-    const choiceId = museToolAdmission(pending.approval, entry.tools)
+    if (!alias?.museSessionId || this.pending.has(pending.request.id) || alias.answeredRequestIds.includes(pending.request.id)) return false
+    const choiceId = (alias.kind !== 'personal' && entry.tools?.size ? museToolAdmission(pending.approval, entry.tools) : undefined)
+      ?? (entry.watcher || alias.pendingRuntimeMode ? undefined : museChildAdmission(pending.approval, alias.runtimeMode ?? 'approval-required'))
     if (!choiceId) return false
     const admitting = entry.admitting ??= new Set(), admitted = entry.admitted ??= new Map()
     if (admitting.has(pending.request.id)) return true
@@ -500,6 +541,14 @@ export class MuseMspHost implements AgentHost {
   private readonly requestReads = new Map<string, { count: number }>()
   private requestRevision = 0
   private readonly deliveries = new Map<string, { threadId: string; resolve(): void; reject(error: Error): void }>()
+  /**
+   * Each thread's origins neither confirmed nor settled, by the turn they went into (#1408). Filled when a steer is
+   * recorded and from the saved threads on connect, emptied as each is confirmed or settled, so a turn's end looks only
+   * at its own steers, never at the thread's history.
+   */
+  private readonly unsettledSteers = new Map<string, Map<string, Set<Origin>>>()
+  /** Each thread's newest steers Muse did not take, as it publishes them (`notTakenMessageIds`), newest last. */
+  private readonly notTakenIds = new Map<string, string[]>()
   private readonly activePrompts = new Set<string>()
   /**
    * How many times Muse has said each thread's session changed model. Muse's own word is newer than an answer to a
@@ -578,21 +627,55 @@ export class MuseMspHost implements AgentHost {
         return this.quotaReading
       }
     }
-    this.aliasStore = new AtomicJsonStore(join(userDataDirectory, 'muse-threads.json'), preserveLegacyAliases(z.record(z.string(), aliasSchema).parse), () => ({}))
+    this.aliasStore = new AtomicJsonStore(join(userDataDirectory, 'muse-threads.json'), parseMuseThreadStore, () => ({}))
     this.projectStore = new AtomicJsonStore(join(userDataDirectory, 'muse-projects.json'), z.array(agentProjectSchema).parse, () => [])
     this.reaper = new SessionReaper({
       ...(options.reaperSweepMs !== undefined ? { sweepEveryMs: options.reaperSweepMs } : {}),
       ...(options.sessionIdleMs !== undefined ? { idleAfterMs: options.sessionIdleMs } : {}),
       isWatched: id => this.observed.has(id),
-      isBusy: id => this.busy(id),
+      // Background work holds the host from the reaper, which would end it, but nothing else (#2636).
+      isBusy: id => this.busy(id) || this.inBackground(id),
+      whyBusy: id => busyHolds({ busy: this.working(id), request: this.asking(id), background: this.inBackground(id) }),
       stop: id => this.stopSession(id),
     })
   }
-  private busy(id: string): boolean {
-    const thread = this.threads.get(id)
-    return this.holds.has(id) || this.activePrompts.has(id) || this.activeTurns.has(id) || this.loading.has(id)
-      || !!thread && (thread.status === 'running' || thread.requests.length > 0)
+  /** The sessions the reaper tracks, why each is held, and each one's process (#2398). */
+  heldSessions(): HeldSession[] { return this.reaper.held(id => this.processes.get(id)?.rpc.pid) }
+  /** Each thread's items its turns left running, from its host's live stream (#2636). */
+  private readonly background = new Map<string, MuseBackgroundWork>()
+  private inBackground(id: string): boolean { return !!this.background.get(id)?.holds }
+  private publishBackground(id: string): void {
+    const thread = this.threads.get(id); if (!thread) return
+    const work = this.background.get(id)?.working ?? []
+    const before = thread.backgroundWork ?? []
+    if (before.length === work.length && before.every((item, index) => item.id === work[index]!.id)) return
+    if (work.length) thread.backgroundWork = work; else delete thread.backgroundWork
+    this.changed(id)
   }
+  /** The thread's host is going, and what its turns left running goes with it: no completion will reach those rows. */
+  private backgroundGone(id: string): void {
+    const work = this.background.get(id); if (!work) return
+    this.background.delete(id)
+    // Only the items it still ran end with it, a workflow's own agents included (they are tracked too), so Watcher's
+    // roster stops counting them. A row whose item had already ended keeps how it ended.
+    this.endRows(id, new Set(work.clear().map(itemId => `muse-item-${itemId}`)))
+    this.publishBackground(id)
+  }
+  /** These rows' items will never say how they ended: each reads unknown, and its agents that ran, interrupted. */
+  private endRows(id: string, rows: ReadonlySet<string>): void {
+    const thread = this.threads.get(id)
+    if (!thread?.activities || !rows.size) return
+    thread.activities = thread.activities.map(record => rows.has(record.id)
+      ? { ...record, status: record.status === 'running' ? 'unknown' as const : record.status,
+        ...(record.agents ? { agents: record.agents.map(agent => RUNNING_AGENT.has(agent.status) ? { ...agent, status: 'interrupted' } : agent) } : {}) } : record)
+    this.changed(id)
+  }
+  private busy(id: string): boolean { return this.working(id) || this.asking(id) }
+  /** Everything that holds a session in `busy` but an unanswered request. */
+  private working(id: string): boolean {
+    return this.holds.has(id) || this.activePrompts.has(id) || this.activeTurns.has(id) || this.loading.has(id) || this.threads.get(id)?.status === 'running'
+  }
+  private asking(id: string): boolean { return !!this.threads.get(id)?.requests.length }
   private current(historyFromEvents = false): AgentHostSnapshot {
     if (historyFromEvents) return cloneActivitySnapshot(this.activitySnapshot(true))
     return cloneHostSnapshot({ ...this.state, threads: [...this.threads.values()].map(thread => this.log.publishedThread(thread)) })
@@ -615,7 +698,25 @@ export class MuseMspHost implements AgentHost {
    * thread marks them all. What goes through the message log and the open-session set is marked by them.
    */
   private changed(id: string): void { this.threadChanges.mark(id) }
-  private emit(streaming = false): void { this.publisher.publish(streaming); this.stopOutdated() }
+  private emit(streaming = false): void { this.publisher.publish(streaming); this.stopOutdated(); for (const wake of this.turnEndWaits) wake() }
+  /** Each stop waiting for the turn it stopped to end (`untilStoppedTurnEnds`), woken whenever an update is published. */
+  private readonly turnEndWaits = new Set<() => void>()
+  /**
+   * Resolves once `turnId` has ended in thread `id`'s record, its process has gone or the connection has changed. Muse
+   * answers a stop with `interruptQueued` and ends the turn after it, so a stop that returned on that answer showed the
+   * thread still running whenever the turn's end was read later (#2720). Muse that never ends it is given the deadline it
+   * has to answer any request, and the stop then answers as it did before it waited, with the turn still running.
+   */
+  private untilStoppedTurnEnds(id: string, turnId: string, entry: ThreadProcess, generation: number): Promise<void> {
+    const ended = (): boolean => this.activeTurns.get(id)?.turnId !== turnId || this.processes.get(id) !== entry || generation !== this.generation
+    if (ended()) return Promise.resolve()
+    return new Promise(resolve => {
+      const done = (): void => { clearTimeout(timer); this.turnEndWaits.delete(wake); resolve() }
+      const wake = (): void => { if (ended()) done() }
+      const timer = setTimeout(done, this.options.requestTimeoutMs ?? 15_000)
+      this.turnEndWaits.add(wake)
+    })
+  }
   subscribe(listener: (snapshot: AgentHostSnapshot) => void): () => void { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
   subscribeActivitySnapshots(listener: (snapshot: AgentHostSnapshot) => void, options?: ActivitySubscriptionOptions): () => void {
     return this.activityListeners.add(listener, options)
@@ -626,6 +727,11 @@ export class MuseMspHost implements AgentHost {
   subscribeEvents(listener: (event: ThreadHostEvent) => void): () => void { return this.log.subscribeEvents(listener) }
   useThreadHistory(source: ThreadHistorySource): void { this.history = source }
   private persist(): Promise<void> { this.writing = this.aliasStore.write(structuredClone(this.aliases)); return this.writing }
+  /**
+   * Saves the threads as they are when the write starts, sharing one write with every call before it, and copies
+   * nothing on the way: for what changes on the update path, such as a steer settled at its turn's end (#1408).
+   */
+  private persistLatest(): Promise<void> { this.writing = this.aliasStore.writeLatest(() => this.aliases); return this.writing }
   /**
    * ADR-0140: stop the thread's own `muse serve` host if it has one, remove its alias and every per-thread record
    * this adapter keeps, and persist. Guarded with `forgottenAliasIds` against a `connect()` that reads the alias
@@ -652,6 +758,7 @@ export class MuseMspHost implements AgentHost {
     this.modelWants.delete(id)
     this.activeTurns.delete(id)
     this.turnTimes.delete(id)
+    this.unsettledSteers.delete(id); this.notTakenIds.delete(id)
     for (const [requestId, pending] of [...this.pending]) if (pending.threadId === id) this.pending.delete(requestId)
     for (const [messageId, delivery] of [...this.deliveries]) {
       if (delivery.threadId !== id) continue
@@ -674,6 +781,7 @@ export class MuseMspHost implements AgentHost {
       ...(alias.reasoningEffort ? { reasoningEffort: alias.reasoningEffort } : {}),
       status: alias.museSessionId ? settledStatus(alias) : 'error',
       messages: [], requests: [], manualCompactionSupported: true,
+      ...(this.notTakenIds.get(id) ? { notTakenMessageIds: this.notTakenIds.get(id) } : {}),
     })
     this.changed(id)
     return this.threads.get(id)!
@@ -774,6 +882,7 @@ export class MuseMspHost implements AgentHost {
     if (entry.closing) return
     entry.lost = true
     if (this.processes.get(id) !== entry) return
+    this.backgroundGone(id)
     this.processes.delete(id); this.outdated.delete(id); this.requestChanges.delete(id); this.requestReads.delete(id)
     this.loaded.delete(id); this.folds.delete(id); this.log.release(id); this.reaper.forget(id)
     for (const pending of [...this.pending.values()]) if (pending.threadId === id) this.pending.delete(pending.request.id)
@@ -805,6 +914,7 @@ export class MuseMspHost implements AgentHost {
     if (this.loaded.delete(id)) this.emit()
     this.folds.delete(id); this.log.release(id)
     if (!entry) return
+    this.backgroundGone(id)
     this.processes.delete(id); this.outdated.delete(id); this.requestChanges.delete(id); this.requestReads.delete(id)
     // Ending the host ends its session with it; Muse's own log keeps the conversation for the next resume.
     this.closeProcess(entry)
@@ -826,7 +936,8 @@ export class MuseMspHost implements AgentHost {
     for (const id of [...this.outdated]) {
       const entry = this.processes.get(id)
       if (!entry || entry.clientRevision === this.clientRevision) { this.outdated.delete(id); continue }
-      if (this.busy(id)) continue
+      // Background work runs in this host and would end with it, so the update waits for it, as Claude Code's does (#2636).
+      if (this.busy(id) || this.inBackground(id)) continue
       this.outdated.delete(id)
       const generation = this.generation
       void this.stopSession(id).then(() => {
@@ -844,6 +955,7 @@ export class MuseMspHost implements AgentHost {
     const readAliases = await this.aliasStore.read()
     for (const id of this.forgottenAliasIds) delete readAliases[id]
     this.aliases = readAliases; this.aliasesLoaded = true; this.state.projects = await this.projectStore.read()
+    this.indexSteers()
     this.threads.clear(); this.threadChanges.markAll(); this.activePrompts.clear(); this.activeTurns.clear(); this.folds.clear(); this.readsBeforeSend.clear()
     if (generation !== this.generation) throw new Error('Muse connection was cancelled.')
     this.executable = executable
@@ -997,8 +1109,9 @@ export class MuseMspHost implements AgentHost {
     for (const id of this.observed) {
       if (!this.aliases[id]?.museSessionId) continue
       if (before.has(id) && this.loaded.has(id)) continue
-      void this.open(id).catch(() => {
-        if (generation === this.generation) { this.state.error = 'A Muse thread could not be loaded. Check the native client.'; this.emit() }
+      void this.open(id).catch((error: unknown) => {
+        // An earlier Watcher conversation in view is read only history: refusing to open it is not Muse failing.
+        if (generation === this.generation && !(error instanceof WatcherHistoryRefusal)) { this.state.error = 'A Muse thread could not be loaded. Check the native client.'; this.emit() }
       })
     }
   }
@@ -1112,7 +1225,7 @@ export class MuseMspHost implements AgentHost {
         if (this.processes.get(id) !== entry) return
         this.assertGeneration(generation)
       }
-      if (entry.turnRevision === turnRevision) this.reconcileLiveSession(id, resumed.session)
+      if (entry.turnRevision === turnRevision) { this.reconcileLiveSession(id, resumed.session); this.settleResumedSteers(id, resumed) }
       this.settleEndedTurn(id, resumed.session)
       await this.persist()
       // Requests Muse still holds open are shown again, except one an uncertain answer may have settled.
@@ -1273,11 +1386,11 @@ export class MuseMspHost implements AgentHost {
     this.changed(held.threadId)
     this.emit()
   }
-  private removeRequest(pending: Pending): void {
+  private removeRequest(pending: Pending, emit = true): void {
     if (this.pending.delete(pending.request.id)) this.recordRequestChange(pending)
     const thread = this.threads.get(pending.threadId)
     if (thread) { thread.requests = thread.requests.filter(request => request.id !== pending.request.id); this.changed(pending.threadId) }
-    this.emit()
+    if (emit) this.emit()
   }
   /**
    * One item into what the thread said. This is the adapter's one append path: resume history and the live
@@ -1318,7 +1431,7 @@ export class MuseMspHost implements AgentHost {
         ...(origin?.attachments.length ? { attachments: origin.attachments.map(ref => ({ ...ref })) } : {}),
       }
       this.log.add(id, message)
-      if (origin && !origin.confirmed) { origin.confirmed = true; void this.persist().catch(() => undefined) }
+      if (origin && !origin.confirmed) { origin.confirmed = true; this.untrackSteer(id, origin); void this.persist().catch(() => undefined) }
       if (origin) this.deliveries.get(origin.messageId)?.resolve()
       if (!museTerminal(merged.status) || this.activeTurns.has(id)) {
         thread.status = 'running'
@@ -1429,6 +1542,9 @@ export class MuseMspHost implements AgentHost {
         if (thread) { thread.requests = []; this.changed(id) }
         alias.museSessionId = forked.session.sessionId
         alias.forkedMessages = items.filter(item => item.kind === 'userMessage' || item.kind === 'agentMessage').map(item => item.itemId)
+        // Steers still unsettled stay so: the copy's history can say nothing of them. Those sent to the copy settle as usual.
+        for (const origins of this.unsettledSteers.get(id)?.values() ?? []) for (const origin of origins) origin.inherited = true
+        this.unsettledSteers.delete(id)
         delete alias.forkCommandId; delete alias.endedTurn
         moved = true
         await this.persist()
@@ -1457,6 +1573,14 @@ export class MuseMspHost implements AgentHost {
   private foldHistory(id: string, alias: Alias, items: readonly MuseItem[]): void {
     const forked = alias.forkedMessages?.length ? new Set(alias.forkedMessages) : undefined
     for (const item of items) this.foldItem(id, item, forked?.has(item.itemId) === true)
+    // A history read, after a gap, may show an item ended whose completion never came live (#2636).
+    const work = this.background.get(id)
+    if (work?.history(items)) this.publishBackground(id)
+    // Read with no live tracker, after a host was lost or stopped, one it shows still open outside the turn running now was
+    // that host's: nothing will close its row, so it ends here, rather than reading running for good.
+    const active = this.activeTurns.get(id)?.turnId
+    if (!work) this.endRows(id, new Set(items.filter(item => item.status === 'inProgress' && BACKGROUND_KINDS.has(item.kind) && item.turnId !== active)
+      .map(item => `muse-item-${item.itemId}`)))
   }
   /** Settle a turn Muse ended: its record, the thread's state, and any work it left showing as running. */
   /** Output of the thread's running turn arrived: an item, a delta or a token record, never the user's own message. */
@@ -1477,7 +1601,7 @@ export class MuseMspHost implements AgentHost {
       turnFinishWaitMs: times.lastOutputAt !== undefined ? now - times.lastOutputAt : null,
     })
   }
-  private settleTurn(id: string, turnId: string, outcome: 'completed' | 'interrupted' | 'failed', error?: string, limitStop?: { resetsAt?: string }): void {
+  private settleTurn(id: string, turnId: string, outcome: 'completed' | 'interrupted' | 'failed', error?: string, limitStop?: { resetsAt?: string }, keep: ReadonlySet<string> = new Set()): void {
     const thread = this.thread(id)
     const messageId = this.fold(id).turnMessages.get(turnId) ?? this.activeTurns.get(id)?.messageId
     this.activeTurns.delete(id); this.activePrompts.delete(id)
@@ -1486,10 +1610,55 @@ export class MuseMspHost implements AgentHost {
     thread.status = outcome === 'failed' ? 'error' : 'idle'
     thread.lastTurn = { id: messageId ?? turnId, status: outcome, ...(limitStop ? { limitStop } : {}) }
     if (thread.activities?.length) {
-      thread.activities = thread.activities.map(record => record.kind !== 'turn' && record.status === 'running' && record.turnId === (messageId ?? turnId)
+      // An item the turn left running in the background keeps its row running until its own completion (#2636).
+      thread.activities = thread.activities.map(record => record.kind !== 'turn' && record.status === 'running' && record.turnId === (messageId ?? turnId) && !keep.has(record.id)
         ? { ...record, status: outcome === 'completed' ? 'unknown' : outcome } : record)
     }
     this.markTurn(id, outcome, messageId, error)
+    this.endSteerTurn(id, turnId)
+  }
+  /**
+   * A turn ended: its steers not taken are settled, unless a gap's read is pending (#1408). The gap may have hidden the
+   * user message of a steer Muse took, so they wait for the history read after it rather than being sent again.
+   */
+  private endSteerTurn(id: string, turnId: string): void {
+    const entry = this.processes.get(id)
+    if (entry?.resync) { (entry.gapEnded ??= new Set()).add(turnId); return }
+    this.settleSteers(id, [turnId])
+  }
+  /**
+   * After a gap's read: the turns that ended while it was pending are settled when it served the whole history and no
+   * gap came after it, since every steer Muse took has been confirmed from it or from the stream since. Otherwise they
+   * stay unsettled, Unconfirmed and never sent again, for the next resume to settle.
+   */
+  private settleGapEnded(id: string, entry: ThreadProcess, whole: boolean): void {
+    const ended = entry.gapEnded; delete entry.gapEnded
+    if (ended && whole && !entry.gapAgain && this.processes.get(id) === entry) this.settleSteers(id, ended)
+  }
+  /**
+   * Steers whose turn has ended without Muse taking them, which `ended` names by their turn (#1408). Muse admits a steer
+   * before its turn takes it, and refuses one whose turn ends first without saying so on the stream; no user message
+   * ever comes for it. Each is marked not taken, saved, and published on the thread for the coordinator, and a send
+   * still waiting for it is told. One Muse took was confirmed by its user message, which always comes before its turn ends.
+   */
+  private settleSteers(id: string, ended: Iterable<string>): void {
+    const pending = this.unsettledSteers.get(id); if (!pending || !this.aliases[id]) return
+    const settled: string[] = []
+    for (const turnId of ended) {
+      const origins = pending.get(turnId); if (!origins) continue
+      pending.delete(turnId)
+      for (const origin of origins) {
+        origin.notTaken = true; settled.push(origin.messageId)
+        this.deliveries.get(origin.messageId)?.reject(new Error(STEER_NOT_TAKEN))
+      }
+    }
+    if (!pending.size) this.unsettledSteers.delete(id)
+    if (!settled.length) return
+    const ids = [...this.notTakenIds.get(id) ?? [], ...settled].slice(-NOT_TAKEN_MESSAGE_IDS_MAX)
+    this.notTakenIds.set(id, ids)
+    this.thread(id).notTakenMessageIds = ids
+    this.changed(id)
+    void this.persistLatest().catch(() => undefined)
   }
   /** One frame from one thread's host. Its session is the only one that host holds, so the owner is its thread. */
   private async frame(frame: MuseFrame, rpc: MuseRpc): Promise<void> {
@@ -1524,6 +1693,9 @@ export class MuseMspHost implements AgentHost {
           if (parsed.item.kind === 'compaction') entry.instructed = false
           this.fold(owner).viewCursor = parsed.viewCursor
           this.foldItem(owner, parsed.item)
+          let work = this.background.get(owner)
+          if (!work) { work = new MuseBackgroundWork(); this.background.set(owner, work) }
+          if (work.item(parsed.item)) { this.publishBackground(owner); this.emit(); return }
           this.emit(true)
           return
         }
@@ -1569,7 +1741,12 @@ export class MuseMspHost implements AgentHost {
           if (copying) this.moveToCopy(owner, entry, messageId)
           const limitStop = outcome === 'failed' && this.options.limitStops === true && MUSE_LIMIT_KINDS.has(parsed.error?.kind ?? '')
             ? (reset => reset ? { resetsAt: reset } : {})(exhaustedQuotaReset(this.quota)) : undefined
-          this.settleTurn(owner, parsed.turnId, outcome, said, limitStop)
+          const work = this.background.get(owner)
+          const left = outcome === 'completed' && work ? new Set([...work.running(parsed.turnId)].map(itemId => `muse-item-${itemId}`)) : new Set<string>()
+          work?.turnEnded(parsed.turnId, outcome === 'completed')
+          this.settleTurn(owner, parsed.turnId, outcome, said, limitStop, left)
+          // Told with the turn's end, so Watcher reads the end with what it left running.
+          this.publishBackground(owner)
           this.emit()
           return
         }
@@ -1609,6 +1786,12 @@ export class MuseMspHost implements AgentHost {
           if (!sessionOf(parsed)) return
           if (entry.watcher) await this.launchProfile(owner, rpc)
           if (!current()) return
+          // Watcher's own question tool is closed to it (#2228): it would hold Watcher's turn, so Watcher asks with ask_user.
+          // Muse tells its model the input was cancelled, with why; a cancel that does not go leaves the card, as before.
+          if (entry.watcher) {
+            try { await rpc.request('userInput/cancel', { commandId: museCommandId(), sessionId: parsed.sessionId, userInputId: parsed.userInputId, reason: WATCHER_QUESTION_TOOL_CLOSED }); return }
+            catch { if (!current()) return }
+          }
           this.showRequest(museUserInputPending(owner, parsed), entry)
           return
         }
@@ -1702,11 +1885,11 @@ export class MuseMspHost implements AgentHost {
           // Replies share the transport's serial frame queue. Release this notification before awaiting
           // the resume reply, and coalesce gaps while the same host is already recovering.
           if (!entry.resync) {
-            const recovery = this.resync(owner, entry).then(() => { if (current()) this.emit() })
+            const recovery = this.resync(owner, entry).then(whole => { this.settleGapEnded(owner, entry, whole); if (current()) this.emit() })
               .catch(() => { if (current()) this.processLost(owner, entry) })
-              .finally(() => { if (entry.resync === recovery) delete entry.resync })
+              .finally(() => { if (entry.resync === recovery) { delete entry.resync; delete entry.gapEnded; delete entry.gapAgain } })
             entry.resync = recovery
-          }
+          } else entry.gapAgain = true
           return
         }
         default:
@@ -1880,6 +2063,8 @@ export class MuseMspHost implements AgentHost {
           const thread = this.thread(command.threadId)
           if (command.expectedLastUserMessageId !== undefined && (this.log.lastUserMessageId(command.threadId) ?? null) !== command.expectedLastUserMessageId) throw new Error('The latest user message changed. Review the thread before replying.')
           const previous = alias.origins.find(origin => origin.messageId === command.messageId || origin.commandId === command.commandId)
+          // A send saved without its turn may be marked so too; it keeps its old answer.
+          if (previous?.notTaken && command.type === 'steer') throw new Error(STEER_NOT_TAKEN)
           if (previous) return previous.confirmed ? { accepted: true } : { accepted: false, uncertain: true }
           const active = this.activeTurns.get(command.threadId)
           if (command.type === 'send' && (this.activePrompts.has(command.threadId) || active || thread.status === 'running')) throw new Error('Muse is already running a prompt in this thread.')
@@ -1909,6 +2094,7 @@ export class MuseMspHost implements AgentHost {
             messageId: command.messageId, commandId: command.commandId, nativeCommandId: museCommandId(),
             digest: digest(command.text), createdAt: new Date().toISOString(), confirmed: false,
             attachments: attachmentReferences(attachments),
+            ...(command.type === 'steer' ? { steerTurnId: active!.turnId } : {}),
           }
           const entry = await this.threadProcess(command.threadId)
           // A model Muse has not confirmed is asked for again before a new turn; a refusal sends on the model Muse has.
@@ -1936,6 +2122,7 @@ export class MuseMspHost implements AgentHost {
           const instructing = watcherProfile !== undefined && command.type === 'send' && !entry.instructed
           if (instructing) parts.unshift({ type: 'text', text: museWatcherInstructions(watcherProfile.instructions) })
           alias.origins.push(origin)
+          if (origin.steerTurnId) this.trackSteer(command.threadId, origin)
           this.activePrompts.add(command.threadId)
           release()
           try {
@@ -1944,7 +2131,7 @@ export class MuseMspHost implements AgentHost {
             if (generation !== this.generation || !this.state.connected || !this.loaded.has(command.threadId)) throw new Error('The Muse prompt was cancelled before dispatch.')
             watcherGuard?.()
           } catch (error) {
-            alias.origins = alias.origins.filter(item => item !== origin); this.activePrompts.delete(command.threadId); await this.persist()
+            alias.origins = alias.origins.filter(item => item !== origin); this.untrackSteer(command.threadId, origin); this.activePrompts.delete(command.threadId); await this.persist()
             throw error
           }
           let timer: ReturnType<typeof setTimeout> | undefined
@@ -1969,21 +2156,31 @@ export class MuseMspHost implements AgentHost {
               if (report && times?.turnId === started.turnId) times.report = report
               else if (report) this.turnTimes.set(command.threadId, { turnId: started.turnId, report })
             }
-            thread.status = 'running'
-            thread.lastTurn = { id: command.type === 'send' ? command.messageId : thread.lastTurn?.id ?? command.messageId, status: 'running' }
-            if (command.type === 'send') this.markTurn(command.threadId, 'running', command.messageId)
-            this.changed(command.threadId)
+            // A steer's turn can end before its acknowledgement comes back; the thread is not running again for it.
+            if (command.type === 'send' || this.activeTurns.get(command.threadId)?.turnId === active!.turnId) {
+              thread.status = 'running'
+              thread.lastTurn = { id: command.type === 'send' ? command.messageId : thread.lastTurn?.id ?? command.messageId, status: 'running' }
+              if (command.type === 'send') this.markTurn(command.threadId, 'running', command.messageId)
+              this.changed(command.threadId)
+            }
+            // Its user message would have come before its turn's end, which came first: the turn did not take it.
+            else if (generation === this.generation && this.processes.get(command.threadId) === entry) this.endSteerTurn(command.threadId, active!.turnId)
           } catch (error) {
             clearTimeout(timer); this.deliveries.delete(command.messageId)
             this.activePrompts.delete(command.threadId)
             if (error instanceof MuseRejected) {
-              alias.origins = alias.origins.filter(item => item !== origin); await this.persist()
+              alias.origins = alias.origins.filter(item => item !== origin); this.untrackSteer(command.threadId, origin); await this.persist()
               throw new Error(command.type === 'steer' ? 'Muse could not steer this turn. Nothing was sent; queue it as a follow-up instead.' : 'Muse rejected this prompt. Nothing was sent. Review the thread before retrying.', { cause: error })
             }
             throw error
           }
           try { await delivery }
-          catch (error) { this.activePrompts.delete(command.threadId); throw error }
+          catch (error) {
+            this.activePrompts.delete(command.threadId)
+            // The coordinator settles a steer not taken as soon as it hears; its saved record says so first.
+            if (error instanceof Error && error.message === STEER_NOT_TAKEN) await this.persistLatest()
+            throw error
+          }
           finally { clearTimeout(timer); this.deliveries.delete(command.messageId) }
           markSendStage(command.commandId, 'acknowledged')
           this.reaper.touch(command.threadId)
@@ -2034,7 +2231,10 @@ export class MuseMspHost implements AgentHost {
                 answers,
               })
             }
-            this.removeRequest(pending)
+            this.removeRequest(pending, false)
+            const active = this.activeTurns.get(command.threadId)
+            if (markThreadRunningAfterAnswer(this.threads.get(command.threadId), active?.messageId ?? active?.turnId)) this.changed(command.threadId)
+            this.emit()
           } catch (error) {
             if (error instanceof MuseRejected && (error.kind === 'approvalAlreadyResolved' || error.kind === 'userInputAlreadySettled')) { this.removeRequest(pending); return { accepted: true } }
             if (error instanceof MuseRejected && error.kind === 'approvalRequirementStale') {
@@ -2062,6 +2262,8 @@ export class MuseMspHost implements AgentHost {
           await entry.rpc.request('turn/interrupt', {
             commandId: museCommandId(), sessionId: alias.museSessionId, ...(active ? { turnId: active.turnId } : {}),
           })
+          // The stop returns with the turn ended in the thread's record, as Claude Code's and Codex's do, unless Muse never ends it.
+          if (active) await this.untilStoppedTurnEnds(command.threadId, active.turnId, entry, generation)
         } else if (command.type === 'compact-thread') {
           await this.open(command.threadId); this.assertGeneration(generation)
           if (!alias.museSessionId) throw new MuseUncertain('Muse has not confirmed this thread’s session.')
@@ -2087,16 +2289,17 @@ export class MuseMspHost implements AgentHost {
     finally { release?.() }
   }
   /** Re-read a loaded session whole: the fold recognises what it already holds and records only what is new. */
-  private async resync(id: string, expected?: ThreadProcess): Promise<void> {
+  /** Resolves true when the history it read was whole, so it settled the steers it showed were not taken (#1408). */
+  private async resync(id: string, expected?: ThreadProcess): Promise<boolean> {
     const generation = this.generation
     const entry = this.processes.get(id), alias = this.aliases[id]
-    if (!entry || (expected && entry !== expected) || !alias?.museSessionId || (!expected && !this.loaded.has(id))) return
+    if (!entry || (expected && entry !== expected) || !alias?.museSessionId || (!expected && !this.loaded.has(id))) return false
     const turnRevision = entry.turnRevision
     const beforeResume = this.modelRevisions(id)
     const resumed = sessionResumeSchema.parse(await entry.rpc.request('session/resume', {
       commandId: museCommandId(), sessionId: alias.museSessionId, excludeItems: false,
     }))
-    if (generation !== this.generation || this.processes.get(id) !== entry) return
+    if (generation !== this.generation || this.processes.get(id) !== entry) return false
     if (entry.watcher) await this.proveReviewer(id, entry, resumed.session)
     const items = resumed.history.items ?? resumed.history.snapshot?.state.items
     if (!items) throw new MuseUnreadable('Muse did not serve this thread’s history.')
@@ -2106,16 +2309,20 @@ export class MuseMspHost implements AgentHost {
     const running = resumed.session.status === 'running' || this.activeTurns.has(id) || this.activePrompts.has(id)
     if (this.confirmSession(id, alias, resumed.session, true) && !running) {
       await this.reapplyModel(id, alias, entry, resumed.session, beforeResume)
-      if (generation !== this.generation || this.processes.get(id) !== entry) return
+      if (generation !== this.generation || this.processes.get(id) !== entry) return false
     }
-    if (entry.turnRevision === turnRevision) this.reconcileLiveSession(id, resumed.session)
+    let whole: boolean
+    if (entry.turnRevision === turnRevision) { this.reconcileLiveSession(id, resumed.session); whole = this.settleResumedSteers(id, resumed) }
+    // A turn moved while this read was answered, so its session is stale, but a whole history still confirmed every steer
+    // Muse took before it and the stream every one since: the turns that ended meanwhile are settled from it (#1408).
+    else whole = wholeHistory(resumed.history)
     this.settleEndedTurn(id, resumed.session)
     const releaseRead = this.holdPendingRead(id)
     try {
       const revision = this.requestRevision
       const held = [...this.pending.values()].filter(pending => pending.threadId === id)
       const listed = listPendingSchema.parse(await entry.rpc.request('approval/listPending', { sessionId: alias.museSessionId }))
-      if (generation !== this.generation || this.processes.get(id) !== entry) return
+      if (generation !== this.generation || this.processes.get(id) !== entry) return false
       const restored = [...listed.approvals.map(approval => museApprovalPending(id, approval)),
         ...listed.userInputs.map(input => museUserInputPending(id, input))].filter(pending => this.requestUnchanged(pending, revision))
       const unchanged = held.filter(pending => this.pending.get(pending.request.id) === pending && this.requestUnchanged(pending, revision))
@@ -2126,6 +2333,57 @@ export class MuseMspHost implements AgentHost {
       }
       for (const pending of restored) this.present(pending, entry)
     } finally { releaseRead() }
+    return whole
+  }
+  /**
+   * A resume settles the steers whose turn it shows over (#1408), read after its history, which confirmed every steer Muse
+   * took. Only a whole history proves a steer absent: one served in part settles nothing. One saved without its turn
+   * settles now when no turn is running, and otherwise joins the running turn, whose end settles it. Steers inherited
+   * from a copy are not waiting here (`moveToCopy`). True when the history was whole.
+   */
+  private settleResumedSteers(id: string, resumed: z.infer<typeof sessionResumeSchema>): boolean {
+    const { history } = resumed, active = resumed.session.activeTurnId
+    if (!wholeHistory(history)) return false
+    const pending = this.unsettledSteers.get(id); if (!pending) return true
+    // Saved without its turn and absent from the whole history so far: the running turn's end settles it, as one sent into
+    // that turn would be, since a steer Muse took is confirmed before its turn ends.
+    const unknown = active ? pending.get(UNKNOWN_TURN) : undefined
+    if (active && unknown) {
+      pending.delete(UNKNOWN_TURN)
+      for (const origin of unknown) { origin.steerTurnId = active; this.trackSteer(id, origin) }
+    }
+    this.settleSteers(id, [...pending.keys()].filter(turnId => turnId !== active))
+    return true
+  }
+  /**
+   * Rebuilds `unsettledSteers` and `notTakenIds` from the saved threads; on connect only, never on the update path. An
+   * unconfirmed origin saved without its turn waits under `UNKNOWN_TURN`, except on a thread moved onto a copy, where
+   * nothing says whether it came before the copy.
+   */
+  private indexSteers(): void {
+    this.unsettledSteers.clear(); this.notTakenIds.clear()
+    for (const [id, alias] of Object.entries(this.aliases)) {
+      const notTaken: string[] = []
+      for (const origin of alias.origins) {
+        if (origin.notTaken) notTaken.push(origin.messageId)
+        else if (!origin.confirmed && !origin.inherited && (origin.steerTurnId || !alias.forkedMessages?.length)) this.trackSteer(id, origin)
+      }
+      if (notTaken.length) this.notTakenIds.set(id, notTaken.slice(-NOT_TAKEN_MESSAGE_IDS_MAX))
+    }
+  }
+  private trackSteer(id: string, origin: Origin): void {
+    const turnId = origin.steerTurnId ?? UNKNOWN_TURN
+    let turns = this.unsettledSteers.get(id)
+    if (!turns) this.unsettledSteers.set(id, turns = new Map())
+    let origins = turns.get(turnId)
+    if (!origins) turns.set(turnId, origins = new Set())
+    origins.add(origin)
+  }
+  private untrackSteer(id: string, origin: Origin): void {
+    const turnId = origin.steerTurnId ?? UNKNOWN_TURN, turns = this.unsettledSteers.get(id), origins = turns?.get(turnId)
+    if (!origins?.delete(origin)) return
+    if (!origins.size) turns!.delete(turnId)
+    if (!turns!.size) this.unsettledSteers.delete(id)
   }
   /** A resume can prove that work ended even when the stream lost its terminal event; its outcome remains unknown. */
   private reconcileLiveSession(id: string, session: MuseSession): void {
@@ -2174,6 +2432,7 @@ export class MuseMspHost implements AgentHost {
     }
     this.activeTurns.clear()
     if (ended) void this.persist().catch(() => undefined)
+    for (const id of [...this.background.keys()]) this.backgroundGone(id)
     for (const entry of this.processes.values()) this.closeProcess(entry)
     this.processes.clear(); this.outdated.clear(); this.state.connected = false; delete this.state.sandboxDisabled; this.emit()
   }

@@ -3,10 +3,12 @@ import React, { useCallback, useEffect, useRef, useState, type KeyboardEvent, ty
 import { Globe, Minimize2, PanelRight, Pause, Play, X } from 'lucide-react'
 import { useLingui } from '@lingui/react/macro'
 import type { AgentState } from '../../../shared/agents'
-import type { BrowserBounds, BrowserBridge, BrowserPage } from '../../../shared/browser'
-import { pageLabel, useThreadBrowser, useBrowserTasks } from './browserStore'
+import { asksEveryTime, type BrowserBounds, type BrowserBridge, type BrowserPage, type BrowserTask } from '../../../shared/browser'
+import { useOwlFeature } from '../state/owlFeature'
+import { pageLabel, useThreadBrowser, useThreadBrowserTasks, type ThreadBrowser } from './browserStore'
 import { useBrowserPageMount } from './useBrowserPageMount'
 import { useOverlayOpen } from './browserOverlay'
+import { HostPageView, threadHost, type ThreadHost } from './HostPageView'
 import { toolsTarget, useToolsPanelChrome, type ToolsPanelStore } from './toolsPanelStore'
 import {
   browserPlayerStore, clampBrowserPlayerRect, BROWSER_PLAYER_MOVE_STEP, BROWSER_PLAYER_MOVE_STEP_LARGE,
@@ -27,22 +29,41 @@ function pageHost(page: BrowserPage | undefined): string {
  * elsewhere steps aside for it): passing anything narrower here would make the player's own marker read as an
  * overlay over its own frame, since a ref only excludes elements *inside* it, never its own ancestors.
  */
-function BrowserPlayerFrame({ page, mount, boundary }: {
+function BrowserPlayerFrame({ page, mount, boundary, threadId, bridge, onHost }: {
   readonly page: BrowserPage | undefined
   readonly mount: (bounds: BrowserBounds | null) => void
   readonly boundary: React.RefObject<HTMLElement | null>
+  readonly threadId: string
+  readonly bridge: BrowserBridge | undefined
+  /** A paired host's page floats from its pictures (ADR-0198, decision 5), so nothing native is mounted for it. */
+  readonly onHost: ThreadHost | undefined
 }): ReactNode {
   const { t } = useLingui()
   const host = useRef<HTMLDivElement>(null)
   const covered = useOverlayOpen(boundary, host)
-  const show = page !== undefined && page.status !== 'unavailable' && covered === false
+  const show = !onHost && page !== undefined && page.status !== 'unavailable' && covered === false
   useBrowserPageMount(host, show, mount)
   return <div className="browser-player__frame">
     {!page ? null : page.status === 'unavailable' ? <p className="browser-player__frame-note tt-paragraph">{t`This page could not load.`}</p>
+      : onHost ? <HostPageView key={page.id} page={page} threadId={threadId} bridge={bridge} shown connected={onHost.connected} link={onHost.link} />
       : <div ref={host} className="browser-player__viewport" data-covered={covered || undefined}>
         {covered ? <p className="browser-player__frame-note tt-paragraph">{t`The page steps aside while a menu or dialog is open.`}</p> : null}
       </div>}
   </div>
+}
+
+/** The task the player shows for a thread: its newest, never one on the test iPhone, which floats in the phone player (ADR-0045). */
+export function playerTask(tasks: readonly BrowserTask[], threadId: string): BrowserTask | undefined {
+  // A background page (ADR-0220) floats only when it waits for the user's answer.
+  return tasks.find(item => item.threadId === threadId && !item.device && (!item.background || item.pendingAction !== null))
+}
+
+/**
+ * Whether the player has a page to draw for `task`. On the quiet pane (ADR-0154; Owl), a task whose page has closed
+ * has nothing left to float. Float the browser over the thread asks the same before it is offered.
+ */
+export function playerHasPage(task: BrowserTask, browser: ThreadBrowser | undefined, quiet: boolean): boolean {
+  return !(quiet && browser?.status === 'ready' && !browser.pages.some(item => item.id === task.pageId))
 }
 
 export interface BrowserPlayerProps {
@@ -64,13 +85,15 @@ export interface BrowserPlayerProps {
 export function BrowserPlayer({ state, focusedThreadId, bridge, store, autoShow = true, playerStore = browserPlayerStore }: BrowserPlayerProps): ReactNode {
   const { t } = useLingui()
   const chrome = useToolsPanelChrome(store)
-  const tasks = useBrowserTasks(store.browser)
-  // Sotto's browser is this computer's, so a remote host's threads have no tasks here to watch.
-  const ids = state.host.threads.filter(thread => !thread.remoteHost).map(thread => thread.id).join('\n')
+  const quietBrowser = useOwlFeature('quiet-browser')
+  const tasks = useThreadBrowserTasks(store.browser, focusedThreadId)
+  // A remote host's threads have tasks here to watch only where its browser reaches this computer (ADR-0198).
+  const hostedBrowser = useOwlFeature('paired-host-browser') && quietBrowser
+  const ids = state.host.threads.filter(thread => !thread.remoteHost || hostedBrowser && threadHost(state, thread.id)?.browser === true).map(thread => thread.id).join('\n')
   useEffect(() => { store.browser.watchTasks(bridge, ids.split('\n').filter(Boolean)) }, [bridge, store, ids])
 
   // The test iPhone's tasks float in the phone player instead (ADR-0045).
-  const task = focusedThreadId === null ? undefined : tasks.find(item => item.threadId === focusedThreadId && !item.device && state.host.threads.some(thread => thread.id === item.threadId))
+  const task = focusedThreadId === null || !state.host.threads.some(thread => thread.id === focusedThreadId) ? undefined : playerTask(tasks, focusedThreadId)
   const threadId = task?.threadId ?? null
   const taskId = task?.id
   useEffect(() => { if (threadId && taskId) playerStore.taskSeen(threadId, taskId, autoShow) }, [threadId, taskId, autoShow, playerStore])
@@ -97,8 +120,11 @@ export function BrowserPlayer({ state, focusedThreadId, bridge, store, autoShow 
   if (!task || !threadId) return null
   const thread = state.host.threads.find(item => item.id === threadId)
   if (!thread) return null
-  const dockedSame = chrome.open && chrome.surface === 'browser' && toolsTarget(chrome, focusedThreadId) === threadId && threadBrowser?.activePageId === task.pageId
-  if (visibility === 'hidden' || dockedSame) return null
+  const browserInTools = chrome.open && chrome.surface === 'browser' && toolsTarget(chrome, focusedThreadId) === threadId
+  // The quiet pane (ADR-0154; Owl) keeps the player away while Tools shows this thread's browser on any page: the two
+  // share one place to draw a page, and the pane's strip offers the agent's page when it is not the one shown.
+  const dockedSame = browserInTools && (quietBrowser || threadBrowser?.activePageId === task.pageId)
+  if (visibility === 'hidden' || dockedSame || !playerHasPage(task, threadBrowser, quietBrowser)) return null
   // Measure the pane only when drawing the player. `rectFor` remains the one default for drawing, dragging and resizing.
   const rect = rawRect ? clampBrowserPlayerRect(rawRect, size) : playerStore.rectFor(size)
 
@@ -206,13 +232,13 @@ export function BrowserPlayer({ state, focusedThreadId, bridge, store, autoShow 
       <button type="button" className="files-icon tt-focusable" aria-label={t`Shrink the browser to a pill`} title={t`Shrink`} onClick={shrinkToPill}><Minimize2 size={15} aria-hidden="true" /></button>
       <button type="button" className="files-icon tt-focusable" aria-label={t`Hide the browser; the agent keeps working`} title={t({ message: 'Hide', comment: 'Hides the browser player.' })} onClick={hideToComposer}><X size={15} aria-hidden="true" /></button>
     </div>
-    <BrowserPlayerFrame page={page} mount={mount} boundary={playerRoot} />
+    <BrowserPlayerFrame page={page} mount={mount} boundary={playerRoot} threadId={threadId} bridge={bridge} onHost={thread.remoteHost ? threadHost(state, threadId) : undefined} />
     <div className="browser-player__foot">
       {task.pendingAction ? <div className="browser-player__request" role="group" aria-label={t`Browser action permission`}>
         <p>{task.pendingAction.description}</p>
         <div className="browser-player__request-row">
           <button type="button" className="tt-button tt-button--primary tt-focusable" disabled={answering || task.status === 'paused'} onClick={() => answer(true)}>{t`Allow once`}</button>
-          <button type="button" className="tt-button tt-focusable" aria-label={t`Allow this thread to use the browser without asking`} title={t`Allow this thread to use the browser without asking`} disabled={answering || task.status === 'paused'} onClick={() => answer(true, true)}>{t`Allow this thread`}</button>
+          {asksEveryTime(task.pendingAction) ? null : <button type="button" className="tt-button tt-focusable" aria-label={t`Allow this thread to use the browser without asking`} title={t`Allow this thread to use the browser without asking`} disabled={answering || task.status === 'paused'} onClick={() => answer(true, true)}>{t`Allow this thread`}</button>}
           <button type="button" className="tt-button tt-focusable" disabled={answering} onClick={() => answer(false)}>{t`Deny`}</button>
         </div>
       </div> : null}

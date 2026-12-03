@@ -80,6 +80,19 @@ final class ThreadPageTests: XCTestCase {
                        ["step-old", "step-hidden", "message-ask", "step-placed", "step-now", "message-reply"])
     }
 
+    func testAStepSitsUnderTheMessageItNamesWhateverItsSequence() throws {
+        // The step cap gave the first reply's steps sequences past the second reply's (#2328, #2330). Read by sequence alone they
+        // all sat after the last reply, leaving the first reply bare.
+        let messages = [try message("ask", "user", at: "00:00"), try message("first", "assistant", at: "01:00"),
+                        try message("second", "assistant", at: "03:00")]
+        let steps = [try step("late-a", 10, at: "01:10", after: "first"), try step("late-b", 11, at: "01:20", after: "first"),
+                     try step("now", 3, at: "03:10", after: "second"), try step("untimed", 4)]
+        XCTAssertEqual(order(messages, steps),
+                       ["message-ask", "message-first", "step-late-a", "step-late-b", "message-second", "step-now", "step-untimed"])
+        XCTAssertEqual(order(messages, steps, earlier: true),
+                       ["message-ask", "message-first", "step-late-a", "step-late-b", "message-second", "step-now", "step-untimed"])
+    }
+
     func testNoStepsAndNoMessages() throws {
         XCTAssertEqual(order([], []), [])
         XCTAssertEqual(order([try message("ask", "user")], []), ["message-ask"])
@@ -93,6 +106,24 @@ final class ThreadPageTests: XCTestCase {
         XCTAssertEqual(items.map(\.id), ["message-ask", "steps-read", "message-reply", "steps-test"])
         guard case .steps(let run) = items[1] else { return XCTFail("Expected a run of steps") }
         XCTAssertEqual(run.map(\.id), ["read", "edit"])
+    }
+
+    func testTheLatestTurnsBeginAtTheirFirstMessageFromTheUser() throws {
+        var messages: [Message] = []
+        var steps: [Activity] = []
+        for turn in 0..<4 {
+            messages.append(try message("ask-\(turn)", "user", at: "0\(turn):00"))
+            steps.append(try step("read-\(turn)", turn + 1, at: "0\(turn):10"))
+            messages.append(try message("reply-\(turn)", "assistant", at: "0\(turn):20"))
+        }
+        let items = ThreadTimeline.items(messages: messages, activities: steps)
+        XCTAssertEqual(items[ThreadTimeline.latestTurnsStart(items, turns: 2)].id, "message-ask-2")
+        XCTAssertEqual(ThreadTimeline.latestTurnsStart(items, turns: 4), 0, "Exactly as many turns as asked: all of them")
+        XCTAssertEqual(ThreadTimeline.latestTurnsStart(items, turns: 9), 0, "Fewer turns than asked: all of them")
+        XCTAssertEqual(ThreadTimeline.latestTurnsStart(items, turns: 0), items.count)
+        XCTAssertEqual(ThreadTimeline.latestTurnsStart([]), 0)
+        let answersOnly = ThreadTimeline.items(messages: [try message("a", "assistant"), try message("b", "assistant")], activities: [])
+        XCTAssertEqual(ThreadTimeline.latestTurnsStart(answersOnly, turns: 1), 0, "No message from the user: all of it")
     }
 
     func testMessagesCarryTheirTimeThroughAStreamedAppend() throws {

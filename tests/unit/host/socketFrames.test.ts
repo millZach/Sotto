@@ -350,7 +350,80 @@ const history = (bytes: number): string => {
   return value.slice(0, bytes)
 }
 
+/** A peer that has stopped reading: nothing the host writes ever leaves the stream, so it all stays unread. */
+function stalled(deflate: boolean) {
+  const stream = new Duplex({ read() {}, write() { /* never written out */ } })
+  const frames = new SocketFrames(stream, false, () => {}, { deflate })
+  return { frames, stream }
+}
+
 describe('permessage-deflate', () => {
+  // ADR-0025, November 15, 2026 amendment (#2446): for text messages, what is held for a peer that is not reading is
+  // counted as it is on the wire, frame headers included, and the message being sent at its uncompressed size.
+  it.each([['ASCII', history(DEFLATE_SYNC_MAX_BYTES)], ['two-byte UTF-8', 'é'.repeat(DEFLATE_SYNC_MAX_BYTES / 2)]])('closes a plain peer that stops reading once its next %s message would pass two frame limits, headers written included', (_kind, text) => {
+    const bytes = Buffer.byteLength(text), cap = HOST_MAX_FRAME_BYTES * 2
+    // A payload over 65,535 bytes goes from the host, unmasked, under a 10-byte header: 2, and an 8-byte length.
+    const header = 10, plain = stalled(false)
+    let accepted = 0
+    while (plain.frames.sendText(text)) accepted++
+    expect(plain.stream.destroyed).toBe(true)
+    expect(accepted).toBe(Math.floor((cap - bytes) / (bytes + header)) + 1)
+    expect(accepted * (bytes + header)).toBeLessThanOrEqual(cap + header)
+  })
+
+  // #2602: a pong to a ping, and a close reply, were checked against what was written alone, so a peer that stopped reading
+  // but kept pinging while large messages waited to be compressed had both full, about 64 MiB held.
+  it('closes a peer that stops reading but keeps pinging once its pongs and its queued messages would pass two frame limits', () => {
+    const { frames, stream } = stalled(true), cap = HOST_MAX_FRAME_BYTES * 2
+    const queue = frames as unknown as { queuedBytes: number }
+    // Two messages that compress off the loop, so they wait in the queue while the pings come.
+    const large = 'x'.repeat(HOST_MAX_FRAME_BYTES - 1024)
+    expect(frames.sendText(large)).toBe(true)
+    expect(frames.sendText(large)).toBe(true)
+    // Each counts a frame header's room too, 14 bytes (#2610).
+    expect(queue.queuedBytes).toBe(2 * (large.length + 14))
+    const ping = masked(Buffer.alloc(125, 7), 9)
+    let held = 0
+    for (let sent = 0; sent < 300_000 && !stream.destroyed; sent++) {
+      frames.feed(ping)
+      if (!stream.destroyed) held = Math.max(held, stream.writableLength + queue.queuedBytes)
+    }
+    expect(stream.destroyed).toBe(true)
+    // Never more than two frame limits held, but for the 2-byte header of the pong written last: a pong is checked at its
+    // payload's size, at most 125 bytes (#2610).
+    expect(held).toBeLessThanOrEqual(cap + 2)
+  })
+
+  // #2610: a queued message counted at its payload alone was refused when written, the headers written before it having
+  // taken the room, and the connection closed partway through messages it had accepted.
+  it('writes every message it queued for a peer that stops reading, up to the cap', async () => {
+    const { frames, stream } = stalled(true), cap = HOST_MAX_FRAME_BYTES * 2
+    const queue = frames as unknown as { queuedBytes: number }
+    // One message compressed off the loop, and plain ones queued behind it until the next would not fit.
+    expect(frames.sendText(history(DEFLATE_SYNC_MAX_BYTES + 6 * 1024))).toBe(true)
+    const small = 'x'.repeat(1000)
+    let accepted = 0
+    while (queue.queuedBytes + small.length <= cap) { expect(frames.sendText(small)).toBe(true); accepted++ }
+    expect(accepted).toBeGreaterThan(30_000)
+    await vi.waitFor(() => expect(queue.queuedBytes).toBe(0))
+    expect(stream.destroyed).toBe(false)
+    expect(stream.writableLength).toBeLessThanOrEqual(cap)
+  })
+
+  it('holds a compressed peer that stops reading to what is written on the wire, counting the message sent at its own size', () => {
+    const text = history(DEFLATE_SYNC_MAX_BYTES), cap = HOST_MAX_FRAME_BYTES * 2
+    const accepted = Math.floor((cap - text.length) / (text.length + 10)) + 1
+    // The same messages compressed take far less of the cap, so twice as many leave the connection open.
+    const packed = stalled(true)
+    for (let sent = 0; sent < accepted * 2; sent++) expect(packed.frames.sendText(text)).toBe(true)
+    expect(packed.stream.writableLength).toBeLessThan(cap / 4)
+    expect(packed.stream.destroyed).toBe(false)
+    // Near the cap, a message that would compress to a few kilobytes still counts at its own size, and closes it.
+    Object.defineProperty(packed.stream, 'writableLength', { value: cap - text.length + 1 })
+    expect(packed.frames.sendText(text)).toBe(false)
+    expect(packed.stream.destroyed).toBe(true)
+  })
+
   it.each([[2 * 1024, 'at once'], [DEFLATE_SYNC_MAX_BYTES + 1, 'off the loop'], [4 * 1024 * 1024, 'off the loop']])('round-trips a %i-byte message compressed %s in both directions', async size => {
     const client = deflating(true), server = deflating(false), text = history(size)
     server.frames.sendText(text); await server.frames.drained()
@@ -449,7 +522,8 @@ describe('permessage-deflate', () => {
   })
 
   it('applies the unread-output cap to the size of messages still compressing', () => {
-    const server = deflating(false), whole = history(HOST_MAX_FRAME_BYTES)
+    // Two that fill the cap with a frame header's room each, which a queued message counts too (#2610).
+    const server = deflating(false), whole = history(HOST_MAX_FRAME_BYTES - 14)
     expect(server.frames.sendText(whole)).toBe(true)
     expect(server.frames.sendText(whole)).toBe(true)
     expect(server.frames.sendText(history(2 * 1024))).toBe(false)

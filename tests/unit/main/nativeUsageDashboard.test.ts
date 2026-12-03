@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -8,14 +8,14 @@ import { NativeUsage, tokenCount } from '../../../src/main/agents/nativeUsage'
 import { UsageStore } from '../../../src/main/agents/usageStore'
 import type { UsageTokenObservation } from '../../../src/shared/usageDashboard'
 import { usageTokenObservationSchema } from '../../../src/shared/usageDashboard'
-import { CodexAppServerHost } from '../../../src/main/agents/codex'
-import { ClaudeStreamJsonHost } from '../../../src/main/agents/claude'
+import { CodexAppServerHost } from '../../../src/main/agents/providers/codex/codex'
+import { ClaudeStreamJsonHost } from '../../../src/main/agents/providers/claude/claude'
 import { GrokAcpHost } from '../../../src/main/agents/grok'
 import { ConfiguredProviderHost, providerEntityId } from '../../../src/main/agents/providerSwitch'
 import { SottoThreadHost, ThreadRegistry } from '../../../src/main/agents/threads'
 import { FakeProviderHost } from '../../fixtures/fakeProviderHost'
 import type { AgentHostSnapshot } from '../../../src/shared/agents'
-import type { ClaudeFrame } from '../../../src/main/agents/claudeProtocol'
+import type { ClaudeFrame } from '../../../src/main/agents/providers/claude/claudeProtocol'
 
 const roots: string[] = []
 const drains: Array<() => Promise<void>> = []
@@ -53,7 +53,9 @@ describe('Owl native numeric projection', () => {
     const visited: UsageTokenObservation[] = []; usage.visitUsage('thread', row => visited.push(row)); expect(visited).toEqual([])
     expect(usage.get('thread')?.total).toMatchObject({ input: 35, output: 3, cached: 10, cacheWrite: 20, cacheWrite5m: 8, cacheWrite1h: 12 })
     await usage.flushed()
-    const ledger = JSON.parse(await readFile(join(root, 'claude-usage.json'), 'utf8')).thread
+    // The thread's ledger file, of the one thread here (#555).
+    const directory = join(root, 'claude-usage')
+    const ledger = JSON.parse(await readFile(join(directory, (await readdir(directory))[0]!), 'utf8')).ledger
     expect(Object.keys(ledger.entries['native-message-secret']).sort()).toEqual(['model', 'rate', 'tokens', 'usd'])
   })
   it('uses whole Claude replacements and hashes parent groups, preserving genuine dates through replay', async () => {
@@ -522,6 +524,27 @@ describe('native subscription metadata seam', () => {
     expect(quota.windows[0]).toMatchObject({ durationMinutes: 10080, resetsAt: '2026-10-19T00:00:00.000Z' })
     expect(quota.windows[0]?.usedPercent).toBeUndefined()
   })
+  it('keeps a failed Grok quota refresh showing as failed on the plain read that follows, until a read succeeds (#1462)', async () => {
+    const { root } = await fixture('grok')
+    const host = new GrokAcpHost(root, { usageEnabled: true })
+    const native = host as unknown as { state: AgentHostSnapshot; executable: string; spawn(): unknown; identify(probe: unknown): Promise<unknown>; authenticate(probe: unknown): Promise<void> }
+    native.state.connected = true; native.executable = 'native'
+    let refuse = false
+    vi.spyOn(native, 'spawn').mockReturnValue({ close: vi.fn(), request: async (method: string, _params: unknown, apply: (value: unknown) => void) => {
+      if (refuse) throw new Error('billing refused')
+      apply({ config: { currentPeriod: { type: 'USAGE_PERIOD_TYPE_WEEKLY', start: '2026-10-12T00:00:00Z', end: '2026-10-19T00:00:00Z' } } })
+    } })
+    vi.spyOn(native, 'identify').mockResolvedValue({ protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [{ id: 'cached_token' }], _meta: { agentVersion: '1.0.50' } })
+    vi.spyOn(native, 'authenticate').mockResolvedValue()
+    const good = await host.readProviderQuota!('grok', true)
+    refuse = true
+    expect(await host.readProviderQuota!('grok', true)).toMatchObject({ status: 'error', reason: 'read-failed' })
+    expect(await host.readProviderQuota!('grok', false)).toMatchObject({ status: 'error', reason: 'read-failed', windows: good.windows })
+    refuse = false
+    const readAgain = await host.readProviderQuota!('grok', true)
+    expect(await host.readProviderQuota!('grok', false)).toMatchObject({ windows: readAgain.windows })
+    expect((await host.readProviderQuota!('grok', false)).status).not.toBe('error')
+  })
 })
 
 it('maps native thread IDs before observing or visiting usage and qualifies model IDs once', async () => {
@@ -533,7 +556,7 @@ it('maps native thread IDs before observing or visiting usage and qualifies mode
   const row: UsageTokenObservation = { providerId: 'codex', threadId: 'session-workshop', recordKey: 'a'.repeat(64), modelId: 'gpt-5', tokens: { input: 10, output: 1 }, phase: 'live', partial: false }
   native.visitUsage = (id, visitor) => { expect(id).toBe('session-workshop'); visitor(row) }
   const wrapped = new SottoThreadHost('codex', native, registry)
-  const host = new ConfiguredProviderHost({ hosts: { codex: wrapped, claude: new FakeProviderHost(), grok: new FakeProviderHost(), devin: new FakeProviderHost(), muse: new FakeProviderHost(), opencode: new FakeProviderHost(), cursor: new FakeProviderHost(), deepseek: new FakeProviderHost() }, provider: () => 'codex', threadProvider: id => registry.byThread(id)?.provider })
+  const host = new ConfiguredProviderHost({ hosts: { codex: wrapped, claude: new FakeProviderHost(), grok: new FakeProviderHost(), devin: new FakeProviderHost(), muse: new FakeProviderHost(), opencode: new FakeProviderHost(), cursor: new FakeProviderHost(), deepseek: new FakeProviderHost(), antigravity: new FakeProviderHost(), hermes: new FakeProviderHost() }, provider: () => 'codex', threadProvider: id => registry.byThread(id)?.provider })
   const seen: UsageTokenObservation[] = []; const off = host.subscribeUsage!(value => seen.push(value))
   const before = wrapped.subscribeUsage!(value => seen.push(value))
   expect(listener).toBeUndefined(); await registry.load()
@@ -551,7 +574,7 @@ it('drops numeric callbacks retained from a previous provider connection', async
   const native = new FakeProviderHost() as FakeProviderHost & { subscribeUsage: (listener: (record: UsageTokenObservation) => void) => () => void }
   const callbacks: Array<(record: UsageTokenObservation) => void> = []
   native.subscribeUsage = listener => { callbacks.push(listener); return () => undefined }
-  const host = new ConfiguredProviderHost({ hosts: { codex: native, claude: new FakeProviderHost(), grok: new FakeProviderHost(), devin: new FakeProviderHost(), muse: new FakeProviderHost(), opencode: new FakeProviderHost(), cursor: new FakeProviderHost(), deepseek: new FakeProviderHost() }, provider: () => 'codex' })
+  const host = new ConfiguredProviderHost({ hosts: { codex: native, claude: new FakeProviderHost(), grok: new FakeProviderHost(), devin: new FakeProviderHost(), muse: new FakeProviderHost(), opencode: new FakeProviderHost(), cursor: new FakeProviderHost(), deepseek: new FakeProviderHost(), antigravity: new FakeProviderHost(), hermes: new FakeProviderHost() }, provider: () => 'codex' })
   const seen: UsageTokenObservation[] = []; const off = host.subscribeUsage!(row => seen.push(row))
   const row: UsageTokenObservation = { providerId: 'codex', threadId: 'thread', recordKey: 'b'.repeat(64), modelId: 'gpt-5', tokens: { input: 1, output: 2 }, phase: 'live', partial: false }
   await host.connect('codex'); const old = callbacks[0]!

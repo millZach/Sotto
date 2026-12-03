@@ -10,18 +10,21 @@ on:
   schedule:
     - cron: '0 10 * * 1'
 
-# A newer push to the same branch or pull request cancels the run it supersedes. The weekly run has a group of
-# its own, so it neither cancels a push to main nor is cancelled by one.
+# A newer push to the same pull request cancels the run it supersedes. A push to main does not cancel the run under
+# way, so main's runs finish and Gates on main catches two pull requests that break each other: when merges cancelled
+# it, 43 of the last 50 runs on main were cancelled (October 28, 2026). One run on main goes at a time; GitHub keeps
+# only the newest waiting run, which covers the merges before it. The weekly run has a group of its own, so it
+# neither waits for a push to main nor holds one up.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
   # Decides which of the slower jobs a pull request needs. A push to main runs every job but the iOS one, which
-  # runs only when what it reads changed since the last push run that passed; the weekly run runs every job.
+  # runs only when what it reads changed since the last push run on main that ran; the weekly run runs every job.
   # The test shards run unless every changed file is a document; then the checks job runs only the tests that
   # read the repository's own documents. The host job runs unless every changed file is in an area it cannot
   # reach; the iOS job runs only when the native client, the protocol it mirrors or this file changed.
@@ -35,6 +38,7 @@ jobs:
       actions: read
     outputs:
       host: ${{ steps.areas.outputs.host }}
+      rust: ${{ steps.areas.outputs.rust }}
       ios: ${{ steps.areas.outputs.ios }}
       coreml: ${{ steps.areas.outputs.coreml }}
       package: ${{ steps.areas.outputs.package }}
@@ -55,45 +59,52 @@ jobs:
         run: |
           # The iOS job reads only the native client, the host protocol its wire types mirror and this file.
           ios_paths='^(apps/ios/|src/shared/hostProtocol\.ts$|\.github/workflows/ci\.yml$)'
+          # The Rust host job reads the Cargo workspace, its dependency policy, its parity/launch/engine tests, launch script, build/release wiring and this file,
+          # and the Node host, protocol, referee harness and gap list its command and hello parity test compares the Rust host with (#2876).
+          # Node's cut of activity bodies and its fixture are what the Rust host's own cut is held to.
+          rust_paths='^(crates/|Cargo\.toml$|Cargo\.lock$|deny\.toml$|tests/integration/rust(Host|LocalEngine)[^/]*\.test\.ts$|src/main/hosts/launchScript\.ts$|src/main/agents/threadStore\.ts$|src/main/storage/atomicJsonStore\.ts$|src/main/agents/legacyAliases\.ts$|tests/integration/rustHostNodeStores\.ts$|tests/integration/rustHostParityProbes\.ts$|tests/fixtures/nodeHostStores/|tests/fixtures/rustHostParityGaps\.json$|src/host/|src/shared/(hostProtocol|agents|activityBodies)\.ts$|tests/fixtures/activityBodies\.json$|tests/referee/|src/main/agents/(antigravity|cursor|devin|grok|hermes|muse|opencode)\.ts$|src/main/agents/providers/(claude/claude|codex/codex)\.ts$|scripts/build-rust-host\.mjs$|\.github/workflows/rust-host-release\.yml$|\.github/workflows/ci\.yml$)'
           # The Core ML speech helper job reads only the Swift helper, its build script and this file.
           coreml_paths='^(native/coreml-asr/|scripts/build-coreml-asr\.mjs$|\.github/workflows/ci\.yml$)'
           if [ "$EVENT" = "push" ]; then
             # A push to main runs every job, the backstop for two pull requests that break each other, except the
-            # iOS job when nothing it reads changed since the last push run on main that finished green: no pair of
-            # pull requests can break it then. A run the next merge cancelled, or one that failed, proved nothing,
-            # so its commits stay in the range until a run passes. That commit is fetched without file contents,
-            # since only the names of the changed files are read. When it cannot be found or read, the job runs.
+            # iOS job when nothing it reads changed since the last push run on main that ran: that run's iOS job
+            # covered the commits before it. Runs on main go one at a time and are not cancelled once they start,
+            # so the newest finished run that was not cancelled is the one just before this; a run cancelled while
+            # waiting never ran, so its commits stay in the range. A failed iOS run is not carried forward (the
+            # weekly run is the backstop for that). The commit is fetched without file contents, since only the
+            # names of the changed files are read. When it cannot be found or read, the job runs.
             ios=true
-            passed=$(gh api "repos/$REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" \
-              --jq '.workflow_runs[0].head_sha // empty' || true)
-            if [ -n "$passed" ] \
-              && { git cat-file -e "$passed^{commit}" 2>/dev/null || git fetch --quiet --depth=1 --filter=blob:none origin "$passed"; }; then
-              unproven=$(git diff --no-renames --name-only "$passed" HEAD)
+            previous=$(gh api "repos/$REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=completed&per_page=30" \
+              --jq '[.workflow_runs[] | select(.conclusion != "cancelled")][0].head_sha // empty' || true)
+            if [ -n "$previous" ] \
+              && { git cat-file -e "$previous^{commit}" 2>/dev/null || git fetch --quiet --depth=1 --filter=blob:none origin "$previous"; }; then
+              unproven=$(git diff --no-renames --name-only "$previous" HEAD)
               if ! grep -qE "$ios_paths" <<< "$unproven"; then ios=false; fi
             fi
-            echo "host=true" >> "$GITHUB_OUTPUT"; echo "ios=$ios" >> "$GITHUB_OUTPUT"; echo "coreml=true" >> "$GITHUB_OUTPUT"; echo "package=true" >> "$GITHUB_OUTPUT"; echo "desktop=true" >> "$GITHUB_OUTPUT"; echo "tests=full" >> "$GITHUB_OUTPUT"
-            echo "Push to main: every job runs. iOS job: $ios (changes since ${passed:-no passing run})."
+            echo "host=true" >> "$GITHUB_OUTPUT"; echo "rust=true" >> "$GITHUB_OUTPUT"; echo "ios=$ios" >> "$GITHUB_OUTPUT"; echo "coreml=true" >> "$GITHUB_OUTPUT"; echo "package=true" >> "$GITHUB_OUTPUT"; echo "desktop=true" >> "$GITHUB_OUTPUT"; echo "tests=full" >> "$GITHUB_OUTPUT"
+            echo "Push to main: every job runs. iOS job: $ios (changes since ${previous:-no earlier run})."
             exit 0
           fi
           if [ "$EVENT" != "pull_request" ]; then
-            echo "host=true" >> "$GITHUB_OUTPUT"; echo "ios=true" >> "$GITHUB_OUTPUT"; echo "coreml=true" >> "$GITHUB_OUTPUT"; echo "package=true" >> "$GITHUB_OUTPUT"; echo "desktop=true" >> "$GITHUB_OUTPUT"; echo "tests=full" >> "$GITHUB_OUTPUT"; exit 0
+            echo "host=true" >> "$GITHUB_OUTPUT"; echo "rust=true" >> "$GITHUB_OUTPUT"; echo "ios=true" >> "$GITHUB_OUTPUT"; echo "coreml=true" >> "$GITHUB_OUTPUT"; echo "package=true" >> "$GITHUB_OUTPUT"; echo "desktop=true" >> "$GITHUB_OUTPUT"; echo "tests=full" >> "$GITHUB_OUTPUT"; exit 0
           fi
           # A pull request checks out its merge commit; its first parent is the base branch.
           # --no-renames lists a moved file at both paths, so moving one into a skipped area still counts its old area.
           files=$(git diff --no-renames --name-only HEAD^1 HEAD)
           if [ -z "$files" ]; then
-            echo "host=true" >> "$GITHUB_OUTPUT"; echo "ios=true" >> "$GITHUB_OUTPUT"; echo "coreml=true" >> "$GITHUB_OUTPUT"; echo "package=true" >> "$GITHUB_OUTPUT"; echo "desktop=true" >> "$GITHUB_OUTPUT"; echo "tests=full" >> "$GITHUB_OUTPUT"; exit 0
+            echo "host=true" >> "$GITHUB_OUTPUT"; echo "rust=true" >> "$GITHUB_OUTPUT"; echo "ios=true" >> "$GITHUB_OUTPUT"; echo "coreml=true" >> "$GITHUB_OUTPUT"; echo "package=true" >> "$GITHUB_OUTPUT"; echo "desktop=true" >> "$GITHUB_OUTPUT"; echo "tests=full" >> "$GITHUB_OUTPUT"; exit 0
           fi
-          host=false; ios=false; coreml=false; package=false
+          host=false; rust=false; ios=false; coreml=false; package=false
           # Each test reads the list from a here-string, not a pipe: the step runs under pipefail, and grep -q stops
           # at its first match, so on a long list printf dies writing to the closed pipe and the test reads as false.
-          if grep -qvE '^(src/renderer/|src/preload/|apps/ios/|docs/|artifacts/|design/|handoff/|tests/e2e/|tests/unit/renderer/|tests/perf/|[^/]+\.md$)' <<< "$files" \
+          if grep -qvE '^(src/renderer/|src/preload/|apps/ios/|crates/|Cargo\.toml$|Cargo\.lock$|deny\.toml$|docs/|artifacts/|design/|handoff/|tests/e2e/|tests/unit/renderer/|tests/perf/|[^/]+\.md$)' <<< "$files" \
             || grep -qxE 'THIRD_PARTY_NOTICES\.md' <<< "$files"; then host=true; fi
+          if grep -qE "$rust_paths" <<< "$files"; then rust=true; fi
           if grep -qE "$ios_paths" <<< "$files"; then ios=true; fi
           if grep -qE "$coreml_paths" <<< "$files"; then coreml=true; fi
           # Packaging reads everything but the documents, the tests and the native phone clients, except the root
           # README, licence and notices that the package ships.
-          if grep -qvE '^(docs/|artifacts/|design/|handoff/|tests/|apps/ios/|apps/android/|[^/]+\.md$)' <<< "$files" \
+          if grep -qvE '^(docs/|artifacts/|design/|handoff/|tests/|apps/ios/|apps/android/|crates/|Cargo\.toml$|Cargo\.lock$|deny\.toml$|[^/]+\.md$)' <<< "$files" \
             || grep -qE '^(README\.md|LICENSE\.md|THIRD_PARTY_NOTICES\.md)' <<< "$files"; then package=true; fi
           # The desktop check follows packaging's app filter and also checks changes to its Electron journeys and fixtures.
           desktop=$package
@@ -103,59 +114,8 @@ jobs:
           # evidence notes, notices, file encoding). Anything else, including a new top-level file, runs it all.
           tests=docs
           if grep -qvE '^(docs/|artifacts/|design/|handoff/|[^/]+\.md$|\.gitignore$)' <<< "$files"; then tests=full; fi
-          echo "host=$host" >> "$GITHUB_OUTPUT"; echo "ios=$ios" >> "$GITHUB_OUTPUT"; echo "coreml=$coreml" >> "$GITHUB_OUTPUT"; echo "package=$package" >> "$GITHUB_OUTPUT"; echo "desktop=$desktop" >> "$GITHUB_OUTPUT"; echo "tests=$tests" >> "$GITHUB_OUTPUT"
-          echo "Host job: $host. iOS job: $ios. Core ML helper job: $coreml. Package job: $package. Desktop job: $desktop. Tests: $tests."
-
-  # The gates that are not the test suite. Every pull request and every push to main runs them.
-  checks:
-    name: Typecheck and lint (Windows)
-    needs: changes
-    runs-on: windows-latest
-    timeout-minutes: 20
-    env:
-      CI: 'true'
-    steps:
-      - name: Check out the repository
-        uses: actions/checkout@v4
-
-      # The hosted runner's user temp folder is an 8.3 short path (RUNNER~1),
-      # so a path a test builds from os.tmpdir() never equals the real path the
-      # code resolves. The runner's work temp folder is a long path.
-      - name: Use a long temp path
-        shell: pwsh
-        run: |
-          "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
-          "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '24.22.1'
-          cache: npm
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Verify release assets
-        run: npm run assets:verify
-
-      - name: Typecheck
-        run: npm run typecheck
-
-      - name: Lint
-        run: npm run lint
-
-      - name: Third-party notices
-        run: npm run notices:verify
-
-      # CI runs only a few Playwright journeys, so a spec that cannot load would go unseen (#1579). Listing loads every one.
-      - name: Load every Playwright spec
-        run: npm run e2e:list
-
-      # A change made only of documents skips the shards; these are the tests that read the documents.
-      - name: Document tests
-        if: needs.changes.outputs.tests == 'docs'
-        run: npx vitest run tests/unit/release tests/unit/scripts --maxWorkers=2
+          echo "host=$host" >> "$GITHUB_OUTPUT"; echo "rust=$rust" >> "$GITHUB_OUTPUT"; echo "ios=$ios" >> "$GITHUB_OUTPUT"; echo "coreml=$coreml" >> "$GITHUB_OUTPUT"; echo "package=$package" >> "$GITHUB_OUTPUT"; echo "desktop=$desktop" >> "$GITHUB_OUTPUT"; echo "tests=$tests" >> "$GITHUB_OUTPUT"
+          echo "Host job: $host. Rust job: $rust. iOS job: $ios. Core ML helper job: $coreml. Package job: $package. Desktop job: $desktop. Tests: $tests."
 
   # The suite took 24 to 27 minutes as one step (#895). Six runners each take a sixth of the test files,
   # with the same two-worker cap, so a run finishes in minutes and every file still runs on Windows.
@@ -202,10 +162,12 @@ jobs:
 
   # Six shards keep the Linux suite near the Windows shards' duration without changing those jobs.
   # This uses the full-suite decision, not the host filter that skips renderer and preload changes.
+  # Pull requests skip them: twelve test shards per run made jobs wait for runners, and a Tests shard on Windows
+  # queued over two minutes in 54 of the last 98 runs (November 1, 2026). Pushes to main and the weekly run keep them.
   linux-tests:
     name: Tests (Linux, ${{ matrix.shard }}/6)
     needs: changes
-    if: needs.changes.outputs.tests == 'full'
+    if: needs.changes.outputs.tests == 'full' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
@@ -236,7 +198,11 @@ jobs:
       - name: Unit and integration tests
         run: npm test -- --maxWorkers=2 --shard=${{ matrix.shard }}/6
 
-  # Informational until the owner decides to require it. A skipped or failed Changed areas job
+  # Not a required check, by Drake's decision on October 28, 2026: Linux shards flaked often (coordinatorThreadChanges
+  # failed 22 times in two days before its fix, and a workspaceThreadChanges 15 s timeout is still open), so requiring
+  # it would put every Linux flake in every merge's path. The cost is that a pull request can merge before Linux ends:
+  # #1709 merged two minutes before Tests (Linux, 6/6) went red.
+  # Pull requests skip the shards, so Linux breakage shows on the push to main. A skipped or failed Changed areas job
   # must not make skipped Linux shards look green.
   linux-result:
     name: Linux result
@@ -251,17 +217,19 @@ jobs:
           CHANGES: ${{ needs.changes.result }}
           MODE: ${{ needs.changes.outputs.tests }}
           TESTS: ${{ needs.linux-tests.result }}
+          EVENT: ${{ github.event_name }}
         run: |
           if [ "$CHANGES" != "success" ]; then echo "Changed areas ended $CHANGES, so nobody decided which Linux tests to run."; exit 1; fi
+          if [ "$EVENT" = "pull_request" ] && [ "$TESTS" = "skipped" ]; then echo "Pull request: the Linux shards run on the push to main."; exit 0; fi
           if [ "$MODE" = "docs" ] && [ "$TESTS" = "skipped" ]; then echo "Documents only: the Linux shards were skipped."; exit 0; fi
           if [ "$MODE" != "full" ] || [ "$TESTS" != "success" ]; then echo "Linux tests mode: $MODE. Shards ended $TESTS."; exit 1; fi
           echo "Linux typecheck and all six test shards passed."
 
-  # Main's ruleset requires this job by name. It passes only when Changed areas finished, the checks passed
-  # and every test shard passed, or when Changed areas found a documents-only change and skipped the shards.
+  # Main's ruleset requires this job by name. It passes only when Changed areas finished, the checks in Checks and
+  # desktop (Windows) passed and every test shard passed, or when Changed areas found a documents-only change and skipped the shards.
   gates:
     name: Gates (Windows)
-    needs: [changes, checks, tests]
+    needs: [changes, desktop, tests]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -271,11 +239,12 @@ jobs:
         env:
           CHANGES: ${{ needs.changes.result }}
           MODE: ${{ needs.changes.outputs.tests }}
-          CHECKS: ${{ needs.checks.result }}
+          CHECKS: ${{ needs.desktop.outputs.checks }}
+          JOB: ${{ needs.desktop.result }}
           TESTS: ${{ needs.tests.result }}
         run: |
           if [ "$CHANGES" != "success" ]; then echo "Changed areas ended $CHANGES, so nobody decided which tests to run."; exit 1; fi
-          if [ "$CHECKS" != "success" ]; then echo "Typecheck and lint (Windows) ended $CHECKS."; exit 1; fi
+          if [ "$CHECKS" != "true" ]; then echo "A check in Checks and desktop (Windows) did not pass; the job ended $JOB."; exit 1; fi
           if [ "$MODE" = "docs" ]; then echo "Documents only: the document tests passed and the shards were skipped ($TESTS)."; exit 0; fi
           if [ "$TESTS" != "success" ]; then echo "A test shard ended $TESTS."; exit 1; fi
           echo "Checks and all six test shards passed."
@@ -316,19 +285,28 @@ jobs:
       - name: Build and verify the unpacked Windows app
         run: npm run package:dir
 
-  # Exercise the built app on the hosted desktop without publishing (#899). The ruleset requires Desktop result, not this job.
+  # The gates that are not the test suite, which every pull request and every push to main runs, then the built app
+  # on the hosted desktop without publishing (#899) when Changed areas asks for it. They were two jobs until
+  # November 1, 2026; one job waits for one Windows runner instead of two and installs once. It took about 400 s
+  # against the test shards' 551 s median, so it does not lengthen a run. The journeys run even when a check fails,
+  # so one failure does not hide the other. Gates (Windows) reads the checks' output and Desktop result the journeys'.
   desktop:
-    name: Desktop check (Windows)
+    name: Checks and desktop (Windows)
     needs: changes
-    if: needs.changes.outputs.desktop == 'true'
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     env:
       CI: 'true'
+    outputs:
+      checks: ${{ steps.checks.outputs.passed }}
+      desktop: ${{ steps.smoke.outcome }}
     steps:
       - name: Check out the repository
         uses: actions/checkout@v4
 
+      # The hosted runner's user temp folder is an 8.3 short path (RUNNER~1),
+      # so a path a test builds from os.tmpdir() never equals the real path the
+      # code resolves. The runner's work temp folder is a long path.
       - name: Use a long temp path
         shell: pwsh
         run: |
@@ -342,17 +320,45 @@ jobs:
           cache: npm
 
       - name: Install dependencies
+        id: install
         run: npm ci
 
       - name: Verify release assets
+        id: assets
         run: npm run assets:verify
 
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Third-party notices
+        run: npm run notices:verify
+
+      # CI runs only a few Playwright journeys, so a spec that cannot load would go unseen (#1579). Listing loads every one.
+      - name: Load every Playwright spec
+        run: npm run e2e:list
+
+      # A change made only of documents skips the shards; these are the tests that read the documents.
+      - name: Document tests
+        if: needs.changes.outputs.tests == 'docs'
+        run: npx vitest run tests/unit/release tests/unit/scripts --maxWorkers=2
+
+      # Runs only when every step before it passed.
+      - name: Record that the checks passed
+        id: checks
+        shell: bash
+        run: echo "passed=true" >> "$GITHUB_OUTPUT"
+
       - name: Exercise the Windows desktop
+        id: smoke
+        if: ${{ !cancelled() && steps.assets.outcome == 'success' && needs.changes.outputs.desktop == 'true' }}
         run: npm run test:desktop-smoke
 
       # Keep passing captures too, so the hosted desktop each run used can be inspected.
       - name: Retain desktop journeys and screenshots
-        if: always()
+        if: ${{ always() && needs.changes.outputs.desktop == 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: windows-desktop-journeys-${{ github.run_attempt }}
@@ -383,8 +389,8 @@ jobs:
           if [ "$WANTED" = "true" ] && [ "$PACKAGE" != "success" ]; then echo "Package (Windows) was needed and ended $PACKAGE."; exit 1; fi
           echo "Package (Windows) needed: $WANTED. Result: $PACKAGE."
 
-  # The ruleset requires this guard because a skipped Desktop check (Windows) alone would count as passing even
-  # if Changed areas failed. Keep the packaging guard's independent contract.
+  # The ruleset requires this guard because skipped desktop journeys alone would count as passing even if Changed
+  # areas failed. It reads the journeys' own outcome, so a failed check in the same job does not fail it. Keep the packaging guard's independent contract.
   desktop-result:
     name: Desktop result
     needs: [changes, desktop]
@@ -392,16 +398,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Check Changed areas and Desktop check (Windows)
+      - name: Check Changed areas and the desktop journeys
         shell: bash
         env:
           CHANGES: ${{ needs.changes.result }}
           WANTED: ${{ needs.changes.outputs.desktop }}
-          DESKTOP: ${{ needs.desktop.result }}
+          DESKTOP: ${{ needs.desktop.outputs.desktop }}
         run: |
           if [ "$CHANGES" != "success" ]; then echo "Changed areas ended $CHANGES, so nobody decided whether to check the desktop."; exit 1; fi
-          if [ "$WANTED" = "true" ] && [ "$DESKTOP" != "success" ]; then echo "Desktop check (Windows) was needed and ended $DESKTOP."; exit 1; fi
-          echo "Desktop check (Windows) needed: $WANTED. Result: $DESKTOP."
+          if [ "$WANTED" = "true" ] && [ "$DESKTOP" != "success" ]; then echo "The desktop journeys were needed and ended ${DESKTOP:-without running}."; exit 1; fi
+          echo "Desktop journeys needed: $WANTED. Result: ${DESKTOP:-skipped}."
 
   host:
     name: Host archive and socket contract (Linux)
@@ -424,6 +430,11 @@ jobs:
         run: npm ci
       - name: Shared socket contract and native host lifecycle
         run: npm run test:socket
+      # The TypeScript host replayed against its own recorded frames (tests/referee/), three hosts changed on purpose that it
+      # must fail, and the adapter contract run across its socket: the referee a host in another language is held to
+      # (docs/plans/2026-11-14-rust-native-port.md).
+      - name: Referee harness
+        run: npm run test:referee
       - name: Package and verify the extracted host archive
         run: npm run package:host
       # The runner image may not carry sshd. The test runs its own on a loopback port as the runner
@@ -443,7 +454,13 @@ jobs:
           install="$RUNNER_TEMP/sotto-host"
           mkdir -p "$install"
           tar -xzf release/Sotto-host-*-linux-x64.tar.gz -C "$install"
-          SOTTO_REAL_SSHD_INSTALL="$install" npx vitest run tests/integration/realSshd.test.ts --maxWorkers=1
+          SOTTO_REAL_SSHD_INSTALL="$install" npx vitest run tests/integration/realSshd.test.ts tests/integration/realSshdTerminal.test.ts --maxWorkers=1
+      # The runner image carries Google Chrome, which a host's own browser drives headless over the DevTools pipe (ADR-0198).
+      - name: Real browser journey
+        env:
+          SOTTO_REAL_BROWSER: '1'
+          SOTTO_REAL_BROWSER_REQUIRED: '1'
+        run: npx vitest run tests/integration/hostBrowser.test.ts --maxWorkers=1
       - name: Third-party notices
         run: npm run notices:verify
       - name: Retain the verified host archive
@@ -456,20 +473,26 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  ios:
-    name: Native iOS client (macOS)
+  # One job per phone, at the same time, so the slower phone sets the wait rather than the two added together, and a
+  # journey failing on one phone no longer leaves the other unrun. Each job builds for itself: the build is two to four
+  # minutes, and a shared one would still run ahead of both phones and hand a derived data folder between machines.
+  # Two named jobs rather than a matrix: a matrix job's result can read success when a leg was cancelled before a runner
+  # took it (https://github.com/orgs/community/discussions/211624), and the result below reads each phone's own.
+  ios-small:
+    name: Native iOS journeys on the small iPhone (macOS)
     needs: changes
     if: needs.changes.outputs.ios == 'true'
     runs-on: macos-26
-    # Simulator journeys on two phones, with the package tests and two builds before them. Nineteen journeys took 67
-    # minutes on a push to main and one run reached 75; the Watcher tab added six, and twenty-five took 106 minutes on a
-    # push to main. Watcher's permissions, own changes and watching added three.
-    timeout-minutes: 140
+    # The package tests, two builds and one phone's journeys. Across five runs on November 2, 2026 the slower phone's
+    # journeys took up to 64 minutes and the rest of the job about 5.
+    timeout-minutes: 90
     env:
-      # The same Xcode as the TestFlight workflow: App Store Connect accepts only iOS 26 SDK builds.
-      # Its Swift 6 compiler builds in Swift 5 mode, above Package.swift's 5.9 tools and the iOS 17 minimum.
+      PHONE: small
+      # Older than the TestFlight workflow's Xcode 27.1: the journeys run on iPhone SE (3rd generation) and iPhone 16
+      # Pro Max, which the iOS 27.1 simulator no longer offers. Its Swift 6 compiler builds in Swift 5 mode, above
+      # Package.swift's 5.9 tools and the iOS 17 minimum.
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
-    steps:
+    steps: &ios-journey-steps
       - name: Check out the repository
         uses: actions/checkout@v4
       - name: Record native toolchain
@@ -478,17 +501,50 @@ jobs:
           swift --version
       - name: Test native protocol and build the unsigned simulator app
         run: sh apps/ios/Scripts/verify.sh
-      - name: Exercise Focus on small and large iPhones
-        run: sh apps/ios/Scripts/verify-ui.sh
+      - name: Exercise Focus on the ${{ env.PHONE }} iPhone
+        run: sh apps/ios/Scripts/verify-ui.sh "$PHONE"
       - name: Retain native journeys and screenshots
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ios-focus-journeys
+          name: ios-focus-journeys-${{ env.PHONE }}
           path: apps/ios/.build-ui/
           include-hidden-files: true
           if-no-files-found: warn
           retention-days: 14
+
+  ios-large:
+    name: Native iOS journeys on the large iPhone (macOS)
+    needs: changes
+    if: needs.changes.outputs.ios == 'true'
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      PHONE: large
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps: *ios-journey-steps
+
+  # The one result under the iOS job's name, so whatever reads that name does not need to know there are two phones.
+  # always() so a phone that was cancelled, or timed out, fails this rather than skipping it. It skips, as the job did
+  # before the split, when Changed areas did not ask for the journeys. This is not a required check.
+  ios:
+    name: Native iOS client (macOS)
+    needs: [changes, ios-small, ios-large]
+    if: always() && needs.changes.outputs.ios == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check both phones' journeys
+        shell: bash
+        env:
+          SMALL: ${{ needs.ios-small.result }}
+          LARGE: ${{ needs.ios-large.result }}
+        run: |
+          if [ "$SMALL" != "success" ] || [ "$LARGE" != "success" ]; then
+            echo "The iPhone journeys did not pass: the small phone ended $SMALL and the large phone ended $LARGE. Each phone's own artifact keeps its evidence."
+            exit 1
+          fi
+          echo "The iPhone journeys passed on both phones."
 
   # The Mac app's Core ML speech helper (built on FluidAudio) builds on Apple silicon and answers protocol 2.
   coreml-asr:
@@ -518,3 +574,50 @@ jobs:
           version=$("$helper" --version)
           echo "$version"
           test "$version" = '{"protocol":2}'
+
+  # Rust headless host workspace (ADR-0214): compiles, lints and tests on Windows, macOS and Linux, runs the TS parity test, and checks deny.toml.
+  rust-host:
+    name: Rust host (${{ matrix.label }})
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows
+            os: windows-latest
+          - label: macOS
+            os: macos-15
+          - label: Linux
+            os: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.1'
+          cache: 'npm'
+      - name: Record Rust toolchain
+        run: |
+          rustc --version
+          cargo --version
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test workspace
+        run: cargo test --workspace --locked
+      - name: Build sotto-host and sotto-engine binaries
+        run: cargo build -p sotto-host --bin sotto-host -p sotto-engine --bin sotto-engine --locked
+      - name: Install Node test dependencies
+        run: npm ci --ignore-scripts
+      - name: Cross-language parity test
+        env:
+          SOTTO_TEST_RUST_HOST: '1'
+        run: npx vitest run tests/integration/rustHostFoundation.test.ts tests/integration/rustHostProviders.test.ts tests/integration/rustHostAllProviders.test.ts tests/integration/rustHostLaunchScript.test.ts tests/integration/rustLocalEngine.test.ts tests/integration/rustHostActivityCap.test.ts tests/integration/rustHostThreadStoreRollback.test.ts tests/integration/rustHostSharedStoreRollback.test.ts tests/integration/rustHostWorkspaceStoreRollback.test.ts tests/integration/rustHostParity.test.ts
+      - name: Check crate licenses and sources
+        if: matrix.label == 'Linux'
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check licenses bans sources

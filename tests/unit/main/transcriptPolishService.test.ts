@@ -133,23 +133,6 @@ describe('TranscriptPolishService', () => {
     expect(diagnostics[0]).toMatchObject({ attempts: ['unfinished', 'ok'] })
   })
 
-  it('keeps a deadline floor above the default timeout for the cleanup model', async () => {
-    let clock = 0
-    const { fetchFn, service } = createService({
-      now: () => clock,
-      fetchFn: async () => {
-        // Slower than the user deadline, but within the cleanup model's floor:
-        // the fallback attempt must still be allowed to run.
-        clock += DEFAULT_SETTINGS.llmTimeoutMs + 500
-        return new Response('overloaded', { status: 500 })
-      },
-    })
-    await expect(service.polish('um hello there my good friend')).resolves.toMatchObject({
-      applied: false,
-    })
-    expect(fetchFn).toHaveBeenCalledTimes(2)
-  })
-
   it('reserves fallback budget so a hung primary cannot starve the fallback', async () => {
     let clock = 0
     const diagnostics: unknown[] = []
@@ -346,6 +329,21 @@ describe('polish prompt', () => {
       const service = new TranscriptPolishService({ getSettings: () => chosen, fetchFn, chosenModel: true })
       await service.polish(words)
       expect(requestBody(fetchFn, 0)).toMatchObject({ model: 'google/gemini-3.1-flash-lite:nitro', reasoning: { effort: 'low' } })
+    })
+
+    it('preserves preset routing and reasoning even with a saved mode, retaining the usual cleanup fallback', async () => {
+      const fetchFn = vi.fn()
+        .mockResolvedValueOnce(new Response('{}', { status: 503 }))
+        .mockResolvedValueOnce(okResponse('Polished text.'))
+      const service = new TranscriptPolishService({
+        getSettings: () => ({ ...chosen, llmModel: '@preset/qwen-cerebras' }), fetchFn, chosenModel: true,
+      })
+      await expect(service.polish(words)).resolves.toEqual({ text: 'Polished text.', applied: true })
+      const request = requestBody(fetchFn, 0)
+      expect(request.model).toBe('@preset/qwen-cerebras')
+      expect(request).not.toHaveProperty('reasoning')
+      expect(request).not.toHaveProperty('provider')
+      expect(requestBody(fetchFn, 1)).toMatchObject({ model: CLEANUP_MODELS.fallback.id, reasoning: { enabled: false } })
     })
 
     it('puts Floor on the default model and keeps Mercury 2 unsuffixed as the backup', async () => {

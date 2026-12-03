@@ -77,6 +77,25 @@ afterEach(() => {
 })
 
 describe('follow-up queue in the Threads composer', () => {
+  it.each(['question', 'permission'] as const)('queues beside a pending %s card, including the steer shortcut', async kind => {
+    const state = manualState({ running: true, capabilities: { steer: true } })
+    const thread = state.host.threads.find(item => item.id === THREAD)!
+    const request = kind === 'question'
+      ? { id: 'card', kind, text: 'Which branch?', options: [{ id: 'main', label: 'Main' }, { id: 'release', label: 'Release' }] }
+      : { id: 'card', kind, text: 'Allow the command?', options: [], permissionChoices: [{ id: 'allow', label: 'Allow', kind: 'allow-once' as const }] }
+    thread.requests = [request]
+    const { live, prompt } = mount(state)
+    type(prompt(), 'Next, check the release notes.')
+    expect(screen.getByRole('button', { name: 'Queue prompt' })).toBeEnabled()
+    fireEvent.keyDown(prompt(), { key: 'Enter', ctrlKey: true })
+    await waitFor(() => expect(requests(live, 'queue-followup')).toHaveLength(1))
+    expect(requests(live, 'steer')).toEqual([])
+    expect(requests(live, 'answer')).toEqual([])
+    expect(thread.requests).toEqual([request])
+    expect(screen.getByRole('region', { name: 'Queued messages' })).toHaveTextContent('Queued until you answer the card')
+    expect(promptText(prompt())).toBe('')
+  })
+
   it.each(['unsupported', 'idle', 'uncertain', 'question', 'disconnected', 'settled-project', 'settled-thread'] as const)('does not allow queued steering when %s', async condition => {
     const state = manualState({ running: condition !== 'idle', capabilities: { steer: condition !== 'unsupported' } })
     state.followups = [followup({ id: crypto.randomUUID(), text: 'Queued message', status: condition === 'uncertain' ? 'uncertain' : 'queued' })]
@@ -486,7 +505,8 @@ describe('sending a prompt', () => {
 describe('Steer now', () => {
   it('steers the running turn with the exact draft revision only when the provider supports it', async () => {
     const { live, prompt } = mount(manualState({ running: true, capabilities: { steer: true } }))
-    expect(screen.getByRole('button', { name: 'Steer now' })).toBeDisabled()
+    // Nothing typed, nothing to steer: the button is not drawn until there is (ADR-0153).
+    expect(screen.queryByRole('button', { name: 'Steer now' })).not.toBeInTheDocument()
     type(prompt(), 'Use the staging database instead')
     fireEvent.click(within(prompt().closest('form')!).getByRole('button', { name: 'Steer now' }))
     expect(screen.getByLabelText('Pending message')).toHaveTextContent('Use the staging database instead')
@@ -513,6 +533,7 @@ describe('Steer now', () => {
     expect(screen.queryByText(/steer a running turn/u)).not.toBeInTheDocument()
     type(prompt(), 'Queue instead')
     expect(screen.getByRole('button', { name: 'Queue prompt' })).toBeEnabled()
+    expect(screen.queryByRole('button', { name: 'Steer now' })).not.toBeInTheDocument()
   })
 
   it('is not offered to an idle thread', () => {

@@ -1,6 +1,6 @@
 import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
-import { appendFileSync, closeSync, existsSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs'
+import { appendFileSync, existsSync, linkSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 // Hand-written shapes from Codex 0.154.0's generated response schemas.
@@ -58,6 +58,8 @@ if (process.argv.includes('exec')) {
   line({ type: 'turn.started' })
   if (script.tool) line({ type: 'item.started', item: { id: 'item_0', type: 'command_execution', command: 'ls' } })
   if (script.fail) { line({ type: 'turn.failed', error: { message: 'Scripted failure' } }); process.exit(1) }
+  // `delayMs` stands for a client that takes that long to answer, so a caller's deadline can pass first.
+  if (script.delayMs) await new Promise(resolve => setTimeout(resolve, script.delayMs))
   line({ type: 'item.completed', item: { id: 'item_1', type: 'agent_message', text: script.text ?? 'Fixture title' } })
   line({ type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } })
   process.exit(0)
@@ -83,23 +85,27 @@ const running = pid => { try { process.kill(pid, 0); return true } catch (error)
 /**
  * Run `change` holding the shared state, read fresh. The lock names its holder, and a holder killed mid-change
  * leaves it behind: it is taken over once that process is gone, never after a length of time, since a holder a
- * busy machine has paused is still holding it.
+ * busy machine has paused is still holding it. The lock is a link to a file that already names its holder, so no
+ * lock is ever without a name, even where its holder was killed as it took it.
  */
+const named = file(`state.lock.${process.pid}.${randomUUID()}`)
+writeFileSync(named, String(process.pid), { flag: 'wx' })
+process.on('exit', () => rmSync(named, { force: true }))
 function withState(change) {
-  let lock
   for (;;) {
-    try { lock = openSync(file('state.lock'), 'wx'); break } catch (error) {
+    try { linkSync(named, file('state.lock')); break } catch (error) {
       if (!['EEXIST', 'EPERM', 'EACCES', 'EBUSY'].includes(error.code)) throw error
       try {
         const before = statSync(file('state.lock'), { bigint: true }).ino
         const holder = Number(readFileSync(file('state.lock'), 'utf8'))
-        // An empty file is a holder between creating it and writing its name; the same file is checked before removing.
-        if (holder && !running(holder) && statSync(file('state.lock'), { bigint: true }).ino === before) rmSync(file('state.lock'), { force: true })
+        // The same file is checked before removing, since a new holder may have taken it meanwhile. One naming this
+        // process is a dead holder's whose process ID this one was given, since this one is not holding it.
+        if (holder && (holder === process.pid || !running(holder)) && statSync(file('state.lock'), { bigint: true }).ino === before) rmSync(file('state.lock'), { force: true })
       } catch { /* Released meanwhile. */ }
       Atomics.wait(pause, 0, 0, 1)
     }
   }
-  try { writeSync(lock, String(process.pid)); load(); return change() } finally { closeSync(lock); rmSync(file('state.lock'), { force: true }) }
+  try { load(); return change() } finally { rmSync(file('state.lock'), { force: true }) }
 }
 // Windows refuses to rename over a file another process has open, and a test may be reading state.json right then.
 // Wait for the reader, as graceful-fs does, rather than let the refusal end this process. A test that only needs to
@@ -124,18 +130,17 @@ const emit = message => process.stdout.write(JSON.stringify(message) + '\n')
 const notify = (method, params) => emit({ method, params })
 const record = message => appendFileSync(file('requests.jsonl'), JSON.stringify(message) + '\n')
 /** The keys a role file may hold in Sotto's use, and the sandbox values Codex 0.162.1 knows (codex-roles check). */
-const ROLE_KEYS = new Set(['model', 'model_reasoning_effort', 'sandbox_mode', 'approval_policy', 'approvals_reviewer', 'developer_instructions'])
+const ROLE_KEYS = new Set(['model', 'service_tier', 'model_reasoning_effort', 'sandbox_mode', 'approval_policy', 'approvals_reviewer', 'developer_instructions'])
 const SANDBOXES = new Set(['read-only', 'workspace-write', 'danger-full-access'])
 /**
  * The service tier a request leaves a thread on, as codex-cli 0.164.0 answered it: a named tier, `default` for null, and
- * `fallback` when none is named. `priority` (Fast) is taken only for a model `model/list` lists it for, and only the two
- * tiers are known; anything else is a violation.
+ * `fallback` when none is named. A faster tier is taken only for a model `model/list` lists it for.
  */
 function serviceTierFrom(method, model, requested, fallback) {
   if (requested === undefined) return fallback
   if (requested === null || requested === 'default') return 'default'
   const listed = (read('script.json', {}).models ?? []).find(entry => entry.model === model)
-  if (requested !== 'priority' || !listed?.serviceTiers?.some(tier => tier.id === 'priority')) {
+  if (!listed?.serviceTiers?.some(tier => tier.id === requested)) {
     appendFileSync(file('violations.jsonl'), JSON.stringify({ method, reason: `Service tier ${requested} is not offered for ${model}.` }) + '\n')
   }
   return requested
@@ -226,6 +231,7 @@ function raise(thread, kind, text, method, overrides = {}) {
   pending.set(id, { threadId: thread.id, method })
   emit({ id, method, params: { ...params, ...overrides } })
 }
+let hung = false
 createInterface({ input: process.stdin }).on('line', line => withState(() => {
   const message = JSON.parse(line)
   if (!message.method) {
@@ -244,6 +250,13 @@ createInterface({ input: process.stdin }).on('line', line => withState(() => {
   const { id, method, params = {} } = message
   if (method === 'initialized') { record(message); return }
   const script = read('script.json', {})
+  // `hangOn` names a request this app-server takes and then answers nothing more, that one included, as a hung one
+  // would. It is recorded as crashed, so the app-server Sotto starts next reads a turn it was running back interrupted.
+  if (hung) { record(message); return }
+  if (script.hangOn === method) {
+    record(message); hung = true
+    state.crashed = [...state.crashed ?? [], process.pid]; save(); return
+  }
   const delay = script.delay?.method === method ? script.delay.ms : 0
   if (delay) { delete script.delay; writeFileSync(file('script.json'), JSON.stringify(script)) }
   const holdReply = script.holdReply === method
@@ -265,6 +278,7 @@ createInterface({ input: process.stdin }).on('line', line => withState(() => {
     if (holdReply) heldReplies.set(method, rejection); else setTimeout(() => emit(rejection), delay)
     return
   }
+  if (method === 'windowsSandbox/readiness' && script.windowsReadiness) { reply({ status: script.windowsReadiness }); return }
   if (method === 'command/exec') {
     served(method)
     if (!process.argv.includes('windows.sandbox="unelevated"') || params.sandboxPolicy?.type !== 'readOnly' || script.watcherSandbox === 'setup-failed') {
@@ -280,6 +294,7 @@ createInterface({ input: process.stdin }).on('line', line => withState(() => {
     return
   }
   if (method === 'skills/list') { reply({ data: params.cwds.map(cwd => ({ cwd, skills: script.skills ?? [], errors: script.skillErrors ?? [] })) }); return }
+  if (method === 'hooks/list' && script.judgeHooks !== undefined) { reply({ data: params.cwds.map(cwd => ({ cwd, hooks: script.judgeHooks, errors: [], warnings: [] })) }); return }
   const effective = script.effectiveConfig ?? {}
   if (method === 'config/read') {
     reply(script.configReadMalformed ? { config: null, origins: {}, layers: null }
@@ -299,7 +314,10 @@ createInterface({ input: process.stdin }).on('line', line => withState(() => {
   else if (method === 'model/list') reply(script.modelPages?.[params.cursor ?? 'first'] ?? { data: script.models ?? [{ id: 'model', model: 'fixture-model', displayName: 'Fixture Codex', isDefault: true,
     defaultReasoningEffort: 'low', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] }], nextCursor: null })
   else if (method === 'thread/start') {
+    // `paginatedThreads` stands for a Codex that starts a thread with paginated history whatever it was asked for, as
+    // the Slaker thread on Codex 0.170.0 was (#2680).
     const thread = { id: randomUUID(), cwd: params.cwd, model: params.model, createdAt: Math.floor(Date.now() / 1000), status: { type: 'idle' }, turns: [],
+      ...(script.paginatedThreads ? { historyMode: 'paginated' } : {}),
       defaultModeRequestUserInput: params.config?.['features.default_mode_request_user_input'] === true,
       approvalPolicy: params.approvalPolicy, approvalsReviewer: params.approvalsReviewer, sandbox: params.sandbox, reasoningEffort: params.config?.model_reasoning_effort ?? 'low',
       serviceTier: serviceTierFrom(method, params.model, params.serviceTier, script.defaultServiceTier ?? 'default') }
@@ -338,7 +356,7 @@ createInterface({ input: process.stdin }).on('line', line => withState(() => {
     checkRoles(thread.id, params.config, script)
     notify('thread/started', { thread: { ...thread, turns: [] } })
     reply({ thread: { ...thread, turns: [] }, model: thread.model, cwd: thread.cwd, approvalPolicy: thread.approvalPolicy, approvalsReviewer: thread.approvalsReviewer,
-      reasoningEffort: thread.reasoningEffort, sandbox: { type: thread.sandbox === 'read-only' ? 'readOnly' : thread.sandbox === 'danger-full-access' ? 'dangerFullAccess' : 'workspaceWrite' }, serviceTier: thread.serviceTier })
+      reasoningEffort: thread.reasoningEffort, sandbox: { type: thread.sandbox === 'read-only' ? 'readOnly' : thread.sandbox === 'danger-full-access' ? 'dangerFullAccess' : 'workspaceWrite' }, serviceTier: thread.serviceTier, ...script.threadForkSettings })
   } else if (method === 'thread/resume' || method === 'thread/read') {
     const thread = state.threads[params.threadId]
     if (thread && lineageMissing(thread)) { setTimeout(() => emit({ id, error: { code: -32600, message: `invalid paginated history lineage for ${lineageMissing(thread)}: missing source rollout` } }), delay); return }
@@ -533,6 +551,54 @@ function control(action) {
   else if (action.type === 'native-message') {
     thread.turns.at(-1).items.push({ type: 'userMessage', id: randomUUID(), content: [{ type: 'text', text: action.text }] })
     save()
+  }
+  // A picture Codex generated in the newest turn. Its item keeps the picture's bytes, as Codex 0.166.0's does, so a
+  // whole read hands every one of them back again in its one line.
+  else if (action.type === 'picture') {
+    const turn = thread.turns.at(-1)
+    const item = { type: 'imageGeneration', id: randomUUID(), status: 'completed', revisedPrompt: action.text ?? 'A picture',
+      result: Buffer.alloc(action.bytes ?? 1024, 7).toString('base64'), savedPath: action.savedPath ?? null }
+    turn.items.push(item); save()
+    notify('item/completed', { threadId: thread.id, turnId: turn.id, item })
+  }
+  // Work that outlives its turn, shaped on codex-cli 0.169.0's live frames (#2634). `background-agent` starts a sub-agent
+  // in a thread of its own (`/root/<description>`) whose own turn runs on, then ends the parent's turn with `text`;
+  // `background-agent-end` ends the sub-agent's turn and tells the parent, on the turn that started it.
+  // `background-command` leaves a unified-exec command running as the turn ends; `background-command-end` finishes it.
+  else if (action.type === 'background-agent') {
+    const turn = thread.turns.at(-1), child = action.childId ?? randomUUID(), at = Date.now()
+    const item = { type: 'subAgentActivity', model: 'gpt-fixture', id: `call_${randomUUID()}`, kind: 'started', agentThreadId: child, agentPath: `/root/${action.description}`, startedAtMs: at, completedAtMs: null }
+    notify('item/started', { threadId: thread.id, turnId: turn.id, item, startedAtMs: at })
+    notify('item/completed', { threadId: thread.id, turnId: turn.id, item: { ...item, completedAtMs: at }, completedAtMs: at })
+    const childTurn = { id: randomUUID(), rootTurnId: turn.id, items: [], status: 'inProgress', startedAt: Math.floor(at / 1000), completedAt: null }
+    state.backgroundAgents = { ...state.backgroundAgents, [thread.id]: { child, path: item.agentPath, turnId: turn.id, childTurn } }
+    notify('turn/started', { threadId: child, turn: childTurn })
+    if (typeof action.text === 'string') complete(thread, action.text); else save()
+  }
+  else if (action.type === 'background-agent-end') {
+    const running = state.backgroundAgents?.[thread.id]
+    if (running) {
+      delete state.backgroundAgents[thread.id]; save()
+      const at = Date.now()
+      notify('turn/completed', { threadId: running.child, turn: { ...running.childTurn, status: action.status ?? 'completed', completedAt: Math.floor(at / 1000) } })
+      const item = { type: 'subAgentActivity', model: null, id: `subagent-completed-${running.childTurn.id}`, kind: action.status === 'interrupted' ? 'interrupted' : 'completed', agentThreadId: running.child, agentPath: running.path, startedAtMs: at, completedAtMs: null }
+      notify('item/started', { threadId: thread.id, turnId: running.turnId, item, startedAtMs: at })
+      notify('item/completed', { threadId: thread.id, turnId: running.turnId, item: { ...item, completedAtMs: at }, completedAtMs: at })
+    }
+  }
+  else if (action.type === 'background-command') {
+    const turn = thread.turns.at(-1)
+    const item = { type: 'commandExecution', id: `exec-${randomUUID()}`, command: `/usr/bin/bash -lc '${action.command}'`, cwd: thread.cwd ?? '/', processId: '4242', source: 'unifiedExecStartup', status: 'inProgress', aggregatedOutput: null, exitCode: null }
+    state.backgroundCommands = { ...state.backgroundCommands, [thread.id]: { item, turnId: turn.id } }
+    notify('item/started', { threadId: thread.id, turnId: turn.id, item, startedAtMs: Date.now() })
+    if (typeof action.text === 'string') complete(thread, action.text); else save()
+  }
+  else if (action.type === 'background-command-end') {
+    const running = state.backgroundCommands?.[thread.id]
+    if (running) {
+      delete state.backgroundCommands[thread.id]; save()
+      notify('item/completed', { threadId: thread.id, turnId: running.turnId, item: { ...running.item, status: 'completed', aggregatedOutput: '', exitCode: 0 }, completedAtMs: Date.now() })
+    }
   }
   else if (action.type === 'notify-burst') {
     process.stdout.write(action.frames.map(frame => JSON.stringify(frame) + '\n').join(''))

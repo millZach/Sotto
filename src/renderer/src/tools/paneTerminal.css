@@ -6,6 +6,10 @@
 .pane-terminal__divider:focus-visible { outline: none; }
 .pane-terminal__divider:focus-visible::before { inset: 2px 0; background: var(--tt-focus-ring); }
 .pane-terminal__body { display: flex; flex: 1; min-width: 0; min-height: 0; flex-direction: column; }
+/* A tab on the drawer's bar that is not a shell, the Council (ADR-0177): it fills what the shell's screen would, and
+   lays itself out by the room the drawer gives it. */
+.pane-terminal .terminal-lead { display: flex; flex: 1; min-width: 0; min-height: 0; container: drawer-tab / size; }
+.pane-terminal .terminal-tabs__tab > svg { flex: none; }
 /* The terminal fits the drawer, never the other way round: without a zero minimum width a wide grid widens its own
    box, the fit then measures that, and typing scrolls the whole pane sideways. Clipping, not scrolling, keeps
    focus from dragging the pane along while the grid catches up with a resize. */
@@ -15,15 +19,15 @@
 .pane-terminal .terminal-view { overflow: clip; }
 .pane-terminal .terminal-bar { min-height: 36px; }
 /* The drawer's icon buttons look the way the Tools panel's do, a little smaller for its shorter bar. */
-.pane-terminal .files-icon { display: grid; place-items: center; flex: none; width: 28px; height: 28px; min-height: 28px; padding: 0; border: 0; border-radius: 7px; background: transparent; color: var(--tt-text-muted); cursor: pointer; }
+.pane-terminal .files-icon { display: grid; place-items: center; flex: none; width: 28px; height: 28px; min-height: 28px; padding: 0; border: 0; border-radius: var(--tt-radius-control); background: transparent; color: var(--tt-text-muted); }
 .pane-terminal .files-icon:hover { background: var(--tools-hover); color: var(--tt-text); }
 .pane-terminal .files-icon:disabled { opacity: .5; cursor: default; }
-.pane-terminal .terminal-tabs__tab { min-height: 28px; border-radius: 6px; font-size: 13px; }
+.pane-terminal .terminal-tabs__tab { min-height: 28px; border-radius: var(--tt-radius-control); font-size: var(--tt-type-small); }
 .pane-terminal .terminal-tabs__tab[aria-selected='true'], .pane-terminal .terminal-tabs__item[data-selected] { border-color: transparent; }
-.pane-terminal .terminal-tabs__item { border-radius: 6px; }
+.pane-terminal .terminal-tabs__item { border-radius: var(--tt-radius-control); }
 .pane-terminal .terminal-view { padding: 10px 8px 6px 14px; }
 .terminal-bar__end { display: flex; flex: none; align-items: center; gap: 6px; padding-left: 6px; }
-.pane-terminal__branch { display: inline-flex; flex: none; align-items: center; gap: 4px; max-width: 160px; overflow: hidden; color: var(--tt-text-muted); font-size: 12px; white-space: nowrap; }
+.pane-terminal__branch { display: inline-flex; flex: none; align-items: center; gap: 4px; max-width: 160px; overflow: hidden; color: var(--tt-text-muted); font-size: var(--tt-type-caption); white-space: nowrap; }
 .pane-terminal__branch bdi { overflow: hidden; text-overflow: ellipsis; }
 
 :root[data-reduced-motion='on'] .pane-terminal__divider::before { transition: none; }

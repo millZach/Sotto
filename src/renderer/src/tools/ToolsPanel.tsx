@@ -1,10 +1,16 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react'
+import { modPart } from '../../../shared/modParts'
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react'
+import { threadHost } from './HostPageView'
 import { i18n, type MessageDescriptor } from '@lingui/core'
 import { msg, plural } from '@lingui/core/macro'
 import { useLingui } from '@lingui/react/macro'
+import { useShared } from '../agents/stateSharing'
+import { useDetachedRunStop } from '../agents/DelegatedWork'
 import { useMark } from '../components/marks'
-import { Copy, Folder, FolderGit2, FolderOutput, FolderTree, GitBranch, GitCompare, GitPullRequest, Globe, Maximize2, Minimize2, PanelRight, Pin, PinOff, Server, Smartphone, SquareTerminal, Users, X, type LucideIcon } from 'lucide-react'
+import { Box, Copy, FileDiff, Folder, FolderGit2, FolderOutput, FolderTree, GitBranch, GitPullRequest, Globe, Maximize2, Minimize2, Network, Pin, PinOff, Server, Smartphone, SquareTerminal, Users, X, type LucideIcon } from 'lucide-react'
 import { hostForThread, PROVIDER_LABELS, type AgentProject, type AgentState, type AgentThread } from '../../../shared/agents'
+import { owletFolderLabel } from '../../../shared/owlets'
+import type { AntigravitySwarmBridge } from '../../../shared/antigravitySwarm'
 import type { BrowserBridge } from '../../../shared/browser'
 import type { FilesBridge } from '../../../shared/files'
 import type { GitChangesBridge } from '../../../shared/gitChanges'
@@ -13,11 +19,11 @@ import type { SubagentsBridge } from '../../../shared/subagents'
 import { AgentsSurface } from './AgentsSurface'
 import type { DelegatedRosterSource } from './DelegatedThreads'
 import { delegatedBelow, openDelegatedThread } from './delegatedRoster'
-import { delegatedThreadsBelow } from '../../../shared/delegation'
 import { useDelegationsEnabled } from '../agents/delegations'
 import type { AgentContinueOptions } from './AgentContinue'
 import { useThreadStarts } from '../agents/ThreadStart'
 import { useOptionalAgents, type AgentConnection } from '../agents/AgentContext'
+import { TOOLS_PANEL_ID } from './ToolsToggle'
 import { offersBabysitting } from '../agents/babysitting'
 import { useRestartStopped } from '../agents/RestartStopped'
 import { resolveModel } from '../../../shared/modelCatalog'
@@ -28,48 +34,65 @@ import { changesChord, chordBelongsElsewhere } from './changesShortcut'
 import { shownCount } from '../state/interfaceNumbers'
 import { chosenThreadChord } from '../agents/threadShortcuts'
 import { describeWorkingCopy } from '../agents/ThreadWorkingCopy'
-import { BrowserPlayer } from './BrowserPlayer'
+import { BrowserPlayer, playerHasPage, playerTask } from './BrowserPlayer'
 import { browserPlayerStore, type BrowserPlayerStore } from './browserPlayerStore'
 import { BrowserSurface } from './BrowserSurface'
+import { useBrowserOpensItself } from './browserOpensItself'
+import { useOwlFeature } from '../state/owlFeature'
 import { IPhoneSurface } from './IPhoneSurface'
 import { PhonePlayer } from './PhonePlayer'
+import { ModelsSurface } from './ModelsSurface'
+import { useModels3d } from '../features/models3d/models3dList'
 import { phonePlayerStore, type PhonePlayerStore } from './phonePlayerStore'
-import { useBrowserTasks } from './browserStore'
+import { useThreadBrowserTasks, useThreadBrowser } from './browserStore'
 import { bridgeCloudIphone, cloudIphoneStore, useCloudSession, type CloudIphoneBridgeLike, type CloudIphoneStore } from './cloudIphoneStore'
 import { ChangesSurface } from './ChangesSurface'
+import { readPullRequestBase } from './ChangesBasePicker'
 import { PullRequestSurface } from './PullRequestSurface'
 import { useThreadChanges } from './changesStore'
 import { revealLabel } from './FilePreview'
 import { FilesSurface, useThreadFiles } from './FilesSurface'
+import { focusLinkOpener } from './linkedFile'
 import { hostThreadChanges, hostThreadFiles } from './hostThreadTools'
 import { useProactiveChanges } from './proactivePanels'
 import type { PathAction } from './filesBrowser'
 import { TerminalSurface } from './TerminalSurface'
+import { SwarmSurface } from './SwarmSurface'
+import { effectiveSwarmWorkingCount, useSwarmBoard } from './swarmBoardStore'
 import { ToolsChrome } from './ToolsChrome'
 import { windowTerminalBridge, type TerminalViewFactory } from './terminalStore'
 import { useTerminalViewFactory } from './terminalViewLoader'
 import {
-  TOOL_SURFACES, TOOLS_PANEL_MAX_WIDTH, TOOLS_PANEL_MIN_PANE_WIDTH, TOOLS_PANEL_MIN_WIDTH, toolsPanelStore, toolsTarget,
-  useToolsPanelChrome, type ToolSurfaceId, type ToolsPanelStore,
+  TOOL_SURFACES, TOOLS_PANEL_MAX_WIDTH, TOOLS_PANEL_MIN_PANE_WIDTH, TOOLS_PANEL_MIN_WIDTH, toolsTarget,
+  useToolsPanelChrome, useToolsPanelStore, type ToolSurfaceId, type ToolsPanelStore,
 } from './toolsPanelStore'
 import './tools.css'
 import './toolsRail.css'
 
-const TOOLS_PANEL_ID = 'sotto-tools-panel'
 const FEEDBACK_MS = 1_600
 const RESIZE_STEP = 24
 const OVERLAY_GUTTER = 48
+/**
+ * Beside a pane narrower than this, a comparison or a pull request and the conversation are both too cramped to read, so
+ * Changes and the Pull request surface fill the workspace over the thread, as in an 820px window, until they close. A
+ * panel the user sized keeps its width and its place. The Pull request surface is Zach's pick B of November 5, 2026
+ * (ADR-0110 and ADR-0182, their November 5 narrow-window amendments).
+ */
+const COVER_MIN_PANE_WIDTH = 400
+const COVERING_SURFACES: ReadonlySet<ToolSurfaceId> = new Set(['changes', 'pull-request'])
 
 export interface ToolsPanelProps {
   readonly focusedThreadId: string | null
   readonly state: AgentState
   /** Accepted for the shared tools slot; Files never sends agent commands or changes selection. */
   readonly command?: AgentConnection['command']
+  readonly onOpenBeside?: ((threadId: string) => void) | undefined
   readonly files?: FilesBridge | undefined
   readonly gitChanges?: GitChangesBridge | undefined
   readonly terminal?: TerminalBridge | undefined
   readonly browser?: BrowserBridge | undefined
   readonly subagents?: SubagentsBridge | undefined
+  readonly antigravitySwarm?: AntigravitySwarmBridge | undefined
   /** How a terminal session is drawn; tests pass a light stand-in for xterm. */
   readonly terminalView?: TerminalViewFactory
   readonly store?: ToolsPanelStore
@@ -102,61 +125,9 @@ function workspaceArea(panel: HTMLElement | null): HTMLElement | null {
   return parent !== null && [...parent.children].filter(child => !child.classList.contains('browser-player') && !child.classList.contains('browser-player-pill') && !child.classList.contains('phone-player')).length === 1 && parent.parentElement !== null ? parent.parentElement : parent
 }
 
+/** Back to the Tools symbol in the focused pane's header, the pane whose thread the panel follows (ADR-0182). */
 function focusToggle(): void {
-  document.querySelector<HTMLElement>(`[aria-controls="${TOOLS_PANEL_ID}"]`)?.focus()
-}
-
-/**
- * Opens and closes the shared tools panel. Place it in a pane header; it never changes the focused thread.
- * In a pane whose thread is not the one the panel is pinned to, it gives up its pressed look and says whose files are open.
- * Its dot means this pane's own thread has agents working or a browser request waiting, never a pinned thread's;
- * the browser player can be closed, shrunk, hidden or showing another pane's thread, so a waiting request still
- * appears here (#331).
- */
-export function ToolsPanelToggle({ store = toolsPanelStore, state }: { readonly store?: ToolsPanelStore; readonly state?: AgentState | undefined }): ReactNode {
-  const { t } = useLingui()
-  const chrome = useToolsPanelChrome(store)
-  const agents = useOptionalAgents()
-  const agentState = state ?? agents?.state ?? null
-  const button = useRef<HTMLButtonElement>(null)
-  const [paneThreadId, setPaneThreadId] = useState<string | null>(null)
-  // The header the toggle sits in belongs to one pane's thread.
-  useLayoutEffect(() => { setPaneThreadId(button.current?.closest('[data-thread-id]')?.getAttribute('data-thread-id') ?? null) })
-  // A panel closed from the keyboard hands focus here, including to a toggle the resulting layout change re-mounted.
-  useLayoutEffect(() => {
-    const element = button.current
-    if (!element || !store.togglePendingFocus()) return
-    const active = document.activeElement
-    if (active === element) return
-    if (active === null || active === document.body || !active.isConnected) element.focus()
-    else store.clearToggleFocus()
-  }, [chrome.open, store])
-  const pinned = chrome.pinnedThreadId
-  const delegation = useDelegationsEnabled()
-  const selectedThreadId = paneThreadId ?? agentState?.activeThreadId
-  // The threads this pane's thread delegated (ADR-0081; Owl only) count as its agents: working, or waiting on you.
-  const below = delegation && agentState && selectedThreadId ? delegatedBelow(agentState.host.threads, selectedThreadId) : { needs: 0, working: 0 }
-  const workingAgents = (agentState?.host.threads.find(thread => thread.id === selectedThreadId)?.subagentSummary?.working ?? 0) > 0 || below.working > 0
-  const browserTasks = useBrowserTasks(store.browser)
-  // This pane's own thread, never the pin: a pin shows in another pane's Tools, not by lighting every pane's dot (#331).
-  const browserWaiting = browserTasks.some(task => task.threadId === selectedThreadId && task.pendingAction !== null)
-  // While Tools is pinned to a roster's thread and this pane shows that thread or one it delegated, a delegated thread
-  // waiting on you there still marks this toggle: answering one, Tools stays on the roster where others may wait. The
-  // pin lights nothing else here (#331).
-  const rosterOwner = delegation && agentState && pinned !== null && selectedThreadId && selectedThreadId !== pinned
-    && delegatedThreadsBelow(agentState.host.threads, pinned).includes(selectedThreadId) ? pinned : undefined
-  const delegatedWaiting = (rosterOwner !== undefined && agentState ? delegatedBelow(agentState.host.threads, rosterOwner) : below).needs > 0
-  const pinnedElsewhere = chrome.open && (chrome.surface !== 'agents' || delegation) && pinned !== null && paneThreadId !== null && paneThreadId !== pinned
-  const pinnedTitle = pinnedElsewhere ? agentState?.host.threads.find(thread => thread.id === pinned)?.title ?? t({ message: 'another thread', comment: 'Stands in for a thread\'s title, as in "Tools are pinned to another thread".' }) : null
-  const tools = t({ message: 'Tools', comment: 'The panel beside a thread that holds its browser, terminal, files, changes and agents.' })
-  // Icon only in the pane header; the word stays for a screen reader, and as the title when nothing else explains it.
-  return <button ref={button} type="button" className="pane-action tt-focusable tools-toggle" aria-pressed={chrome.open} aria-controls={TOOLS_PANEL_ID}
-    data-pinned-elsewhere={pinnedElsewhere || undefined} aria-description={[pinnedTitle === null ? null : t({ message: `Showing ${pinnedTitle}, pinned`, comment: '{pinnedTitle} is a thread\'s title.' }), delegatedWaiting ? t`A delegated thread needs you` : null, workingAgents ? t`Agents are working` : null, browserWaiting ? t`A browser request is waiting for your answer` : null].filter(Boolean).join('. ') || undefined}
-    title={pinnedTitle === null ? tools : t({ message: `Tools are pinned to ${pinnedTitle}`, comment: '{pinnedTitle} is a thread\'s title.' })}
-    onClick={() => store.toggle()}>
-    {pinnedElsewhere ? <Pin size={16} aria-hidden="true" /> : <PanelRight size={16} aria-hidden="true" />}<span className="tt-visually-hidden">{tools}</span>
-    {workingAgents || browserWaiting || delegatedWaiting ? <span className="tools-toggle__agents-dot" data-needs={delegatedWaiting || undefined} aria-hidden="true" /> : null}
-  </button>
+  (document.querySelector<HTMLElement>(`.thread-pane[data-focused] [aria-controls="${TOOLS_PANEL_ID}"]`) ?? document.querySelector<HTMLElement>(`[aria-controls="${TOOLS_PANEL_ID}"]`))?.focus()
 }
 
 /**
@@ -173,10 +144,11 @@ function WorkingCopyLine({ thread, project, knownBranch, host }: { readonly thre
   // A ready record's label is its branch, which now has its own place; the folder's kind stands in for it.
   const place = facts.status === 'ready' && facts.mode === 'independent' ? t({ message: 'Worktree', context: 'thread folder', comment: 'The kind of folder a thread works in: a worktree of its own.' }) : facts.status === 'ready' && facts.mode === 'shared' && facts.label === facts.branch ? t`Project folder` : facts.label
   const onHost = host === undefined ? undefined : t({ message: `on ${host}`, comment: '{host} is the name of a paired host, as in forge.' })
-  const words = [project?.title, branch === undefined ? undefined : t({ message: `Branch ${branch}`, comment: '{branch} is a Git branch name.' }), place, onHost].filter(Boolean).join(' · ')
+  const projectTitle = project ? (thread.owlet ? owletFolderLabel(project.title) : project.title) : undefined
+  const words = [projectTitle, branch === undefined ? undefined : t({ message: `Branch ${branch}`, comment: '{branch} is a Git branch name.' }), place, onHost].filter(Boolean).join(' · ')
   return <div className="tools-panel__copy" title={words}>
     <Icon size={14} aria-hidden="true" />
-    {project ? <><span className="tools-panel__project">{project.title}</span><span className="tools-panel__sep" aria-hidden="true">·</span></> : null}
+    {projectTitle ? <><span className="tools-panel__project">{projectTitle}</span><span className="tools-panel__sep" aria-hidden="true">·</span></> : null}
     {branch !== undefined ? <><bdi className="tools-panel__branch">{branch}</bdi><span className="tools-panel__sep" aria-hidden="true">·</span></> : null}
     <span className="tools-panel__label">{place}</span>
     {host !== undefined ? <><span className="tools-panel__sep" aria-hidden="true">·</span>
@@ -184,9 +156,9 @@ function WorkingCopyLine({ thread, project, knownBranch, host }: { readonly thre
   </div>
 }
 
-const SURFACE_ICONS: Record<ToolSurfaceId, LucideIcon> = { files: FolderTree, changes: GitCompare, 'pull-request': GitPullRequest, terminal: SquareTerminal, browser: Globe, iphone: Smartphone, agents: Users }
+const SURFACE_ICONS: Record<ToolSurfaceId, LucideIcon> = { files: FolderTree, changes: FileDiff, 'pull-request': GitPullRequest, terminal: SquareTerminal, browser: Globe, iphone: Smartphone, models: Box, agents: Users, swarm: Network }
 /** A surface's name where its rail word is shortened. */
-const SURFACE_NAMES: Partial<Record<ToolSurfaceId, MessageDescriptor>> = { 'pull-request': msg`Pull request` }
+const SURFACE_NAMES: Partial<Record<ToolSurfaceId, MessageDescriptor>> = { 'pull-request': msg`Pull request`, models: msg({ message: '3D models', comment: 'The Tools surface that shows the 3D models a thread made.' }), swarm: msg({ message: 'Swarm board', comment: 'The Tools surface that shows an Antigravity thread\'s native /swarm board.' }) }
 /** A surface's whole name: its rail word, or the longer name where the rail word is shortened. */
 const surfaceName = (surface: ToolSurfaceId): string => {
   const name = SURFACE_NAMES[surface]
@@ -198,7 +170,9 @@ const NO_THREAD: Record<ToolSurfaceId, MessageDescriptor> = {
   files: msg`Open a thread to browse its files.`, changes: msg`Open a thread to review its changes.`, 'pull-request': msg`Open a thread to see its pull request.`, terminal: msg`Open a thread to use its terminal.`,
   browser: msg`Open a thread to browse its pages.`,
   iphone: msg`Open a thread to use its test iPhone.`,
+  models: msg`Open a thread to see its 3D models.`,
   agents: msg`Open a thread to see its agents.`,
+  swarm: msg`Open an Antigravity thread to see its swarm board.`,
 }
 
 /** Rail keys: the rail stands upright, so Up and Down move along it; Left and Right still work as they did on the tab row. */
@@ -210,19 +184,21 @@ const RAIL_STEP: Record<string, number> = { ArrowDown: 1, ArrowRight: 1, ArrowUp
  * dot, since its own line of chrome already says what is live there; a screen reader still hears the words. Only
  * implemented surfaces are listed.
  */
-function ToolsRailTabs({ value, live, attention, onChange }: { readonly value: ToolSurfaceId; readonly live: Partial<Record<ToolSurfaceId, string>>
+function ToolsRailTabs({ value, live, attention, onChange, surfaces }: { readonly value: ToolSurfaceId; readonly live: Partial<Record<ToolSurfaceId, string>>
+  /** The surfaces the rail lists: every one, less those behind an Owl feature that is off. */
+  readonly surfaces: typeof TOOL_SURFACES[number][]
   /** Surfaces whose live news needs the user: their dot takes the attention colour and stays on the open surface too. */
   readonly attention: Partial<Record<ToolSurfaceId, boolean>>; readonly onChange: (surface: ToolSurfaceId) => void }): ReactNode {
   const { t, i18n } = useLingui()
   return <div className="tools-rail__tabs" role="tablist" aria-label={t({ message: 'Tools', comment: 'The panel beside a thread that holds its browser, terminal, files, changes and agents.' })} aria-orientation="vertical">
-    {TOOL_SURFACES.map((surface, index) => <button key={surface.id} id={`tools-tab-${surface.id}`} type="button" role="tab" className="tools-rail__tab tt-focusable"
+    {surfaces.map((surface, index) => <button key={surface.id} id={`tools-tab-${surface.id}`} type="button" role="tab" className="tools-rail__tab tt-focusable" data-surface={surface.id}
       aria-selected={value === surface.id} aria-controls={`tools-surface-${surface.id}`} tabIndex={value === surface.id ? 0 : -1}
       aria-label={SURFACE_NAMES[surface.id] ? i18n._(SURFACE_NAMES[surface.id]!) : undefined}
       aria-description={live[surface.id]} title={live[surface.id] ? `${surfaceName(surface.id)}: ${live[surface.id]}` : surfaceName(surface.id)}
       onClick={() => onChange(surface.id)} onKeyDown={event => {
         const step = RAIL_STEP[event.key]
-        const next = event.key === 'Home' ? TOOL_SURFACES[0] : event.key === 'End' ? TOOL_SURFACES[TOOL_SURFACES.length - 1]
-          : step ? TOOL_SURFACES[(index + step + TOOL_SURFACES.length) % TOOL_SURFACES.length] : undefined
+        const next = event.key === 'Home' ? surfaces[0] : event.key === 'End' ? surfaces[surfaces.length - 1]
+          : step ? surfaces[(index + step + surfaces.length) % surfaces.length] : undefined
         if (!next) return
         event.preventDefault()
         onChange(next.id)
@@ -238,9 +214,13 @@ function ToolsRailTabs({ value, live, attention, onChange }: { readonly value: T
 /** What is live on each surface of one thread, in the words a screen reader hears for its dot. */
 function useLiveSurfaces(store: ToolsPanelStore, thread: AgentThread | undefined, agentsThread: AgentThread | undefined, changed: { readonly count: number; readonly truncated: boolean } | null, changesOpen: boolean, cloudStore: CloudIphoneStore,
   /** The delegated threads below the Agents thread (ADR-0081; Owl only). */
-  delegated?: { readonly needs: number; readonly working: number }): Partial<Record<ToolSurfaceId, string>> {
+  delegated?: { readonly needs: number; readonly working: number },
+  /** Whether one of the thread's 3D models is being made (the Meshy plan's ticket 5). */
+  modelMaking = false,
+  /** How many Antigravity swarm members are working (ADR-0223). */
+  swarmWorking = 0): Partial<Record<ToolSurfaceId, string>> {
   const { t } = useLingui()
-  const tasks = useBrowserTasks(store.browser)
+  const tasks = useThreadBrowserTasks(store.browser, thread?.id ?? null)
   const cloudSession = useCloudSession(thread?.id ?? null, cloudStore)
   const live: Partial<Record<ToolSurfaceId, string>> = {}
   if (thread) {
@@ -252,6 +232,7 @@ function useLiveSurfaces(store: ToolsPanelStore, thread: AgentThread | undefined
     else if (phoneTasks.some(task => task.status === 'working')) live.iphone = t`An agent is working on the test iPhone`
     else if (cloudSession?.status === 'asking') live.iphone = t`A cloud iPhone request is waiting for your answer`
     else if (cloudSession?.status === 'active' || cloudSession?.status === 'starting') live.iphone = t`A cloud iPhone session is running`
+    if (modelMaking) live.models = t`A 3D model is being made`
     // Changes reads Git only while it is open. Elsewhere the working copy's own dirty mark is fresher.
     const dirty = thread.worktree?.status === 'ready' ? thread.worktree.dirty : undefined
     if (!changesOpen && dirty !== undefined) { if (dirty) live.changes = t`Has uncommitted changes` }
@@ -265,6 +246,7 @@ function useLiveSurfaces(store: ToolsPanelStore, thread: AgentThread | undefined
   const needs = delegated?.needs ?? 0, allWorking = working + (delegated?.working ?? 0)
   if (needs) live.agents = plural(needs, { one: 'A delegated thread needs you', other: '# delegated threads need you' })
   else if (allWorking > 0) live.agents = delegated?.working ? plural(allWorking, { other: '# working' }) : plural(working, { one: '# agent is working', other: '# agents are working' })
+  if (swarmWorking > 0) live.swarm = plural(swarmWorking, { one: '# swarm member is working', other: '# swarm members are working' })
   return live
 }
 
@@ -283,8 +265,9 @@ function useTransientStatus(): [string, (message: string) => void] {
  * The shared tools panel beside the thread panes. Agents follows the focused thread; the working-copy surfaces
  * follow the pin when set. The panel docks only while the panes keep a readable width; otherwise it overlays them.
  */
-export function ToolsPanel({ focusedThreadId, state, command, files: filesBridge, gitChanges, terminal, browser, subagents, terminalView, store = toolsPanelStore, playerStore = browserPlayerStore, phoneStore = phonePlayerStore, cloudStore = cloudIphoneStore, cloudBridge = bridgeCloudIphone() }: ToolsPanelProps): ReactNode {
+export function ToolsPanel({ focusedThreadId, state, command, onOpenBeside, files: filesBridge, gitChanges, terminal, browser, subagents, antigravitySwarm, terminalView, store: storeOverride, playerStore = browserPlayerStore, phoneStore = phonePlayerStore, cloudStore = cloudIphoneStore, cloudBridge = bridgeCloudIphone() }: ToolsPanelProps): ReactNode {
   const { t } = useLingui()
+  const store = useToolsPanelStore(storeOverride)
   const chrome = useToolsPanelChrome(store)
   const { factory: viewFactory, failed: viewFailed } = useTerminalViewFactory(terminalView, chrome.open && chrome.surface === 'terminal')
   const bridge = filesBridge ?? bridgeFiles()
@@ -294,6 +277,8 @@ export function ToolsPanel({ focusedThreadId, state, command, files: filesBridge
   const subagentsBridge = subagents ?? (window.sotto as { subagents?: SubagentsBridge } | undefined)?.subagents
   // showBrowserPreviews keeps its settings key (ADR-0020); in the player it decides whether a new page opens the player on its own.
   const autoShowBrowser = useOptionalAgents()?.showBrowserPreviews !== false
+  // The quiet browser pane (ADR-0154; Owl) also opens Tools > Browser on its own while Tools is open.
+  const quietBrowser = useOwlFeature('quiet-browser')
   // While delegation is on (ADR-0081), Agents follows the pin like every other surface, so a delegated thread opened
   // from the roster leaves Tools on the thread that delegated it.
   const delegationOn = useDelegationsEnabled()
@@ -305,12 +290,14 @@ export function ToolsPanel({ focusedThreadId, state, command, files: filesBridge
   // that leave out what needs the thread on this computer: reveal, the turn checkpoints and the watch.
   const hostFiles = useMemo(() => bridge && hostThreadFiles(bridge), [bridge])
   const hostChanges = useMemo(() => changesBridge && hostThreadChanges(changesBridge), [changesBridge])
-  // Continue as a thread on a finished agent (#1028; Owl only): the agents Codex and Claude Code threads report.
+  // Continue as a thread on a finished agent (#1028; Owl only): the agents Codex, Claude Code and Antigravity threads
+  // report. Antigravity's child starts from a handover of its task and answer, as Claude Code's does (parity slice 7).
   const startsOn = useThreadStarts()
   const continueModels = thread ? hostForThread(state.host, thread).models : undefined
+  const linkedFile = useSyncExternalStore(store.subscribe, () => thread ? store.linkedFile(thread.id) : null)
   const sourceRepository = thread?.worktree?.git?.isRepository === true, sourceBranch = thread?.worktree?.git?.branch ?? null
   const continuation = useMemo<AgentContinueOptions | undefined>(() => {
-    if (!startsOn || !thread || !continueModels || !command || (thread.providerId !== 'codex' && thread.providerId !== 'claude') || thread.kind === 'watcher' || thread.kind === 'watcher-history') return undefined
+    if (!startsOn || !thread || !continueModels || !command || (thread.providerId !== 'codex' && thread.providerId !== 'claude' && thread.providerId !== 'antigravity') || thread.kind === 'watcher' || thread.kind === 'watcher-history') return undefined
     return { threadId: thread.id, threadTitle: thread.title, provider: thread.providerId, projectId: thread.projectId, remote: thread.remoteHost === true,
       where: thread.remoteHost ? thread.hostLabel ?? t({ message: 'The host', comment: 'Where a new thread runs, when the paired host has no name.' }) : t`This computer`, models: continueModels, sourceModelId: thread.modelId, command,
       ...(sourceRepository ? { sourceBranch: { currentBranch: sourceBranch } } : {}),
@@ -318,6 +305,7 @@ export function ToolsPanel({ focusedThreadId, state, command, files: filesBridge
   // The thread is read by the fields the form shows, so a publish that changes none of them keeps the form as it is.
   }, [startsOn, thread?.id, thread?.title, thread?.providerId, thread?.projectId, thread?.remoteHost, thread?.hostLabel, thread?.modelId, thread?.kind, continueModels, command, sourceRepository, sourceBranch, t])
   const filesFor = thread?.remoteHost ? hostFiles : bridge
+  const peerCoordination = useMemo(() => command && thread && thread.owlet === undefined ? { state, command, onOpenBeside } : undefined, [command, thread, state, onOpenBeside])
   const changesFor = thread?.remoteHost ? hostChanges : changesBridge
   const workingCopyTarget = chrome.pinnedThreadId ?? focusedThreadId
   const workingCopyThread = state.host.threads.find(item => item.id === workingCopyTarget)
@@ -367,21 +355,40 @@ export function ToolsPanel({ focusedThreadId, state, command, files: filesBridge
     return () => observer.disconnect()
   }, [open])
 
+  const measured = available !== null && available > 0 ? available : null
+  const preferred = chrome.resized || measured === null ? chrome.width : Math.min(TOOLS_PANEL_MAX_WIDTH, Math.max(TOOLS_PANEL_MIN_WIDTH, measured * .56))
+  const coversThread = !chrome.expanded && !chrome.resized && COVERING_SURFACES.has(chrome.surface) && measured !== null && measured - preferred < COVER_MIN_PANE_WIDTH
+  const fills = chrome.expanded || coversThread
   // Keep mounted conversations (and their state) out of keyboard navigation while the tool fills the workspace.
   const covered = useRef<HTMLElement[]>([])
   useLayoutEffect(() => {
-    if (!open || !chrome.expanded) return
+    if (!open || !fills) return
     const area = workspaceArea(aside.current)
     covered.current = area ? [...area.children].filter((element): element is HTMLElement => element instanceof HTMLElement && !element.contains(aside.current)) : []
     const previous = covered.current.map(element => element.inert)
     covered.current.forEach(element => { element.inert = true })
     return () => { covered.current.forEach((element, index) => { element.inert = previous[index] ?? false }); covered.current = [] }
-  }, [open, chrome.expanded])
+  }, [open, fills])
 
-  // Files, Changes and Agents read a paired host's thread on that host. Its terminal, browser and test iPhone stay on
-  // that machine, so nothing here starts them for it.
+  // Files, Changes and Agents read a paired host's thread on that host. Its browser and test iPhone stay on that machine,
+  // so nothing here starts them for it; its terminal runs over SSH where that is on (ADR-0183; Owl only).
+  const hostedTerminal = useOwlFeature('paired-host-terminal')
+  // Tools › 3D models is part of the plugins Owl feature; with it off the rail does not list it, and a panel left on it
+  // shows Files.
+  const modelsOn = useOwlFeature('plugins')
+  // Tools › Swarm is shown for Antigravity threads while the antigravity-swarm-board Owl feature is on (ADR-0223).
+  const swarmBoardOn = useOwlFeature('antigravity-swarm-board')
+  const swarmShown = swarmBoardOn && thread?.providerId === 'antigravity'
+  const railSurfaces = useMemo(() => TOOL_SURFACES.filter(surface => (surface.id !== 'models' || modelsOn) && (surface.id !== 'swarm' || swarmShown)), [modelsOn, swarmShown])
+  useEffect(() => { if (!modelsOn && chrome.surface === 'models') store.setSurface('files') }, [modelsOn, chrome.surface, store])
+  useEffect(() => { if (!swarmShown && chrome.surface === 'swarm') store.setSurface('agents') }, [swarmShown, chrome.surface, store])
   const threadId = thread?.id
   const localThreadId = thread?.remoteHost ? undefined : thread?.id
+  // Sotto's browser for a paired host's thread runs in that host's Chromium where both machines offer it (ADR-0198).
+  const hostedBrowser = useOwlFeature('paired-host-browser'), quietPane = useOwlFeature('quiet-browser')
+  const pairedHostBrowser = hostedBrowser && quietPane
+  const browserHost = thread?.remoteHost && pairedHostBrowser ? threadHost(state, thread.id) : undefined
+  const browserThreadId = thread?.remoteHost ? browserHost?.browser ? thread.id : undefined : thread?.id
   // Files lists the working folder on every surface, since the footer's path and its actions read it,
   // and refreshes when its own surface comes back.
   const onFiles = chrome.surface === 'files'
@@ -399,11 +406,13 @@ export function ToolsPanel({ focusedThreadId, state, command, files: filesBridge
   }, [open, threadId, chrome.surface, changesFor, store, diffSettingsKnown])
   // Terminal sessions live in main; showing the surface only lists them again.
   useEffect(() => {
-    if (open && localThreadId !== undefined && chrome.surface === 'terminal') void store.terminals.activate(terminalBridge, localThreadId)
-  }, [open, localThreadId, chrome.surface, terminalBridge, store])
+    const terminalThread = hostedTerminal ? threadId : localThreadId
+    if (open && terminalThread !== undefined && chrome.surface === 'terminal') void store.terminals.activate(terminalBridge, terminalThread)
+  }, [open, localThreadId, threadId, hostedTerminal, chrome.surface, terminalBridge, store])
   useEffect(() => {
-    if (open && localThreadId !== undefined && (chrome.surface === 'browser' || chrome.surface === 'iphone')) void store.browser.activate(browserBridge, localThreadId)
-  }, [open, localThreadId, chrome.surface, browserBridge, store])
+    if (open && localThreadId !== undefined && chrome.surface === 'iphone') void store.browser.activate(browserBridge, localThreadId)
+    if (open && browserThreadId !== undefined && chrome.surface === 'browser') void store.browser.activate(browserBridge, browserThreadId)
+  }, [open, localThreadId, browserThreadId, chrome.surface, browserBridge, store])
 
   // Opening moves keyboard focus to the rail's open surface, so keyboard users land where the toggle pointed.
   // An open nobody pressed for (Proactive panels) leaves focus where the user is typing.
@@ -413,35 +422,51 @@ export function ToolsPanel({ focusedThreadId, state, command, files: filesBridge
     wasOpen.current = open
   }, [open, chrome.surface, store])
   useProactiveChanges(state, focusedThreadId, store)
+  useBrowserOpensItself(quietBrowser && autoShowBrowser, focusedThreadId, store, aside)
+  // Only the quiet pane lists the addresses a thread's browser opened this session; stable keeps none.
+  useEffect(() => { store.browser.setRemembering(quietBrowser) }, [quietBrowser, store])
 
   const changedFiles = workingCopyChanges?.list.status === 'ready' ? { count: workingCopyChanges.list.files.length, truncated: workingCopyChanges.list.truncated } : null
   const agentsThread = delegationOn ? workingCopyThread : selectedThread
   const threads = state.host.threads
   const delegated = useMemo(() => delegationOn && agentsThread ? delegatedBelow(threads, agentsThread.id) : undefined, [delegationOn, agentsThread, threads])
-  const live = useLiveSurfaces(store, workingCopyThread, agentsThread, changedFiles, open && chrome.surface === 'changes', cloudStore, delegated)
+  // While 3D models is the open surface, the list also looks again at whether the files are there.
+  // A paired host's thread lists its 3D models from that host while it is connected and shows them here (the Meshy
+  // plan's ticket 6, part 2); its list is read again when the host comes back.
+  const modelsHost = workingCopyThread?.remoteHost ? state.connections?.find(item => item.hostId === workingCopyThread.hostId) : undefined
+  const swarmHost = thread?.remoteHost ? state.connections?.find(item => item.hostId === thread.hostId) : undefined
+  const swarmState = useSwarmBoard(store.swarm, swarmShown && thread ? thread.id : null)
+  const threadModels = useModels3d(modelsOn && open, workingCopyThread && (!workingCopyThread.remoteHost || modelsHost?.models3d === true && modelsHost.connected) ? workingCopyThread.id : null, { watchFiles: chrome.surface === 'models' })
+  const live = useLiveSurfaces(store, workingCopyThread, agentsThread, changedFiles, open && chrome.surface === 'changes', cloudStore, delegated,
+    threadModels.models?.some(model => model.state === 'making') ?? false,
+    swarmShown && (!thread?.remoteHost || swarmHost?.connected === true) ? effectiveSwarmWorkingCount(swarmState) : 0)
   const attention = useMemo(() => ({ agents: (delegated?.needs ?? 0) > 0 }), [delegated])
   // The roster's delegated threads open in the pane and keep Tools here, pinned to this roster's thread.
   const rosterThreadId = thread?.id
+  const rosterOwlet = thread?.owlet !== undefined
   const openFromRoster = useCallback((threadId: string): void => {
-    if (command && rosterThreadId !== undefined) openDelegatedThread(command, threadId, rosterThreadId, store)
-  }, [command, rosterThreadId, store])
+    if (command && rosterThreadId !== undefined) openDelegatedThread(command, threadId, rosterThreadId, store, { fromOwlet: rosterOwlet, openThreads: () => app?.actions.navigate('threads') })
+  }, [command, rosterThreadId, rosterOwlet, app, store])
+  // The Agents thread's detached runs (ADR-0204), listed above its agents, and Stop for each through the host that runs the
+  // thread, as its row under the last reply stops it.
+  const agentsRuns = useShared(useMemo(() => thread?.backgroundWork?.filter(work => work.type === 'detached-run'), [thread?.backgroundWork]))
+  const stopRun = useDetachedRunStop(command, thread?.id)
   const delegation = useMemo<DelegatedRosterSource | undefined>(() => delegationOn && command ? { state, shownThreadId: focusedThreadId, open: openFromRoster } : undefined,
     [delegationOn, command, state, focusedThreadId, openFromRoster])
   // Whether Browser here shows the focused thread's own page and that thread has a task the player could show:
   // the "Float the browser over the thread" control's own condition, computed once for the surface below.
-  const browserTasks = useBrowserTasks(store.browser)
+  const browserTasks = useThreadBrowserTasks(store.browser, thread?.id ?? null)
+  const focusedBrowser = useThreadBrowser(store.browser, focusedThreadId)
 
   const player = <>
     <BrowserPlayer state={state} focusedThreadId={focusedThreadId} bridge={browserBridge} store={store} autoShow={autoShowBrowser} playerStore={playerStore} />
     <PhonePlayer state={state} focusedThreadId={focusedThreadId} bridge={browserBridge} store={store} autoShow={autoShowBrowser} phoneStore={phoneStore} cloudStore={cloudStore} cloudBridge={cloudBridge} />
   </>
-  const measured = available !== null && available > 0 ? available : null
-  const preferred = chrome.resized || measured === null ? chrome.width : Math.min(TOOLS_PANEL_MAX_WIDTH, Math.max(TOOLS_PANEL_MIN_WIDTH, measured * .56))
-  const overlay = chrome.expanded || (measured !== null && measured - preferred < TOOLS_PANEL_MIN_PANE_WIDTH)
+  const overlay = chrome.expanded || coversThread || (measured !== null && measured - preferred < TOOLS_PANEL_MIN_PANE_WIDTH)
   // The page wears how the panel stands: docked beside the panes or over them, and nothing while it is shut.
   useMark('tools', open ? overlay ? 'overlay' : 'docked' : null)
   if (!open) return player
-  const width = chrome.expanded && measured !== null ? measured : overlay && measured !== null ? Math.max(Math.min(preferred, measured - OVERLAY_GUTTER), Math.min(TOOLS_PANEL_MIN_WIDTH, measured)) : preferred
+  const width = chrome.expanded && measured !== null ? measured : coversThread && measured !== null ? measured : overlay && measured !== null ? Math.max(Math.min(preferred, measured - OVERLAY_GUTTER), Math.min(TOOLS_PANEL_MIN_WIDTH, measured)) : preferred
   const pinned = (chrome.surface !== 'agents' || delegationOn) && chrome.pinnedThreadId !== null
   const workspace = threadFiles?.workspace ?? threadChanges?.workspace ?? null
   const surfaceLabel = surfaceName(chrome.surface)
@@ -460,7 +485,9 @@ export function ToolsPanel({ focusedThreadId, state, command, files: filesBridge
   }
   // Never offered while Tools is pinned elsewhere: that thread has no player here to float back to (the pin,
   // not this thread, owns what Browser shows), and the control never pins on its own way back either.
-  const canFloat = chrome.surface === 'browser' && thread !== undefined && thread.id === focusedThreadId && browserTasks.some(item => item.threadId === thread.id && !item.device)
+  // Offered only while the player has a page to take: the same task and page the player itself would show.
+  const floatTask = thread !== undefined ? playerTask(browserTasks, thread.id) : undefined
+  const canFloat = chrome.surface === 'browser' && thread !== undefined && thread.id === focusedThreadId && floatTask !== undefined && playerHasPage(floatTask, focusedBrowser, quietBrowser)
   const floatBrowser = (): void => {
     if (!thread) return
     close()
@@ -504,34 +531,63 @@ export function ToolsPanel({ focusedThreadId, state, command, files: filesBridge
   // The pull request is read and acted on by the thread's own host, so it works for a thread on a paired host too.
   // Babysit pull request is offered where the thread's host babysits (ADR-0061 decision 11), naming the agent as the transcript does.
   else if (chrome.surface === 'pull-request') body = <PullRequestSurface key={thread.id} thread={thread} command={command} onStatus={showStatus}
+    // Changes compares against the pull request's own target branch, by the ref that stands for it in this working copy;
+    // one it does not have is asked for by name, and Changes says it is not a branch here rather than compare another.
+    onReviewChanges={baseBranch => { void readPullRequestBase(window.sotto?.agents?.gitRefs, thread.id, baseBranch).then(base => store.showBranchChanges(changesFor, thread.id, base ?? baseBranch)) }}
     babysit={babysitShown && offersBabysitting(state.host.clientHosts, thread) ? { agent: resolveModel(hostForThread(state.host, thread).models, thread.modelId)?.provider
       ?? (thread.providerId ? PROVIDER_LABELS[thread.providerId] : t({ message: 'the agent', comment: 'Stands in for the provider\'s name, as in "Started by the agent".' })) } : undefined} />
-  // Files, Changes and Agents are read from a paired host; its terminal, browser and test iPhone are on that machine.
-  else if (thread.remoteHost && (chrome.surface === 'terminal' || chrome.surface === 'browser' || chrome.surface === 'iphone')) body = <><ToolsChrome title={surfaceLabel} /><div className="files-problem files-problem--root" role="status"><strong>{t({ message: `${surfaceLabel} is on the host machine.`, comment: '{surfaceLabel} is a Tools surface\'s name, as in Terminal.' })}</strong><p className="tt-paragraph">{t`Use this tool on the host. Replies and permission answers remain available here.`}</p></div></>
+  // Files, Changes and Agents are read from a paired host; its browser and test iPhone are on that machine, and so is its terminal off Owl.
+  // An older host, or one whose own Owl answers leave its browser out, keeps saying the browser is there and how to bring it here.
+  else if (thread.remoteHost && chrome.surface === 'browser' && pairedHostBrowser && !browserHost?.browser) body = <><ToolsChrome title={surfaceLabel} /><div className="files-problem files-problem--root" role="status">
+    <strong>{t`Browser is on the host machine.`}</strong><p className="tt-paragraph">{hostName !== undefined ? t({ message: `Update Sotto on ${hostName} in Settings > Hosts & phones to use it here.`, comment: '{hostName} is the name of a paired host, as in forge.' })
+      : t`Update Sotto on the host in Settings > Hosts & phones to use it here.`}</p></div></>
+  // A host thread's 3D models show here while its host is connected; an older host's, or one without plugins, are on that
+  // machine (Bug Bot on #2617, N2: a current host with plugins off offers none either, so it is not told to update). A host that is
+  // away is said to be first, since what it can show is known only from a connection.
+  else if (thread.remoteHost && chrome.surface === 'models' && modelsOn && modelsHost?.connected !== true) body = <><ToolsChrome title={surfaceLabel} /><div className="files-problem files-problem--root" role="status">
+    <strong>{hostName !== undefined ? t({ message: `${hostName} isn’t connected`, comment: '{hostName} is the name of a paired host, as in forge.' }) : t`The host isn’t connected`}</strong><p className="tt-paragraph">{t`Its 3D models show here again once it is.`}</p></div></>
+  else if (thread.remoteHost && chrome.surface === 'models' && modelsOn && modelsHost?.models3d !== true) body = <><ToolsChrome title={surfaceLabel} /><div className="files-problem files-problem--root" role="status">
+    <strong>{t`This host does not show its 3D models here.`}</strong><p className="tt-paragraph">{hostName !== undefined ? t({ message: `The Sotto on ${hostName} is an older one, or one without plugins. Its 3D models stay in its threads’ folders there.`, comment: '{hostName} is the name of a paired host, as in forge.' })
+      : t`The Sotto on the host is an older one, or one without plugins. Its 3D models stay in its threads’ folders there.`}</p></div></>
+  else if (thread.remoteHost && chrome.surface === 'swarm' && swarmBoardOn && swarmHost?.connected !== true) body = <><ToolsChrome title={surfaceLabel} /><div className="files-problem files-problem--root" role="status">
+    <strong>{hostName !== undefined ? t({ message: `${hostName} isn’t connected`, comment: '{hostName} is the name of a paired host, as in forge.' }) : t`The host isn’t connected`}</strong><p className="tt-paragraph">{t`Its swarm board shows here again once it is.`}</p></div></>
+  else if (thread.remoteHost && chrome.surface === 'swarm' && swarmBoardOn && swarmHost?.swarmBoard !== true) body = <><ToolsChrome title={surfaceLabel} /><div className="files-problem files-problem--root" role="status">
+    <strong>{t`This host does not show its swarm board here.`}</strong><p className="tt-paragraph">{hostName !== undefined ? t({ message: `Update Sotto on ${hostName} in Settings > Hosts & phones to view its swarm boards here.`, comment: '{hostName} is the name of a paired host, as in forge.' })
+      : t`Update Sotto on the host in Settings > Hosts & phones to view its swarm boards here.`}</p></div></>
+  else if (chrome.surface === 'swarm' && swarmShown) body = <SwarmSurface key={thread.id} threadId={thread.id} store={store.swarm} bridge={antigravitySwarm}
+    activitySignal={`${thread.status}:${thread.lastTurn?.id ?? ''}:${thread.activities?.length ?? 0}`} />
+  else if (thread.remoteHost && (chrome.surface === 'terminal' && !hostedTerminal || chrome.surface === 'browser' && !browserHost?.browser || chrome.surface === 'iphone')) body = <><ToolsChrome title={surfaceLabel} /><div className="files-problem files-problem--root" role="status"><strong>{t({ message: `${surfaceLabel} is on the host machine.`, comment: '{surfaceLabel} is a Tools surface\'s name, as in Terminal.' })}</strong><p className="tt-paragraph">{t`Use this tool on the host. Replies and permission answers remain available here.`}</p></div></>
   // A paired host pushes no roster changes: its thread's agent counts moving in the shell read the roster again.
   else if (chrome.surface === 'agents') body = <AgentsSurface key={thread.id} threadId={thread.id} store={store.subagents} bridge={subagentsBridge}
-    rosterSignal={thread.remoteHost ? JSON.stringify(thread.subagentSummary ?? null) : undefined} continuation={continuation} delegation={delegation} />
+    rosterSignal={thread.remoteHost ? JSON.stringify(thread.subagentSummary ?? null) : undefined} continuation={continuation} delegation={delegation}
+    peerCoordination={peerCoordination}
+    runs={agentsRuns} stopRun={command ? stopRun : undefined} />
+  else if (chrome.surface === 'models' && modelsOn) body = <ModelsSurface key={thread.id} list={threadModels}
+    onShowFile={path => { store.closeLinkedFile(thread.id); store.files.showFile(filesFor, thread.id, path); store.setSurface('files'); requestAnimationFrame(() => document.getElementById('tools-tab-files')?.focus()) }} />
   else if (chrome.surface === 'iphone') body = <IPhoneSurface key={thread.id} threadId={thread.id} store={store.browser} bridge={browserBridge} phoneStore={phoneStore} cloudStore={cloudStore} cloudBridge={cloudBridge} />
-  else if (chrome.surface === 'browser') body = <BrowserSurface key={thread.id} threadId={thread.id} store={store.browser} bridge={browserBridge} onStatus={showStatus} onFloat={canFloat ? floatBrowser : undefined} />
-  else if (chrome.surface === 'terminal') body = <TerminalSurface key={thread.id} threadId={thread.id} store={store.terminals} bridge={terminalBridge} viewFactory={viewFactory} viewFailed={viewFailed} />
+  else if (chrome.surface === 'browser') body = <BrowserSurface key={thread.id} threadId={thread.id} store={store.browser} bridge={browserBridge} onStatus={showStatus} onFloat={canFloat ? floatBrowser : undefined} host={browserHost} />
+  else if (chrome.surface === 'terminal') body = <TerminalSurface key={thread.id} threadId={thread.id} store={store.terminals} bridge={terminalBridge} viewFactory={viewFactory} viewFailed={viewFailed} machine={hostName} />
   // A paired host pushes no change events: the Changes bridge for its thread asks it on a timer while Changes shows it.
   else if (chrome.surface === 'changes') body = <ChangesSurface key={thread.id} threadId={thread.id} store={store.changes} bridge={changesFor} platform={platform} onStatus={showStatus}
-    onOpenFile={path => { store.files.showFile(filesFor, thread.id, path); store.setSurface('files'); requestAnimationFrame(() => document.getElementById('tools-tab-files')?.focus()) }} />
-  else body = <FilesSurface key={thread.id} threadId={thread.id} store={store.files} bridge={filesFor} platform={platform} onPathAction={pathAction} />
+    onOpenFile={path => { store.closeLinkedFile(thread.id); store.files.showFile(filesFor, thread.id, path); store.setSurface('files'); requestAnimationFrame(() => document.getElementById('tools-tab-files')?.focus()) }} />
+  else body = <FilesSurface key={thread.id} threadId={thread.id} store={store.files} bridge={filesFor} platform={platform} onPathAction={pathAction} linkedFile={linkedFile} host={hostName}
+    onCloseLinkedFile={() => { store.closeLinkedFile(thread.id); focusLinkOpener(() => document.getElementById('tools-tab-files')?.focus()) }} />
 
   // The rail comes first in the reading order (surfaces, then the panel's own buttons), then the surface's line
   // of chrome, its work and the working-copy footer; CSS draws the rail on the panel's outer edge.
-  return <>{player}<aside ref={aside} id={TOOLS_PANEL_ID} className="tools-panel" aria-label={t({ message: 'Tools', comment: 'The panel beside a thread that holds its browser, terminal, files, changes and agents.' })} data-mode={overlay ? 'overlay' : 'docked'} data-expanded={chrome.expanded || undefined}
+  // A region F6 visits after the panes while it is open (ADR-0164).
+  return <>{player}<aside ref={aside} id={TOOLS_PANEL_ID} className="tools-panel" data-part={modPart('tools')} data-region="tools" aria-label={t({ message: 'Tools', comment: 'The panel beside a thread that holds its browser, terminal, files, changes and agents.' })} data-mode={overlay ? 'overlay' : 'docked'} data-expanded={chrome.expanded || undefined}
     style={{ '--tools-width': `${Math.round(width)}px` } as React.CSSProperties} onKeyDown={onKeyDown}>
     <div className="tools-panel__sheet">
       <div className="tools-panel__resize" role="separator" aria-orientation="vertical" aria-label={t`Resize tools panel`} tabIndex={chrome.expanded ? -1 : 0}
         aria-valuemin={TOOLS_PANEL_MIN_WIDTH} aria-valuemax={TOOLS_PANEL_MAX_WIDTH} aria-valuenow={Math.round(width)}
         onPointerDown={startResize} onKeyDown={resizeKey} />
       <div className="tools-rail">
-        <ToolsRailTabs value={chrome.surface} live={live} attention={attention} onChange={surface => store.setSurface(surface)} />
+        <ToolsRailTabs value={chrome.surface} live={live} attention={attention} surfaces={railSurfaces} onChange={surface => store.setSurface(surface)} />
         <div className="tools-rail__foot">
           {thread && (chrome.surface !== 'agents' || delegationOn) ? <button type="button" className="files-icon tt-focusable" aria-pressed={pinned} aria-label={pinned ? t({ message: `Unpin from ${threadTitle}`, comment: '{threadTitle} is a thread\'s title.' }) : t({ message: `Pin to ${threadTitle}`, comment: '{threadTitle} is a thread\'s title.' })} title={pinned ? t({ message: `Unpin from ${threadTitle}`, comment: '{threadTitle} is a thread\'s title.' }) : t`Pin to this thread`} onClick={() => pinned ? store.unpin() : store.pin(thread.id)}>{pinned ? <PinOff size={16} aria-hidden="true" /> : <Pin size={16} aria-hidden="true" />}</button> : null}
-          <button type="button" className="files-icon tt-focusable" aria-label={chrome.expanded ? t`Restore tools panel` : t`Expand tools panel`} title={chrome.expanded ? t({ message: 'Restore', comment: 'Returns the expanded tools panel to its width.' }) : t`Expand to fill the workspace`} aria-pressed={chrome.expanded} onClick={() => store.setExpanded(!chrome.expanded)}>{chrome.expanded ? <Minimize2 size={16} aria-hidden="true" /> : <Maximize2 size={16} aria-hidden="true" />}</button>
+          {/* Changes and the Pull request surface already fill a workspace too narrow to share, so expanding would change nothing. */}
+          {coversThread ? null : <button type="button" className="files-icon tt-focusable" aria-label={chrome.expanded ? t`Restore tools panel` : t`Expand tools panel`} title={chrome.expanded ? t({ message: 'Restore', comment: 'Returns the expanded tools panel to its width.' }) : t`Expand to fill the workspace`} aria-pressed={chrome.expanded} onClick={() => store.setExpanded(!chrome.expanded)}>{chrome.expanded ? <Minimize2 size={16} aria-hidden="true" /> : <Maximize2 size={16} aria-hidden="true" />}</button>}
           <button type="button" className="files-icon tt-focusable" aria-label={t`Close tools panel`} title={t({ message: 'Close', comment: 'Closes the tools panel.' })} onClick={close}><X size={16} aria-hidden="true" /></button>
         </div>
       </div>

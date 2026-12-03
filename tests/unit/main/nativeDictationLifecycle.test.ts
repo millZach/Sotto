@@ -23,7 +23,7 @@ function listening(): WidgetSnapshot {
     status: 'listening',
     sessionId: 's',
     startedAt: 1,
-    level: 0.5,
+    speaking: true,
     cancellable: true,
   })
 }
@@ -60,6 +60,29 @@ describe('NativeDictationLifecycle widget presence', () => {
     expect(syncEscape).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'error', kept: true }))
   })
 
+  it('tells the widget whether main holds Escape, and never passes on a renderer\'s claim', async () => {
+    let claimed = true
+    const sendToWidget = vi.fn(async () => true)
+    const lifecycle = new NativeDictationLifecycle({
+      delivery: { sendToWidget },
+      getTrayState: () => ({ dictating: false, autoPaste: true }),
+      updateTray: vi.fn(),
+      syncEscape: vi.fn(() => claimed),
+      showWidgetWhenIdle: () => true,
+      log: vi.fn(),
+    })
+    const listening = snapshot({ status: 'listening', sessionId: 's', startedAt: 0, speaking: false, cancellable: true } as Partial<WidgetSnapshot>)
+
+    await lifecycle.publish(listening)
+    expect(sendToWidget).toHaveBeenLastCalledWith(WIDGET_STATE, expect.objectContaining({ escapeClaimed: true }), true)
+
+    // Another app holds Escape: the widget hears it is not claimed and keeps its cancel ×,
+    // even when the renderer's publication says otherwise.
+    claimed = false
+    await lifecycle.publish({ ...listening, escapeClaimed: true })
+    expect(sendToWidget).toHaveBeenLastCalledWith(WIDGET_STATE, expect.objectContaining({ escapeClaimed: undefined }), true)
+  })
+
   it('keeps the widget revealed for idle snapshots so the resting sliver stays visible', async () => {
     const { lifecycle, sendToWidget } = createHarness()
 
@@ -74,14 +97,6 @@ describe('NativeDictationLifecycle widget presence', () => {
     await lifecycle.publish(snapshot({ status: 'idle' }))
 
     expect(sendToWidget).toHaveBeenCalledWith(WIDGET_STATE, expect.anything(), false)
-  })
-
-  it('reveals the widget for active dictation snapshots', async () => {
-    const { lifecycle, sendToWidget } = createHarness()
-
-    await lifecycle.publish(listening())
-
-    expect(sendToWidget).toHaveBeenCalledWith(WIDGET_STATE, expect.anything(), true)
   })
 
   it('reveals active dictation snapshots even when idle visibility is off', async () => {
@@ -118,39 +133,6 @@ describe('NativeDictationLifecycle widget presence', () => {
       expect.objectContaining({ status: 'idle' }),
       false,
     )
-  })
-})
-
-describe('NativeDictationLifecycle cursor-follow compatibility', () => {
-  it('does not lock a display when dictation becomes active', async () => {
-    const { lifecycle, sendToWidget } = createHarness()
-    const active = listening()
-
-    await lifecycle.publish(active)
-
-    expect(sendToWidget).toHaveBeenCalledWith(WIDGET_STATE, active, true)
-  })
-
-  it('does not unlock a display when dictation returns to idle', async () => {
-    const { lifecycle, sendToWidget } = createHarness()
-    const idle = snapshot({ status: 'idle' })
-
-    await lifecycle.publish(listening())
-    await lifecycle.publish(idle)
-
-    expect(sendToWidget).toHaveBeenLastCalledWith(WIDGET_STATE, idle, true)
-  })
-
-  it('preserves widget publication and visibility behavior without display locking', async () => {
-    const { lifecycle, sendToWidget } = createHarness(false)
-    const active = listening()
-    const idle = snapshot({ status: 'idle' })
-
-    await lifecycle.publish(active)
-    await lifecycle.publish(idle)
-
-    expect(sendToWidget).toHaveBeenNthCalledWith(1, WIDGET_STATE, active, true)
-    expect(sendToWidget).toHaveBeenNthCalledWith(2, WIDGET_STATE, idle, false)
   })
 })
 
@@ -200,7 +182,7 @@ describe('NativeDictationLifecycle theme presentation', () => {
     const harness = presentedHarness()
     await harness.lifecycle.publish(listening())
     expect(harness.delivered().at(-1)?.palette).toEqual(fern)
-    expect(harness.delivered().at(-1)).toMatchObject({ status: 'listening', level: 0.5 })
+    expect(harness.delivered().at(-1)).toMatchObject({ status: 'listening', speaking: true })
   })
 
   it('repaints an active session live when the theme changes, without a new renderer publication', async () => {

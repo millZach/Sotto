@@ -1,8 +1,9 @@
 // @vitest-environment node
 import { createHash, randomUUID } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, onTestFinished } from 'vitest'
 import { version as packageVersion } from '../../package.json'
 import { startSocketServer } from '../../src/host/socketServer'
 import { desktopWindowClient, type HostService } from '../../src/main/agents/hostService'
@@ -11,12 +12,14 @@ import { SCREENSHOT_NOT_ITS_TYPE, type AgentCommand, type AgentModel, type Agent
 import { HOST_FEATURES, hostVersionMismatch, type HostFeature, type HostOperation } from '../../src/shared/hostProtocol'
 import { owlFeaturesForTrack, type OwlFeatureId } from '../../src/shared/owlFeatures'
 import { getReleaseTrack } from '../../src/shared/releaseTrack'
-import { GitPullRequestRefusal } from '../../src/main/agents/gitPullRequests'
+import { GitPullRequestRefusal } from '../../src/main/agents/git/gitPullRequests'
 import { HostFactsSource, hostMachineReport, type MachineWork } from '../../src/main/agents/hostFacts'
 import { HOST_FACTS_REFRESH_MS } from '../../src/shared/hostFacts'
 import { syntheticModelCatalog } from '../fixtures/modelCatalog'
 import { rawPeer } from '../fixtures/rawHostPeer'
 import { SAME_VERSION_HELD, useSocketHostFixture } from '../fixtures/socketHostFixture'
+import { startFixtureHeadlessHost } from '../fixtures/desktopHostStack'
+import { holding } from '../fixtures/heldOwlFeatures'
 
 const fixture = useSocketHostFixture()
 
@@ -119,6 +122,48 @@ describe('host facts over the socket (#1031)', () => {
   })
 })
 
+describe('setting up a copy of a project over the socket (#1690)', () => {
+  const request = { repository: { host: 'github.com', owner: 'millZach', name: 'Sotto' }, title: 'Sotto' }
+  const service = (setUp: HostService['setUpProject']): HostService => ({
+    shell: () => fixture.host.service.shell(), state: () => fixture.host.service.state(), threadDetail: id => fixture.host.service.threadDetail(id),
+    command: (command, identity) => fixture.host.service.command(command, identity), events: () => [], subscribe: () => () => undefined,
+    supportsProjectSetup: true, ...setUp ? { setUpProject: setUp } : {},
+  })
+  it('answers a desktop with the project it set up, or its refusal in plain words, and refuses only a setup that did not answer', async () => {
+    const asked: unknown[] = []
+    let answer: unknown = { ok: true, projectId: 'p-1', title: 'Sotto', path: '/home/zach/Projects/Sotto', how: 'cloned', current: true }
+    const server = await startSocketServer({ service: service(async setUp => { asked.push(setUp); if (answer instanceof Error) throw answer; return answer as never }), pairing: fixture.host.pairing })
+    try {
+      const paired = await fixture.host.pairing.redeem(fixture.host.pairing.issuePairingCode().code, 'Desktop')
+      const client = new SocketHostService({ url: 'http://127.0.0.1:' + server.descriptor.port, token: paired.token }); fixture.clients.push(client)
+      expect((await client.connect()).features).toContain('project-setup')
+      expect(client.supportsProjectSetup).toBe(true)
+      expect(await client.setUpProject(request)).toEqual(answer)
+      expect(asked).toEqual([request])
+      answer = { ok: false, message: 'There is already a folder named Sotto in /home/zach/Projects that is not a copy of millZach/Sotto.' }
+      expect(await client.setUpProject(request)).toEqual(answer)
+      // A failure of its own, whatever it said, crosses as the host's refusal and never as its words.
+      answer = new Error('fatal: /secret/path')
+      await expect(client.setUpProject(request)).rejects.toMatchObject({ code: 'unavailable' })
+    } finally { await server.close() }
+  })
+  it('is offered only to a desktop by a host that sets up copies, and never by the desktop’s phone listener', async () => {
+    for (const [hosted, admin] of [[service(undefined), undefined], [service(async () => ({ ok: false, message: 'No.' })), false]] as const) {
+      const server = await startSocketServer({ service: hosted, pairing: fixture.host.pairing, ...(admin === false ? { admin } : {}) })
+      try {
+        expect(server.descriptor.features).not.toContain('project-setup')
+        const paired = await fixture.host.pairing.redeem(fixture.host.pairing.issuePairingCode().code, 'Older desktop')
+        const client = new SocketHostService({ url: 'http://127.0.0.1:' + server.descriptor.port, token: paired.token }); fixture.clients.push(client)
+        expect((await client.connect()).features).not.toContain('project-setup')
+        expect(client.supportsProjectSetup).toBe(false)
+        await expect(client.setUpProject(request)).rejects.toMatchObject({ code: 'version_mismatch' })
+        const raw = client as unknown as { call(op: HostOperation): Promise<unknown> }
+        await expect(raw.call({ op: 'project-setup', request })).rejects.toMatchObject({ code: 'invalid_request' })
+      } finally { await server.close() }
+    }
+  })
+})
+
 describe('the iPhone’s pull request sheet (#1281)', () => {
   it('is offered, phones included, only by a host whose Owl answer turns it on, and leaves the pull request read and babysitting as they were', async () => {
     const base: HostService = {
@@ -175,22 +220,59 @@ describe('the iPhone’s pull request sheet (#1281)', () => {
 
 describe('host version and features', () => {
   /** What a host lists whatever its Owl answers say, in health and its listener file, and in the hello to a paired client. */
-  const LISTED: readonly HostFeature[] = ['client-liveness', 'message-aliases', 'detail-delta', 'git-refs', 'git-changed-files', 'git-pull-request', 'attachment-staging', 'host-folders', 'provider-sign-in', 'client-updates', 'activity-summaries', 'model-catalog-revision', 'thread-files', 'thread-changes', 'subagents', 'answer-receipts', 'answer-check', 'atomic-send', 'draft-revisions', 'background-refresh', 'pull-request-babysit', 'watcher-control', 'watcher-reads', 'watcher-standing-watch', 'watcher-work-settled', 'watcher-outcomes', 'host-facts', 'watcher-muse', 'provider-opencode', 'activity-bodies', 'failure-seen', 'client-update-outcomes', 'provider-cursor', 'watcher-cursor', 'client-update-not-listed', 'thread-prompts']
-  const GREETED: readonly HostFeature[] = ['client-liveness', 'message-aliases', 'detail-delta', 'git-refs', 'git-changed-files', 'git-pull-request', 'attachment-staging', 'host-folders', 'provider-sign-in', 'client-updates', 'activity-summaries', 'model-catalog-revision', 'thread-files', 'thread-changes', 'subagents', 'answer-receipts', 'answer-check', 'atomic-send', 'draft-revisions', 'background-refresh', 'pull-request-babysit', 'host-facts', 'provider-opencode', 'activity-bodies', 'failure-seen', 'client-update-outcomes', 'provider-cursor', 'client-update-not-listed', 'thread-prompts']
+  const LISTED: readonly HostFeature[] = ['client-liveness', 'message-aliases', 'detail-delta', 'git-refs', 'git-changed-files', 'git-pull-request', 'git-pull-request-list', 'attachment-staging', 'host-folders', 'provider-sign-in', 'client-updates', 'activity-summaries', 'model-catalog-revision', 'thread-files', 'thread-changes', 'subagents', 'answer-receipts', 'answer-check', 'atomic-send', 'draft-revisions', 'background-refresh', 'pull-request-babysit', 'watcher-control', 'watcher-reads', 'watcher-standing-watch', 'watcher-work-settled', 'watcher-outcomes', 'host-facts', 'watcher-muse', 'provider-opencode', 'activity-bodies', 'failure-seen', 'client-update-outcomes', 'provider-cursor', 'watcher-cursor', 'watcher-antigravity', 'client-update-not-listed', 'thread-prompts', 'pull-request-confirmation', 'watcher-new-owner', 'changed-thread-records', 'reply-thread-records', 'provider-mode-lists', 'settled-threads-on-request', 'usable-models', 'watcher-tell', 'command-changed-thread-records', 'step-window', 'watcher-ready', 'provider-deepseek', 'provider-hermes', 'provider-antigravity', 'project-git-init', 'watcher-progress', 'kept-parts', 'thread-words', 'detail-read-held', 'detached-runs-elsewhere', 'settle-worktree-cleanup']
+  const GREETED: readonly HostFeature[] = ['client-liveness', 'message-aliases', 'detail-delta', 'git-refs', 'git-changed-files', 'git-pull-request', 'git-pull-request-list', 'attachment-staging', 'host-folders', 'provider-sign-in', 'client-updates', 'activity-summaries', 'model-catalog-revision', 'thread-files', 'thread-changes', 'subagents', 'answer-receipts', 'answer-check', 'atomic-send', 'draft-revisions', 'background-refresh', 'pull-request-babysit', 'host-facts', 'provider-opencode', 'activity-bodies', 'failure-seen', 'client-update-outcomes', 'provider-cursor', 'client-update-not-listed', 'thread-prompts', 'pull-request-confirmation', 'changed-thread-records', 'reply-thread-records', 'provider-mode-lists', 'settled-threads-on-request', 'usable-models', 'command-changed-thread-records', 'step-window', 'provider-deepseek', 'provider-hermes', 'provider-antigravity', 'project-git-init', 'kept-parts', 'thread-words', 'detail-read-held', 'settle-worktree-cleanup']
   /**
-   * Features a host offers only where its own version's Owl answer is on (ADR-0072), and the answer each reads. Its OpenCode
-   * sign-in also needs OpenCode's own adapter, which this host's fake is not; `hostOpenCode.test.ts` has that one.
+   * Features a host offers only where its own version's Owl answers are all on (ADR-0072), and the answers each reads. Its
+   * OpenCode sign-in also needs OpenCode's own adapter, which this host's fake is not; `hostOpenCode.test.ts` has that one.
    */
-  const OWL_GATED: Partial<Record<HostFeature, OwlFeatureId>> = { 'usage-dashboard': 'usage', 'usage-history': 'usage', 'thread-starts': 'continue-agent-thread',
-    'usage-muse-opencode': 'usage', 'usage-background-refresh': 'usage', 'pull-request-view': 'iphone-pull-request-view', 'agents-view': 'iphone-agents-view', 'thread-delete': 'clear-threads' }
-  const offered = (always: readonly HostFeature[]): HostFeature[] => {
+  const CROSS_MACHINE: readonly OwlFeatureId[] = ['cross-machine-work']
+  const OWL_GATED: Partial<Record<HostFeature, readonly OwlFeatureId[]>> = { 'usage-dashboard': ['usage'], 'usage-history': ['usage'], 'thread-starts': ['continue-agent-thread'],
+    'usage-muse-opencode': ['usage'], 'usage-antigravity': ['usage'], 'usage-antigravity-no-limits': ['usage'], 'usage-background-refresh': ['usage'], 'pull-request-view': ['iphone-pull-request-view'], 'agents-view': ['iphone-agents-view'], 'thread-delete': ['clear-threads'],
+    'thread-file-links': ['markdown-side-panel'], 'thread-linked-files': ['reveal-linked-files'], 'file-staging': ['attach-any-file'], 'attachment-files': ['attach-any-file'], 'video-staging': ['attach-any-file'],
+    'project-origins': CROSS_MACHINE, 'host-delegation': CROSS_MACHINE, 'delegation-views': CROSS_MACHINE, 'branch-moves': CROSS_MACHINE, 'bring-changes-back': CROSS_MACHINE, 'delegation-relay': CROSS_MACHINE,
+    'watcher-check-queue': CROSS_MACHINE, 'watcher-check-stop': CROSS_MACHINE, 'check-queue-views': CROSS_MACHINE, 'project-setup': CROSS_MACHINE, 'delegation-relay-send': CROSS_MACHINE, 'delegation-remote': CROSS_MACHINE,
+    'delegation-branch-starts': CROSS_MACHINE, 'thread-move': CROSS_MACHINE, 'thread-move-source': CROSS_MACHINE, 'thread-move-keep': CROSS_MACHINE, 'worker-swarms': ['worker-swarms'],
+    'every-agent-picture': ['cross-machine-work', 'inline-media'], 'thread-media': ['inline-media'], 'thread-media-video': ['inline-media'], 'next-prompts': ['next-prompt'], 'thread-snooze': ['thread-snooze'],
+    'browser': ['paired-host-browser', 'quiet-browser'], 'plugin-account-copies': ['plugins'], 'plugin-github-sign-in': ['plugins'], 'plugin-mail-copies': ['plugins'], 'plugin-meshy-copies': ['plugins'],
+    'plugin-meshy-spending': ['plugins'], 'plugin-meshy-models': ['plugins'], 'plugin-meshy-phone': ['plugins'], 'plugin-elevenlabs-copies': ['plugins'], 'plugin-elevenlabs-spending': ['plugins'], 'plugin-elevenlabs-sounds': ['plugins'] }
+  /** Features a host stops listing once its Owl answer is on: Restart stopped threads retires babysitting (ADR-0144). */
+  const OWL_RETIRED: Partial<Record<HostFeature, OwlFeatureId>> = { 'pull-request-babysit': 'restart-stopped-threads' }
+  /**
+   * What the listener tells only a desktop the launch script recorded, which `pair` does not make: Watcher's own features,
+   * moves, account copies and what a host's plugins made, and desktop defaults and delegation (ADR-0053, ADR-0205, #1310).
+   */
+  const RECORDED_ONLY: readonly HostFeature[] = ['branch-moves', 'thread-move', 'thread-move-source', 'thread-move-keep', 'plugin-account-copies', 'plugin-mail-copies', 'plugin-meshy-copies',
+    'plugin-elevenlabs-copies', 'plugin-meshy-spending', 'plugin-elevenlabs-spending', 'plugin-meshy-models', 'plugin-elevenlabs-sounds', 'plugin-github-sign-in', 'host-delegation', 'every-agent-picture',
+    'delegation-views', 'delegation-relay', 'delegation-relay-send', 'delegation-remote', 'delegation-branch-starts', 'check-queue-views', 'detached-runs-elsewhere']
+  const toldUnrecorded = (feature: HostFeature): boolean => !RECORDED_ONLY.includes(feature) && (!feature.startsWith('watcher-') || feature.startsWith('watcher-phone'))
+  const offered = (always: readonly HostFeature[], greeted = false): HostFeature[] => {
     const answers = owlFeaturesForTrack(getReleaseTrack(packageVersion))
-    return HOST_FEATURES.filter(feature => always.includes(feature) || OWL_GATED[feature] !== undefined && answers[OWL_GATED[feature]!])
+    return HOST_FEATURES.filter(feature => (always.includes(feature) || OWL_GATED[feature]?.every(id => answers[id]) === true)
+      && !(OWL_RETIRED[feature] !== undefined && answers[OWL_RETIRED[feature]!])
+      && (!greeted || always.includes(feature) || toldUnrecorded(feature)))
   }
+
+  // The to-do list is gone from the protocol (ADR-0188, reversed). A desktop on an older Owl build still asks for it by name.
+  it('lets a client from before the to-do list went connect, offers it nothing, and refuses its press without closing', async () => {
+    const service = fixture.host.service
+    const server = await startSocketServer({ service, pairing: fixture.host.pairing, admin: false })
+    const paired = await fixture.host.pairing.redeem(fixture.host.pairing.issuePairingCode().code, 'Older desktop')
+    const older = await rawPeer(server.descriptor.port, fixture.host.pairing.signSession(paired.clientId))
+    try {
+      const hello = await older.call('hello', { op: 'hello', accepts: ['to-dos', 'detail-delta'] }) as { ok: boolean; result: { features: string[] } }
+      expect(hello.ok).toBe(true)
+      expect(hello.result.features).not.toContain('to-dos')
+      const press = await older.call('press', { op: 'to-do-request', request: { kind: 'seen' } })
+      expect(press).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+      // Still connected: the next request is answered.
+      expect(await older.call('after', { op: 'shell' })).toMatchObject({ ok: true })
+    } finally { older.frames.close(); await server.close() }
+  })
 
   it('advertises the Sotto version and features in health, the listener file and the hello reply', async () => {
     // Its own features, and those its version's Owl answers turn on, in the protocol's order.
-    const listed = offered(LISTED), greeted = offered(GREETED)
+    const listed = offered(LISTED), greeted = offered(GREETED, true)
     const health = await (await fetch(fixture.url + '/v1/health')).json() as Record<string, unknown>
     expect(health).toMatchObject({ v: 1, status: 'ready', sottoVersion: packageVersion, features: listed })
     const listener = JSON.parse(await readFile(join(fixture.root, 'host-listener.json'), 'utf8')) as Record<string, unknown>
@@ -199,8 +281,15 @@ describe('host version and features', () => {
     expect(await client.connect()).toMatchObject({ sottoVersion: packageVersion, features: greeted, capabilities: { mayAnswer: false } })
   })
 
-  it('takes the user’s Babysit pull request from a paired client, and refuses one the thread does not know in words (ADR-0061)', async () => {
-    const { client } = await pair()
+  it('takes the user’s Babysit pull request from a paired client on a host that holds Restart stopped threads, and refuses one the thread does not know in words (ADR-0061)', async () => {
+    // Restart stopped threads retires babysitting (ADR-0144); a host whose version holds it still babysits.
+    const root = await mkdtemp(join(tmpdir(), 'sotto-socket-babysit-'))
+    const host = await startFixtureHeadlessHost({ dataDirectory: root, port: 0, owlFeatures: holding('restart-stopped-threads') })
+    const url = 'http://127.0.0.1:' + host.descriptor!.port
+    const paired = await SocketHostService.pair(url, host.pairing.issuePairingCode().code, 'Socket test')
+    const client = new SocketHostService({ url, token: paired.token, expectedHostId: paired.hostId, heldProviders: SAME_VERSION_HELD })
+    onTestFinished(async () => { await client.close(); await host.close(); await rm(root, { recursive: true, force: true }) })
+    await client.connect()
     expect(client.supportsBabysitting).toBe(true)
     await client.command({ type: 'configure', patch: { provider: 'codex', enabledProviders: ['codex'] } })
     await client.command({ type: 'connect', provider: 'codex' })
@@ -209,6 +298,21 @@ describe('host version and features', () => {
     expect((await client.command({ type: 'babysit-pull-request', threadId, url: pullRequest })).error).toBe('Link this pull request to the thread first. Nothing was started.')
     expect((await client.command({ type: 'stop-babysitting', threadId, url: pullRequest })).notice).toBe('This thread was not babysitting PR #42.')
     expect(client.shell().host.threads.find(thread => thread.id === threadId)!.babysitting).toBeUndefined()
+  })
+
+  it('makes a new project with Git from a paired desktop, as Watcher\'s add_project asks (ADR-0073, November 12, 2026)', async () => {
+    const { client } = await pair()
+    expect(client.supportsProjectGitInit).toBe(true)
+    await client.command({ type: 'configure', patch: { provider: 'codex', enabledProviders: ['codex'] } })
+    await client.command({ type: 'connect', provider: 'codex' })
+    const root = await mkdtemp(join(tmpdir(), 'sotto-git-init-'))
+    try {
+      const path = join(root, 'Fresh')
+      const made = await client.command({ type: 'create-project', provider: 'codex', title: 'Fresh', path, gitInit: true })
+      expect(made.error).toBeNull()
+      expect(made.host.projects.some(project => project.path === path)).toBe(true)
+      expect((await stat(join(path, '.git'))).isDirectory()).toBe(true)
+    } finally { await rm(root, { recursive: true, force: true }) }
   })
 
   it('runs client updates only where it offers them: the headless host does, the phone listener does not (#480)', async () => {
@@ -279,8 +383,9 @@ describe('host version and features', () => {
     let emitShell: (state: ReturnType<HostService['shell']>) => void = () => undefined
     let unreadableShell = false
     const service: HostService = {
-      // What a later host might send: a shell this client cannot read.
-      shell: () => unreadableShell ? { ...fixture.host.service.shell(), host: 'a later shape' } as unknown as ReturnType<HostService['shell']> : fixture.host.service.shell(),
+      // What a later host might send: a shell this client cannot read. Its threads are still a list, which the host
+      // measures changed records from.
+      shell: () => { const shell = fixture.host.service.shell(); return unreadableShell ? { ...shell, host: { ...shell.host, connected: 'a later shape' } } as unknown as ReturnType<HostService['shell']> : shell },
       state: () => fixture.host.service.state(),
       threadDetail: id => id === 'streaming' ? structuredClone(current) : fixture.host.service.threadDetail(id),
       command: (command, identity) => fixture.host.service.command(command, identity),

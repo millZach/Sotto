@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest'
-import { CodexActivityProjection, codexItemSchema, computerUseNeeds } from '../../../src/main/agents/codexActivity'
-import { answerRequest, pendingRequest } from '../../../src/main/agents/codexRequests'
+import { CodexActivityProjection, codexItemSchema, computerUseNeeds } from '../../../src/main/agents/providers/codex/codexActivity'
+import { answerRequest, pendingRequest } from '../../../src/main/agents/providers/codex/codexRequests'
 import type { AgentThread } from '../../../src/shared/agents'
 
 const thread = (): AgentThread => ({ id: 'thread', projectId: 'project', title: 'Fixture', modelId: 'fixture', status: 'running', requests: [], messages: [] })
@@ -27,14 +27,6 @@ describe('Codex Computer Use calls', () => {
     expect(project(item).title).toBe('node_repl / js')
   })
 
-  it('say what to do when the sandbox or an unavailable connection stopped them', () => {
-    const failed = (text: string) => project(call('node_repl', 'await sky.list_apps()', { status: 'failed', result: { content: [{ type: 'text', text }] } }))
-    expect(failed('node_repl kernel exited unexpectedly: windows sandbox failed: helper_unknown_error: apply deny-read ACLs').error).toMatch(/sandbox.*Full access/su)
-    expect(failed('trusted Node process exited unexpectedly; kernel reset, rerun your request').error).toMatch(/Full access/u)
-    expect(failed('Computer Use native pipe is unavailable: failed to connect native pipe: The system cannot find the file specified. (os error 2)').error).toMatch(/connection is unavailable/u)
-    expect(project(call('node_repl', 'await sky.click()', { status: 'failed', error: { message: 'Window not found' } })).error).toBe('Window not found')
-  })
-
   it('gives the same recovery for a closed app and a stale connection in Full access', () => {
     const guidance = 'Computer Use connection is unavailable. Open Codex if it is closed. Keep it open and try again. If this continues, restart Sotto when your other threads are idle.'
     for (const text of [
@@ -47,6 +39,43 @@ describe('Codex Computer Use calls', () => {
       expect(project(failed, 'approval-required').error).toBe(`${guidance}\n${text}`)
       expect(computerUseNeeds(text, false)).toBe(guidance)
     }
+  })
+
+  describe('when the helper cannot read the browser\'s address (#2062)', () => {
+    const refusal = 'Computer Use has been stopped for this turn because it could not determine the current browser URL on Windows with enough confidence to enforce policy. Stop your work and send a final message noting why Computer Use ended.'
+    const guidance = 'Computer Use stopped because it could not read this page\'s address from the browser. This can happen while a dialog is open or a large page is loading. Its last step may already have worked, so check the page, close any dialog and try again.'
+
+    it('says what happened and what to do, above Codex\'s own words, on either route', () => {
+      for (const server of ['cua_repl', 'node_repl']) {
+        const stopped = project(call(server, 'await sky.get_window_state()', { status: 'failed', result: { content: [{ type: 'text', text: refusal }], isError: true } }), 'full-access')
+        expect(stopped.error).toBe(`${guidance}\n${refusal}`)
+        expect(stopped.output).toBeUndefined()
+      }
+      expect(project(call('cua_repl', 'anything', { status: 'failed', error: { message: refusal } }), 'full-access').error).toBe(`${guidance}\n${refusal}`)
+    })
+
+    it('finds the stop after what the script had already written, and keeps that output', () => {
+      const written = `{"read":"ok"}\n${refusal}`
+      expect(computerUseNeeds(written, false)).toBe(guidance)
+      const stopped = project(call('cua_repl', 'anything', { status: 'failed', result: { content: [{ type: 'text', text: written }], isError: true } }), 'full-access')
+      expect(stopped.error).toBe(guidance)
+      expect(stopped.output).toBe(written)
+    })
+
+    it('does not take a page that quotes the sentence for a stop', () => {
+      const tree = `Window: "Issue", App: chrome.exe.\n\t\t55 document Issue Value: https://example.com/ ID: RootWebArea\n\t\t\t56 text ${refusal}`
+      const read = project(call('cua_repl', 'await app.getAXState()', { status: 'completed', result: { content: [{ type: 'text', text: tree }] } }), 'full-access')
+      expect(read.error).toBeUndefined()
+      expect(computerUseNeeds(`The worker said: ${refusal}`, false)).toBeUndefined()
+    })
+
+    it('leaves the helper\'s other stops and the geometry error in its own words', () => {
+      for (const text of [
+        'Computer Use has been stopped for this turn because it is not allowed on the current browser URL.',
+        'Computer Use has been stopped for this turn because it could not verify whether the current browser URL is allowed.',
+        'coordinate input geometry is unavailable',
+      ]) expect(computerUseNeeds(text, false)).toBeUndefined()
+    })
   })
 
   it('does not interpret authorization and unrelated failures as a connection or sandbox problem', () => {

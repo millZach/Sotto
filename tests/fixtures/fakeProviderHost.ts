@@ -12,6 +12,11 @@ export class FakeProviderHost implements AgentHost {
   /** What a side call answers; absent, this provider writes nothing, the way Devin does. */
   sideWriter: ((sessionId: string, prompt: ShortTextPrompt) => Promise<string | null>) | undefined
   observed: readonly string[] = []
+  /** What an owlet is told at each launch (ADR-0213), asked by this provider's own session ID, as an adapter asks. */
+  owletInstructions: ((sessionId: string) => string | undefined) | undefined
+  useOwletInstructions(read: (sessionId: string) => string | undefined): void { this.owletInstructions = read }
+  /** The live-session set as last named, by this provider's session IDs; undefined until one is. */
+  live: readonly string[] | undefined
   /** The provider's own copy of a conversation (#1028), when a test gives this provider one. */
   forkThread?: (request: ThreadForkRequest) => Promise<AgentHostResult>
   connectCalls = 0
@@ -44,6 +49,7 @@ export class FakeProviderHost implements AgentHost {
   }
   emit(): void { for (const listener of this.listeners) listener(structuredClone(this.state)) }
   observeThreads(threadIds: readonly string[]): void { this.observed = [...threadIds] }
+  keepSessionsLive(threadIds: readonly string[]): void { this.live = [...threadIds] }
   async writeShortText(sessionId: string, prompt: ShortTextPrompt): Promise<string | null> {
     this.sideWrites.push({ sessionId, prompt: structuredClone(prompt) })
     return this.sideWriter ? this.sideWriter(sessionId, prompt) : null
@@ -62,7 +68,7 @@ export class FakeProviderHost implements AgentHost {
     } else if (command.type === 'create-thread') {
       if (!this.state.threads.some(thread => thread.id === command.threadId)) {
         this.state.threads.push({ id: command.threadId, projectId: command.projectId, title: command.title,
-          modelId: command.modelId, status: 'idle', messages: [], requests: [] })
+          modelId: command.modelId, ...(command.speed ? { speed: command.speed } : {}), status: 'idle', messages: [], requests: [] })
       }
     } else {
       const thread = this.state.threads.find(thread => thread.id === command.threadId)
@@ -78,7 +84,11 @@ export class FakeProviderHost implements AgentHost {
       } else if (command.type === 'answer') {
         thread.requests = thread.requests.filter(request => request.id !== command.requestId)
         thread.status = 'running'
-      } else thread.status = 'idle'
+      } else {
+        // A settings change moves the session to the model it names, as an adapter's does.
+        if (command.type === 'configure-thread' && command.modelId) thread.modelId = command.modelId
+        thread.status = 'idle'
+      }
     }
     this.emit()
     return { accepted: true }

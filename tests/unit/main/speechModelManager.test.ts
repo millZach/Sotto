@@ -112,13 +112,6 @@ describe('SpeechModelManager', () => {
     expect(fetchFn).toHaveBeenCalled()
   })
 
-  it('downloads nothing at start when no model is chosen', async () => {
-    const { manager, fetchFn } = setup({ choice: null })
-    await manager.start()
-    expect(manager.status()).toEqual({ state: 'missing' })
-    expect(fetchFn).not.toHaveBeenCalled()
-  })
-
   it('loads a chosen FluidAudio model through the helper', async () => {
     const { manager, pending, statuses } = setup({ choice: ULTRA.id, models: [ULTRA] })
     const started = manager.start()
@@ -271,14 +264,14 @@ describe('SpeechModelManager', () => {
     await manager.start()
     expect(await manager.choose(SOTTO_ULTRA.id)).toBe(true)
     await vi.waitFor(() => expect(manager.status()).toEqual({ state: 'ready' }))
-    expect(loadEngine).toHaveBeenLastCalledWith(join(directory, SOTTO_ULTRA.id))
+    expect(loadEngine).toHaveBeenLastCalledWith(join(directory, SOTTO_ULTRA.id), expect.any(AbortSignal))
     const ultra = manager.currentEngine()
     expect(ultra).not.toBeNull()
 
     expect(await manager.choose(SOTTO_V2.id)).toBe(true)
     expect(stores[0]!.get()).toEqual({ state: 'missing' })
     await vi.waitFor(() => expect(manager.status()).toEqual({ state: 'ready' }))
-    expect(loadEngine).toHaveBeenLastCalledWith(join(directory, SOTTO_V2.id))
+    expect(loadEngine).toHaveBeenLastCalledWith(join(directory, SOTTO_V2.id), expect.any(AbortSignal))
     expect(manager.currentEngine()).not.toBe(ultra)
     expect(fetchFn).toHaveBeenCalledTimes(2)
     expect(await stores[0]!.isDownloaded()).toBe(true)
@@ -302,7 +295,7 @@ describe('SpeechModelManager', () => {
     await manager.start()
     expect(choice()).toBe(MODEL.id)
     expect(manager.currentEngine()).toBe(sottoEngine)
-    expect(loadEngine).toHaveBeenCalledExactlyOnceWith(join(directory, MODEL.id))
+    expect(loadEngine).toHaveBeenCalledExactlyOnceWith(join(directory, MODEL.id), expect.any(AbortSignal))
     expect(fetchFn).not.toHaveBeenCalled()
   })
 

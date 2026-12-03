@@ -5,7 +5,7 @@
  * Always-on tests assert deterministic byte sizes and call counts (no stopwatch assertions):
  * - A phone's repeat shell omits desktop-only fields (`skillCatalogs`, `threadDrafts`, `obsoleteDrafts`,
  *   desktop-only thread/worktree metadata), staying well under half of a full desktop shell at owner scale.
- * - Desktop draft edits and thread usage/timestamp churn push zero shells to connected phones.
+ * - Desktop draft edits and thread usage/turn churn push zero shells to connected phones.
  * - Command-output-only activity deltas whose `activitySummary` is unchanged push zero `detail-delta` frames
  *   to phones, while a subsequent real delta remaps `baseRevision` contiguously.
  * - `hello`, 20 Hz no-op publishes, and `select-thread` keep `watcherPhoneExclusions`, `mayAnswer`, and
@@ -257,7 +257,8 @@ describe('phone bridge owner-scale byte and work guards', () => {
           host: {
             ...currentState.host,
             threads: currentState.host.threads.map((thread, i) => i === 0 ? {
-              ...thread, updatedAt: `2026-10-28T12:00:${String(index).padStart(2, '0')}.000Z`,
+              ...thread, lastTurn: { id: `turn-churn-${index}`, status: 'running' },
+              usage: { latest: { input: 2000 + index, output: 800 + index }, rateVersions: [], partial: false, updatedAt: FIXED_TIME },
               summary: { ...thread.summary!, lastAssistant: { id: 'a-0', text: `streaming ${index}`, createdAt: FIXED_TIME }, activityCount: 100 + index },
             } : thread),
           },

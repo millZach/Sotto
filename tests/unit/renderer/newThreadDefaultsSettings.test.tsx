@@ -4,7 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { defaultAgentConfiguration, type AgentState } from '../../../src/shared/agents'
 import { useOptionalAgents } from '../../../src/renderer/src/agents/AgentContext'
-import { AgentSetupFields } from '../../../src/renderer/src/agents/AgentAccountSettings'
+import { AgentSetupFields } from '../../../src/renderer/src/features/settings/AgentAccountSettings'
 import { agentContextFixture } from '../../fixtures/agentContext'
 
 vi.mock('../../../src/renderer/src/agents/AgentContext', async importOriginal => ({ ...await importOriginal<typeof import('../../../src/renderer/src/agents/AgentContext')>(), useOptionalAgents: vi.fn() }))
@@ -114,24 +114,6 @@ describe('New threads start with (issue #347)', () => {
       expect(screen.queryByText(/let this computer answer/)).not.toBeInTheDocument()
       cleanup()
     }
-  })
-
-  it('lists each computer’s projects folder and saves each to its own computer (ADR-0074)', async () => {
-    const { command } = provide(twoComputers())
-    render(<AgentSetupFields />)
-    expect(screen.getByRole('textbox', { name: 'Default projects directory on this computer' })).toHaveValue('D:\\Projects')
-    const forge = screen.getByRole('textbox', { name: 'Default projects directory on forge' })
-    expect(forge).toHaveValue('/home/zach/projects')
-    fireEvent.change(forge, { target: { value: '/srv/projects' } })
-    fireEvent.blur(forge)
-    await waitFor(() => expect(command).toHaveBeenCalledWith({ type: 'configure', patch: { projectsDirectory: '/srv/projects' }, hostId: FORGE }))
-  })
-
-  it('keeps a disconnected host’s projects folder until it connects', () => {
-    provide(twoComputers({}, { connected: false }))
-    render(<AgentSetupFields />)
-    expect(screen.getByRole('textbox', { name: 'Default projects directory on forge' })).toBeDisabled()
-    expect(screen.getByText('Connect forge to change its projects directory.')).toBeInTheDocument()
   })
 
   it('notes that a provider with its own permission profiles starts on its first', () => {

@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest'
-import { watcherDisplayPromptSchema, watcherResultForHostV1, watcherResultFromHostV1, watcherRecordSchema, watcherRefusalSchema, watcherToolSchemas, WATCHER_REFUSAL_CODES,
+import { watcherDisplayPromptSchema, watcherParkThreadInputSchema, watcherParkThreadOutputSchema, watcherResultForHostV1, watcherResultFromHostV1, watcherRecordSchema, watcherRefusalSchema, watcherToolSchemas, WATCHER_REFUSAL_CODES,
   WATCHER_PROMPT_BYTES_MAX, WATCHER_READ_BYTES_MAX } from '../../../src/shared/watcher'
 import { agentThreadKindSchema } from '../../../src/shared/agents'
 import { watcherPhoneSendSchema } from '../../../src/shared/watcherPhone'
@@ -65,9 +65,9 @@ describe('closed watcher contracts', () => {
       expect(watcherPhoneSendSchema.safeParse({ ...input, ...invalid }).success).toBe(false)
     }
   })
-  it('offers exactly the fifteen bounded tools', () => {
+  it('offers exactly the sixteen bounded tools', () => {
     expect(Object.keys(watcherToolSchemas)).toEqual(['watch_thread', 'unwatch_thread', 'list_threads', 'read_thread', 'start_thread', 'send_to_thread', 'stop_thread', 'settle_thread', 'unsettle_thread',
-      'list_projects', 'keep_state', 'read_state', 'list_machines', 'list_working_copies', 'read_operation'])
+      'list_projects', 'add_project', 'keep_state', 'read_state', 'list_machines', 'list_working_copies', 'read_operation'])
   })
   for (const [name, schemas] of Object.entries(watcherToolSchemas)) {
     const fixture = watcherToolFixtures[name as keyof typeof watcherToolFixtures]
@@ -170,5 +170,12 @@ describe('host protocol version 1 and the removed Threads in flight limit (#1183
     // A refusal has no limits, and passes as it is.
     const refused = { status: 'refused', code: 'THREAD_BUSY', message: 'Busy.', retryable: true }
     expect(watcherResultForHostV1(refused)).toEqual(refused)
+  })
+  it('validates park_thread strictly and defaults parked to true', () => {
+    expect(watcherParkThreadInputSchema.parse({ target: centerTarget })).toEqual({ target: centerTarget, parked: true })
+    expect(watcherParkThreadOutputSchema.parse({ status: 'ok', target: centerTarget, parked: false })).toEqual({ status: 'ok', target: centerTarget, parked: false })
+    for (const mutated of withUnknownFields({ target: centerTarget, parked: true })) {
+      expect(watcherParkThreadInputSchema.safeParse(mutated).success).toBe(false)
+    }
   })
 })

@@ -4,7 +4,7 @@ import type { GitActionProgress, GitStackedAction } from '../../../shared/gitAct
 import type { GitChangedFile } from '../../../shared/gitChangedFiles'
 import type { GitStatus } from '../../../shared/gitStatus'
 import { leftToRight } from './interfaceWords'
-import { shownCount } from '../state/interfaceNumbers'
+import { shownCount, shownLineCount } from '../state/interfaceNumbers'
 
 /**
  * T3 Code's Git action, decided from the status alone (ADR-0027): what the button says, what a press
@@ -133,7 +133,8 @@ export function defaultBranchQuestion(action: GitStackedAction, branch: string):
 }
 
 export interface GitNotice {
-  readonly tone: 'progress' | 'success' | 'error'
+  /** `held`: refused because something else holds the folder (#1823), which is no failure; nothing was changed. */
+  readonly tone: 'progress' | 'success' | 'error' | 'held'
   readonly title: string
   readonly detail?: string
   readonly cta?: { readonly kind: 'open_pr'; readonly label: string; readonly url: string } | { readonly kind: 'run_action'; readonly label: string; readonly action: GitStackedAction }
@@ -157,7 +158,7 @@ export const fileCount = (count: number): string => plural(count, { one: `${{ fi
 /** `+12 −3`, or nothing for a file whose lines were not counted. */
 export function lineCounts(file: Pick<GitChangedFile, 'insertions' | 'deletions'>): string | null {
   if (file.insertions === null || file.deletions === null) return null
-  return `+${file.insertions} −${file.deletions}`
+  return `+${shownLineCount(file.insertions)} −${shownLineCount(file.deletions)}`
 }
 
 /** Git's letter for a changed file, and its name in the interface language, read when shown. */

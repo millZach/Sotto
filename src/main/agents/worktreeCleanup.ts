@@ -1,15 +1,17 @@
 import { execFile } from 'node:child_process'
-import type { AgentHostSnapshot, AgentThread } from '../../shared/agents'
+import type { AgentHostSnapshot, AgentProject, AgentThread } from '../../shared/agents'
 import type { WorktreeCleanupRules } from '../../shared/settings'
 import type { ThreadClearKeptReason } from '../../shared/threadClear'
 import { isWorkspaceThreadSettled } from '../../shared/threadActivity'
 import { isWatcherWorkActive } from '../../shared/watcherOverview'
-import { delegatedThreadsBelow } from '../../shared/delegation'
-import { baseRepository, GitHubRateLimited, isRateLimitAnswer, readGitHubRemotes, type GitHubHosts, type GitHubRateLimit } from './github'
+import { DELEGATION_LEVELS_MAX, delegatedThreadsBelow } from '../../shared/delegation'
+import { baseRepository, GitHubRateLimited, isRateLimitAnswer, readGitHubRemotes, type GitHubHosts, type GitHubRateLimit } from './git/github'
 import { runWorktreeGit, type RunGit } from './threadWorktrees'
-import { pullRequestKey } from '../../shared/gitPullRequests'
+import { ghLaunch } from './git/ghCommand'
+import { pullRequestAddress, pullRequestKey } from '../../shared/gitPullRequests'
 import type { PullRequestObservation } from './watcherEvidence'
 import { PULL_REQUEST_HOST } from './backgroundPullRequestReads'
+import { BASE_BRANCH_COMMITS_READ, type BaseBranchChecks } from './watcherComputedState'
 
 /**
  * The part of WorkspaceHost the sweep needs: what threads there are, a way to reclaim, a way to hear a settle,
@@ -17,11 +19,14 @@ import { PULL_REQUEST_HOST } from './backgroundPullRequestReads'
  */
 export interface WorktreeCleanupHost {
   workspaceSnapshot(): AgentHostSnapshot
+  /** Read-only view of visible projects and threads, without copying thread histories or activities. */
+  workspaceView?(): Pick<AgentHostSnapshot, 'projects' | 'threads'>
   reclaimThreadWorktree(threadId: string, options: { automatic: true; expectedMergedTip?: string }): Promise<unknown>
   subscribe(listener: (snapshot: AgentHostSnapshot) => void): () => void
   /** Reports the current IDs immediately, then on publication, without copying histories. */
   subscribeSettledThreads?(listener: (ids: readonly string[]) => void): () => void
-  setWorkspaceSettled?(kind: 'thread', id: string, settled: true, options?: MergedSettleExpectation): Promise<unknown>
+  /** `guard` runs in the write's own lane, just before the settle is written, and refuses it by throwing. */
+  setWorkspaceSettled?(kind: 'thread', id: string, settled: true, options?: MergedSettleExpectation, guard?: () => void): Promise<unknown>
   /** Brings the thread's links to a pull request to the state GitHub just gave (#1147). */
   notePullRequestState?(read: PullRequestObservation): void
 }
@@ -40,6 +45,12 @@ export interface WorktreeCleanupDependencies {
   /** The Auto-settle merged threads setting, read at every sweep; absent, no thread is settled on its own. */
   readonly autoSettleMerged?: () => boolean
   /**
+   * Whether Watcher watches this computer's thread. Auto-settle merged threads leaves a watched thread alone, and a thread
+   * whose delegated threads, which settle with it (ADR-0081), include a watched one: only Watcher decides when one is
+   * finished (October 29, 2026). Absent, no thread is watched.
+   */
+  readonly watched?: (threadId: string) => boolean
+  /**
    * Clear settled threads after (ADR-0140), given only while the Owl feature is on: the setting, read at every sweep, and
    * the coordinator's clear. It runs after the folders, so a folder a rule removes first is not read twice.
    */
@@ -48,6 +59,8 @@ export interface WorktreeCleanupDependencies {
     /** `keep` is asked of each thread the coordinator would otherwise clear. */
     readonly clear: (days: number, keep?: (thread: AgentThread) => Promise<ThreadClearKeptReason | null>) => Promise<void>
   }
+  /** Removes unsent threads no client holds (ADR-0155), on every host and track. It runs before the folders. */
+  readonly removeUnsentThreads?: () => Promise<void>
   readonly git?: RunGit
   /** Whether GitHub reports this branch's pull request merged. Absent, neither the merged rule nor auto-settle fires. */
   readonly pullRequestMerged?: (repositoryRoot: string, branch: string, github?: SharedGitHub) => Promise<boolean>
@@ -61,6 +74,11 @@ export interface WorktreeCleanupDependencies {
    * thread whose branch is among them, and every thread with a branch in a repository it could not ask (ADR-0140).
    */
   readonly openPullRequestBranches?: (repositoryRoot: string) => Promise<ReadonlySet<string>>
+  /**
+   * Whether a thread's worktree is kept whatever the rules say: the source of a thread moved to another machine (#1178),
+   * whose folder no automatic cleanup removes (Zach, October 21, 2026). Asked of each thread a sweep looks at.
+   */
+  readonly keeps?: (threadId: string) => boolean
   readonly now?: () => number
   readonly intervalMs?: number
   /** Stable event names only; never a path, a branch or a message. */
@@ -71,12 +89,50 @@ export type WorktreeCleanupEvent = 'worktree-cleanup-reclaimed' | 'worktree-clea
 const HOUR_MS = 3_600_000
 /**
  * A thread still at work or waiting on the user: its turn, background work, sub-agents working or not yet known to have
- * ended, or monitoring, as Settle finished threads counts them. Neither sweep settles it or takes its folder, where that
+ * ended, or monitoring, as settle_thread counts them. Neither sweep settles it or takes its folder, where that
  * work may still be writing (October 23, 2026).
  */
 const busy = (thread: AgentThread): boolean => thread.requests.length > 0 || isWatcherWorkActive(thread) || (thread.subagentSummary?.unknown ?? 0) > 0
+const projectsById = (projects: readonly AgentProject[]): ReadonlyMap<string, AgentProject> =>
+  new Map(projects.map(project => [project.id, project]))
+/** Indexed view of one sweep pass so lookup and delegation checks stay O(1) per thread. */
+interface ThreadIndex {
+  readonly byId: ReadonlyMap<string, AgentThread>
+  readonly children: ReadonlyMap<string, readonly string[]>
+}
+const isThreadIndex = (value: readonly AgentThread[] | ThreadIndex): value is ThreadIndex => !Array.isArray(value)
+function indexThreads(threads: readonly AgentThread[]): ThreadIndex {
+  const byId = new Map<string, AgentThread>()
+  const children = new Map<string, string[]>()
+  for (const thread of threads) {
+    byId.set(thread.id, thread)
+    if (thread.delegatedBy) {
+      let list = children.get(thread.delegatedBy)
+      if (!list) { list = []; children.set(thread.delegatedBy, list) }
+      list.push(thread.id)
+    }
+  }
+  return { byId, children }
+}
+function delegatedBelow(children: ReadonlyMap<string, readonly string[]>, threadId: string): string[] {
+  let level = children.get(threadId)
+  if (!level?.length) return []
+  const below: string[] = [], seen = new Set([threadId])
+  for (let depth = 0; depth < DELEGATION_LEVELS_MAX && level.length; depth++) {
+    const next: string[] = []
+    for (const child of level) if (!seen.has(child)) { seen.add(child); below.push(child); next.push(...children.get(child) ?? []) }
+    level = next
+  }
+  return below
+}
 /** The same of a thread or, when it is to be settled, a thread it delegated to (ADR-0081), which settles with it. */
-function atWork(threads: readonly AgentThread[], threadId: string, delegated: boolean): boolean {
+function atWork(threads: readonly AgentThread[] | ThreadIndex, threadId: string, delegated: boolean): boolean {
+  if (isThreadIndex(threads)) {
+    const thread = threads.byId.get(threadId)
+    if (!thread || busy(thread)) return true
+    if (!delegated || !threads.children.size) return false
+    return delegatedBelow(threads.children, threadId).some(id => { const below = threads.byId.get(id); return below !== undefined && busy(below) })
+  }
   const thread = threads.find(item => item.id === threadId)
   if (!thread || busy(thread)) return true
   if (!delegated || !threads.some(item => item.delegatedBy)) return false
@@ -95,9 +151,11 @@ function lastActivity(thread: AgentThread, now: number): number {
 /**
  * Reclaims worktrees under the rules the user turned on (ADR-0041): every hour, when the rules change,
  * and when a thread is settled. It only ever asks WorkspaceHost, whose own checks and the folder's own
- * state decide; a folder with uncommitted work or anything but dependencies in its ignored files is left
- * alone, and the branch is always kept. The same sweep settles threads whose pull request merged, when the
- * user turned Auto-settle merged threads on.
+ * state decide; a folder with uncommitted work, anything but dependencies and regenerable build output
+ * in its ignored files, or a detached HEAD whose commit no branch or remote branch has is left alone,
+ * and the branch is always kept.
+ * The same sweep settles threads whose pull request merged, when the user turned Auto-settle merged
+ * threads on.
  */
 export class WorktreeCleanup {
   private timer: ReturnType<typeof setInterval> | undefined
@@ -140,7 +198,7 @@ export class WorktreeCleanup {
         else changed(ids)
       })
     } else {
-      this.settled = this.settledThreads(host.workspaceSnapshot())
+      this.settled = this.settledThreads(this.readView())
       this.unsubscribe = host.subscribe(snapshot => changed(this.settledThreads(snapshot)))
     }
     this.timer = setInterval(() => this.request(), this.dependencies.intervalMs ?? HOUR_MS)
@@ -175,6 +233,20 @@ export class WorktreeCleanup {
     this.queued = true
     this.running = this.running.then(async () => { this.queued = false; await this.sweep() }).catch(() => undefined)
     return this.running
+  }
+  /** Reads projects and threads without copying histories when the host exposes a read-only view. */
+  private readView(): Pick<AgentHostSnapshot, 'projects' | 'threads'> {
+    return this.dependencies.host.workspaceView?.() ?? this.dependencies.host.workspaceSnapshot()
+  }
+  /** Whether Watcher watches this thread or a thread it delegated to, which would settle with it; an unreadable answer is yes. */
+  private watched(threads: readonly AgentThread[] | ThreadIndex, threadId: string): boolean {
+    const watched = this.dependencies.watched
+    if (!watched) return false
+    try {
+      if (watched(threadId)) return true
+      const below = isThreadIndex(threads) ? delegatedBelow(threads.children, threadId) : delegatedThreadsBelow(threads, threadId)
+      return below.some(id => watched(id))
+    } catch { return true }
   }
   private autoSettleOn(): boolean {
     try { return this.dependencies.autoSettleMerged?.() === true && Boolean(this.dependencies.pullRequestMerged && this.dependencies.host.setWorkspaceSettled) } catch { return false }
@@ -247,13 +319,15 @@ export class WorktreeCleanup {
    * send), never the repository's default branch.
    */
   private async settleMerged(): Promise<void> {
-    const snapshot = this.dependencies.host.workspaceSnapshot()
-    for (const thread of snapshot.threads) {
+    const view = this.readView()
+    const projects = projectsById(view.projects)
+    const indexed = indexThreads(view.threads)
+    for (const thread of view.threads) {
       if (this.disposed || !this.autoSettleOn()) return
       const worktree = thread.worktree
-      const project = snapshot.projects.find(item => item.id === thread.projectId)
+      const project = projects.get(thread.projectId)
       if (thread.nativeSessionStarted === false || thread.archivedAt || isWorkspaceThreadSettled(thread, project)) continue
-      if (atWork(snapshot.threads, thread.id, true)) continue
+      if (atWork(indexed, thread.id, true) || this.watched(indexed, thread.id)) continue
       const branch = (worktree?.mode === 'independent' ? worktree.sentBranch ?? worktree.branch : worktree?.sentBranch) ?? null
       const key = `${thread.id}\0${branch ?? ''}`
       if (this.autoSettled.has(key)) continue
@@ -279,10 +353,13 @@ export class WorktreeCleanup {
           }
         }
         // Asked again as it now stands: work may have started, or a pull request been linked, while Git and GitHub were asked.
-        const now = this.dependencies.host.workspaceSnapshot().threads
-        if (atWork(now, thread.id, true)) continue
+        const now = this.readView().threads
+        if (atWork(now, thread.id, true) || this.watched(now, thread.id)) continue
         if (asked && [...this.openLinks(now.find(item => item.id === thread.id)).keys()].some(key => !asked.has(key))) continue
-        await this.dependencies.host.setWorkspaceSettled!('thread', thread.id, true, expected)
+        // A watch given while the write waits for the checkout holds it too.
+        await this.dependencies.host.setWorkspaceSettled!('thread', thread.id, true, expected, () => {
+          if (this.watched(this.readView().threads, thread.id)) throw new Error('Watcher watches this thread now. It stays unsettled.')
+        })
         this.autoSettled.add(key)
         this.dependencies.log?.('thread-auto-settled')
       } catch { this.dependencies.log?.('thread-auto-settle-skipped') }
@@ -293,14 +370,17 @@ export class WorktreeCleanup {
     if (!this.defaults.has(repositoryRoot)) this.defaults.set(repositoryRoot, await this.defaultBranch(repositoryRoot))
     return this.defaults.get(repositoryRoot) ?? null
   }
-  private settledThreads(snapshot: AgentHostSnapshot): Set<string> {
-    return new Set(snapshot.threads.filter(thread => isWorkspaceThreadSettled(thread, snapshot.projects.find(project => project.id === thread.projectId))).map(thread => thread.id))
+  private settledThreads(view: Pick<AgentHostSnapshot, 'projects' | 'threads'>): Set<string> {
+    const projects = projectsById(view.projects)
+    return new Set(view.threads.filter(thread => isWorkspaceThreadSettled(thread, projects.get(thread.projectId))).map(thread => thread.id))
   }
   /** Clear settled threads after's days, or null for Never or when the feature is off. */
   private clearAfterDays(): number | null {
     try { return this.dependencies.clearSettledThreads?.afterDays() ?? null } catch { return null }
   }
   async sweep(): Promise<void> {
+    await this.dependencies.removeUnsentThreads?.().catch(() => undefined)
+    if (this.disposed) return
     await this.sweepWorktrees()
     const days = this.clearAfterDays()
     if (days !== null && !this.disposed) await this.dependencies.clearSettledThreads!.clear(days, this.openPullRequestHold()).catch(() => undefined)
@@ -324,6 +404,15 @@ export class WorktreeCleanup {
       return read === null || read.has(branch) ? 'pull-request' : null
     }
   }
+  private canReclaim(thread: AgentThread): boolean {
+    const folder = thread.worktree
+    return folder?.mode === 'independent' && folder.status === 'ready' && Boolean(folder.path && folder.repositoryRoot)
+      && !folder.reused && !folder.reclaimedAt && !busy(thread) && !this.dependencies.keeps?.(thread.id)
+  }
+  /** The desktop requests the host's own rule after Settle. A restore, a move or a change of setting can still keep the folder. */
+  canReclaimOnSettle(thread: AgentThread): boolean {
+    return !this.disposed && this.dependencies.rules().onSettle && isWorkspaceThreadSettled(thread) && this.canReclaim(thread)
+  }
   private async sweepWorktrees(): Promise<void> {
     const rules = this.dependencies.rules()
     const settle = this.autoSettleOn()
@@ -335,28 +424,36 @@ export class WorktreeCleanup {
     this.linkAnswers = new Map()
     if (settle) await this.settleMerged()
     if (!rulesOn(rules) || this.disposed) return
-    const snapshot = this.dependencies.host.workspaceSnapshot()
+    const view = this.readView()
     const defaults = this.defaults
-    for (const thread of snapshot.threads) {
+    for (const thread of view.threads) {
       if (this.disposed) return
-      const worktree = thread.worktree
-      if (worktree?.mode !== 'independent' || worktree.status !== 'ready' || !worktree.path || !worktree.repositoryRoot || !worktree.branch || worktree.reused || worktree.reclaimedAt) continue
-      if (busy(thread)) continue
+      if (!this.canReclaim(thread)) continue
       try {
         const eligibility = await this.eligible(thread, rules, defaults)
         if (!eligibility) continue
-        // Asked again as it now stands: work may have started while the folder was looked at.
-        if (atWork(this.dependencies.host.workspaceSnapshot().threads, thread.id, false)) continue
-        await this.dependencies.host.reclaimThreadWorktree(thread.id, { automatic: true, ...eligibility })
+        // Asked again as it now stands: work may have started, or the thread or its project been restored, while looked at.
+        const current = this.readView()
+        const live = current.threads.find(item => item.id === thread.id)
+        if (!live || !this.canReclaim(live) || atWork(current.threads, thread.id, false)) continue
+        if (eligibility.onSettle && !isWorkspaceThreadSettled(live, current.projects.find(project => project.id === live.projectId))) continue
+        const reclaimOptions = eligibility.expectedMergedTip !== undefined
+          ? { automatic: true as const, expectedMergedTip: eligibility.expectedMergedTip }
+          : { automatic: true as const }
+        await this.dependencies.host.reclaimThreadWorktree(thread.id, reclaimOptions)
         this.dependencies.log?.('worktree-cleanup-reclaimed')
       } catch { this.dependencies.log?.('worktree-cleanup-skipped') }
     }
   }
-  private async eligible(thread: AgentThread, rules: WorktreeCleanupRules, defaults: Map<string, string | null>): Promise<{ expectedMergedTip?: string } | null> {
-    const snapshot = this.dependencies.host.workspaceSnapshot()
-    const worktree = thread.worktree!
-    if (rules.onSettle && isWorkspaceThreadSettled(thread, snapshot.projects.find(project => project.id === thread.projectId))) return {}
-    if (rules.afterDays !== null && lastActivity(thread, this.now()) < this.now() - rules.afterDays * DAY_MS) return {}
+  private async eligible(thread: AgentThread, rules: WorktreeCleanupRules, defaults: Map<string, string | null>): Promise<{ expectedMergedTip?: string; onSettle?: true } | null> {
+    // Re-read the live thread and project on each candidate (without cloning histories) so a project or thread restored
+    // while an earlier candidate was awaited is never reclaimed under stale settlement state.
+    const view = this.readView()
+    const live = view.threads.find(item => item.id === thread.id)
+    if (!live || !this.canReclaim(live)) return null
+    const worktree = live.worktree!
+    if (rules.onSettle && isWorkspaceThreadSettled(live, view.projects.find(project => project.id === live.projectId))) return { onSettle: true }
+    if (rules.afterDays !== null && lastActivity(live, this.now()) < this.now() - rules.afterDays * DAY_MS) return {}
     if (rules.unchanged) {
       const repositoryRoot = worktree.repositoryRoot!
       if (!defaults.has(repositoryRoot)) defaults.set(repositoryRoot, await this.defaultBranch(repositoryRoot))
@@ -367,8 +464,9 @@ export class WorktreeCleanup {
         if (integrated) return {}
       }
     }
-    if (rules.merged && this.dependencies.pullRequestMerged) {
-      const tip = await this.merged(worktree.repositoryRoot!, worktree.branch!)
+    // A detached HEAD has no branch to ask GitHub about.
+    if (rules.merged && this.dependencies.pullRequestMerged && worktree.branch) {
+      const tip = await this.merged(worktree.repositoryRoot!, worktree.branch)
       if (tip) return { expectedMergedTip: tip }
     }
     return null
@@ -400,9 +498,11 @@ async function askGitHub(args: readonly string[], options: { cwd?: string; maxBu
   const retryAt = github && host ? github.rateLimit.retryAt(host, 'background') : null
   if (retryAt !== null) throw new GitHubRateLimited(retryAt)
   const asked = github && host ? github.rateLimit.asking() : 0
+  // gh where the CLI lookup finds it, which a host's short PATH can miss (#2430).
+  const gh = await ghLaunch()
   return new Promise<string>((accept, reject) => {
-    const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1', GCM_INTERACTIVE: 'never' }
-    execFile('gh', [...args], { ...options.cwd ? { cwd: options.cwd } : {}, env, windowsHide: true, timeout: 30_000, maxBuffer: options.maxBuffer, encoding: 'utf8' }, (error, stdout, stderr) => {
+    const env = { ...process.env, ...gh.path !== undefined ? { PATH: gh.path } : {}, GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1', GCM_INTERACTIVE: 'never' }
+    execFile(gh.command, [...args], { ...options.cwd ? { cwd: options.cwd } : {}, env, windowsHide: true, timeout: 30_000, maxBuffer: options.maxBuffer, encoding: 'utf8' }, (error, stdout, stderr) => {
       if (error) {
         const words = typeof stderr === 'string' ? stderr : ''
         if (github && host && isRateLimitAnswer(words)) { reject(new GitHubRateLimited(github.rateLimit.limited(host, words))); return }
@@ -443,4 +543,42 @@ export async function githubPullRequestState(url: string, github?: SharedGitHub)
   const known = typeof state === 'string' ? state.toLowerCase() : ''
   if ((known !== 'open' && known !== 'closed' && known !== 'merged') || typeof headRefName !== 'string') throw new Error('GitHub did not describe the pull request.')
   return { state: known, headRefName, headRefOid: typeof headRefOid === 'string' ? headRefOid : null }
+}
+
+/** One commit's rolled-up checks and, nested, its first parent's, BASE_BRANCH_COMMITS_READ deep: first parents are the branch's own pushes. */
+const commitChain = (depth: number): string => `oid statusCheckRollup{state}${depth > 1 ? ` parents(first:1){nodes{${commitChain(depth - 1)}}}` : ''}`
+const BASE_BRANCH_CHECKS = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){baseRefName baseRef{target{... on Commit{${commitChain(BASE_BRANCH_COMMITS_READ)}}}}}}}`
+/** GitHub's rolled-up state of a commit's checks, as the merge train reads it: an error is a failure, an expected check is still to come. */
+const ROLLUP: Readonly<Record<string, BaseBranchChecks['state']>> = { SUCCESS: 'passed', FAILURE: 'failed', ERROR: 'failed', PENDING: 'pending', EXPECTED: 'pending' }
+type ChainCommit = { readonly oid?: unknown; readonly statusCheckRollup?: { readonly state?: unknown } | null; readonly parents?: { readonly nodes?: readonly ChainCommit[] } | null }
+/**
+ * What GitHub's answer to BASE_BRANCH_CHECKS says of the base branch (#2229, #2431): its newest commit's checks when they
+ * have finished, else those of the newest commit along its first parents whose checks have, which is how main last stood,
+ * named by that commit with the newest beside it. No finished checks in the commits read is unknown, whatever the newest
+ * says. Throws when the answer names no base branch.
+ */
+export function baseBranchChecksOf(answer: unknown): BaseBranchChecks {
+  const pr = (answer as { data?: { repository?: { pullRequest?: { baseRefName?: unknown; baseRef?: { target?: ChainCommit | null } | null } } } })?.data?.repository?.pullRequest
+  const branch = pr?.baseRefName, newest = pr?.baseRef?.target
+  if (typeof branch !== 'string' || typeof newest?.oid !== 'string') throw new Error('GitHub did not describe the base branch.')
+  const stateOf = (commit: ChainCommit): BaseBranchChecks['state'] => typeof commit.statusCheckRollup?.state === 'string' ? ROLLUP[commit.statusCheckRollup.state] ?? 'unknown' : 'unknown'
+  const first = stateOf(newest)
+  if (first === 'passed' || first === 'failed') return { branch, head: newest.oid, state: first }
+  for (let commit = newest.parents?.nodes?.[0], read = 1; commit && read < BASE_BRANCH_COMMITS_READ; commit = commit.parents?.nodes?.[0], read++) {
+    if (typeof commit.oid !== 'string') break
+    const state = stateOf(commit)
+    if (state === 'passed' || state === 'failed') return { branch, head: commit.oid, state, newest: newest.oid }
+  }
+  return { branch, head: newest.oid, state: 'unknown' }
+}
+/**
+ * The checks of the branch a pull request merges into, by the pull request's github.com URL (#2229), as `baseBranchChecksOf`
+ * reads them, asked as `askGitHub` says, once per GO MERGE. Throws when it cannot ask.
+ */
+export async function githubBaseBranchChecks(url: string, github?: SharedGitHub): Promise<BaseBranchChecks> {
+  const address = pullRequestAddress(url)
+  if (!address) throw new Error('Not a GitHub pull request.')
+  const stdout = await askGitHub(['api', 'graphql', '-f', `query=${BASE_BRANCH_CHECKS}`, '-f', `owner=${address.owner}`, '-f', `name=${address.name}`, '-F', `number=${address.number}`],
+    { maxBuffer: 200_000, github, host: PULL_REQUEST_HOST })
+  return baseBranchChecksOf(JSON.parse(stdout))
 }

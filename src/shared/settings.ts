@@ -1,15 +1,22 @@
 import { z } from 'zod'
 import { clearSettledThreadsAfterDaysSchema, type ClearSettledThreadsAfterDays } from './threadClear'
 import { OMARCHY_THEME_ID, omarchyThemeSchema, type OmarchyTheme } from './themes/omarchy'
+import { MOD_ID_PATTERN, MOD_LIMIT } from './mods'
 
 import { DEFAULT_HOTKEY } from './constants'
 import { INTERFACE_LANGUAGE_SETTINGS, type InterfaceLanguageSetting } from './interfaceLanguages'
 import { DEFAULT_MENU_BAR_OWL_BODY, DEFAULT_MENU_BAR_OWL_EYES, MENU_BAR_OWL_BODIES, MENU_BAR_OWL_EYES, type MenuBarOwlBody, type MenuBarOwlEyes } from './menuBarOwl'
 import { DEFAULT_WATCHER_SCENE, WATCHER_SCENES, type WatcherScene } from './watcherScene'
+import { DEFAULT_DYNAMIC_THREADS, dynamicThreadSettingsSchema, parseDynamicThreadSettings, type DynamicThreadSettings } from './dynamicThreads'
+import { DEFAULT_MODEL_ROUTER, modelRouterSettingsSchema, parseModelRouterSettings, type ModelRouterSettings } from './modelRouter'
 import { parseWorkerRoleChoices, workerRoleChoicesSchema, type WorkerRoleChoices } from './workerRoles'
-import { DEFAULT_WORKER_MACHINE, workerMachineSettingSchema, type WorkerMachineSetting } from './workerMachine'
+import { COUNCIL_STAGE_DEADLINE, councilChairSchema, councilLayoutSchema, councilPanelistsSchema, councilStageDeadlineSchema, DEFAULT_COUNCIL_LAYOUT, DEFAULT_COUNCIL_PANELISTS,
+  parseCouncilPanelists, type CouncilLayout, type CouncilSeatChoice } from './council'
+import { DEFAULT_WORKER_CEILING, DEFAULT_WORKER_MACHINE, workerCeilingSchema, workerMachineCeilingsSchema, workerMachineSettingSchema,
+  type WorkerMachineCeilings, type WorkerMachineSetting } from './workerMachine'
 import { parseThreadShortcutChoices, threadShortcutChoicesSchema, type ThreadShortcutChoices } from './threadShortcuts'
 import { ownCleanupChoiceSchema, type OwnCleanupChoice } from './ownServerCleanup'
+import { OPENROUTER_MODEL_ID } from './openRouterModel'
 import {
   APPEARANCE_CONTRAST,
   DEFAULT_THEME_ID,
@@ -31,9 +38,12 @@ export type RoomTransitionLook = 'band' | 'stars'
 export const ROOM_TRANSITION_LOOKS = ['band', 'stars'] as const satisfies readonly RoomTransitionLook[]
 /**
  * Compact Watcher at, in tokens: the slider's ends, its step and where it starts. Watcher's conversation is compacted at
- * its next rest once it passes this point (#1189). 400K was Zach's first pick; he asked for the slider in October 2026.
+ * its next rest once it passes this point (#1189). 400K was Zach's first pick; he asked for the slider in October 2026, and
+ * moved the default to 250K in November 2026 (#2233), when Watcher's median call carried about 230K.
  */
-export const WATCHER_COMPACT_AT = { min: 200_000, max: 1_000_000, step: 50_000, default: 400_000 } as const
+export const WATCHER_COMPACT_AT = { min: 200_000, max: 1_000_000, step: 50_000, default: 250_000 } as const
+/** The default before #2233. A saved point at it is moved to the new default once ({@link AppSettings.watcherCompactAtMoved}). */
+export const WATCHER_COMPACT_AT_FORMER_DEFAULT = 400_000
 /**
  * The effort colourway: the colour a thread's effort control turns at a model's highest level, in the
  * composer and in Settings. `ember` and `accent` derive from theme roles; the rest are fixed palettes (ADR-0019).
@@ -45,9 +55,10 @@ export const EFFORT_COLOR_LABELS: Record<EffortColor, string> = { ember: 'Ember'
  * The little pixel character that stands above a thread's composer while it watches, works or waits: Sotto's own, or
  * Claude bot. It is the same character in every pose, and a choice about how Sotto looks, never about what it claims.
  */
-export type Creature = 'sotto' | 'claude'
-export const CREATURES = ['sotto', 'claude'] as const satisfies readonly Creature[]
-export const CREATURE_LABELS: Record<Creature, string> = { sotto: 'Sotto', claude: 'Claude bot' }
+/** Lardo is an Owl feature (`lardo-creature`): a build that holds him neither offers nor shows him, and keeps a saved `lardo` whole. */
+export type Creature = 'sotto' | 'claude' | 'lardo'
+export const CREATURES = ['sotto', 'claude', 'lardo'] as const satisfies readonly Creature[]
+export const CREATURE_LABELS: Record<Creature, string> = { sotto: 'Sotto', claude: 'Claude bot', lardo: 'Lardo' }
 export type HistoryRetention = 25 | 100 | 500 | 'unlimited'
 
 /**
@@ -55,7 +66,8 @@ export type HistoryRetention = 25 | 100 | 500 | 'unlimited'
  * T3 Code offers. `afterDays` counts idle days since the thread's last activity; `null` is never.
  * `unchanged` means the folder's commits are all in the repository's default branch already;
  * `merged` means GitHub reports the branch's pull request merged; `onSettle` reclaims when the
- * thread is settled. Each applies only to a clean folder with nothing in it but installed dependencies.
+ * thread is settled. Each applies only to a clean folder whose ignored files are installed dependencies and build
+ * output the repository marks or a tool tags as a cache.
  */
 export type LlmMode = 'default' | 'nitro' | 'floor'
 export const LLM_MODES = ['default', 'nitro', 'floor'] as const satisfies readonly LlmMode[]
@@ -123,7 +135,8 @@ export const SETTINGS_VERSION = 1 as const
  */
 export const STORED_CREDENTIAL_PLACEHOLDER = 'Saved in your operating system credential store'
 
-type MaxRecordingSeconds = 30 | 60 | 120 | 300
+/** How long one dictation may run, in seconds, or null for no limit. */
+export type MaxRecordingSeconds = 30 | 60 | 120 | 180 | 300 | 600 | 900 | 1800 | null
 
 export interface AppSettings {
   version: typeof SETTINGS_VERSION
@@ -142,12 +155,16 @@ export interface AppSettings {
   menuBarOwlBody: MenuBarOwlBody
   /** The colour its eyes glow. */
   menuBarOwlEyes: MenuBarOwlEyes
+  /** Off takes Sotto's icon out of a Mac's menu bar, where the `hide-menu-bar-icon` Owl feature is on; kept whole elsewhere. */
+  showMenuBarIcon: boolean
   /** The place Watcher's night scene is set in (ADR-0149); kept whole where Watcher is off. */
   watcherScene: WatcherScene
   /** Which character stands above the composer; Sotto's own unless Claude bot is chosen. */
   creature: Creature
   /** Off hides the creature and its readout above every composer; the sidebar still says what a thread is doing. */
   showCreature: boolean
+  /** The ids of the mods switched off (ADR-0217), so a new mod is on as it appears. Kept whole where the feature is off. */
+  modsOff: string[]
   /**
    * The interface language (ADR-0123): `system` follows the computer's language, a code chooses one. Read only while its
    * Owl feature is on; elsewhere Sotto is English and the choice is kept for when the feature returns.
@@ -160,12 +177,23 @@ export interface AppSettings {
   webLinkDestination: 'external' | 'embedded'
   /** `live` draws assistant text as it streams; `complete` shows each reply once it is finished. Activity is always live. */
   responseStreaming: 'live' | 'complete'
+  /**
+   * How the Threads sidebar lists open threads (ADR-0201): `status` in Working now and Recent under Needs you, as the
+   * iPhone does, each row naming its project; `project` in a folder for each project, as before. Status is the default,
+   * so a saved file without the key opens on status groups.
+   */
+  threadListGrouping: 'status' | 'project'
   /** Whether a browser task introduces itself in the corner of the Threads page. Off hides only the preview; the work and Tools > Browser carry on. */
   showBrowserPreviews: boolean
   /** On by default (ADR-0029): a thread opens, navigates, clicks and types in Sotto's browser without asking, until Stop or this turns off. */
   browserWithoutAsking: boolean
   /** On by default (ADR-0056): an agent in a project thread may draw a visual in that thread. Off, new launches get no visual tool and calls are refused; visuals already drawn stay. */
   visualsInThreads: boolean
+  /**
+   * Whether a thread shows on its own every picture and video its agent makes or looks at (ADR-0170, part 7). Off, only
+   * what the user asks for, through `show_in_thread`, and an image the user asked to be generated.
+   */
+  showEveryAgentPicture: boolean
   /**
    * On by default (ADR-0061 decision 12): an agent in a Claude Code, Codex or Grok Build project thread on this computer
    * may babysit its pull requests with Sotto's tool. Off, new launches get no tool, calls are refused, and what agents
@@ -178,16 +206,25 @@ export interface AppSettings {
    */
   resumeThreadsAfterRestart: boolean
   /** Restart stopped threads (ADR-0144, an Owl feature): a thread a usage limit or Sotto closing stopped while it worked
-   * carries on when the limit resets or Sotto opens again. Read in place of `resumeThreadsAfterRestart` while the feature is on. */
+   * carries on when the limit resets or Sotto opens again. Read in place of `resumeThreadsAfterRestart` while the feature is on.
+   * A profile saved before every held Owl feature went to stable takes a saved Resume off here ({@link AppSettings.sentToStableCarried}). */
   restartStoppedThreads: boolean
   /**
    * Worker roles (#1041, an Owl feature): the rows the user chose under Settings, Watcher, by role. A role left out follows
    * its defaults over the providers connected now (`workerRoles.ts`), so nothing here changes when a provider comes or goes.
    */
   workerRoles: WorkerRoleChoices
+  /** Dynamic threads' limits under Settings, Threads (ADR-0191, an Owl feature): the allowed list and how far workers may go. */
+  dynamicThreads: DynamicThreadSettings
+  /** Model routing under Settings, Threads (ADR-0207, an Owl feature): whether a routed thread stays on its first model, and whether new threads start routed. */
+  modelRouter: ModelRouterSettings
+  /** Concurrent worker starts per machine while worker-swarms is on; saved whole on stable. */
+  workerCeiling: number
+  workerMachineCeilings: WorkerMachineCeilings
   /**
-   * Settle finished threads, under Settings, Watcher: on by default, part of Watcher's Owl feature. On, Watcher settles a
-   * thread it watches once its work is done and Watcher has heard so, then stops watching it. Read live.
+   * Settle without asking, under Settings, Watcher: on by default, part of Watcher's Owl feature. Watcher decides when a
+   * thread it watches is finished; on, it settles that thread without asking, and off, it asks the user on a card first.
+   * The key keeps its first name, from when Sotto settled finished threads by its own rule (October 29, 2026). Read live.
    */
   watcherSettlesFinishedThreads: boolean
   /**
@@ -201,6 +238,33 @@ export interface AppSettings {
    * next rest, 200K to 1M on a 50K step ({@link WATCHER_COMPACT_AT}). Part of Watcher's Owl feature. Read at every look.
    */
   watcherCompactAtTokens: number
+  /**
+   * Whether this profile's Compact Watcher at has been through #2233's one-time move. Settings are saved whole, so a saved
+   * 400K, the old default, can't be told apart from a point never touched: the first read without this mark moves a saved
+   * 400K to the new default, and every read after keeps whatever is saved. Not shown in Settings.
+   */
+  watcherCompactAtMoved: boolean
+  /**
+   * Whether this profile has been carried over to the day every held Owl feature went to stable (ADR-0072, November 17,
+   * 2026). Settings are saved whole, and stable saved Clear settled threads after at 30 days and Restart stopped threads on
+   * without showing either, so neither can be told from a choice. The first read without this mark sets Clear settled
+   * threads after to Never unless it holds 90 or 180, and Restart stopped threads off where Resume threads after a restart
+   * was saved off (Zach, November 17, 2026); every read after keeps whatever is saved. A new install has it from the
+   * start. Not shown in Settings.
+   */
+  sentToStableCarried: boolean
+  /**
+   * The Council's panel (ADR-0177), under Settings, Council, part of the Owl feature `council`: one entry per seat, two to
+   * five, each the model and effort the user chose or null for a seat Sotto fills from the providers connected now, so
+   * nothing here changes when a provider comes or goes. The Ask screen starts from it. Kept whole where the feature is off.
+   */
+  councilPanelists: (CouncilSeatChoice | null)[]
+  /** The Council's chair: the model and effort the user chose, or null for the one Sotto fills (ADR-0177). */
+  councilChair: CouncilSeatChoice | null
+  /** How the Council's chamber is laid out (ADR-0177 decision 6), chosen in Settings → Council. */
+  councilLayout: CouncilLayout
+  /** How long, in minutes, a Council stage waits for a thread before its row offers Retry, Use another model and Go on without it. */
+  councilStageDeadline: number
   /**
    * On by default (ADR-0127): a Claude thread with a large context, quiet for 54 minutes, is compacted while its prompt
    * cache is still warm, so the next message re-reads a summary instead of the whole conversation. Read at every sweep.
@@ -255,14 +319,17 @@ export interface AppSettings {
    */
   autoSettleMergedThreads: boolean
   /**
-   * 30 days by default; null is Never. A number of days, and this computer's settled threads quiet longer than that are
-   * cleared on their own at start, every hour and when it changes, beside the worktree cleanup (ADR-0140). Saved on every
-   * track; only Owl acts on it until the feature goes to stable.
+   * 30 days by default on a new install; null is Never. A number of days, and this computer's settled threads quiet longer
+   * than that are cleared on their own at start, every hour and when it changes, beside the worktree cleanup (ADR-0140). A
+   * profile saved before every held Owl feature went to stable starts on Never unless it holds 90 or 180, which only a
+   * choice could save ({@link AppSettings.sentToStableCarried}).
    */
   clearSettledThreadsAfterDays: ClearSettledThreadsAfterDays
   /** Off by default. On, Changes opens on its own after a turn that changed at least 3 files or 50 lines. */
   proactivePanels: boolean
   reducedMotion: ReducedMotion
+  /** On by default. A press anywhere in the main window sends waves of 0s and 1s in the accent through the room behind it. Read only while its Owl feature is on, and never with motion reduced. */
+  clickEffect: boolean
   /** On by default. Moving between Dictate or Threads and Watcher's room plays the night falls transition; off, the window swaps in one frame. */
   roomTransition: boolean
   /** How fast that transition plays: 0.5 is half speed, 2 is twice as fast. */
@@ -271,10 +338,25 @@ export interface AppSettings {
   roomTransitionLook: RoomTransitionLook
   microphoneId: string | null
   hotkey: string
+  /**
+   * The user removed `hotkey` while a shortcut that needs the key listener remains (Owl, ADR-0097): it stays saved and
+   * registers only while that listener is not running, as when macOS has turned Input Monitoring off.
+   */
+  hotkeyStandby: boolean
   /** Further press shortcuts beyond `hotkey`; used only while the Owl feature `dictation-hold-shortcuts` is on. */
   pressShortcuts: string[]
   /** Shortcuts held to talk; used only while the Owl feature `dictation-hold-shortcuts` is on, and kept whole while it is off. */
   holdShortcuts: string[]
+  /**
+   * Whether the popup can be used at all (Owl `popup`, ADR-0181). Off, its window and renderer do not exist, its shortcut
+   * is let go and the tray does not offer it; the saved shortcut is kept for turning it back on.
+   */
+  popupEnabled: boolean
+  /**
+   * The global shortcut that shows or hides the popup (Owl `popup`, ADR-0181), as an Electron accelerator; null has
+   * none, and the popup opens only from the tray. Kept whole while the feature is off.
+   */
+  popupShortcut: string | null
   /**
    * The keyboard shortcuts for working in threads the user changed under Settings › Keyboard (ADR-0133), by
    * shortcut. A row left out follows its default (`threadShortcuts.ts`); a row set to null has no shortcut.
@@ -307,6 +389,13 @@ export interface AppSettings {
   showWidgetWhenIdle: boolean
   /** Off when the user dictates with another app: no hotkey, speech model, widget or Dictate room (Owl, ADR-0107). */
   dictationEnabled: boolean
+  /**
+   * On, an OpenRouter speech model transcribes dictation instead of this computer's, with the OpenRouter key AI cleanup
+   * uses, and the speech model here is unloaded. An Owl feature (ADR-0160): stable ignores it and keeps it.
+   */
+  cloudTranscription: boolean
+  /** The OpenRouter speech model cloud transcription uses, by its slug, or null for the first in Sotto's ranking. */
+  cloudSpeechModel: string | null
   /** A notification when a thread asks a question or for permission and the window is not showing it (Owl, macOS, ADR-0117). */
   notifyNeedsYou: boolean
   /** A notification when a thread has wrapped up: finished everything, nothing left running or waiting (Owl, macOS, ADR-0117). */
@@ -350,6 +439,8 @@ export interface AppSettings {
    * `writingModel` setting are gone, and a settings file that still carries the key parses and drops it.
    */
   threadTitles: boolean
+  /** Ask a thread's own provider for a command summary when the model sent none (ADR-0185). */
+  commandSummaries: boolean
   /**
    * After each turn that ends with an answer, ask the thread's own provider for a next prompt (ADR-0132): one short side
    * call per turn. Read only while the `next-prompt` Owl feature is on; off, nothing is asked.
@@ -381,6 +472,16 @@ export interface AppSettings {
   /** This computer's name as phones show it. Empty uses the Tailscale machine name, or the computer's own. */
   phoneAccessName: string
   /**
+   * Let apps on this computer connect (Owl `local-apps`, ADR-0180): a loopback-only host protocol listener and a token
+   * file only this user can read, so an app such as Agent Popup connects without a pairing code. Needs the local host.
+   */
+  localApps: boolean
+  /**
+   * Run scheduled tasks (Owl `scheduled-tasks`, ADR-0218): their schedules, signed webhooks and GitHub triggers start runs
+   * on this computer. Off, nothing starts, and every task, run and playbook is kept.
+   */
+  scheduledTasksEnabled: boolean
+  /**
    * Host-local, read only by a headless host (ADR-0053): Tailscale Serve carries the host's tailnet listener for paired
    * desktops' tailnet connections while this or `phoneAccess` is on. The host's administrative route sets it; nothing on
    * a desktop does, so it is not on the settings allow-list.
@@ -399,7 +500,7 @@ export interface AppSettings {
 }
 
 export type SettingsPatch = Partial<
-  Omit<AppSettings, 'hotkey' | 'pressShortcuts' | 'holdShortcuts' | 'launchAtStartup' | 'worktreeCleanup' | 'omarchyTheme' | 'shellPillInUse'>
+  Omit<AppSettings, 'hotkey' | 'hotkeyStandby' | 'pressShortcuts' | 'holdShortcuts' | 'launchAtStartup' | 'worktreeCleanup' | 'omarchyTheme' | 'shellPillInUse' | 'watcherCompactAtMoved' | 'sentToStableCarried'>
 > & {
   /** Merge only the supplied cleanup rules with the latest saved settings. */
   worktreeCleanup?: Partial<WorktreeCleanupRules>
@@ -421,36 +522,54 @@ const fieldSchemas = {
   effortColor: z.enum(EFFORT_COLORS),
   menuBarOwlBody: z.enum(MENU_BAR_OWL_BODIES),
   menuBarOwlEyes: z.enum(MENU_BAR_OWL_EYES),
+  showMenuBarIcon: z.boolean(),
   watcherScene: z.enum(WATCHER_SCENES),
   creature: z.enum(CREATURES),
   showCreature: z.boolean(),
+  modsOff: z.array(z.string().regex(MOD_ID_PATTERN)).max(MOD_LIMIT),
   interfaceLanguage: z.enum(INTERFACE_LANGUAGE_SETTINGS),
   omarchyTheme: omarchyThemeSchema.nullable().optional(),
   customThemes: customThemesSchema as z.ZodType<ThemeDefinition[]>,
   webLinkDestination: z.enum(['external', 'embedded']),
   responseStreaming: z.enum(['live', 'complete']),
+  threadListGrouping: z.enum(['status', 'project']),
   showBrowserPreviews: z.boolean(),
   browserWithoutAsking: z.boolean(),
   visualsInThreads: z.boolean(),
+  showEveryAgentPicture: z.boolean(),
   babysitPullRequests: z.boolean(),
   resumeThreadsAfterRestart: z.boolean(),
   restartStoppedThreads: z.boolean(),
   workerRoles: workerRoleChoicesSchema,
+  dynamicThreads: dynamicThreadSettingsSchema,
+  modelRouter: modelRouterSettingsSchema,
+  workerCeiling: workerCeilingSchema,
+  workerMachineCeilings: workerMachineCeilingsSchema,
   watcherSettlesFinishedThreads: z.boolean(),
   newWorkerMachine: workerMachineSettingSchema,
   watcherCompactAtTokens: z.number().int().min(WATCHER_COMPACT_AT.min).max(WATCHER_COMPACT_AT.max).multipleOf(WATCHER_COMPACT_AT.step),
+  watcherCompactAtMoved: z.boolean(),
+  sentToStableCarried: z.boolean(),
+  councilPanelists: councilPanelistsSchema,
+  councilChair: councilChairSchema,
+  councilLayout: councilLayoutSchema,
+  councilStageDeadline: councilStageDeadlineSchema,
   compactIdleThreads: z.boolean(),
   reducedMotion: z.enum(['system', 'on']),
+  clickEffect: z.boolean(),
   roomTransition: z.boolean(),
   roomTransitionSpeed: z.number().min(0.5).max(2),
   roomTransitionLook: z.enum(ROOM_TRANSITION_LOOKS),
   microphoneId: z.string().min(1).nullable(),
   hotkey: z.string().min(1),
+  hotkeyStandby: z.boolean(),
   pressShortcuts: z.array(z.string().min(1).max(64)).max(3),
   holdShortcuts: z.array(z.string().min(1).max(64)).max(4),
+  popupEnabled: z.boolean(),
+  popupShortcut: z.string().min(1).max(64).nullable(),
   threadShortcuts: threadShortcutChoicesSchema,
   terminalFontSize: z.number().int().min(8).max(32),
-  maxRecordingSeconds: z.union([z.literal(30), z.literal(60), z.literal(120), z.literal(300)]),
+  maxRecordingSeconds: z.union([z.literal(30), z.literal(60), z.literal(120), z.literal(180), z.literal(300), z.literal(600), z.literal(900), z.literal(1800)]).nullable(),
   soundCues: z.boolean(),
   typingSpeedWpm: z.number().int().min(TYPING_SPEED_MIN_WPM).max(TYPING_SPEED_MAX_WPM),
   speechModel: z.string().min(1).max(128).nullable(),
@@ -463,6 +582,8 @@ const fieldSchemas = {
   startMinimized: z.boolean(),
   showWidgetWhenIdle: z.boolean(),
   dictationEnabled: z.boolean(),
+  cloudTranscription: z.boolean(),
+  cloudSpeechModel: z.string().regex(/^[\w.\-/:~]{1,128}$/u).nullable(),
   notifyNeedsYou: z.boolean(),
   notifyFinished: z.boolean(),
   shellPillInUse: z.boolean().optional(),
@@ -480,10 +601,11 @@ const fieldSchemas = {
   llmDictionary: z.string().max(4_000),
   llmTimeoutMs: z.number().int().min(500).max(10_000),
   llmMinWords: z.number().int().min(0).max(50),
-  llmModel: z.string().regex(/^[\w.\-/:]{1,128}$/u).nullable(),
+  llmModel: z.string().regex(OPENROUTER_MODEL_ID).nullable(),
   llmMode: z.enum(LLM_MODES),
   llmOwnModel: ownCleanupChoiceSchema.nullable(),
   threadTitles: z.boolean(),
+  commandSummaries: z.boolean(),
   nextPromptSuggestions: z.boolean(),
   threadWorkingCopyDefault: z.enum(['shared', 'independent']),
   projectThreadWorkingCopyDefaults: z.record(z.string().min(1).max(256), z.enum(['shared', 'independent'])),
@@ -510,6 +632,8 @@ const fieldSchemas = {
   localHostEnabled: z.boolean(),
   phoneAccess: z.boolean(),
   phoneAccessName: z.string().trim().max(63),
+  localApps: z.boolean(),
+  scheduledTasksEnabled: z.boolean(),
   tailnetConnections: z.boolean(),
   memoryEnabled: z.boolean(),
   cloudIphoneMonthlyMinutes: z.number().int().min(10).max(100_000),
@@ -532,32 +656,51 @@ export const DEFAULT_SETTINGS: AppSettings = {
   effortColor: 'ember',
   menuBarOwlBody: DEFAULT_MENU_BAR_OWL_BODY,
   menuBarOwlEyes: DEFAULT_MENU_BAR_OWL_EYES,
+  showMenuBarIcon: true,
   watcherScene: DEFAULT_WATCHER_SCENE,
   creature: 'sotto',
   showCreature: true,
+  modsOff: [],
   interfaceLanguage: 'system',
   customThemes: [],
   webLinkDestination: 'external',
   responseStreaming: 'live',
+  threadListGrouping: 'status',
   showBrowserPreviews: true,
   browserWithoutAsking: true,
   visualsInThreads: true,
+  showEveryAgentPicture: true,
   babysitPullRequests: true,
   resumeThreadsAfterRestart: true,
   restartStoppedThreads: true,
   workerRoles: {},
+  dynamicThreads: { ...DEFAULT_DYNAMIC_THREADS },
+  modelRouter: { ...DEFAULT_MODEL_ROUTER },
+  workerCeiling: DEFAULT_WORKER_CEILING,
+  workerMachineCeilings: {},
   watcherSettlesFinishedThreads: true,
   newWorkerMachine: DEFAULT_WORKER_MACHINE,
   watcherCompactAtTokens: WATCHER_COMPACT_AT.default,
+  watcherCompactAtMoved: true,
+  sentToStableCarried: true,
+  councilPanelists: [...DEFAULT_COUNCIL_PANELISTS],
+  councilChair: null,
+  councilLayout: DEFAULT_COUNCIL_LAYOUT,
+  councilStageDeadline: COUNCIL_STAGE_DEADLINE.default,
   compactIdleThreads: true,
   reducedMotion: 'system',
+  clickEffect: true,
   roomTransition: true,
   roomTransitionSpeed: 1,
   roomTransitionLook: 'band',
   microphoneId: null,
   hotkey: DEFAULT_HOTKEY,
+  hotkeyStandby: false,
   pressShortcuts: [],
   holdShortcuts: [],
+  // Option-Shift-Space on a Mac, the chord Sotto Popup used before the popup was built in (ADR-0181).
+  popupEnabled: true,
+  popupShortcut: 'Alt+Shift+Space',
   // Nothing chosen: every thread shortcut follows its default until the user changes one in Settings › Keyboard.
   threadShortcuts: {},
   terminalFontSize: 13,
@@ -574,6 +717,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   startMinimized: false,
   showWidgetWhenIdle: true,
   dictationEnabled: true,
+  cloudTranscription: false,
+  cloudSpeechModel: null,
   notifyNeedsYou: true,
   notifyFinished: true,
   historyEnabled: true,
@@ -591,6 +736,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   // On by default: the thread's own provider names it, on the account the thread
   // already uses, and a provider that writes nothing (Devin) keeps the stand-in.
   threadTitles: true,
+  commandSummaries: true,
   nextPromptSuggestions: true,
   threadWorkingCopyDefault: 'shared',
   projectThreadWorkingCopyDefaults: {},
@@ -635,6 +781,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
   // Off by default: nothing listens beyond this computer until the owner turns it on (ADR-0033).
   phoneAccess: false,
   phoneAccessName: '',
+  // Off by default: no token is written and nothing else listens until the owner turns it on (ADR-0180).
+  localApps: false,
+  // Off by default: no task starts, no webhook listener opens and GitHub is not asked until the owner turns it on (ADR-0218).
+  scheduledTasksEnabled: false,
   // Off until a desktop turns it on over SSH, at Add host or in Edit connection (ADR-0053).
   tailnetConnections: false,
   // Off for the beta: memory does not ship in the first one.
@@ -675,6 +825,8 @@ function parseField<Key extends keyof AppSettings>(
 /** `allowOmarchy` is passed only on Linux, where it also reads shortcuts saved before Sotto wrote Linux's keys (ADR-0097). */
 export function parseSettings(input: unknown, defaults: AppSettings = DEFAULT_SETTINGS, allowOmarchy = false): AppSettings {
   const persisted = isRecord(input) ? input : {}
+  // Saved since every held Owl feature went to stable, or a new install's defaults (sentToStableCarried).
+  const carried = !isRecord(input) || persisted.sentToStableCarried === true
   // Before the recorder, Linux's keys were always the Hyprland bindings F9 and Super+Ctrl+X, whatever `hotkey` said:
   // Wayland never let Sotto register it. A Linux profile saved before `holdShortcuts` existed takes those keys, and so
   // does one an unreleased build of the recorder saved with the old, unused default and nothing held: Linux's rows
@@ -709,37 +861,59 @@ export function parseSettings(input: unknown, defaults: AppSettings = DEFAULT_SE
     effortColor: parseField(persisted, 'effortColor', defaults),
     menuBarOwlBody: parseField(persisted, 'menuBarOwlBody', defaults),
     menuBarOwlEyes: parseField(persisted, 'menuBarOwlEyes', defaults),
+    showMenuBarIcon: parseField(persisted, 'showMenuBarIcon', defaults),
     watcherScene: parseField(persisted, 'watcherScene', defaults),
     creature: parseField(persisted, 'creature', defaults),
     showCreature: parseField(persisted, 'showCreature', defaults),
+    modsOff: parseField(persisted, 'modsOff', defaults),
     interfaceLanguage: parseField(persisted, 'interfaceLanguage', defaults),
     customThemes,
     webLinkDestination: parseField(persisted, 'webLinkDestination', defaults),
     responseStreaming: parseField(persisted, 'responseStreaming', defaults),
+    threadListGrouping: parseField(persisted, 'threadListGrouping', defaults),
     showBrowserPreviews: parseField(persisted, 'showBrowserPreviews', defaults),
     browserWithoutAsking: parseField(persisted, 'browserWithoutAsking', defaults),
     visualsInThreads: parseField(persisted, 'visualsInThreads', defaults),
+    showEveryAgentPicture: parseField(persisted, 'showEveryAgentPicture', defaults),
     babysitPullRequests: parseField(persisted, 'babysitPullRequests', defaults),
     resumeThreadsAfterRestart: parseField(persisted, 'resumeThreadsAfterRestart', defaults),
-    restartStoppedThreads: parseField(persisted, 'restartStoppedThreads', defaults),
+    // A profile from before November 17, 2026 keeps a saved Resume off as Restart stopped threads off (sentToStableCarried).
+    restartStoppedThreads: !carried && persisted.resumeThreadsAfterRestart === false ? false : parseField(persisted, 'restartStoppedThreads', defaults),
     // Row by row, so one damaged row costs only that row.
     workerRoles: persisted.workerRoles === undefined ? { ...defaults.workerRoles } : parseWorkerRoleChoices(persisted.workerRoles),
+    dynamicThreads: persisted.dynamicThreads === undefined ? { ...defaults.dynamicThreads } : parseDynamicThreadSettings(persisted.dynamicThreads),
+    modelRouter: persisted.modelRouter === undefined ? { ...defaults.modelRouter } : parseModelRouterSettings(persisted.modelRouter),
+    workerCeiling: parseField(persisted, 'workerCeiling', defaults),
+    workerMachineCeilings: parseField(persisted, 'workerMachineCeilings', defaults),
     watcherSettlesFinishedThreads: parseField(persisted, 'watcherSettlesFinishedThreads', defaults),
     newWorkerMachine: parseField(persisted, 'newWorkerMachine', defaults),
-    watcherCompactAtTokens: parseField(persisted, 'watcherCompactAtTokens', defaults),
+    // #2233: a point saved at the old default before the move goes to the new one, once; the mark keeps a later 400K.
+    watcherCompactAtTokens: persisted.watcherCompactAtMoved !== true && persisted.watcherCompactAtTokens === WATCHER_COMPACT_AT_FORMER_DEFAULT
+      ? defaults.watcherCompactAtTokens : parseField(persisted, 'watcherCompactAtTokens', defaults),
+    watcherCompactAtMoved: true,
+    sentToStableCarried: true,
+    // Seat by seat, so one damaged seat costs only that seat.
+    councilPanelists: persisted.councilPanelists === undefined ? [...defaults.councilPanelists] : parseCouncilPanelists(persisted.councilPanelists),
+    councilChair: parseField(persisted, 'councilChair', defaults),
+    councilLayout: parseField(persisted, 'councilLayout', defaults),
+    councilStageDeadline: parseField(persisted, 'councilStageDeadline', defaults),
     compactIdleThreads: parseField(persisted, 'compactIdleThreads', defaults),
     reducedMotion: parseField(persisted, 'reducedMotion', defaults),
+    clickEffect: parseField(persisted, 'clickEffect', defaults),
     roomTransition: parseField(persisted, 'roomTransition', defaults),
     roomTransitionSpeed: parseField(persisted, 'roomTransitionSpeed', defaults),
     roomTransitionLook: parseField(persisted, 'roomTransitionLook', defaults),
     microphoneId: parseField(persisted, 'microphoneId', defaults),
     hotkey: linuxBeforeRecorder ? defaults.hotkey : parseField(persisted, 'hotkey', defaults),
+    hotkeyStandby: linuxBeforeRecorder ? false : parseField(persisted, 'hotkeyStandby', defaults),
     pressShortcuts: linuxBeforeRecorder ? [] : parseShortcutList(persisted.pressShortcuts, 3),
     // The hold default is for new installs only: an existing profile without the field, or with a damaged one, holds nothing.
     // Linux is the exception above: its existing profiles already held F9.
     holdShortcuts: linuxBeforeRecorder || persisted.holdShortcuts === undefined && Object.keys(persisted).length === 0
       ? [...defaults.holdShortcuts]
       : parseShortcutList(persisted.holdShortcuts, 4),
+    popupEnabled: parseField(persisted, 'popupEnabled', defaults),
+    popupShortcut: parseField(persisted, 'popupShortcut', defaults),
     // Row by row, so one damaged shortcut falls back to its own default and no other.
     threadShortcuts: persisted.threadShortcuts === undefined ? { ...defaults.threadShortcuts } : parseThreadShortcutChoices(persisted.threadShortcuts),
     terminalFontSize: parseField(persisted, 'terminalFontSize', defaults),
@@ -756,6 +930,8 @@ export function parseSettings(input: unknown, defaults: AppSettings = DEFAULT_SE
     startMinimized: parseField(persisted, 'startMinimized', defaults),
     showWidgetWhenIdle: parseField(persisted, 'showWidgetWhenIdle', defaults),
     dictationEnabled: parseField(persisted, 'dictationEnabled', defaults),
+    cloudTranscription: parseField(persisted, 'cloudTranscription', defaults),
+    cloudSpeechModel: parseField(persisted, 'cloudSpeechModel', defaults),
     notifyNeedsYou: parseField(persisted, 'notifyNeedsYou', defaults),
     notifyFinished: parseField(persisted, 'notifyFinished', defaults),
     historyEnabled: parseField(persisted, 'historyEnabled', defaults),
@@ -771,6 +947,7 @@ export function parseSettings(input: unknown, defaults: AppSettings = DEFAULT_SE
     llmMode: parseField(persisted, 'llmMode', defaults),
     llmOwnModel: parseField(persisted, 'llmOwnModel', defaults),
     threadTitles: parseField(persisted, 'threadTitles', defaults),
+    commandSummaries: parseField(persisted, 'commandSummaries', defaults),
     nextPromptSuggestions: parseField(persisted, 'nextPromptSuggestions', defaults),
     threadWorkingCopyDefault: parseField(persisted, 'threadWorkingCopyDefault', defaults),
     projectThreadWorkingCopyDefaults: parseField(persisted, 'projectThreadWorkingCopyDefaults', defaults),
@@ -788,7 +965,9 @@ export function parseSettings(input: unknown, defaults: AppSettings = DEFAULT_SE
     gitWritingInstructions: parseField(persisted, 'gitWritingInstructions', defaults),
     followPullRequestTemplates: parseField(persisted, 'followPullRequestTemplates', defaults),
     autoSettleMergedThreads: parseField(persisted, 'autoSettleMergedThreads', defaults),
-    clearSettledThreadsAfterDays: parseField(persisted, 'clearSettledThreadsAfterDays', defaults),
+    // A profile from before November 17, 2026 starts on Never unless it holds an age only a choice could save (sentToStableCarried).
+    clearSettledThreadsAfterDays: carried ? parseField(persisted, 'clearSettledThreadsAfterDays', defaults)
+      : persisted.clearSettledThreadsAfterDays === 90 || persisted.clearSettledThreadsAfterDays === 180 ? persisted.clearSettledThreadsAfterDays : null,
     proactivePanels: parseField(persisted, 'proactivePanels', defaults),
     pullRequestText: parseField(persisted, 'pullRequestText', defaults),
     commitMessages: parseField(persisted, 'commitMessages', defaults),
@@ -797,11 +976,18 @@ export function parseSettings(input: unknown, defaults: AppSettings = DEFAULT_SE
     localHostEnabled: parseField(persisted, 'localHostEnabled', defaults),
     phoneAccess: parseField(persisted, 'phoneAccess', defaults),
     phoneAccessName: parseField(persisted, 'phoneAccessName', defaults),
+    localApps: parseField(persisted, 'localApps', defaults),
+    scheduledTasksEnabled: parseField(persisted, 'scheduledTasksEnabled', defaults),
     tailnetConnections: parseField(persisted, 'tailnetConnections', defaults),
     memoryEnabled: parseField(persisted, 'memoryEnabled', defaults),
     cloudIphoneMonthlyMinutes: parseField(persisted, 'cloudIphoneMonthlyMinutes', defaults),
     cloudIphoneIdleMinutes: parseField(persisted, 'cloudIphoneIdleMinutes', defaults),
   }
+}
+
+/** Whether an OpenRouter speech model transcribes dictation: only with the Owl feature on and the setting on (ADR-0160). */
+export function cloudTranscriptionOn(settings: Pick<AppSettings, 'cloudTranscription'>, owlFeatureOn: boolean): boolean {
+  return owlFeatureOn && settings.cloudTranscription
 }
 
 /** Whether Sotto dictates: the setting counts only while its Owl feature is on, so stable always dictates (ADR-0107). */

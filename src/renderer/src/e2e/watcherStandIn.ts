@@ -1,6 +1,9 @@
 import { z } from 'zod'
 import { handoverCountsSchema } from '../../../shared/agents'
 import { watcherIdentitySchema, type WatcherRefusal, type WatcherThreadTarget } from '../../../shared/watcher'
+import { checkQueuesViewSchema, type CheckQueuesBridge } from '../../../shared/checkQueue'
+import type { HostsBridge, HostsState, HostStatus } from '../../../shared/hosts'
+import { threadMoveCardSchema, threadMoveProposalSchema, threadMovePrepareSchema, type ThreadMoveCard, type ThreadMovesBridge, type ThreadMovesView } from '../../../shared/threadMoves'
 import { stopAllRunning, watcherMachinesReadSchema, watcherRoomStateSchema, type WatcherBridge, type WatcherRoomState } from '../../../shared/watcherRoom'
 
 /** Where an end-to-end run leaves the projection the room should show, before it reloads the window. */
@@ -30,6 +33,16 @@ export const watcherStandInSeedSchema = z.object({
   startNewRefusal: z.string().optional(),
   /** What main reads for the machines line and Settings (#1032); without it, the bridge offers no machines read. */
   machines: watcherMachinesReadSchema.optional(),
+  /** Every machine's check queue (#1312), as main sends it; without it, the window reads main's own. */
+  checks: checkQueuesViewSchema.optional(),
+  /**
+   * Moving threads (#1178 part 2): the paired machines and whether each is connected, what Move threads' preview answers,
+   * the cards main holds, and the cards it holds once the sheet's move is pressed. Without it, the window reads main's own.
+   */
+  moves: z.object({ machines: z.array(z.object({ hostId: z.uuid(), name: z.string().min(1), connected: z.boolean() }).strict()).max(8),
+    preview: threadMovePrepareSchema.optional(), cards: z.array(threadMoveCardSchema).max(50), started: z.array(threadMoveCardSchema).max(50).optional(),
+    /** This computer's host ID, which the sheet offers among the machines (part 3), and Watcher's proposals from the user's words. */
+    localHostId: z.uuid().optional(), proposals: z.array(threadMoveProposalSchema).max(10).optional() }).strict().optional(),
   /**
    * Later projections, each published this long after the window first listens, so a run can watch the picture move:
    * a send delivered, a reply, a question for the user. Each replaces the parts of the projection it names.
@@ -40,6 +53,63 @@ export type WatcherStandInSeed = z.infer<typeof watcherStandInSeedSchema>
 
 const NOT_HERE: WatcherRefusal = { status: 'refused', code: 'HOST_FEATURE_UNAVAILABLE', message: 'This test run does not stop threads.', retryable: false }
 const same = (a: WatcherThreadTarget, b: WatcherThreadTarget): boolean => a.hostId === b.hostId && a.threadId === b.threadId
+
+/** Every machine's check queue, stood in for by an end-to-end run that seeds one (#1312); without a seed, none. */
+export function createE2ECheckQueuesBridge(): CheckQueuesBridge | undefined {
+  let raw: string | null
+  try { raw = localStorage.getItem(WATCHER_STAND_IN_KEY) } catch { return undefined }
+  if (raw === null) return undefined
+  const checks = watcherStandInSeedSchema.parse(JSON.parse(raw)).checks
+  return checks === undefined ? undefined : { read: async () => checks, onChanged: () => () => undefined }
+}
+
+/**
+ * Moving threads, stood in for by an end-to-end run that seeds them (#1178 part 2): the paired machines the window reads
+ * through the hosts bridge, and the moves bridge, whose start answers the seeded cards and whose press on a card that
+ * asks first moves it on or keeps it here. Without a seed, none.
+ */
+export function createE2EThreadMovesStandIn(): { readonly moves: ThreadMovesBridge; readonly hosts: HostsBridge } | undefined {
+  let raw: string | null
+  try { raw = localStorage.getItem(WATCHER_STAND_IN_KEY) } catch { return undefined }
+  if (raw === null) return undefined
+  const seeded = watcherStandInSeedSchema.parse(JSON.parse(raw)).moves
+  if (seeded === undefined) return undefined
+  let view: ThreadMovesView = { cards: seeded.cards, ...seeded.proposals ? { proposals: seeded.proposals } : {} }
+  const listeners = new Set<(next: ThreadMovesView) => void>()
+  const publish = (cards: readonly ThreadMoveCard[], proposals = view.proposals): void => {
+    view = { cards: [...cards], ...proposals ? { proposals: [...proposals] } : {} }
+    for (const listener of [...listeners]) listener(view)
+  }
+  const hostsState = { localHostEnabled: true, localHostRunning: true, ...seeded.localHostId ? { localHostId: seeded.localHostId } : {}, hosts: seeded.machines.map(machine => ({ id: machine.hostId, hostId: machine.hostId, name: machine.name,
+    target: machine.name, identityFile: '', installPath: '/opt/sotto', dataDirectory: '/data', phase: machine.connected ? 'connected' : 'disconnected', enabled: true }) as HostStatus) } as HostsState
+  const moves: ThreadMovesBridge = {
+    prepare: async () => seeded.preview ?? { status: 'refused', message: 'This test run moves no threads.' },
+    start: async () => { publish([...view.cards, ...seeded.started ?? []]); return { status: 'ok', moves: [] } },
+    read: async () => view,
+    answer: async request => {
+      const at = new Date().toISOString()
+      if ('proposalId' in request) {
+        // Watcher's proposal: Move moves the threads ticked and shows the seeded cards; Not now ends it.
+        const proposals = (view.proposals ?? []).map(proposal => proposal.id !== request.proposalId ? proposal : request.answer === 'dismiss' ? { ...proposal, state: 'dismissed' as const, updatedAt: at }
+          : { ...proposal, state: 'moved' as const, threads: proposal.threads.map(item => ({ ...item, ticked: request.threadIds.includes(item.threadId) })), updatedAt: at })
+        publish(request.answer === 'move' ? [...view.cards, ...seeded.started ?? []] : view.cards, proposals)
+        return { status: 'ok' }
+      }
+      if ('moveId' in request) {
+        // Keep it here: the press is kept, and the move waits for its machine to call it off.
+        publish(view.cards.map(card => { if (card.id !== request.moveId) return card; const { keepable: _keepable, ...rest } = card; void _keepable; return threadMoveCardSchema.parse({ ...rest, keeping: true, updatedAt: at }) }))
+        return { status: 'ok' }
+      }
+      const { cardId, answer } = request
+      publish(view.cards.map(card => card.id !== cardId ? card : answer === 'keep' ? { ...card, state: 'kept', updatedAt: at }
+        : { ...card, state: 'fenced', updatedAt: at, words: undefined, startsOn: undefined }).map(card => threadMoveCardSchema.parse(JSON.parse(JSON.stringify(card)))))
+      return { status: 'ok' }
+    },
+    onChanged: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
+  }
+  const hosts = { get: async () => hostsState, onChanged: () => () => undefined } as unknown as HostsBridge
+  return { moves, hosts }
+}
 
 /**
  * Main's Watcher bridge, stood in for by an end-to-end run that seeds one, so the room's renderer is checked on a
@@ -118,6 +188,9 @@ export function createE2EWatcherBridge(): WatcherBridge | undefined {
       : { status: 'ok', text: seed.startNew.text, counts: state.handover.counts },
     continueWithHandover: async () => ({ status: 'ok', state }),
     dismissHandover: async () => ({ status: 'ok', state: publish({ handover: null }) }),
+    // Try now as main answers it while Watcher's provider fails (#2234): the try goes, and the band says when it went.
+    tryNow: async () => ({ status: 'ok', state: state.hold?.kind === 'failing'
+      ? publish({ hold: { ...state.hold, lastTryAt: new Date().toISOString(), tries: state.hold.tries + 1 } }) : state }),
     ...seed.machines ? { readMachines: async () => seed.machines! } : {},
     onChanged: listener => {
       // The script starts with the first listener, the room's own.

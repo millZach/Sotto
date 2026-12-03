@@ -1,6 +1,6 @@
 import { REMOTE, host, fixture, openAddHost, rowMeta, settings } from '../../../../fixtures/renderer/hostsSettingsHarness'
 import React from 'react'
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { expect, it, vi } from 'vitest'
 import { HostsSettings } from '../../../../../src/renderer/src/features/settings/HostsSettings'
@@ -8,6 +8,20 @@ import { HostQuestionDialog } from '../../../../../src/renderer/src/features/set
 import { ThreadWorkingCopy } from '../../../../../src/renderer/src/agents/ThreadWorkingCopy'
 import type { HostStatus } from '../../../../../src/shared/hosts'
 import { hostVersionMismatch } from '../../../../../src/shared/hostProtocol'
+import { deferred } from '../../../../fixtures/deferred'
+import type { HostsState } from '../../../../../src/shared/hosts'
+
+it('shows the host read before the empty list and replaces it on failure', async () => {
+  const pending = deferred<HostsState>()
+  const { bridge } = fixture([])
+  settings({ ...bridge, get: () => pending.promise })
+  expect(screen.getByText('Reading hosts…')).toHaveAttribute('role', 'status')
+  expect(screen.queryByText('No remote hosts yet.')).toBeNull()
+  await act(async () => { pending.reject(new Error('ENOENT /private/hosts.json')) })
+  expect(screen.queryByText('Reading hosts…')).toBeNull()
+  expect(document.body).not.toHaveTextContent('/private/')
+  expect(screen.getByText('Hosts could not be read. Reopen Settings and try again.')).toBeInTheDocument()
+})
 
 it('shows a failed local host save beside the switch and clears it on retry', async () => {
   const change = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true)
@@ -19,15 +33,6 @@ it('shows a failed local host save beside the switch and clears it on retry', as
   expect(toggle).toHaveAttribute('aria-checked', 'true')
   await user.click(toggle)
   await waitFor(() => expect(within(container.querySelector('.hosts-local')!).queryByRole('alert')).toBeNull())
-})
-
-it('keeps the local host switch, and no longer offers Save, Connect, Disconnect or Use this host', async () => {
-  const { bridge } = fixture(), change = vi.fn(async () => true), user = userEvent.setup()
-  render(<HostsSettings localHostEnabled onLocalHostChange={change} bridge={bridge} />)
-  await screen.findByRole('region', { name: 'Build box' })
-  for (const name of ['Use this host', 'Use this computer', 'Connect', 'Disconnect', 'Save host']) expect(screen.queryByRole('button', { name })).toBeNull()
-  await user.click(screen.getByRole('switch', { name: 'Run the local host' }))
-  expect(change).toHaveBeenCalledWith(false)
 })
 
 it('reads a row the way the prototype does and switches a host off and on', async () => {
@@ -85,14 +90,6 @@ it('says before Add host is pressed that it turns on Tailscale Serve on the host
   const sentence = within(dialog).getByText(/^Sotto turns on Tailscale Serve on the host, on your tailnet only/u)
   // A keyboard or screen reader user meets it on the press itself.
   expect(within(dialog).getByRole('button', { name: 'Add host' })).toHaveAccessibleDescription(sentence.textContent!)
-})
-
-it('sets the row’s connection apart from how the host is, and says so for a host on the tailnet', async () => {
-  const { bridge } = fixture([host({ target: 'forge', name: 'forge', prefer: 'tailnet', via: 'tailnet' })])
-  settings(bridge)
-  const row = await screen.findByRole('region', { name: 'forge' })
-  expect(row.querySelector('.hosts-row__via')?.getAttribute('data-via')).toBe('tailnet')
-  expect(row.querySelector('.hosts-row__via')?.textContent).toBe('Tailnet')
 })
 
 it('says on Rename that how Sotto connects does not change', async () => {

@@ -2,14 +2,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { EMPTY_AGENT_HOST, type AgentThread, type AgentHostSnapshot } from '../../../src/shared/agents'
-import { WATCHER_QUIET_MS, watcherObservationKey, watcherOverview } from '../../../src/shared/watcherOverview'
+import { WATCHER_AT_REST_AGAIN_MS, WATCHER_AT_REST_MS, WATCHER_QUIET_MS, watcherObservationKey, watcherOverview } from '../../../src/shared/watcherOverview'
 import { WATCHER_BATCH_MAX_MS, WATCHER_BATCH_MS, WATCHER_NEWS_REPLY_CHARS, WATCHER_ORDINARY_BATCH_MAX_MS, WATCHER_ORDINARY_BATCH_MS, WATCHER_UNWATCHED_REQUEST_ID, type WatcherNews } from '../../../src/shared/watcherNews'
 import type { WatcherRecord } from '../../../src/shared/watcher'
 import { WatcherWakeUp, WAKE_UP_TRIES, WATCHER_OBSERVE_MS, watcherDelegationOwners, type WatcherWakeOptions } from '../../../src/main/agents/watcherWakeUp'
 import { WatcherEvidenceStore, observationDigest } from '../../../src/main/agents/watcherEvidence'
-import { foldWatcherNews, watcherNewsText, watcherPullRequestWords, watcherReplyStart, watcherWakeUpsAsShown, WATCHER_WAKE_UP_PROMPT } from '../../../src/main/agents/watcherNews'
+import { RESTART_SUMMARY, foldWatcherEvents, foldWatcherNews, watcherNewsText, watcherPullRequestWords, watcherReplyBefore, watcherReplyStart, watcherWakeUpsAsShown, WATCHER_WAKE_UP_PROMPT } from '../../../src/main/agents/watcherNews'
 import { RESUME_NOTE } from '../../../src/shared/restartResume'
-import { watcherBriefTurnIsNewest, watcherLatestTurnMessageId, watcherNewestTurnReply } from '../../../src/main/agents/watcherOutcomes'
+import { watcherBriefTurnIsNewest, watcherLatestTurnMessageId, watcherNewestTurnReply, watcherNewestTurnSaidMore } from '../../../src/main/agents/watcherOutcomes'
 import { queuedWakeUpText, wakeUpText, watcherNewsAsks, watcherWakeUpNote } from '../../../src/main/agents/wakeUp'
 import type { BabysitNews } from '../../../src/main/agents/babysitNews'
 import { centerTarget, centerTime, watcherRecordFixture } from '../../fixtures/watcher'
@@ -39,11 +39,14 @@ function fixture(start = true, progress?: WatcherWakeOptions['progress'], option
     ordinaryBatch: SHORT_BATCH, ...options })
   cleanups.push(() => wakes.close())
   if (start) wakes.start()
+  // How many timers have run, so a test can see a pass that keeps running at one instant; such a run stops at 1,000.
+  let fired = 0
   const advance = async (ms: number) => {
     const end = clock + ms
     while (true) {
       const timer = [...timers].sort((a, b) => a.at - b.at).find(timer => timer.at <= end)
-      if (!timer) break
+      if (!timer || fired > 1_000) break
+      fired++
       clock = timer.at; timers.delete(timer); timer.callback(); await wakes.drained()
     }
     clock = end; await wakes.drained()
@@ -53,7 +56,7 @@ function fixture(start = true, progress?: WatcherWakeOptions['progress'], option
     thread.pullRequests ??= [{ url: prUrl, number: 9, title: 'Synthetic pull request', state: 'open', draft: false, source: 'linked', linkedAt: centerTime }]
     wakes.pullRequest({ url: prUrl, head: 'head', observedAt: new Date(clock).toISOString(), availability: 'available', checks: state, checkCount: 1 })
   }
-  return { canDeliver, wakes, record, snapshot, thread, timers, delivered, deliver, remember, failed, advance, checks, now: () => clock }
+  return { canDeliver, wakes, record, snapshot, thread, timers, delivered, deliver, remember, failed, advance, checks, now: () => clock, scheduled: () => fired }
 }
 const prUrl = 'https://github.com/synthetic/project/pull/9'
 /** The same checks read as a paired host reports it, which needs no link in the roster and so survives a restart's first observation. */
@@ -82,6 +85,29 @@ it('looks over the threads at most every WATCHER_OBSERVE_MS while one streams, a
   expect(looked).toHaveBeenCalledTimes(2)
 })
 
+it('aggregates angle progress on the lead and holds its planning finish until synthesis', async () => {
+  let pending = true
+  const f = fixture(true, undefined, { swarmPending: () => pending })
+  f.thread.swarm = { id: randomUUID(), leadThreadId: f.thread.id, count: 8, done: 5, failed: 1, queued: 2, synthesisDone: false }
+  f.thread.status = 'idle'; f.thread.lastTurn = { id: 'turn-1', status: 'completed' }
+  f.wakes.observe()
+  await f.advance(WATCHER_BATCH_MAX_MS)
+  // Progress wakes no one by itself (#2226): it waits for news that does, here the lead's synthesis finishing.
+  expect(f.delivered).toEqual([])
+  const progress = f.wakes.news().filter(event => event.kind === 'swarm-progress')
+  expect(progress).toHaveLength(1)
+  expect(watcherNewsText({ source: 'watcher', watcher: centerTarget, events: progress, omitted: 0 })).toContain('5 of 8 angles done, 1 failed, 2 queued')
+  pending = false
+  f.thread.swarm = { ...f.thread.swarm, done: 7, failed: 1, queued: 0, synthesisDone: true }
+  f.thread.lastTurn = { id: 'synthesis', status: 'completed' }
+  f.wakes.observe(); await f.advance(WATCHER_BATCH_MAX_MS)
+  const events = f.delivered.flatMap(news => news.events)
+  expect(f.delivered).toHaveLength(1)
+  expect(events.filter(event => event.kind === 'turn-finished')).toHaveLength(1)
+  expect(events.filter(event => event.kind === 'swarm-progress')).toHaveLength(1)
+  expect(watcherNewsText(f.delivered[0]!)).toContain('7 of 8 angles done, 1 failed, 0 queued')
+})
+
 it('looks at once when a turn finishes or a request card arrives between two looks', async () => {
   const f = fixture(), after = vi.fn()
   await f.advance(WATCHER_OBSERVE_MS)
@@ -95,31 +121,17 @@ it('looks at once when a turn finishes or a request card arrives between two loo
   expect(after).not.toHaveBeenCalled()
 })
 
-it('tells Watcher once for each prototype waiting for review, and lets it go once the mark is gone (ADR-0108)', async () => {
+it('tells Watcher nothing of a prototype on its own: the question card that links it is the news (ADR-0108, November 6, 2026)', async () => {
   const f = fixture()
   f.thread.status = 'idle'; f.thread.lastTurn = { id: 'turn-1', status: 'completed' }
   const page = { token: 't'.repeat(32), kind: 'file' as const, name: 'greeting.html', start: 'greeting.html' }
   f.thread.prototypeReady = { source: 'reply:reply-1', pages: [page] }
-  // The mark comes a moment after the turn ends, once its page is found: a change in it is looked at at once.
-  f.wakes.observe(); f.wakes.observeSoon(vi.fn())
-  const event = f.wakes.news().find(item => item.kind === 'prototype-ready')!
-  expect(event).toMatchObject({ target: centerTarget, messageId: 'reply-1' })
-  expect(event).not.toHaveProperty('requestCardId')
-  expect(watcherNewsText({ source: 'watcher', watcher: centerTarget, events: [event], omitted: 0 }))
-    .toContain('This thread has a prototype ready for the user to review. Only the user can review it; open the thread for its page.')
-  await f.advance(WATCHER_BATCH_MAX_MS)
-  expect(f.delivered.flatMap(news => news.events).filter(item => item.kind === 'prototype-ready')).toHaveLength(1)
-  // The same source is told once, however often it is seen.
-  f.wakes.observe(); await f.advance(WATCHER_BATCH_MAX_MS)
-  expect(f.delivered.flatMap(news => news.events).filter(item => item.kind === 'prototype-ready')).toHaveLength(1)
-  expect(f.wakes.due(event)).toBe(true)
-  delete f.thread.prototypeReady
-  expect(f.wakes.due(event)).toBe(false)
-  // A waiting question’s prototype is news of its own, named by the question.
+  f.wakes.observe()
+  expect(f.wakes.news().map(event => event.kind)).toEqual(['turn-finished'])
   f.thread.requests = [{ id: 'question', kind: 'question', text: 'Which one?', options: [], pages: [page] }]
   f.thread.prototypeReady = { source: 'request:question', pages: [page] }
   f.wakes.observe()
-  expect(f.wakes.news().filter(item => item.kind === 'prototype-ready')).toEqual([expect.objectContaining({ requestCardId: 'question' })])
+  expect(f.wakes.news().map(event => event.kind)).toEqual(['turn-finished', 'needs-user'])
 })
 
 it('looks at once when the Watcher record is replaced, and owes nothing once closed', async () => {
@@ -253,6 +265,20 @@ it('folds the newest truth, drops answered questions and lets failure replace fi
   expect(f.delivered[0]!.events.map(event => event.kind)).toContain('turn-failed')
   expect(f.delivered[0]!.events.map(event => event.kind)).not.toContain('turn-finished')
   expect(f.delivered[0]!.events.map(event => event.kind)).not.toContain('needs-user')
+})
+
+// November 10-11, 2026 (#1152): Vellum, waiting on a queued GitHub macOS runner, and the onboarding thread, waiting on a Sol
+// review, were called quiet beside their held finish. Zach's pick: the held finish's line is the one check.
+it('sends no quiet news for a thread whose turn ended and that only waits on its background work or monitoring (#1152)', async () => {
+  const f = fixture()
+  f.thread.backgroundWork = [backgroundTask(1)]; f.thread.monitoring = [monitor(1)]
+  f.thread.status = 'idle'; f.thread.lastTurn = { id: 'turn-1', status: 'completed' }
+  f.wakes.observe(); await f.advance(WATCHER_QUIET_MS + WATCHER_BATCH_MS)
+  const events = f.delivered.flatMap(news => news.events)
+  expect(events.filter(event => event.kind === 'quiet')).toEqual([])
+  // Its finish, held for that work, goes by itself after the same twenty minutes, and says the thread is idle.
+  expect(events.filter(event => event.kind === 'turn-finished').map(event => event.backgroundWorkCount)).toEqual([2])
+  expect(f.wakes.heldMinutes(events.find(event => event.kind === 'turn-finished')!)).toBe(20)
 })
 
 it('has one cancellable quiet deadline per episode, ignores republished shells and resets on real progress', async () => {
@@ -655,8 +681,9 @@ it('holds a Git-backed turn end for the read its finish starts, and tells what t
   expect(f.delivered.map(kinds)).toEqual([['turn-finished', 'evidence-changed']])
   const told = f.delivered[0]!.events.find(event => event.kind === 'evidence-changed')!
   expect(told.revision).toBe(observationDigest(f.wakes.evidence.read(centerTarget).map(fact => fact.id).sort()))
-  // A change after that is the thread at rest, told with its next turn's end, never alone.
-  move({ changedFiles: 11 }); await f.advance(20 * 60_000)
+  // A change after that is the thread at rest, told with its next turn's end, never alone. Short of the idle clock's
+  // twenty minutes, which is news of its own.
+  move({ changedFiles: 11 }); await f.advance(WATCHER_AT_REST_MS - 10_000)
   expect(f.delivered).toHaveLength(1)
   // A thread with no Git working copy has no read to wait for: its turn end goes after the usual batch.
   delete f.thread.worktree
@@ -1033,6 +1060,95 @@ it('removes paired PR facts and Landing only after the connected owning roster e
   expect(f.delivered.at(-1)!.events).toEqual(expect.arrayContaining([expect.objectContaining({ kind: 'evidence-changed', target })]))
 })
 
+describe('a paired host that still reports a pull request its thread no longer links', () => {
+  const remoteHost = '55555555-5555-4555-8555-555555555555', url = 'https://github.com/o/r/pull/1'
+  /** A thread on a paired host, parked on a question, whose host's facts still hold a pull request from a branch it has left. */
+  function parked() {
+    const f = fixture(false), target = { hostId: remoteHost, threadId: f.thread.id }, owner = new WatcherEvidenceStore()
+    f.thread.hostId = remoteHost; f.thread.status = 'idle'; f.thread.lastTurn = { id: 'turn-1', status: 'completed' }
+    f.thread.requests = [{ id: 'question', kind: 'question', text: 'private question', options: [] }]
+    f.record.requests[0]!.participants[0]!.target = target
+    const reconcile = () => { f.wakes.pairedEvidence(remoteHost, owner.read(target, true, f.now())); f.wakes.observe() }
+    const evidenceLines = () => f.delivered.flatMap(news => news.events).filter(event => event.kind === 'evidence-changed')
+    return { f, target, owner, reconcile, evidenceLines }
+  }
+
+  it.each([
+    ['checks that passed', { state: 'open', checks: 'passed', checkCount: 1 }],
+    ['a merge', { state: 'merged' }],
+  ] as const)('does not wake Watcher on each reconcile for %s, and drops the fact from its reads', async (_name, said) => {
+    const { f, target, owner, reconcile, evidenceLines } = parked()
+    owner.pullRequest(target, { url, head: 'head', observedAt: new Date(f.now()).toISOString(), availability: 'available', ...said })
+    f.wakes.start(); await f.advance(2_000)
+    for (let round = 0; round < 6; round++) {
+      reconcile(); await f.advance(2_000)
+      for (const news of f.delivered.splice(0)) { f.wakes.settled(news.events, 'told'); expect(news.events.filter(event => event.kind === 'evidence-changed')).toEqual([]) }
+      expect(f.wakes.evidence.read(target, true, f.now()).filter(fact => fact.source === 'github')).toEqual([])
+    }
+    expect(evidenceLines()).toEqual([])
+  })
+
+  it('tells its facts again once the thread links it again', async () => {
+    const { f, target, owner, reconcile } = parked()
+    owner.pullRequest(target, { url, head: 'head', observedAt: new Date(f.now()).toISOString(), availability: 'available', state: 'open', checks: 'passed' })
+    f.wakes.start(); reconcile(); await f.advance(2_000)
+    f.thread.pullRequests = [{ url, number: 1, title: 'Synthetic PR', state: 'open', draft: false, source: 'linked', linkedAt: new Date(f.now()).toISOString() }]
+    f.wakes.observe()
+    owner.pullRequest(target, { url, head: 'head', observedAt: new Date(f.now()).toISOString(), availability: 'available', checks: 'failed' })
+    reconcile(); await f.advance(2_000)
+    const line = f.delivered.flatMap(news => news.events).find(event => event.kind === 'evidence-changed')!
+    expect(line).toBeDefined()
+    expect(watcherPullRequestWords(f.wakes.untoldAttention(target), f.thread)).toBe('Pull request #1: checks failed on its newest commit.')
+  })
+
+  it('still wakes Watcher when a pull request its thread links fails its checks', async () => {
+    const { f, target, owner, reconcile } = parked()
+    f.thread.pullRequests = [{ url, number: 1, title: 'Synthetic PR', state: 'open', draft: false, source: 'linked', linkedAt: new Date(f.now()).toISOString() }]
+    f.wakes.start(); await f.advance(2_000)
+    for (const news of f.delivered.splice(0)) f.wakes.settled(news.events, 'told')
+    owner.pullRequest(target, { url, head: 'head', observedAt: new Date(f.now()).toISOString(), availability: 'available', state: 'open', checks: 'failed' })
+    reconcile(); await f.advance(2_000)
+    const [news] = f.delivered
+    expect(news!.events.map(event => event.kind)).toEqual(['evidence-changed'])
+    expect(watcherPullRequestWords(f.wakes.untoldAttention(target), f.thread)).toBe('Pull request #1: checks failed on its newest commit.')
+    // Told once: the same read again is no news.
+    f.wakes.settled(news!.events, 'told'); f.delivered.length = 0
+    reconcile(); await f.advance(2_000)
+    expect(f.delivered).toEqual([])
+  })
+})
+
+it('stops treating restored news as unknown once its facts are read, so an unlink after that names nothing and wakes no one', async () => {
+  const f = fixture()
+  f.thread.status = 'idle'; f.thread.lastTurn = undefined; f.wakes.observe()
+  f.checks('failed'); await f.advance(2_000)
+  const saved = f.delivered.flatMap(news => news.events)
+  expect(saved.map(event => event.kind)).toContain('evidence-changed')
+  f.wakes.close()
+  const deliver = vi.fn<(news: WatcherNews) => Promise<void>>(async () => undefined)
+  const recovered = new WatcherWakeUp({ ordinaryBatch: SHORT_BATCH, snapshot: () => f.snapshot, record: () => f.record, canDeliver: () => true, now: f.now,
+    restoredEvents: () => saved, deliver, remember: async () => undefined, prune: async () => undefined, schedule: callback => { callback(); return () => undefined } })
+  cleanups.push(() => recovered.close())
+  recovered.start()
+  recovered.pullRequest({ url: prUrl, head: 'head', observedAt: new Date(f.now()).toISOString(), availability: 'available', checks: 'failed', checkCount: 1 })
+  delete f.thread.pullRequests; recovered.observe(); await recovered.drained()
+  recovered.settled(saved, 'withdrawn'); await recovered.drained()
+  expect(deliver).not.toHaveBeenCalled()
+})
+
+it('does not wake Watcher with no pull request fact to name when a thread lets go of its link while the news waits', async () => {
+  const f = fixture()
+  f.thread.status = 'idle'; f.thread.lastTurn = undefined; f.wakes.observe()
+  f.checks('passed')
+  delete f.thread.pullRequests; f.wakes.observe()
+  await f.advance(WATCHER_BATCH_MAX_MS)
+  expect(f.delivered).toEqual([])
+  // The working copy moving later is still only bookkeeping.
+  f.wakes.checkpoint({ threadId: f.thread.id, checkpointId: 'later', observedAt: new Date(f.now()).toISOString(), availability: 'available', changedFiles: 1 })
+  await f.advance(WATCHER_BATCH_MAX_MS)
+  expect(f.delivered).toEqual([])
+})
+
 it('shows Watcher’s conversation without Sotto’s news for it, by the host’s record of its wake-ups and never by text alone', () => {
   const f = fixture(); f.thread.requests = [{ id: 'card', kind: 'question', text: 'secret', options: [] }]; f.wakes.observe()
   const news = watcherNewsText({ source: 'watcher', watcher: f.record.current!.target, events: f.wakes.news(), omitted: 0 })
@@ -1119,14 +1235,16 @@ it('counts background work and the roster\'s working sub-agents once where they 
   expect(f.wakes.news().find(event => event.kind === 'turn-finished')!.backgroundWorkCount).toBe(3)
 })
 
-it('tells a held busy finish once a new turn begins, and owes it no work-settled news', async () => {
+it('wakes no one for a held busy finish once a new turn begins, owes it no work-settled news, and carries it with the next finish', async () => {
   const f = fixture()
   f.thread.backgroundWork = [backgroundTask(1)]; finish(f.thread); f.wakes.observe(); await f.advance(2_000)
   f.thread.status = 'running'; f.thread.lastTurn = { id: 'turn-2', status: 'running' }; f.thread.backgroundWork = []; f.wakes.observe()
   await f.advance(2_000)
-  expect(turnKinds(f.delivered)).not.toContain('work-settled')
+  // The thread is working again, so its old finish wakes no one (#2434).
+  expect(f.delivered).toEqual([])
   f.thread.status = 'idle'; f.thread.lastTurn = { id: 'turn-2', status: 'completed' }; f.wakes.observe(); await f.advance(2_000)
-  // The first finish waited on its work; once the next turn began it is told all the same, never dropped (#1190).
+  // The next turn's finish wakes Watcher, and the first rides with it in the same wake-up.
+  expect(f.delivered).toHaveLength(1)
   expect(f.delivered.flatMap(news => news.events).filter(event => event.kind !== 'evidence-changed').map(event => [event.kind, event.turnId]))
     .toEqual([['turn-finished', 'turn-1'], ['turn-finished', 'turn-2']])
 })
@@ -1212,6 +1330,21 @@ it('reads a turn that finishes while a restart has left sub-agents unknown as no
   f.wakes.observe(); f.wakes.observe(); await f.advance(10_000)
   expect(f.delivered.map(news => news.events.map(event => event.kind).filter(kind => kind !== 'evidence-changed'))).toEqual([['turn-finished', 'work-settled']])
   expect(f.delivered[0]!.events.find(event => event.kind === 'turn-finished')!.backgroundWorkCount).toBe(2)
+})
+
+// #2323: a Claude roster row whose ending Sotto missed (a launch failure stamped before its start, or a background agent's
+// notification the stream never delivered) went unknown on restart and held the thread for good. Claude Code's own live
+// report is what says its work runs; a Codex roster is still that report for Codex.
+it.each([
+  ['claude', 0, ['turn-finished']],
+  ['codex', 1, []],
+] as const)('reads a %s finish beside an unknown roster row and no live background work with a work count of %i', async (provider, count, kinds) => {
+  const f = fixture()
+  f.thread.providerId = provider
+  f.thread.subagentSummary = { total: 3, working: 0, completed: 2, failed: 0, interrupted: 0, unknown: 1 }
+  finish(f.thread); f.wakes.observe(); await f.advance(10_000)
+  expect(f.wakes.news().find(event => event.kind === 'turn-finished')!.backgroundWorkCount ?? 0).toBe(count)
+  expect(turnKinds(f.delivered)).toEqual(kinds)
 })
 
 it('owes nothing for work that starts after a finish was delivered as done', async () => {
@@ -1583,12 +1716,12 @@ it('sends ordinary news that comes close together as one wake-up, twenty seconds
 it('never holds ordinary news longer than a minute after the first of it, however much keeps coming', async () => {
   const f = fixture(true, undefined, realBatch)
   finish(f.thread); f.wakes.observe()
-  // Pull request news every fifteen seconds keeps the trailing wait from ending by itself.
-  // Comments moving every fifteen seconds: ordinary news, which keeps the trailing wait from ending by itself.
+  // A new commit's checks passing every fifteen seconds: ordinary news that wakes Watcher, which keeps the trailing wait
+  // from ending by itself. Comments moving would not: they only ride with news that wakes it (#2226).
   f.thread.pullRequests = [{ url: prUrl, number: 9, title: 'Synthetic pull request', state: 'open', draft: false, source: 'linked', linkedAt: centerTime }]
-  const remarks = (n: number) => f.wakes.pullRequest({ url: prUrl, head: 'head', observedAt: new Date(f.now()).toISOString(), availability: 'available', remarks: `comments:${n}` })
-  remarks(0)
-  for (const n of [1, 2, 3]) { await f.advance(15_000); remarks(n) }
+  const passed = (n: number) => f.wakes.pullRequest({ url: prUrl, head: `head-${n}`, observedAt: new Date(f.now()).toISOString(), availability: 'available', checks: 'passed', checkCount: 1 })
+  passed(0)
+  for (const n of [1, 2, 3]) { await f.advance(15_000); passed(n) }
   await f.advance(WATCHER_ORDINARY_BATCH_MAX_MS - 45_000 - 1)
   expect(f.delivered).toEqual([])
   await f.advance(1)
@@ -1618,12 +1751,16 @@ it('tells a finish whose work never settles once it has waited twenty minutes, w
   expect(f.delivered[0]!.events.find(event => event.kind === 'turn-finished')!.backgroundWorkCount).toBe(1)
 })
 
-it('wakes Watcher for a pull request only when its checks fail or pass, it conflicts, its remarks move or it merges', async () => {
+it('wakes Watcher for a pull request only when its checks fail, every check passes or it merges, and lets the rest ride (#2226, #2432)', async () => {
   const f = fixture()
   f.thread.pullRequests = [{ url: prUrl, number: 9, title: 'Synthetic pull request', state: 'open', draft: false, source: 'linked', linkedAt: centerTime }]
+  let settled = 0
+  /** Each wake-up a read makes reaches Watcher, so what it carried is told. */
   const read = async (said: Partial<Parameters<WatcherWakeUp['pullRequest']>[0]>) => {
     f.wakes.pullRequest({ url: prUrl, head: 'h1', observedAt: new Date(f.now()).toISOString(), availability: 'available', ...said })
     await f.advance(WATCHER_BATCH_MS)
+    for (const news of f.delivered.slice(settled)) f.wakes.settled(news.events, 'told')
+    settled = f.delivered.length; await f.wakes.drained()
     return f.delivered.length
   }
   // Checks starting, a check count growing and a new head ride along: no wake-up of their own.
@@ -1631,17 +1768,136 @@ it('wakes Watcher for a pull request only when its checks fail or pass, it confl
   expect(await read({ checks: 'pending', checkCount: 4 })).toBe(0)
   expect(await read({ head: 'h2', checks: 'pending', checkCount: 4 })).toBe(0)
   expect(await read({ head: 'h2', checks: 'failed', checkCount: 4 })).toBe(1)
+  // The required checks passing while others run rides, since the merge train waits for every check (#2432); every check
+  // passing on that commit wakes Watcher, once.
+  expect(await read({ head: 'h2', checks: 'pending', checkCount: 4, requiredPassed: true })).toBe(1)
   expect(await read({ head: 'h2', checks: 'passed', checkCount: 4 })).toBe(2)
   expect(await read({ head: 'h2', checks: 'passed', checkCount: 4 })).toBe(2)
+  // A conflict, approval, a review asking for changes and comments moving wake no one: they ride with what does.
   expect(await read({ head: 'h2', checks: 'passed', conflicting: false })).toBe(2)
-  expect(await read({ head: 'h2', checks: 'passed', conflicting: true })).toBe(3)
-  expect(watcherPullRequestWords(f.wakes.evidence.attentionByPullRequest(centerTarget), f.thread)).toBe(
-    'Pull request #9: all checks passed on its newest commit; conflicts with its base branch.')
-  // The first read of its remarks is where they stand; each move after it is news.
-  expect(await read({ head: 'h2', remarks: 'comments:1' })).toBe(3)
-  expect(await read({ head: 'h2', remarks: 'comments:2' })).toBe(4)
-  expect(watcherPullRequestWords(f.wakes.evidence.attentionByPullRequest(centerTarget), f.thread)).toContain('its comments or reviews changed')
-  expect(await read({ head: 'h2', state: 'merged' })).toBe(5)
+  expect(await read({ head: 'h2', checks: 'passed', conflicting: true })).toBe(2)
+  expect(await read({ head: 'h2', checks: 'passed', reviewApproved: true })).toBe(2)
+  expect(await read({ head: 'h2', changesRequested: true })).toBe(2)
+  expect(await read({ head: 'h2', remarks: 'comments:1' })).toBe(2)
+  expect(await read({ head: 'h2', remarks: 'comments:2' })).toBe(2)
+  expect(watcherPullRequestWords(f.wakes.untoldAttention(centerTarget), f.thread)).toBe(
+    'Pull request #9: approved; conflicts with its base branch; a review asks for changes; its comments or reviews changed; read them on GitHub.')
+  // A new commit's checks passing wakes Watcher again, and what waited goes with it.
+  expect(await read({ head: 'h3', checks: 'passed', checkCount: 4 })).toBe(3)
+  expect(watcherPullRequestWords(f.wakes.untoldAttention(centerTarget), f.thread)).toBeUndefined()
+  expect(await read({ head: 'h3', state: 'merged' })).toBe(4)
+})
+
+it('lets a closed pull request ride with the next news that wakes Watcher (#2226)', async () => {
+  const f = fixture()
+  f.thread.pullRequests = [{ url: prUrl, number: 9, title: 'Synthetic pull request', state: 'open', draft: false, source: 'linked', linkedAt: centerTime }]
+  f.wakes.pullRequest({ url: prUrl, head: 'h1', observedAt: new Date(f.now()).toISOString(), availability: 'available', checks: 'pending', checkCount: 1 })
+  await f.advance(WATCHER_BATCH_MAX_MS)
+  f.wakes.pullRequest({ url: prUrl, head: 'h1', observedAt: new Date(f.now()).toISOString(), availability: 'available', state: 'closed' })
+  await f.advance(WATCHER_BATCH_MAX_MS)
+  expect(f.delivered).toEqual([])
+  finish(f.thread); f.wakes.observe(); await f.advance(WATCHER_BATCH_MAX_MS)
+  expect(f.delivered.map(news => kinds(news)?.sort())).toEqual([['evidence-changed', 'turn-finished']])
+  expect(watcherPullRequestWords(f.wakes.untoldAttention(centerTarget), f.thread)).toBe('Pull request #9: closed without merging.')
+})
+
+it('lets comments that wait ride with a question that comes in the same pass as a Git change (#2226)', async () => {
+  const f = fixture(), { git } = gitFixture(f)
+  f.wakes.observe(); await f.advance(WATCHER_BATCH_MAX_MS)
+  f.thread.pullRequests = [{ url: prUrl, number: 9, title: 'Synthetic pull request', state: 'open', draft: false, source: 'linked', linkedAt: centerTime }]
+  const read = (remarks: string) => f.wakes.pullRequest({ url: prUrl, head: 'h1', observedAt: new Date(f.now()).toISOString(), availability: 'available', remarks })
+  read('comments:1'); read('comments:2'); await f.advance(WATCHER_BATCH_MAX_MS)
+  expect(f.delivered).toEqual([])
+  // One pass sees the working copy move and a question appear: the question's news leaves the comments' out of date.
+  Object.assign(git, { changedFiles: 5, readAt: new Date(f.now()).toISOString() })
+  f.thread.requests.push(question()); f.wakes.observe(); await f.advance(WATCHER_BATCH_MAX_MS)
+  expect(f.delivered.map(news => kinds(news)?.sort())).toEqual([['evidence-changed', 'needs-user']])
+  expect(watcherPullRequestWords(f.wakes.untoldAttention(centerTarget), f.thread)).toContain('its comments or reviews changed')
+})
+
+it('keeps a card in the note when the riding news before it would fill the note (#2226)', async () => {
+  const f = fixture()
+  const restarted = Array.from({ length: 49 }, (_, n): AgentThread => ({ id: `restarted-${n}`, providerId: 'claude', projectId: 'project', modelId: 'model',
+    title: `Restarted ${n}`, status: 'running', lastTurn: { id: `turn-${n}`, status: 'running' }, messages: [], requests: [] }))
+  f.snapshot.threads.push(...restarted)
+  f.wakes.threadsRestarted('claude', restarted.map(thread => ({ hostId: centerTarget.hostId, threadId: thread.id })))
+  await f.advance(WATCHER_BATCH_MAX_MS)
+  f.thread.requests.push(question()); f.wakes.observe(); await f.advance(WATCHER_BATCH_MAX_MS)
+  const text = watcherNewsText(f.delivered[0]!)
+  expect(Buffer.byteLength(text)).toBeLessThanOrEqual(16 * 1_024)
+  expect(text).toContain('This thread waits on the user to answer its request')
+})
+
+it('puts what wakes Watcher ahead of news that rides, and keeps what one wake-up has no room for (#2226)', async () => {
+  const f = fixture()
+  // A usage limit's reset restarts more threads than one wake-up's news names: news that only rides.
+  const restarted = Array.from({ length: 60 }, (_, n): AgentThread => ({ id: `restarted-${n}`, providerId: 'claude', projectId: 'project', modelId: 'model',
+    title: `Restarted ${n}`, status: 'running', lastTurn: { id: `turn-${n}`, status: 'running' }, messages: [], requests: [] }))
+  f.snapshot.threads.push(...restarted)
+  f.wakes.threadsRestarted('claude', restarted.map(thread => ({ hostId: centerTarget.hostId, threadId: thread.id })))
+  await f.advance(WATCHER_BATCH_MAX_MS)
+  expect(f.delivered).toEqual([])
+  f.thread.requests.push(question()); f.wakes.observe(); await f.advance(WATCHER_BATCH_MAX_MS)
+  expect(f.delivered).toHaveLength(1)
+  expect(kinds(f.delivered[0])).toContain('needs-user')
+  const first = f.delivered[0]!.events.filter(event => event.kind === 'threads-restarted').length
+  expect(first).toBeLessThan(60)
+  // What did not fit waits for the next news that wakes Watcher.
+  expect(f.wakes.news().filter(event => event.kind === 'threads-restarted').length).toBeGreaterThanOrEqual(60 - first)
+  f.wakes.settled(f.delivered[0]!.events, 'told'); await f.wakes.drained()
+  finish(f.thread); f.wakes.observe(); await f.advance(WATCHER_BATCH_MAX_MS)
+  const told = new Set(f.delivered.flatMap(news => news.events).filter(event => event.kind === 'threads-restarted').map(event => event.target.threadId))
+  expect(told.size).toBe(60)
+})
+
+describe('news that rides with the user’s own message to Watcher (#2226)', () => {
+  const waitingComments = async (f: ReturnType<typeof fixture>) => {
+    f.thread.pullRequests = [{ url: prUrl, number: 9, title: 'Synthetic pull request', state: 'open', draft: false, source: 'linked', linkedAt: centerTime }]
+    for (const remarks of ['comments:1', 'comments:2']) f.wakes.pullRequest({ url: prUrl, head: 'h1', observedAt: new Date(f.now()).toISOString(), availability: 'available', remarks })
+    await f.advance(WATCHER_BATCH_MAX_MS)
+    expect(f.delivered).toEqual([])
+  }
+
+  it('takes what waits, tells it once the message went, and no wake-up carries it again', async () => {
+    const f = fixture()
+    await waitingComments(f)
+    const riding = f.wakes.takeRiding(centerTarget)!
+    expect(kinds(riding.news)).toEqual(['evidence-changed'])
+    expect(watcherPullRequestWords(f.wakes.untoldAttention(centerTarget), f.thread)).toContain('its comments or reviews changed')
+    expect(f.wakes.takeRiding(centerTarget)).toBeUndefined()
+    riding.told()
+    expect(f.wakes.untoldAttention(centerTarget).size).toBe(0)
+    finish(f.thread); f.wakes.observe(); await f.advance(WATCHER_BATCH_MAX_MS)
+    expect(f.delivered.map(kinds)).toEqual([['turn-finished']])
+  })
+
+  it('puts it back when the message never went, so it rides with the next wake-up', async () => {
+    const f = fixture()
+    await waitingComments(f)
+    f.wakes.takeRiding(centerTarget)!.back()
+    finish(f.thread); f.wakes.observe(); await f.advance(WATCHER_BATCH_MAX_MS)
+    expect(f.delivered.map(news => kinds(news)?.sort())).toEqual([['evidence-changed', 'turn-finished']])
+    expect(watcherPullRequestWords(f.wakes.untoldAttention(centerTarget), f.thread)).toContain('its comments or reviews changed')
+  })
+
+  it('makes its pull request news again when it went out of date before the message failed to go', async () => {
+    const f = fixture()
+    await waitingComments(f)
+    const riding = f.wakes.takeRiding(centerTarget)!
+    // A check count moving while the send is tried leaves the taken evidence out of date.
+    f.wakes.pullRequest({ url: prUrl, head: 'h1', observedAt: new Date(f.now()).toISOString(), availability: 'available', checks: 'pending', checkCount: 2 })
+    riding.back()
+    finish(f.thread); f.wakes.observe(); await f.advance(WATCHER_BATCH_MAX_MS)
+    expect(kinds(f.delivered.at(-1))?.sort()).toEqual(['evidence-changed', 'turn-finished'])
+    expect(watcherPullRequestWords(f.wakes.untoldAttention(centerTarget), f.thread)).toContain('its comments or reviews changed')
+  })
+
+  it('leaves a thread’s riding news for its own news that wakes Watcher, and takes nothing that wakes it', async () => {
+    const f = fixture()
+    await waitingComments(f)
+    f.thread.requests.push(question()); f.wakes.observe()
+    expect(f.wakes.takeRiding(centerTarget)).toBeUndefined()
+  })
 })
 
 it('tells Watcher of a receipt only when it says something a tool’s answer did not', async () => {
@@ -1696,6 +1952,7 @@ it('carries the start of the newest turn’s own reply, in the worker’s words,
   // The rest is read_operation's for a turn that answers an operation, and read_thread's for one that does not.
   expect(long).toContain('(cut; read_thread has the rest)')
   expect(watcherReplyStart(thread, 'turn-1', watcherNewestTurnReply(thread), true)).toContain('(cut; read_operation has the rest)')
+  expect(watcherReplyStart(thread, 'turn-1', watcherNewestTurnReply(thread), true, true)).toContain('(cut; read_thread has the rest)')
   // A reply given whole says so: that is what lets Watcher act on it without reading the thread (#1419).
   thread.messages[1]!.text = 'Done. PR #12 is open.'
   expect(watcherReplyStart(thread, 'turn-1', watcherNewestTurnReply(thread))).toBe('Its whole reply, in the worker\'s words: "Done. PR #12 is open.".')
@@ -1709,20 +1966,45 @@ it('carries the start of the newest turn’s own reply, in the worker’s words,
   expect(watcherNewestTurnReply(steered)).toBeUndefined()
 })
 
+it('calls a reply its last message, not the whole turn, when the turn said more before it (#1434)', () => {
+  const thread: AgentThread = { id: 'worker', providerId: 'codex', projectId: 'project', modelId: 'model', title: 'Worker', status: 'idle',
+    lastTurn: { id: 'turn-1', status: 'completed', messageId: 'brief' }, requests: [], messages: [
+      { id: 'brief', role: 'user', text: 'Do the thing', createdAt: centerTime },
+      { id: 'reply-1', role: 'assistant', text: 'Findings: the cache is stale.', createdAt: centerTime },
+      { id: 'reply-2', role: 'assistant', text: 'Done, see above.', createdAt: centerTime }] }
+  const reply = watcherNewestTurnReply(thread)!
+  expect(reply.id).toBe('reply-2')
+  expect(watcherNewestTurnSaidMore(thread)).toBe(true)
+  expect(watcherReplyStart(thread, 'turn-1', reply, false, watcherNewestTurnSaidMore(thread)))
+    .toBe('Its last message, in the worker\'s words: "Done, see above." (the turn said more before it; read_thread has the rest).')
+  expect(watcherReplyStart(thread, 'turn-1', reply, true, watcherNewestTurnSaidMore(thread)))
+    .toBe('Its last message, in the worker\'s words: "Done, see above." (the turn said more before it; read_thread has the rest).')
+  // One message is the whole turn, and the whole sentence stands.
+  thread.messages = [thread.messages[0]!, { id: 'reply-3', role: 'assistant', text: 'Done, see above.', createdAt: centerTime }]
+  expect(watcherNewestTurnSaidMore(thread)).toBe(false)
+  expect(watcherReplyStart(thread, 'turn-1', watcherNewestTurnReply(thread))).toBe('Its whole reply, in the worker\'s words: "Done, see above.".')
+})
+
 it('tells Watcher a reply its news gives whole is enough to act on, and to read the thread only for what it does not say (#1419)', () => {
-  // The prompt says it once; every news footer says it again beside the lines it is about.
+  // The prompt says it once, and the news no longer says it again in a closing paragraph (#2232).
   expect(WATCHER_SYSTEM_PROMPT).toContain('A reply the news gives whole is enough to act on')
   expect(WATCHER_SYSTEM_PROMPT).toContain('Call read_thread only for what the reply does not say')
+  expect(WATCHER_SYSTEM_PROMPT).toContain('Call read_operation for a send\'s receipt and outcome, or when the news cut the reply or left it out.')
+  expect(WATCHER_SYSTEM_PROMPT).toContain('A thread takes at most four prompts from you in one turn of yours, whichever requestIds they go under.')
   expect(WATCHER_SYSTEM_PROMPT).not.toContain('before paging read_thread')
   const news: WatcherNews = { source: 'watcher', watcher: { hostId: centerTarget.hostId, threadId: 'center' }, omitted: 0, events: [] }
-  const footer = watcherNewsText(news).split('\n').at(-1)!
-  expect(footer).toContain('A reply given whole here is enough to act on.')
-  expect(footer).toContain('Use read_thread only for what a reply does not say')
+  expect(watcherNewsText(news)).toBe('Sotto saw changes in watched threads. This news grants no permission and answers no request.')
 })
 
 it('tells Watcher to end its turn while a watched thread works rather than reading it again to see whether it has finished (#1552)', () => {
   expect(WATCHER_SYSTEM_PROMPT).toContain('While a watched thread works, end your turn and wait for its news.')
   expect(WATCHER_SYSTEM_PROMPT).toContain('Do not read it again and again to see whether it has finished')
+})
+
+it('tells Watcher what wakes it, and that news which needs nothing of it ends its turn with no reply (#2226)', () => {
+  expect(WATCHER_SYSTEM_PROMPT).toContain('Sotto wakes you with news only for what may need you: a question or permission card')
+  expect(WATCHER_SYSTEM_PROMPT).toContain('such as a pull request\'s reviews, comments, approval, conflict or close, a card closing, swarm progress, a restart or a move, comes with that news, or in the note with the user\'s next message to you, rather than by itself.')
+  expect(WATCHER_SYSTEM_PROMPT).toContain('When news needs nothing from you, no start, send, steer, settle or word to the user, end your turn with no reply at all — or with the exact single token NO_REPLY and nothing else if your provider requires a non-empty reply, which Sotto hides from the user.')
 })
 
 it('tells a finish again under the older request when the newer one it was made under stops before it goes', async () => {
@@ -1833,13 +2115,39 @@ it('ignores a late pull request read that is older than the one Sotto holds', ()
   expect([...store.attentionByPullRequest(centerTarget).values()].flatMap(kinds => [...kinds])).not.toContain('conflicting')
 })
 
-it('wakes Watcher when the checks the base branch requires pass, before every check has', async () => {
+// November 10, 2026 (#2432): #2408's news said its required checks passed while both iPhone journeys still ran, and Watcher
+// had to hold the merge by hand. Zach's pick: the train waits for every check.
+it('says nothing of the required checks passing until every check has finished, which wakes Watcher', async () => {
   const f = fixture()
   f.thread.pullRequests = [{ url: prUrl, number: 9, title: 'Synthetic pull request', state: 'open', draft: false, source: 'linked', linkedAt: centerTime }]
-  f.wakes.pullRequest({ url: prUrl, head: 'h1', observedAt: new Date(f.now()).toISOString(), availability: 'available', checks: 'pending', checkCount: 5, requiredPassed: true })
+  const read = (said: Partial<Parameters<WatcherWakeUp['pullRequest']>[0]>) =>
+    f.wakes.pullRequest({ url: prUrl, head: 'h1', observedAt: new Date(f.now()).toISOString(), availability: 'available', checkCount: 5, ...said })
+  read({ checks: 'pending', requiredPassed: true, pendingChecks: { required: 0, optional: 2 } })
+  await f.advance(WATCHER_BATCH_MS)
+  expect(f.delivered).toHaveLength(0)
+  expect(watcherPullRequestWords(f.wakes.evidence.attentionByPullRequest(centerTarget), f.thread)).toBeUndefined()
+  read({ checks: 'passed', requiredPassed: true })
   await f.advance(WATCHER_BATCH_MS)
   expect(f.delivered).toHaveLength(1)
-  expect(watcherPullRequestWords(f.wakes.evidence.attentionByPullRequest(centerTarget), f.thread)).toBe('Pull request #9: its required checks passed on its newest commit.')
+})
+
+// Review of #2443: an optional check that failed early was told, and nothing woke Watcher once the rest finished.
+it('wakes Watcher once every check has finished with the required ones passing, after an optional one failed early', async () => {
+  const f = fixture()
+  f.thread.pullRequests = [{ url: prUrl, number: 9, title: 'Synthetic pull request', state: 'open', draft: false, source: 'linked', linkedAt: centerTime }]
+  const read = (said: Partial<Parameters<WatcherWakeUp['pullRequest']>[0]>) =>
+    f.wakes.pullRequest({ url: prUrl, head: 'h1', observedAt: new Date(f.now()).toISOString(), availability: 'available', checkCount: 5, ...said })
+  read({ checks: 'failed', requiredPassed: false, pendingChecks: { required: 2, optional: 1 } })
+  await f.advance(WATCHER_BATCH_MS)
+  expect(f.delivered).toHaveLength(1)
+  f.wakes.settled(f.delivered[0]!.events, 'told'); await f.wakes.drained()
+  read({ checks: 'failed', requiredPassed: true, pendingChecks: { required: 0, optional: 1 } })
+  await f.advance(WATCHER_BATCH_MS)
+  expect(f.delivered).toHaveLength(1)
+  read({ checks: 'failed', requiredPassed: true })
+  await f.advance(WATCHER_BATCH_MS)
+  expect(f.delivered).toHaveLength(2)
+  expect(watcherPullRequestWords(f.wakes.evidence.attentionByPullRequest(centerTarget), f.thread)).toContain('every check finished on its newest commit and its required checks passed, but an optional check did not')
 })
 
 it('says a busy finish once beside its work-settled news, and lets Sotto’s detail give way before any event', () => {
@@ -1848,10 +2156,10 @@ it('says a busy finish once beside its work-settled news, and lets Sotto’s det
   const news: WatcherNews = { source: 'watcher', watcher: { hostId: centerTarget.hostId, threadId: 'center' }, omitted: 0,
     events: [event('turn-finished', 'finish'), event('work-settled', 'settled')] }
   const text = watcherNewsText(news, item => item.kind === 'work-settled' ? 'Its reply is, in the worker\'s words: "Done.".' : undefined)
-  expect(text).not.toContain('[finish]')
+  expect(text).not.toContain('The foreground turn finished')
   expect(text).toContain('so the turn is done. This is not review or merge approval. Its reply is, in the worker\'s words: "Done.". Use requestId')
   const crowded = watcherNewsText(news, () => 'x'.repeat(20_000))
-  expect(crowded).toContain('[settled]')
+  expect(crowded).toContain('so the turn is done.')
   expect(crowded).not.toContain('xxx')
 })
 
@@ -1868,7 +2176,8 @@ it('wakes Watcher again when checks fail again on the same commit after it was t
 
 it('ends a required-checks pass when the pull request moves to another commit', () => {
   const store = new WatcherEvidenceStore()
-  store.pullRequest(centerTarget, { url: prUrl, head: 'h1', observedAt: '2026-10-19T10:00:01.000Z', availability: 'available', checks: 'pending', requiredPassed: true })
+  // Every check finished, the required ones passing and an optional one not (#2432): only then is the pass a fact.
+  store.pullRequest(centerTarget, { url: prUrl, head: 'h1', observedAt: '2026-10-19T10:00:01.000Z', availability: 'available', checks: 'failed', requiredPassed: true })
   expect([...store.attentionByPullRequest(centerTarget).values()].flatMap(kinds => [...kinds])).toContain('required-passed')
   store.pullRequest(centerTarget, { url: prUrl, head: 'h2', observedAt: '2026-10-19T10:00:02.000Z', availability: 'available', checks: 'unknown', conflicting: false })
   expect([...store.attentionByPullRequest(centerTarget).values()].flatMap(kinds => [...kinds])).not.toContain('required-passed')
@@ -1890,7 +2199,11 @@ it('lets queued news of a conflict go no more once the conflict has cleared', as
   f.wakes.pullRequest({ url: prUrl, head: 'h1', observedAt: new Date(f.now()).toISOString(), availability: 'available', checks: 'pending', conflicting: false })
   await f.advance(WATCHER_BATCH_MS)
   f.wakes.pullRequest({ url: prUrl, head: 'h1', observedAt: new Date(f.now() + 1).toISOString(), availability: 'available', checks: 'pending', conflicting: true })
-  // The wake-up is made and waits in Watcher's queue while Watcher is busy.
+  // A conflict rides with news that wakes Watcher (#2226), here a finish. The wake-up is made and waits in Watcher's
+  // queue while Watcher is busy.
+  await f.advance(WATCHER_BATCH_MS)
+  expect(f.delivered.flatMap(news => news.events).filter(event => event.kind === 'evidence-changed')).toEqual([])
+  finish(f.thread); f.wakes.observe()
   await f.advance(WATCHER_BATCH_MS)
   const queued = f.delivered.at(-1)!.events.filter(event => event.kind === 'evidence-changed')
   expect(queued).toHaveLength(1)
@@ -1911,6 +2224,11 @@ it('carries words only for what a pull request says that Watcher has not been to
   const read = (said: Partial<Parameters<WatcherWakeUp['pullRequest']>[0]>, at: number) =>
     f.wakes.pullRequest({ url: prUrl, head: 'h1', observedAt: new Date(f.now() + at).toISOString(), availability: 'available', ...said })
   read({ remarks: 'comments:1' }, 0); read({ remarks: 'comments:2' }, 1); await f.advance(WATCHER_BATCH_MS)
+  // Comments moving wake no one (#2226): their words go with the turn's end.
+  expect(f.delivered).toEqual([])
+  finish(f.thread); f.wakes.observe(); await f.advance(WATCHER_BATCH_MS)
+  expect(kinds(f.delivered[0])?.sort()).toEqual(['evidence-changed', 'turn-finished'])
+  expect(f.delivered).toHaveLength(1)
   expect(watcherPullRequestWords(f.wakes.untoldAttention(centerTarget), f.thread)).toContain('its comments or reviews changed')
   f.wakes.settled(f.delivered.at(-1)!.events, 'told'); await f.wakes.drained()
   // Told: a later turn's end does not tell it again.
@@ -1932,7 +2250,7 @@ it('records a delegated thread’s card for Watcher’s pane on the delegated th
   expect(watcherNewsAsks([news]).map(ask => ask.target)).toEqual([centerTarget, { hostId: centerTarget.hostId, threadId: 'delegated' }])
 })
 
-it('tells a held busy finish whose thread moved on even after a wake-up before it missed', async () => {
+it('carries a held busy finish whose thread moved on with the next wake, even after a wake-up before it missed', async () => {
   const f = fixture()
   f.thread.requests.push(question()); f.wakes.observe(); await f.advance(WATCHER_BATCH_MS)
   f.thread.requests = []
@@ -1940,7 +2258,33 @@ it('tells a held busy finish whose thread moved on even after a wake-up before i
   f.thread.monitoring = [monitor(1)]; finish(f.thread); f.wakes.observe(); await f.advance(WATCHER_BATCH_MS)
   expect(f.delivered).toHaveLength(1)
   f.thread.status = 'running'; f.thread.lastTurn = { id: 'turn-2', status: 'running' }; f.wakes.observe(); await f.advance(WATCHER_BATCH_MS)
+  // Moved on, it wakes no one by itself (#2434), and rides with the next news that does.
+  expect(f.delivered).toHaveLength(1)
+  f.thread.requests.push(question('later')); f.wakes.observe(); await f.advance(WATCHER_BATCH_MS)
   expect(f.delivered.at(-1)!.events.find(event => event.kind === 'turn-finished')?.turnId).toBe('turn-1')
+})
+
+it('lets a moved-on busy finish ride with any wake, ordinary ones too (#2434)', async () => {
+  const f = fixture(), second = secondWorker(f)
+  f.thread.monitoring = [monitor(1)]; finish(f.thread); f.wakes.observe(); await f.advance(WATCHER_BATCH_MS)
+  f.thread.status = 'running'; f.thread.lastTurn = { id: 'turn-2', status: 'running' }; f.wakes.observe(); await f.advance(WATCHER_BATCH_MS)
+  expect(f.delivered).toEqual([])
+  // Another thread's ordinary finish wakes Watcher, and the moved-on finish goes with it.
+  finish(second); f.wakes.observe(); await f.advance(WATCHER_BATCH_MS)
+  expect(f.delivered).toHaveLength(1)
+  expect(f.delivered[0]!.events.filter(event => event.kind === 'turn-finished').map(event => `${event.target.threadId} ${event.turnId}`).sort())
+    .toEqual([`${f.thread.id} turn-1`, `${second.id} turn-1`].sort())
+})
+
+it('sets no deadline for a moved-on busy finish, so no pass runs again and again once twenty minutes are past (#2434)', async () => {
+  const f = fixture()
+  f.thread.monitoring = [monitor(1)]; finish(f.thread); f.wakes.observe(); await f.advance(WATCHER_BATCH_MS)
+  f.thread.status = 'running'; f.thread.lastTurn = { id: 'turn-2', status: 'running' }; f.wakes.observe()
+  const before = f.scheduled()
+  // Twenty quiet minutes of the new turn wake Watcher for that, and the finish rides with it; the passes stay few.
+  await f.advance(WATCHER_QUIET_MS + WATCHER_BATCH_MS)
+  expect(f.scheduled() - before).toBeLessThan(50)
+  expect(f.delivered.flatMap(news => news.events).filter(event => event.kind === 'turn-finished').map(event => event.turnId)).toEqual(['turn-1'])
 })
 
 it('says a busy finish waits for work-settled news only unless its thread begins another turn', () => {
@@ -1952,7 +2296,7 @@ it('says a busy finish waits for work-settled news only unless its thread begins
 it('lets a held finish earn its retry again when a wake-up that went without it missed', async () => {
   const f = fixture(), second = secondWorker(f)
   gitFixture(f)
-  // A busy finish waits for its thread's Git read, and its thread begins another turn: it now needs Watcher.
+  // A busy finish waits for its thread's Git read, and its thread begins another turn: it rides with the next wake (#2434).
   f.thread.monitoring = [monitor(1)]; finish(f.thread); f.wakes.observe()
   f.thread.status = 'running'; f.thread.lastTurn = { id: 'turn-2', status: 'running' }; f.wakes.observe()
   // A question elsewhere goes first, without the finish still held for its Git read, and that wake-up misses.
@@ -1962,6 +2306,8 @@ it('lets a held finish earn its retry again when a wake-up that went without it 
   second.requests = []
   f.wakes.settled(first.events, 'failed'); await f.wakes.drained()
   f.wakes.observe(); await f.advance(10_000)
+  expect(f.delivered.at(-1)).toBe(first)
+  second.requests.push(question('again')); f.wakes.observe(); await f.advance(WATCHER_BATCH_MS)
   expect(f.delivered.at(-1)!.events.find(event => event.kind === 'turn-finished')?.turnId).toBe('turn-1')
 })
 
@@ -2057,6 +2403,13 @@ describe('#1263: held finishes say they were released, and the same facts are no
 describe('news that a card or prototype no longer waits on the user', () => {
   const card = (id = 'card', kind: 'question' | 'permission' = 'permission') => ({ id, kind, text: 'synthetic private command', options: [] })
   const events = (f: ReturnType<typeof fixture>) => f.delivered.flatMap(news => news.events)
+  /** A closing wakes no one by itself (#2226): it goes with news that does, here a turn of the thread's that ends. */
+  const turnEnds = async (f: ReturnType<typeof fixture>, id: string) => {
+    const before = f.delivered.length
+    f.wakes.observe(); await f.advance(WATCHER_BATCH_MAX_MS)
+    expect(f.delivered).toHaveLength(before)
+    f.thread.status = 'idle'; f.thread.lastTurn = { id, status: 'completed' }; f.wakes.observe(); await f.advance(WATCHER_BATCH_MAX_MS)
+  }
 
   it('tells Watcher the user answered a card it was told of, and carries none of the answer', async () => {
     const f = fixture()
@@ -2064,7 +2417,7 @@ describe('news that a card or prototype no longer waits on the user', () => {
     expect(kinds(f.delivered[0])).toEqual(['needs-user'])
     // The coordinator says the user's answer is going; the provider then takes the card away.
     f.wakes.answering(centerTarget, 'card', 'user')
-    f.thread.requests = []; f.wakes.observe(); await f.advance(WATCHER_BATCH_MAX_MS)
+    f.thread.requests = []; await turnEnds(f, 'turn-2')
     const closed = events(f).filter(event => event.kind === 'request-closed')
     expect(closed).toEqual([expect.objectContaining({ target: centerTarget, requestCardId: 'card', requestCardKind: 'permission', answeredByUser: true })])
     const text = watcherNewsText(f.delivered.at(-1)!)
@@ -2080,10 +2433,27 @@ describe('news that a card or prototype no longer waits on the user', () => {
     f.thread.requests = [card('first', 'question'), card('second', 'question')]; f.wakes.observe(); await f.advance(WATCHER_BATCH_MAX_MS)
     // An answer that failed is undone, so the card's later closing claims no answer.
     f.wakes.answering(centerTarget, 'first', 'user')()
-    f.thread.requests = []; f.wakes.observe(); await f.advance(WATCHER_BATCH_MAX_MS)
+    f.thread.requests = []; await turnEnds(f, 'turn-2')
     const closed = events(f).filter(event => event.kind === 'request-closed')
-    expect(closed.map(event => [event.requestCardId, event.answeredByUser])).toEqual([['first', undefined], ['second', undefined]])
-    expect(watcherNewsText(f.delivered.at(-1)!)).toContain('This thread’s question is no longer open, so it no longer waits on the user for it: the user answered it, or its turn ended without an answer.')
+    expect(closed.map(event => [event.requestCardId, event.answeredByUser, event.endedWithoutAnswer])).toEqual([['first', undefined, undefined], ['second', undefined, undefined]])
+    // Its turn still runs, so the user may have answered where Sotto does not see: the news says neither (#2230).
+    const text = watcherNewsText(f.delivered.at(-1)!)
+    expect(text).toContain('This thread’s question is no longer open, so it no longer waits on the user for it. Sotto cannot tell whether the user answered it')
+    expect(text).toContain('do not tell the user they answered it.')
+  })
+
+  it('says a card ended without an answer when Sotto saw none and the thread\'s turn ended with it (#2230)', async () => {
+    const f = fixture()
+    f.thread.requests = [card('asked', 'question')]; f.wakes.observe(); await f.advance(WATCHER_BATCH_MAX_MS)
+    // The user stops the turn while the question waits: the card goes with it.
+    f.thread.requests = []; f.thread.status = 'idle'; f.thread.lastTurn = { id: 'turn-1', status: 'interrupted' }
+    f.wakes.observe(); await f.advance(WATCHER_BATCH_MAX_MS)
+    // A closing wakes no one by itself (#2226): it goes with the thread's next turn end.
+    expect(f.delivered).toHaveLength(1)
+    await turnEnds(f, 'turn-2')
+    expect(events(f).filter(event => event.kind === 'request-closed')).toEqual([expect.objectContaining({ requestCardId: 'asked', endedWithoutAnswer: true })])
+    expect(events(f).find(event => event.kind === 'request-closed')).not.toHaveProperty('answeredByUser')
+    expect(watcherNewsText(f.delivered.at(-1)!)).toContain('This thread’s question ended without an answer: its turn ended and Sotto saw no answer from the user. It no longer waits on them.')
   })
 
   it('says nothing of a card whose own news never went, or of one Sotto answered by sending a prototype’s question back', async () => {
@@ -2104,7 +2474,7 @@ describe('news that a card or prototype no longer waits on the user', () => {
     f.snapshot.threads.push(child)
     child.requests.push(question('child-question')); f.wakes.observe(); await f.advance(WATCHER_BATCH_MAX_MS)
     f.wakes.answering({ ...centerTarget, threadId: child.id }, 'child-question', 'user')
-    child.requests = []; f.wakes.observe(); await f.advance(WATCHER_BATCH_MAX_MS)
+    child.requests = []; await turnEnds(f, 'turn-2')
     const closed = events(f).filter(event => event.kind === 'request-closed')
     expect(closed).toEqual([expect.objectContaining({ target: centerTarget, delegatedThreadId: child.id, requestCardId: 'child-question', answeredByUser: true })])
     expect(watcherNewsText(f.delivered.at(-1)!)).toContain('The user answered the question in delegated, a thread this one delegated to, so it no longer waits on them for it.')
@@ -2119,7 +2489,7 @@ describe('news that a card or prototype no longer waits on the user', () => {
     const undo = f.wakes.answering(centerTarget, 'card', 'user')
     f.thread.requests = []; f.wakes.observe()
     expect(f.wakes.news().find(event => event.kind === 'request-closed')).toMatchObject({ answeredByUser: true })
-    undo(); await f.advance(WATCHER_BATCH_MAX_MS)
+    undo(); await turnEnds(f, 'turn-2')
     const closed = events(f).find(event => event.kind === 'request-closed')!
     expect(closed).not.toHaveProperty('answeredByUser')
   })
@@ -2128,7 +2498,7 @@ describe('news that a card or prototype no longer waits on the user', () => {
     const f = fixture()
     f.thread.requests = [card()]; f.wakes.observe(); await f.advance(WATCHER_BATCH_MAX_MS)
     f.thread.requests = [{ ...card(), text: 'synthetic revised command' }]; f.wakes.observe()
-    f.thread.requests = []; f.wakes.observe(); await f.advance(WATCHER_BATCH_MAX_MS)
+    f.thread.requests = []; await turnEnds(f, 'turn-2')
     expect(events(f).filter(event => event.kind === 'request-closed')).toHaveLength(1)
   })
 
@@ -2136,25 +2506,11 @@ describe('news that a card or prototype no longer waits on the user', () => {
     const f = fixture()
     f.thread.requests = [card()]; f.wakes.observe(); await f.advance(WATCHER_BATCH_MAX_MS)
     f.wakes.settled(f.delivered[0]!.events, 'told')
-    f.thread.requests = []; f.wakes.observe(); await f.advance(WATCHER_BATCH_MAX_MS)
-    expect(kinds(f.delivered.at(-1))).toEqual(['request-closed'])
+    f.thread.requests = []; await turnEnds(f, 'turn-2')
+    expect(kinds(f.delivered.at(-1))?.sort()).toEqual(['request-closed', 'turn-finished'])
+    // Observed afresh, the closing goes again with its turn's end, which is still news that wakes Watcher.
     f.wakes.settled(f.delivered.at(-1)!.events, 'unknown'); await f.wakes.drained(); await f.advance(WATCHER_BATCH_MAX_MS)
-    expect(f.delivered.map(kinds)).toEqual([['needs-user'], ['request-closed'], ['request-closed']])
-  })
-
-  it('tells Watcher a prototype it was told of no longer waits on review, but not when its thread was settled', async () => {
-    const f = fixture()
-    finish(f.thread)
-    const page = { token: 't'.repeat(32), kind: 'file' as const, name: 'greeting.html', start: 'greeting.html' }
-    f.thread.prototypeReady = { source: 'reply:reply-1', pages: [page] }
-    f.wakes.observe(); await f.advance(WATCHER_BATCH_MAX_MS)
-    delete f.thread.prototypeReady; f.wakes.observe(); await f.advance(WATCHER_BATCH_MAX_MS)
-    expect(events(f).filter(event => event.kind === 'prototype-closed')).toEqual([expect.objectContaining({ target: centerTarget, messageId: 'reply-1' })])
-    expect(watcherNewsText(f.delivered.at(-1)!)).toContain('This thread’s prototype no longer waits on the user’s review: the user opened it, or a message came after it. This approves nothing.')
-    f.thread.prototypeReady = { source: 'reply:reply-2', pages: [page] }
-    f.wakes.observe(); await f.advance(WATCHER_BATCH_MAX_MS)
-    delete f.thread.prototypeReady; f.thread.workspaceSettledAt = new Date(f.now()).toISOString(); f.wakes.observe(); await f.advance(WATCHER_BATCH_MAX_MS)
-    expect(events(f).filter(event => event.kind === 'prototype-closed')).toHaveLength(1)
+    expect(f.delivered.map(news => kinds(news)?.sort())).toEqual([['needs-user'], ['request-closed', 'turn-finished'], ['request-closed', 'turn-finished']])
   })
 })
 
@@ -2194,6 +2550,116 @@ it('wakes once for a pull request Watcher saw open merging, and never for what G
   expect(f.delivered).toHaveLength(told + 1)
 })
 
+describe('a merge Watcher was told, when its pull request leaves the thread and comes back (#1495)', () => {
+  const url = 'https://github.com/synthetic/project/pull/31', next = 'https://github.com/synthetic/project/pull/32'
+  type BranchPullRequest = { url: string; number: number; state: 'open' | 'merged' | 'closed' }
+  const topic = (state: BranchPullRequest['state']): BranchPullRequest => ({ url, number: 31, state })
+  const following: BranchPullRequest = { url: next, number: 32, state: 'open' }
+  /** A thread at rest whose pull requests it knows only through its branch, as one made with `gh pr create` is. */
+  async function onBranch() {
+    const f = fixture()
+    finish(f.thread); f.wakes.observe(); await f.advance(WATCHER_BATCH_MS)
+    for (const news of f.delivered.splice(0)) f.wakes.settled(news.events, 'told')
+    const on = (pullRequest: BranchPullRequest | null, changedFiles = 0) => {
+      f.thread.worktree = { mode: 'independent', status: 'ready', branch: 'topic', baseBranch: 'main', git: { isRepository: true, branch: 'topic', upstream: 'origin/topic', hasRemote: true,
+        defaultBranch: 'main', isDefaultBranch: false, dirty: false, changedFiles, insertions: 0, deletions: 0, ahead: 0, behind: 0, aheadOfDefault: null,
+        pullRequest: pullRequest && { ...pullRequest, title: 'Synthetic pull request', draft: false }, readAt: new Date(f.now()).toISOString(), fetchedAt: null } }
+      f.wakes.observe()
+    }
+    /** The wake-ups the news that waits makes, and what the pull request words said in them. */
+    const told = async (outcome: 'told' | 'unknown' | 'failed' = 'told') => {
+      await f.advance(WATCHER_BATCH_MS)
+      const news = f.delivered.splice(0), said = news.length ? watcherPullRequestWords(f.wakes.untoldAttention(centerTarget), f.thread) : undefined
+      for (const item of news) f.wakes.settled(item.events, outcome)
+      await f.wakes.drained()
+      return { wakeUps: news.length, said }
+    }
+    return { f, on, told }
+  }
+  const nothing = { wakeUps: 0, said: undefined }
+
+  it.each([
+    ['its branch is left and come back to', following],
+    ['a Git read names no pull request for a moment, as during a rebase', null],
+  ] as const)('tells it once however often %s', async (_name, away) => {
+    const { on, told } = await onBranch()
+    on(topic('open')); await told()
+    on(topic('merged'))
+    expect(await told()).toEqual({ wakeUps: 1, said: 'Pull request #31: merged.' })
+    for (let round = 1; round <= 3; round++) {
+      on(away, round); expect(await told()).toEqual(nothing)
+      on(topic('merged'), round); expect(await told()).toEqual(nothing)
+    }
+  })
+
+  it('keeps as many told merges as a thread can link and its branch’s own, letting the oldest go first', async () => {
+    const { on, told } = await onBranch()
+    const pullRequest = (number: number): BranchPullRequest => ({ url: `https://github.com/synthetic/project/pull/${number}`, number, state: 'merged' })
+    let files = 0
+    for (let number = 100; number < 152; number++) { on(pullRequest(number), ++files); expect((await told()).said).toBe(`Pull request #${number}: merged.`) }
+    // Fifty-two told, so the newest fifty-one are kept.
+    on(pullRequest(101), ++files); expect(await told()).toEqual(nothing)
+    on(pullRequest(100), files + 1); expect((await told()).said).toBe('Pull request #100: merged.')
+  })
+
+  it.each(['told', 'unknown'] as const)('keeps it told through a wake-up that did not carry it, whose send was %s', async outcome => {
+    const { f, on, told } = await onBranch()
+    on(topic('open')); await told()
+    on(topic('merged')); await told()
+    on(following)
+    f.wakes.pullRequest({ url: next, head: 'next', observedAt: new Date(f.now()).toISOString(), availability: 'available', checks: 'failed', checkCount: 1 })
+    expect(await told(outcome)).toEqual({ wakeUps: 1, said: 'Pull request #32: checks failed on its newest commit.' })
+    await told()
+    on(topic('merged'), 1)
+    expect(await told()).toEqual(nothing)
+  })
+
+  it('still tells a merge Watcher was not told, once, when it comes back', async () => {
+    const { on, told } = await onBranch()
+    on(topic('open')); await told()
+    on(topic('merged')); on(following)
+    expect(await told()).toEqual(nothing)
+    on(topic('merged'))
+    expect(await told()).toEqual({ wakeUps: 1, said: 'Pull request #31: merged.' })
+    on(following); expect(await told()).toEqual(nothing)
+    on(topic('merged')); expect(await told()).toEqual(nothing)
+  })
+
+  it('leaves a merge untold while the send that carried it failed', async () => {
+    const { f, on, told } = await onBranch()
+    on(topic('open')); await told()
+    on(topic('merged'))
+    expect(await told('failed')).toEqual({ wakeUps: 1, said: 'Pull request #31: merged.' })
+    expect([...f.wakes.untoldAttention(centerTarget).values()].some(kinds => kinds.has('merged'))).toBe(true)
+  })
+
+  it('still tells failed checks again when they come back, as it did', async () => {
+    const { f, on, told } = await onBranch()
+    const failed = () => f.wakes.pullRequest({ url, head: 'head', observedAt: new Date(f.now()).toISOString(), availability: 'available', checks: 'failed', checkCount: 1 })
+    on(topic('open')); await told()
+    failed()
+    expect((await told()).said).toBe('Pull request #31: checks failed on its newest commit.')
+    on(following); await told()
+    on(topic('open')); failed()
+    expect((await told()).said).toBe('Pull request #31: checks failed on its newest commit.')
+  })
+
+  it('tells a close only with news that wakes Watcher, and again when it comes back (#2226)', async () => {
+    const { f, on, told } = await onBranch()
+    const turnEnds = async (id: string) => { f.thread.status = 'idle'; f.thread.lastTurn = { id, status: 'completed' }; f.wakes.observe(); await f.advance(WATCHER_BATCH_MAX_MS) }
+    on(topic('open')); await told()
+    on(topic('closed'))
+    expect(await told()).toEqual(nothing)
+    await turnEnds('turn-closed')
+    expect((await told()).said).toBe('Pull request #31: closed without merging.')
+    on(following); await told()
+    on(topic('closed'), 1)
+    expect(await told()).toEqual(nothing)
+    await turnEnds('turn-closed-again')
+    expect((await told()).said).toBe('Pull request #31: closed without merging.')
+  })
+})
+
 it('tells Watcher of every thread a usage limit’s reset restarted, watched or not, in Sotto’s words (ADR-0144)', async () => {
   const f = fixture()
   const unwatched: AgentThread = { id: 'unwatched', providerId: 'claude', projectId: 'project', modelId: 'model', title: 'Elsewhere',
@@ -2204,7 +2670,10 @@ it('tells Watcher of every thread a usage limit’s reset restarted, watched or 
   expect(events).toHaveLength(2)
   expect(events.find(event => event.target.threadId === 'unwatched')!.requestId).toBe(WATCHER_UNWATCHED_REQUEST_ID)
   expect(events.find(event => event.target.threadId === centerTarget.threadId)!.requestId).not.toBe(WATCHER_UNWATCHED_REQUEST_ID)
+  // A restart wakes no one by itself (#2226): it goes with news that does, here the watched thread's restarted turn ending.
   await f.advance(WATCHER_BATCH_MAX_MS)
+  expect(f.delivered).toEqual([])
+  finish(f.thread); f.wakes.observe(); await f.advance(WATCHER_BATCH_MAX_MS)
   const told = f.delivered.flatMap(news => news.events).filter(event => event.kind === 'threads-restarted')
   expect(told).toHaveLength(2)
   const text = watcherNewsText({ source: 'watcher', watcher: centerTarget, events: told, omitted: 0 })
@@ -2216,4 +2685,297 @@ it('tells Watcher of every thread a usage limit’s reset restarted, watched or 
   // News of a thread that has since gone is no longer due.
   f.snapshot.threads = f.snapshot.threads.filter(item => item.id !== 'unwatched')
   expect(f.wakes.due(told.find(event => event.target.threadId === 'unwatched')!)).toBe(false)
+})
+
+it('tells Watcher of watched threads restarted for work left, and asks it for one summary of every restart (#2234)', async () => {
+  const f = fixture()
+  f.wakes.threadsRestarted('claude', [centerTarget], 'work-left')
+  const events = f.wakes.news().filter(event => event.kind === 'threads-restarted')
+  expect(events).toEqual([expect.objectContaining({ restartedBy: 'claude', restartCause: 'work-left' })])
+  // It rides with the restarted turn's end (#2226).
+  finish(f.thread); f.wakes.observe(); await f.advance(WATCHER_BATCH_MAX_MS)
+  const told = f.delivered.flatMap(news => news.events).filter(event => event.kind === 'threads-restarted')
+  const text = watcherNewsText({ source: 'watcher', watcher: centerTarget, events: told, omitted: 0 })
+  expect(text).toContain('Sotto restarted one watched thread whose last turn had ended with an error before it finished')
+  expect(text).toContain('This thread’s last turn had ended with an error before it finished, so Sotto restarted it')
+  expect(text).not.toContain('usage limit had stopped')
+  expect(text.split(RESTART_SUMMARY)).toHaveLength(2)
+  // A limit's restarts and work left in one wake: one summary for both.
+  const limit = { ...told[0]!, id: 'limit', restartCause: undefined }
+  const both = watcherNewsText({ source: 'watcher', watcher: centerTarget, events: [...told, limit], omitted: 0 })
+  expect(both.split(RESTART_SUMMARY)).toHaveLength(2)
+  // Threads Sotto closed on and resumed are named in the same summary.
+  const resumed = watcherNewsText({ source: 'watcher', watcher: centerTarget, events: [{ ...told[0]!, id: 'resumed', restartCause: 'resumed' }], omitted: 0 })
+  expect(resumed).toContain('Sotto restarted one thread that was working when Sotto closed.')
+  expect(resumed).toContain('Sotto closed while this thread was working, so Sotto restarted it with its resume note when it opened again.')
+  expect(resumed.split(RESTART_SUMMARY)).toHaveLength(2)
+  // News with no restart asks for no summary.
+  expect(watcherNewsText({ source: 'watcher', watcher: centerTarget, events: [], omitted: 0 })).not.toContain(RESTART_SUMMARY)
+})
+
+it('tells Watcher of each move the user made as it ends, watched or not, settled here or not (#1178)', async () => {
+  const f = fixture()
+  const forge = { hostId: randomUUID(), threadId: 'continued' }
+  // Two moves of one thread before the news goes are two events: an earlier one given back, then the one that moved it.
+  f.wakes.threadMoved({ moveId: randomUUID(), source: centerTarget, machine: 'studio', outcome: 'given-back' })
+  f.wakes.threadMoved({ moveId: randomUUID(), source: centerTarget, movedTo: forge, machine: 'forge', outcome: 'moved' })
+  f.wakes.threadMoved({ moveId: randomUUID(), source: { hostId: centerTarget.hostId, threadId: 'unwatched' }, machine: 'forge', outcome: 'given-back' })
+  // A move wakes no one by itself (#2226): it goes with news that does, here a question.
+  await f.advance(WATCHER_BATCH_MAX_MS)
+  expect(f.delivered).toEqual([])
+  f.thread.requests.push(question()); f.wakes.observe(); await f.advance(WATCHER_BATCH_MAX_MS)
+  const all = f.delivered.flatMap(news => news.events).filter(event => event.kind === 'thread-moved')
+  expect(all).toHaveLength(3)
+  expect(all[0]).toMatchObject({ target: centerTarget, machine: 'studio', moveOutcome: 'given-back' })
+  const told = all.slice(1)
+  expect(told[0]).toMatchObject({ target: centerTarget, movedTo: forge, machine: 'forge', moveOutcome: 'moved' })
+  expect(told[0]!.requestId).not.toBe(WATCHER_UNWATCHED_REQUEST_ID)
+  expect(told[1]!.requestId).toBe(WATCHER_UNWATCHED_REQUEST_ID)
+  const text = watcherNewsText({ source: 'watcher', watcher: centerTarget, events: told, omitted: 0 })
+  expect(text).toContain(`The user moved this thread to forge, and Sotto moved it: it continues there as ${JSON.stringify(forge)}`)
+  expect(text).toContain('Your watch on it went to the new thread')
+  expect(text).toContain('the move was given back before any thread was made there, so this one stays where it is and takes sends again.')
+  expect(text.split('\n').find(line => line.includes('"unwatched"'))).not.toContain('Use requestId')
+  // A settled source's news is still due: Watcher hears of the move whatever became of the thread here.
+  f.snapshot.threads = []
+  expect(f.wakes.due(told[0]!)).toBe(true)
+})
+
+it('keeps telling the new Watcher of a thread the last one worked on for a request it inherited (#1735)', async () => {
+  const f = fixture()
+  // Watcher was replaced: the request that thread belongs to was made by the last conversation, which is history now.
+  const last = f.record.current!
+  f.record.history = [last]
+  f.record.current = { ...last, target: { hostId: last.target.hostId, threadId: 'new-watcher' }, creationOperationId: randomUUID() }
+  expect(f.record.requests[0]!.watcher).toEqual(last.target)
+  f.checks('failed'); f.wakes.observe(); await f.advance(5_000)
+  expect(f.delivered.flatMap(news => news.events).some(event => event.kind === 'evidence-changed' && event.target.threadId === centerTarget.threadId)).toBe(true)
+})
+
+describe('a thread’s message for Watcher (#2059)', () => {
+  const told = (id: string, threadId = 't1', opened = false) => ({ id, kind: 'thread-told' as const, requestId: opened ? '11111111-1111-4111-8111-111111111111' : WATCHER_UNWATCHED_REQUEST_ID, target: { hostId: 'h', threadId },
+    generation: 0, observedAt: '2026-11-02T21:40:00.000Z', told: { words: 'Synthetic words', opened } })
+  it('names no requestId when it opened none and no request watches the thread', () => {
+    const text = watcherNewsText({ source: 'watcher', watcher: { hostId: 'h', threadId: 'w' }, events: [told('e1')], omitted: 0 })
+    expect(text).toContain('Sotto opened no request for this')
+    expect(text).not.toContain('Use requestId')
+  })
+  it('names the request it opened', () => {
+    const text = watcherNewsText({ source: 'watcher', watcher: { hostId: 'h', threadId: 'w' }, events: [told('e1', 't1', true)], omitted: 0 })
+    expect(text).toContain('Use requestId 11111111-1111-4111-8111-111111111111 for what it asks.')
+  })
+  it('is what stays when news runs out of room', () => {
+    const big = Array.from({ length: 200 }, (_, at) => ({ id: `n${at}`, kind: 'turn-finished' as const, requestId: '22222222-2222-4222-8222-222222222222', target: { hostId: 'h', threadId: `other-${at}` }, generation: 0, observedAt: '2026-11-02T21:40:00.000Z', turnId: `${at}` }))
+    const text = watcherNewsText({ source: 'watcher', watcher: { hostId: 'h', threadId: 'w' }, events: [...big, told('e1')], omitted: 0 })
+    expect(text).toContain('Synthetic words')
+  })
+  it('survives a takeover of its thread, before and after, and two stay two', () => {
+    const takeover = { id: 'x', kind: 'taken-over' as const, requestId: '33333333-3333-4333-8333-333333333333', target: { hostId: 'h', threadId: 't1' }, generation: 0, observedAt: '2026-11-02T21:40:00.000Z' }
+    expect(foldWatcherEvents([told('e1')], [takeover]).map(event => event.id)).toEqual(['e1', 'x'])
+    expect(foldWatcherEvents([takeover], [told('e1')]).map(event => event.id)).toEqual(['x', 'e1'])
+    expect(foldWatcherEvents([told('e1')], [told('e2')]).map(event => event.id)).toEqual(['e1', 'e2'])
+  })
+  it('quotes what a finished turn said once another turn has begun, and nothing from before its own user message', () => {
+    const user = (id: string, createdAt: string) => ({ id, role: 'user' as const, text: 'Synthetic ask', createdAt })
+    const reply = (id: string, text: string, createdAt: string) => ({ id, role: 'assistant' as const, text, createdAt })
+    const messages = [user('u1', '2026-11-02T21:40:14.000Z'), reply('a1', 'Watcher: Zach asks you to start a thread', '2026-11-02T21:40:47.000Z'), reply('a2', 'A later turn', '2026-11-02T21:43:30.000Z')]
+    expect(watcherReplyBefore({ messages }, '2026-11-02T21:40:50.000Z')).toContain('"Watcher: Zach asks you to start a thread"')
+    expect(watcherReplyBefore({ messages: [reply('a0', 'Earlier', '2026-11-02T21:39:00.000Z'), user('u1', '2026-11-02T21:40:14.000Z')] }, '2026-11-02T21:40:50.000Z')).toBeUndefined()
+    expect(watcherReplyBefore({ messages: [] }, '2026-11-02T21:40:50.000Z')).toBeUndefined()
+    expect(watcherReplyBefore({ messages }, 'not a time')).toBeUndefined()
+  })
+})
+
+describe('at-rest news: the idle clock (#2307, #1152)', () => {
+  const atRest = (f: ReturnType<typeof fixture>) => f.delivered.flatMap(news => news.events).filter(event => event.kind === 'at-rest')
+  /** The worker's turn ends with its pull request open and its checks still running, as a lane's does after it pushes. */
+  const rests = async (pullRequest = true) => {
+    const f = fixture()
+    f.thread.status = 'idle'; f.thread.lastTurn = { id: 'turn-1', status: 'completed' }
+    if (pullRequest) {
+      f.thread.pullRequests = [{ url: prUrl, number: 9, title: 'Synthetic pull request', state: 'open', draft: false, source: 'created', linkedAt: centerTime }]
+      f.wakes.pullRequest({ url: prUrl, head: 'head', observedAt: new Date(f.now()).toISOString(), availability: 'available', checks: 'pending', checkCount: 1 })
+    }
+    f.wakes.observe(); await f.advance(WATCHER_ORDINARY_BATCH_MS)
+    return f
+  }
+
+  it('wakes Watcher after twenty minutes at rest, then every twenty minutes while the thread stays at rest', async () => {
+    const f = await rests()
+    expect(atRest(f)).toHaveLength(0)
+    await f.advance(WATCHER_AT_REST_MS - WATCHER_ORDINARY_BATCH_MS - 1)
+    expect(atRest(f)).toHaveLength(0)
+    await f.advance(1 + WATCHER_ORDINARY_BATCH_MS)
+    expect(atRest(f)).toHaveLength(1)
+    expect(atRest(f)[0]!.turnId).toBe('turn-1')
+    // The clock starts again at zero after each wake-up (Zach's pick on November 13, 2026).
+    f.wakes.observe(); await f.advance(WATCHER_AT_REST_AGAIN_MS! - WATCHER_ORDINARY_BATCH_MS - 1)
+    expect(atRest(f)).toHaveLength(1)
+    await f.advance(1 + WATCHER_ORDINARY_BATCH_MS)
+    expect(atRest(f)).toHaveLength(2)
+    f.wakes.observe(); await f.advance(WATCHER_AT_REST_AGAIN_MS! * 2)
+    expect(atRest(f)).toHaveLength(4)
+    expect(new Set(atRest(f).map(event => event.id)).size).toBe(4)
+    expect(new Set(atRest(f).map(event => event.revision)).size).toBe(1)
+  })
+
+  it('runs the clock for a thread at rest with no pull request, and for one waiting on the user’s card', async () => {
+    const f = await rests(false)
+    await f.advance(WATCHER_AT_REST_MS)
+    expect(atRest(f)).toHaveLength(1)
+    const card = fixture()
+    // A turn held by its question is at rest while it waits: no exemption for the user's card.
+    card.thread.requests = [{ id: 'question', kind: 'question', text: 'private question', options: [] }]
+    card.wakes.observe(); await card.advance(WATCHER_AT_REST_MS + WATCHER_ORDINARY_BATCH_MS)
+    expect(atRest(card)).toHaveLength(1)
+    await card.advance(WATCHER_AT_REST_AGAIN_MS!)
+    expect(atRest(card)).toHaveLength(2)
+  })
+
+  it('runs no clock for a thread still working, one whose turn ended with background work running, or a settled one', async () => {
+    const working = fixture()
+    working.wakes.observe(); await working.advance(WATCHER_AT_REST_MS * 2)
+    expect(atRest(working)).toHaveLength(0)
+    // Its held finish's line is the one check for a wait on its own background work (#1152, November 11, 2026).
+    const busy = fixture()
+    busy.thread.status = 'idle'; busy.thread.lastTurn = { id: 'turn-1', status: 'completed' }
+    busy.thread.backgroundWork = [{ id: 'ci-watch', label: 'CI watch', type: 'command' }]
+    busy.wakes.observe(); await busy.advance(WATCHER_AT_REST_MS * 2)
+    expect(atRest(busy)).toHaveLength(0)
+    const settled = fixture()
+    settled.thread.status = 'idle'; settled.thread.lastTurn = { id: 'turn-1', status: 'completed' }; settled.thread.settledAt = centerTime
+    settled.wakes.observe(); await settled.advance(WATCHER_AT_REST_MS * 2)
+    expect(atRest(settled)).toHaveLength(0)
+  })
+
+  it('starts a new stretch when a settled thread is restored, and runs the clock for a restored thread with no turn record', async () => {
+    const f = await rests(false)
+    await f.advance(WATCHER_AT_REST_MS * 3)
+    expect(atRest(f)).toHaveLength(3)
+    f.thread.settledAt = new Date(f.now()).toISOString(); f.wakes.observe(); await f.advance(WATCHER_AT_REST_MS * 3)
+    expect(atRest(f)).toHaveLength(3)
+    // Restored with no progress of its own: the clock starts at zero then, under a stretch never told before.
+    f.thread.settledAt = null; f.wakes.observe(); await f.advance(WATCHER_AT_REST_MS - 1)
+    expect(atRest(f)).toHaveLength(3)
+    await f.advance(1 + WATCHER_ORDINARY_BATCH_MS)
+    expect(atRest(f)).toHaveLength(4)
+    expect(atRest(f)[3]!.revision).not.toBe(atRest(f)[0]!.revision)
+    // A Claude Code thread restored after a restart holds its history without its last turn's record.
+    const restored = fixture()
+    restored.thread.status = 'idle'; delete restored.thread.lastTurn
+    restored.thread.messages = [{ id: 'message-1', role: 'assistant', text: 'private worker output', createdAt: centerTime }]
+    restored.wakes.observe(); await restored.advance(WATCHER_AT_REST_MS + WATCHER_ORDINARY_BATCH_MS)
+    expect(atRest(restored)).toHaveLength(1)
+    // A thread that has never worked has no clock.
+    const unsent = fixture()
+    unsent.thread.status = 'idle'; delete unsent.thread.lastTurn
+    unsent.wakes.observe(); await unsent.advance(WATCHER_AT_REST_MS * 2)
+    expect(atRest(unsent)).toHaveLength(0)
+  })
+
+  it('starts the clock at zero when the thread works again', async () => {
+    const f = await rests(false)
+    await f.advance(WATCHER_AT_REST_MS)
+    expect(atRest(f)).toHaveLength(1)
+    await f.advance(WATCHER_AT_REST_AGAIN_MS! / 2)
+    f.thread.status = 'running'; f.thread.lastTurn = { id: 'turn-2', status: 'running' }
+    f.wakes.observe(); await f.advance(WATCHER_AT_REST_MS)
+    expect(atRest(f)).toHaveLength(1)
+    f.thread.status = 'idle'; f.thread.lastTurn = { id: 'turn-2', status: 'completed' }
+    f.wakes.observe(); await f.advance(WATCHER_AT_REST_MS - 1)
+    expect(atRest(f)).toHaveLength(1)
+    await f.advance(1 + WATCHER_ORDINARY_BATCH_MS)
+    expect(atRest(f)).toHaveLength(2)
+    expect(atRest(f)[1]!.turnId).toBe('turn-2')
+    expect(atRest(f)[1]!.revision).not.toBe(atRest(f)[0]!.revision)
+  })
+
+  it('waits again from new progress, and drops news that is no longer true before it goes', async () => {
+    const f = await rests()
+    await f.advance(WATCHER_AT_REST_MS / 2)
+    f.thread.messages.push({ id: 'message-2', role: 'assistant', text: 'private worker output', createdAt: new Date(f.now()).toISOString() })
+    f.wakes.observe(); await f.advance(WATCHER_AT_REST_MS / 2 + WATCHER_ORDINARY_BATCH_MS)
+    expect(atRest(f)).toHaveLength(0)
+    await f.advance(WATCHER_AT_REST_MS / 2)
+    expect(atRest(f)).toHaveLength(1)
+    const event = atRest(f)[0]!
+    expect(f.wakes.due(event)).toBe(true)
+    f.thread.status = 'running'; f.thread.lastTurn = { id: 'turn-2', status: 'running' }
+    expect(f.wakes.due(event)).toBe(false)
+  })
+
+  it('words the line with where each open pull request stands, and grants nothing', () => {
+    const text = watcherNewsText({ source: 'watcher', watcher: centerTarget, omitted: 0, events: [{ id: 'rest', kind: 'at-rest', requestId: randomUUID(),
+      target: centerTarget, generation: 0, observedAt: centerTime, turnId: 'turn-1', revision: 'state' }] }, () => 'Its open pull requests: #9 (checks running).')
+    expect(text).toContain('at rest for twenty minutes')
+    expect(text).toContain('every twenty minutes while it stays at rest')
+    expect(text).toContain('#9 (checks running)')
+    expect(text).toContain('not review or merge approval')
+  })
+
+  it('suppresses 20-minute at-rest pings for a parked standing watch while PR events and cards still wake Watcher', async () => {
+    const f = fixture()
+    const watch = { id: randomUUID(), target: centerTarget, createdAt: centerTime, generation: 0, parked: true as const }
+    f.record.watches = [watch]
+    f.thread.status = 'idle'; f.thread.lastTurn = { id: 'turn-1', status: 'completed' }
+    f.wakes.observe()
+    await f.advance(WATCHER_AT_REST_MS * 2)
+    expect(atRest(f)).toHaveLength(0)
+    // Pull request check failures and question cards still wake Watcher while parked.
+    f.checks('failed')
+    await f.advance(WATCHER_BATCH_MAX_MS)
+    expect(f.delivered.flatMap(news => news.events).some(event => event.kind === 'evidence-changed')).toBe(true)
+    f.thread.requests = [{ id: 'card-1', kind: 'question', text: 'Pick an option', options: [] }]
+    f.wakes.observe()
+    await f.advance(WATCHER_BATCH_MAX_MS)
+    expect(f.delivered.flatMap(news => news.events).some(event => event.kind === 'needs-user')).toBe(true)
+    // Unparking starts the 20-minute idle clock again.
+    f.record.watches = [{ id: watch.id, target: centerTarget, createdAt: centerTime, generation: 0 }]
+    f.wakes.observe()
+    await f.advance(WATCHER_AT_REST_MS + WATCHER_ORDINARY_BATCH_MS)
+    expect(atRest(f)).toHaveLength(1)
+  })
+
+  it('treats a thread whose user card was just answered as resuming until running or grace expiry, and clears on undo', async () => {
+    const f = fixture()
+    f.thread.status = 'idle'; f.thread.lastTurn = { id: 'turn-1', status: 'completed' }
+    const undo = f.wakes.answering(centerTarget, 'card-1', 'user')
+    expect(f.wakes.resumingAfterAnswer(centerTarget)).toBe(true)
+    f.wakes.observe()
+    await f.advance(5_000)
+    // Inside the 10s grace window, resumingAfterAnswer holds; once grace passes, it clears.
+    expect(f.wakes.resumingAfterAnswer(centerTarget)).toBe(true)
+    await f.advance(5_000)
+    expect(f.wakes.resumingAfterAnswer(centerTarget)).toBe(false)
+    // Failed delivery undo clears it immediately; a running turn clears it on observe.
+    const undoFailed = f.wakes.answering(centerTarget, 'card-2', 'user')
+    expect(f.wakes.resumingAfterAnswer(centerTarget)).toBe(true)
+    undoFailed()
+    expect(f.wakes.resumingAfterAnswer(centerTarget)).toBe(false)
+    f.wakes.answering(centerTarget, 'card-3', 'user')
+    f.thread.status = 'running'; f.thread.lastTurn = { id: 'turn-2', status: 'running' }
+    f.wakes.observe()
+    expect(f.wakes.resumingAfterAnswer(centerTarget)).toBe(false)
+    undo()
+  })
+
+  it('re-arms the 20-minute at-rest clock automatically after the 10s card-answer grace expires without another update', async () => {
+    const f = fixture()
+    f.thread.status = 'idle'; f.thread.lastTurn = { id: 'turn-1', status: 'completed' }
+    f.wakes.answering(centerTarget, 'card-grace', 'user')
+    // Observe only once inside the 10s grace window, with no further host updates afterwards.
+    f.wakes.observe()
+    await f.advance(WATCHER_AT_REST_MS + 10_000 + WATCHER_ORDINARY_BATCH_MS)
+    expect(atRest(f)).toHaveLength(1)
+  })
+
+  it('suppresses 20-minute at-rest pings for a request-only active watch marked parked', async () => {
+    const f = fixture()
+    f.record.watches = []
+    f.record.requests[0]!.participants[0]!.parked = true
+    f.thread.status = 'idle'; f.thread.lastTurn = { id: 'turn-1', status: 'completed' }
+    f.wakes.observe()
+    await f.advance(WATCHER_AT_REST_MS * 2)
+    expect(atRest(f)).toHaveLength(0)
+  })
 })

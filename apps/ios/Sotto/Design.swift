@@ -22,6 +22,17 @@ private struct ResolvedPaletteKey: EnvironmentKey {
     static let defaultValue: ResolvedThemePalette? = nil
 }
 
+private struct GlowKey: EnvironmentKey {
+    static var defaultValue: PhoneGlow { PhonePreferences().glow }
+}
+private struct ProseScaleKey: EnvironmentKey {
+    static let defaultValue: CGFloat = 1
+}
+
+private struct ScreenKey: EnvironmentKey {
+    static let defaultValue = CGSize(width: 430, height: 932)
+}
+
 extension EnvironmentValues {
     /// The chosen palette's id. Set once at the root from the stored preference.
     var sottoThemeID: String {
@@ -38,6 +49,28 @@ extension EnvironmentValues {
     var sottoResolvedPalette: ResolvedThemePalette? {
         get { self[ResolvedPaletteKey.self] }
         set { self[ResolvedPaletteKey.self] = newValue }
+    }
+    /// How much larger a conversation's words are drawn than the type scale's: a step larger in a thread held
+    /// sideways on the Duo (Zach's pick, November 9, 2026, round 5), 1 everywhere else.
+    var proseScale: CGFloat {
+        get { self[ProseScaleKey.self] }
+        set { self[ProseScaleKey.self] = newValue }
+    }
+    /// How strongly the lights shine. Set once at the root from the stored preference.
+    var sottoGlow: PhoneGlow {
+        get { self[GlowKey.self] }
+        set { self[GlowKey.self] = newValue }
+    }
+    /// The whole screen's size, safe areas included, set at the root. Glass's backdrop is laid across it.
+    var sottoScreen: CGSize {
+        get { self[ScreenKey.self] }
+        set { self[ScreenKey.self] = newValue }
+    }
+    /// Glass's tints while Glass paints see-through (ADR-0150). Nil for every other theme, and for Glass under Reduce
+    /// Transparency, which paints Glass's solid roles as any theme paints its own.
+    var sottoGlass: GlassTints? {
+        guard sottoThemeID == ThemePalettes.glass.id, !accessibilityReduceTransparency else { return nil }
+        return ThemePalettes.glassTints(dark: colorScheme == .dark)
     }
     /// The chosen palette in the appearance in effect here. Read it with `@Environment(\.sottoTheme)` where a
     /// view needs a `Color` (gradients, shadows); everywhere else, `Palette` roles resolve it themselves.
@@ -152,6 +185,15 @@ extension ThemePalettes {
     static func named(_ id: String) -> ThemePalette {
         resolvedPalette(id).palette
     }
+}
+
+extension ThemePalettes {
+    static func glassTints(dark: Bool) -> GlassTints { dark ? glassTintsDark : glassTintsLight }
+}
+
+extension ThemeTint {
+    /// The tint as SwiftUI lays it over what is under it.
+    var fill: Color { color.color.opacity(alpha) }
 }
 
 extension ThemePalette {
@@ -272,6 +314,8 @@ enum Palette {
     static let canvas = ThemeRole(.canvas)
     static let surface = ThemeRole(.surface)
     static let raised = ThemeRole(.raised)
+    /// A step past `raised`, for what is drawn on a card, which is itself the raised surface.
+    static let overlay = ThemeRole(.overlay)
     static let ink = ThemeRole(.ink)
     static let muted = ThemeRole(.muted)
     static let border = ThemeRole(.border)
@@ -371,10 +415,18 @@ extension Font {
         case (.display, _): return SottoFonts.displayRegular
         }
     }
+    /// Figtree at a step of the type scale, `times` larger: the conversation held sideways on the Duo (`proseScale`).
+    static func sotto(_ scale: TextScale, _ weight: Font.Weight = .regular, times: CGFloat) -> Font {
+        .figtree(scale.size * times, scale.style, weight)
+    }
     /// Figtree draws Latin only. Every other script falls through, glyph by glyph, to the iPhone's own fonts, which
     /// the root's typesetting language points at the interface language (ADR-0123). Urdu is set in the iPhone's
     /// Nastaliq face, the way Urdu is written, rather than the Naskh shapes the fallback would give it.
     static func figtree(_ size: CGFloat, _ style: Font.TextStyle, _ weight: Font.Weight = .regular) -> Font {
+        .custom(figtreeFace(weight), size: size, relativeTo: style)
+    }
+    /// The face `figtree` draws a weight in.
+    static func figtreeFace(_ weight: Font.Weight) -> String {
         let bold: Bool
         let face: String
         switch weight {
@@ -382,12 +434,37 @@ extension Font {
         case .semibold, .medium: face = "Figtree-SemiBold"; bold = true
         default: face = "Figtree-Regular"; bold = false
         }
-        if SottoFonts.isUrdu {
-            return .custom(bold ? "NotoNastaliqUrdu-Bold" : "NotoNastaliqUrdu", size: size, relativeTo: style)
-        }
-        return .custom(face, size: size, relativeTo: style)
+        if SottoFonts.isUrdu { return bold ? "NotoNastaliqUrdu-Bold" : "NotoNastaliqUrdu" }
+        return face
     }
     static let mono = Font.system(.subheadline, design: .monospaced)
+}
+
+extension UIFont {
+    /// Figtree as `Font.figtree` draws it, for a text view, scaled to the text size in `traits`.
+    static func figtree(_ size: CGFloat, _ style: UIFont.TextStyle, _ weight: Font.Weight = .regular, traits: UITraitCollection) -> UIFont {
+        let base = UIFont(name: Font.figtreeFace(weight), size: size) ?? .systemFont(ofSize: size)
+        return UIFontMetrics(forTextStyle: style).scaledFont(for: base, compatibleWith: traits)
+    }
+}
+
+/// An SF Symbol's size that grows with the text size, as a symbol does when it takes a text style, so an icon beside
+/// words keeps step with them (#1858). At the default text size it is the size given. Glyphs drawn inside a control
+/// or a tile of fixed size, such as Send, a close button or a row's round mark, keep a fixed font instead.
+private struct IconFont: ViewModifier {
+    @ScaledMetric private var size: CGFloat
+    private let weight: Font.Weight
+    init(size: CGFloat, weight: Font.Weight, relativeTo style: Font.TextStyle) {
+        _size = ScaledMetric(wrappedValue: size, relativeTo: style)
+        self.weight = weight
+    }
+    func body(content: Content) -> some View { content.font(.system(size: size, weight: weight)) }
+}
+
+extension View {
+    func iconFont(_ size: CGFloat, weight: Font.Weight = .regular, relativeTo style: Font.TextStyle = .body) -> some View {
+        modifier(IconFont(size: size, weight: weight, relativeTo: style))
+    }
 }
 
 /// The spacing scale.
@@ -409,15 +486,17 @@ enum Space {
 /// At regular width, the iPhone Duo unfolded, a conversation keeps a reading width in the middle of the screen
 /// instead of running the width of it. At compact width it changes nothing.
 private struct ReadingWidth: ViewModifier {
+    var on = true
     @Environment(\.horizontalSizeClass) private var sizeClass
     static let width: CGFloat = 680
     func body(content: Content) -> some View {
-        let regular = sizeClass == .regular
+        let regular = on && sizeClass == .regular
         content.frame(maxWidth: regular ? Self.width : nil).frame(maxWidth: regular ? .infinity : nil)
     }
 }
 extension View {
-    func readingWidth() -> some View { modifier(ReadingWidth()) }
+    /// The reading width, or, `on: false`, the whole width, as the unfolded Duo's columns of cards take.
+    func readingWidth(on: Bool = true) -> some View { modifier(ReadingWidth(on: on)) }
 }
 
 enum Radius {
@@ -464,7 +543,7 @@ extension PhoneTextSize {
     }
 }
 
-/// Applies this iPhone's display preferences to everything under it: theme, appearance, text size and density.
+/// Applies this iPhone's display preferences to everything under it: theme, appearance, text size, density and glow.
 /// Nothing here changes a computer's settings.
 struct PhoneDisplayPreferences: ViewModifier {
     @AppStorage(PhonePreferenceKey.theme) private var themeID = ThemePalettes.defaultID
@@ -472,6 +551,7 @@ struct PhoneDisplayPreferences: ViewModifier {
     @AppStorage(PhonePreferenceKey.textSize) private var textSize = ""
     @AppStorage(PhonePreferenceKey.legacyLargerText) private var legacyLarger = false
     @AppStorage(PhonePreferenceKey.density) private var density = PhoneDensity.comfortable.rawValue
+    @AppStorage(PhonePreferenceKey.glow) private var glow = PhoneGlow.standard
     @Environment(\.dynamicTypeSize) private var systemSize
     func body(content: Content) -> some View {
         let resolved = ThemePalettes.resolvedPalette(themeID)
@@ -481,6 +561,7 @@ struct PhoneDisplayPreferences: ViewModifier {
             .environment(\.sottoThemeID, palette.id)
             .environment(\.sottoResolvedPalette, resolved)
             .environment(\.sottoDensity, PhoneDensity(rawValue: density) ?? .comfortable)
+            .environment(\.sottoGlow, PhoneGlow(glow))
             .tint(palette.adaptive(.accent))
             .preferredColorScheme((PhoneAppearance(rawValue: appearance) ?? .dark).scheme)
             .dynamicTypeSize(size.applied(to: systemSize))
@@ -490,42 +571,76 @@ struct PhoneDisplayPreferences: ViewModifier {
 // MARK: - Lights
 
 /// A small status light with a soft halo. Accent for working or online, warning for needs you, danger for
-/// failed or unreachable, an empty ring for quiet. A breathing light slows to still under Reduce Motion.
+/// failed or unreachable, an empty ring for quiet. A breathing light slows to still under Reduce Motion. A finished light
+/// is a larger disc with a check in it, so a thread that just finished can't pass for one at work; it keeps the halo and
+/// still takes only the dot's room.
 struct Light: View, Equatable {
     enum Tone { case accent, warning, danger, off }
     let tone: Tone
     var size: CGFloat = 8
     var breathing = false
+    var finished = false
     @Environment(\.sottoTheme) private var theme
+    @Environment(\.sottoGlow) private var glow
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    static func == (a: Self, b: Self) -> Bool { a.tone == b.tone && a.size == b.size && a.breathing == b.breathing }
+    @Environment(\.duoLayout) private var duo
+    @Environment(\.colorScheme) private var scheme
+    static func == (a: Self, b: Self) -> Bool {
+        a.tone == b.tone && a.size == b.size && a.breathing == b.breathing && a.finished == b.finished
+    }
     var body: some View {
         Group {
             if tone == .off {
                 Circle().strokeBorder(theme.color(.muted), lineWidth: 1.5)
+            } else if finished {
+                let disc = max(size * 1.75, 14)
+                ZStack {
+                    Circle().fill(color)
+                    Image(systemName: "checkmark").font(.system(size: disc * 0.55, weight: .heavy)).foregroundStyle(theme.color(.onAccent))
+                }
+                .frame(width: disc, height: disc)
+                .background {
+                    if glow.shows {
+                        let reach = Light.haloRadius(disc, glow, reach: haloReach)
+                        Circle()
+                            .fill(RadialGradient(colors: [color.opacity(glow.alpha(Light.haloStrength)), color.opacity(0)], center: .center,
+                                                 startRadius: disc * 0.3, endRadius: reach))
+                            .frame(width: reach * 2, height: reach * 2)
+                    }
+                }
             } else if moving {
                 // The same dot and halo drawn by Core Animation, which breathes it without the app's help.
-                BreathingLight(color: theme.rgb(role))
+                BreathingLight(color: theme.rgb(role), glow: glow, reach: haloReach)
                     .allowsHitTesting(false)
             } else {
                 // A gradient halo rather than a shadow: it costs nothing to move or fade.
                 Circle().fill(color)
-                    .background(
-                        Circle()
-                            .fill(RadialGradient(colors: [color.opacity(Light.haloStrength), color.opacity(0)], center: .center,
-                                                 startRadius: size * 0.3, endRadius: Light.haloRadius(size)))
-                            .frame(width: Light.haloRadius(size) * 2, height: Light.haloRadius(size) * 2)
-                    )
+                    .background {
+                        if glow.shows {
+                            let reach = Light.haloRadius(size, glow, reach: haloReach)
+                            Circle()
+                                .fill(RadialGradient(colors: [color.opacity(glow.alpha(Light.haloStrength)), color.opacity(0)], center: .center,
+                                                     startRadius: size * 0.3, endRadius: reach))
+                                .frame(width: reach * 2, height: reach * 2)
+                        }
+                    }
             }
         }
         .frame(width: size, height: size)
         .accessibilityHidden(true)
     }
     private var moving: Bool { breathing && !reduceMotion && tone != .off && !DebugFlags.still }
-    /// The halo reaches as far past the dot as the shadow it replaced did (about 13 points, whatever the dot's size),
-    /// starting a little softer than the dot so the core stays the dot itself.
+    /// At the standard glow the halo reaches as far past the dot as the shadow it replaced did (about 13 points, whatever
+    /// the dot's size), starting a little softer than the dot so the core stays the dot itself.
     static let haloStrength = 0.45
-    static func haloRadius(_ size: CGFloat) -> CGFloat { size / 2 + 13 }
+    /// `reach` scales how far the halo runs past the dot.
+    static func haloRadius(_ size: CGFloat, _ glow: PhoneGlow, reach: CGFloat = 1) -> CGFloat {
+        size / 2 + CGFloat(glow.radius(13)) * reach
+    }
+    /// On the Duo in light the halo keeps its core and ends close to the dot, about 4 points past it at the standard glow
+    /// rather than 13, so a dot reads as a light rather than a cloud on the pale room; dark keeps the full reach (Zach's
+    /// round 6 pick A, November 10, 2026).
+    private var haloReach: CGFloat { duo != .none && scheme == .light ? 0.3 : 1 }
     private var role: ThemeRoleName {
         switch tone {
         case .accent: return .accent
@@ -540,15 +655,18 @@ struct Light: View, Equatable {
 /// A breathing light: the dot and its halo shrink to 0.88 and dim to 0.55 and back, 1.3 seconds each way.
 private struct BreathingLight: UIViewRepresentable {
     let color: ThemeRGB
+    let glow: PhoneGlow
+    let reach: CGFloat
     func makeUIView(context: Context) -> LightLoopView { LightLoopView(frame: .zero) }
     func updateUIView(_ view: LightLoopView, context: Context) {
-        view.paint(color)
+        view.paint(color, glow: glow, reach: reach)
         view.running = true
     }
 }
 
 /// `Light`'s dot and halo as layers. The halo is the same radial fade as a still light's (`Light.haloStrength` of the
-/// colour at 0.3 of the dot's size out to clear at `Light.haloRadius`), so a breathing light looks like a still one.
+/// colour at 0.3 of the dot's size out to clear at `Light.haloRadius`, both scaled by the glow), so a breathing light
+/// looks like a still one. With no glow the halo layer is removed.
 final class LightLoopView: LoopingView {
     private let halo = CAGradientLayer()
     private let dot = CALayer()
@@ -557,26 +675,37 @@ final class LightLoopView: LoopingView {
         halo.type = .radial
         halo.startPoint = CGPoint(x: 0.5, y: 0.5)
         halo.endPoint = CGPoint(x: 1, y: 1)
-        stage.layer.addSublayer(halo)
         stage.layer.addSublayer(dot)
     }
     required init?(coder: NSCoder) { fatalError("LightLoopView is made in code") }
     private var painted: ThemeRGB?
-    func paint(_ color: ThemeRGB) {
+    private var glow = PhoneGlow(PhoneGlow.standard)
+    private var reach: CGFloat = 1
+    func paint(_ color: ThemeRGB, glow: PhoneGlow, reach: CGFloat) {
         // A layer given its colours again, even the same ones, is drawn again; the view around it redraws far more often.
-        guard color != painted else { return }
+        guard color != painted || glow != self.glow || reach != self.reach else { return }
+        let reaches = glow != self.glow || reach != self.reach
         painted = color
+        self.glow = glow
+        self.reach = reach
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         dot.backgroundColor = color.uiColor(1).cgColor
-        halo.colors = [color.uiColor(Light.haloStrength).cgColor, color.uiColor(0).cgColor]
+        // With no glow there is no halo layer at all.
+        if !glow.shows {
+            halo.removeFromSuperlayer()
+        } else if halo.superlayer == nil {
+            stage.layer.insertSublayer(halo, below: dot)
+        }
+        halo.colors = [color.uiColor(glow.alpha(Light.haloStrength)).cgColor, color.uiColor(0).cgColor]
         CATransaction.commit()
+        if reaches { setNeedsLayout() }
     }
     override func layoutStage() {
         let side = min(bounds.width, bounds.height)
         dot.frame = CGRect(x: bounds.midX - side / 2, y: bounds.midY - side / 2, width: side, height: side)
         dot.cornerRadius = side / 2
-        let radius = Light.haloRadius(side)
+        let radius = Light.haloRadius(side, glow, reach: reach)
         halo.frame = CGRect(x: bounds.midX - radius, y: bounds.midY - radius, width: radius * 2, height: radius * 2)
         halo.locations = [NSNumber(value: Double(side * 0.3 / radius)), NSNumber(value: 1.0)]
     }
@@ -788,35 +917,21 @@ final class WashLoopView: LoopingView {
 
 // MARK: - A tab page that scrolls as one sheet
 
-/// Holds the top status-bar fade outside `SheetPage`'s `@State`, so scrolling near the top redraws only the fade
-/// overlay and never `SheetPage.body` or its page content.
-@MainActor private final class ScrollFadeBox: ObservableObject {
-    @Published private(set) var opacity: CGFloat = 0
-    nonisolated init() {}
-    func travelled(_ top: CGFloat) {
-        let next = min(1, max(0, -top / 24))
-        if abs(next - opacity) > 0.004 || (next == 0 && opacity != 0) || (next == 1 && opacity != 1) {
-            opacity = next
-        }
-    }
-}
-
-private struct StatusBarFadeOverlay: View {
-    @ObservedObject var box: ScrollFadeBox
-    var body: some View {
-        StatusBarFade().opacity(box.opacity)
-    }
-}
-
 /// A tab's page: the wash, the heading, its controls and the content all scroll together as one sheet, with no
-/// compact bar. Once the page moves, content fades out under the status bar so text never meets the clock.
+/// compact bar. Once the page moves, content fades out under the status bar so text never meets the clock, except on the
+/// Duo held upright, where it runs on to the screen's edge (`StatusBarFade`). A second
+/// press on the page's tab scrolls it back to its top.
 /// Apply `.refreshable` and `.scrollDismissesKeyboard` to the page; the scroll view inside reads them.
 struct SheetPage<Content: View>: View {
     var warm = false
     var washTone: Wash.Tone = .normal
     var washHeight: CGFloat = 520
     let content: Content
-    @StateObject private var fadeBox = ScrollFadeBox()
+    /// How far the ground fades in under the status bar, held here without watching it: only the fade redraws.
+    @State private var topFade = TopFade()
+    @Environment(\.pageTop) private var topRequest
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.duoLayout) private var duo
     init(warm: Bool = false, washTone: Wash.Tone = .normal, washHeight: CGFloat = 520, @ViewBuilder content: () -> Content) {
         self.warm = warm
         self.washTone = washTone
@@ -824,48 +939,119 @@ struct SheetPage<Content: View>: View {
         self.content = content()
     }
     var body: some View {
+        let _ = BenchProbe.body("SheetPage")
         VStack(spacing: 0) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    content
-                }
-                .padding(.horizontal, Space.gutter)
-                .padding(.bottom, Space.s8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(alignment: .top) {
-                    // Reaches up under the status bar, so at rest the wash meets the top edge.
-                    Wash(warm: warm, tone: washTone, height: washHeight + 160).equatable().offset(y: -160)
-                }
-                .background(alignment: .top) {
-                    // How far the content has moved up from rest, read against the page's own top.
-                    GeometryReader { proxy in
-                        Color.clear.onChange(of: proxy.frame(in: .named("sheet-page")).minY) { _, top in fadeBox.travelled(top) }
+            ScrollViewReader { reader in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Color.clear.frame(height: 0).id(sheetPageTop)
+                        content
                     }
-                    .frame(height: 0)
+                    // The unfolded Duo's wide page keeps a wider margin, as its columns and reading width do.
+                    .padding(.horizontal, duo.sideways || duo == .upright ? Space.s6 : Space.gutter)
+                    .padding(.bottom, Space.s8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(alignment: .top) {
+                        // Reaches up under the status bar, so at rest the wash meets the top edge, and on the iPhone Duo
+                        // on under the strip beside the page, where the tabs stand, so the strip is the page's own.
+                        Wash(warm: warm, tone: washTone, height: washHeight + 160).equatable().offset(y: -160)
+                            .padding(.leading, -duo.strip.leading).padding(.trailing, -duo.strip.trailing)
+                    }
+                    .background(alignment: .top) {
+                        // How far the content has moved up from rest, read against the page's own top.
+                        GeometryReader { proxy in
+                            Color.clear.onChange(of: proxy.frame(in: .named("sheet-page")).minY) { _, top in topFade.moved(-top) }
+                        }
+                        .frame(height: 0)
+                    }
+                }
+                // On the Duo the page reaches every edge of the screen (Zach, November 1, 2026): the wash goes out sideways
+                // into the strip or under the rail, and the page runs on under the status bar to the screen's top edge, and
+                // under the home indicator, rather than stopping at the safe area and leaving a band of plain ground above
+                // and below it.
+                .scrollClipDisabled(duo.strip.leading + duo.strip.trailing > 0)
+                .clipShape(WiderRect(leading: duo.strip.leading, trailing: duo.strip.trailing,
+                                     vertical: duo.strip.leading + duo.strip.trailing > 0 ? 1000 : 0))
+                .onChange(of: topRequest) {
+                    withAnimation(reduceMotion ? nil : .snappy) { reader.scrollTo(sheetPageTop, anchor: .top) }
                 }
             }
         }
         .coordinateSpace(.named("sheet-page"))
-        .background(Palette.canvas)
-        .overlay(alignment: .top) { StatusBarFadeOverlay(box: fadeBox) }
+        .pageGround()
+        .overlay(alignment: .top) { TopFadeView(fade: topFade) }
     }
 }
 
-/// The canvas fading in under the status bar.
-private struct StatusBarFade: View {
-    @Environment(\.sottoTheme) private var theme
+/// How far a page's ground fades in under the status bar: clear at the page's top and whole once the page has moved 24
+/// points. Published to the fade alone, so the page under it never redraws for it: a change here costs one small view,
+/// where a `SheetPage` that read it ran again and could draw its whole list again, at a scroll's start and end (#2100).
+final class TopFade: ObservableObject {
+    @Published private(set) var amount: CGFloat = 0
+    /// `travelled` is how far the page has moved up from its top.
+    func moved(_ travelled: CGFloat) {
+        let next = min(1, max(0, travelled / 24))
+        if next != amount { amount = next }
+    }
+}
+
+/// The page's ground under the status bar, as much of it as the page's travel calls for.
+struct TopFadeView: View {
+    @ObservedObject var fade: TopFade
+    var body: some View { StatusBarFade().opacity(fade.amount) }
+}
+
+/// A rectangle reaching past its frame on either side by these widths, and no further up or down.
+private struct WiderRect: Shape {
+    let leading: CGFloat
+    let trailing: CGFloat
+    /// How far past its top and bottom edges it reaches too.
+    var vertical: CGFloat = 0
+    func path(in rect: CGRect) -> Path {
+        Path(CGRect(x: rect.minX - leading, y: rect.minY - vertical, width: rect.width + leading + trailing,
+                    height: rect.height + vertical * 2))
+    }
+}
+
+/// The scroll target at the very top of a `SheetPage`.
+private let sheetPageTop = "sheet-page-top"
+
+/// The page's ground fading in under the status bar: solid over the clock and clear 10 points below the status bar.
+/// A strip at the top of the safe area carries it as a background that reaches up through the status bar, so its
+/// height follows the status bar's without reading it. It used to take its height from the inset a `GeometryReader`
+/// read while ignoring the safe area itself, and scrolled text ran under the clock on every tab page (#1851). Watcher's
+/// page uses it too, where it meets the status bar.
+///
+/// On the unfolded Duo held upright the page runs on under the status bar to the screen's top edge, as it does folded
+/// and sideways, where the clock stands in the strip and the safe area starts at the top: only the 10 points at the edge
+/// fade, and what scrolls up passes under the clock in the corner (Zach's pick B, November 10, 2026). The fade as tall as
+/// the status bar read there as a band cutting the page off under the rail's top.
+struct StatusBarFade: View {
+    @Environment(\.duoLayout) private var duo
     var body: some View {
-        GeometryReader { proxy in
-            LinearGradient(stops: [
-                Gradient.Stop(color: theme.canvas.color, location: 0.62),
-                Gradient.Stop(color: theme.canvas.color.opacity(0), location: 1)
-            ], startPoint: .top, endPoint: .bottom)
-                .frame(height: proxy.safeAreaInsets.top + 10)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        Group {
+            if duo == .upright {
+                VStack(spacing: 0) {
+                    fade.frame(height: 10)
+                    Spacer(minLength: 0)
+                }
+                .ignoresSafeArea(edges: .top)
+            } else {
+                Color.clear
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 10)
+                    .background { fade.ignoresSafeArea(edges: .top) }
+            }
         }
-        .ignoresSafeArea(edges: .top)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+    }
+    private var fade: some View {
+        PageGround()
+            .mask(LinearGradient(stops: [
+                Gradient.Stop(color: .black, location: 0.62),
+                Gradient.Stop(color: .clear, location: 1)
+            ], startPoint: .top, endPoint: .bottom))
     }
 }
 
@@ -905,15 +1091,74 @@ extension PageHeading where Trailing == EmptyView {
 
 // MARK: - Glass
 
+/// What a page stands on: the canvas, or under Glass the room's tint over Glass's backdrop (ADR-0150). The backdrop is
+/// laid across the whole screen wherever a page is cut from it, so pages, the tabs' bar and the status bar's fade meet
+/// without a seam.
+struct PageGround: View {
+    @Environment(\.sottoGlass) private var glass
+    @Environment(\.sottoScreen) private var screen
+    var body: some View {
+        if let glass {
+            GeometryReader { proxy in
+                let frame = proxy.frame(in: .global)
+                let width = max(frame.width, 1), height = max(frame.height, 1)
+                LinearGradient(colors: glass.backdrop.map(\.color),
+                               startPoint: UnitPoint(x: -frame.minX / width, y: -frame.minY / height),
+                               endPoint: UnitPoint(x: (screen.width - frame.minX) / width, y: (screen.height - frame.minY) / height))
+                    .overlay(glass.room.fill)
+            }
+        } else {
+            Rectangle().fill(Palette.canvas)
+        }
+    }
+}
+
+extension View {
+    /// The page's ground behind this view, reaching under the safe areas.
+    func pageGround() -> some View {
+        background { PageGround().ignoresSafeArea().accessibilityHidden(true) }
+    }
+
+    /// A ground of the caller's behind a bar at the bottom of a sheet: clear `reach` points above the bar, solid from its
+    /// top down to the screen's edge, so what scrolls under the bar fades out before it reaches it (#1847). A page's reply
+    /// box has none: it floats over the conversation, as the desktop's composer does (Zach, October 31, 2026).
+    func dockFade<Ground: View>(reach: CGFloat = Space.s4, @ViewBuilder ground: () -> Ground) -> some View {
+        let fill = ground()
+        return background(alignment: .top) {
+            fill
+                .mask {
+                    VStack(spacing: 0) {
+                        LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom).frame(height: reach)
+                        Rectangle()
+                    }
+                }
+                .padding(.top, -reach)
+                // Into the side safe areas too, so a dock that runs into the folded Duo's strip has its ground there.
+                .ignoresSafeArea(edges: [.bottom, .horizontal])
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+    }
+}
+
 /// Frosted glass: a material with a translucent tint of the surface and a hairline highlight. Under Reduce
-/// Transparency it is a solid surface.
+/// Transparency it is a solid surface. Under the Glass theme on iOS 26 and later it is the system's own Liquid Glass,
+/// tinted as much as the frosted glass is, so its words read the same.
 struct GlassSurface<S: InsettableShape>: ViewModifier {
     let shape: S
     var strong = false
     @Environment(\.sottoTheme) private var theme
+    @Environment(\.sottoGlass) private var glass
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    func body(content: Content) -> some View {
+    @ViewBuilder func body(content: Content) -> some View {
+        if glass != nil, #available(iOS 26, *) {
+            content.glassEffect(.regular.tint(theme.color(strong ? .overlay : .surface).opacity(tintAmount)), in: shape)
+        } else {
+            frosted(content)
+        }
+    }
+    private func frosted(_ content: Content) -> some View {
         content
             .background {
                 if reduceTransparency {
@@ -942,59 +1187,302 @@ extension View {
     }
 }
 
+/// The reply box's ground: solid, a shade off the room, with a soft shadow under it so it floats over the conversation,
+/// and no edge in any state. Under Glass on iOS 26 and later the system's Liquid Glass instead; before iOS 26 Glass gets
+/// the solid box too, since its frosted glass has an edge.
+struct ComposerSurface<S: InsettableShape>: ViewModifier {
+    let shape: S
+    @Environment(\.sottoTheme) private var theme
+    @Environment(\.sottoGlass) private var glass
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.duoLayout) private var duo
+    @ViewBuilder func body(content: Content) -> some View {
+        if glass != nil, #available(iOS 26, *) {
+            content.glassEffect(.regular.tint(theme.color(.surface).opacity(scheme == .dark ? 0.58 : 0.68)), in: shape)
+        } else {
+            content
+                // The room with a little of the ink over it, so the box is a shade off whatever the theme's room is.
+                .background { shape.fill(theme.tinted(.canvas, with: .ink, inkOver)) }
+                .softShadow(shape, color: Color.black.opacity(scheme == .dark ? 0.4 : 0.14), radius: 9, y: 4)
+        }
+    }
+    /// How much of the ink is over the room. On the Duo in dark it is a step more, so the box stands off a table or card
+    /// running under it, where it had almost the table's fill; the conversation still runs under it, with no fade or
+    /// hairline (Zach's round 7 pick B, November 10, 2026).
+    private var inkOver: Double {
+        guard scheme == .dark else { return 0.055 }
+        return duo != .none ? 0.13 : 0.08
+    }
+}
+
+/// The reply box's measures, shared by a thread's and Watcher's: a card with the words on top and a row of round buttons
+/// inside it under them, as in Claude's iPhone app (Zach, November 1, 2026).
+enum ComposerMetrics {
+    static let space = "composer-card"
+    static let radius: CGFloat = 24
+    /// From the card's leading edge to the words, and above them.
+    static let wordsInset: CGFloat = 16
+    static let wordsTop: CGFloat = 12
+    /// Between the words and the row under them. The words take every press down to the row, and nothing in the row
+    /// takes one above it, so a press at the foot of the words types rather than opening the model pill (Zach, November
+    /// 1, 2026: it was 2 points, with the pill's press area reaching 5 more up into the words).
+    static let wordsGap: CGFloat = 12
+    /// Around the photos and files above the words.
+    static let attachmentsInset: CGFloat = 6
+    /// The row's round buttons (+, the mic, Send and Stop) and the settings pill: how tall they are drawn.
+    static let button: CGFloat = 34
+    /// From the card's edge to the row.
+    static let rowInset: CGFloat = 8
+    /// Between the row's buttons: wide enough that each keeps all 44 points of its press area, so a press between Stop
+    /// and Send neither stops a turn meant to be queued nor queues a reply meant to stop it.
+    static let gap: CGFloat = 44 - button
+    /// The small reply box (ADR-0184): where the words start in its row, past the +, and the room they leave for the mic
+    /// and for Send or Stop. It never shows Stop and Send side by side: both together mean something is written.
+    static let smallWordsLeading: CGFloat = rowInset + button + gap + 2
+    static let smallWordsTrailing: CGFloat = rowInset + button * 2 + gap * 2
+    /// The seconds it takes to go small or come back, as the desktop's slim composer (ADR-0125).
+    static let smallMotion = 0.2
+}
+
+/// The reply box's shape: its corners, with its top edge brought down by `top` while the box is small. Its top is the
+/// only part that moves, and it animates.
+struct ComposerShape: InsettableShape {
+    var top: CGFloat = 0
+    var inset: CGFloat = 0
+    var animatableData: CGFloat {
+        get { top }
+        set { top = newValue }
+    }
+    func path(in rect: CGRect) -> Path {
+        let box = CGRect(x: rect.minX, y: rect.minY + min(top, rect.height), width: rect.width, height: max(0, rect.height - top))
+            .insetBy(dx: inset, dy: inset)
+        return RoundedRectangle(cornerRadius: max(0, ComposerMetrics.radius - inset), style: .continuous).path(in: box)
+    }
+    func inset(by amount: CGFloat) -> ComposerShape {
+        var shape = self
+        shape.inset += amount
+        return shape
+    }
+}
+
+extension View {
+    /// The reply box's floating ground; see `ComposerSurface`.
+    func composerSurface<S: InsettableShape>(in shape: S) -> some View {
+        modifier(ComposerSurface(shape: shape))
+    }
+    /// A round button's face in the reply box's row: `fill` in a circle the row's height, pressed across 44 points.
+    func composerDisc<F: ShapeStyle>(_ fill: F) -> some View {
+        frame(width: ComposerMetrics.button, height: ComposerMetrics.button)
+            .background(fill, in: Circle())
+            .rowPressArea()
+    }
+    /// A press area 44 points wide and tall for something drawn the reply box's row's height, reaching down from its top
+    /// edge rather than up, so it never takes a press meant for the words above the row. It takes no more room than it
+    /// is drawn.
+    func rowPressArea() -> some View {
+        let spare = 44 - ComposerMetrics.button
+        return frame(minWidth: 44, minHeight: 44, alignment: .top)
+            .contentShape(Rectangle())
+            .padding(.horizontal, -spare / 2)
+            .padding(.bottom, -spare)
+    }
+    /// The light round the reply box, whose corners are `radius`, at the top effort; see `EffortTraceLight`. Nothing is
+    /// drawn while `lit` is false. `top` follows the small box's top edge down, with the lap unchanged: the light turns on
+    /// a square stretched to whatever shape it is given, so it keeps its nine seconds round the small box too.
+    func effortTrace(_ lit: Bool, radius: CGFloat, top: CGFloat = 0) -> some View {
+        background { if lit { EffortTraceLight(radius: radius, halo: true).padding(.top, top) } }
+            .overlay { if lit { EffortTraceLight(radius: radius, halo: false).padding(.top, top) } }
+    }
+    /// A press on the conversation puts the keyboard away when `empty` says the reply box holds nothing (ADR-0184). A press
+    /// that means something else, on a link or a button, goes there instead, since a parent's tap yields to its children.
+    /// Reads nothing until pressed, so it adds no work to the page.
+    func tapPutsAwayKeyboard(when empty: @escaping () -> Bool) -> some View {
+        contentShape(Rectangle()).onTapGesture {
+            guard empty() else { return }
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        }
+    }
+    /// A round button drawn smaller than 44 points that still takes a press across 44, without taking more room.
+    func pressArea(drawn size: CGFloat) -> some View {
+        frame(width: 44, height: 44).contentShape(Circle()).padding(-(44 - size) / 2)
+    }
+}
+
+/// The light that travels round the reply box while its thread, or Watcher, is at the top effort, as round the desktop's
+/// composer (ADR-0019, amended October 26 and November 1; `effortTrace.css`): a thin bright head on the box's edge, and a
+/// soft halo behind the box that spills onto the room, one lap every nine seconds. The iPhone has no colourway setting, so
+/// it wears the desktop's default, Ember, from the theme's warning role. The halo is a glow, so it follows the Glow slider
+/// and is not drawn at 0 (ADR-0051); the head is a line and stays. The lap runs in Core Animation (`TraceLoopView`), and
+/// stops under Reduce Motion, in the `--ui-still` journeys and while the app is not in front, resting past the top-left
+/// corner.
+struct EffortTraceLight: View {
+    let radius: CGFloat
+    /// The halo, drawn behind the box so the box covers its inner half; otherwise the head on the edge.
+    let halo: Bool
+    @Environment(\.sottoTheme) private var theme
+    @Environment(\.sottoGlow) private var glow
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var phase
+    var body: some View {
+        if halo && !glow.shows {
+            EmptyView()
+        } else {
+            let warning = theme.rgb(.warning)
+            TraceLayers(radius: radius, halo: halo, color: warning, tip: halo ? warning : warning.mixed(with: theme.rgb(.ink), 0.4),
+                        strength: halo ? CGFloat(glow.alpha(0.55)) : 1, reach: halo ? CGFloat(glow.radius(9)) : 0,
+                        running: !reduceMotion && !DebugFlags.still && phase == .active)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+    }
+}
+
+/// The trace's layers for SwiftUI.
+private struct TraceLayers: UIViewRepresentable {
+    let radius: CGFloat
+    let halo: Bool
+    let color: ThemeRGB
+    let tip: ThemeRGB
+    let strength: CGFloat
+    let reach: CGFloat
+    let running: Bool
+    func makeUIView(context: Context) -> TraceLoopView { TraceLoopView(frame: .zero) }
+    func updateUIView(_ view: TraceLoopView, context: Context) {
+        view.paint(radius: radius, halo: halo, color: color, tip: tip, strength: strength, reach: reach)
+        view.running = running
+    }
+}
+
+/// One of the trace's two lights as layers: a conic gradient, a long faint tail and a bright head, on a square that turns
+/// inside a layer that stretches it to the box's shape, so the light keeps an even pace along the long edges. The head is
+/// masked to a 1.5 point band on the box's edge; the halo to the soft shadow of a thin ring round it, whose explicit path
+/// Core Animation draws without an offscreen pass. Only the square's turn loops.
+final class TraceLoopView: LoopingView {
+    private let stretch = CALayer()
+    private let light = CAGradientLayer()
+    private let band = CAShapeLayer()
+    /// Where the head rests, in radians: past the top-left corner, as on the desktop.
+    private static let rest = -CGFloat.pi * 2 / 3
+    private var painted: (CGFloat, Bool, ThemeRGB, ThemeRGB, CGFloat, CGFloat)?
+    private var radius: CGFloat = 0
+    private var halo = false
+    private var reach: CGFloat = 0
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        // The halo spills past the box on purpose.
+        clipsToBounds = false
+        stage.clipsToBounds = false
+        light.type = .conic
+        light.startPoint = CGPoint(x: 0.5, y: 0.5)
+        light.endPoint = CGPoint(x: 1, y: 0.5)
+        light.transform = CATransform3DMakeRotation(Self.rest, 0, 0, 1)
+        stretch.addSublayer(light)
+        stage.layer.addSublayer(stretch)
+        stage.layer.mask = band
+    }
+    required init?(coder: NSCoder) { fatalError("TraceLoopView is made in code") }
+    func paint(radius: CGFloat, halo: Bool, color: ThemeRGB, tip: ThemeRGB, strength: CGFloat, reach: CGFloat) {
+        // A layer given its colours again, even the same ones, is drawn again; the view around it redraws far more often.
+        if let painted, painted == (radius, halo, color, tip, strength, reach) { return }
+        painted = (radius, halo, color, tip, strength, reach)
+        self.radius = radius
+        self.halo = halo
+        self.reach = reach
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        light.colors = [color.uiColor(0), color.uiColor(0), color.uiColor(0.35), color.uiColor(1), tip.uiColor(1), color.uiColor(0)].map(\.cgColor)
+        light.locations = [0, 0.7, 0.84, halo ? 0.93 : 0.95, 0.97, 1].map { NSNumber(value: $0) }
+        stage.alpha = strength
+        CATransaction.commit()
+        setNeedsLayout()
+    }
+    override func layoutStage() {
+        let side = max(bounds.height, 1)
+        // The halo's square reaches far enough past the box for its soft edge; the head's only needs the box's corners.
+        let cover = side * (halo ? 2.5 : 1.5)
+        stretch.frame = bounds
+        stretch.sublayerTransform = CATransform3DMakeScale(bounds.width / side, 1, 1)
+        light.bounds = CGRect(x: 0, y: 0, width: cover, height: cover)
+        light.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        band.frame = bounds
+        let edge = UIBezierPath(roundedRect: bounds, cornerRadius: radius)
+        if halo {
+            band.path = nil
+            band.fillColor = nil
+            band.shadowColor = UIColor.black.cgColor
+            band.shadowOpacity = 1
+            band.shadowOffset = .zero
+            band.shadowRadius = reach
+            band.shadowPath = edge.cgPath.copy(strokingWithWidth: 2, lineCap: .butt, lineJoin: .round, miterLimit: 10)
+        } else {
+            edge.append(UIBezierPath(roundedRect: bounds.insetBy(dx: 1.5, dy: 1.5), cornerRadius: max(0, radius - 1.5)))
+            band.path = edge.cgPath
+            band.fillRule = .evenOdd
+            band.fillColor = UIColor.black.cgColor
+            band.shadowOpacity = 0
+            band.shadowPath = nil
+        }
+    }
+    override var loopLayer: CALayer { light }
+    override func makeLoops() -> [String: CAAnimation] {
+        let turn = CABasicAnimation(keyPath: "transform.rotation.z")
+        turn.fromValue = NSNumber(value: Double(Self.rest))
+        turn.toValue = NSNumber(value: Double(Self.rest + 2 * .pi))
+        turn.duration = 9
+        turn.repeatCount = .infinity
+        turn.timingFunction = CAMediaTimingFunction(name: .linear)
+        turn.isRemovedOnCompletion = false
+        return ["turn": turn]
+    }
+}
+
 // MARK: - Cards and glows
 
-/// How a card is lit. Needs you carries a warm glow, working a breathing accent halo, answered an accent glow.
+/// How a card is lit. Needs you carries a warm glow, and the Threads tab's working and answered cards an accent one; the
+/// other tones paint the card the same (ADR-0051, amended October 30, 2026).
 enum CardTone { case plain, needsYou, answered, working, online }
 
-/// A card's surface: radius 20, a hairline, a highlight along the top edge, and the glow its tone carries.
+/// Whether a view sits on a sheet. A sheet's ground is the raised surface in dark, so a card on it steps up to the overlay
+/// surface to stay a step off what is behind it.
+private struct OnSheetKey: EnvironmentKey { static let defaultValue = false }
+extension EnvironmentValues {
+    var sottoOnSheet: Bool {
+        get { self[OnSheetKey.self] }
+        set { self[OnSheetKey.self] = newValue }
+    }
+}
+
+/// A card's surface, the desktop's card (ADR-0110): one fill a step off the room, with no outline, no highlight along its
+/// top and no gradient. That fill is the theme's raised surface, a step darker than the room by day and lighter by night,
+/// and the overlay surface on a sheet. A card that needs the user glows, and so do the Threads tab's working and answered
+/// cards, which that tab keeps as they were while it becomes the Duo's sidebar list (ADR-0051, amended October 30, 2026).
+/// Under Glass the card is the raised tint over the room.
 struct CardSurface: ViewModifier {
     let tone: CardTone
     var radius: CGFloat = Radius.lg
     @Environment(\.sottoTheme) private var theme
-    @Environment(\.colorScheme) private var scheme
+    @Environment(\.sottoGlass) private var glass
+    @Environment(\.sottoOnSheet) private var onSheet
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         return content
             .background {
-                shape.fill(LinearGradient(stops: [
-                    Gradient.Stop(color: top, location: 0),
-                    Gradient.Stop(color: theme.color(.surface), location: 0.72)
-                ], startPoint: .top, endPoint: .bottom))
+                if let glass { shape.fill(glass.raised.fill) } else { shape.fill(theme.color(fill)) }
             }
             .clipShape(shape)
-            .overlay(shape.strokeBorder(ring, lineWidth: 1))
-            .overlay(shape.strokeBorder(LinearGradient(colors: [highlight, highlight.opacity(0)], startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 0.2)), lineWidth: 1))
             .background { glow }
     }
     @ViewBuilder private var glow: some View {
         switch tone {
-        case .needsYou: GlowLayer(radius: radius, color: theme.rgb(.warning), alpha: 0.5, base: theme.rgb(.surface), period: 6)
-        case .working: GlowLayer(radius: radius, color: theme.rgb(.accent), alpha: 0.5, base: theme.rgb(.surface), period: 4.4)
-        case .answered: GlowLayer(radius: radius, color: theme.rgb(.accent), alpha: 0.6, base: theme.rgb(.surface), period: nil)
+        case .needsYou: GlowLayer(radius: radius, color: theme.rgb(.warning), alpha: 0.5, base: base, period: 6)
+        case .working: GlowLayer(radius: radius, color: theme.rgb(.accent), alpha: 0.5, base: base, period: 4.4, working: true)
+        case .answered: GlowLayer(radius: radius, color: theme.rgb(.accent), alpha: 0.6, base: base, period: nil)
         case .plain, .online: EmptyView()
         }
     }
-    private var top: Color {
-        switch tone {
-        case .plain: return theme.color(.surface)
-        case .needsYou: return theme.tinted(.surface, with: .warning, Tint.needsYou)
-        case .answered: return theme.tinted(.surface, with: .accent, Tint.answered)
-        case .working: return theme.tinted(.surface, with: .accent, Tint.working)
-        case .online: return theme.tinted(.surface, with: .accent, Tint.online)
-        }
-    }
-    private var ring: Color {
-        switch tone {
-        case .plain, .online: return theme.color(.hairline)
-        case .needsYou: return theme.color(.warning).opacity(0.3)
-        case .answered: return theme.color(.accent).opacity(0.45)
-        case .working: return theme.color(.accent).opacity(0.26)
-        }
-    }
-    private var highlight: Color {
-        scheme == .dark ? theme.color(.ink).opacity(0.1) : theme.color(.surface).opacity(0.95)
-    }
+    /// What the glow fills the card's shape with: the card's fill, or nothing under Glass, where the card is see-through.
+    private var base: ThemeRGB? { glass == nil ? theme.rgb(fill) : nil }
+    private var fill: ThemeRoleName { onSheet ? .overlay : .raised }
 }
 
 /// The switch the UI journeys use to measure what the looping animations cost: `--ui-still` stops every one of them.
@@ -1002,8 +1490,12 @@ struct CardSurface: ViewModifier {
 enum DebugFlags {
     #if DEBUG
     static let still = ProcessInfo.processInfo.arguments.contains("--ui-still")
+    /// The journeys that read the settings pill over and over keep the reply box full (`--ui-reply-box-stays-full`), so
+    /// they stay about the pill. `testTheReplyBoxGoesSmall...` and its Watcher twin read the small box itself.
+    static let replyBoxStaysFull = ProcessInfo.processInfo.arguments.contains("--ui-reply-box-stays-full")
     #else
     static let still = false
+    static let replyBoxStaysFull = false
     #endif
 }
 
@@ -1045,24 +1537,59 @@ extension View {
     }
 }
 
+/// A coloured glow under a control: a `SoftShadow` whose reach and strength follow the glow, and nothing at all when
+/// there is no glow. `alpha` is the glow's strength at the standard glow.
+struct GlowShadow<S: Shape>: View {
+    let shape: S
+    let color: Color
+    let alpha: Double
+    let radius: CGFloat
+    var y: CGFloat = 0
+    @Environment(\.sottoGlow) private var glow
+    var body: some View {
+        if glow.shows {
+            SoftShadow(shape: shape, color: color.opacity(glow.alpha(alpha)), radius: CGFloat(glow.radius(Double(radius))),
+                       y: CGFloat(glow.radius(Double(y))))
+        }
+    }
+}
+
+extension View {
+    /// A coloured glow under this view; see `GlowShadow`. `showing` false draws nothing.
+    func glow<S: Shape>(_ shape: S, color: Color, alpha: Double, radius: CGFloat, y: CGFloat = 0, showing: Bool = true) -> some View {
+        background {
+            if showing { GlowShadow(shape: shape, color: color, alpha: alpha, radius: radius, y: y) }
+        }
+    }
+}
+
 /// The light behind a card, breathing slowly when it has a period. Still under Reduce Motion. Takes the card's corner
 /// radius and resolved colours: the glow's colour opaque, with how strongly it shows as `alpha`.
 private struct GlowLayer: View {
     let radius: CGFloat
     let color: ThemeRGB
     let alpha: CGFloat
-    let base: ThemeRGB
+    /// What the card's shape is filled with under the glow; nil leaves it clear.
+    let base: ThemeRGB?
     let period: Double?
+    /// A Working card's glow, which reaches less far than a Needs you card's on the Duo (`CardGlowReach`).
+    var working = false
+    @Environment(\.sottoGlow) private var glow
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.duoLayout) private var duo
+    @Environment(\.colorScheme) private var scheme
     var body: some View {
         Group {
-            if breathing {
+            if !glow.shows {
+                EmptyView()
+            } else if breathing {
                 // Drawn by Core Animation, which fades it between 0.55 and full, half the period each way. It spills
                 // past the card on purpose, so nothing here clips it.
-                BreathingGlow(radius: radius, color: color, alpha: alpha, base: base, breath: (period ?? 4) / 2)
+                BreathingGlow(radius: radius, color: color, alpha: CGFloat(glow.alpha(Double(alpha))), base: base,
+                              blur: blur, drop: drop, breath: (period ?? 4) / 2)
             } else {
-                GlowImage(shape: RoundedRectangle(cornerRadius: radius, style: .continuous), color: color.color.opacity(Double(alpha)),
-                          base: base.color)
+                GlowImage(shape: RoundedRectangle(cornerRadius: radius, style: .continuous),
+                          color: color.color.opacity(glow.alpha(Double(alpha))), base: base?.color ?? .clear, blur: blur, drop: drop)
                     .opacity(level)
             }
         }
@@ -1070,6 +1597,8 @@ private struct GlowLayer: View {
         .accessibilityHidden(true)
     }
     private var breathing: Bool { period != nil && !reduceMotion && !DebugFlags.still }
+    private var blur: CGFloat { CardGlowReach.blur(glow, duo: duo, scheme: scheme, working: working) }
+    private var drop: CGFloat { CardGlowReach.drop(glow, duo: duo, scheme: scheme, working: working) }
     /// How bright the glow holds when it is not breathing.
     private var level: Double {
         if period == nil { return 1 }
@@ -1078,13 +1607,40 @@ private struct GlowLayer: View {
     }
 }
 
+/// How far a card's glow reaches, so what stands near a card can keep clear of it.
+enum CardGlowReach {
+    /// The glow's blur and how far it falls below the card: 18 and 10 at the standard glow. `working` is a Working card's.
+    static func blur(_ glow: PhoneGlow, duo: DuoLayout, scheme: ColorScheme, working: Bool = false) -> CGFloat {
+        CGFloat(glow.radius(18)) * reach(duo: duo, scheme: scheme, working: working)
+    }
+    static func drop(_ glow: PhoneGlow, duo: DuoLayout, scheme: ColorScheme, working: Bool = false) -> CGFloat {
+        CGFloat(glow.radius(10)) * reach(duo: duo, scheme: scheme, working: working)
+    }
+    /// How far below the card's bottom edge the glow shows: its drop, then its blur. Nothing at no glow.
+    static func below(_ glow: PhoneGlow, duo: DuoLayout, scheme: ColorScheme, working: Bool = false) -> CGFloat {
+        glow.shows ? drop(glow, duo: duo, scheme: scheme, working: working) + blur(glow, duo: duo, scheme: scheme, working: working) : 0
+    }
+    /// On the Duo in light, a glow reaches a sixth as far at the same strength, so it keeps its core and ends close to the
+    /// card's edge rather than washing across the gutters onto the next card; dark keeps the full reach. Round 4 took it
+    /// to a third (Zach's pick B, November 9, 2026) and round 6 tightened it again (his pick A, November 10, 2026).
+    /// Folded and sideways, a Working card's teal reaches half as far again, in dark and light, at the same strength, so
+    /// the Needs you cards' amber stands out and the teal halos no longer meet in the gutters (Zach's round 8 pick A,
+    /// November 10, 2026). Status lights keep their own glow.
+    private static func reach(duo: DuoLayout, scheme: ColorScheme, working: Bool) -> CGFloat {
+        let base: CGFloat = duo != .none && scheme == .light ? 1.0 / 6 : 1
+        return working && duo != .none && duo != .upright ? base / 2 : base
+    }
+}
+
 /// The still glow: the card's shape with a soft shadow drawn once.
 private struct GlowImage: View {
     let shape: RoundedRectangle
     let color: Color
     let base: Color
+    let blur: CGFloat
+    let drop: CGFloat
     var body: some View {
-        shape.fill(base).softShadow(shape, color: color, radius: 18, y: 10)
+        shape.fill(base).softShadow(shape, color: color, radius: blur, y: drop)
     }
 }
 
@@ -1093,20 +1649,22 @@ private struct BreathingGlow: UIViewRepresentable {
     let radius: CGFloat
     let color: ThemeRGB
     let alpha: CGFloat
-    let base: ThemeRGB
+    let base: ThemeRGB?
+    let blur: CGFloat
+    let drop: CGFloat
     /// Seconds each way.
     let breath: Double
     func makeUIView(context: Context) -> GlowLoopView { GlowLoopView(frame: .zero) }
     func updateUIView(_ view: GlowLoopView, context: Context) {
-        view.paint(radius: radius, glow: color, alpha: alpha, base: base)
+        view.paint(radius: radius, glow: color, alpha: alpha, base: base, blur: blur, drop: drop)
         view.breath = breath
         view.running = true
     }
 }
 
 /// `GlowImage` as one layer: the card's shape filled with the surface, and the glow as its shadow. The shadow has an
-/// explicit path, so Core Animation draws it without an offscreen pass. Its shadow radius is the still glow's blur of
-/// 18: compared against CI captures, Core Animation's shadow radius and SwiftUI's blur radius spread the same distance.
+/// explicit path, so Core Animation draws it without an offscreen pass. Its shadow radius is the still glow's blur, 18
+/// at the standard glow: compared against CI captures, Core Animation's shadow radius and SwiftUI's blur radius spread the same distance.
 /// The loop fades the whole of it between 0.55 and full, `breath` seconds each way.
 final class GlowLoopView: LoopingView {
     private let card = CALayer()
@@ -1121,21 +1679,22 @@ final class GlowLoopView: LoopingView {
         stage.clipsToBounds = false
         card.masksToBounds = false
         card.cornerCurve = .continuous
-        card.shadowOffset = CGSize(width: 0, height: 10)
-        card.shadowRadius = 18
         stage.layer.addSublayer(card)
     }
     required init?(coder: NSCoder) { fatalError("GlowLoopView is made in code") }
-    private var painted: (CGFloat, ThemeRGB, CGFloat, ThemeRGB)?
-    func paint(radius: CGFloat, glow: ThemeRGB, alpha: CGFloat, base: ThemeRGB) {
+    private var painted: (CGFloat, ThemeRGB, CGFloat, ThemeRGB?, CGFloat, CGFloat)?
+    func paint(radius: CGFloat, glow: ThemeRGB, alpha: CGFloat, base: ThemeRGB?, blur: CGFloat, drop: CGFloat) {
         // A layer given its colours again, even the same ones, is drawn again; the view around it redraws far more often.
-        if let painted, painted == (radius, glow, alpha, base) { return }
-        painted = (radius, glow, alpha, base)
+        if let painted, painted == (radius, glow, alpha, base, blur, drop) { return }
+        painted = (radius, glow, alpha, base, blur, drop)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        card.backgroundColor = base.uiColor(1).cgColor
+        // Clear, the shadow still follows its path.
+        card.backgroundColor = base?.uiColor(1).cgColor ?? UIColor.clear.cgColor
         card.shadowColor = glow.uiColor(1).cgColor
         card.shadowOpacity = Float(alpha)
+        card.shadowRadius = blur
+        card.shadowOffset = CGSize(width: 0, height: drop)
         if card.cornerRadius != radius {
             card.cornerRadius = radius
             shapeShadow()
@@ -1174,7 +1733,7 @@ struct FailedEdge: ViewModifier {
                         .fill(theme.color(.danger))
                         .frame(width: 3)
                         .padding(.vertical, 10)
-                        .softShadow(Rectangle(), color: theme.color(.danger), radius: 7)
+                        .glow(Rectangle(), color: theme.color(.danger), alpha: 1, radius: 7)
                         .opacity(0.8)
                         .accessibilityHidden(true)
                 }
@@ -1389,10 +1948,12 @@ struct SectionHeading: View, Equatable {
 /// A group's quiet heading, as on Settings.
 struct SectionLabel: View, Equatable {
     let text: String
-    init(_ text: String) { self.text = text }
+    /// The room above it, which a page's first label can take in.
+    var top: CGFloat = Space.s7
+    init(_ text: String, top: CGFloat = Space.s7) { self.text = text; self.top = top }
     var body: some View {
         Text(text).font(.sotto(.small, .semibold)).foregroundStyle(Palette.muted)
-            .padding(.horizontal, Space.s1).padding(.top, Space.s7).padding(.bottom, Space.s2)
+            .padding(.horizontal, Space.s1).padding(.top, top).padding(.bottom, Space.s2)
             .accessibilityAddTraits(.isHeader)
     }
 }
@@ -1418,8 +1979,9 @@ private struct PressBody: View {
 }
 
 /// The capsule buttons. Primary is the one accent action on a surface; soft and ghost are the others; danger
-/// removes or stops something.
-enum PillKind { case primary, soft, ghost, danger }
+/// removes or stops something. Outline is soft's action as a ring on the surface's own fill, where a soft fill would
+/// read as a primary that can't be pressed yet.
+enum PillKind { case primary, soft, ghost, danger, outline }
 
 struct PillButtonStyle: ButtonStyle {
     var kind: PillKind = .soft
@@ -1439,6 +2001,13 @@ private struct PillBody: View {
     @Environment(\.isEnabled) private var enabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.sottoTheme) private var theme
+    @Environment(\.duoLayout) private var duo
+    /// On the Duo, a primary button that can't be pressed yet, such as Send answer before a choice, is the soft grey of
+    /// Not now with muted words, and turns the accent once it can be pressed. In light, pale teal behind a white label at
+    /// 42% could hardly be read (Zach's pick, November 9, 2026, round 4); in dark, the dimmed teal was still the most
+    /// coloured thing in view and looked pressable (Zach's round 7 pick A, November 10, 2026).
+    private var greyedPrimary: Bool { kind == .primary && !enabled && duo != .none }
+    private var drawn: PillKind { greyedPrimary ? .soft : kind }
     var body: some View {
         label
             .font(.sotto(compact ? .small : .body, .semibold))
@@ -1446,28 +2015,29 @@ private struct PillBody: View {
             .padding(.horizontal, compact ? Space.s3 : Space.s4)
             .padding(.vertical, Space.s2)
             .frame(maxWidth: wide ? .infinity : nil, minHeight: compact ? 40 : 44)
-            .foregroundStyle(foreground)
-            .background(fill, in: Capsule())
-            .softShadow(Capsule(), color: theme.color(.accent).opacity(0.4), radius: 10, y: 6, showing: kind == .primary && enabled)
+            .foregroundStyle(greyedPrimary ? Palette.muted : foreground)
+            .modifier(PillGround(fill: fill, glass: drawn == .soft))
+            .overlay { if drawn == .outline { Capsule().strokeBorder(Palette.ink.opacity(0.3), lineWidth: 1.5) } }
+            .glow(Capsule(), color: theme.color(.accent), alpha: 0.4, radius: 10, y: 6, showing: kind == .primary && enabled)
             .contentShape(Capsule())
-            .opacity(enabled ? 1 : 0.42)
+            .opacity(enabled || greyedPrimary ? 1 : 0.42)
             .scaleEffect(pressed && !reduceMotion ? 0.972 : 1)
             .opacity(pressed && reduceMotion ? 0.7 : 1)
             .animation(.easeOut(duration: 0.16), value: pressed)
     }
     private var foreground: ThemeRole {
-        switch kind {
+        switch drawn {
         case .primary: return Palette.onAccent
-        case .soft: return Palette.ink
+        case .soft, .outline: return Palette.ink
         case .ghost: return Palette.accentText
         case .danger: return Palette.dangerText
         }
     }
     private var fill: ThemeRole {
-        switch kind {
+        switch drawn {
         case .primary: return Palette.accent
         case .soft: return Palette.fillSoft
-        case .ghost: return ThemeRole.clear
+        case .ghost, .outline: return ThemeRole.clear
         case .danger: return Palette.danger.opacity(Tint.dangerButton)
         }
     }
@@ -1512,7 +2082,7 @@ private struct ChoiceBody: View {
             .foregroundStyle(Palette.ink)
             .background(shape.fill(chosen ? theme.color(.accent).opacity(0.12) : theme.color(.fillSofter)))
             .overlay(shape.strokeBorder(chosen ? theme.color(.accent).opacity(0.8) : theme.color(.hairline), lineWidth: chosen ? 1.5 : 1))
-            .softShadow(shape, color: theme.color(.accent).opacity(0.35), radius: 10, showing: chosen)
+            .glow(shape, color: theme.color(.accent), alpha: 0.35, radius: 10, showing: chosen)
             .contentShape(shape)
             .opacity(!enabled ? 0.5 : 1)
             .scaleEffect(pressed && !reduceMotion ? 0.985 : 1)
@@ -1524,8 +2094,10 @@ private struct ChoiceBody: View {
 /// A chip: a short choice in a capsule, glowing in the accent once chosen.
 struct ChipStyle: ButtonStyle {
     var selected = false
+    /// A narrower chip, so a row of them fits the Duo's cover screen.
+    var tight = false
     func makeBody(configuration: Configuration) -> some View {
-        ChipBody(label: configuration.label, pressed: configuration.isPressed, selected: selected)
+        ChipBody(label: configuration.label, pressed: configuration.isPressed, selected: selected, tight: tight)
     }
 }
 
@@ -1533,6 +2105,7 @@ private struct ChipBody: View {
     let label: ButtonStyleConfiguration.Label
     let pressed: Bool
     let selected: Bool
+    let tight: Bool
     @Environment(\.isEnabled) private var enabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.sottoTheme) private var theme
@@ -1540,13 +2113,14 @@ private struct ChipBody: View {
         label
             .font(.sotto(.small, .semibold))
             .lineLimit(2)
-            .padding(.horizontal, Space.s4)
+            .padding(.horizontal, tight ? Space.s3 : Space.s4)
             .padding(.vertical, Space.s2)
             .frame(minHeight: 44)
             .foregroundStyle(Palette.ink)
-            .background(Capsule().fill(selected ? theme.tinted(.surface, with: .accent, Tint.chosen) : theme.color(.fillSoft)))
+            .modifier(PillGround(fill: selected ? ThemeRole.clear : Palette.fillSoft, glass: !selected))
+            .background { if selected { Capsule().fill(theme.tinted(.surface, with: .accent, Tint.chosen)) } }
             .overlay(Capsule().strokeBorder(selected ? theme.color(.accent) : theme.color(.hairline), lineWidth: selected ? 1.5 : 1))
-            .softShadow(Capsule(), color: theme.color(.accent).opacity(0.45), radius: 9, showing: selected)
+            .glow(Capsule(), color: theme.color(.accent), alpha: 0.45, radius: 9, showing: selected)
             .contentShape(Capsule())
             .opacity(enabled ? 1 : 0.5)
             .scaleEffect(pressed && !reduceMotion ? 0.972 : 1)
@@ -1558,30 +2132,62 @@ private struct ChipBody: View {
 
 /// The round glass button at the trailing edge of a page's heading, such as New thread.
 struct GlassCircleStyle: ButtonStyle {
+    /// On the iPhone Duo only New thread glows at rest; the other round buttons stand flat, so the strongest light on an
+    /// idle screen is what needs the user (Zach's pick C, November 8, 2026; ADR-0051, amended).
+    var flatOnDuo = false
     func makeBody(configuration: Configuration) -> some View {
-        GlassCircleBody(label: configuration.label, pressed: configuration.isPressed)
+        GlassCircleBody(label: configuration.label, pressed: configuration.isPressed, flatOnDuo: flatOnDuo)
     }
 }
 
 private struct GlassCircleBody: View {
     let label: ButtonStyleConfiguration.Label
     let pressed: Bool
+    let flatOnDuo: Bool
     @Environment(\.isEnabled) private var enabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.sottoTheme) private var theme
+    @Environment(\.duoLayout) private var duo
     var body: some View {
         label
             .font(.system(size: 20, weight: .semibold))
             .foregroundStyle(Palette.accentText)
             .frame(width: 44, height: 44)
-            .glass(in: Circle())
-            .overlay(Circle().strokeBorder(theme.color(.accent).opacity(0.28), lineWidth: 1))
-            .softShadow(Circle(), color: theme.color(.accent).opacity(0.6), radius: 12, y: 6)
+            .modifier(CircleGround(ring: theme.color(.accent).opacity(0.28), tint: theme.color(.accent)))
+            .glow(Circle(), color: theme.color(.accent), alpha: 0.6, radius: 12, y: 6, showing: !(flatOnDuo && duo != .none))
             .contentShape(Circle())
             .opacity(enabled ? 1 : 0.42)
             .scaleEffect(pressed && !reduceMotion ? 0.94 : 1)
             .opacity(pressed && reduceMotion ? 0.7 : 1)
             .animation(.easeOut(duration: 0.16), value: pressed)
+    }
+}
+
+/// A pill's fill. Under Glass on iOS 26 and later a soft pill or chip is Liquid Glass that answers the touch instead.
+private struct PillGround: ViewModifier {
+    let fill: ThemeRole
+    let glass: Bool
+    @Environment(\.sottoGlass) private var tints
+    @ViewBuilder func body(content: Content) -> some View {
+        if glass, tints != nil, #available(iOS 26, *) {
+            content.glassEffect(.regular.interactive(), in: Capsule())
+        } else {
+            content.background(fill, in: Capsule())
+        }
+    }
+}
+
+/// The round button's glass, ringed in the accent; under Glass on iOS 26 and later, Liquid Glass lightly tinted with it.
+private struct CircleGround: ViewModifier {
+    let ring: Color
+    let tint: Color
+    @Environment(\.sottoGlass) private var tints
+    @ViewBuilder func body(content: Content) -> some View {
+        if tints != nil, #available(iOS 26, *) {
+            content.glassEffect(.regular.tint(tint.opacity(0.18)).interactive(), in: Circle())
+        } else {
+            content.glass(in: Circle()).overlay(Circle().strokeBorder(ring, lineWidth: 1))
+        }
     }
 }
 
@@ -1652,6 +2258,7 @@ private struct ToastPresenter: ViewModifier {
             .overlay(alignment: .top) {
                 if let shown = message {
                     Toast(text: shown)
+                        .swipeAway { message = nil }
                         .padding(.top, Space.s1)
                         .transition(reduceMotion ? AnyTransition.opacity : AnyTransition.move(edge: .top).combined(with: .opacity))
                         .task(id: shown) {
@@ -1668,6 +2275,36 @@ private struct ToastPresenter: ViewModifier {
 extension View {
     /// Shows `message` as a toast until it leaves on its own, then sets it back to nil.
     func toast(_ message: Binding<String?>) -> some View { modifier(ToastPresenter(message: message)) }
+    /// Lets a banner or toast be swiped away sideways, and VoiceOver's escape gesture close it.
+    func swipeAway(_ dismiss: @escaping () -> Void) -> some View { modifier(SwipeAway(dismiss: dismiss)) }
+}
+
+/// Follows a sideways drag and lets go past a third of the way, or on a flick; a shorter drag springs back. A vertical
+/// drag is left to the page, so a banner inside a list never stops it scrolling.
+private struct SwipeAway: ViewModifier {
+    let dismiss: () -> Void
+    @State private var offset: CGFloat = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    func body(content: Content) -> some View {
+        content
+            .offset(x: offset)
+            .opacity(1 - min(0.7, abs(offset) / 240))
+            .simultaneousGesture(DragGesture(minimumDistance: 16)
+                .onChanged { drag in
+                    guard offset != 0 || abs(drag.translation.width) > abs(drag.translation.height) else { return }
+                    offset = drag.translation.width
+                }
+                .onEnded { drag in
+                    guard offset != 0 else { return }
+                    let flung = drag.predictedEndTranslation.width
+                    if abs(offset) > 120 || abs(flung) > 240 {
+                        withAnimation(.easeOut(duration: reduceMotion ? 0.01 : 0.18)) { offset = flung < 0 ? -480 : 480; dismiss() }
+                    } else {
+                        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { offset = 0 }
+                    }
+                })
+            .accessibilityAction(.escape) { dismiss() }
+    }
 }
 
 // MARK: - Fields, boxes and banners
@@ -1675,7 +2312,7 @@ extension View {
 extension View {
     /// A tab's pushed page: the canvas behind it and a title.
     func page(_ title: String) -> some View {
-        background(Palette.canvas).navigationTitle(title)
+        pageGround().navigationTitle(title)
             .toolbarBackground(Palette.canvas, for: .navigationBar)
     }
     /// A text field's box.

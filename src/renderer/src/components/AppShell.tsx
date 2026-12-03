@@ -1,3 +1,4 @@
+import { modPart } from '../../../shared/modParts'
 import React, { useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react'
 import { MessagesSquare, Mic } from 'lucide-react'
 import { i18n as interfaceI18n, type MessageDescriptor } from '@lingui/core'
@@ -13,14 +14,16 @@ import { useReleaseTrack } from '../state/useReleaseTrack'
 import { useWatcherEnabled } from '../state/watcherFeature'
 import { useOwlFeature } from '../state/owlFeature'
 import { WatcherOwl } from '../watcher/WatcherOwl'
+import { OwletsIcon } from '../features/owlets/OwletsIcon'
 import { SottoMark } from './SottoMark'
 import { WindowControls } from './WindowControls'
 import { MainFreezeNotice } from '../features/performance/MainFreezeNotice'
+import { ClickEffect } from './ClickEffect'
+import { useClickEffectOn } from '../state/clickEffect'
+import { claimRoomFocus, handRoomFocus, pageShortcutFor, usePageShortcutLabels, type AppRoom } from './pageShortcuts'
 
-type ManagementNavigation = Exclude<AppNavigation, 'onboarding'>
+type ManagementNavigation = AppNavigation
 
-/** The rooms the switch flips between; Watcher's only while its gate is on. */
-export type AppRoom = 'dictate' | 'watcher' | 'threads'
 export type AppLayout = 'strip' | 'page' | 'sidebar'
 
 export interface AppShellProps {
@@ -56,31 +59,19 @@ export interface Room { readonly id: AppRoom; readonly label: string; readonly d
 const dictate = (): Room => ({ id: 'dictate', label: interfaceI18n._(msg({ message: 'Dictate', comment: 'The room switch: the page you dictate on' })), destination: 'home' })
 const watcher: Room = { id: 'watcher', label: 'Watcher', destination: 'watcher' }
 const threads = (): Room => ({ id: 'threads', label: interfaceI18n._(msg({ message: 'Threads', comment: 'The room switch and page links: the Threads page' })), destination: 'threads' })
+// Owlets is a name, as Watcher is (ADR-0213).
+const owlets: Room = { id: 'owlets', label: 'Owlets', destination: 'owlets' }
 
 /**
  * The room switch, the one definition every switch draws: Dictate | Threads, with Watcher's owl between them
- * while the Watcher gate is on (ADR-0072, ADR-0073). Dictate leaves while dictation is off (ADR-0107). A switch
- * left with one room is not drawn.
+ * while the Watcher gate is on (ADR-0072, ADR-0073), and Owlets after Threads while its Owl feature is (ADR-0213).
+ * Dictate leaves while dictation is off (ADR-0107). A switch left with one room is not drawn. The Council is no room:
+ * it is a tab of a thread pane's drawer (ADR-0177).
  */
-export function appRooms({ watcher: watcherOn, dictation }: { readonly watcher: boolean; readonly dictation: boolean }): ReadonlyArray<Room> {
-  return [...(dictation ? [dictate()] : []), ...(watcherOn ? [watcher] : []), threads()]
+export function appRooms({ watcher: watcherOn, owlets: owletsOn = false, dictation }: { readonly watcher: boolean; readonly owlets?: boolean; readonly dictation: boolean }): ReadonlyArray<Room> {
+  return [...(dictation ? [dictate()] : []), ...(watcherOn ? [watcher] : []), threads(), ...(owletsOn ? [owlets] : [])]
 }
 
-
-/**
- * The room a switch press opened, so the switch in the page that opens can take focus back: each page draws its
- * own switch, and the one that was pressed is gone. Claimed once, by the switch whose lit room it names.
- */
-let handedFocus: { readonly room: AppRoom; readonly at: number } | null = null
-export function handRoomFocus(room: AppRoom): void { handedFocus = { room, at: Date.now() } }
-export function claimRoomFocus(room: AppRoom | null): boolean {
-  if (handedFocus === null || room === null) return false
-  // A press the new page never answered is forgotten rather than stealing focus later.
-  if (Date.now() - handedFocus.at > 2_000) { handedFocus = null; return false }
-  if (handedFocus.room !== room) return false
-  handedFocus = null
-  return true
-}
 
 /** The next tab an arrow, Home or End key reaches in a switch of `count` tabs, or null for any other key. */
 export function roomKeyTarget(key: string, index: number, count: number): number | null {
@@ -95,6 +86,8 @@ export function roomKeyTarget(key: string, index: number, count: number): number
 export interface RoomTabProps {
   readonly 'aria-selected': boolean
   readonly 'aria-label': string
+  /** The page shortcut that opens the room too (ADR-0158), in `aria-keyshortcuts` spelling. */
+  readonly 'aria-keyshortcuts': string | undefined
   readonly title: string | undefined
   readonly tabIndex: 0 | -1
   readonly onClick: () => void
@@ -109,13 +102,13 @@ export interface RoomTabProps {
  */
 export function RoomTabFace({ room, named = true }: { readonly room: Room; readonly named?: boolean }): ReactNode {
   return <>
-    {room.id === 'dictate' ? <Mic size={16} aria-hidden="true" /> : room.id === 'watcher' ? <WatcherOwl size={16} /> : <MessagesSquare size={16} aria-hidden="true" />}
+    {room.id === 'dictate' ? <Mic size={16} aria-hidden="true" /> : room.id === 'watcher' ? <WatcherOwl size={16} /> : room.id === 'owlets' ? <OwletsIcon size={16} /> : <MessagesSquare size={16} aria-hidden="true" />}
     {named ? <span className="room-tab__name" aria-hidden="true">{room.label}</span> : null}
   </>
 }
 
 /**
- * How every room switch behaves, whatever it looks like (the strip's, the sidebar foot's, Watcher's floating one).
+ * How every room switch behaves, whatever it looks like (the strip's, the sidebar foot's, Watcher's footer).
  * Only the lit tab is in the Tab order, or the first when the open page lights none; arrow keys, Home and End move
  * and open as they go; a press that opens another room hands focus to the lit tab of the switch the opened page
  * draws, and this switch takes it when its page is the one opened and `shown` says it is the switch on screen. The
@@ -127,26 +120,35 @@ export function useRoomSwitch(room: AppRoom | null, rooms: ReadonlyArray<Room>, 
   readonly tab: (target: Room, index: number) => RoomTabProps
 } {
   const ref = useRef<HTMLDivElement>(null)
+  const keys = usePageShortcutLabels()
   useLayoutEffect(() => {
-    if (shown && claimRoomFocus(room)) ref.current?.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')?.focus()
+    // A switch folded out of sight (the sidebar's rail) leaves the handed focus to one on screen.
+    const lit = ref.current?.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')
+    if (shown && lit && lit.checkVisibility?.() !== false && claimRoomFocus(room)) lit.focus()
   })
   const focusable = rooms.some(({ id }) => id === room) ? room : rooms[0]!.id
   // Only a press that opens another room hands focus on; the lit tab already has it.
   const enter = (target: Room): void => { if (target.id !== room) handRoomFocus(target.id); navigate(target.destination) }
-  const tab = (target: Room, index: number): RoomTabProps => ({
-    'aria-selected': target.id === room,
-    'aria-label': target.label,
-    title: target.id === room ? undefined : target.label,
-    tabIndex: target.id === focusable ? 0 : -1,
-    onClick: () => enter(target),
-    onKeyDown: event => {
-      const next = roomKeyTarget(event.key, index, rooms.length)
-      if (next === null) return
-      event.preventDefault()
-      ref.current?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus()
-      enter(rooms[next]!)
-    },
-  })
+  const tab = (target: Room, index: number): RoomTabProps => {
+    const id = pageShortcutFor(target.destination)
+    const shortcut = id === undefined ? undefined : keys[id]
+    return {
+      'aria-selected': target.id === room,
+      'aria-label': target.label,
+      'aria-keyshortcuts': shortcut?.keys,
+      // Its keys on every tab; its name alone only on a closed one, since the lit tab shows its name.
+      title: shortcut ? `${target.label} ${shortcut.suffix}` : target.id === room ? undefined : target.label,
+      tabIndex: target.id === focusable ? 0 : -1,
+      onClick: () => enter(target),
+      onKeyDown: event => {
+        const next = roomKeyTarget(event.key, index, rooms.length)
+        if (next === null) return
+        event.preventDefault()
+        ref.current?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus()
+        enter(rooms[next]!)
+      },
+    }
+  }
   return { ref, tab }
 }
 
@@ -162,6 +164,7 @@ const footerLinks: ReadonlyArray<{ id: ManagementNavigation; label: MessageDescr
 export function roomFor(navigation: ManagementNavigation | null): AppRoom | null {
   if (navigation === 'home') return 'dictate'
   if (navigation === 'watcher') return 'watcher'
+  if (navigation === 'owlets') return 'owlets'
   if (navigation === 'threads' || navigation === 'memory') return 'threads'
   return null
 }
@@ -173,7 +176,7 @@ export function roomFor(navigation: ManagementNavigation | null): AppRoom | null
  * included; Watcher's room is the Threads page while its gate is off.
  */
 export function layoutFor(navigation: AppNavigation, threadsPage: boolean): AppLayout {
-  if (threadsPage || navigation === 'settings' || navigation === 'watcher') return 'page'
+  if (threadsPage || navigation === 'settings' || navigation === 'watcher' || navigation === 'owlets') return 'page'
   if (navigation === 'home' || navigation === 'usage' || navigation === 'help') return 'sidebar'
   return 'strip'
 }
@@ -212,11 +215,13 @@ export function AppShell({
   const owl = useReleaseTrack() === 'owl'
   const management = navigation !== null
   const room = roomFor(navigation)
-  const rooms = appRooms({ watcher: useWatcherEnabled(), dictation: useDictationOn() })
+  const rooms = appRooms({ watcher: useWatcherEnabled(), owlets: useOwlFeature('owlets'), dictation: useDictationOn() })
   // Memory is hidden for the beta: its link goes with it.
   const memory = useMemoryEnabled()
   const usage = useOwlFeature('usage')
   const links = footerLinks.filter(({ id }) => (id !== 'memory' || memory) && (id !== 'usage' || usage))
+  const pageKeys = usePageShortcutLabels()
+  const keysFor = (destination: ManagementNavigation) => { const id = pageShortcutFor(destination); return id === undefined ? undefined : pageKeys[id] }
   const go = (destination: ManagementNavigation): void => { onNavigate?.(destination) }
   // A switch press that opened this page's room hands focus to the strip's lit tab, when the strip is what shows.
   const roomSwitch = useRoomSwitch(room, rooms, go, layout === 'strip' && management && rooms.length > 1)
@@ -230,13 +235,16 @@ export function AppShell({
   // slots where a layout has none: the room keeps its position, so a page that hands the window over
   // (Threads) and one beside the sidebar (Dictate) swap without remounting what lives inside the room, and
   // the memory surface's dismissal survives.
+  // While the click effect's layer is there the shell wears its mark, and stacks it under the page (clickEffect.css).
+  const clickEffect = useClickEffectOn()
   const page = layout === 'page'
   const beside = layout === 'sidebar'
   const shellClass = page ? 'app-shell app-shell--page' : beside ? 'app-shell app-shell--sidebar' : management ? 'app-shell' : 'app-shell app-shell--bare'
   return (
-    <div className={shellClass} data-platform={platform}>
+    <div className={shellClass} data-part={modPart('window')} data-platform={platform} data-click-effect={clickEffect || undefined}>
+      {clickEffect ? <ClickEffect /> : null}
       {page || beside ? null : (
-        <header className={nativeWindowControls ? 'app-strip app-strip--mac' : 'app-strip'}>
+        <header className={nativeWindowControls ? 'app-strip app-strip--mac' : 'app-strip'} data-part={modPart('strip')}>
           {nativeWindowControls ? <span /> : owl ? (
             <div className="app-mark" role="img" aria-label={releaseTrackName('owl')}>
               <SottoMark className="app-mark__tile" />
@@ -248,7 +256,7 @@ export function AppShell({
             </div>
           )}
           {management && rooms.length > 1 ? (
-            <div ref={roomSwitch.ref} className="app-switch" role="tablist" aria-label={t({ message: 'Mode', comment: 'The room switch between Dictate, Watcher and Threads' })}>
+            <div ref={roomSwitch.ref} className="app-switch" data-part={modPart('room-switch')} role="tablist" aria-label={t({ message: 'Mode', comment: 'The room switch between Dictate, Watcher and Threads' })}>
               {rooms.map((target, index) => (
                 <button
                   key={target.id}
@@ -268,7 +276,9 @@ export function AppShell({
       )}
       {beside ? sidebar : null}
       {beside ? <div className="app-room__top"><MainFreezeNotice />{platform === 'win32' ? <WindowControls maximized={maximized} onMaximize={onMaximize} onMinimize={onMinimize} onClose={onClose} /> : null}</div> : null}
-      <main className={page ? 'app-room app-room--page' : 'app-room'} id="main-content">{children}</main>
+      {/* Takes focus only from a page shortcut whose room has no switch on screen (pageShortcuts.ts). */}
+      {/* A region F6 moves to beside the sidebar, on a page that has none of its own inside (ADR-0164). */}
+      <main className={page ? 'app-room app-room--page' : 'app-room'} id="main-content" tabIndex={-1} data-region="room">{children}</main>
       {beside ? <footer className="app-room__foot"><FooterStatus>{statusText}</FooterStatus></footer> : null}
       {!page && !beside && management ? (
         <footer className="app-footer">
@@ -279,6 +289,8 @@ export function AppShell({
                 href={`#${id}`}
                 className="app-footer__link tt-focusable"
                 aria-current={navigation === id ? 'page' : undefined}
+                aria-keyshortcuts={keysFor(id)?.keys}
+                title={keysFor(id) ? `${i18n._(label)} ${keysFor(id)!.suffix}` : undefined}
                 onClick={(event) => followLink(event, id)}
               >
                 {i18n._(label)}

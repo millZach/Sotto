@@ -5,7 +5,7 @@
  * per role on its default: Orchestrating, Building and UI on Opus, Code review on GPT-6.1 Sol because Muse is not set
  * up, Research on Haiku, Computer use on GPT-6 Astra with Full access held to the new-thread default. A choice made by
  * keyboard becomes the user's, survives Claude Code disconnecting with a note, and Reset puts the default back. A
- * delegation that names only its kind of work starts on that role, and its result says so. Stable shows none of it.
+ * delegation that names only its kind of work starts on that role, and its result says so. A build holding Watcher shows none of it.
  *
  *   npm run build && npx playwright test tests/e2e/worker-roles.spec.ts
  */
@@ -16,7 +16,7 @@ import { expect, test, type Locator, type Page } from '@playwright/test'
 import { evidenceDirectory } from '../fixtures/evidence'
 import { fakeClaudePrompts } from '../fixtures/fakeClaudeRecords'
 import { pageBoundProblems } from './support/designCapture'
-import { onReleaseTrack } from './support/releaseTrack'
+import { onBuildHolding, onReleaseTrack } from './support/releaseTrack'
 import { settingsLayoutProblems, settingsTextContrast } from './support/settingsChecks'
 import { closeSotto, launchSotto, openPage, resizeWindow, type LaunchedSotto } from './support/sottoLaunch'
 
@@ -79,9 +79,9 @@ async function openRoles(page: Page): Promise<void> {
   await page.getByRole('tablist', { name: 'Settings sections' }).getByRole('tab', { name: 'Watcher', exact: true }).click()
   await expect(panel(page).getByRole('heading', { name: 'Worker roles' })).toBeVisible()
 }
-/** The model, effort and permission each card's fields show, in order. */
+/** The model, effort, speed and permission each card's fields show, in order. */
 async function fields(page: Page, name: string): Promise<string[]> {
-  return card(page, name).locator('.worker-role__fields').evaluate(element => [...element.querySelectorAll('.worker-role__field')]
+  return card(page, name).locator('.worker-role__fields').evaluate(element => [...element.querySelectorAll('.worker-role__field:not([data-setting="worker-counts"])')]
     .map(field => (field.querySelector('button.thread-chip, .worker-role__none')?.textContent ?? '').trim()))
 }
 /** Nothing clipped or overflowing, and every word in the panel at 4.5:1 against what it sits on. */
@@ -103,7 +103,7 @@ async function capture(launched: LaunchedSotto, name: string): Promise<void> {
   await launched.page.mouse.move(0, 0)
   await launched.page.screenshot({ path: join(evidence, `${name}.png`), animations: 'disabled' })
 }
-type ToolResult = { status: string; code?: string; message?: string; delegation?: { id: string; thread?: string; outcome: string }; role?: { work: string; named: string[]; note: string } }
+type ToolResult = { status: string; code?: string; message?: string; delegation?: { id: string; thread?: string; outcome: string }; heldToRole?: string; role?: { work: string; named: string[]; note: string } }
 const delegate = (page: Page, threadId: string, args: Record<string, unknown>): Promise<ToolResult> => page.evaluate(async ({ threadId, args }) => {
   const result = await window.sottoE2E!.delegationTool!({ threadId, name: 'delegate', arguments: args })
   const text = result.content.find(item => item.type === 'text')
@@ -124,18 +124,29 @@ test('Settings, under Watcher, gives each kind of work its model, and a delegati
       await resizeWindow(launched, 1280, 800)
       await openRoles(page)
 
+      await page.emulateMedia({ reducedMotion: 'reduce' })
+      const dialog = page.getByRole('dialog', { name: 'Choose model' })
+      for (const role of ['Building', 'UI', 'Research', 'Code review', 'Computer use', 'Orchestrating']) {
+        await card(page, role).getByRole('combobox', { name: /model/u }).click()
+        await expect(dialog.getByRole('tab', { name: 'Claude Code' })).toBeVisible()
+        await expect(dialog.getByRole('tab', { name: 'Codex' })).toBeVisible()
+        await expect(dialog.getByRole('tab', { name: 'Muse' })).toHaveCount(0)
+        if (role === 'Building') await capture(launched, 'roles-building-available-models')
+        await page.keyboard.press('Escape')
+      }
+
       // Each role on its default with Claude Code and Codex connected. Muse is not set up, so Code review is on its next.
-      expect(await fields(page, 'Orchestrating')).toEqual(['Opus 5.5', 'High', 'Ask for approval'])
-      expect(await fields(page, 'Building')).toEqual(['Opus 5.5', 'Extra high', 'Allow edits'])
-      expect(await fields(page, 'UI')).toEqual(['Opus 5.5', 'Extra high', 'Allow edits'])
-      expect(await fields(page, 'Code review')).toEqual(['GPT-6.1 Sol', 'Extra high', 'Ask for approval'])
-      expect(await fields(page, 'Research')).toEqual(['Haiku 5.5', 'Haiku 5.5 has none', 'Ask for approval'])
-      expect(await fields(page, 'Computer use')).toEqual(['GPT-6 Astra', 'Medium', 'Full access'])
+      expect(await fields(page, 'Orchestrating')).toEqual(['Opus 5.5', 'High', 'Standard only', 'Ask for approval'])
+      expect(await fields(page, 'Building')).toEqual(['Opus 5.5', 'XHigh', 'Standard only', 'Allow edits'])
+      expect(await fields(page, 'UI')).toEqual(['Opus 5.5', 'XHigh', 'Standard only', 'Allow edits'])
+      expect(await fields(page, 'Code review')).toEqual(['GPT-6.1 Sol', 'XHigh', 'Standard only', 'Ask for approval'])
+      expect(await fields(page, 'Research')).toEqual(['Haiku 5.5', 'Haiku 5.5 has none', 'Standard only', 'Ask for approval'])
+      expect(await fields(page, 'Computer use')).toEqual(['GPT-6 Astra', 'Medium', 'Standard only', 'Full access'])
       const computer = card(page, 'Computer use').locator('.worker-role__note')
       await expect(computer).toHaveText([/^Workers never start wider than your new-thread default, so these start on “Ask for approval”\. Change it in Threads$/u,
-        'On Windows, Codex’s Computer Use can be stopped by its own sandbox below Full access. If it is, nothing is changed and the worker says so.'])
+        ...(process.platform === 'win32' ? ['On Windows, Codex’s Computer Use can be stopped by its own sandbox below Full access. If it is, nothing is changed and the worker says so.'] : [])])
       const review = card(page, 'Code review').locator('.worker-role__defaults li')
-      await expect(review.nth(0)).toContainText('Muse Wonder Full, Extra high')
+      await expect(review.nth(0)).toContainText('Muse Wonder Full, XHigh')
       await expect(review.nth(0)).toContainText('Not set up')
       await expect(review.nth(1)).toContainText('In use')
       await expect(card(page, 'Building').locator('.worker-role__tag')).toHaveText('Default')
@@ -163,7 +174,6 @@ test('Settings, under Watcher, gives each kind of work its model, and a delegati
       const model = building.getByRole('combobox', { name: /^Choose Building’s model\. Now Opus 5\.5/u })
       await model.focus()
       await page.keyboard.press('Enter')
-      const dialog = page.getByRole('dialog', { name: 'Choose model' })
       await expect(dialog.getByRole('textbox', { name: 'Search models' })).toBeFocused()
       await page.keyboard.press('Escape')
       await expect(dialog).toHaveCount(0)
@@ -173,7 +183,7 @@ test('Settings, under Watcher, gives each kind of work its model, and a delegati
       await page.keyboard.press('ArrowDown')
       await expect(dialog.getByRole('option', { name: 'Sonnet 5.5' })).toBeFocused()
       await page.keyboard.press('Enter')
-      await expect.poll(() => fields(page, 'Building')).toEqual(['Sonnet 5.5', 'Extra high', 'Allow edits'])
+      await expect.poll(() => fields(page, 'Building')).toEqual(['Sonnet 5.5', 'XHigh', 'Standard only', 'Allow edits'])
       await expect(building.locator('.worker-role__tag')).toHaveText('Your choice')
       await expect.poll(() => page.evaluate(async () => (await window.sotto!.getSettings()).workerRoles.building?.modelId)).toBe('native:claude:model:sonnet')
       // The permission list opens on the row's mode, and Escape puts focus back on its chip.
@@ -191,7 +201,7 @@ test('Settings, under Watcher, gives each kind of work its model, and a delegati
       await page.evaluate(async () => { const result = await window.sotto!.agents!.command({ type: 'disconnect', provider: 'claude' }); if (result.error) throw new Error(result.error) })
       await expect(building.locator('.worker-role__tag')).toHaveText('Your choice, not available', { timeout: 30_000 })
       await expect(building.locator('.worker-role__note[data-kind="moved"]')).toHaveText('Your choice, Sonnet 5.5, stays. Claude Code is not connected, so until it is, workers start on GPT-6.1 Sol, the next default.')
-      expect(await fields(page, 'UI')).toEqual(['GPT-6.1 Sol', 'Extra high', 'Allow edits'])
+      expect(await fields(page, 'UI')).toEqual(['GPT-6.1 Sol', 'XHigh', 'Standard only', 'Allow edits'])
       await expect(card(page, 'UI').locator('.worker-role__tag')).toHaveText('Next default')
       await expect(panel(page).locator('.worker-roles__summary')).toContainText('Claude Code is not connected, so')
       await panel(page).getByRole('heading', { name: 'Worker roles' }).scrollIntoViewIfNeeded()
@@ -210,15 +220,15 @@ test('Settings, under Watcher, gives each kind of work its model, and a delegati
       await expect(building.locator('.worker-role__tag')).toHaveText('Your choice', { timeout: 30_000 })
 
       // Reset puts the default back and says so, with Undo.
-      await building.getByRole('button', { name: 'Reset Building to its default, Opus 5.5 at Extra high with Allow edits' }).click()
-      await expect.poll(() => fields(page, 'Building')).toEqual(['Opus 5.5', 'Extra high', 'Allow edits'])
-      await expect(panel(page).locator('.worker-roles__said')).toContainText('Building is back on its default, Opus 5.5 at Extra high.')
+      await building.getByRole('button', { name: 'Reset Building to its default, Opus 5.5 at XHigh with Allow edits' }).click()
+      await expect.poll(() => fields(page, 'Building')).toEqual(['Opus 5.5', 'XHigh', 'Standard only', 'Allow edits'])
+      await expect(panel(page).locator('.worker-roles__said')).toContainText('Building is back on its default, Opus 5.5 at XHigh.')
       await panel(page).locator('.worker-roles__said').getByRole('button', { name: 'Undo' }).click()
-      await expect.poll(() => fields(page, 'Building')).toEqual(['Sonnet 5.5', 'Extra high', 'Allow edits'])
+      await expect.poll(() => fields(page, 'Building')).toEqual(['Sonnet 5.5', 'XHigh', 'Standard only', 'Allow edits'])
       await resetAll.click()
       await expect.poll(() => page.evaluate(async () => (await window.sotto!.getSettings()).workerRoles)).toEqual({})
 
-      // One start by role: a delegation that names only its kind of work starts on Code review's GPT-6.1 Sol at Extra high,
+      // One start by role: a delegation that names only its kind of work starts on Code review's GPT-6.1 Sol at XHigh,
       // held to the delegating thread's Ask for approval, and its result says it came from the role.
       const started = await delegate(page, parentId, { work: 'code-review', title: 'Review the reconnect diff', brief: 'Review the diff on the reconnect fix.', wait_seconds: 0 })
       expect(started, JSON.stringify(started)).toMatchObject({ status: 'ok', role: { work: 'code-review', named: [] } })
@@ -228,10 +238,10 @@ test('Settings, under Watcher, gives each kind of work its model, and a delegati
         return thread && { providerId: thread.providerId, modelId: thread.modelId, reasoningEffort: thread.reasoningEffort, runtimeMode: thread.runtimeMode }
       }, parentId)
       await expect.poll(child, { timeout: 30_000 }).toEqual({ providerId: 'codex', modelId: 'native:codex:model:gpt-6.1-sol', reasoningEffort: 'xhigh', runtimeMode: 'approval-required' })
-      // Words override a role for one request: a named model wins, and the result says so.
-      const named = await delegate(page, parentId, { work: 'research', title: 'Find the flake', brief: 'Find where the reconnect flake comes from.', provider: 'codex', model: 'native:codex:model:gpt-6-luna', wait_seconds: 0 })
-      expect(named, JSON.stringify(named)).toMatchObject({ status: 'ok', role: { work: 'research', named: ['model'] } })
-      expect(named.role!.note).toContain('This request named its model')
+      // A model the user's own message does not name: the role holds, and the result says so (#1202).
+      const held = await delegate(page, parentId, { work: 'research', title: 'Find the flake', brief: 'Find where the reconnect flake comes from.', provider: 'codex', model: 'native:codex:model:gpt-6-luna', wait_seconds: 0 })
+      expect(held, JSON.stringify(held)).toMatchObject({ status: 'ok', role: { work: 'research', named: [] } })
+      expect(held.heldToRole).toContain('This call named GPT-6 Luna, but the user\'s Research role starts on')
     })
   } finally {
     if (launched) await closeSotto(launched)
@@ -239,12 +249,56 @@ test('Settings, under Watcher, gives each kind of work its model, and a delegati
   }
 })
 
-test('stable shows no worker roles and no Watcher page in Settings', async () => {
+test('a thread that names another model starts on its role until the user names that model (#1202)', async () => {
+  test.setTimeout(180_000)
+  const { profile, root, project, restore } = await rolesProfile()
+  let launched: LaunchedSotto | undefined
+  try {
+    await onReleaseTrack('owl', async () => {
+      launched = await launchSotto('success', profile)
+      const { page } = launched
+      const parentId = await connected(page, project)
+      await expect.poll(() => fakeClaudePrompts(join(root, 'claude')), { timeout: 30_000 }).toBe(1)
+      const asked = { work: 'research', brief: 'Find where the reconnect flake comes from.', provider: 'codex', model: 'native:codex:model:gpt-6-luna', wait_seconds: 0 }
+      const child = async (from: string, title: string) => page.evaluate(async ({ from, title }) => {
+        const thread = (await window.sotto!.agents!.get()).host.threads.find(item => item.delegatedBy === from && item.title === title)
+        return thread && { providerId: thread.providerId, modelId: thread.modelId }
+      }, { from, title })
+
+      // The user's own message does not name it, so the role's model starts and the result says so.
+      const held = await delegate(page, parentId, { ...asked, title: 'Held to its role' })
+      expect(held, JSON.stringify(held)).toMatchObject({ status: 'ok', role: { work: 'research', named: [] } })
+      expect(held.heldToRole).toContain('This call named GPT-6 Luna, but the user\'s Research role starts on Haiku 5.5')
+      await expect.poll(() => child(parentId, 'Held to its role'), { timeout: 30_000 }).toEqual({ providerId: 'claude', modelId: 'native:claude:model:haiku' })
+
+      // A thread whose user's own message names it starts the named model.
+      const asking = await page.evaluate(async threadId => {
+        const agents = window.sotto!.agents!
+        const source = (await agents.get()).host.threads.find(item => item.id === threadId)!
+        const thread = await agents.command({ type: 'create-thread', projectId: source.projectId, title: 'Find the flake', titleSource: 'user', modelId: source.modelId, workingCopy: 'shared', runtimeMode: 'approval-required' })
+        if (thread.error || !thread.activeThreadId) throw new Error(thread.error ?? 'No thread was created.')
+        const sent = await agents.command({ type: 'manual-send', threadId: thread.activeThreadId, text: 'Use GPT-6 Luna to find the flake.' })
+        if (sent.error) throw new Error(sent.error)
+        return thread.activeThreadId
+      }, parentId)
+      await expect.poll(() => page.evaluate(async threadId => (await window.sotto!.agents!.get()).host.threads.find(item => item.id === threadId)?.lastUserMessageId !== undefined, asking), { timeout: 30_000 }).toBe(true)
+      const named = await delegate(page, asking, { ...asked, title: 'Named by the user' })
+      expect(named, JSON.stringify(named)).toMatchObject({ status: 'ok', role: { work: 'research', named: ['model'] } })
+      expect(named.heldToRole).toBeUndefined()
+      await expect.poll(() => child(asking, 'Named by the user'), { timeout: 30_000 }).toEqual({ providerId: 'codex', modelId: 'native:codex:model:gpt-6-luna' })
+    })
+  } finally {
+    if (launched) await closeSotto(launched)
+    await restore()
+  }
+})
+
+test('a build holding Watcher shows no worker roles and no Watcher page in Settings', async () => {
   test.setTimeout(120_000)
   const { profile, project, restore } = await rolesProfile()
   let launched: LaunchedSotto | undefined
   try {
-    await onReleaseTrack('stable', async () => {
+    await onBuildHolding(['watcher', 'worker-roles'], async () => {
       launched = await launchSotto('success', profile)
       const { page } = launched
       await connected(page, project)

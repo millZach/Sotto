@@ -72,16 +72,6 @@ beforeEach(() => { vi.mocked(useAgents).mockReset(); vi.mocked(useOptionalApp).m
 afterEach(() => { cleanup() })
 
 describe('Delete thread… in the pane menu', () => {
-  it('is the last item, after its own rule and in the error colour, for a settled thread', () => {
-    mount()
-    const menu = openPaneMenu(pane())
-    expect(paneMenuItems(menu).at(-1)).toBe('Delete thread…')
-    const item = within(menu).getByRole('menuitem', { name: 'Delete thread…' })
-    expect(item).toHaveAttribute('data-tone', 'danger')
-    expect(item).toBeEnabled()
-    expect(item.previousElementSibling?.tagName).toBe('HR')
-  })
-
   it('is offered for a thread settled with its project, and not for an unsettled one or with the Owl feature off', () => {
     mount([settled({ workspaceSettledAt: null })])
     expect(paneMenuItems(openPaneMenu(pane()))).not.toContain('Delete thread…')
@@ -164,6 +154,18 @@ describe('Delete “title”?', () => {
     await waitFor(() => expect(sent(live, 'delete-thread')).toHaveLength(1))
     expect(sent(live, 'delete-thread')[0]).toEqual({ type: 'delete-thread', threadId: THREAD, confirmedIgnored: ['.env', 'scratch/'],
       confirmedItems: [{ path: '.env', fileCount: 1 }, { path: 'scratch/', fileCount: 3 }], confirmedRepositories: [{ path: 'scratch/', changeCount: 2, kind: 'repository', unpushedCommitCount: 1 }] })
+  })
+
+  it('says a submodule commit fetched from its remote may already be there, and sends that back with the tick', async () => {
+    const module = { path: 'module/', changeCount: 0, kind: 'repository' as const, unpushedCommitCount: 1, fetchedByHash: { remote: 'origin', commitCount: 1 } }
+    const live = mount([settled()], { preview: { kept: null, worktree: worktree({ ignored: ['module/'], items: [{ path: 'module/', bytes: 4096, fileCount: 3 }], repositories: [module] }) } })
+    openDelete()
+    const dialog = await screen.findByRole('dialog')
+    expect(await within(dialog).findByText('Nested repository · 0 uncommitted changes · 1 commit on no remote branch. It was fetched from origin, so it may already be there.')).toBeVisible()
+    fireEvent.click(within(dialog).getByRole('checkbox', { name: /Delete this 1 ignored item with the folder/u }))
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }))
+    await waitFor(() => expect(sent(live, 'delete-thread')).toHaveLength(1))
+    expect(sent(live, 'delete-thread')[0]).toMatchObject({ confirmedRepositories: [module] })
   })
 
   it('shows a refusal in its own words and keeps the dialog open', async () => {

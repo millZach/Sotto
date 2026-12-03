@@ -14,6 +14,7 @@ import type { AgentActivity } from '../../../src/shared/agentActivity'
 import type { AgentHostSnapshot } from '../../../src/shared/agents'
 import { readsArrived } from '../../fixtures/storeWriterEquivalence'
 import { builtStoreWorker } from '../../fixtures/storeWorker'
+import { heldProvidersOf } from '../../../src/shared/heldProviders'
 
 // A thread nobody has open keeps its activity records in the thread store, not in memory (#918). Every case runs with the
 // records read back on main, as under the test runner, and on the store worker as the build compiles it (#1457, step 3).
@@ -46,7 +47,13 @@ async function stored(saved: AgentActivity[], history: () => boolean = () => tru
     host.disconnect(); await host.privacyChanged().catch(() => undefined); host.dispose()
   }
   const open = async () => {
-    const host = new WorkspaceHost(provider, directory, history, undefined, false, false, false, undefined, placement)
+    const host = new WorkspaceHost(provider, directory, {
+      historyEnabled: history,
+      watcherEnabled: false,
+      heldProviders: heldProvidersOf({ muse: false }),
+      streamingPublishCostEnabled: false,
+      storeWorker: placement,
+    })
     cleanup.push(() => close(host))
     await host.initialize()
     return host
@@ -264,7 +271,8 @@ describe.each([['main', false], ['the store worker', true]] as const)('with the 
     provider.state.threads[0]!.activities = [...provider.state.threads[0]!.activities!, record('c', 1)]
     provider.emitActivity()
     await vi.waitFor(() => expect(workshop(host).activities?.map(item => item.id)).toEqual(['a', 'b', 'c']))
-    expect(read).toHaveBeenCalledTimes(1)
+    // Read once, on the store worker where there is one, so main reads no record of it there (#1645).
+    expect(read).toHaveBeenCalledTimes(onWorker ? 0 : 1)
   })
 
   it('keeps a running thread\'s records in memory after the window stops looking', async () => {
@@ -376,6 +384,22 @@ describe.each([['main', false], ['the store worker', true]] as const)('with the 
     await host.snapshot()
     await f.close(host)
     expect(f.disk().map(item => item.id)).toEqual(['fresh'])
+  })
+
+  it('tells the provider a stored thread keeps a live session with its observation, once its records are in', async () => {
+    const f = await stored([record('a', 0)])
+    const host = await f.open()
+    await host.connect()
+    // The coordinator names the live-session set first; a thread it does not observe yet waits for its observation.
+    host.keepSessionsLive([THREAD])
+    expect(f.provider.live).toEqual([])
+    await observe(host, [THREAD])
+    expect(workshop(host).activities?.map(item => item.id)).toEqual(['a'])
+    expect(f.provider.observed).toEqual([THREAD])
+    expect(f.provider.live).toEqual([THREAD])
+    host.keepSessionsLive([])
+    expect(f.provider.live).toEqual([])
+    await f.close(host)
   })
 
   it('says why when a stored record cannot be read back, and keeps the store as it was', async () => {

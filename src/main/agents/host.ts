@@ -1,3 +1,4 @@
+import type { AgentOwlet } from '../../shared/owlets'
 import type { BringBackAway, WorktreeMadeFrom } from '../../shared/bringChangesBack'
 import type { ActivityChangesListener, ActivityChangesSubscription } from './threadChanges'
 import type { BrowserAgentTools } from './browserAgentServer'
@@ -7,24 +8,34 @@ import type { AgentSkillCatalog, AgentSkillReference } from '../../shared/agentS
 import type { AgentFileReference } from '../../shared/agentFiles'
 import type { AnswerGivenEvent } from '../../shared/threadEvents'
 import type { WatcherAsk } from '../../shared/watcherAsks'
-import type { WorktreeReclaimPreview, AgentWorkingCopyOptions, AgentWorkingCopySelection, AgentAttachmentHandle, AgentHostSnapshot, AgentMessage, AgentProject, AgentQuestionAnswers, AgentRuntimeMode, AgentThreadOptions, HandoverCounts, ProviderId } from '../../shared/agents'
+import type { WorktreeReclaimPreview, AgentWorkingCopyOptions, AgentWorkingCopySelection, AgentAttachmentHandle, AgentHostSnapshot, AgentMessage, AgentProject, AgentQuestionAnswers, AgentRuntimeMode, AgentSpeed, AgentThreadOptions, HandoverCounts, ProviderId } from '../../shared/agents'
 import type { GitPullResult, GitStackedAction } from '../../shared/gitActions'
 import type { GitRefsPage, GitRefsRequest } from '../../shared/gitRefs'
 import type { GitChangedFiles, GitChangedFilesRequest } from '../../shared/gitChangedFiles'
-import type { GitPullRequestAction, GitPullRequestLink, GitPullRequestRead, GitPullRequestMergeMethod, GitPullRequestRequest } from '../../shared/gitPullRequests'
+import type { GitPullRequestLink, GitPullRequestListRead, GitPullRequestListRequest, GitPullRequestPress, GitPullRequestRead, GitPullRequestRequest } from '../../shared/gitPullRequests'
 import type { ThreadEvent } from '../../shared/threadEvents'
 import type { ThreadClearKeptReason } from '../../shared/threadClear'
 import type { SubagentRole } from '../../shared/workerRoles'
 import type { UsageQuotaRead, UsageTokenObservation } from '../../shared/usageDashboard'
 import type { UsageHistorySink, UsageRecordedUserMessage } from './usageHistory/sink'
 import type { AgentThreadPrompts } from '../../shared/threadPrompts'
+import type { AgentThreadWords } from '../../shared/threadWords'
 import type { MergedSettleExpectation } from './worktreeCleanup'
+import type { HeldSession } from './sessionReaper'
+import type { RunMark } from './detachedRunScan'
 
 /**
  * A staged image as an adapter receives it (ADR-0031): its handle, and its bytes read from this host's attachment
  * store when the adapter builds the provider's own form of it. Nothing before the adapter holds the bytes.
  */
-export interface PromptImage extends AgentAttachmentHandle { read(): Promise<Uint8Array> }
+export interface PromptImage extends AgentAttachmentHandle {
+  read(): Promise<Uint8Array>
+  /**
+   * The file its content is kept in, for a video copied into the working folder by streaming rather than read whole
+   * (ADR-0131, November 9 amendment); null or absent when there is none, and the reader falls back to `read`.
+   */
+  path?(): string | null
+}
 
 /** Internal capability supplied by main's durable identity, never part of a command or runtime mode. */
 export interface WatcherLaunchProfile {
@@ -42,6 +53,10 @@ export interface ThreadLaunchProfiles {
 /** What each kind of work runs on now, for a thread's own sub-agents (#1042). Read at a launch and when Settings change. */
 export interface WorkerRoleSource {
   table(): readonly SubagentRole[]
+  /** What a Dynamic thread is told in place of the table (ADR-0191), or undefined for any other thread. Read at a launch. */
+  overseer?(threadId: string): string | undefined
+  /** The note a thread's next message must carry (ADR-0191). Present where Dynamic threads are on, so a launch can ready its channel. */
+  overseerNote?(threadId: string): string | undefined
   /** Called after the user's Settings change; returns what stops it. */
   onChange(listener: () => void): () => void
 }
@@ -54,7 +69,11 @@ export interface WatcherProfileTools extends ScopedThreadTools {
 
 export type AgentHostCommand =
   | { readonly type: 'create-project'; readonly provider?: ProviderId; readonly commandId: string; readonly projectId: string; readonly title: string; readonly path: string }
-  | ({ readonly type: 'create-thread'; readonly commandId: string; readonly threadId: string; readonly projectId: string; readonly title: string; readonly modelId: string; readonly titleSource?: 'user' | 'default'; readonly project?: AgentProject; readonly workingCopy?: 'independent' | 'shared'; readonly baseBranch?: string; readonly startFromOrigin?: boolean; readonly existingWorktreePath?: string; readonly workingDirectory?: string; readonly startFromMove?: string; readonly madeFrom?: WorktreeMadeFrom; readonly check?: true } & AgentThreadOptions)
+  | ({ readonly type: 'create-thread'; readonly dynamic?: true; readonly routed?: true; readonly commandId: string; readonly threadId: string; readonly projectId: string; readonly title: string; readonly modelId: string; readonly titleSource?: 'user' | 'default'; readonly project?: AgentProject; readonly workingCopy?: 'independent' | 'shared'; readonly baseBranch?: string; readonly startFromOrigin?: boolean; readonly existingWorktreePath?: string; readonly workingDirectory?: string; readonly startFromMove?: string; readonly madeFrom?: WorktreeMadeFrom; readonly check?: true
+    /** Main-only Watcher creation metadata, never accepted by the public command schema. */
+    readonly keptSpeed?: true; readonly councilJudge?: true
+    /** An owlet's name and role (ADR-0213): main's own `create-owlet` only, never accepted by the public `create-thread`. */
+    readonly owlet?: AgentOwlet } & AgentThreadOptions)
   | ({ readonly type: 'configure-thread'; readonly commandId: string; readonly threadId: string
     /** The caller keeps history from the host's events, so the result's snapshot may leave every thread's messages out (`ThreadReadPurpose`, #368). */
     readonly historyFromEvents?: boolean } & AgentThreadOptions)
@@ -72,6 +91,11 @@ export type AgentHostCommand =
      * user's text, so the message is sent, echoed and shown as typed. Every other thread ignores it.
      */
     readonly watcherRequestNote?: string
+    /**
+     * An overseer note (ADR-0191), set only by the workspace: what a provider session that cannot take new instructions on
+     * resume is told of Dynamic. It goes beside the message through the same channel, so the message is shown as typed.
+     */
+    readonly overseerNote?: string
     /**
      * A wake-up's news for the current Watcher (ADR-0073), set only by the coordinator on that wake-up's send. It
      * travels exactly as the request note does, through the same channel, beside a short message of Sotto's that no
@@ -193,8 +217,24 @@ export interface ThreadReadPurpose {
  */
 /** Where a rename came from: by hand, written by the thread's own provider, or a first-message title. */
 export type ThreadRenameSource = 'user' | 'generated' | 'first-message'
-export interface ShortTextPrompt { readonly instruction: string; readonly material: string }
-export interface AgentSkillScope { readonly providerId: ProviderId; readonly workingDirectory: string }
+export type ShortTextPurpose = 'thread-title' | 'thread-branch' | 'commit-message' | 'pull-request-text' | 'next-prompt' | 'command-summary' | 'model-route'
+/** The side calls Watcher's own thread may make: neither runs a tool or joins its conversation (ADR-0173, ADR-0185). */
+export const watcherMayWrite = (purpose: ShortTextPurpose | undefined): boolean => purpose === 'next-prompt' || purpose === 'command-summary'
+export interface ShortTextPrompt {
+  readonly instruction: string
+  readonly material: string
+  /** Internal routing purpose, never part of the model's prompt. */
+  readonly purpose?: ShortTextPurpose
+}
+/** A model a side call runs on when there is no session to run it in (ADR-0173): the model chosen, and the folder it would work in. */
+export interface ShortTextTarget {
+  readonly modelId: string
+  /** The effort to run at, where the caller chose one (model routing's classifier, ADR-0207). Absent, the model's least thorough. */
+  readonly effort?: string | undefined
+  readonly cwd?: string | undefined
+}
+/** `projectPath` is the project's own folder, for a provider that keeps skills by project and not by working folder. */
+export interface AgentSkillScope { readonly providerId: ProviderId; readonly workingDirectory: string; readonly projectPath?: string }
 /** One thread's messages as the workspace still holds them, handed back before a connection reads history. */
 export interface RestoredThreadHistory {
   readonly threadId: string
@@ -216,7 +256,10 @@ export interface ThreadHistorySource {
   messageIdentities(threadId: string): readonly StoredMessageIdentity[]
   /** One indexed message, for checking a native identity repair against the saved words. */
   message?(threadId: string, messageId: string): AgentMessage | undefined
-  /** Bounded activity evidence for this history epoch; undefined means it must be read afresh. */
+  /**
+   * Bounded activity evidence for this history epoch; undefined means it must be read afresh. The records are built for
+   * this call and kept by nobody else, so the caller may own them where they are (`ownBuiltActivities`, #2619).
+   */
   activities?(threadId: string, historyEpoch?: string): readonly AgentActivity[] | undefined
   /**
    * Whether `activities` would answer for this history epoch, without reading the records. An adapter that resumes on
@@ -242,7 +285,8 @@ export interface ThreadSessionDraft {
   readonly workingDirectory?: string | undefined
   readonly reasoningEffort?: string | undefined
   readonly runtimeMode?: AgentRuntimeMode | undefined
-  /** The thread's fast mode choice (ADR-0143), so an early client starts as the first send's would. */
+  /** The thread's speed choice (ADR-0143), so an early client starts as the first send's would. */
+  readonly speed?: AgentSpeed | null | undefined
   readonly fastMode?: boolean | undefined
 }
 /** What an activity subscriber asks of the host it subscribes to. */
@@ -258,7 +302,7 @@ export interface ActivitySubscriptionOptions {
  * Sotto thread interface: create = execute create-thread; resume = observeThreads then snapshot;
  * prompt = execute send; cancel = execute interrupt; status = snapshot; events = subscribe.
  */
-export interface AgentHost {
+export interface ProviderHost {
   /** Owl-only numeric observations. Adapters own native IDs; wrappers translate to Sotto IDs. */
   subscribeUsage?(listener: (record: UsageTokenObservation) => void): () => void
   visitUsage?(threadId: string, visitor: (record: UsageTokenObservation) => void): void
@@ -275,18 +319,15 @@ export interface AgentHost {
    * every usage record and pass the rest through. Resumes from the sink's cursors; stops when `signal` aborts.
    */
   scanUsageHistory?(sink: UsageHistorySink, signal: AbortSignal): Promise<void>
-  /**
-   * Owl-only: Sotto's own stored user messages created before `before`, by identity and instant alone, with whether
-   * each was a wake-up. Answers false when the store could not be read yet. Never reads message text.
-   */
-  visitRecordedUserMessages?(visitor: (message: UsageRecordedUserMessage) => void, before?: string): boolean | Promise<boolean>
   /** Private main capability; never a serialized AgentCommand field. */
   executeFromWatcher?(command: AgentHostCommand, guard: () => void): Promise<AgentHostResult>
   /** Main-only launch capabilities. Wrappers translate identity before handing them to an adapter. */
   useLaunchProfiles?(profiles: ThreadLaunchProfiles): void
-  useWatcherTools?(tools: WatcherProfileTools): void
-  /** Capture the owned runtime before main checks identity. A refusal cannot close its replacement. */
-  profileRefusalHandler?(threadId: string): ((reason: string) => void | Promise<void>) | undefined
+  /**
+   * Capture the owned runtime before main checks identity. A refusal cannot close its replacement. `history` is true for an
+   * earlier Watcher conversation's refusal, which stops the runtime but is not the provider's error.
+   */
+  profileRefusalHandler?(threadId: string): ((reason: string, history?: boolean) => void | Promise<void>) | undefined
   /** Inject shared browser tools before connecting the native providers. */
   useBrowserTools?(tools: BrowserAgentTools): void
   /**
@@ -294,6 +335,11 @@ export interface AgentHost {
    * the table when a thread launches, and one that keeps files from it writes them again when Settings change.
    */
   useWorkerRoles?(roles: WorkerRoleSource): void
+  /**
+   * What an owlet is told of itself at each launch, its name and role (ADR-0213), by Sotto thread ID; undefined for any other
+   * thread. Given where Owlets are on, whatever else a launch is told.
+   */
+  useOwletInstructions?(read: (threadId: string) => string | undefined): void
   /**
    * Inject Sotto's scoped tool servers before connecting: the host setup tools, which only a host setup thread is
    * given (ADR-0035), and the visual tool (ADR-0056). Each launch offers every one that answers for its thread.
@@ -308,17 +354,6 @@ export interface AgentHost {
    * a refusal in plain words when the provider cannot; uncertain when it may have made a copy it did not confirm.
    */
   forkThread?(request: ThreadForkRequest): Promise<AgentHostResult>
-  /** Continue one of a thread's agents as a thread of its own (#1028). The workspace makes the thread; refusals make nothing. */
-  continueAgent?(request: AgentContinuation): Promise<AgentHostResult>
-  /** Fork a thread at one of its replies (#1028, E5b). The workspace makes the thread; refusals make nothing. */
-  forkAtReply?(request: ReplyFork): Promise<AgentHostResult>
-  /**
-   * The handover a thread that began from another goes with on its first message (#1028), built afresh from Sotto's own
-   * record. Undefined once it has gone, or when Sotto no longer holds what it carries.
-   */
-  startHandover?(threadId: string): { readonly text: string; readonly counts: HandoverCounts } | undefined
-  /** The first message went with the handover (`sent`), did not go after all (`null`), or goes without it (`'drop'`). */
-  markStartHandover?(threadId: string, sent: StartHandoverSent | null | 'drop'): Promise<void>
   /** Scope is constructed only by WorkspaceHost for an unstarted local thread. */
   listThreadSkills?(threadId: string, forceReload?: boolean, scope?: AgentSkillScope): Promise<AgentSkillCatalog>
   readonly concurrentProviders?: boolean
@@ -329,15 +364,6 @@ export interface AgentHost {
    * of reading the whole history again. Messages the caller does not hand back are read afresh.
    */
   restoreThreadHistory?(threads: readonly RestoredThreadHistory[]): Promise<void>
-  /** Local organization/history; available without a provider connection. */
-  workspaceSnapshot?(): AgentHostSnapshot
-  /** Main-only saved Watcher identities and special kinds, including threads omitted by the release gate. */
-  watcherThreadIds?(): readonly string[]
-  /** Saved threads held behind an immutable Owl gate, for dormant drafts and history preservation. */
-  dormantThreadIds?(): readonly string[]
-  /** The held provider of each saved thread hidden for it, so a refusal names that provider rather than another held one. */
-  dormantThreadProviders?(): ReadonlyMap<string, ProviderId>
-  setWorkspaceSettled?(kind: 'project' | 'thread', id: string, settled: boolean, options?: MergedSettleExpectation, watcherGuard?: () => void): Promise<AgentHostSnapshot>
   /**
    * A cleared thread is gone from the adapter (ADR-0140): its process, if it has one, is stopped, its alias record and
    * every per-thread record the adapter keeps for it are removed and saved, and its next snapshots leave it out. Wrappers
@@ -345,21 +371,6 @@ export interface AgentHost {
    * Resolves once the removal is on disk; a thread the adapter does not hold resolves at once.
    */
   forgetThread?(threadId: string): Promise<void>
-  /** Why deleting this thread is held back by the workspace, and its own worktree's facts (ADR-0140). WorkspaceHost's. */
-  previewThreadDeletion?(threadId: string, automatic?: boolean): Promise<{ kept: ThreadClearKeptReason | null; worktree: WorktreeReclaimPreview | null }>
-  /** Deletes threads that pass `hold` and the workspace's own checks, finally (ADR-0140). WorkspaceHost's. */
-  deleteThreads?(threadIds: readonly string[], options: { readonly automatic: boolean; readonly hold: (threadId: string) => ThreadClearKeptReason | null
-    readonly worktree?: { confirmedIgnored?: readonly string[]; confirmedItems?: readonly { path: string; fileCount: number }[]; confirmedRepositories?: WorktreeReclaimPreview['repositories'] } }): Promise<{ deleted: string[]; kept: { threadId: string; reason: ThreadClearKeptReason; error?: string }[] }>
-  /** A settled thread given new work comes back, and only it: a settled project returns with this thread alone. */
-  reopenThreadForWork?(threadId: string, guard?: () => void): Promise<AgentHostSnapshot>
-  /** Rename a thread in Sotto's own workspace and record where the name came from; a hand rename is
-   * `user` and outranks everything later. The provider is not told. */
-  renameThread?(threadId: string, title: string, source?: ThreadRenameSource): Promise<AgentHostSnapshot>
-  /**
-   * One thread's whole history from Sotto's own store, for the few things that need more than the window
-   * a pane holds — naming a thread from its first exchange. Absent on hosts that keep no history.
-   */
-  threadMessages?(threadId: string): readonly AgentMessage[]
   /**
    * One side call to the thread's own client, account and model, in the thread's working folder: the
    * instruction and material go in and the written text comes back (ADR-0026). It never resumes or writes
@@ -370,59 +381,10 @@ export interface AgentHost {
    */
   writeShortText?(threadId: string, prompt: ShortTextPrompt, signal?: AbortSignal): Promise<string | null>
   /**
-   * Record that a request was answered and which client answered it. Absent on hosts that keep no
-   * history. The event carries no answer text; attribution is evidence, never authority (ADR-0004).
+   * The same side call on a provider's own client for what has no session yet (ADR-0173): a new thread before its first
+   * send, or Watcher's first message. Run on the model chosen, at its least effort, in the folder given or the home folder.
    */
-  recordAnswer?(threadId: string, event: AnswerGivenEvent): void
-  /**
-   * Widen one thread's loaded message window by another twenty turns and publish (issue #119), or, with `throughMessageId`,
-   * far enough back to hold that message, for the message scrubber's press on a prompt above the window (ADR-0109).
-   */
-  loadEarlierMessages?(threadId: string, throughMessageId?: string): Promise<AgentHostSnapshot>
-  /**
-   * Every message the user sent before `beforeMessageId`, from the thread's store, for the message scrubber (ADR-0109).
-   * Read when a pane asks, never published. Null when the store cannot answer. Absent on hosts that keep no store.
-   */
-  threadPrompts?(threadId: string, beforeMessageId: string): AgentThreadPrompts | null | Promise<AgentThreadPrompts | null>
-  /**
-   * The records of `activities` a pane is given beside the thread's loaded history window: the work of a
-   * turn above the window waits there with its messages. A view for the thread detail alone; the records
-   * themselves stay whole everywhere else. Absent on hosts that keep no window, which give every record.
-   */
-  paneActivities?(threadId: string, activities: readonly AgentActivity[]): readonly AgentActivity[]
-  workingCopyOptions?(projectId: string): Promise<AgentWorkingCopyOptions>
-  configureThreadWorkingCopy?(threadId: string, selection: AgentWorkingCopySelection): Promise<AgentHostSnapshot>
-  /** `background` is a read the window made on its own, which asks GitHub only as the timer would (#820). */
-  updateThreadWorktree?(threadId: string, retry: boolean, options?: { readonly background?: boolean }): Promise<AgentHostSnapshot>
-  restoreThreadBranch?(threadId: string, withUncommittedChanges: boolean): Promise<AgentHostSnapshot>
-  /** Remove the thread's own worktree folder and keep its branch (ADR-0041). */
-  previewThreadWorktreeReclaim?(threadId: string): Promise<WorktreeReclaimPreview>
-  reclaimThreadWorktree?(threadId: string, options?: { withUncommittedChanges?: boolean; automatic?: boolean; confirmedIgnored?: readonly string[]; confirmedItems?: readonly { path: string; fileCount: number }[]; confirmedRepositories?: WorktreeReclaimPreview['repositories'] }): Promise<AgentHostSnapshot>
-  threadWorkingDirectory?(threadId: string): Promise<string>
-  /** T3's stacked Git action on the thread's folder, reported on the thread record as it runs (ADR-0027). */
-  runGitAction?(command: { threadId: string; actionId: string; action: GitStackedAction; commitMessage?: string | undefined; featureBranch?: boolean | undefined; filePaths?: readonly string[] | undefined; allowDefaultBranch?: boolean | undefined }): Promise<AgentHostSnapshot>
-  pullThreadBranch?(threadId: string): Promise<{ snapshot: AgentHostSnapshot; result: GitPullResult }>
-  /**
-   * Bring changes to the branch of the thread this one began from (#1030); the outcome or question goes on its record. With
-   * `away`, a child's branch from another machine is already here, and `threadId` is the thread its commits go to.
-   */
-  bringChangesBack?(command: { readonly threadId: string; readonly actionId: string; readonly mergeCommit?: string | undefined; readonly away?: BringBackAway | undefined }): Promise<AgentHostSnapshot>
-  /** The branches the thread's folder offers, for the picker (ADR-0027). */
-  listThreadRefs?(request: GitRefsRequest): Promise<GitRefsPage>
-  /** The changed files of the thread's folder with their line counts, for the commit dialog (ADR-0027). */
-  listThreadChangedFiles?(request: GitChangedFilesRequest): Promise<GitChangedFiles>
-  switchThreadBranch?(threadId: string, ref: string, create: boolean): Promise<AgentHostSnapshot>
-  initThreadRepository?(threadId: string): Promise<AgentHostSnapshot>
-  publishThreadRepository?(threadId: string, options: { repository: string; visibility: 'private' | 'public' }): Promise<{ snapshot: AgentHostSnapshot; url: string }>
-  /** One pull request of the thread's through `gh`: by reference, else its branch's own or the one last linked (ADR-0027). */
-  readThreadPullRequest?(request: GitPullRequestRequest): Promise<GitPullRequestRead>
-  /** A press on the Pull request surface; answers with what happened, in T3's words. */
-  runPullRequestAction?(command: { threadId: string; url: string; action: GitPullRequestAction; method?: GitPullRequestMergeMethod | undefined }): Promise<{ snapshot: AgentHostSnapshot; notice: string }>
-  linkThreadPullRequest?(threadId: string, reference: string): Promise<{ snapshot: AgentHostSnapshot; link: GitPullRequestLink }>
-  unlinkThreadPullRequest?(threadId: string, url: string): Promise<AgentHostSnapshot>
-  /** T3's Checkout pull request, Local or Worktree. */
-  checkoutThreadPullRequest?(threadId: string, reference: string, mode: 'local' | 'worktree'): Promise<{ snapshot: AgentHostSnapshot; notice: string }>
-  privacyChanged?(): Promise<void>
+  writeShortTextOn?(target: ShortTextTarget, prompt: ShortTextPrompt, signal?: AbortSignal): Promise<string | null>
   createProjectId?(provider: ProviderId): string
   connect(provider?: ProviderId): Promise<AgentHostSnapshot>
   snapshot(provider?: ProviderId): Promise<AgentHostSnapshot>
@@ -463,6 +425,34 @@ export interface AgentHost {
   useThreadHistory?(source: ThreadHistorySource): void
   observeThreads?(threadIds: readonly string[]): void
   /**
+   * The live-session set (CONTEXT.md), by the caller's IDs: the observed threads whose provider session must be running
+   * whether or not anyone types, because Sotto will send to them unasked or is waiting on them. The coordinator names it
+   * each time it calls `observeThreads`, just before: Watcher's watched threads, delegations, threads with a queued
+   * follow-up, threads with an outbox entry and a send's own thread. An adapter that takes it starts no session for a
+   * thread merely observed, starts one for each thread in it, and never reaps those. Until it first hears one, or when
+   * it does not take it, it starts a session for every observed thread, as before. Claude Code takes it (ADR-0016,
+   * November 1, 2026 amendment).
+   */
+  keepSessionsLive?(threadIds: readonly string[]): void
+  /**
+   * The provider sessions this adapter's session reaper tracks, each with every rule keeping it now and its process where
+   * known, by the adapter's own session IDs (#2398). Read on request for the headless host's administrative read, never on
+   * the update path. Absent on an adapter with no reaper.
+   */
+  heldSessions?(): readonly HeldSession[]
+  /**
+   * The thread whose provider session a detached run's mark names (#2476), by the caller's IDs: Claude Code's session for
+   * `CLAUDE_CODE_SESSION_ID`, Codex's thread for `CODEX_THREAD_ID`. Undefined for a mark this adapter does not own or a
+   * session it does not hold. Read only when the detached-run watch looks, never on the update path.
+   */
+  threadForRunMark?(mark: RunMark): string | undefined
+  /**
+   * The threads the user has settled (CONTEXT.md, Settled), as a run begins, by the caller's IDs. An adapter may leave
+   * them out of work it does for every saved thread once, such as Codex catching a rollout up after an update, and do it
+   * when the thread is opened instead (#992, Zach's call on October 30).
+   */
+  useSettledThreads?(threadIds: readonly string[]): void
+  /**
    * Early start (#769): start this thread's provider session now, the way its next action would, because the user began
    * typing in its composer. A thread whose native session has not started yet has none to start; with `draft` the
    * adapter may instead start the client that thread's first send would use, but it never creates a provider session,
@@ -478,4 +468,150 @@ export interface AgentHost {
    * provider that is not connected. Absent on a host with no local client.
    */
   clientUpdated?(provider: ProviderId): Promise<void>
+  /**
+   * A thread at rest has turned Dynamic on or off (ADR-0191). The adapter lets go of its idle process, as the reaper does,
+   * so its next send starts one without its role agents, or with them, and ready to carry an overseer note.
+   */
+  threadInstructionsChanged?(threadId: string, provider?: ProviderId): Promise<void>
+  /** Main-only: release a read-only Climb judge before removing its owned evidence copy. */
+  closeCouncilJudge?(threadId: string): Promise<void>
+}
+
+/** Workspace operations sit above provider transports and use Sotto thread identities. */
+export interface AgentHost extends ProviderHost {
+  /**
+   * Owl-only: Sotto's own stored user messages created before `before`, by identity and instant alone, with whether
+   * each was a wake-up. Answers false when the store could not be read yet. Never reads message text.
+   */
+  visitRecordedUserMessages?(visitor: (message: UsageRecordedUserMessage) => void, before?: string): boolean | Promise<boolean>
+  useWatcherTools?(tools: WatcherProfileTools): void
+  /** Continue one of a thread's agents as a thread of its own (#1028). The workspace makes the thread; refusals make nothing. */
+  continueAgent?(request: AgentContinuation): Promise<AgentHostResult>
+  /** Fork a thread at one of its replies (#1028, E5b). The workspace makes the thread; refusals make nothing. */
+  forkAtReply?(request: ReplyFork): Promise<AgentHostResult>
+  /**
+   * The handover a thread that began from another goes with on its first message (#1028), built afresh from Sotto's own
+   * record. Undefined once it has gone, or when Sotto no longer holds what it carries.
+   */
+  startHandover?(threadId: string): { readonly text: string; readonly counts: HandoverCounts } | undefined
+  /** The first message went with the handover (`sent`), did not go after all (`null`), or goes without it (`'drop'`). */
+  markStartHandover?(threadId: string, sent: StartHandoverSent | null | 'drop'): Promise<void>
+  /** Local organization/history; available without a provider connection. */
+  workspaceSnapshot?(): AgentHostSnapshot
+  /** Main-only saved Watcher identities and special kinds, including threads omitted by the release gate. */
+  watcherThreadIds?(): readonly string[]
+  /** Saved threads held behind an immutable Owl gate, for dormant drafts and history preservation. */
+  dormantThreadIds?(): readonly string[]
+  /** The held provider of each saved thread hidden for it, so a refusal names that provider rather than another held one. */
+  dormantThreadProviders?(): ReadonlyMap<string, ProviderId>
+  setWorkspaceSettled?(kind: 'project' | 'thread', id: string, settled: boolean, options?: MergedSettleExpectation, watcherGuard?: () => void): Promise<AgentHostSnapshot>
+  /** Why deleting this thread is held back by the workspace, and its own worktree's facts (ADR-0140). WorkspaceHost's. */
+  previewThreadDeletion?(threadId: string, automatic?: boolean): Promise<{ kept: ThreadClearKeptReason | null; worktree: WorktreeReclaimPreview | null }>
+  /** Deletes threads that pass `hold` and the workspace's own checks, finally (ADR-0140). WorkspaceHost's. */
+  deleteThreads?(threadIds: readonly string[], options: { readonly automatic: boolean; readonly hold: (threadId: string) => ThreadClearKeptReason | null
+    readonly worktree?: { confirmedIgnored?: readonly string[]; confirmedItems?: readonly { path: string; fileCount: number }[]; confirmedRepositories?: WorktreeReclaimPreview['repositories'] } }): Promise<{ deleted: string[]; kept: { threadId: string; reason: ThreadClearKeptReason; error?: string }[] }>
+  /** Stops one of a thread's detached runs (#2476) because the user pressed Stop; throws with words to show when it cannot. WorkspaceHost's. */
+  stopDetachedRun?(threadId: string, runId: string): Promise<void>
+  /** A settled thread given new work comes back, and only it: a settled project returns with this thread alone. */
+  reopenThreadForWork?(threadId: string, guard?: () => void): Promise<AgentHostSnapshot>
+  /** Rename a thread in Sotto's own workspace and record where the name came from; a hand rename is
+   * `user` and outranks everything later. The provider is not told. */
+  renameThread?(threadId: string, title: string, source?: ThreadRenameSource): Promise<AgentHostSnapshot>
+  setThreadDynamic?(threadId: string, dynamic: boolean): Promise<AgentHostSnapshot>
+  /** The owlets kept out of view where Owlets are off (ADR-0213), so a command naming one is told why. */
+  dormantOwletIds?(): readonly string[]
+  /** The projects owlets hold (ADR-0213), kept as owlets are made, so no update reads every thread to find them. */
+  owletProjectIds?(): ReadonlySet<string>
+  /** The threads that are owlets, by thread ID, kept as owlets are made. */
+  owletThreadIds?(): ReadonlySet<string>
+  /** An owlet's new name and role (ADR-0213): Sotto's own record on the thread. The provider is not told. */
+  setThreadOwlet?(threadId: string, owlet: AgentOwlet): Promise<AgentHostSnapshot>
+  /** Model routing on or off for a thread (ADR-0207): Sotto's own mark, which its next send reads. */
+  setThreadRouted?(threadId: string, routed: boolean): Promise<AgentHostSnapshot>
+  /**
+   * One thread's whole history from Sotto's own store, for the few things that need more than the window
+   * a pane holds — naming a thread from its first exchange. Absent on hosts that keep no history.
+   */
+  threadMessages?(threadId: string): readonly AgentMessage[]
+  /**
+   * Record that a request was answered and which client answered it. Absent on hosts that keep no
+   * history. The event carries no answer text; attribution is evidence, never authority (ADR-0004).
+   */
+  recordAnswer?(threadId: string, event: AnswerGivenEvent): void
+  /**
+   * Widen one thread's loaded message window by another twenty turns and publish (issue #119), or, with `throughMessageId`,
+   * far enough back to hold that message, for the message scrubber's press on a prompt above the window (ADR-0109).
+   */
+  loadEarlierMessages?(threadId: string, throughMessageId?: string): Promise<AgentHostSnapshot>
+  /**
+   * Every message the user sent before `beforeMessageId`, from the thread's store, for the message scrubber (ADR-0109).
+   * Read when a pane asks, never published. Null when the store cannot answer. Absent on hosts that keep no store.
+   */
+  threadPrompts?(threadId: string, beforeMessageId: string): AgentThreadPrompts | null | Promise<AgentThreadPrompts | null>
+  /**
+   * The threads whose messages hold `query`, from the thread store, for Search threads. Read when a search asks, never
+   * published. Null when the store cannot answer. Absent on hosts that keep no store.
+   */
+  threadWords?(query: string): AgentThreadWords | null | Promise<AgentThreadWords | null>
+  /**
+   * Registers an optional read-only SQLite search accelerator (such as the Rust local engine, ADR-0215)
+   * invoked from `WorkspaceHost.threadWords` only after pending writes have settled and store guards pass.
+   */
+  useThreadWordsAccelerator?(accelerator: ((query: string) => Promise<AgentThreadWords | undefined>) | undefined): void
+  /**
+   * Registers an optional read-only Git branch listing accelerator (such as the Rust local engine, ADR-0215)
+   * invoked from `WorkspaceHost.listThreadRefs` after thread/folder resolution with automatic TS fallback.
+   */
+  useGitRefsAccelerator?(accelerator: ((folder: string, options: Omit<GitRefsRequest, 'threadId'>) => Promise<GitRefsPage | undefined>) | undefined): void
+  /**
+   * Registers an optional read-only Git changed-files accelerator (such as the Rust local engine, ADR-0215)
+   * invoked from `WorkspaceHost.listThreadChangedFiles` after thread/folder resolution with automatic TS fallback.
+   */
+  useGitChangedFilesAccelerator?(accelerator: ((folder: string) => Promise<GitChangedFiles | undefined>) | undefined): void
+  /**
+   * The records of `activities` a pane is given beside the thread's loaded history window: the work of a
+   * turn above the window waits there with its messages. A view for the thread detail alone; the records
+   * themselves stay whole everywhere else. Absent on hosts that keep no window, which give every record.
+   */
+  paneActivities?(threadId: string, activities: readonly AgentActivity[]): readonly AgentActivity[]
+  workingCopyOptions?(projectId: string): Promise<AgentWorkingCopyOptions>
+  configureThreadWorkingCopy?(threadId: string, selection: AgentWorkingCopySelection): Promise<AgentHostSnapshot>
+  /** `background` is a read the window made on its own, which asks GitHub only as the timer would (#820). */
+  updateThreadWorktree?(threadId: string, retry: boolean, options?: { readonly background?: boolean }): Promise<AgentHostSnapshot>
+  restoreThreadBranch?(threadId: string, withUncommittedChanges: boolean): Promise<AgentHostSnapshot>
+  /** Remove the thread's own worktree folder and keep its branch (ADR-0041). */
+  previewThreadWorktreeReclaim?(threadId: string): Promise<WorktreeReclaimPreview>
+  reclaimThreadWorktree?(threadId: string, options?: { withUncommittedChanges?: boolean; automatic?: boolean; confirmedIgnored?: readonly string[]; confirmedItems?: readonly { path: string; fileCount: number }[]; confirmedRepositories?: WorktreeReclaimPreview['repositories'] }): Promise<AgentHostSnapshot>
+  threadWorkingDirectory?(threadId: string): Promise<string>
+  /** T3's stacked Git action on the thread's folder, reported on the thread record as it runs (ADR-0027). */
+  runGitAction?(command: { threadId: string; actionId: string; action: GitStackedAction; commitMessage?: string | undefined; featureBranch?: boolean | undefined; filePaths?: readonly string[] | undefined; allowDefaultBranch?: boolean | undefined }): Promise<AgentHostSnapshot>
+  pullThreadBranch?(threadId: string): Promise<{ snapshot: AgentHostSnapshot; result: GitPullResult }>
+  /**
+   * Bring changes to the branch of the thread this one began from (#1030); the outcome or question goes on its record. With
+   * `away`, a child's branch from another machine is already here, and `threadId` is the thread its commits go to.
+   */
+  bringChangesBack?(command: { readonly threadId: string; readonly actionId: string; readonly mergeCommit?: string | undefined; readonly away?: BringBackAway | undefined }): Promise<AgentHostSnapshot>
+  /** The branches the thread's folder offers, for the picker (ADR-0027). */
+  listThreadRefs?(request: GitRefsRequest): Promise<GitRefsPage>
+  /** The changed files of the thread's folder with their line counts, for the commit dialog (ADR-0027). */
+  listThreadChangedFiles?(request: GitChangedFilesRequest): Promise<GitChangedFiles>
+  switchThreadBranch?(threadId: string, ref: string, create: boolean): Promise<AgentHostSnapshot>
+  initThreadRepository?(threadId: string): Promise<AgentHostSnapshot>
+  /** `git init` in a folder create-project just made, before it becomes a project (`gitInit`, ADR-0073, November 12, 2026). */
+  initProjectFolder?(path: string): Promise<void>
+  publishThreadRepository?(threadId: string, options: { repository: string; visibility: 'private' | 'public' }): Promise<{ snapshot: AgentHostSnapshot; url: string }>
+  /** One pull request of the thread's through `gh`: by reference, else its branch's own or the one last linked (ADR-0027). */
+  readThreadPullRequest?(request: GitPullRequestRequest): Promise<GitPullRequestRead>
+  /** The open pull requests of the thread's repository through `gh`, read on a press. */
+  listThreadRepositoryPullRequests?(request: GitPullRequestListRequest): Promise<GitPullRequestListRead>
+  /**
+   * A press on the Pull request surface; answers with what happened, in T3's words. `matchHeadCommit` is the head a paired
+   * client's confirmation receipt was given on, which a merge or an auto-merge holds GitHub to (#1691).
+   */
+  runPullRequestAction?(command: GitPullRequestPress & { readonly threadId: string }): Promise<{ snapshot: AgentHostSnapshot; notice: string }>
+  linkThreadPullRequest?(threadId: string, reference: string): Promise<{ snapshot: AgentHostSnapshot; link: GitPullRequestLink }>
+  unlinkThreadPullRequest?(threadId: string, url: string): Promise<AgentHostSnapshot>
+  /** T3's Checkout pull request, Local or Worktree. */
+  checkoutThreadPullRequest?(threadId: string, reference: string, mode: 'local' | 'worktree'): Promise<{ snapshot: AgentHostSnapshot; notice: string }>
+  privacyChanged?(): Promise<void>
 }

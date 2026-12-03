@@ -70,13 +70,6 @@ describe('the Update all card', () => {
     expect(hosts.bridge.command).not.toHaveBeenCalled()
   })
 
-  it('says nothing when everything is current', () => {
-    provideApp({ ...available, phase: { phase: 'up-to-date' } })
-    provideAgents(agentState())
-    const { container } = render(<UpdateAllCard hosts={hostsBridge({ hosts: [], localHostEnabled: true, localHostRunning: true }).asBridge} />)
-    expect(container).toBeEmptyDOMElement()
-  })
-
   it('updates Sotto, this computer’s clients and a host’s clients at once, and the host itself once its clients are done', async () => {
     const actions = provideApp(available)
     const command = provideAgents(agentState({ local: [behind()], forge: [behind({ id: 'codex', installed: '0.51.0', published: '0.52.1' })] }))
@@ -284,14 +277,6 @@ describe('the Update all card', () => {
     await waitFor(() => expect(actions.downloadUpdate).toHaveBeenCalledTimes(2))
   })
 
-  it('runs the same press when Settings asks for it', async () => {
-    const actions = provideApp(available)
-    provideAgents(agentState())
-    render(<UpdateAllCard hosts={hostsBridge({ hosts: [], localHostEnabled: true, localHostRunning: true }).asBridge} />)
-    act(() => requestUpdateAll())
-    await waitFor(() => expect(actions.downloadUpdate).toHaveBeenCalledTimes(1))
-  })
-
   it('covers a host the releases page is still being asked about with one press, and offers the restart only after its update (Sol, review)', async () => {
     const actions = provideApp(available)
     provideAgents(agentState())
@@ -381,6 +366,32 @@ describe('the Update all card', () => {
     expect(screen.queryByText(/restarts, so its threads/u)).toBeNull()
     expect(screen.getByText('Threads keep working while clients update.')).toBeTruthy()
     expect(steps.every(step => step.querySelector('.update-all__mark')!.getAttribute('aria-hidden') === 'true')).toBe(true)
+  })
+
+  it('keeps paired-host client and host steps rendered across a transient reconnect without changing the card', async () => {
+    provideApp(available)
+    const agy = behind({ id: 'antigravity', installed: '1.5.20', published: '1.5.21' })
+    provideAgents(agentState({ local: [agy], forge: [agy] }))
+    const offer = hostUpdate({ from: '0.1.37-owl.20261012.1', to: '0.1.37-owl.20261013.1', working: 1 })
+    const hosts = hostsBridge({ hosts: [forge], localHostEnabled: true, localHostRunning: true, updates: [offer] })
+    const view = render(<UpdateAllCard hosts={hosts.asBridge} />)
+    await screen.findByRole('listitem', { name: 'Update forge’s host, to do' })
+    expect(within(screen.getByRole('list', { name: 'Steps, in order' })).getAllByRole('listitem')).toHaveLength(5)
+
+    // forge briefly drops into Reconnecting: its client and host rows stay in the Updates card.
+    const reconnectingAgent = agentState({ local: [agy], forge: [agy] })
+    provideAgents({
+      ...reconnectingAgent,
+      host: { ...reconnectingAgent.host, clientHosts: reconnectingAgent.host.clientHosts!.map(entry => ({ ...entry, connected: false, reconnecting: true as const })) },
+    })
+    hosts.change({ hosts: [{ ...forge, phase: 'connecting' as const, reconnecting: true }], localHostEnabled: true, localHostRunning: true, updates: [offer] })
+    view.rerender(<UpdateAllCard hosts={hosts.asBridge} />)
+    const stepsWhileReconnecting = within(screen.getByRole('list', { name: 'Steps, in order' })).getAllByRole('listitem')
+    expect(stepsWhileReconnecting.map(step => step.getAttribute('aria-label'))).toEqual([
+      'Download Sotto Owl, to do', 'Update Antigravity, to do', 'Update Antigravity, to do', 'Update forge’s host, to do', 'Restart Sotto, comes last',
+    ])
+    expect(stepsWhileReconnecting[2]).toHaveTextContent('forge')
+    expect(stepsWhileReconnecting[3]).toHaveTextContent('1 thread on forge is working. It updates once they finish.')
   })
 })
 

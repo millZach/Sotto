@@ -5,7 +5,7 @@ import { PhoneAccess, type PhoneAccessEvent, type PhoneAccessOptions, type Phone
 import { TailscaleCli } from '../main/phones/tailscale'
 import type { AppSettings } from '../shared/settings'
 import type { HostPhoneAccessSummary } from '../shared/hostProtocol'
-import type { HostPhonesCommand, PhonesState } from '../shared/phones'
+import type { HostAdminPhonesCommand, PhonesState } from '../shared/phones'
 import type { DesktopClients } from './desktopClients'
 import type { HostPhonesAdministration, HostPhonesAnswer, HostTailnetAnswer } from './socketServer'
 
@@ -13,7 +13,8 @@ import type { HostPhonesAdministration, HostPhonesAnswer, HostTailnetAnswer } fr
  * A headless host's phone access (ADR-0050): the desktop's own phone access, run here over this host's service and
  * its one pairing store, so the iPhone reaches this host's threads through Tailscale Serve on this machine. The
  * `phoneAccess` setting lives in this host's settings, so the host puts Serve back each time it starts, on the
- * loopback port it remembers, and takes it away when it stops.
+ * loopback port it remembers while that port is free and on another when something else holds it, and takes it away
+ * when it stops. Either way Serve stays on the same Serve port, so phones keep the host's address.
  *
  * Its listener is the host's tailnet listener, which carries paired desktops' tailnet connections too (ADR-0053). The
  * host's own `tailnetConnections` setting keeps it, and Serve, up for them with phone access off. The launch script
@@ -34,6 +35,8 @@ export interface HostPhoneAccessOptions {
   readonly desktops: DesktopClients
   /** What the tailnet listener takes for desktops besides: provider sign-in, client updates, the shared receipts, and what health says. */
   readonly listener?: Omit<NonNullable<PhoneAccessOptions['listener']>, 'desktops' | 'phoneAccess' | 'onRevoked'> | undefined
+  /** Told when a client was revoked on either listener, before anything else is done about it. */
+  readonly onClientRevoked?: ((clientId: string) => void) | undefined
   /** Tests and end-to-end runs stand in for this machine's Tailscale. */
   readonly tailscale?: PhoneAccessTailscale | undefined
   readonly log?: ((event: PhoneAccessEvent | 'phone-access-setting-failed' | 'tailnet-connections-setting-failed' | 'tailnet-connections-off-failed') => void) | undefined
@@ -47,10 +50,14 @@ export interface HostPhoneAccess {
   summary(): HostPhoneAccessSummary
   /** How many paired clients hold an open socket on the tailnet listener. */
   peers(): number
+  /** Whether a desktop on the tailnet listener wants the host's next prompts now (ADR-0173). */
+  nextPromptsWanted(): boolean
   /** Told the tailnet address whenever phone access or the listener changed, so the host can record a new one. */
   subscribe(listener: (address: string | undefined) => void): () => void
   /** Told after a client was revoked on either listener: a desktop leaves the record, and the last one turns `tailnetConnections` off. */
   revoked(clientId: string): void
+  /** Whether this client paired as a phone, whose answers only Remove takes away. */
+  isPhone(clientId: string): boolean
   close(): Promise<void>
 }
 
@@ -58,6 +65,7 @@ const NO_PAGE = 'Tailscale did not give a page to open. Open the Tailscale admin
 /** For the first 5 minutes after a host starts, its phone access looks again at a Tailscale that is missing or a Serve that failed. */
 export const HOST_START_RETRY_WINDOW_MS = 5 * 60_000
 const NOT_SAVED = 'Phone access could not be saved on this host. Nothing was changed. Try again.'
+const ALWAYS_ANSWERS = 'A paired phone can always answer now. To stop a phone answering, remove it. Nothing was changed.'
 const TAILNET_NOT_SAVED = 'Tailnet connections could not be saved on this host. Nothing was changed. Try again.'
 
 /** The tailnet address in a phone access state: there only while Serve carries the listener. */
@@ -76,6 +84,7 @@ export function startHostPhoneAccess(options: HostPhoneAccessOptions): HostPhone
   let current = { phoneAccess: options.startup.phoneAccess, phoneAccessName: options.startup.phoneAccessName, tailnetConnections: options.startup.tailnetConnections }
   let revoking: Promise<void> = Promise.resolve()
   const revoked = (clientId: string): void => {
+    options.onClientRevoked?.(clientId)
     revoking = revoking.then(async () => {
       const left = await options.desktops.remove(clientId)
       // Only a desktop's revocation counts, and a record that cannot be read says nothing about who is left: either way
@@ -98,7 +107,7 @@ export function startHostPhoneAccess(options: HostPhoneAccessOptions): HostPhone
   })
   // Tailscale's checks take seconds, so they run beside the host's start rather than in front of it.
   const started = access.start().catch(() => options.log?.('phone-access-start-failed'))
-  const command = async (request: HostPhonesCommand): Promise<HostPhonesAnswer> => {
+  const command = async (request: HostAdminPhonesCommand): Promise<HostPhonesAnswer> => {
     await started
     if (request.type === 'set-enabled') {
       try { await options.settings.update({ phoneAccess: request.enabled }) }
@@ -111,6 +120,8 @@ export function startHostPhoneAccess(options: HostPhoneAccessOptions): HostPhone
       const url = access.serveSetupUrl()
       return url ? { state: access.get(), url } : { state: access.get(), error: NO_PAGE }
     }
+    // Only a desktop from before pairing granted answers sends this (see `hostAdminPhonesCommandSchema`).
+    if (request.type === 'set-can-answer') return request.allowed ? { state: access.get() } : { state: access.get(), error: ALWAYS_ANSWERS }
     // Each refusal is a sentence written for the owner: that a phone is gone, that a code needs phone access on.
     try { return { state: await access.command(request) } }
     catch (error) { return { state: access.get(), error: error instanceof Error ? error.message : 'Phone access could not be changed. Nothing was changed. Try again.' } }
@@ -139,8 +150,10 @@ export function startHostPhoneAccess(options: HostPhoneAccessOptions): HostPhone
     address: () => tailnetAddress(access.brief()),
     summary: () => phoneAccessSummary(access.brief()),
     peers: () => access.peers(),
+    nextPromptsWanted: () => access.nextPromptsWanted(),
     subscribe: listener => access.watch(brief => listener(tailnetAddress(brief))),
     revoked,
+    isPhone: clientId => access.isPhone(clientId),
     close: async () => { await started; await revoking; await access.close() },
   }
 }

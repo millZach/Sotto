@@ -164,6 +164,16 @@ describe('desktop remote host management over a real socket', () => {
     expect(scheduled).toEqual([])
   })
 
+  it('answers the window\'s read of a remote thread it observes from the copy the observation brought (#996)', async () => {
+    await add()
+    const thread = await remoteThread()
+    const client = desktopWindowClient('desktop-test')
+    const reads = vi.spyOn(SocketHostService.prototype, 'readThreadDetail')
+    await fixture.router.command({ type: 'observe-threads', threadIds: [thread] }, client)
+    expect((await fixture.router.threadDetail(thread))?.threadId).toBe(thread)
+    expect(reads).not.toHaveBeenCalled()
+  })
+
   it('saves, pairs itself, selects, sends only to the remote host and revokes on Forget', async () => {
     const remote = await add()
     expect(fixture.manager.get().hosts[0]!.phase).toBe('connected')
@@ -506,6 +516,7 @@ describe('a drop keeps the host’s threads on the page (ADR-0053)', () => {
     await liveSocket(remote.id).close()
     expect(fixture.manager.get().hosts[0]).toMatchObject({ phase: 'connecting', reconnecting: true })
     expect(row(thread)).toMatchObject({ clientReconnecting: true })
+    expect(row(thread)!.clientRestartingForUpdate).toBeUndefined()
     expect(fixture.router.shell().activeThreadId).toBe(thread)
     // The retry, pressed rather than waited for: the new connection takes the same place.
     await fixture.manager.command({ type: 'connect', id: remote.id })

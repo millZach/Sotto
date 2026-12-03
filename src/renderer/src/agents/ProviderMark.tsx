@@ -1,13 +1,17 @@
 import React, { type ReactNode } from 'react'
-import type { ProviderId } from '../../../shared/agents'
+import { providerIdOfLabel, type ProviderId } from '../../../shared/agents'
+import hermesBlack from '../assets/providers/hermes-black.png'
+import hermesWhite from '../assets/providers/hermes-white.png'
 
 // Provider marks adapted from T3 Code (MIT, d1d15c67 apps/web/src/components/Icons.tsx), except Devin's,
 // which is the product mark from devin.ai (the header logo, the same path as https://devin.ai/favicon.svg).
 // Muse's squiggle is its product favicon: https://muse.ai/images/favicon/app-squiggle.svg, checked October 12, 2026.
 // OpenCode's is adapted from T3 Code's (MIT, e58a4857 packages/provider-opencode/src/client.ts): a square ring (ADR-0087).
 // DeepSeek's whale is its product mark as Simple Icons draws it (simple-icons deepseek.svg, checked October 24, 2026).
+// Hermes uses Nous Research's MIT-licensed nous-girl-{black,white}.svg from hermes-agent v0.23.0.
+// The PNGs crop the viewBox to 350 0 4600 4600 and rasterize at 128px so the face reads in small tiles.
 // The marks identify each provider's own client; the trademarks belong to their owners.
-const MARKS: Readonly<Record<ProviderId, { readonly viewBox: string; readonly path: string }>> = {
+const MARKS: Readonly<Partial<Record<ProviderId, { readonly viewBox: string; readonly path: string }>>> = {
   muse: {
     viewBox: '0 0 100 100',
     path: 'M24.6257 16.1214C28.2365 16.1214 30.8187 18.9408 30.8187 23.3643C30.8185 27.7868 30.1055 31.7765 28.9225 40.2466C28.0743 46.1813 26.62 55.2418 26.0132 59.0088C27.1782 56.7815 29.9074 51.5757 30.3914 50.5982C36.1081 39.061 42.0657 28.7544 43.7826 26.0254C46.0594 22.382 48.062 20.9229 51.1597 20.9229C52.7685 20.923 54.6826 21.7357 55.6315 22.819C56.9178 24.2895 57.1859 26.6602 57.1411 29.244C57.0738 33.2073 56.5599 39.5264 55.8553 46.5698C55.5416 49.7057 54.9365 56.1066 54.5288 60.4004C58.1883 53.8532 64.9609 41.8109 67.6921 37.6058C70.0727 33.9402 72.466 31.5797 75.6836 31.5796C78.4595 31.5796 81.8809 33.5416 81.6772 38.7573C81.3774 46.4556 80.2673 63.2232 79.7607 70.7479C83.1662 65.7913 87.6377 58.4543 89.3148 55.6966C91.0104 52.908 92.75 50.6542 95.3898 50.5778C98.0987 50.4995 99.913 52.341 99.9959 55.1839C100.078 58.0277 98.3835 61.2256 96.1344 64.856C93.6937 68.7957 90.9621 73.0123 87.6383 76.9491C84.3148 80.8856 81.2604 83.8782 76.5991 83.8786C72.4243 83.8786 69.4869 81.1043 69.283 76.0254C69.1768 73.364 69.6804 67.6405 70.0602 63.1673C70.5 57.9875 71.0315 52.9861 71.403 49.6786C67.7337 56.3979 60.0101 70.4676 56.5348 75.9603C53.1343 81.3339 51.4774 83.2269 47.8882 83.2275C44.2977 83.2275 42.7226 80.6416 42.6717 76.7497C42.6142 72.5285 45.7852 47.1821 46.8587 38.737C45.1183 42.4616 40.839 51.6056 38.1551 57.0435C35.5587 62.3055 31.204 71.3978 28.0436 76.6357C25.7668 80.4094 23.2092 83.2273 19.4173 83.2275C15.6252 83.2275 13.4847 80.6784 13.4847 76.5788C13.4847 72.4794 14.6716 65.6492 15.9465 57.1777C16.5839 53.0781 17.3108 48.6133 18.1315 43.8761C18.7324 40.448 19.7764 34.4169 20.4183 30.7129C17.502 35.2539 12.2536 43.4278 10.6567 45.8903C8.88113 48.6291 7.28747 50.626 4.64681 50.6266C1.7329 50.6266 0.000532901 48.3522 0 45.7113C0 43.0703 1.34323 41.0344 3.52376 37.4512C6.32403 32.8465 11.3578 26.57 14.1154 23.2747C17.3656 19.3912 20.6139 16.1219 24.6257 16.1214Z',
@@ -37,6 +41,12 @@ const MARKS: Readonly<Record<ProviderId, { readonly viewBox: string; readonly pa
     viewBox: '0 0 24 24',
     path: 'M12 2.4L19.51 6.74L12 11.08L4.49 6.74ZM3.69 8.12L11.2 12.46L11.2 21.14L3.69 16.8ZM12.8 12.46L20.31 8.12L20.31 16.8L12.8 21.14Z',
   },
+  // Antigravity's is Google's own arch, the logo antigravity.google shows (its favicon.svg, checked November 21, 2026), in
+  // one colour as T3 Code draws it (MIT, from lobe-icons): the same path both phones draw (ADR-0212).
+  antigravity: {
+    viewBox: '0 0 24 24',
+    path: 'M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z',
+  },
   grok: {
     viewBox: '0 0 24 24',
     path: 'M9.26905 15.284L17.2479 9.36086C17.6391 9.07047 18.1981 9.18374 18.3845 9.63478C19.3655 12.0135 18.9272 14.8721 16.9755 16.8349C15.0238 18.7976 12.3082 19.228 9.8261 18.2477L7.1146 19.5102C11.0037 22.1834 15.7263 21.5223 18.6774 18.5525C21.0182 16.1985 21.7432 12.9897 21.0653 10.0961L21.0714 10.1023C20.0884 5.85143 21.3131 4.15233 23.8218 0.677913C23.8812 0.595532 23.9406 0.513151 24 0.428711L20.6987 3.74866V3.73836L9.267 15.2861M7.62249 16.7237C4.83113 14.0422 5.3124 9.89222 7.69417 7.49905C9.45541 5.72786 12.341 5.00497 14.86 6.06768L17.5653 4.81138C17.0779 4.45714 16.4533 4.07613 15.7365 3.80839C12.4966 2.46764 8.6178 3.13492 5.98413 5.78141C3.45081 8.32904 2.65415 12.2463 4.02219 15.5889C5.04412 18.0871 3.36889 19.8541 1.68137 21.6377C1.08337 22.2699 0.483318 22.9022 0 23.5716L7.62045 16.7257',
@@ -49,6 +59,13 @@ const MARKS: Readonly<Record<ProviderId, { readonly viewBox: string; readonly pa
 
 /** A provider's recognizable mark; unknown providers get their initial. Decorative: callers name the provider in text. */
 export function ProviderMark({ provider, name, size = 14 }: { readonly provider: ProviderId | undefined; readonly name: string; readonly size?: number }): ReactNode {
+  provider ??= providerIdOfLabel(name)
+  if (provider === 'hermes') {
+    return <span className="provider-mark provider-mark--hermes" data-provider={provider} style={{ width: size, height: size }} aria-hidden="true">
+      <img className="provider-mark__on-light" src={hermesBlack} alt="" draggable={false} />
+      <img className="provider-mark__on-dark" src={hermesWhite} alt="" draggable={false} />
+    </span>
+  }
   const mark = provider === undefined ? undefined : MARKS[provider]
   if (mark === undefined) {
     return <span className="provider-mark provider-mark--initial" data-provider={provider ?? 'other'} style={{ width: size, height: size }} aria-hidden="true">{name.trim().charAt(0).toLocaleUpperCase() || '?'}</span>

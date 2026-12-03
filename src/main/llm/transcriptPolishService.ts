@@ -1,5 +1,7 @@
+import { markDictationTiming } from '../../shared/dictationTiming'
 import type { TranscriptPolishAsrContext, TranscriptPolishResult } from '../../shared/contracts'
 import type { OwnCleanupChoice } from '../../shared/ownServerCleanup'
+import { isOpenRouterPreset } from '../../shared/openRouterModel'
 import type { AppSettings } from '../../shared/settings'
 import { collapseRepeatedPhrases, countWords } from '../../shared/textRepair'
 import { assessOutput, readCleanupChoice } from './cleanupOutput'
@@ -188,9 +190,11 @@ export class TranscriptPolishService {
    * The user's model, when they chose one, at low effort: OpenRouter ignores the effort on a model that does not
    * reason, and a model that must reason accepts it where turning reasoning off would be refused. The mode is a
    * suffix OpenRouter reads off the slug (`:nitro` the fastest host, `:floor` the cheapest); the backup keeps its own.
+   * Presets own their reasoning and provider routing, so the request leaves those fields and the ID untouched.
    */
   private primaryModel(settings: AppSettings): ModelSpec {
     if (this.dependencies.chosenModel !== true) return CLEANUP_MODELS.primary
+    if (isOpenRouterPreset(settings.llmModel)) return { id: settings.llmModel }
     const model: ModelSpec = settings.llmModel === null
       ? CLEANUP_MODELS.primary
       : { id: settings.llmModel, reasoning: 'low' }
@@ -283,6 +287,7 @@ export class TranscriptPolishService {
     if (budget <= 0) return { text: null, reason: 'skipped' }
 
     try {
+      markDictationTiming('cleanup-request-started')
       const response = await this.fetchFn(OPENROUTER_URL, {
         method: 'POST',
         headers: {
@@ -307,8 +312,13 @@ export class TranscriptPolishService {
         }),
         signal: AbortSignal.timeout(budget),
       })
-      if (!response.ok) return { text: null, reason: `http-${response.status}` }
-      const choice = readCleanupChoice(await response.json())
+      if (!response.ok) {
+        markDictationTiming('cleanup-request-returned')
+        return { text: null, reason: `http-${response.status}` }
+      }
+      const body = await response.json()
+      markDictationTiming('cleanup-request-returned')
+      const choice = readCleanupChoice(body)
       if (choice?.finished === false) return { text: null, reason: 'unfinished' }
       const content = choice?.content ?? null
       if (content === null) return { text: null, reason: 'empty' }
@@ -318,6 +328,7 @@ export class TranscriptPolishService {
       }
       return { text: content, reason: 'ok' }
     } catch (error) {
+      markDictationTiming('cleanup-request-returned')
       const timedOut = error instanceof Error &&
         (error.name === 'TimeoutError' || error.name === 'AbortError')
       return { text: null, reason: timedOut ? 'timeout' : 'network' }

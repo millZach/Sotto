@@ -2,12 +2,13 @@
 
    Colours come from the theme tokens through the --rich-* properties below, so
    an appearance theme can retune code or quote colours on .rich-message without
-   editing this file. Blocks that can be wider than the column (code, tables)
-   scroll inside themselves; the transcript never scrolls sideways. */
+   editing this file. Tables wider than the column scroll inside themselves, and
+   so does code outside a thread's messages; the transcript never scrolls sideways. */
 
 .rich-message {
   --rich-text: var(--tt-text-2);
-  --rich-strong: var(--tt-text);
+  /* Headings, a clear step above the sentence without flaring to the full text ink. */
+  --rich-strong: color-mix(in oklab, var(--tt-text) 86%, var(--tt-text-2));
   --rich-muted: var(--tt-text-muted);
   --rich-rule: var(--tt-code-border, var(--tt-border-faint));
   --rich-block: var(--tt-code-bg, var(--tt-surface));
@@ -17,18 +18,28 @@
   --rich-caret: var(--tt-activity);
   /* Keywords borrow the primary action's fill, which is tuned for its button, not for text: a little body ink keeps 4.5:1. */
   --rich-code-keyword: color-mix(in oklab, var(--tt-primary) 85%, var(--tt-text));
-  --rich-code-string: var(--tt-warning);
-  --rich-code-number: var(--tt-error);
-  --rich-code-title: var(--tt-text);
+  /* The status colours are tuned to call out. In code they sit nearer the code's own ink, so a block of strings stays readable. */
+  --rich-code-string: color-mix(in oklab, var(--tt-warning) 70%, var(--tt-code-text));
+  --rich-code-number: color-mix(in oklab, var(--tt-error) 70%, var(--tt-code-text));
+  --rich-code-title: var(--tt-code-text);
   --rich-code-type: var(--tt-primary-hover);
   --rich-code-comment: var(--tt-text-muted);
   --rich-code-meta: var(--tt-text-muted);
   --rich-code-text: var(--tt-code-text, var(--tt-text));
   --rich-stripe: var(--tt-table-stripe, transparent);
+  /* Inline code: a faint tint of the ink over whatever it sits on, so it works on the room, in the bubble and in every
+     theme. The mono face says code; the tint only marks where it starts and ends, so a sentence with several stays one line
+     of reading rather than a row of spots. */
+  --rich-code-chip: color-mix(in oklab, var(--tt-text) 5%, transparent);
+  /* How wide a line of prose runs: about 90 characters of Figtree. Code and tables keep the column's whole width. */
+  --rich-measure: 42em;
+  /* The space after a paragraph, list or quote, and between list items. */
+  --rich-gap: 14px;
+  --rich-item-gap: 5px;
 
   min-width: 0;
   color: var(--rich-text);
-  font-size: 15px;
+  font-size: var(--tt-type-reading);
   line-height: 1.6;
   overflow-wrap: anywhere;
 }
@@ -37,47 +48,57 @@
 /* The last child is always the link feedback line, so the last content block is second from the end. */
 .rich-message > :nth-last-child(2) { margin-bottom: 0; }
 
+/* Prose keeps a readable line, however wide the column; code, tables and diagrams take the column's width. */
+.rich-message > :is(p, ul, ol, blockquote, .rich-heading) { max-width: var(--rich-measure); }
+
 /* Doubled class beats `.thread-message p`, which keeps pre-wrap for plain text. */
-.rich-message.rich-message p { margin: 0 0 12px; color: inherit; font-size: inherit; line-height: inherit; white-space: normal; overflow-wrap: anywhere; }
+.rich-message.rich-message p { margin: 0 0 var(--rich-gap); color: inherit; font-size: inherit; line-height: inherit; white-space: normal; overflow-wrap: anywhere; }
 .rich-message.rich-message > p:nth-last-child(2) { margin-bottom: 0; }
 
 /* Bold by weight alone: the same ink as the sentence, so emphasis does not flare white. */
 .rich-message strong { color: inherit; font-weight: 600; }
 .rich-message del { color: var(--rich-muted); }
 
-.rich-heading { margin: 20px 0 6px; color: var(--rich-strong); font-weight: 600; line-height: 1.35; letter-spacing: -0.005em; }
-.rich-heading--1 { font-size: 18px; }
-.rich-heading--2 { font-size: 16px; }
-.rich-heading--3, .rich-heading--4, .rich-heading--5, .rich-heading--6 { font-size: 15px; }
+.rich-heading { margin: 26px 0 8px; color: var(--rich-strong); font-weight: 600; line-height: 1.35; letter-spacing: -0.005em; }
+.rich-heading--1 { font-size: var(--tt-type-heading); }
+.rich-heading--2 { font-size: var(--tt-type-lead); }
+.rich-heading--3, .rich-heading--4, .rich-heading--5, .rich-heading--6 { font-size: var(--tt-type-reading); }
 
-.rich-message ul, .rich-message ol { margin: 0 0 12px; padding-left: 24px; }
-.rich-message li { margin: 3px 0; padding-left: 2px; }
+.rich-message ul, .rich-message ol { margin: 0 0 var(--rich-gap); padding-left: 22px; }
+.rich-message li { margin: var(--rich-item-gap) 0; padding-left: 3px; }
 .rich-message li > p { margin: 0; }
 .rich-message li > ul, .rich-message li > ol { margin: 2px 0 4px; }
 .rich-message li::marker { color: var(--rich-muted); }
 .rich-message li:has(> .rich-task) { list-style: none; margin-left: -22px; }
 .rich-task { width: 15px; height: 15px; margin: 0 9px 0 0; vertical-align: -2px; accent-color: var(--tt-primary); }
 
-.rich-message blockquote { margin: 0 0 12px; padding: 2px 0 2px 14px; border-left: 2px solid var(--rich-rule); color: var(--rich-muted); }
+.rich-message blockquote { margin: 0 0 var(--rich-gap); padding: 2px 0 2px 14px; border-left: 2px solid var(--rich-rule); color: var(--rich-muted); }
 .rich-message blockquote > :last-child { margin-bottom: 0; }
 
 .rich-message hr { height: 1px; margin: 20px 0; border: 0; background: var(--rich-rule); }
 
-.rich-link { color: var(--rich-link); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 3px; text-decoration-color: color-mix(in srgb, currentColor 45%, transparent); border-radius: 2px; cursor: pointer; }
+.rich-link { color: var(--rich-link); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 3px; text-decoration-color: color-mix(in srgb, currentColor 45%, transparent); border-radius: var(--tt-radius-mark); }
 .rich-link:hover { color: var(--rich-link-hover); text-decoration-color: currentColor; }
 .rich-link--inert { color: inherit; text-decoration-style: dotted; text-decoration-color: var(--rich-muted); cursor: help; }
 .rich-link--inert:hover { color: inherit; }
 
+/* Inline code sits in the sentence: the sentence's own ink and weight, a size down because the mono's letters stand taller
+   and run wider (a step down, its x-height meets the prose's), on a faint tint with no outline and only a hair of room at
+   its ends, so it does not push the words apart. A chip that wraps keeps its rounded ends on both lines. */
 .rich-message :not(pre) > code {
-  padding: 1px 5px;
-  border: 1px solid var(--rich-rule);
-  border-radius: 5px;
-  background: var(--rich-block);
-  color: var(--rich-code-text);
+  padding: 0 3px;
+  border-radius: var(--tt-radius-tag);
+  background: var(--rich-code-chip);
+  color: inherit;
   font-family: var(--tt-font-mono);
-  font-size: 14px;
+  font-size: var(--tt-type-small);
   overflow-wrap: anywhere;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
 }
+.rich-heading--1 > code { font-size: var(--tt-type-lead); }
+.rich-heading--2 > code { font-size: var(--tt-type-reading); }
+.rich-heading--3 > code, .rich-heading--4 > code, .rich-heading--5 > code, .rich-heading--6 > code { font-size: var(--tt-type-body); }
 
 .rich-image-blocked {
   display: inline-flex;
@@ -86,19 +107,37 @@
   max-width: 100%;
   padding: 1px 8px;
   border: 1px dashed var(--rich-rule);
-  border-radius: 6px;
+  border-radius: var(--tt-radius-control);
   color: var(--rich-text);
   vertical-align: baseline;
 }
 .rich-image-blocked svg { flex: none; color: var(--rich-muted); }
-.rich-image-blocked small { color: var(--rich-muted); font-size: 12px; }
+.rich-image-blocked small { color: var(--rich-muted); font-size: var(--tt-type-caption); }
+
+/* A thread's conversation is read for long stretches at a time, so its replies and the user's messages set a size up from
+   the rest of the window: the lead step, with headings and inline code a step up with them, a shorter line of about 85
+   characters and a little more room between paragraphs. Code blocks, tables and the work lines keep their size, and so do
+   the composer and Watcher's conversation, whose room is the owner's (ADR-0126). */
+.thread-pane:not(.watcher-pane) .thread-message .rich-message { --rich-measure: 38em; --rich-gap: 16px; --rich-item-gap: 6px; font-size: var(--tt-type-lead); }
+.thread-pane:not(.watcher-pane) .thread-message .rich-heading--1 { font-size: var(--tt-type-figure); }
+.thread-pane:not(.watcher-pane) .thread-message .rich-heading--2 { font-size: var(--tt-type-heading); }
+.thread-pane:not(.watcher-pane) .thread-message :is(.rich-heading--3, .rich-heading--4, .rich-heading--5, .rich-heading--6) { font-size: var(--tt-type-lead); }
+/* A reply that opens on a heading keeps its name and time apart from it: the label's 6px alone set "Claude 11:09 am"
+   tighter on the heading than one paragraph sits on the next, so the heading read as the label's. The label stands
+   a paragraph's space above it; the margin meets the label's own 6px, so it is the whole gap. */
+.thread-pane:not(.watcher-pane) .thread-message > .rich-message > .rich-heading:first-child { margin-top: 16px; }
+.thread-pane:not(.watcher-pane) .thread-message .rich-message :not(pre) > code { font-size: var(--tt-type-body); }
+.thread-pane:not(.watcher-pane) .thread-message .rich-heading--1 > code { font-size: var(--tt-type-heading); }
+.thread-pane:not(.watcher-pane) .thread-message .rich-heading--2 > code { font-size: var(--tt-type-lead); }
+.thread-pane:not(.watcher-pane) .thread-message :is(.rich-heading--3, .rich-heading--4, .rich-heading--5, .rich-heading--6) > code { font-size: var(--tt-type-reading); }
 
 /* Code */
 
-.rich-code { margin: 14px 0; border: 1px solid var(--rich-rule); border-radius: var(--tt-radius-md); background: var(--rich-block); overflow: hidden; }
-.rich-code__bar { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 4px 4px 4px 14px; border-bottom: 1px solid var(--tt-hairline); background: var(--rich-block-bar); }
-.rich-code__language { flex: 1; min-width: 0; overflow: hidden; color: var(--rich-muted); font-family: var(--tt-font-mono); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
-.rich-code__status { color: var(--rich-muted); font-size: 13px; }
+/* A block of code is a well in the room: one fill, its language and Copy on the same ground as the code. */
+.rich-code { margin: 16px 0; border: 1px solid color-mix(in srgb, var(--rich-rule) 60%, transparent); border-radius: var(--tt-radius-md); background: var(--rich-block); overflow: hidden; }
+.rich-code__bar { display: flex; align-items: center; gap: 10px; min-height: 34px; padding: 2px 2px 0 14px; }
+.rich-code__language { flex: 1; min-width: 0; overflow: hidden; color: var(--rich-muted); font-family: var(--tt-font-mono); font-size: var(--tt-type-caption); text-overflow: ellipsis; white-space: nowrap; }
+.rich-code__status { color: var(--rich-muted); font-size: var(--tt-type-small); }
 .rich-code__copy {
   display: inline-grid;
   place-items: center;
@@ -109,7 +148,6 @@
   border-radius: var(--tt-radius-sm);
   background: transparent;
   color: var(--rich-muted);
-  cursor: pointer;
   transition: color 160ms ease, background-color 160ms ease;
 }
 .rich-code__copy:hover { background: var(--tt-hover); color: var(--rich-strong); }
@@ -119,19 +157,47 @@
 
 .rich-code__scroll {
   margin: 0;
-  padding: 12px 14px 14px;
+  padding: 4px 14px 14px;
   overflow-x: auto;
   color: var(--rich-code-text);
   font-family: var(--tt-font-mono);
-  font-size: 13.5px;
+  font-size: var(--tt-type-small);
   line-height: 1.6;
   white-space: pre;
   overflow-wrap: normal;
   tab-size: 2;
   scrollbar-width: thin;
+  scrollbar-color: var(--tt-scrollbar) transparent;
 }
 .rich-code__scroll:focus-visible { outline: 3px solid var(--tt-focus-ring); outline-offset: -3px; }
+/* A code block's ring is drawn round the whole block, outside its edge, so the fades below never cover it. */
+.rich-code__body > .rich-code__scroll:focus-visible { outline: none; }
+.rich-code:has(> .rich-code__body > .rich-code__scroll:focus-visible) { outline: 3px solid var(--tt-focus-ring); outline-offset: 2px; }
+/* A line that runs past the block's edge fades into the block's fill at that edge, so the cut reads as more to come
+   rather than as the end of the line. The fade runs to the block's very edge and is the fill itself for its last
+   stretch, so no half letter shows where the line is cut. The block scrolls sideways by its bar, a sideways wheel or
+   Shift and the wheel, and by the arrow keys once it has focus. The fade stops short of the scroll bar. */
+.rich-code__body { position: relative; }
+.rich-code__body::before, .rich-code__body::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 14px;
+  width: 56px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 160ms ease;
+}
+.rich-code__body::before { left: 0; background: linear-gradient(to left, transparent, var(--rich-block) 70%); }
+.rich-code__body::after { right: 0; background: linear-gradient(to right, transparent, var(--rich-block) 70%); }
+.rich-code__body[data-more~='start']::before, .rich-code__body[data-more~='end']::after { opacity: 1; }
+@media (prefers-reduced-motion: reduce) { .rich-code__body::before, .rich-code__body::after { transition: none; } }
+:root[data-reduced-motion='on'] .rich-code__body::before, :root[data-reduced-motion='on'] .rich-code__body::after { transition: none; }
 .rich-code__scroll code { font: inherit; }
+/* In a thread's messages a code block's long lines wrap under a hanging indent instead, so every character is in the column
+   and nothing hides behind the fade or scrolls sideways (Zach's pick B of the November 6 follow-ups). Watcher's
+   conversation keeps the look it had (ADR-0126). */
+.thread-pane:not(.watcher-pane) .thread-message .rich-code__scroll { white-space: pre-wrap; overflow-wrap: anywhere; text-indent: 2ch hanging each-line; }
 
 .rich-code .hljs-keyword, .rich-code .hljs-selector-tag, .rich-code .hljs-built_in, .rich-code .hljs-literal, .rich-code .hljs-doctag { color: var(--rich-code-keyword); }
 .rich-code .hljs-string, .rich-code .hljs-regexp, .rich-code .hljs-template-tag, .rich-code .hljs-addition, .rich-code .hljs-attr-value { color: var(--rich-code-string); }
@@ -145,34 +211,34 @@
 
 /* Tables */
 
-.rich-table { max-width: 100%; margin: 14px 0; overflow-x: auto; border: 1px solid var(--rich-rule); border-radius: var(--tt-radius-md); scrollbar-width: thin; }
+.rich-table { max-width: 100%; margin: 16px 0; overflow-x: auto; border: 1px solid var(--rich-rule); border-radius: var(--tt-radius-md); scrollbar-width: thin; }
 .rich-table:focus-visible { outline: 3px solid var(--tt-focus-ring); outline-offset: 2px; }
-.rich-table table { width: max-content; min-width: 100%; border-collapse: collapse; font-size: 15px; line-height: 1.5; }
+.rich-table table { width: max-content; min-width: 100%; border-collapse: collapse; font-size: var(--tt-type-reading); line-height: 1.5; }
 .rich-table th, .rich-table td { max-width: 42ch; min-width: 8ch; padding: 8px 14px; border-bottom: 1px solid var(--tt-hairline); text-align: left; vertical-align: top; overflow-wrap: anywhere; }
 .rich-table th { background: var(--rich-block-bar); color: inherit; font-weight: 600; white-space: nowrap; }
 .rich-table tbody tr:nth-child(even) td { background: var(--rich-stripe); }
 .rich-table tr:last-child td { border-bottom: 0; }
 .rich-table td + td, .rich-table th + th { border-left: 1px solid var(--tt-hairline); }
 
-/* Streaming caret: the last paragraph or list item carries it while the provider writes. */
+/* Streaming caret: the last paragraph or list item carries it while the provider writes, and so does the last line of a
+   code block whose fence has not closed yet, so a line that stops part-way reads as still arriving rather than cut. It is
+   a word joiner drawn as a bar, not a box of its own, so it never wraps away from the last letter onto a line alone. */
 
 .rich-message[data-streaming] > p:nth-last-child(2)::after,
-.rich-message[data-streaming] > :is(ul, ol):nth-last-child(2) > li:last-child::after {
-  content: '';
-  display: inline-block;
-  width: 7px;
-  height: 1.05em;
+.rich-message[data-streaming] > :is(ul, ol):nth-last-child(2) > li:last-child::after,
+.rich-code[data-writing] .rich-code__scroll > code::after {
+  content: '\2060';
+  padding-left: 7px;
   margin-left: 3px;
-  border-radius: 1px;
+  border-radius: var(--tt-radius-mark);
   background: var(--rich-caret);
-  vertical-align: -0.15em;
   animation: rich-caret 1.1s ease-in-out infinite;
 }
 
-.rich-message__feedback { margin-top: 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; color: var(--rich-muted); font-size: 13px; }
+.rich-message__feedback { margin-top: 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; color: var(--rich-muted); font-size: var(--tt-type-small); }
 .rich-message__feedback:empty { display: none; }
 .rich-message__feedback > span { color: var(--tt-error); }
-.rich-message__feedback-action { min-height: 32px; padding: 0 12px; border: 1px solid var(--tt-border-faint); border-radius: 6px; background: transparent; color: var(--tt-text); font: inherit; font-size: 14px; cursor: pointer; }
+.rich-message__feedback-action { min-height: 32px; padding: 0 12px; border: 1px solid var(--tt-border-faint); border-radius: var(--tt-radius-control); background: transparent; color: var(--tt-text); font: inherit; font-size: var(--tt-type-body); transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease; }
 .rich-message__feedback-action:hover { background: var(--tt-hover); }
 .rich-message__feedback-action:active { background: var(--tt-hover-strong); }
 
@@ -186,12 +252,12 @@
 .rich-attachment__frame:hover, .rich-attachment__frame[aria-expanded='true'] { border-color: var(--tt-hairline); }
 .rich-attachment__frame img { display: block; max-width: 100%; max-height: 100%; object-fit: contain; }
 .rich-attachment figcaption, .rich-attachment__text { display: flex; flex-direction: column; min-width: 0; line-height: 1.35; }
-.rich-attachment__name { overflow: hidden; color: var(--tt-text); font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
-.rich-attachment__meta { color: var(--tt-text-muted); font-size: 12px; }
+.rich-attachment__name { overflow: hidden; color: var(--tt-text); font-size: var(--tt-type-small); text-overflow: ellipsis; white-space: nowrap; }
+.rich-attachment__meta { color: var(--tt-text-muted); font-size: var(--tt-type-caption); }
 .rich-attachment--file { display: flex; align-items: center; gap: 10px; max-width: min(100%, 340px); min-height: 52px; padding: 7px 12px; border: 1px solid var(--tt-border-faint); border-radius: var(--tt-radius-md); background: var(--tt-surface-sunken); }
 .rich-attachment--file > svg { flex: none; color: var(--tt-text-muted); }
 /* Doubled class beats `.thread-message p` inside a user message. */
-.rich-attachments__notice.rich-attachments__notice { margin: 10px 0 0; color: var(--tt-text-muted); font-size: 13px; line-height: 1.5; white-space: normal; }
+.rich-attachments__notice.rich-attachments__notice { margin: 10px 0 0; color: var(--tt-text-muted); font-size: var(--tt-type-small); line-height: 1.5; white-space: normal; }
 
 @keyframes rich-caret { 0%, 100% { opacity: 1; } 50% { opacity: .25; } }
 @keyframes rich-confirm { from { transform: scale(.6); opacity: .4; } to { transform: scale(1); opacity: 1; } }
@@ -199,14 +265,32 @@
 /* Both the system preference and Sotto's own reduced-motion setting hold the caret solid. */
 @media (prefers-reduced-motion: reduce) {
   .rich-message[data-streaming] > p:nth-last-child(2)::after,
-  .rich-message[data-streaming] > :is(ul, ol):nth-last-child(2) > li:last-child::after { animation: none; }
+  .rich-message[data-streaming] > :is(ul, ol):nth-last-child(2) > li:last-child::after,
+  .rich-code[data-writing] .rich-code__scroll > code::after { animation: none; }
   .rich-code__copy, .rich-code__copy[data-copied] svg { transition: none; animation: none; }
 }
 
 :root[data-reduced-motion='on'] .rich-message[data-streaming] > p:nth-last-child(2)::after,
 :root[data-reduced-motion='on'] .rich-message[data-streaming] > :is(ul, ol):nth-last-child(2) > li:last-child::after,
+:root[data-reduced-motion='on'] .rich-code[data-writing] .rich-code__scroll > code::after,
 :root[data-reduced-motion='on'] .rich-code__copy[data-copied] svg { animation: none; }
 :root[data-reduced-motion='on'] .rich-code__copy { transition: none; }
+
+/* Watcher's conversation keeps the look it had: its room is the owner's, and it runs over the night scene (ADR-0126). */
+.watcher-pane .rich-message { --rich-strong: var(--tt-text); --rich-code-string: var(--tt-warning); --rich-code-number: var(--tt-error); --rich-code-title: var(--tt-text); --rich-measure: none; }
+.watcher-pane .rich-message.rich-message p:not(:nth-last-child(2)) { margin-bottom: 12px; }
+.watcher-pane .rich-heading { margin: 20px 0 6px; }
+.watcher-pane .rich-message > .rich-heading:first-child { margin-top: 0; }
+.watcher-pane .rich-message :is(ul, ol) { margin-bottom: 12px; padding-left: 24px; }
+.watcher-pane .rich-message li { margin: 3px 0; padding-left: 2px; }
+.watcher-pane .rich-message li > :is(ul, ol) { margin: 2px 0 4px; }
+.watcher-pane .rich-message blockquote { margin-bottom: 12px; }
+.watcher-pane .rich-message strong { color: inherit; }
+.watcher-pane .rich-message :not(pre) > code { padding: 1px 5px; border: 1px solid var(--rich-rule); background: var(--rich-block); color: var(--rich-code-text); font-size: var(--tt-type-body); }
+.watcher-pane .rich-code { margin: 14px 0; border-color: var(--rich-rule); }
+.watcher-pane .rich-code__bar { min-height: 40px; padding: 4px 4px 4px 14px; border-bottom: 1px solid var(--tt-hairline); background: var(--rich-block-bar); }
+.watcher-pane .rich-code__scroll { padding: 12px 14px 14px; }
+.watcher-pane .rich-table { margin: 14px 0; }
 
 /* ---- image viewer ---- */
 /* A message's images, large, over the thread pane they were sent in; the window when there is no pane. */
@@ -230,18 +314,92 @@
 /* The bar takes the pane header's place, so it drags the window the way the header does. */
 .attachment-viewer__bar { display: flex; flex: none; align-items: center; gap: 12px; min-height: 44px; padding: 4px calc(8px + var(--threads-pane-inset, 0px)) 4px 18px; border-bottom: 1px solid var(--tt-hairline); -webkit-app-region: drag; }
 .attachment-viewer__bar .rich-diagram-viewer__controls { -webkit-app-region: no-drag; }
-.attachment-viewer__title { flex: 1; min-width: 0; margin: 0; overflow: hidden; color: var(--tt-text); font-size: 14px; font-weight: 600; line-height: 1.3; text-overflow: ellipsis; white-space: nowrap; }
-.attachment-viewer__details { margin-left: 10px; color: var(--tt-text-muted); font-size: 12.5px; font-weight: 400; font-variant-numeric: tabular-nums; }
-.rich-code__copy.attachment-viewer__copy { display: inline-flex; gap: 6px; width: auto; padding: 0 10px; font: inherit; font-size: 13px; }
-.attachment-viewer__missing { position: absolute; inset: 0; display: grid; place-items: center; margin: 0; padding: 24px; color: var(--tt-text-muted); font-size: 14px; text-align: center; }
+.attachment-viewer__title { flex: 1; min-width: 0; margin: 0; overflow: hidden; color: var(--tt-text); font-size: var(--tt-type-body); font-weight: 600; line-height: 1.3; text-overflow: ellipsis; white-space: nowrap; }
+.attachment-viewer__details { margin-left: 10px; color: var(--tt-text-muted); font-size: var(--tt-type-caption); font-weight: 400; font-variant-numeric: tabular-nums; }
+.rich-code__copy.attachment-viewer__copy { display: inline-flex; gap: 6px; width: auto; padding: 0 10px; font: inherit; font-size: var(--tt-type-small); }
+.attachment-viewer__missing { position: absolute; inset: 0; display: grid; place-items: center; margin: 0; padding: 24px; color: var(--tt-text-muted); font-size: var(--tt-type-body); text-align: center; }
 .attachment-viewer__strip { display: flex; flex: none; justify-content: safe center; gap: 8px; padding: 10px 16px; overflow-x: auto; border-top: 1px solid var(--tt-hairline); }
-.attachment-viewer__thumb { flex: none; width: 64px; height: 44px; padding: 0; overflow: hidden; border: 2px solid transparent; border-radius: var(--tt-radius-sm); background: var(--tt-surface-sunken); opacity: .6; cursor: pointer; transition: opacity 120ms ease, border-color 120ms ease; }
+.attachment-viewer__thumb { flex: none; width: 64px; height: 44px; padding: 0; overflow: hidden; border: 2px solid transparent; border-radius: var(--tt-radius-sm); background: var(--tt-surface-sunken); opacity: .6; transition: opacity 120ms ease, border-color 120ms ease; }
 .attachment-viewer__thumb:hover { opacity: .85; }
 .attachment-viewer__thumb[aria-current='true'] { border-color: var(--tt-accent); opacity: 1; }
 .attachment-viewer__thumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
+/* The picture and, when the agent placed callouts on it (ADR-0170, part 6), their notes beside it. */
+.attachment-viewer__body { display: flex; flex: 1; min-height: 0; }
+.attachment-viewer__body > .rich-diagram-viewer__viewport { min-width: 0; }
+.attachment-viewer__callouts { flex: none; width: 260px; padding: 14px 16px; overflow-y: auto; border-left: 1px solid var(--tt-hairline); background: var(--tt-surface-elevated); }
+.attachment-viewer__callouts-heading { margin: 0 0 10px; color: var(--tt-text-muted); font-size: var(--tt-type-caption); font-weight: 600; }
+/* Callouts (ADR-0170, part 6): a dashed box in the accent with a numbered pin at its top left, over the picture. */
+.callouts__box { fill: none; stroke: var(--tt-accent); }
+.callouts__pin { fill: var(--tt-accent); }
+.callouts__number { fill: var(--tt-on-accent); font-family: var(--tt-font-ui); font-weight: 700; }
+.attachment-viewer__callout-layer { overflow: visible; }
+.callout-notes { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.callout-notes li { display: flex; gap: 8px; align-items: flex-start; }
+.callout-notes__number { display: grid; flex: none; place-items: center; width: 20px; height: 20px; border-radius: var(--tt-radius-full); background: var(--tt-accent); color: var(--tt-on-accent); font-size: var(--tt-type-caption); font-weight: 700; }
+.callout-notes__note { margin: 0; color: var(--tt-text); font-size: var(--tt-type-small); line-height: 1.4; overflow-wrap: anywhere; }
 /* A narrow pane keeps the image's name readable: Copy image keeps its name for assistive technology but shows its icon alone. */
 @container thread-pane (max-width: 640px) {
+  /* A narrow pane lists the callouts under the picture instead of beside it. */
+  .attachment-viewer__body { flex-direction: column; }
+  .attachment-viewer__callouts { width: auto; max-height: 34%; border-top: 1px solid var(--tt-hairline); border-left: 0; }
   .attachment-viewer__copy > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .rich-code__copy.attachment-viewer__copy { width: 36px; padding: 0; justify-content: center; }
   .attachment-viewer__details { display: none; }
 }
+
+/* An agent's pictures (ADR-0170): its turn's tiles, the size of a sent image's. Waiting, or let go off screen, a tile shows a quiet mark. */
+.thread-media-tiles { margin: 8px 0 14px; }
+.thread-media__placeholder { color: var(--tt-text-muted); opacity: .6; }
+.thread-media__making { position: relative; cursor: default; }
+/* A video an agent wrote, and a GIF's play button (ADR-0170, part 4): played only when pressed. */
+.thread-media { position: relative; }
+.thread-media__video { position: relative; cursor: default; background: var(--tt-surface-sunken); }
+.thread-media__video video { display: block; width: 100%; height: 100%; object-fit: contain; }
+.thread-media__play { position: absolute; top: 50%; left: 50%; display: grid; place-items: center; width: 40px; height: 40px; margin: -20px 0 0 -20px; padding: 0; border: 1px solid var(--tt-border-faint); border-radius: var(--tt-radius-full); background: var(--tt-surface-overlay); color: var(--tt-text); }
+.thread-media__play:hover { border-color: var(--tt-hairline); }
+.thread-media__play--corner { top: 8px; left: auto; right: 8px; width: 28px; height: 28px; margin: 0; }
+/* A picture with callouts (ADR-0170, part 6) fills its tile at its own shape, so the boxes drawn over it land on it; the count sits in a corner. */
+.thread-media__frame--callouts { position: relative; }
+.thread-media__frame--callouts img { width: 100%; height: 100%; object-fit: contain; }
+.thread-media__callouts { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.thread-media__callout-count { position: absolute; top: 6px; right: 6px; min-width: 20px; padding: 1px 7px; border-radius: var(--tt-radius-full); background: var(--tt-accent); color: var(--tt-on-accent); font-size: var(--tt-type-caption); font-weight: 700; text-align: center; pointer-events: none; }
+.thread-media__callout-count--start { right: auto; left: 6px; }
+/* An agent's pictures in its steps (ADR-0170, pictures in steps; Zach's pick A): the newest three at a line's end, small, with a
+   count for the rest. A row keeps room for them beside its time (`.step-pictures__slot`) and the strip is drawn over that room,
+   since its buttons cannot sit inside the row's own button. */
+.step-pictures { display: inline-flex; flex: none; align-items: center; gap: 4px; vertical-align: middle; }
+.step-pictures__thumb {
+  display: grid; flex: none; place-items: center; box-sizing: border-box; width: 34px; height: 24px; min-height: 0; padding: 0; overflow: hidden;
+  border: 1px solid var(--tt-border-faint); border-radius: var(--tt-radius-sm); background: var(--tt-surface-sunken); color: var(--tt-text-muted); cursor: zoom-in;
+  transition: border-color 120ms ease;
+}
+.step-pictures__thumb:hover { border-color: var(--tt-hairline); }
+.step-pictures__thumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.step-pictures__thumb--video { cursor: default; }
+.step-pictures__thumb--video[aria-pressed='true'] { border-color: var(--tt-accent); color: var(--tt-text); }
+.step-pictures__more {
+  flex: none; box-sizing: border-box; min-width: 26px; height: 24px; min-height: 0; padding: 0 5px; border: 1px solid var(--tt-border-faint); border-radius: var(--tt-radius-sm);
+  background: transparent; color: var(--tt-text-muted); font: inherit; font-size: var(--tt-type-small); font-variant-numeric: tabular-nums;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.step-pictures__more:hover:not(:disabled) { background: var(--tt-hover); color: var(--tt-text-2); }
+.step-pictures__slot {
+  display: inline-block; flex: none; height: 24px; anchor-name: --step-pictures;
+  width: calc(var(--step-pictures) * 34px + (var(--step-pictures) - 1) * 4px + var(--step-pictures-more) * 30px);
+}
+.thread-activity__row > .step-pictures { position: absolute; position-anchor: --step-pictures; top: anchor(center); left: anchor(left); translate: 0 -50%; }
+.thread-browser__steps > li > .step-pictures { margin-left: auto; }
+/* A folded browser line keeps room for its run's strip the way a row does, wherever the line stands. */
+.thread-browser { position: relative; anchor-scope: --step-pictures; }
+.thread-browser > .step-pictures { position: absolute; position-anchor: --step-pictures; top: anchor(center); left: anchor(left); translate: 0 -50%; }
+.thread-activity__rows > .thread-browser > .thread-browser__line > .step-pictures__slot { margin-left: auto; }
+.thread-activity__rows > .thread-browser > .thread-browser__line > .step-pictures__slot + .thread-activity__chevron { margin-left: 0; }
+.step-pictures__player { margin: 4px 0 8px 30px; }
+.thread-work > .step-pictures { margin: 0 0 8px; }
+.thread-activity > .step-pictures { margin-left: 4px; }
+
+/* The owl at the easel (ADR-0170): two layers of text the same size, the painting over the easel and the owl. */
+.owl-easel { position: absolute; inset: 0; overflow: hidden; }
+.owl-easel pre { position: absolute; inset: 0; margin: 0; font-family: var(--tt-font-mono); white-space: pre; overflow: hidden; }
+.owl-easel__sketch { color: var(--tt-text-muted); }
+.owl-easel__paint { color: var(--tt-accent); }

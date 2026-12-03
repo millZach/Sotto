@@ -1,4 +1,4 @@
-import React, { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import React, { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react'
 import type { Element, ElementContent, Root } from 'hast'
 import type { MessageDescriptor } from '@lingui/core'
 import { Check, Copy, FileText, Image as ImageIcon, Play } from 'lucide-react'
@@ -14,8 +14,11 @@ import { isFenceClosed } from '../../../shared/diagramSource'
 import { useCopyImage, useTransientFlag, writeClipboard } from './richActions'
 import { useAttachmentSource, type AttachmentOrigin } from './attachmentSources'
 import { AttachmentViewer } from './AttachmentViewer'
+import { isMarkdownPath, isProgramPath, withDriveFirst, withoutLinkLocation } from '../../../shared/files'
+import { rememberLinkOpener } from '../tools/linkedFile'
 import { LinkMenu, useWebLinkRouter, type LinkMenuItem, type WebLinkDestination, type WebLinkResult } from '../tools/webLinks'
 import { highlighterNow, loadHighlighter, type Highlighter } from './codeHighlighter'
+import { DiffBlock } from '../tools/DiffBlock'
 import { leftToRight, shownWords, type LaterWords } from './interfaceWords'
 import { useOwlFeature } from '../state/owlFeature'
 import { useInterfaceLanguageState } from '../state/interfaceLanguage'
@@ -24,6 +27,8 @@ import { formatAttachmentSize } from '../../../shared/attachmentLabels'
 import { runnableBlock, runnableInline } from '../../../shared/runnableCommand'
 import { RunCommandContext, useRunCommand, type RunCommand } from '../tools/runCommand'
 import { flipsBelow } from './ReplyQuoteButton'
+import { rehypeSkillTokens, SkillToken } from './sentSkills'
+import { remarkFileLinks } from './fileLinkSource'
 import './rich-messages.css'
 import './runCommand.css'
 
@@ -41,6 +46,8 @@ export interface MessageContentProps {
   readonly onOpenLink?: (url: string) => Promise<LinkOpenResult> | LinkOpenResult
   /** An agent's reply: its commands offer Run when the surrounding thread pane can run them (ADR-0139). */
   readonly commands?: boolean
+  /** A message the user sent: a skill it names shows as the pill the composer drew (`SentSkillsContext`). */
+  readonly skills?: boolean
 }
 
 export interface AttachmentPreviewsProps {
@@ -83,11 +90,11 @@ export function localFilePath(raw: string | undefined): string | null {
       const url = new URL(value)
       if (url.host && url.host !== 'localhost') return null
       value = url.pathname
-      // file:///C:/Users becomes /C:/Users; Windows wants the drive first.
-      if (/^\/[a-z]:\//iu.test(value)) value = value.slice(1)
     } catch { return null }
   }
   try { value = decodeURIComponent(value) } catch { /* Kept as written: a literal % in a file name. */ }
+  // file:///C:/Users and Codex's </D:/Projects/notes.md> both lead with a slash; Windows wants the drive first.
+  value = withDriveFirst(value)
   // A network share or device path (\\host, //host, \\?\) would reach the network.
   if (/^[\\/]{2}/u.test(value)) return null
   // Any other scheme (http:, javascript:, vscode:) is not a file here; a Windows drive letter is, and so is a file named
@@ -96,6 +103,9 @@ export function localFilePath(raw: string | undefined): string | null {
   // eslint-disable-next-line no-control-regex -- File paths must reject NUL and control bytes.
   return value && !/[\x00-\x1f\x7f]/u.test(value) && !/\p{Bidi_Control}/u.test(value) ? value : null
 }
+
+/** A file's own name from a path a link wrote, without a trailing line or heading. */
+const fileNameOf = (path: string): string => { const bare = withoutLinkLocation(path).replace(/[\\/]+$/u, ''); return bare.slice(Math.max(bare.lastIndexOf('/'), bare.lastIndexOf('\\')) + 1) || path }
 
 /** The file manager by its own name on each platform: File Explorer first, Finder on a Mac, the file manager on Linux. */
 const fileManager = (): string => {
@@ -128,6 +138,18 @@ interface LinkActions {
   readonly menu: (url: string, anchor: HTMLElement, at: { x: number; y: number }) => void
   /** Shows a linked file in its folder, when this message is in a thread that can. */
   readonly reveal?: ((path: string) => void) | undefined
+  /** Opens a Markdown file in the side panel (ADR-0120, November 3 amendment); absent where that is not on or not possible. */
+  readonly markdown?: ((path: string, opener: HTMLElement) => void) | undefined
+  /**
+   * A press on a link to any other file (ADR-0120, November 12 amendment): opened in its own app on this computer, or
+   * shown in its folder when it is a program, and shown in Files when it is on a paired host. Absent with `reveal`.
+   */
+  readonly file?: ((path: string, opener: HTMLElement) => void) | undefined
+  /** Whether a link's file is on a paired host, which words what a press does. */
+  readonly onHost?: ((path: string) => boolean) | undefined
+  /** Shows a file on a paired host in Files and saves it to this computer. */
+  readonly download?: ((path: string, opener: HTMLElement) => void) | undefined
+  readonly fileMenu?: ((path: string, anchor: HTMLElement, at: { x: number; y: number }) => void) | undefined
 }
 const LinkContext = createContext<LinkActions>({ open: () => undefined, menu: () => undefined })
 /** The Markdown being rendered, so a fenced diagram can tell whether its closing fence has arrived. */
@@ -203,6 +225,25 @@ function clippingAncestor(element: HTMLElement): HTMLElement | null {
   return null
 }
 
+/**
+ * Which sides of a code block hold lines cut off by its edge: `end`, `start`, both, or none. A pixel of slack keeps a
+ * line that ends at the edge, or a fractional width, from reading as more.
+ */
+export function sidewaysMore(scrollLeft: number, scrollWidth: number, clientWidth: number): string | undefined {
+  const hidden = scrollWidth - clientWidth
+  if (hidden <= 1) return undefined
+  const sides = [scrollLeft > 1 ? 'start' : '', scrollLeft < hidden - 1 ? 'end' : ''].filter(Boolean)
+  return sides.length ? sides.join(' ') : undefined
+}
+
+function markSidewaysMore(pre: HTMLElement): void {
+  const more = sidewaysMore(Math.abs(pre.scrollLeft), pre.scrollWidth, pre.clientWidth)
+  const holder = pre.parentElement
+  if (!holder) return
+  if (more === undefined) delete holder.dataset.more
+  else if (holder.dataset.more !== more) holder.dataset.more = more
+}
+
 /** The gap between the command's chip and its Run button, as in the prototype. */
 const RUN_GAP_PX = 7
 
@@ -231,9 +272,13 @@ function RunnableInline({ command, run, children }: { readonly command: string; 
   </span>
 }
 
-export const CodeBlock = memo(function CodeBlock({ code, language, cut, anchorEnd = false, run }: {
+export const CodeBlock = memo(function CodeBlock({ code, language, cut, anchorEnd = false, run, writing = false, lines }: {
   code: string; language: string | undefined
+  /** Draws only the code's first lines, as a step's long output does until a press shows the rest; Copy still takes it whole. */
+  readonly lines?: number | undefined
   readonly cut?: CodeBlockCut | undefined
+  /** The reply is still writing this block: its fence has not closed, so its last line carries the reply's caret. */
+  readonly writing?: boolean | undefined
   /** Offers Run beside Copy when the block holds shell input (ADR-0139). */
   readonly run?: RunCommand | undefined
   /** Opens scrolled to its end, and keeps the same lines in view as the code above them grows, as command output does. */
@@ -255,7 +300,20 @@ export const CodeBlock = memo(function CodeBlock({ code, language, cut, anchorEn
     const pre = scroll.current
     if (anchorEnd && pre) pre.scrollTop = Math.max(0, pre.scrollHeight - pre.clientHeight - fromEnd.current)
   }, [anchorEnd, code, cut?.keep])
-  const highlighted = useMemo(() => highlight(code, language, highlighter), [code, language, highlighter])
+  const drawnCode = useMemo(() => lines === undefined ? code : code.split('\n').slice(0, lines).join('\n'), [code, lines])
+  const highlighted = useMemo(() => highlight(drawnCode, language, highlighter), [drawnCode, language, highlighter])
+  // Lines that run past the block's edge fade there, so a reader sees there is more; the attribute is written on the
+  // element, so scrolling sideways draws nothing again in React.
+  useLayoutEffect(() => {
+    const pre = scroll.current
+    if (!pre) return
+    const mark = (): void => markSidewaysMore(pre)
+    mark()
+    pre.addEventListener('scroll', mark, { passive: true })
+    const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(mark)
+    resize?.observe(pre)
+    return () => { pre.removeEventListener('scroll', mark); resize?.disconnect() }
+  }, [highlighted, cut?.keep])
   const command = run && !cut ? runnableBlock(code, language) : null
   const [runState, pressRun] = useRunState(run, command)
   const { i18n, t } = useLingui()
@@ -264,7 +322,7 @@ export const CodeBlock = memo(function CodeBlock({ code, language, cut, anchorEn
   const feedback = outcome === null ? null : copied ? t`Copied` : t`Copy failed`
   const copy = (): void => { if (!cut) void writeClipboard(code).then(() => showOutcome('copied'), () => showOutcome('failed')) }
   const marker = cut ? <span className="activity-body__cut">{cut.line}</span> : null
-  return <div className="rich-code" data-language={language} data-cut={cut?.keep}>
+  return <div className="rich-code" data-language={language} data-cut={cut?.keep} data-writing={writing || undefined}>
     <div className="rich-code__bar">
       <span className="rich-code__language">{label}</span>
       <span className="rich-code__status" role="status" aria-live="polite">{feedback || cut?.status}</span>
@@ -273,17 +331,23 @@ export const CodeBlock = memo(function CodeBlock({ code, language, cut, anchorEn
         {BLOCK_RUN[runState].icon}<span>{i18n._(BLOCK_RUN[runState].text)}</span>
       </button> : null}
       <button type="button" className="rich-code__copy tt-focusable" data-copied={copied || undefined} aria-disabled={cut ? true : undefined}
-        aria-label={cut
-          ? language ? t({ message: `Copy ${label} code, once the rest arrives`, comment: '{label} is the code\'s language, such as TypeScript.' }) : t`Copy code, once the rest arrives`
-          : language ? t({ message: `Copy ${label} code`, comment: '{label} is the code\'s language, such as TypeScript.' }) : t`Copy code`}
+        aria-label={language === 'output'
+          // What an opened step printed, in its well beside the command's own Copy, so the name says which it copies.
+          ? cut ? t({ message: 'Copy the output, once the rest arrives', comment: 'Copies what an opened step printed, once all of it has arrived.' })
+            : t({ message: 'Copy the output', comment: 'The accessible name of the button that copies what an opened step printed.' })
+          : cut
+            ? language ? t({ message: `Copy ${label} code, once the rest arrives`, comment: '{label} is the code\'s language, such as TypeScript.' }) : t`Copy code, once the rest arrives`
+            : language ? t({ message: `Copy ${label} code`, comment: '{label} is the code\'s language, such as TypeScript.' }) : t`Copy code`}
         title={cut ? t`Copy works once the rest arrives` : t`Copy code`} onClick={copy}>
         {copied ? <Check size={15} aria-hidden="true" /> : <Copy size={15} aria-hidden="true" />}
       </button>
     </div>
-    <pre ref={scroll} className="rich-code__scroll" tabIndex={0} aria-label={t({ message: `${label} code block`, comment: '{label} is the code\'s language, such as TypeScript, or the word "Code".' })}
-      onScroll={anchorEnd ? event => { const pre = event.currentTarget; fromEnd.current = pre.scrollHeight - pre.clientHeight - pre.scrollTop } : undefined}>
-      <code className={language ? `hljs language-${language}` : 'hljs'}>{cut?.keep === 'end' ? <>{marker}{'\n'}</> : null}{highlighted}{cut?.keep === 'start' ? <>{'\n'}{marker}</> : null}</code>
-    </pre>
+    <div className="rich-code__body">
+      <pre ref={scroll} className="rich-code__scroll" tabIndex={0} aria-label={t({ message: `${label} code block`, comment: '{label} is the code\'s language, such as TypeScript, or the word "Code".' })}
+        onScroll={anchorEnd ? event => { const pre = event.currentTarget; fromEnd.current = pre.scrollHeight - pre.clientHeight - pre.scrollTop } : undefined}>
+        <code className={language ? `hljs language-${language}` : 'hljs'}>{cut?.keep === 'end' ? <>{marker}{'\n'}</> : null}{highlighted}{cut?.keep === 'start' ? <>{'\n'}{marker}</> : null}</code>
+      </pre>
+    </div>
   </div>
 })
 
@@ -299,19 +363,71 @@ function MarkdownCodeBlock({ source, language, start, end }: { source: string; l
   const run = useRunCommand()
   const { text, streaming } = useContext(MarkdownSourceContext)
   const complete = !streaming || (start !== undefined && end !== undefined && isFenceClosed(text.slice(start, end)))
-  return <CodeBlock code={source} language={language} run={complete ? run : undefined} />
+  // A finished diff is drawn the way Changes draws one. Until its fence closes it stays text, so a chunk reads nothing.
+  if (language === 'diff' && complete) return <DiffBlock diff={source} />
+  return <CodeBlock code={source} language={language} run={complete ? run : undefined} writing={!complete} />
 }
+
+/** What a link to a Markdown file does: a press opens it in the side panel, and its menu offers the folder and the path. */
+function markdownLinkProps(file: string, { markdown, fileMenu }: LinkActions, label: string) {
+  return fileLinkProps(file, markdown, fileMenu, label, label)
+}
+
+/** What a link to a file does: a press, or Enter, does `press`, and a right-click, Shift+F10 or the menu key opens its menu. */
+function fileLinkProps(file: string, press: ((path: string, opener: HTMLElement) => void) | undefined, fileMenu: LinkActions['fileMenu'], title: string, label: string) {
+  const beside = (element: HTMLElement): { x: number; y: number } => { const rect = element.getBoundingClientRect(); return { x: rect.left, y: rect.bottom + 4 } }
+  return {
+    title, 'aria-label': label,
+    onClick: (event: MouseEvent<HTMLElement>) => press?.(file, event.currentTarget),
+    onAuxClick: (event: MouseEvent<HTMLElement>) => event.preventDefault(),
+    onContextMenu: (event: MouseEvent<HTMLElement>) => {
+      event.preventDefault()
+      // A keyboard-invoked context menu reports no pointer position, so it opens beside the link.
+      fileMenu?.(file, event.currentTarget, event.clientX === 0 && event.clientY === 0 ? beside(event.currentTarget) : { x: event.clientX, y: event.clientY })
+    },
+    onKeyDown: (event: KeyboardEvent<HTMLElement>) => {
+      if (event.key === 'Enter') { event.preventDefault(); press?.(file, event.currentTarget) }
+      else if ((event.key === 'F10' && event.shiftKey) || event.key === 'ContextMenu') { event.preventDefault(); fileMenu?.(file, event.currentTarget, beside(event.currentTarget)) }
+    },
+  }
+}
+
+/**
+ * What a press on a link to a file other than a side-panel Markdown file does, in the link's own words: shown in Files
+ * for a file on a paired host, shown in its folder for a program, which is never opened, and opened otherwise.
+ */
+function useFileLinkProps(file: string | null, actions: LinkActions) {
+  const { t } = useLingui()
+  if (file === null || !actions.reveal) return null
+  const { reveal } = actions
+  const manager = fileManager()
+  const press = actions.file ?? ((path: string) => reveal(path))
+  if (actions.file && actions.onHost?.(file)) {
+    const label = t({ message: `Show ${ph({ file: leftToRight(file) })} in Files`, comment: '{file} is a path to a file on another computer. Files is the Tools surface.' })
+    return fileLinkProps(file, press, actions.fileMenu, label, label)
+  }
+  if (actions.file && !isProgramPath(file)) {
+    const label = t({ message: `Open ${ph({ file: leftToRight(file) })}`, comment: '{file} is a path. A press opens the file in its own app, or the folder.' })
+    return fileLinkProps(file, press, actions.fileMenu, label, label)
+  }
+  return fileLinkProps(file, press, actions.fileMenu, t({ message: `Show in ${manager}: ${ph({ file: leftToRight(file) })}`, comment: '{manager} is File Explorer, Finder or the file manager; {file} is a path.' }),
+    t({ message: `Show ${ph({ file: leftToRight(file) })} in ${manager}`, comment: '{manager} is File Explorer, Finder or the file manager; {file} is a path.' }))
+}
+
+/** Inline code that names a Markdown file by a relative path: `README.md`, `docs/plan.md:12`. Spaces and shell characters make it something else. */
+const MARKDOWN_CODE_PATH = /^[^\s`'"<>|*?;&$()]+\.(?:md|markdown|mdown)(?::\d+(?:[:-]\d+)?|#L\d+\S*)?$/iu
 
 function MarkdownLink({ href, title, children }: { href?: string | undefined; title?: string | undefined; children?: ReactNode }): ReactNode {
   const { t } = useLingui()
-  const { open, menu, reveal } = useContext(LinkContext)
+  const actions = useContext(LinkContext)
+  const { open, menu, reveal, markdown } = actions
   const url = safeLinkUrl(href)
-  const file = !url && reveal ? localFilePath(href) : null
-  const manager = fileManager()
+  const file = !url && (reveal || markdown) ? localFilePath(href) : null
+  const fileProps = useFileLinkProps(file, actions)
+  // No href here either: the side panel reads the file, and the window never navigates to it.
+  if (file && markdown && isMarkdownPath(file)) return <a className="rich-link tt-focusable" role="link" tabIndex={0} {...markdownLinkProps(file, actions, t({ message: `Open ${ph({ file: leftToRight(file) })} in the side panel`, comment: '{file} is a path to a Markdown file.' }))}>{children}</a>
   // No href: a file path never becomes something the window could navigate to.
-  if (file && reveal) return <a className="rich-link tt-focusable" role="link" tabIndex={0} title={t({ message: `Show in ${manager}: ${ph({ file: leftToRight(file) })}`, comment: '{manager} is File Explorer, Finder or the file manager; {file} is a path.' })}
-    aria-label={t({ message: `Show ${ph({ file: leftToRight(file) })} in ${manager}`, comment: '{manager} is File Explorer, Finder or the file manager; {file} is a path.' })}
-    onClick={() => reveal(file)} onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); reveal(file) } }}>{children}</a>
+  if (fileProps) return <a className="rich-link tt-focusable" role="link" tabIndex={0} {...fileProps}>{children}</a>
   // The reason is read with the text, not only on hover, so keyboard and screen reader users get it too.
   if (!url) return <span className="rich-link rich-link--inert" title={href ? t`Not a web link: ${href}` : undefined}>{children}{href ? <span className="tt-visually-hidden">{' '}{t`(link not opened: not a web address)`}</span> : null}</span>
   return <a className="rich-link tt-focusable" href={url} rel="noopener noreferrer" target="_blank" title={title || url}
@@ -354,20 +470,20 @@ const InsideLink = createContext(false)
  * shell command offers Run (ADR-0139); a lone path stays a file link, so a press still does one thing.
  */
 function InlineCode({ node, children }: { node?: Element | undefined; children?: ReactNode }): ReactNode {
-  const { reveal } = useContext(LinkContext)
+  const actions = useContext(LinkContext)
+  const { reveal, markdown } = actions
   const run = useRunCommand()
   const insideLink = useContext(InsideLink)
   const text = typeof children === 'string' ? children.trim() : ''
-  const file = reveal && !insideLink && /^(?:~[\\/]|\/[^/\s]+\/|[a-z]:[\\/])\S*$/iu.test(text) ? localFilePath(text) : null
+  const file = !insideLink && (reveal && /^(?:~[\\/]|\/[^/\s]+\/|[a-z]:[\\/])\S*$/iu.test(text) || markdown && MARKDOWN_CODE_PATH.test(text)) ? localFilePath(text) : null
   const { t } = useLingui()
+  const fileProps = useFileLinkProps(file, actions)
   // What runs is the span's own text, the same characters the reply shows.
   const command = !file && run && !insideLink ? runnableInline(hastText(node)) : null
   if (run && command !== null) return <RunnableInline command={command} run={run}>{children}</RunnableInline>
-  if (!file || !reveal) return <code>{children}</code>
-  const manager = fileManager()
-  return <code className="rich-link tt-focusable" role="link" tabIndex={0} title={t({ message: `Show in ${manager}: ${ph({ file: leftToRight(file) })}`, comment: '{manager} is File Explorer, Finder or the file manager; {file} is a path.' })}
-    aria-label={t({ message: `Show ${ph({ file: leftToRight(file) })} in ${manager}`, comment: '{manager} is File Explorer, Finder or the file manager; {file} is a path.' })}
-    onClick={() => reveal(file)} onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); reveal(file) } }}>{children}</code>
+  if (file && markdown && isMarkdownPath(file)) return <code className="rich-link tt-focusable" role="link" tabIndex={0} {...markdownLinkProps(file, actions, t({ message: `Open ${ph({ file: leftToRight(file) })} in the side panel`, comment: '{file} is a path to a Markdown file.' }))}>{children}</code>
+  if (!fileProps) return <code>{children}</code>
+  return <code className="rich-link tt-focusable" role="link" tabIndex={0} {...fileProps}>{children}</code>
 }
 
 // Every URL-bearing element is rendered by a component below, which vets it before it reaches the DOM.
@@ -395,8 +511,10 @@ const components: Components = {
       : i18n._(msg({ message: 'Not done', comment: 'An unticked task in a Markdown task list.' }))} />
     : null,
   h1: heading(3, 1), h2: heading(4, 2), h3: heading(5, 3), h4: heading(6, 4), h5: heading(6, 5), h6: heading(6, 6),
+  span: ({ node, ...props }) => typeof node?.properties.dataSkillToken === 'string' ? <SkillToken token={node.properties.dataSkillToken}>{props.children}</SkillToken> : <span {...props} />,
 }
-const remarkPlugins = [remarkGfm]
+const remarkPlugins = [remarkGfm, remarkFileLinks]
+const skillPlugins = [rehypeSkillTokens]
 
 const BLOCK_FENCE = /^ {0,3}(`{3,}|~{3,})/u
 const BLOCK_FENCE_END = /^ {0,3}(`{3,}|~{3,})[ \t]*$/u
@@ -462,18 +580,18 @@ export function splitStreamingMarkdown(text: string): string[] {
 }
 
 /** One parse unit. Memoized so an appended chunk only re-parses the block it lands in. */
-const MarkdownSegment = memo(function MarkdownSegment({ source, streaming }: { source: string; streaming: boolean }): ReactNode {
+const MarkdownSegment = memo(function MarkdownSegment({ source, streaming, skills }: { source: string; streaming: boolean; skills: boolean }): ReactNode {
   // Its tables and task boxes are named in the interface language, so it draws again when that changes.
   useInterfaceLanguageState()
   // Node offsets are relative to this segment, so a fenced diagram is told its own source.
   const markdownSource = useMemo(() => ({ text: source, streaming }), [source, streaming])
   return <MarkdownSourceContext.Provider value={markdownSource}>
-    <ReactMarkdown remarkPlugins={remarkPlugins} components={components} urlTransform={urlTransform}>{source}</ReactMarkdown>
+    <ReactMarkdown remarkPlugins={remarkPlugins} rehypePlugins={skills ? skillPlugins : undefined} components={components} urlTransform={urlTransform}>{source}</ReactMarkdown>
   </MarkdownSourceContext.Provider>
 })
 
 /** Renders one message's text as safe Markdown. Raw HTML stays literal text; only vetted web links are links. */
-export const MessageContent = memo(function MessageContent({ text, streaming = false, onOpenLink, commands = false }: MessageContentProps): ReactNode {
+export const MessageContent = memo(function MessageContent({ text, streaming = false, onOpenLink, commands = false, skills = false }: MessageContentProps): ReactNode {
   const { t } = useLingui()
   const runCommand = useRunCommand()
   const [failedLink, setFailedLink] = useState<string | null>(null)
@@ -484,6 +602,8 @@ export const MessageContent = memo(function MessageContent({ text, streaming = f
   const copyFeedback = copyOutcome === 'copied' ? t`Link copied` : copyOutcome === 'failed' ? t`Could not copy the link` : null
   const router = useWebLinkRouter()
   const revealLinks = useOwlFeature('reveal-linked-files')
+  const markdownPanel = useOwlFeature('markdown-side-panel')
+  const [fileMenu, setFileMenu] = useState<{ path: string; anchor: HTMLElement; at: { x: number; y: number } } | null>(null)
   const opener = useRef<(url: string, destination?: WebLinkDestination) => Promise<WebLinkResult> | WebLinkResult>(openWithBridge)
   opener.current = onOpenLink ?? ((url, destination) => router.open(url, destination))
   const context = useMemo<LinkActions>(() => ({
@@ -502,7 +622,36 @@ export const MessageContent = memo(function MessageContent({ text, streaming = f
       setLinkNotice(null)
       void router.revealFile?.(path).then(result => setLinkNotice(result.message ?? null), () => setLinkNotice(msg`Sotto could not show this file. Nothing was opened.`))
     } : undefined,
-  }), [router, revealLinks])
+    // Opening Markdown files in the side panel is an Owl feature (ADR-0120, November 3 amendment): while it is off they show in their folder.
+    markdown: markdownPanel && router.openFile ? (path, opener) => {
+      setFailedLink(null)
+      setLinkNotice(null)
+      rememberLinkOpener(opener)
+      router.openFile?.(path)
+    } : undefined,
+    // Opening a linked file, and showing one on a paired host in Files, are the same Owl feature (ADR-0120, November 12 amendment).
+    file: revealLinks && router.revealFile && (router.openInApp || router.showHostFile) ? (path, opener) => {
+      setFailedLink(null)
+      setLinkNotice(null)
+      if (router.fileOnHost?.(path)) {
+        rememberLinkOpener(opener)
+        void (router.showHostFile?.(path) ?? Promise.resolve<WebLinkResult>({ ok: false })).then(result => setLinkNotice(result.message ?? null), () => setLinkNotice(msg`Sotto could not show this file. Nothing was opened.`))
+        return
+      }
+      const name = leftToRight(fileNameOf(path))
+      void (router.openInApp?.(path) ?? Promise.resolve<WebLinkResult & { shown?: boolean }>({ ok: false })).then(
+        result => setLinkNotice(result.shown ? msg({ message: `${name} is a program or script, so it was shown in its folder. Nothing was run.`, comment: '{name} is a file name.' }) : result.message ?? null),
+        () => setLinkNotice(msg`Sotto could not open this file. Nothing was opened.`))
+    } : undefined,
+    onHost: path => router.fileOnHost?.(path) === true,
+    download: revealLinks && router.showHostFile ? (path, opener) => {
+      setFailedLink(null)
+      setLinkNotice(null)
+      rememberLinkOpener(opener)
+      void router.showHostFile?.(path, true).then(result => setLinkNotice(result.message ?? null), () => setLinkNotice(msg`Sotto could not download this file. Nothing was saved. Try again.`))
+    } : undefined,
+    fileMenu: (path, anchor, at) => setFileMenu({ path, anchor, at }),
+  }), [router, revealLinks, markdownPanel])
   const menuItems = (url: string): LinkMenuItem[] => {
     const web = !url.startsWith('mailto:')
     return [
@@ -512,6 +661,25 @@ export const MessageContent = memo(function MessageContent({ text, streaming = f
     ]
   }
   const closeLinkMenu = useMemo(() => () => setLinkMenu(null), [])
+  const closeFileMenu = useMemo(() => () => setFileMenu(null), [])
+  const fileMenuItems = ({ path, anchor }: { path: string; anchor: HTMLElement }): LinkMenuItem[] => {
+    const manager = fileManager()
+    const sidePanel = context.markdown !== undefined && isMarkdownPath(path)
+    // A file on a paired host is shown in Files and can be saved here; nothing on this computer can open or show it.
+    const onHost = context.file !== undefined && context.onHost?.(path) === true
+    return [
+      ...(sidePanel ? [{ id: 'open', label: t`Open in side panel`, run: () => context.markdown?.(path, anchor) }] : []),
+      ...(onHost ? [
+        ...(sidePanel ? [] : [{ id: 'files', label: t({ message: 'Show in Files', comment: 'Shows a file on another computer in the Tools surface named Files.' }), run: () => context.file?.(path, anchor) }]),
+        ...(context.download ? [{ id: 'download', label: t({ message: 'Download', comment: 'Saves a file on another computer to this computer\'s Downloads folder.' }), run: () => context.download?.(path, anchor) }] : []),
+      ] : [
+        // A program is never opened from a link, so Open is not offered for one.
+        ...(context.file && !isProgramPath(path) ? [{ id: 'app', label: t({ message: 'Open', comment: 'Opens a file in its own app, or a folder in the file manager.' }), run: () => context.file?.(path, anchor) }] : []),
+        ...(context.reveal ? [{ id: 'show', label: t({ message: `Show in ${manager}`, comment: '{manager} is File Explorer, Finder or the file manager.' }), run: () => context.reveal?.(path) }] : []),
+      ]),
+      { id: 'copy', label: t`Copy path`, run: () => { void writeClipboard(path).then(() => setLinkNotice(msg`Path copied.`), () => setLinkNotice(msg`Could not copy the path.`)) } },
+    ]
+  }
   const copyFailedLink = (): void => {
     if (!failedLink) return
     void writeClipboard(failedLink).then(() => { setFailedLink(null); showCopyOutcome('copied') }, () => showCopyOutcome('failed'))
@@ -524,18 +692,19 @@ export const MessageContent = memo(function MessageContent({ text, streaming = f
   const menuHost = linkMenu ? linkLabel(linkMenu.url) : ''
   return <LinkContext.Provider value={context}><RunCommandContext.Provider value={commands ? runCommand : undefined}>
     <div className="rich-message" data-streaming={streaming || undefined} aria-busy={streaming || undefined}>
-      {segments.map((source, index) => <MarkdownSegment key={index} source={source} streaming={streaming && index === segments.length - 1} />)}
+      {segments.map((source, index) => <MarkdownSegment key={index} source={source} streaming={streaming && index === segments.length - 1} skills={skills} />)}
       <div className="rich-message__feedback" role="status" aria-live="polite">
         {failedLink ? <><span>{shownWords(linkNotice) ?? t({ message: `Could not open ${failedHost}.`, comment: '{failedHost} is a web site\'s host name or an email address.' })}</span><button type="button" className="rich-message__feedback-action tt-focusable" onClick={copyFailedLink}>{t`Copy link`}</button></> : shownWords(linkNotice) ?? copyFeedback}
       </div>
     </div>
+    {fileMenu ? <LinkMenu at={fileMenu.at} label={t({ message: `Link: ${ph({ file: leftToRight(fileMenu.path) })}`, comment: '{file} is a path to a file.' })} items={fileMenuItems(fileMenu)} returnFocus={fileMenu.anchor} onClose={closeFileMenu} /> : null}
     {linkMenu ? <LinkMenu at={linkMenu.at} label={t`Link: ${menuHost}`} items={menuItems(linkMenu.url)} returnFocus={linkMenu.anchor} onClose={closeLinkMenu} /> : null}
   </RunCommandContext.Provider></LinkContext.Provider>
 })
 
 /** The name a tile shows: bidirectional controls dropped, so "gpj.exe" cannot read as "exe.jpg". */
 const attachmentName = (attachment: MessageAttachment): string => attachment.name.replace(BIDI_CONTROLS, '') || i18n._(msg({ message: 'Attachment', comment: 'An attachment with no name.' }))
-const attachmentDetails = (attachment: MessageAttachment, anyFile = false): string =>
+export const attachmentDetails = (attachment: MessageAttachment, anyFile = false): string =>
   [anyFile ? fileTypeLabel(attachment.mimeType, attachmentName(attachment)) : attachmentTypeLabel(attachment.mimeType), formatAttachmentSize(attachment.sizeBytes)].filter(Boolean).join(' · ')
 
 /**
@@ -588,7 +757,7 @@ function AttachmentTile({ attachment, origin, onOpen, onShown, anyFile }: {
         <img src={source} alt={name} decoding="async" draggable={false} onError={() => setFailed(true)} />
       </button>
       <figcaption><span className="rich-attachment__name" title={name}>{name}</span>
-        {(feedback ?? details) && <span className="rich-attachment__meta" role="status" aria-live="polite">{feedback ?? details}</span>}</figcaption>
+        {(feedback ?? details) && <span className="rich-attachment__meta" role="status" aria-live="polite" data-feedback={feedback ? '' : undefined}>{feedback ?? details}</span>}</figcaption>
       {menuAt ? <LinkMenu at={menuAt} label={t`Image: ${name}`} items={menuItems} returnFocus={frame.current} onClose={() => setMenuAt(null)} /> : null}
     </figure>
   }

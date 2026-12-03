@@ -1,3 +1,5 @@
+import type { TeammateMessage } from '../../../shared/teams'
+import { TeammateMessages } from './TeammateMessages'
 import React, { createContext, useContext, useId, useMemo, type ReactNode } from 'react'
 import { CheckCheck, Laptop, Play, Send, Server, Square, type LucideIcon } from 'lucide-react'
 import { i18n, type MessageDescriptor } from '@lingui/core'
@@ -5,12 +7,17 @@ import { msg } from '@lingui/core/macro'
 import { Trans, useLingui } from '@lingui/react/macro'
 import type { AgentMessage, ProviderId } from '../../../shared/agents'
 import type { WatcherOperation, WatcherThreadTarget } from '../../../shared/watcher'
-import { isShownReply, type WatcherTakeover } from '../../../shared/watcherRoom'
+import type { WatcherMergeTurnOverride, WatcherTakeover } from '../../../shared/watcherRoom'
+import type { ThreadMoveCard, ThreadMoveProposal } from '../../../shared/threadMoves'
 import type { WorkerPlacementReceipt } from '../../../shared/workerMachine'
 import { SottoMark } from '../components/SottoMark'
 import { ProviderMark } from '../agents/ProviderMark'
 import { clockLabel } from '../agents/threadFacts'
 import { WatcherAsks, type WatcherAskPlacement } from './WatcherAsks'
+import { WatcherMoveCards, WatcherMoveProposals } from './MoveThreads'
+import { WatcherQuestionCards } from './WatcherQuestions'
+import type { WatcherQuestion } from '../../../shared/watcherQuestions'
+import type { ByMessage, ByOperation } from './watcherConversationWork'
 import { t } from '@lingui/core/macro'
 
 /** A thread as a receipt card or a takeover line names it: what the window knows of it now. */
@@ -37,15 +44,27 @@ export interface ConversationThread {
  * the user, by the message they go under. Only Watcher's pane provides it.
  */
 export interface WatcherConversation {
-  readonly receipts: ReadonlyMap<string, readonly WatcherOperation[]>
-  readonly takeovers: ReadonlyMap<string, readonly WatcherTakeover[]>
+  readonly receipts: ByMessage<WatcherOperation>
+  readonly takeovers: ByMessage<WatcherTakeover>
   /**
    * The requests each message's wake-up said waited on the user, answered on their cards here (answering in Watcher's
    * conversation). What the cards answer with comes from `WatcherAskAnsweringContext`, which changes with every update.
    */
   readonly asks?: ReadonlyMap<string, readonly WatcherAskPlacement[]> | undefined
+  /**
+   * The moves Sotto ran for the user (#1178), after the turn each was confirmed in: only while Work across machines is on.
+   */
+  readonly moves?: ReadonlyMap<string, readonly ThreadMoveCard[]> | undefined
+  /** Watcher's proposals from the user's words (#1178 part 3), after the turn that made each: only while Work across machines is on. */
+  readonly proposals?: ReadonlyMap<string, readonly ThreadMoveProposal[]> | undefined
+  /** Watcher's own questions (#2228), under the last message shown from before Watcher asked. */
+  readonly questions?: ReadonlyMap<string, readonly WatcherQuestion[]> | undefined
+  /** A teammate's messages (ADR-0187), under the message each came after: only while Teams is on. */
+  readonly teammates?: ReadonlyMap<string, readonly TeammateMessage[]> | undefined
   /** Where each start was placed, by operation ID (#1032): only while Work across machines is on, and only this run's. */
-  readonly placements?: ReadonlyMap<string, WorkerPlacementReceipt> | undefined
+  readonly placements?: ByOperation<WorkerPlacementReceipt> | undefined
+  /** Each GO MERGE that went while the merge train held its turn, by operation ID (#2229): what held it and Watcher's reason, this run's only. */
+  readonly overrides?: ByOperation<MergeTurnOverride> | undefined
   readonly describe: (target: WatcherThreadTarget) => ConversationThread
   /** A press on a thread's name: beside Watcher, or with Shift in the Threads room, as everywhere in the room. */
   readonly press: (threadId: string) => Pick<React.ButtonHTMLAttributes<HTMLButtonElement>, 'onClick' | 'onKeyDown'>
@@ -56,30 +75,11 @@ export const WatcherConversationContext = createContext<WatcherConversation | nu
  * The replies that carry receipt cards, which the transcript keeps in view rather than fold with the turn's work. Null
  * outside Watcher's own pane.
  */
-export function useRepliesKeptInView(): ReadonlySet<string> | null {
+export function useRepliesKeptInView(): Pick<ReadonlySet<string>, 'has'> | null {
   const conversation = useContext(WatcherConversationContext)
-  const receipts = conversation?.receipts, asks = conversation?.asks
-  return useMemo(() => receipts === undefined ? null : new Set([...receipts.keys(), ...asks?.keys() ?? []]), [receipts, asks])
-}
-
-/**
- * Where each takeover line goes: after the last reply of the Watcher turn it happened in, the turn begun by the last of
- * the user's messages before it, or after that message while the turn has no reply. A line from before every message
- * there is follows the first.
- */
-export function placeTakeovers(messages: readonly AgentMessage[], takeovers: readonly WatcherTakeover[]): ReadonlyMap<string, readonly WatcherTakeover[]> {
-  const placed = new Map<string, WatcherTakeover[]>()
-  if (messages.length === 0) return placed
-  for (const line of takeovers) {
-    const at = Date.parse(line.at)
-    const user = messages.findLastIndex(message => message.role === 'user' && Date.parse(message.createdAt) <= at)
-    let anchor = messages[Math.max(0, user)]!.id
-    if (user >= 0) for (let index = user + 1; index < messages.length && messages[index]!.role !== 'user'; index++) {
-      if (isShownReply(messages[index]!)) anchor = messages[index]!.id
-    }
-    placed.set(anchor, [...placed.get(anchor) ?? [], line])
-  }
-  return placed
+  const receipts = conversation?.receipts, asks = conversation?.asks, questions = conversation?.questions
+  // A look-up rather than a set of every reply: a conversation shown far back holds the read back's cards too (#1759).
+  return useMemo(() => receipts === undefined ? null : { has: (id: string) => receipts.has(id) || asks?.has(id) === true || questions?.has(id) === true }, [receipts, asks, questions])
 }
 
 // Each lead comes before the thread's name on a receipt card, in its own place: "Sent to", then the name.
@@ -109,6 +109,27 @@ export function placementLine(placement: WorkerPlacementReceipt | undefined): st
   return name ? t`Not your default, ${name}. Watcher says why in its reply.` : t`Not your default machine. Watcher says why in its reply.`
 }
 
+/** What held a GO MERGE that went anyway, as main's facts, and Watcher's reason (#2229). */
+export type MergeTurnOverride = Omit<WatcherMergeTurnOverride, 'operationId'>
+/**
+ * The line under a GO MERGE that went out of the merge train's turn (#2229, Zach's pick A on November 5, 2026): what held
+ * it and Watcher's reason, which the user sees here as well as in Watcher's reply. Worded here from main's facts, so it
+ * follows the interface language; Watcher's reason is its own words, as it wrote them.
+ */
+export function overrideLine(override: MergeTurnOverride | undefined): string | null {
+  if (override === undefined) return null
+  const branch = override.baseFailed?.branch, head = override.baseFailed?.head
+  const held = [
+    ...branch !== undefined && head !== undefined ? [t`${branch} is red: checks failed on ${head}, its newest commit whose checks have finished.`] : [],
+    // A pull request's number is its name, not a quantity, so it is not formatted as one.
+    ...override.running.map(({ number, url, title }) => {
+      const name = number !== undefined ? `#${number}` : url ?? ''
+      return name ? t`${name} in “${title}” has checks running.` : t`A pull request in “${title}” has checks running.`
+    })].join(' ')
+  const reason = override.reason
+  return t`Merge turn given early. ${held} Watcher’s reason: ${reason}`
+}
+
 /**
  * One receipt card (Zach's pick on October 16, 2026, cards A): what Watcher did and to which thread, whose name opens it
  * beside Watcher; where that thread stands now; then its provider, its computer and its project. The name is a link only
@@ -124,6 +145,7 @@ function ReceiptCard({ operation, conversation }: { readonly operation: WatcherO
   const title = facts.title ?? (operation.action === 'start' ? t`a new thread` : t`a thread no longer here`)
   const unconfirmed = operation.deliveryState === 'uncertain'
   const placed = operation.action === 'start' ? placementLine(conversation.placements?.get(operation.id)) : null
+  const early = operation.action === 'send' ? overrideLine(conversation.overrides?.get(operation.id)) : null
   return <li className="receipt-card" data-receipt-id={operation.id} data-delivery={operation.deliveryState}>
     <div className="receipt-card__top">
       <Icon size={15} aria-hidden="true" className="receipt-card__glyph" />
@@ -145,6 +167,7 @@ function ReceiptCard({ operation, conversation }: { readonly operation: WatcherO
       {unconfirmed ? <span className="receipt-card__unconfirmed"><Trans>Not confirmed yet</Trans></span> : null}
     </p>
     {placed !== null ? <p className="receipt-card__placement tt-paragraph">{placed}</p> : null}
+    {early !== null ? <p className="receipt-card__placement tt-paragraph" data-merge-turn="early">{early}</p> : null}
   </li>
 }
 
@@ -175,8 +198,8 @@ function TakeoverLine({ line, conversation }: { readonly line: WatcherTakeover; 
 }
 
 /**
- * What follows a message in Watcher's own pane: its receipt cards, then the cards of the requests its wake-up said wait
- * on the user, then any takeover line. Nothing anywhere else.
+ * What follows a message in Watcher's own pane: its receipt cards, then Watcher's own questions, then the cards of the
+ * requests its wake-up said wait on the user, then any takeover line, then Watcher's proposals and the moves confirmed in its turn. Nothing anywhere else.
  */
 export function WatcherAfterMessage({ message }: { readonly message: AgentMessage }): ReactNode {
   const conversation = useContext(WatcherConversationContext)
@@ -184,10 +207,18 @@ export function WatcherAfterMessage({ message }: { readonly message: AgentMessag
   const operations = conversation.receipts.get(message.id)
   const lines = conversation.takeovers.get(message.id)
   const asks = conversation.asks?.get(message.id)
-  if (operations === undefined && lines === undefined && asks === undefined) return null
+  const moves = conversation.moves?.get(message.id)
+  const proposals = conversation.proposals?.get(message.id)
+  const teammates = conversation.teammates?.get(message.id)
+  const questions = conversation.questions?.get(message.id)
+  if (operations === undefined && lines === undefined && asks === undefined && moves === undefined && proposals === undefined && teammates === undefined && questions === undefined) return null
   return <>
     {operations?.length ? <WatcherReceipts operations={operations} conversation={conversation} /> : null}
+    {questions?.length ? <WatcherQuestionCards questions={questions} /> : null}
     {asks?.length ? <WatcherAsks asks={asks} describe={conversation.describe} press={conversation.press} /> : null}
     {lines?.map(line => <TakeoverLine key={`${line.target.hostId}:${line.target.threadId}:${line.at}`} line={line} conversation={conversation} />)}
+    {proposals?.length ? <WatcherMoveProposals proposals={proposals} threads={conversation} /> : null}
+    {moves?.length ? <WatcherMoveCards cards={moves} threads={conversation} /> : null}
+    {teammates?.length ? <TeammateMessages messages={teammates} /> : null}
   </>
 }

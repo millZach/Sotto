@@ -1,3 +1,4 @@
+import { dictationTimingNow } from '../../../shared/dictationTiming'
 import {
   AlertCircle,
   Check,
@@ -34,6 +35,7 @@ import {
   isTranscriptionErrorCode,
   MICROPHONE_NOT_SET_UP_DETAIL,
   SPEECH_MODEL_NOT_READY_DETAIL,
+  OPENROUTER_KEY_MISSING_DETAIL,
   TRANSCRIPTION_ERROR_DETAIL,
   TRANSCRIPTION_KEPT_DETAIL,
   type WidgetErrorCode,
@@ -48,6 +50,7 @@ import { ListeningBars } from '../components/ListeningBars'
 import { SottoMark } from '../components/SottoMark'
 import { platformCopy, type PlatformCopy } from '../platformCopy'
 import { useWidgetDragGesture } from './useWidgetDragGesture'
+import { WidgetOwl } from './WidgetOwl'
 
 const IDLE_HOVER_SETTLE_MS = 220
 /** How long after an error appears a click on its × is still taken as aimed at the esc before it. */
@@ -66,6 +69,7 @@ function errorCopyFor(
   i18n: I18n,
 ): Record<WidgetErrorCode, { readonly title: string; readonly detail: string }> {
   const modelNotReady = i18n._(msg({ message: 'Model not ready', comment: 'The speech model that turns dictation into text has not finished loading.' }))
+  const noKey = i18n._(msg({ message: 'No OpenRouter key', comment: 'Dictation is set to transcribe with OpenRouter, and no OpenRouter key is saved.' }))
   return {
     MIC_PERMISSION_DENIED: {
       title: i18n._(msg`Microphone blocked`),
@@ -102,6 +106,34 @@ function errorCopyFor(
     TRANSCRIPTION_FAILED: {
       title: i18n._(msg`Couldn’t transcribe`),
       detail: TRANSCRIPTION_ERROR_DETAIL.TRANSCRIPTION_FAILED,
+    },
+    OPENROUTER_KEY_MISSING: {
+      title: noKey,
+      detail: OPENROUTER_KEY_MISSING_DETAIL,
+    },
+    TRANSCRIPTION_NO_KEY: {
+      title: noKey,
+      detail: TRANSCRIPTION_ERROR_DETAIL.TRANSCRIPTION_NO_KEY,
+    },
+    TRANSCRIPTION_KEY_REJECTED: {
+      title: i18n._(msg({ message: 'Key not accepted', comment: 'OpenRouter refused the saved OpenRouter key.' })),
+      detail: TRANSCRIPTION_ERROR_DETAIL.TRANSCRIPTION_KEY_REJECTED,
+    },
+    TRANSCRIPTION_NO_CREDIT: {
+      title: i18n._(msg({ message: 'Out of credit', comment: 'The OpenRouter account has no credit left to pay for transcription.' })),
+      detail: TRANSCRIPTION_ERROR_DETAIL.TRANSCRIPTION_NO_CREDIT,
+    },
+    TRANSCRIPTION_RATE_LIMITED: {
+      title: i18n._(msg({ message: 'OpenRouter busy', comment: 'OpenRouter turned the request away because too many were sent at once.' })),
+      detail: TRANSCRIPTION_ERROR_DETAIL.TRANSCRIPTION_RATE_LIMITED,
+    },
+    TRANSCRIPTION_OFFLINE: {
+      title: i18n._(msg({ message: 'Can’t reach OpenRouter', comment: 'Sotto could not connect to OpenRouter to transcribe dictation.' })),
+      detail: TRANSCRIPTION_ERROR_DETAIL.TRANSCRIPTION_OFFLINE,
+    },
+    TRANSCRIPTION_MODEL_GONE: {
+      title: i18n._(msg({ message: 'Model unavailable', comment: 'OpenRouter no longer offers the speech model chosen for dictation.' })),
+      detail: TRANSCRIPTION_ERROR_DETAIL.TRANSCRIPTION_MODEL_GONE,
     },
     OUTPUT_UNAVAILABLE: {
       title: i18n._(msg`Output unavailable`),
@@ -154,7 +186,7 @@ function WidgetAnnouncements({
         aria-atomic="true"
         data-announcement-channel="polite"
       >
-        {politeCopy === null ? null : <><span>{politeCopy.title}.</span>{' '}<span>{politeCopy.detail}</span></>}
+        {politeCopy === null ? null : <><span>{politeCopy.title}{politeCopy.detail ? '.' : ''}</span>{' '}<span>{politeCopy.detail}</span></>}
       </div>
       <div
         className="widget-live-region"
@@ -182,6 +214,8 @@ export interface WidgetAppProps {
   readonly onDrag?: (payload: WidgetDragPayload) => void
   readonly dragCancellationVersion?: number
   readonly visibilityGeneration?: number
+  /** The living owl (ADR-0178), on while its Owl feature is. */
+  readonly livingOwl?: boolean
 }
 
 export function formatElapsedTime(startedAt: number, now: number): string {
@@ -201,9 +235,12 @@ function getCopy(snapshot: WidgetSnapshot, platform: SottoPlatform, i18n: I18n):
         icon: <Mic aria-hidden="true" size={22} strokeWidth={2.2} />,
       }
     case 'requesting-permission':
-      return {
+      return snapshot.permissionPending ? {
         tone: 'permission', title: i18n._(msg`Waiting for microphone`), detail: copy.widgetPermissionPromptDetail,
         icon: <ShieldAlert aria-hidden="true" size={22} strokeWidth={2.1} />,
+      } : {
+        tone: 'permission', title: i18n._(msg`Connecting to your microphone.`), detail: '',
+        icon: <Mic aria-hidden="true" size={22} strokeWidth={2.2} />,
       }
     case 'listening': {
       const shortcut = formatAccelerator(snapshot.shortcut, platform, 'display')
@@ -215,7 +252,8 @@ function getCopy(snapshot: WidgetSnapshot, platform: SottoPlatform, i18n: I18n):
     case 'processing':
       return {
         tone: 'processing', title: i18n._(processingLabels[snapshot.stage]),
-        detail: copy.widgetProcessingDetail,
+        // While OpenRouter transcribes (ADR-0160) the audio does leave this computer, so only the half that holds is said.
+        detail: snapshot.cloud === true ? i18n._(msg`Audio is never saved`) : copy.widgetProcessingDetail,
         icon: <CircleEllipsis aria-hidden="true" size={23} strokeWidth={2.1} />,
       }
     case 'success':
@@ -335,12 +373,14 @@ export function WidgetApp({
   onDrag,
   dragCancellationVersion,
   visibilityGeneration = 0,
+  livingOwl = false,
 }: WidgetAppProps): ReactNode {
   const { t, i18n } = useLingui()
   const isIdle = snapshot.status === 'idle'
   const kept = snapshot.status === 'error' && snapshot.kept === true
-  // The × takes the place esc held while the work ran. A click in its first
-  // half second was aimed at esc, so it does not discard what was just kept.
+  // On Linux the error's × takes the place the cancel × held while the work
+  // ran. A click in its first half second was aimed at that cancel, so it
+  // does not discard what was just kept.
   const errorKey = snapshot.status === 'error' ? `${snapshot.sessionId ?? ''}:${snapshot.code}:${String(snapshot.retried)}` : ''
   const errorShownAt = useRef(0)
   // A layout effect runs before the browser can deliver a click on the new ×.
@@ -403,12 +443,17 @@ export function WidgetApp({
     : expanded || surface.dragging
       ? 'idle-hovered'
       : 'idle-resting'
+  // The capsule springs open from the shape the sliver last had: the resting bar, or the pill a hover opened.
+  const [openedFromHover, setOpenedFromHover] = useState(false)
+  useEffect(() => {
+    if (isIdle) setOpenedFromHover(presentation === 'idle-hovered')
+  }, [isIdle, presentation])
 
   useEffect(() => {
     onPresentationChange?.(presentation)
   }, [onPresentationChange, presentation, visibilityGeneration])
 
-  if (snapshot.status === 'idle') {
+  if (isIdle) {
     return (
       <aside
         className="widget-shell"
@@ -480,21 +525,13 @@ export function WidgetApp({
       <Square aria-hidden="true" size={10} fill="currentColor" />
     </WidgetAction>
   )
-  const escAction = snapshot.cancellable && (
-    <button
-      type="button"
-      className="widget-esc"
-      aria-label={t`Cancel dictation`}
-      tabIndex={-1}
-      onMouseDown={preventFocus}
-      onPointerDown={stopPointerPropagation}
-      onClick={(event) => {
-        event.stopPropagation()
-        onCancel?.()
-      }}
-    >
-      esc
-    </button>
+  // Startup always offers Cancel. Once listening, main's Escape binding can
+  // take its place; without that binding the pill keeps a cancel ×.
+  const cancelAction = snapshot.cancellable &&
+    (snapshot.status === 'requesting-permission' || snapshot.escapeClaimed !== true) && (
+    <WidgetAction label={t`Cancel dictation`} onClick={onCancel}>
+      <X aria-hidden="true" size={11} strokeWidth={2.6} />
+    </WidgetAction>
   )
   // An error stays until it is dismissed. Escape is not claimed for it, since
   // holding the key system-wide while an error waits would take it from every app.
@@ -524,19 +561,22 @@ export function WidgetApp({
       data-tone={copy.tone}
       data-orientation={orientation}
       data-dragging={surface.dragging || undefined}
+      data-speaking={(isListening && snapshot.speaking) || undefined}
     >
       <div
         className="widget-capsule"
+        data-from={openedFromHover ? 'hover' : undefined}
         tabIndex={-1}
         onMouseDown={preventFocus}
         {...surface.surfaceProps}
       >
-        {/* Every active state leads with the app mark, so the capsule is
-            recognisably Sotto before any status content is read. */}
+        {/* Every active state leads with the owl, so the capsule is
+            recognisably Sotto before any status content is read. The capsule
+            is already a shape, so the owl goes without its tile. */}
         <span className="widget-glyph" data-testid="widget-glyph" aria-hidden="true">
-          <SottoMark className="widget-glyph__mark" />
+          {livingOwl ? <WidgetOwl className="widget-glyph__mark widget-owl" /> : <SottoMark className="widget-glyph__mark" bare />}
         </span>
-        {isListening && <ListeningBars level={snapshot.level} />}
+        {isListening && <ListeningBars speaking={snapshot.speaking} />}
         {elapsed}
         {isProcessing && (
           <span className="widget-spinner" data-testid="processing-orbit" aria-hidden="true" />
@@ -551,7 +591,7 @@ export function WidgetApp({
         )}
         {progressBar}
         {stopAction}
-        {escAction}
+        {cancelAction}
         {dismissAction}
       </div>
     </aside>
@@ -591,8 +631,8 @@ function themeRoleVariable(role: WidgetThemeRole): string {
 /**
  * Put the resolved scheme, the theme half that paints it and the motion
  * preference on the widget root. Only canonical colours reach the style, and
- * an unchanged role is not rewritten, so frequent level snapshots cause no
- * style churn.
+ * an unchanged role is not rewritten, so frequent snapshots cause no style
+ * churn.
  */
 export function applyRootPresentation(
   presentation: Pick<WidgetSnapshot, 'theme' | 'palette' | 'reducedMotion'>,
@@ -646,6 +686,30 @@ export function WidgetEntry({ bridge, preview, platform }: WidgetEntryProps): Re
     })
   }, [bridge, preview])
 
+  const waitingForMicrophone = snapshot?.status === 'requesting-permission' && snapshot.permissionPending === true
+  useLayoutEffect(() => {
+    const timing = bridge?.dictationTiming
+    if (preview !== null || timing === undefined) return undefined
+    if (waitingForMicrophone) {
+      timing.mark({ event: 'widget-permission-waiting-committed', atMs: dictationTimingNow() })
+      return undefined
+    }
+    const status = snapshot?.status
+    if (status !== 'listening' && status !== 'idle') return undefined
+    if (status === 'listening') timing.mark({ event: 'widget-listening-committed', atMs: dictationTimingNow() })
+    // The second animation frame follows the first opportunity to paint the committed state.
+    let nextFrame: number | undefined
+    const frame = requestAnimationFrame(() => {
+      nextFrame = requestAnimationFrame(() => {
+        timing.mark({ event: status === 'listening' ? 'widget-listening-shown' : 'widget-ready', atMs: dictationTimingNow() })
+      })
+    })
+    return () => {
+      cancelAnimationFrame(frame)
+      if (nextFrame !== undefined) cancelAnimationFrame(nextFrame)
+    }
+  }, [bridge, preview, snapshot?.status, waitingForMicrophone])
+
   const systemDark = useWidgetSystemDark()
   const scheme = snapshot === null ? null : resolveWidgetScheme(snapshot.theme, systemDark)
   // Level snapshots arrive many times a second with an equal palette, so the
@@ -697,6 +761,7 @@ export function WidgetEntry({ bridge, preview, platform }: WidgetEntryProps): Re
           now={now}
           dragCancellationVersion={dragCancellationVersion}
           visibilityGeneration={visibilityGeneration}
+          livingOwl={bridge?.livingOwl === true}
           {...actions}
         />
       )}
@@ -747,7 +812,7 @@ export function parseVisualPreview(
         cancellable: false,
       }
     case 'listening':
-      return { ...common, status: 'listening', startedAt: 1_000, level: 0.64, cancellable: true }
+      return { ...common, status: 'listening', startedAt: 1_000, speaking: true, cancellable: true }
     case 'processing':
       return {
         ...common, status: 'processing', startedAt: 1_000, stage: 'transcribing',

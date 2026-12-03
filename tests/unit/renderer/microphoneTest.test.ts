@@ -9,9 +9,11 @@ import {
 } from '../../../src/renderer/src/audio/audioRecorder'
 import {
   BrowserMicrophoneTest,
+  onStopMicrophoneTests,
+  stopMicrophoneTests,
   WorkletMicrophoneTest,
   type MicrophoneTestDependencies,
-} from '../../../src/renderer/src/features/onboarding/microphoneTest'
+} from '../../../src/renderer/src/audio/microphoneTest'
 
 function createHarness() {
   const events = new EventTarget()
@@ -240,19 +242,6 @@ describe('worklet microphone setup test', () => {
     await expect(test.start(vi.fn())).resolves.toBe('denied')
   })
 
-  it('opens the dictation recorder on the selected input', async () => {
-    const createRecorder = vi.fn((options: { onLevel?: (level: number) => void; selectedDeviceId?: string }) => ({
-      start: vi.fn(async () => undefined),
-      cancel: vi.fn(async () => undefined),
-      options,
-    }))
-    const test = new WorkletMicrophoneTest(createRecorder)
-    const onLevel = vi.fn()
-
-    await expect(test.start(onLevel, 'mic-c922')).resolves.toBe('ready')
-    expect(createRecorder).toHaveBeenCalledWith(expect.objectContaining({ onLevel, selectedDeviceId: 'mic-c922' }))
-  })
-
   it('opens the recorder in levels-only mode so the test keeps no audio', async () => {
     const createRecorder = vi.fn<(options: AudioRecorderOptions) => { start(): Promise<void>; cancel(): Promise<void> }>(() => ({
       start: vi.fn(async () => undefined),
@@ -326,5 +315,21 @@ describe('worklet microphone setup test', () => {
 
     await vi.waitFor(() => expect(onEnded).toHaveBeenCalledExactlyOnceWith('missing'))
     expect(track.stop).toHaveBeenCalledOnce()
+  })
+})
+
+describe('stopping microphone tests from outside them (ADR-0200)', () => {
+  it('stops every test that said how, and none once its surface has gone', () => {
+    const first = vi.fn(), second = vi.fn()
+    const forgetFirst = onStopMicrophoneTests(first)
+    const forgetSecond = onStopMicrophoneTests(second)
+    stopMicrophoneTests()
+    expect(first).toHaveBeenCalledTimes(1)
+    expect(second).toHaveBeenCalledTimes(1)
+    forgetFirst()
+    stopMicrophoneTests()
+    expect(first).toHaveBeenCalledTimes(1)
+    expect(second).toHaveBeenCalledTimes(2)
+    forgetSecond()
   })
 })

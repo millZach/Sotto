@@ -81,14 +81,33 @@ public struct MarkdownInline: Hashable, Sendable {
 
     private static let inlineOptions = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
 
-    /// True when `text` contains any ASCII byte that can start inline Markdown syntax.
-    private static func hasInlineSyntax(_ text: String) -> Bool {
+    /// True when `text` contains any ASCII byte or sequence that can trigger inline Markdown or GFM autolinking
+    /// (`! & * < @ [ \ ] _ ` ~`, `://`, or case-insensitive `www.`).
+    static func hasInlineSyntax(_ text: String) -> Bool {
+        var schemeState = 0 // 0: none, 1: ':', 2: ':/'
+        var wwwState = 0    // 0: none, 1: 'w', 2: 'ww', 3: 'www'
         for b in text.utf8 {
             switch b {
-            case 0x21, 0x26, 0x2A, 0x3C, 0x5B, 0x5C, 0x5D, 0x5F, 0x60, 0x7E: // ! & * < [ \ ] _ ` ~
+            case 0x21, 0x26, 0x2A, 0x3C, 0x40, 0x5B, 0x5C, 0x5D, 0x5F, 0x60, 0x7E: // ! & * < @ [ \ ] _ ` ~
                 return true
+            case 0x3A: // ':'
+                schemeState = 1
+                wwwState = 0
+            case 0x2F: // '/'
+                if schemeState == 1 { schemeState = 2 }
+                else if schemeState == 2 { return true }
+                else { schemeState = 0 }
+                wwwState = 0
+            case 0x77, 0x57: // 'w', 'W'
+                schemeState = 0
+                wwwState = min(wwwState + 1, 3)
+            case 0x2E: // '.'
+                schemeState = 0
+                if wwwState == 3 { return true }
+                wwwState = 0
             default:
-                continue
+                schemeState = 0
+                wwwState = 0
             }
         }
         return false
@@ -258,6 +277,8 @@ public enum Markdown {
         if let matched = streamAnchors.match(text) {
             let anchor = matched.entry
             let suffixStart = text.utf8.index(text.startIndex, offsetBy: anchor.commitUTF8)
+            BenchProbe.count("markdown.blocks")
+            BenchProbe.count("markdown.bytes", by: text.utf8.count - anchor.commitUTF8)
             let parsed = parseLines(splitLines(text[suffixStart...], baseUTF8: anchor.commitUTF8))
             var combined = anchor.blocks
             combined.reserveCapacity(anchor.blocks.count + parsed.blocks.count)
@@ -273,6 +294,8 @@ public enum Markdown {
             }
             return combined
         }
+        BenchProbe.count("markdown.blocks")
+        BenchProbe.count("markdown.bytes", by: text.utf8.count)
         let parsed = parseLines(splitLines(text[...], baseUTF8: 0))
         if parsed.commitUTF8 > 0 && parsed.committedCount > 0 {
             streamAnchors.record(
@@ -284,6 +307,8 @@ public enum Markdown {
     }
 
     public static func blocks(_ text: String) -> [MarkdownBlock] {
+        BenchProbe.count("markdown.blocks")
+        BenchProbe.count("markdown.bytes", by: text.utf8.count)
         let normalized: String
         if text.utf8.contains(0x0D) {
             normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")

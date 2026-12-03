@@ -2,6 +2,7 @@ import Foundation
 
 public struct ThreadStartPreferences: Decodable, Equatable, Sendable {
     public let newThreadModelId: String?; public let newThreadReasoningEffort: String?
+    public let newThreadSpeed: String?
 }
 
 /// Display data from this computer's own model catalog. IDs are opaque Sotto IDs.
@@ -9,23 +10,39 @@ public struct ThreadModel: Decodable, Identifiable, Equatable, Sendable {
     public let id: String; public let name: String; public let provider: String; public let providerId: String?
     public let ready: Bool; public let recommended: Bool?
     public let reasoningEfforts: [String]?; public let defaultReasoningEffort: String?
-    public let runtimeModes: [String]?; public let providerModes: [ProviderMode]?
+    /// `providerModes` is a `var` only so the connection can put back the list a catalog named by its place
+    /// (`providerModeList`, `provider-mode-lists`); once a shell leaves `HostConnection` that place is nil.
+    public let runtimeModes: [String]?; public var providerModes: [ProviderMode]?
+    public var providerModeList: Int? = nil
     /// Whether the model reads images. Only a model that says so is sent photos.
     public let supportsImages: Bool?
-    /// Where the model comes from: OpenCode's model source, such as OpenCode Zen or Anthropic (ADR-0087), or Cursor's model
-    /// maker, the company that made it, such as Anthropic (ADR-0128). Other providers' models say nothing.
+    /// Where the model comes from: OpenCode's model source, such as OpenCode Zen or Anthropic (ADR-0087), Cursor's model
+    /// maker, the company that made it, such as Anthropic (ADR-0128), or the own server a DeepSeek Harness model runs on
+    /// (ADR-0138). Other providers' models say nothing.
     public let source: String?
+    /// The speeds the model offers besides Standard, in the provider's names (ADR-0143), read item by item; or, from an
+    /// older computer, `fastMode` alone for Fast.
+    public var speeds: ThreadList<ModelSpeed>? = nil
+    public var fastMode: ModelFastMode? = nil
+    /// A Claude Code or Codex model with a newer model of its line in the same catalog (ADR-0171). Menus list it under a
+    /// closed Legacy submenu. Older computers never send it, and their models all list together.
+    public var legacy: Bool? = nil
     public struct ProviderMode: Decodable, Equatable, Sendable {
         public let id: String; public let name: String; public let allows: String?; public let asks: String?
     }
     /// The model as a row reads it: "Codex · GPT-6.1 Sol", or "OpenCode · Anthropic · Claude Sonnet 4.5" with a source, and
     /// "Cursor · Anthropic · Claude Sonnet 5.5" with a maker, so a Cursor thread on Claude never reads as Claude Code.
     public var label: String { Self.label(providerID: providerId, source: source, name: name) }
-    /// A source that only repeats the agent's name, as Cursor's own models' maker does, is left out: "Cursor · Auto".
+    /// A source that only repeats the agent's name, as Cursor's own models' maker does, is left out: "Cursor · Auto". A
+    /// DeepSeek Harness model's source is the user's own server, which keeps its name even when it is "DeepSeek" (ADR-0138).
     public static func label(providerID: String?, source: String?, name: String) -> String {
         let agent = AgentNames.name(providerID)
-        let named: String? = source?.isEmpty == false && source != agent ? source : nil
+        let named: String? = source?.isEmpty == false && (source != agent || providerID == "deepseek") ? source : nil
         return [agent, named, name].compactMap { $0 }.joined(separator: " · ")
+    }
+    /// Computers that report only the older fastMode can change an open thread's speed, but cannot set it at creation.
+    public var creationSpeeds: [ModelSpeed] {
+        speeds == nil ? [] : ThreadSettings.offeredSpeeds(self, providerID: providerId)
     }
     public var startingEffort: String {
         if let value = defaultReasoningEffort, reasoningEfforts?.contains(value) == true { return value }
@@ -53,10 +70,17 @@ public struct ThreadModel: Decodable, Identifiable, Equatable, Sendable {
             return ThreadPermission(id: id, name: label, asks: nil, grants: id != "approval-required", providerOwned: false)
         }
     }
-    /// Prefer an asking mode. A grant is never selected just because Can answer is on.
+    /// Prefer an asking mode. A grant is never selected just because this iPhone may answer.
     public var startingPermission: String { permissions.first { !$0.grants }?.id ?? "" }
 }
-public struct ThreadPermission: Identifiable, Sendable {
+/// A model menu's two parts (ADR-0171): the models it leads with, and the legacy ones under a closed Legacy submenu, each in
+/// the computer's order. The computer marks which are legacy, so the iPhone and the desktop list the same models the same way.
+public enum ModelLineup {
+    public static func split(_ models: [ThreadModel]) -> (latest: [ThreadModel], legacy: [ThreadModel]) {
+        (models.filter { $0.legacy != true }, models.filter { $0.legacy == true })
+    }
+}
+public struct ThreadPermission: Identifiable, Equatable, Sendable {
     public let id: String; public let name: String; public let asks: String?
     public let grants: Bool; public let providerOwned: Bool
 }
@@ -182,12 +206,12 @@ public enum NewThreads {
             }
             guard !eligible.isEmpty else { return [] }
             return models.filter { model in
-                guard model.ready, let providerID = model.providerId else { return false }
+                guard model.ready, AntigravityCatalog.allows(model), let providerID = model.providerId else { return false }
                 return eligible.contains(providerID)
             }
         }
         guard host.capabilities.threads == true else { return [] }
-        return models.filter(\.ready)
+        return models.filter { $0.ready && AntigravityCatalog.allows($0) }
     }
     /// The host declares its path format. Windows compares without case; POSIX preserves it.
     public static func sameFolder(_ lhs: String?, _ rhs: String, separator: String) -> Bool {
@@ -209,7 +233,7 @@ public enum NewThreads {
 }
 extension Commands {
     public static func createProject(providerID: String, title: String, path: String) throws -> JSONValue {
-        guard ["codex", "claude", "grok", "devin", "muse", "opencode", "cursor"].contains(providerID),
+        guard ["codex", "claude", "grok", "devin", "muse", "opencode", "cursor", "deepseek", "antigravity"].contains(providerID),
               !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, title.utf16.count <= 512,
               !path.isEmpty, path.utf16.count <= 4096 else { throw ClientError.invalidRequest }
         return try RemoteCommands.checked(.object(["type": .string("create-project"), "provider": .string(providerID),
@@ -219,7 +243,7 @@ extension Commands {
     /// chooses the new worktree's base branch, as it does for the desktop's own default.
     public static func createThread(projectID: String, threadID: String, model: ThreadModel,
                                     effort: String, permissionID: String, mayAnswer: Bool,
-                                    workingCopy: WorkingCopy = .shared) throws -> JSONValue {
+                                    workingCopy: WorkingCopy = .shared, speed: String? = nil) throws -> JSONValue {
         guard !projectID.isEmpty, projectID.utf16.count <= 6144, UUID(uuidString: threadID) != nil,
               model.ready, !model.id.isEmpty, model.id.utf16.count <= 6144,
               let permission = model.permissions.first(where: { $0.id == permissionID }),
@@ -230,6 +254,13 @@ extension Commands {
             "modelId": .string(model.id), "workingCopy": .string(workingCopy.rawValue), "managed": .bool(false)]
         fields[permission.providerOwned ? "providerMode" : "runtimeMode"] = .string(permission.id)
         if !effort.isEmpty { fields["reasoningEffort"] = .string(effort) }
+        if let speed {
+            let offered = model.creationSpeeds
+            guard !offered.isEmpty, speed == ThreadSettings.standard || offered.contains(where: { $0.id == speed }) else {
+                throw ClientError.invalidRequest
+            }
+            fields["speed"] = speed == ThreadSettings.standard ? .null : .string(speed)
+        }
         return try RemoteCommands.checked(.object(fields))
     }
 }

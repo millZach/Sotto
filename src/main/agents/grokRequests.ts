@@ -1,7 +1,10 @@
 import { z } from 'zod'
 import type { AgentQuestionAnswers, AgentRequest } from '../../shared/agents'
-import { permissionValue, questionValues } from './nativeRequests'
+import { permissionValue, QUESTION_SKIPPED, questionValues, skippedQuestion } from './nativeRequests'
 import { browserRequestText } from './browserRequests'
+import { inputFields, toolInputCard, type ToolInputCard } from './requestInput'
+
+const questionAnswersSchema = z.record(z.string(), z.string())
 
 const questionSchema = z.object({ sessionId: z.string(), toolCallId: z.string(), questions: z.array(z.object({ question: z.string(), id: z.string().optional(), header: z.string().optional(), multiSelect: z.boolean().optional(), options: z.array(z.object({ label: z.string(), description: z.string().optional(), preview: z.string().optional() })).default([]) })).min(1).max(30) })
 const permissionSchema = z.object({ sessionId: z.string(), toolCall: z.object({ toolCallId: z.string(), title: z.string().optional(), rawInput: z.unknown().optional() }), options: z.array(z.object({ optionId: z.string(), name: z.string(), kind: z.enum(['allow_once', 'allow_always', 'reject_once', 'reject_always']) })) })
@@ -35,6 +38,19 @@ export function grokToolAdmission(pending: GrokPending, server: string, tools: r
   return once ? { outcome: { outcome: 'selected', optionId: once.optionId } } : undefined
 }
 
+/** A request's card: Grok's `command` and `description` when it runs one, and otherwise the tool `use_tool` names, or its title. */
+function grokCard(title: string | undefined, rawInput: unknown): ToolInputCard {
+  const fallback = title ?? 'Grok requests permission to use a tool.'
+  const used = useToolSchema.safeParse(rawInput)
+  return used.success ? toolInputCard(inputFields(used.data.tool_input), used.data.tool_name) : toolInputCard(inputFields(rawInput), undefined, fallback)
+}
+
+/** A browser request's own words head its card, so only its summary and fields go under them. */
+function browserContext({ context: { action: _action, ...context } }: ToolInputCard): ToolInputCard['context'] {
+  void _action
+  return context
+}
+
 export function grokPending(wireId: string | number, method: string, value: unknown, threadId: string): GrokPending | undefined {
   const id = `grok-request-${JSON.stringify(wireId)}`
   if (method === 'session/request_permission') {
@@ -42,17 +58,18 @@ export function grokPending(wireId: string | number, method: string, value: unkn
     if (!parsed.success) return
     const permission = parsed.data
     const browser = grokBrowserText(permission.toolCall.rawInput)
-    return { wireId, threadId, toolCallId: permission.toolCall.toolCallId, permission, request: { id, kind: 'permission', text: browser ?? `${permission.toolCall.title ?? 'Grok requests permission to use a tool.'}${permission.toolCall.rawInput === undefined ? '' : `\n${JSON.stringify(permission.toolCall.rawInput).slice(0, 20000)}`}`, options: [],
+    const card = grokCard(permission.toolCall.title, permission.toolCall.rawInput)
+    return { wireId, threadId, toolCallId: permission.toolCall.toolCallId, permission, request: { id, kind: 'permission', text: browser ?? card.text, options: [],
       permissionChoices: permission.options.map(option => ({ id: option.optionId, label: option.name, kind: option.kind === 'allow_once' ? 'allow-once' : option.kind === 'allow_always' ? 'allow-always' : 'deny',
         ...(['allow_always', 'reject_always'].includes(option.kind) ? { description: 'Remember this decision using the native provider’s offered scope.' } : {}) })),
-      context: { toolCallId: permission.toolCall.toolCallId, details: permission.toolCall.rawInput === undefined ? undefined : JSON.stringify(permission.toolCall.rawInput).slice(0, 100000) } } }
+      context: { toolCallId: permission.toolCall.toolCallId, ...(browser ? browserContext(card) : card.context) } } }
   }
   if (method === 'x.ai/ask_user_question') {
     const parsed = questionSchema.safeParse(value)
     if (!parsed.success) return
     const question = parsed.data
     return { wireId, threadId, toolCallId: question.toolCallId, question, request: { id, kind: 'question', text: question.questions.map(q => q.question).join('\n'), options: question.questions.length === 1 ? question.questions[0]!.options.map(option => ({ id: option.label, label: option.label })) : [],
-      questions: question.questions.map((q, index) => ({ id: String(index), question: q.question, header: q.header, options: q.options.map(option => ({ id: option.label, ...option })), multiSelect: q.multiSelect ?? false, allowFreeText: true })), context: { toolCallId: question.toolCallId } } }
+      questions: question.questions.map((q, index) => ({ id: String(index), question: q.question, header: q.header, options: q.options.map(option => ({ id: option.label, ...option })), multiSelect: q.multiSelect ?? false, allowFreeText: true, prose: true as const, skippable: true as const })), context: { toolCallId: question.toolCallId } } }
   }
   return undefined
 }
@@ -68,12 +85,16 @@ export function grokAnswer(pending: GrokPending, answer: string, approved?: bool
   if (!supplied) {
     let values: Record<string, string>
     if (questions.length === 1) values = { [questions[0]!.question]: answer }
-    else { try { values = z.record(z.string(), z.string()).parse(JSON.parse(answer)) } catch { throw new Error('Answer every Grok question with a JSON object keyed by question text.') } }
+    else { try { values = questionAnswersSchema.parse(JSON.parse(answer)) } catch { throw new Error('Answer every Grok question with a JSON object keyed by question text.') } }
     supplied = Object.fromEntries(questions.map((question, index) => { const value = values[question.question] ?? ''; return [String(index), question.options.some(option => option.label === value) ? { optionIds: [value] } : { optionIds: [], text: value }] }))
   }
   questionValues(pending.request, supplied)
-  return { outcome: 'accepted', answers: Object.fromEntries(questions.map((question, index) => [question.question, [...supplied[String(index)]!.optionIds, ...(supplied[String(index)]!.text?.trim() ? ['Other'] : [])]])),
+  // A skipped question goes as Grok's own Other answer, its note the skip sentence: Grok's `cancelled` may end the turn, and
+  // this keeps it going with the model told (ADR-0135, November 6, 2026).
+  const words = (index: number): string | undefined => skippedQuestion(supplied, String(index)) ? QUESTION_SKIPPED : supplied[String(index)]!.text?.trim() ? supplied[String(index)]!.text : undefined
+  return { outcome: 'accepted', answers: Object.fromEntries(questions.map((question, index) => [question.question, [...supplied[String(index)]!.optionIds, ...(words(index) ? ['Other'] : [])]])),
     annotations: Object.fromEntries(questions.flatMap((question, index) => {
+      if (skippedQuestion(supplied, String(index))) return [[question.question, { notes: QUESTION_SKIPPED }]]
       const answer = supplied[String(index)]!; const preview = !question.multiSelect && answer.optionIds.length === 1 ? question.options.find(option => option.label === answer.optionIds[0])?.preview : undefined
       return preview || answer.text?.trim() ? [[question.question, { ...(preview ? { preview } : {}), ...(answer.text?.trim() ? { notes: answer.text } : {}) }]] : []
     })) }

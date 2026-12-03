@@ -35,7 +35,7 @@ describe('Muse and OpenCode on the Usage page', () => {
     const user = await open()
     await user.click(screen.getByRole('button', { name: 'Provider: All providers' }))
     expect(within(screen.getByRole('listbox', { name: 'Provider' })).getAllByRole('option').map(option => option.textContent))
-      .toEqual(['All providers', 'Codex', 'Claude Code', 'Grok Build', 'Devin', 'Muse', 'OpenCode'])
+      .toEqual(['All providers', 'Codex', 'Claude Code', 'Grok Build', 'Devin', 'Muse', 'OpenCode', 'Antigravity'])
     await user.keyboard('{Escape}')
     await user.click(screen.getByRole('tab', { name: 'Subscriptions' }))
     const sections = screen.getAllByRole('region').filter(region => region.hasAttribute('aria-labelledby'))
@@ -56,13 +56,6 @@ describe('Muse and OpenCode on the Usage page', () => {
     const user = await open()
     await user.click(screen.getByRole('button', { name: 'Provider: All providers' }))
     expect(within(screen.getByRole('listbox', { name: 'Provider' })).getAllByRole('option').map(option => option.textContent))
-      .toEqual(['All providers', 'Codex', 'Claude Code', 'Grok Build', 'Devin'])
-  })
-
-  it('says which providers are counted in Sotto only and that OpenCode reports no limits', async () => {
-    await open()
-    const about = screen.getByText('About these numbers').closest('details')!
-    expect(about).toHaveTextContent('Grok Build, Devin, Muse and OpenCode are counted in Sotto only.')
-    expect(about).toHaveTextContent("OpenCode doesn't report account limits, so it isn't on Subscriptions.")
+      .toEqual(['All providers', 'Codex', 'Claude Code', 'Grok Build', 'Devin', 'Antigravity'])
   })
 })

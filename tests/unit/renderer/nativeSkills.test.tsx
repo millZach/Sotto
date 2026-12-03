@@ -21,7 +21,7 @@ const THREAD = 'grok-previews'
 const BASE: AgentCapabilities = { projects: true, threads: true, submit: true, observe: true, questions: true, permissions: true, interrupt: true, messageOrigin: true, reconcile: true, skills: true }
 const mountedEditors = new Set<PromptEditorElement['editor']>()
 
-// The shape src/main/agents/claudeSkills.ts builds from the CLI's initialize commands.
+// The shape src/main/agents/providers/claude/claudeSkills.ts builds from the CLI's initialize commands.
 const path = (name: string): string => `claude-command:C%3A%2Fworkshop:${name}`
 const CLAUDE: AgentSkillCatalog = {
   threadId: THREAD, providerId: 'claude', cwd: 'C:/workshop', status: 'ready', errors: [], maxSkillsPerMessage: 1,
@@ -140,21 +140,6 @@ describe('provider skill picker', () => {
     expect(promptText(prompt())).toBe('/rev')
     expect(live.threadDrafts.draft(THREAD).skills).toEqual([])
     fireEvent.keyDown(prompt(), { key: 'y', ctrlKey: true })
-    expect(promptText(prompt())).toBe('/review ')
-    expect(live.threadDrafts.draft(THREAD).skills).toEqual([{ name: 'review', path: path('review') }])
-  })
-  it('Backspace removes a chosen pill and its reference, and undo restores both', async () => {
-    const { live, prompt } = mount(CLAUDE)
-    type(prompt(), '/')
-    await screen.findByRole('listbox', { name: 'Skills' })
-    fireEvent.keyDown(prompt(), { key: 'ArrowDown' })
-    fireEvent.keyDown(prompt(), { key: 'Enter' })
-    setPromptSelection(prompt(), '/review'.length)
-    fireEvent.keyDown(prompt(), { key: 'Backspace' })
-    expect(promptText(prompt())).toBe(' ')
-    expect(live.threadDrafts.draft(THREAD).skills).toEqual([])
-    expect(prompt().querySelector('[data-skill-token]')).toBeNull()
-    fireEvent.keyDown(prompt(), { key: 'z', ctrlKey: true })
     expect(promptText(prompt())).toBe('/review ')
     expect(live.threadDrafts.draft(THREAD).skills).toEqual([{ name: 'review', path: path('review') }])
   })

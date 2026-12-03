@@ -21,7 +21,7 @@ import {
   resolveThemeFor,
   savedThemeHalfId,
 } from '../../../src/shared/themes/library'
-import { PAINTED_TEXT_PAIRS, paintedContrast, withPaintedLayers } from '../../fixtures/renderer/paintedTextPairs'
+import { PAINTED_TEXT_PAIRS, paintedContrast, placeholderApartFromText, withPaintedLayers } from '../../fixtures/renderer/paintedTextPairs'
 import { MODES, contrast, over, parseTokenBlocks, resolveColor, rootDeclarations, type Mode, type Rgba } from '../../fixtures/renderer/themeTokenResolver'
 
 const tokenBlocks = parseTokenBlocks(readFileSync(join(process.cwd(), 'src/renderer/src/styles/tokens.css'), 'utf8'))
@@ -37,16 +37,16 @@ const DESKS: ReadonlyArray<readonly [string, Rgba]> = [['white', { r: 255, g: 25
 function glassRoom(mode: Mode, desk: Rgba, contrast = 100): Map<string, string> {
   // Glass paints at the Contrast chosen, but never under its floor (appearance.ts).
   const painted = Math.max(contrast, GLASS_CONTRAST_FLOOR)
-  const declarations = withPaintedLayers(rootDeclarations(mode, GLASS_THEME_ID, { glass: true, contrast: painted }, tokenBlocks))
+  const declarations = withPaintedLayers(rootDeclarations(mode, GLASS_THEME_ID, { glass: true, contrast: painted }, tokenBlocks), mode)
   const room = over(resolveColor('--tt-glass-room', declarations), desk)
   declarations.set('--tt-canvas', formatOklch(rgbToOklch(room)))
   return declarations
 }
 
 describe('Glass, the see-through theme (ADR-0150)', () => {
-  it('is an Owl feature held from stable', () => {
-    expect(OWL_FEATURES.find(feature => feature.id === 'glass-theme')?.sentToStable).toBe(false)
-    expect(isOwlFeatureEnabled('glass-theme', 'stable')).toBe(false)
+  it('is an Owl feature Zach sent to stable on November 17, 2026', () => {
+    expect(OWL_FEATURES.find(feature => feature.id === 'glass-theme')?.sentToStable).toBe(true)
+    expect(isOwlFeatureEnabled('glass-theme', 'stable')).toBe(true)
     expect(isOwlFeatureEnabled('glass-theme', 'owl')).toBe(true)
   })
 
@@ -92,6 +92,9 @@ describe('Glass, the see-through theme (ADR-0150)', () => {
         }
       }
       const declarations = glassRoom(mode, desk)
+      // The prompt's hint reads as a hint on the glass card: at least 2:1 from typed words, by night as well, where Glass's
+      // muted text stands close to its body text.
+      expect(placeholderApartFromText(declarations), 'placeholder against typed text').toBeGreaterThanOrEqual(2)
       const color = (name: string): Rgba => over(resolveColor(`--tt-${name}`, declarations), resolveColor('--tt-canvas', declarations))
       // The accent as a fill and the focus ring are not words: 3:1 is their bar, on the room and on the sidebar.
       for (const surface of ['canvas', 'sidebar', 'card'] as const) {

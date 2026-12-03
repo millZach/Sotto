@@ -5,6 +5,7 @@ import { Trans, useLingui } from '@lingui/react/macro'
 import {
   MICROPHONE_NOT_SET_UP_DETAIL,
   SPEECH_MODEL_NOT_READY_DETAIL,
+  OPENROUTER_KEY_MISSING_DETAIL,
   TRANSCRIPTION_ERROR_DETAIL,
   TRANSCRIPTION_KEPT_DETAIL,
   isTranscriptionErrorCode,
@@ -16,9 +17,11 @@ import type { HistoryEntry } from '../../../../shared/history'
 import type { DictationRecord } from '../../../../shared/dictationRecord'
 import type { SottoPlatform } from '../../../../shared/platform'
 import type { AppSettings } from '../../../../shared/settings'
+import { startShortcut } from '../../../../shared/dictationShortcuts'
 import { Button } from '../../components/Button'
 import { ShortcutKey } from '../../components/ShortcutKey'
 import { VoiceWave, type VoiceWaveStage } from '../../components/VoiceWave'
+import { SILENT_LEVEL, useLiveLevel, type LiveLevel } from '../../audio/liveLevel'
 import { platformCopy, type PlatformCopy } from '../../platformCopy'
 import { linuxKeyWords } from '../omarchy/linuxKeys'
 import type { HistoryStatus } from '../../state/AppContext'
@@ -37,6 +40,8 @@ export interface DictateRoomProps {
   readonly speechModelName?: string
   readonly platform: SottoPlatform
   readonly dictation: DictationState
+  /** The microphone's level while listening, which only the wave's meter reads (#993); silent when absent. */
+  readonly level?: LiveLevel
   /** Saved transcripts, for the Journal. */
   readonly entries: readonly HistoryEntry[]
   /** Every dictation record (ADR-0100), for the stats column and each row's app. */
@@ -48,6 +53,11 @@ export interface DictateRoomProps {
   readonly onStop: () => Promise<void>
   /** Sends a kept recording again. */
   readonly onRetry?: () => Promise<void>
+  /**
+   * Sends a kept recording to the speech model on this computer, while OpenRouter transcribes dictation (ADR-0160).
+   * Given only when that model is already here, so a press never starts a download.
+   */
+  readonly onTranscribeHere?: () => Promise<void>
   /** Clears an error, letting go of a kept recording. */
   readonly onDismiss?: () => Promise<void>
   /** Opens Settings, at the page or group named when there is one. */
@@ -65,6 +75,8 @@ export interface DictateRoomProps {
 }
 
 const NO_RECORDS: readonly DictationRecord[] = []
+/** Failures Settings → Dictation can fix: the speech model, the OpenRouter key, or the OpenRouter model chosen. */
+const SETTINGS_FIXES: ReadonlySet<string> = new Set(['TRANSCRIPTION_MODEL_NOT_READY', 'TRANSCRIPTION_NO_KEY', 'TRANSCRIPTION_KEY_REJECTED', 'TRANSCRIPTION_MODEL_GONE', 'OPENROUTER_KEY_MISSING'])
 const TIMER_TICK_MS = 250
 /** How long after an error appears an Escape is still taken as meant for the work before it. */
 const ESCAPE_GRACE_MS = 500
@@ -86,6 +98,7 @@ function errorDetail(code: string, copy: PlatformCopy, kept = false, retried = f
     case 'MIC_DEVICE_NOT_FOUND': return t`The selected microphone is unavailable. Choose another microphone in Settings.`
     case 'MIC_NOT_SET_UP': return MICROPHONE_NOT_SET_UP_DETAIL
     case 'SPEECH_MODEL_NOT_READY': return SPEECH_MODEL_NOT_READY_DETAIL
+    case 'OPENROUTER_KEY_MISSING': return OPENROUTER_KEY_MISSING_DETAIL
     case 'NO_SPEECH': return t`No speech was detected. Try again a little closer to the microphone.`
     case 'OUTPUT_FAILED':
     case 'OUTPUT_UNAVAILABLE': return t`Your completed text is below. Copy it again, or select and copy it yourself.`
@@ -121,7 +134,7 @@ export function dictateSentence(
     return { sentence: t`The speech model is not ready yet.`, tone: 'normal' }
   }
   switch (state.status) {
-    case 'requesting-permission': return { sentence: t`Connecting to your microphone.`, detail: copy.homeRequestingPermissionDetail, tone: 'normal' }
+    case 'requesting-permission': return { sentence: t`Connecting to your microphone.`, ...(state.permissionPending ? { detail: copy.homeRequestingPermissionDetail } : {}), tone: 'normal' }
     case 'listening': return { sentence: t`Listening.`, tone: 'normal' }
     case 'processing': return { sentence: t`Turning speech into text.`, tone: 'normal' }
     case 'success': return { sentence: state.output === 'pasted' ? deliveredApp === undefined ? t`Pasted.` : t`Pasted into ${deliveredApp}.` : t`Copied.`, tone: 'normal' }
@@ -142,12 +155,27 @@ function waveStage(state: DictationState): VoiceWaveStage {
  * is doing, the button and the shortcut), then every transcript by day, with the stats column beside it. Errors, a
  * kept recording and text to recover keep the bar's sentence and buttons, and the recovered text sits under the bar.
  */
+/**
+ * The room's wave, which alone reads the microphone's level: a level redraws this and nothing else in the window,
+ * while its meter still gives screen readers the value (#993).
+ */
+function LiveVoiceWave({ stage, listening, level, label }: {
+  readonly stage: VoiceWaveStage
+  readonly listening: boolean
+  readonly level: LiveLevel
+  readonly label: string
+}): ReactNode {
+  const value = useLiveLevel(level)
+  return <VoiceWave stage={stage} value={listening ? value : 0} label={label} size="deck" />
+}
+
 export function DictateRoom({
   settings,
   speechModel,
   speechModelName,
   platform,
   dictation,
+  level = SILENT_LEVEL,
   entries,
   records = NO_RECORDS,
   recovery = [],
@@ -156,6 +184,7 @@ export function DictateRoom({
   onStart,
   onStop,
   onRetry,
+  onTranscribeHere,
   onDismiss,
   onOpenSettings,
   onCopy,
@@ -269,7 +298,8 @@ export function DictateRoom({
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [dismiss, errorKey])
-  const modelProblem = !configured || (dictation.status === 'error' && dictation.code === 'TRANSCRIPTION_MODEL_NOT_READY')
+  // A kept recording that failed for want of the model, a key, or a model OpenRouter still offers points at Settings.
+  const modelProblem = !configured || (dictation.status === 'error' && SETTINGS_FIXES.has(dictation.code))
 
   const liveProps = said.tone === 'error'
     ? { role: 'alert' as const, 'aria-live': 'assertive' as const }
@@ -286,6 +316,8 @@ export function DictateRoom({
   let settingsButton: SettingsSectionId | null = null
   if (dictation.status === 'error' && dictation.code === 'DESKTOP_CLIPBOARD_UNAVAILABLE') {
     hint = null
+  } else if (dictation.status === 'error' && dictation.code === 'OPENROUTER_KEY_MISSING') {
+    settingsButton = 'settings-transcription'
   } else if (kept) {
     settingsButton = modelProblem ? 'settings-transcription' : null
   } else if (configured && !microphoneSkipped) {
@@ -303,8 +335,8 @@ export function DictateRoom({
           : t`With Sotto’s compositor bindings: hold ${hold} to talk, or press ${press}. Automatic paste works on Hyprland, terminals included. If needed, use Super+V, Omarchy’s universal paste.`
     } else {
       hint = listening
-        ? <Trans>or press <ShortcutKey accelerator={settings.hotkey} platform={platform} /> again</Trans>
-        : <Trans>or press <ShortcutKey accelerator={settings.hotkey} platform={platform} /> in any app</Trans>
+        ? <Trans>or press <ShortcutKey accelerator={startShortcut(settings)} platform={platform} /> again</Trans>
+        : <Trans>or press <ShortcutKey accelerator={startShortcut(settings)} platform={platform} /> in any app</Trans>
     }
   } else {
     hint = microphoneSkipped ? null : speechModelSummary(speechModel, speechModelName)
@@ -312,15 +344,10 @@ export function DictateRoom({
   }
 
   return (
-    <section className="dictate" aria-label={t`Dictation`} data-status={dictation.status} data-stage={stage}>
-      <div className="dictate__layout">
+    <section className="dictate" data-room-backdrop="" aria-label={t`Dictation`} data-status={dictation.status} data-stage={stage}>
+      <div className="dictate__layout" data-room-backdrop="">
         <div className="dictate__bar">
-          <VoiceWave
-            stage={stage}
-            value={listening ? dictation.level : 0}
-            label={t`Microphone activity`}
-            size="deck"
-          />
+          <LiveVoiceWave stage={stage} listening={listening} level={level} label={t`Microphone activity`} />
           <div className="dictate__words">
             <div className="dictate__state" aria-atomic="true" {...liveProps}>
               <h1 className="dictate__sentence">
@@ -337,6 +364,9 @@ export function DictateRoom({
           </div>
           <div className="dictate__actions">
             <Button disabled={actionDisabled} onClick={() => void invoke(action)}>{actionLabel}</Button>
+            {kept && onTranscribeHere !== undefined ? (
+              <Button variant="secondary" disabled={submitting} onClick={() => void invoke(onTranscribeHere)}><Trans>Transcribe on this computer</Trans></Button>
+            ) : null}
             {dismiss === undefined ? null : (
               <Button variant="secondary" disabled={submitting} onClick={() => void invoke(dismiss)}>
                 {kept ? t`Discard recording` : t`Dismiss`}
@@ -355,7 +385,7 @@ export function DictateRoom({
         <div className="dictate__stats">
           <JournalStats stats={stats} typingWpm={typingWpm} />
         </div>
-        <div className="dictate__journal">
+        <div className="dictate__journal" data-room-backdrop="">
           <Journal
             entries={entries}
             records={records}

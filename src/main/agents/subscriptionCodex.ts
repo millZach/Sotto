@@ -1,4 +1,3 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { constants } from 'node:fs'
 import { access, mkdir, open, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
@@ -8,7 +7,8 @@ import { z } from 'zod'
 
 import { orderReasoningEfforts } from '../../shared/reasoningEfforts'
 import type { SubscriptionAccount, SubscriptionClient } from './subscriptionTypes'
-import { findCli, isDispatcher, withCliPath, type CliLookupOptions } from './cliLookup'
+import { environmentFolder, findCli, isDispatcher, withCliPath, type CliLookupOptions } from './cliLookup'
+import { launchProviderProcess, type InteractiveProcess } from './git/gitLauncher'
 
 const UNAVAILABLE = 'Codex subscription request failed. Check Codex sign-in, model access and usage limits, then retry.'
 const MAX_OUTPUT_BYTES = 1_048_576
@@ -66,9 +66,18 @@ export async function findExecutable(lookup: CliLookupOptions = {}): Promise<str
   const triple = windows ? `${architecture === 'arm64' ? 'aarch64' : 'x86_64'}-pc-windows-msvc`
     : `${architecture === 'arm64' ? 'aarch64' : 'x86_64'}-${platform === 'darwin' ? 'apple-darwin' : 'unknown-linux-musl'}`
   const packageName = `codex-${platform}-${architecture}`
+  const home = lookup.home ?? homedir()
+  const environment = lookup.environment ?? process.env
+  const localAppData = windows ? environmentFolder(environment, 'LOCALAPPDATA') : undefined
+  const codexHome = (windows ? environmentFolder(environment, 'CODEX_HOME') : environment.CODEX_HOME && isAbsolute(environment.CODEX_HOME) ? environment.CODEX_HOME : undefined)
+    ?? join(home, '.codex')
   const executable = await findCli({
     name: 'codex',
-    last: [join(lookup.home ?? homedir(), '.codex', 'bin')],
+    // OpenAI's standalone installer keeps the program in `$CODEX_HOME/packages/standalone/current/bin` (`~/.codex`
+    // when CODEX_HOME is not set), and on Windows puts `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin` on PATH, a junction
+    // to it. `~/.codex/bin` is an older layout, searched after them.
+    last: [join(codexHome, 'packages', 'standalone', 'current', 'bin'),
+      ...localAppData ? [join(localAppData, 'Programs', 'OpenAI', 'Codex', 'bin')] : [], join(home, '.codex', 'bin')],
     // npm's layouts: the package beside a Windows prefix's commands, under `lib` beside a POSIX prefix's `bin`, or
     // beside the `node_modules/.bin` a local install links from. Only a folder named `bin` or `.bin` is looked above,
     // and never on Windows: a PATH folder just below a drive root would reach `C:\lib`, which any account may create.
@@ -101,13 +110,14 @@ async function nativeCodex(candidate: string, windows: boolean): Promise<string 
 
 /** One owned, bounded child. No shell, persistent daemon, retries or raw error output. */
 function childOperation<T>(executable: string, args: string[], cwd: string, timeout: number,
-  operation: (child: ChildProcessWithoutNullStreams, finish: (value: T) => void, fail: (detail?: string) => void) => (line: string) => void,
+  operation: (child: InteractiveProcess, finish: (value: T) => void, fail: (detail?: string) => void) => (line: string) => void,
   signal?: AbortSignal,
   env: NodeJS.ProcessEnv = nativeEnvironment(),
 ): Promise<T> {
   return new Promise((resolve, reject) => {
     signal?.throwIfAborted()
-    const child = spawn(executable, args, { cwd, env: withCliPath(env, executable), windowsHide: true, shell: false, stdio: 'pipe' })
+    // Off this thread, as a thread's own app-server starts (#2550): a cold start of Codex held Electron's main for 1.6 s.
+    const child = launchProviderProcess(executable, args, { cwd, env: withCliPath(env, executable) })
     let finishing = false
     let closed = false
     let result: T | undefined
@@ -130,7 +140,7 @@ function childOperation<T>(executable: string, args: string[], cwd: string, time
       rejected = error
       clearTimeout(timer)
       if (closed) { settle(); return }
-      child.stdin.destroy()
+      child.stdin.end()
       child.kill()
       // Windows terminates directly; Unix SIGTERM can be ignored. Do not return
       // or remove the temporary directory until this process actually closes.
@@ -153,7 +163,9 @@ function childOperation<T>(executable: string, args: string[], cwd: string, time
     child.on('error', () => fail())
     child.stdin.on('error', () => fail())
     child.stdout.setEncoding('utf8')
-    child.stdout.on('data', (chunk: string) => {
+    child.stdout.on('data', (data: Buffer | string) => {
+      // Decoded as UTF-8 above, so each chunk is text.
+      const chunk = data as string
       bytes += Buffer.byteLength(chunk)
       if (bytes > MAX_OUTPUT_BYTES) { fail(); return }
       buffer += chunk
@@ -164,7 +176,7 @@ function childOperation<T>(executable: string, args: string[], cwd: string, time
         if (line) { try { consume(line) } catch { fail() } }
       }
     })
-    child.stderr.on('data', (chunk: Buffer) => { bytes += chunk.length; if (bytes > MAX_OUTPUT_BYTES) fail() })
+    child.stderr.on('data', (chunk: Buffer | string) => { bytes += chunk.length; if (bytes > MAX_OUTPUT_BYTES) fail() })
     child.on('close', () => {
       closed = true
       if (!finishing && buffer.trim()) { try { consume(buffer.trim()) } catch { fail() } }
@@ -181,6 +193,12 @@ function childOperation<T>(executable: string, args: string[], cwd: string, time
  * approval could be asked for and nobody is waiting to answer one.
  */
 const sideWritingArguments = [...isolationArguments, 'approval_policy="never"'].flatMap((value) => ['-c', value])
+const configResult = z.object({ config: z.object({
+  model_provider: z.string(), model_providers: z.record(z.string(), z.unknown()).optional(),
+  model: z.string().nullable().optional(),
+  openai_base_url: z.string().nullable().optional(), chatgpt_base_url: z.string().nullable().optional(),
+  mcp_servers: z.record(z.string(), z.unknown()).optional(),
+}).passthrough() })
 const execEvent = z.object({ type: z.string(), item: z.object({ type: z.string(), text: z.string().optional() }).passthrough().optional() }).passthrough()
 /**
  * The items a side call may produce. `error` items are Codex's own warnings (an unknown model's metadata,
@@ -206,7 +224,8 @@ export function writeWithCodexExec(request: {
     '--cd', request.workingDirectory, '--model', request.model, ...(request.effort ? ['-c', `model_reasoning_effort="${request.effort}"`] : []), ...sideWritingArguments, '-']
   return childOperation<string>(request.executable, args, request.workingDirectory, request.timeoutMs, (child, finish, fail) => {
     let text: string | undefined
-    child.stdin.end(`${request.instruction}\n\n${request.material}`)
+    child.stdin.write(`${request.instruction}\n\n${request.material}`)
+    child.stdin.end()
     return (line) => {
       const event = execEvent.parse(JSON.parse(line))
       if ((event.type === 'item.started' || event.type === 'item.completed') && event.item && !SIDE_WRITING_ITEMS.has(event.item.type)) { fail('Codex tried to use a tool while writing. Sotto stopped the call.'); return }
@@ -275,12 +294,7 @@ export class CodexSubscriptionClient implements SubscriptionClient {
         request('initialize', { clientInfo: { name: 'sotto', title: 'Sotto subscription reasoning', version: '1.0' }, capabilities: { experimentalApi: true } }, () => {
           child.stdin.write(JSON.stringify({ method: 'initialized' }) + '\n')
           request('config/read', { includeLayers: false, cwd: directory }, (result) => {
-            const { config } = z.object({ config: z.object({
-              model_provider: z.string(), model_providers: z.record(z.string(), z.unknown()).optional(),
-              model: z.string().nullable().optional(),
-              openai_base_url: z.string().nullable().optional(), chatgpt_base_url: z.string().nullable().optional(),
-              mcp_servers: z.record(z.string(), z.unknown()).optional(),
-            }).passthrough() }).parse(result)
+            const { config } = configResult.parse(result)
             // Never send native account credentials to a custom provider endpoint.
             if (config.model_provider !== 'openai' || config.model_providers?.openai !== undefined
               || (config.openai_base_url && config.openai_base_url !== 'https://api.openai.com/v1')

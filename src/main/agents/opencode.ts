@@ -7,21 +7,24 @@ import type { UsageTokens } from '../../shared/threadUsage'
 import type { UsageTokenObservation } from '../../shared/usageDashboard'
 import { mergeAgentActivities, type AgentActivity, type OwnServerTurn } from '../../shared/agentActivity'
 import { heldProvidersOf, type HeldProviders } from '../../shared/heldProviders'
-import { orderReasoningEfforts } from '../../shared/reasoningEfforts'
+import { modelEfforts } from '../../shared/ownModelServers'
+import { defaultModelEffort, orderReasoningEfforts } from '../../shared/reasoningEfforts'
 import { OWN_SERVER_ID_PREFIX, ownServerTurnText, type OwnServer } from '../../shared/ownModelServers'
 import { isHeaderTimeout, ownServerTurnFailure } from '../ownModelServers/turnFailure'
 import { watcherProvidersInWords } from '../../shared/workerRoles'
-import { AtomicJsonStore } from '../storage/atomicJsonStore'
+import { AtomicJsonStore, parseEntries } from '../storage/atomicJsonStore'
 import type { BrowserAgentTools } from './browserAgentServer'
 import { ActivitySubscribers, certifyActivityView, cloneActivitySnapshot } from './activitySnapshots'
 import { cloneHostSnapshot } from './cloneHostSnapshot'
 import { compareClientVersions } from './clientVersions'
-import type { ActivitySubscriptionOptions, AgentHost, AgentHostCommand, AgentHostResult, ShortTextPrompt, ThreadHistorySource, ThreadHostEvent, ThreadLaunchProfiles, ThreadReadPurpose, ThreadSessionDraft } from './host'
+import type { ActivitySubscriptionOptions, ProviderHost, AgentHostCommand, AgentHostResult, ShortTextPrompt, ThreadHistorySource, ThreadHostEvent, ThreadLaunchProfiles, ThreadReadPurpose, ThreadSessionDraft } from './host'
 import { opencodeReasoningActivity, opencodeStepFilesActivity, opencodeTextMessageId, opencodeToolActivity, opencodeToolOutput, opencodeToolStatus, type OpenCodeTool } from './opencodeActivity'
+import { OpenCodeBackgroundWork } from './opencodeBackgroundWork'
+import { openCodeEffort } from './opencodeEffort'
 import { locationQuery, OpenCodeClient, OpenCodeRejected, type OpenCodeEvent } from './opencodeClient'
 import { OPENCODE_DECLINED, OPENCODE_FORM_UNSHOWN, opencodeFormAnswer, opencodeFormPending, opencodeFormSchema, opencodePermissionDecision, opencodePermissionPending, opencodePermissionSchema, type OpenCodePending } from './opencodeRequests'
 import { QUESTION_SKIPPED } from './nativeRequests'
-import { chooseOpenCode, endServersLeftBehind, rememberOpenCodeChoice, type OpenCodeChoice, ensureOpenCodeFolders, OPENCODE_CLI_VERSION, parseOpenCodeVersion, opencodeEnvironment, opencodeFolders, opencodePassword, OpenCodeServer, OpenCodeTooOld, OpenCodeUncertain, OpenCodeUnsupported, opencodeVersionRefusal, readOpenCodeVersion, withFirstServerLock, type OpenCodeFolders, type OpenCodeServerEvent } from './opencodeServer'
+import { chooseOpenCode, endServersLeftBehind, rememberOpenCodeChoice, type OpenCodeChoice, ensureOpenCodeFolders, OPENCODE_CLI_VERSION, parseOpenCodeVersion, prepareOpenCodeEnvironment, opencodeEnvironment, opencodeFolders, opencodePassword, OpenCodeServer, OpenCodeTooOld, OpenCodeUncertain, OpenCodeUnsupported, opencodeVersionRefusal, readOpenCodeVersion, withFirstServerLock, type OpenCodeFolders, type OpenCodeServerEvent } from './opencodeServer'
 import { acceptOpenCode } from './opencodeLookup'
 import { opencodeToolServers, toolServerStatuses, type OpenCodeToolServer } from './opencodeTools'
 import { tokenCount } from './nativeUsage'
@@ -35,10 +38,11 @@ import { AdapterThreadChanges, restOf } from './adapterThreadChanges'
 import type { ActivityChangesListener, ActivityChangesSubscription } from './threadChanges'
 import { ReadsBeforeSend } from './readsBeforeSend'
 import { markSendStage } from './sendStages'
-import { SessionReaper } from './sessionReaper'
+import { SessionReaper, busyHolds, type HeldSession } from './sessionReaper'
 import { SIDE_WRITING_TIMEOUT_MS, sideWritingEffort } from './sideWriting'
 import type { ScopedThreadTools } from './threadToolServer'
 import { ThreadMessageLog } from './threadMessageLog'
+import { markThreadRunningAfterAnswer } from './postAnswerRunning'
 import { deliverAttachments, readBackUserText, withAttachedFilesNote } from './attachedFiles'
 import { effortAfterChange, validatePromptAttachments, validateThreadOptions } from './threadOptions'
 import { existingWorkingDirectory } from './threadWorktrees'
@@ -143,6 +147,8 @@ const aliasSchema = z.object({
   endedTurn: z.object({ messageId: z.string(), outcome: z.enum(['failed', 'interrupted']) }).optional(),
 })
 type Alias = z.infer<typeof aliasSchema>
+/** Reads `opencode-threads.json`. Exported for the cross-engine rollback test, which proves a Rust host's save of it reads here (ADR-0214). */
+export const parseOpenCodeThreadStore = parseEntries(aliasSchema)
 
 const infoSchema = z.looseObject({ version: z.string().min(1).max(64) })
 const modelSchema = z.looseObject({
@@ -167,6 +173,8 @@ const sessionSchema = z.looseObject({
 type NativeSession = z.infer<typeof sessionSchema>
 const sessionListSchema = z.looseObject({ data: z.array(sessionSchema), cursor: z.looseObject({ next: z.string().nullable().optional() }).optional() })
 const sessionReplySchema = z.looseObject({ data: sessionSchema })
+const interruptReplySchema = z.looseObject({ interrupted: z.boolean().optional() })
+const idListSchema = z.looseObject({ data: z.array(z.looseObject({ id: z.string() })) })
 const promptReplySchema = z.looseObject({ data: z.looseObject({ id: z.string().min(1) }) })
 const toolPartSchema = z.looseObject({
   type: z.literal('tool'), id: z.string().min(1), name: z.string().min(1),
@@ -191,6 +199,10 @@ const toolEventSchema = ofSession.extend({ id: z.string().min(1), name: z.string
   content: z.unknown().optional(), error: z.looseObject({ type: z.string().optional(), message: z.string().optional() }).optional() })
 const stepStartedSchema = ofSession.extend({ assistantMessageID: z.string().min(1), started: z.number().optional() })
 const executionEndSchema = ofSession.extend({ error: z.looseObject({ type: z.string().optional() }).optional() })
+/** How a session's run ended, for a subagent's child session (#2635). */
+const EXECUTION_ENDS: Readonly<Record<string, 'completed' | 'failed' | 'interrupted'>> = { 'session.execution.succeeded': 'completed', 'session.execution.failed': 'failed', 'session.execution.interrupted': 'interrupted' }
+/** OpenCode's own report that a subagent or background shell ended, which it puts in the session's inbox (2.3.0). */
+const OPENCODE_REPORT = z.looseObject({ type: z.literal('synthetic'), payload: z.looseObject({ metadata: z.looseObject({ source: z.enum(['subagent', 'shell']) }) }) })
 /**
  * OpenCode is trying the model source again after a failed request (2.0.31 and 2.1.4): `attempt` numbers the request it
  * will make next, so the first retry is attempt 2 and the last attempt 11, ten retries over about a minute and a half.
@@ -316,7 +328,7 @@ export interface OpenCodeHostOptions {
  * spoken to over HTTP with that server's own password, its work followed on its event stream. OpenCode owns its
  * sign-ins, tools and provider sessions; Sotto keeps only which provider session each thread is and what it sent.
  */
-export class OpenCodeHost implements AgentHost {
+export class OpenCodeHost implements ProviderHost {
   private launchProfiles: ThreadLaunchProfiles | undefined
   useLaunchProfiles(profiles: ThreadLaunchProfiles): void { this.launchProfiles = profiles }
   private readonly folders: OpenCodeFolders
@@ -369,6 +381,8 @@ export class OpenCodeHost implements AgentHost {
   }, () => adapterItemCount(this.log, this.threads.values()))
   private readonly processes = new Map<string, ThreadServer>()
   private readonly holds = new Map<string, number>()
+  /** Each thread's background work on its own server (#2635). */
+  private readonly background = new Map<string, OpenCodeBackgroundWork>()
   private readonly exits = new Set<Promise<void>>()
   /** Servers whose thread's session is ending: out of `processes`, and still taking their tool servers off. */
   private readonly stopping = new Set<ThreadServer>()
@@ -410,13 +424,14 @@ export class OpenCodeHost implements AgentHost {
       this.subscribeUsage = listener => observed.subscribe(listener)
     }
     this.folders = opencodeFolders(join(userDataDirectory, 'opencode'))
-    this.aliasStore = new AtomicJsonStore(join(userDataDirectory, 'opencode-threads.json'), z.record(z.string(), aliasSchema).parse, () => ({}))
+    this.aliasStore = new AtomicJsonStore(join(userDataDirectory, 'opencode-threads.json'), parseOpenCodeThreadStore, () => ({}))
     this.projectStore = new AtomicJsonStore(join(userDataDirectory, 'opencode-projects.json'), z.array(agentProjectSchema).parse, () => [])
     this.reaper = new SessionReaper({
       ...(options.reaperSweepMs !== undefined ? { sweepEveryMs: options.reaperSweepMs } : {}),
       ...(options.sessionIdleMs !== undefined ? { idleAfterMs: options.sessionIdleMs } : {}),
       isWatched: id => this.observed.has(id),
       isBusy: id => this.busy(id),
+      whyBusy: id => busyHolds({ busy: this.working(id), request: this.asking(id) }),
       stop: id => this.stopSession(id),
     })
     this.signIn = new OpenCodeSignIn({
@@ -427,11 +442,58 @@ export class OpenCodeHost implements AgentHost {
   }
   private get timeoutMs(): number { return this.options.requestTimeoutMs ?? 15_000 }
   private get environment(): NodeJS.ProcessEnv { return this.options.environment ?? process.env }
-  private busy(id: string): boolean {
-    const thread = this.threads.get(id)
+  private busy(id: string): boolean { return this.working(id) || this.asking(id) }
+  /** Everything that holds a session in `busy` but an unanswered request. */
+  private working(id: string): boolean {
     return this.holds.has(id) || this.activePrompts.has(id) || this.activeTurns.has(id) || this.loading.has(id)
-      || !!thread && (thread.status === 'running' || thread.requests.length > 0) || this.awaitingPrompt(id)
+      || this.threads.get(id)?.status === 'running' || this.awaitingPrompt(id)
+      // Its subagents and background shells run on this server; stopping it would end them (#2635).
+      || !!this.background.get(id)?.holds
   }
+  /** The thread's background work as its server reports it now (#2635). */
+  private publishBackground(id: string): void {
+    const thread = this.threads.get(id); if (!thread) return
+    const work = this.background.get(id)?.working ?? []
+    const before = thread.backgroundWork ?? []
+    if (before.length === work.length && before.every((item, index) => item.id === work[index]!.id)) return
+    if (work.length) thread.backgroundWork = work; else delete thread.backgroundWork
+    this.changed(id)
+  }
+  /** A tool call whose work ran in the background reads how that work ended, in the turn it was made in. */
+  private settleBackgroundTool(id: string, toolId: string, status: 'completed' | 'failed' | 'interrupted' | 'unknown'): void {
+    const tool = this.folds.get(id)?.tools.get(toolId), thread = this.threads.get(id)
+    if (!tool || !thread) return
+    const settled: OpenCodeTool = { ...tool, status, completedAt: new Date().toISOString() }
+    this.fold(id).tools.set(toolId, settled)
+    const fresh = opencodeToolActivity(settled, ''), row = thread.activities?.find(record => record.id === fresh.id)
+    if (row) thread.activities = mergeAgentActivities(thread.activities, [{ ...row, status, completedAt: settled.completedAt! }])
+  }
+  /** The thread's server is gone, and what it ran in the background went with it: no ending will come for those calls. */
+  private backgroundGone(id: string): void {
+    const work = this.background.get(id); if (!work) return
+    this.background.delete(id)
+    for (const toolId of work.clear()) this.settleBackgroundTool(id, toolId, 'unknown')
+    this.publishBackground(id)
+  }
+  /**
+   * An event that ends background work comes from elsewhere than the thread's own session: a child session's run, or a
+   * shell (`shell.exited` names no session). Says whether it was one, which nothing else reads.
+   */
+  private backgroundEvent(id: string, event: OpenCodeEvent, data: Record<string, unknown>): boolean {
+    const ending = event.type === 'shell.exited' && typeof data.id === 'string' ? { key: `shell:${data.id}` as const, status: data.exit === 0 ? 'completed' as const : 'failed' as const }
+      : EXECUTION_ENDS[event.type] && typeof data.sessionID === 'string' && data.sessionID !== this.aliases[id]?.sessionId
+        ? { key: `session:${data.sessionID}` as const, status: EXECUTION_ENDS[event.type]! } : undefined
+    if (!ending) return false
+    // Made here too, so an ending that comes before the thread's first call succeeds is kept, as a quick shell's can (#2646).
+    let work = this.background.get(id)
+    if (!work) { work = new OpenCodeBackgroundWork(); this.background.set(id, work) }
+    const toolId = work.ended(ending.key)
+    if (toolId) { this.settleBackgroundTool(id, toolId, ending.status); this.changed(id); this.emit() }
+    return true
+  }
+  private asking(id: string): boolean { return !!this.threads.get(id)?.requests.length }
+  /** The sessions the reaper tracks, why each is held, and each one's process (#2398). */
+  heldSessions(): HeldSession[] { return this.reaper.held(id => this.processes.get(id)?.server?.pid) }
   /**
    * Whether a prompt whose answer was lost may still be in this thread's server: OpenCode may take it after Sotto stopped
    * waiting, and stopping the server then would end that turn and lose the stream that confirms it (found running the
@@ -698,9 +760,13 @@ export class OpenCodeHost implements AgentHost {
     const servers = await this.ownServers()
     return withFirstServerLock(this.folders, async () => {
       const password = opencodePassword()
-      const server = await OpenCodeServer.start({ executable, ...(this.options.args ? { args: this.options.args } : {}), cwd,
-        env: opencodeEnvironment(this.environment, this.folders, password, servers), timeoutMs: this.options.startTimeoutMs ?? 30_000, log: this.options.log,
-        ledger: this.folders.servers })
+      const prepared = await prepareOpenCodeEnvironment(this.environment, this.folders, password, servers)
+      let server: OpenCodeServer
+      try {
+        server = await OpenCodeServer.start({ executable, ...(this.options.args ? { args: this.options.args } : {}), cwd,
+          env: prepared.env, timeoutMs: this.options.startTimeoutMs ?? 30_000, log: this.options.log, ledger: this.folders.servers })
+      } catch (error) { await prepared.dispose(); throw error }
+      void server.closed.then(prepared.dispose).catch(() => undefined)
       try {
         const client = new OpenCodeClient(server.url, password, this.timeoutMs, closed)
         const info = infoSchema.parse(await client.request('GET', '/api/info'))
@@ -756,6 +822,7 @@ export class OpenCodeHost implements AgentHost {
     if (entry.closing) return
     this.closeProcess(entry)
     if (this.processes.get(id) !== entry) return
+    this.backgroundGone(id)
     this.processes.delete(id); this.loaded.delete(id); this.folds.delete(id); this.log.release(id); this.reaper.forget(id)
     for (const pending of [...this.pending.values()]) if (pending.threadId === id) this.pending.delete(pending.request.id)
     const sending = this.activePrompts.delete(id)
@@ -794,6 +861,7 @@ export class OpenCodeHost implements AgentHost {
   private async stopSession(id: string): Promise<void> {
     const entry = this.processes.get(id)
     if (this.loaded.delete(id)) this.emit()
+    this.backgroundGone(id)
     this.folds.delete(id); this.log.release(id)
     if (!entry) return
     this.processes.delete(id)
@@ -822,8 +890,8 @@ export class OpenCodeHost implements AgentHost {
 
   /** Asks a client its version, on Sotto's own OpenCode folders, without starting a server. */
   private async readVersion(executable: string, timeoutMs?: number): Promise<string | undefined> {
-    const servers = await this.ownServers()
-    return readOpenCodeVersion(executable, this.options.args ?? [], opencodeEnvironment(this.environment, this.folders, opencodePassword(), servers), timeoutMs).catch(() => undefined)
+    await this.ownServers()
+    return readOpenCodeVersion(executable, this.options.args ?? [], opencodeEnvironment(this.environment, this.folders, opencodePassword()), timeoutMs).catch(() => undefined)
   }
   /** The user's own model servers as they are saved now (ADR-0124); none while their Owl answer is off or the record cannot be read. */
   private async ownServers(): Promise<readonly OwnServer[]> {
@@ -877,7 +945,7 @@ export class OpenCodeHost implements AgentHost {
         if (attempt) await new Promise(resolve => setTimeout(resolve, this.options.ownServerStopRetryMs ?? OWN_SERVER_STOP_RETRY_MS))
         if (!current()) return
         try {
-          const reply = z.looseObject({ interrupted: z.boolean().optional() }).parse(await entry.client!.request('POST', `/api/session/${this.sid(alias)}/interrupt`) ?? {})
+          const reply = interruptReplySchema.parse(await entry.client!.request('POST', `/api/session/${this.sid(alias)}/interrupt`) ?? {})
           // Nothing was running, so OpenCode will not say the turn ended: Sotto records it itself.
           if (reply.interrupted === false && current()) this.endTimedOut(id, messageId, server)
           return
@@ -1011,10 +1079,14 @@ export class OpenCodeHost implements AgentHost {
     const shown = models.filter(model => model.enabled !== false && model.status !== 'deprecated')
     this.pdfModels = new Set(shown.filter(model => model.capabilities.input.includes('pdf')).map(model => `${model.providerID}/${model.id}`))
     this.state.models = shown.map((model): AgentModel => {
-      const efforts = orderReasoningEfforts(model.variants.map(variant => variant.id))
-      const preferred = ['medium', 'high'].find(level => efforts.includes(level)) ?? efforts[0]
+      const ownServer = this.knownServers.find(server => server.id === model.providerID)
+      const ownModel = ownServer?.models.find(item => item.id === model.id)
+      const efforts = ownModel ? modelEfforts(ownModel) : orderReasoningEfforts(model.variants.map(variant => variant.id))
+      const preferred = ownModel ? defaultModelEffort(efforts) : ['medium', 'high'].find(level => efforts.includes(level)) ?? efforts[0]
       return {
-        id: `${model.providerID}/${model.id}`, name: model.name, provider: 'OpenCode', source: sourceOf(model.providerID), ready: true,
+        id: `${model.providerID}/${model.id}`, name: model.name, provider: 'OpenCode',
+        ...(ownServer ? { ownServer: true } : {}),
+        ...(ownServer?.keptModelIds && !ownServer.keptModelIds.includes(model.id) ? { hiddenFromMenu: true } : {}), source: sourceOf(model.providerID), ready: true,
         runtimeModes: [...opencodeRuntimeModes], supportsImages: model.capabilities.input.includes('image'),
         ...(efforts.length ? { reasoningEfforts: efforts, ...(preferred ? { defaultReasoningEffort: preferred } : {}) } : {}),
         ...(fallback && fallback.id === model.id && fallback.providerID === model.providerID ? { recommended: true } : {}),
@@ -1165,9 +1237,8 @@ export class OpenCodeHost implements AgentHost {
     if (!entry?.client || !alias) return
     const uncertain = [...this.pending.values()].filter(pending => pending.threadId === id && pending.request.delivery === 'uncertain' && (!only || pending.request.id === only))
     if (!uncertain.length) return
-    const listed = z.looseObject({ data: z.array(z.looseObject({ id: z.string() })) })
-    const permissions = new Set(listed.parse(await entry.client.request('GET', `/api/session/${this.sid(alias)}/permission`)).data.map(item => item.id))
-    const forms = new Set(listed.parse(await entry.client.request('GET', `/api/session/${this.sid(alias)}/form`)).data.map(item => item.id))
+    const permissions = new Set(idListSchema.parse(await entry.client.request('GET', `/api/session/${this.sid(alias)}/permission`)).data.map(item => item.id))
+    const forms = new Set(idListSchema.parse(await entry.client.request('GET', `/api/session/${this.sid(alias)}/form`)).data.map(item => item.id))
     for (const pending of uncertain) {
       const open = pending.kind === 'permission' ? permissions.has(pending.permission.id) : forms.has(pending.form.id)
       if (!open) this.removeRequest(pending)
@@ -1287,14 +1358,14 @@ export class OpenCodeHost implements AgentHost {
   private modelRef(modelId: string, effort: string | undefined): { id: string; providerID: string; variant?: string } {
     const at = modelId.indexOf('/')
     if (at <= 0) throw new Error('That model is not an OpenCode model.')
-    const offered = this.state.models.find(model => model.id === modelId)?.reasoningEfforts ?? []
-    return { providerID: modelId.slice(0, at), id: modelId.slice(at + 1), ...(effort && offered.includes(effort) ? { variant: effort } : {}) }
+    const offered = (this.state.models.find(model => model.id === modelId)?.reasoningEfforts ?? []).filter(level => level !== 'default')
+    return { providerID: modelId.slice(0, at), id: modelId.slice(at + 1), ...(effort && offered.includes(effort) ? { variant: effort === 'off' ? 'none' : effort } : {}) }
   }
   /** What a provider session reports settles the thread's model, effort and mode. */
   private confirmSession(id: string, alias: Alias, session: NativeSession): void {
     if (session.model) {
       alias.modelId = `${session.model.providerID}/${session.model.id}`
-      if (session.model.variant && session.model.variant !== 'default') alias.reasoningEffort = session.model.variant
+      if (session.model.variant && session.model.variant !== 'default') alias.reasoningEffort = openCodeEffort(session.model.variant, this.state.models.find(model => model.id === alias.modelId)?.ownServer === true)
     }
     const mode = modeOfRules(session.permissions)
     if (mode) alias.runtimeMode = mode
@@ -1326,7 +1397,9 @@ export class OpenCodeHost implements AgentHost {
     this.log.dropEmpty(id)
     thread.status = outcome === 'failed' ? 'error' : 'idle'
     thread.lastTurn = { id: messageId, status: outcome }
-    if (thread.activities?.length) thread.activities = thread.activities.map(record => record.kind !== 'turn' && record.status === 'running' && record.turnId === messageId
+    // A call whose work runs on in the background keeps its row running until that work ends (#2635).
+    const background = new Set([...this.background.get(id)?.runningTools ?? []].map(tool => opencodeToolActivity({ id: tool, name: '', status: 'running', startedAt: '' }, '').id))
+    if (thread.activities?.length) thread.activities = thread.activities.map(record => record.kind !== 'turn' && record.status === 'running' && record.turnId === messageId && !background.has(record.id)
       ? { ...record, status: outcome === 'completed' ? 'unknown' : outcome } : record)
     this.markTurn(id, outcome, messageId, error, ownServer)
   }
@@ -1452,11 +1525,11 @@ export class OpenCodeHost implements AgentHost {
     this.thread(pending.threadId).requests.push(pending.request)
     this.emit()
   }
-  private removeRequest(pending: Pending): void {
+  private removeRequest(pending: Pending, emit = true): void {
     this.pending.delete(pending.request.id)
     const thread = this.threads.get(pending.threadId)
     if (thread) { thread.requests = thread.requests.filter(request => request.id !== pending.request.id); this.changed(pending.threadId) }
-    this.emit()
+    if (emit) this.emit()
   }
 
   /** One event from one thread's server. Only this thread's provider session is read; everything else is skipped. */
@@ -1469,6 +1542,7 @@ export class OpenCodeHost implements AgentHost {
     const data = (event.data ?? {}) as Record<string, unknown>
     const session = typeof data.sessionID === 'string' ? data.sessionID
       : typeof (data.form as { sessionID?: unknown } | undefined)?.sessionID === 'string' ? (data.form as { sessionID: string }).sessionID : undefined
+    if (alias && this.backgroundEvent(id, event, data)) return
     if (!alias || session === undefined || session !== alias.sessionId) return
     this.reaper.touch(id); this.touched(id)
     const thread = this.thread(id)
@@ -1476,6 +1550,8 @@ export class OpenCodeHost implements AgentHost {
       switch (event.type) {
         case 'session.inbox.enqueued': {
           const parsed = inboxEnqueuedSchema.parse(data)
+          // OpenCode's own report that a subagent or a background shell ended wakes the session; the user wrote none of it.
+          if (OPENCODE_REPORT.safeParse(data.item).success) return
           this.recordUser(id, parsed.inboxID, parsed.item?.payload?.text ?? '', event.created)
           this.emit(true); return
         }
@@ -1524,14 +1600,19 @@ export class OpenCodeHost implements AgentHost {
           this.ownServerAnswered(id)
           const known = this.fold(id).tools.get(parsed.id)
           const output = opencodeToolOutput(parsed.content)
-          const done = event.type === 'session.tool.success' || event.type === 'session.tool.failed'
+          // A call that succeeds with its work still running left it in the background (#2635): its row runs until it ends.
+          let work = this.background.get(id)
+          if (!work && event.type === 'session.tool.success') { work = new OpenCodeBackgroundWork(); this.background.set(id, work) }
+          const background = event.type === 'session.tool.success' && work!.started(parsed.id, parsed.input ?? known?.input, data.metadata)
+          const done = (event.type === 'session.tool.success' || event.type === 'session.tool.failed') && !background
           this.recordTool(id, {
             id: parsed.id, name: parsed.name ?? known?.name ?? 'Tool', input: parsed.input ?? known?.input,
-            status: event.type === 'session.tool.success' ? 'completed' : event.type === 'session.tool.failed' ? 'failed' : 'running',
+            status: background ? 'running' : event.type === 'session.tool.success' ? 'completed' : event.type === 'session.tool.failed' ? 'failed' : 'running',
             ...(output ?? known?.output ? { output: output ?? known?.output } : {}),
             ...(parsed.error?.message ? { error: parsed.error.message } : {}),
             startedAt: known?.startedAt ?? iso(event.created), ...(done ? { completedAt: iso(event.created) } : {}),
           })
+          if (background) this.publishBackground(id)
           this.emit(true); return
         }
         case 'session.step.ended': {
@@ -1573,6 +1654,7 @@ export class OpenCodeHost implements AgentHost {
           if (messageId && server && failure) this.endTurn(id, messageId, 'failed', ownServerTurnText(failure, server), { ...server, failure })
           else if (messageId) this.endTurn(id, messageId, outcome, outcome === 'failed' ? parsed.error?.type === 'provider.auth' ? this.sourceRefused(id) : TURN_FAILED : undefined)
           else thread.status = outcome === 'failed' ? 'error' : 'idle'
+          if (this.background.get(id)?.reported()) this.publishBackground(id)
           this.emit(); return
         }
         case 'permission.asked': {
@@ -1609,7 +1691,7 @@ export class OpenCodeHost implements AgentHost {
         case 'session.model.selected': {
           const model = modelSelectedSchema.parse(data).model
           alias.modelId = `${model.providerID}/${model.id}`; thread.modelId = alias.modelId
-          if (model.variant && model.variant !== 'default') { alias.reasoningEffort = model.variant; thread.reasoningEffort = model.variant }
+          if (model.variant && model.variant !== 'default') { alias.reasoningEffort = openCodeEffort(model.variant, this.state.models.find(item => item.id === alias.modelId)?.ownServer === true); thread.reasoningEffort = alias.reasoningEffort }
           void this.persist().catch(() => undefined); this.emit(); return
         }
         default:
@@ -1823,7 +1905,9 @@ export class OpenCodeHost implements AgentHost {
             } else if (answer === undefined) {
               await entry.client.request('DELETE', `/api/session/${this.sid(alias)}/form/${pending.form.id}`, { query: { message: command.skipped ? QUESTION_SKIPPED : 'The user chose not to answer.' } })
             } else await entry.client.request('POST', `/api/session/${this.sid(alias)}/form/${pending.form.id}/reply`, { body: { answer } })
-            this.removeRequest(pending)
+            this.removeRequest(pending, false)
+            if (markThreadRunningAfterAnswer(this.threads.get(command.threadId), this.activeTurns.get(command.threadId)?.messageId)) this.changed(command.threadId)
+            this.emit()
           } catch (error) {
             if (error instanceof OpenCodeRejected && (error.status === 404 || error.status === 409)) { this.removeRequest(pending); return { accepted: true } }
             if (error instanceof OpenCodeRejected) { pending.answering = false; throw new Error('OpenCode refused that answer. Nothing was sent. Review the request and answer again.', { cause: error }) }
@@ -1834,7 +1918,7 @@ export class OpenCodeHost implements AgentHost {
           await this.open(command.threadId); this.assertGeneration(generation)
           const entry = await this.threadProcess(command.threadId)
           watcherGuard?.()
-          const reply = z.looseObject({ interrupted: z.boolean().optional() }).parse(await entry.client!.request('POST', `/api/session/${this.sid(alias)}/interrupt`) ?? {})
+          const reply = interruptReplySchema.parse(await entry.client!.request('POST', `/api/session/${this.sid(alias)}/interrupt`) ?? {})
           // Nothing was running on this server, so nothing will say the turn ended: Sotto settles what it shows itself.
           const active = this.activeTurns.get(command.threadId)
           if (reply.interrupted === false && active) this.endTurn(command.threadId, active.messageId, 'interrupted')
@@ -1921,6 +2005,7 @@ export class OpenCodeHost implements AgentHost {
     }
     this.activeTurns.clear()
     if (ended) void this.persist().catch(() => undefined)
+    for (const id of [...this.background.keys()]) this.backgroundGone(id)
     for (const entry of [...this.processes.values(), ...this.stopping]) void this.closeProcess(entry)
     this.processes.clear()
     this.probeClosed.abort()

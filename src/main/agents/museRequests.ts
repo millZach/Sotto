@@ -1,7 +1,8 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { z } from 'zod'
 import type { AgentQuestionAnswers, AgentRequest } from '../../shared/agents'
-import { permissionValue, questionValues } from './nativeRequests'
+import { permissionValue, QUESTION_SKIPPED, questionValues, skippedQuestion } from './nativeRequests'
+import { cardUnderHeadline, commandCard, inputFields, otherRequestCard } from './requestInput'
 
 /**
  * Muse's two things only the user can settle, as MSP carries them: an approval for a tool action
@@ -18,11 +19,14 @@ const subjectSchema = z.looseObject({
   kind: z.string().min(1), command: z.string().optional(), path: z.string().optional(), access: z.string().optional(),
   host: z.string().optional(), port: z.number().optional(), toolName: z.string().optional(), target: z.string().optional(),
 })
+/** Present only on a subagent's approval, which Muse shows on the parent session; the parent's own approvals omit it. */
+const subagentOriginSchema = z.looseObject({ childRunId: z.string().min(1), childSessionId: z.string().min(1), subagentId: z.string().min(1) })
 export const museApprovalSchema = z.looseObject({
   approvalId: z.string().min(1), sessionId: z.string().min(1), turnId: z.string().min(1),
   toolName: z.string().min(1), toolCallId: z.string().min(1), itemId: z.string().min(1),
   rawArgs: z.string().default(''), subject: subjectSchema,
   availableChoices: z.array(choiceSchema).min(1), currentRequirementId: requirementSchema,
+  subagentOrigin: subagentOriginSchema.optional(),
 })
 export type MuseApproval = z.infer<typeof museApprovalSchema>
 export const museApprovalUpdatedSchema = z.looseObject({
@@ -77,6 +81,13 @@ function approvalText(approval: MuseApproval): string {
   return `Use ${bounded(approval.toolName, 200)}`
 }
 
+/** What a card shows beyond the action. `rawArgs` is the tool's input as text, so its fields read as lines. */
+function museCardContext(approval: MuseApproval): NonNullable<AgentRequest['context']> {
+  const args = approval.rawArgs ? inputFields(approval.rawArgs) : {}
+  const command = approval.subject.kind === 'shell' ? approval.subject.command : undefined
+  return command ? commandCard(bounded(command), args).context : cardUnderHeadline(otherRequestCard(args, approval.toolName), approvalText(approval))
+}
+
 /** One approval as Sotto shows it. The native choices keep their own labels; Sotto only sorts them by kind. */
 export function museApprovalPending(threadId: string, approval: MuseApproval): Extract<MusePending, { kind: 'approval' }> {
   // A shell approval may ask about several requirements under one native ID. Each is a new request to
@@ -94,8 +105,7 @@ export function museApprovalPending(threadId: string, approval: MuseApproval): E
     }),
     context: {
       toolName: approval.toolName, toolCallId: approval.toolCallId,
-      ...(approval.subject.kind === 'shell' && approval.subject.command ? { command: bounded(approval.subject.command) } : {}),
-      ...(approval.rawArgs ? { details: bounded(approval.rawArgs) } : {}),
+      ...museCardContext(approval),
     },
   }
   return { kind: 'approval', threadId, request, approval }
@@ -144,6 +154,20 @@ export function museToolAdmission(approval: MuseApproval, own: ReadonlySet<strin
   return approval.availableChoices.find(choice => choice.decision === 'approved' && choice.scope === 'once')?.choiceId
 }
 
+/**
+ * Muse's prompt from one of a thread's subagents or workflow agents, answered with Muse's one-time allow when the thread's
+ * own permission mode would not have asked (ADR-0079, October 28). Muse starts each child on its default policy whatever
+ * the parent's approval mode, and MSP offers no way to pass the mode on, so a Full access thread would otherwise ask the
+ * user about every child's command. Full access admits any child prompt; Automatic admits only a child reading a file;
+ * Ask for approval admits none. The parent's own prompts are never answered here. The answer is the choice to send, or
+ * undefined.
+ */
+export function museChildAdmission(approval: MuseApproval, mode: 'approval-required' | 'auto' | 'full-access'): string | undefined {
+  if (!approval.subagentOrigin || mode === 'approval-required') return undefined
+  if (mode === 'auto' && !(approval.subject.kind === 'fileAccess' && approval.subject.access === 'read')) return undefined
+  return approval.availableChoices.find(choice => choice.decision === 'approved' && choice.scope === 'once')?.choiceId
+}
+
 const optionId = (index: number): string => `option-${index}`
 
 /** One structured question as Sotto shows it. IDs name positions, keeping native labels out of IDs. */
@@ -158,7 +182,7 @@ export function museUserInputPending(threadId: string, input: MuseUserInput): Mu
         ...(option.description ? { description: bounded(option.description, 1_000) } : {}),
         ...(option.preview ? { preview: bounded(option.preview.content, 2_000) } : {}),
       })),
-      multiSelect: question.selection.mode === 'multiple', allowFreeText: true,
+      multiSelect: question.selection.mode === 'multiple', allowFreeText: true, prose: true as const, skippable: true as const,
       required: (question.selection.minSelections ?? 1) > 0,
     })),
     skippable: true,
@@ -199,6 +223,8 @@ export function museUserInputAnswers(pending: Extract<MusePending, { kind: 'user
   questionValues(pending.request, supplied)
   return questions.map(question => {
     const given = supplied![question.id]
+    // A skipped question is answered in words, which Muse takes for any question: the skip sentence.
+    if (skippedQuestion(supplied, question.id)) return { questionId: question.id, freeText: QUESTION_SKIPPED }
     // Optional questions are deliberately omitted by the form when they have no answer.
     // MSP still needs one answer per question, with an empty selection or text for those entries.
     if (!given || (!given.optionIds.length && !given.text?.trim())) return question.selection.mode === 'multiple'

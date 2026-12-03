@@ -128,8 +128,10 @@ export function delegationRefusalLine(view: Pick<RefusedView, 'action' | 'refusa
     const machine = parentMachine
     // The desktop relay (#1316): This computer was not connected to that machine, so nothing started and nothing was queued (Zach, October 23, 2026).
     if (view.away === true) return t`This computer isn't connected to ${machine}, so nothing was started there. Start it on ${machine} instead, or try again when this computer is back.`
-    // This computer refused a start relayed to it: another machine, or one without the project (Zach, October 27, 2026).
-    if (view.relayed === true && asked !== undefined) return t`Asked for ${asked}. ${machine} can start threads on ${machine} or on This computer for now.`
+    // This computer refused a start relayed to it (#1316 part 2): the machine asked for was not connected, had no copy of the
+    // project, or was the thread's own. Since This computer starts relayed threads on its paired hosts too, Zach's words of
+    // October 27 ("can start threads on forge or on This computer for now") are no longer true. Not settled with Zach.
+    if (view.relayed === true && asked !== undefined) return t`Asked for ${asked}. This computer couldn't start it there, so nothing was started.`
     return asked !== undefined ? t`Asked for ${asked}. ${machine} can start threads only on ${machine} for now. Nothing was started.`
       : t`This thread runs on ${machine}, and a thread on ${machine} can start threads only on ${machine}. Nothing was started. Ask again without naming a machine to start it on ${machine}.`
   }
@@ -149,9 +151,10 @@ export function delegationRefusalLine(view: Pick<RefusedView, 'action' | 'refusa
     case 'PROMPT_LIMIT': return t`That thread already had ${{ limit: shownCount(limit) }} briefs from this thread in this turn. Your next message to this thread renews the limit. ${nothing}`
     case 'PAUSED': return t`You were working in that thread, so it takes no brief until your turn there ends. ${nothing}`
     case 'TARGET_CHANGED': return t`You had sent your own message in that thread since this thread last read it. ${nothing}`
-    case 'PENDING_USER_REQUEST': return t`That thread was waiting for your answer on its own card. ${nothing}`
+    case 'PENDING_USER_REQUEST': return t`That thread was waiting for your answer. ${nothing}`
     case 'UNKNOWN_THREAD': return t`That thread is gone or archived, or this thread did not delegate to it. ${nothing}`
     case 'QUEUE_HELD': return t`That thread's own queue was paused, or a message to it had an unknown result, so it takes no brief until you resume, clear or check it there. ${nothing}`
+    case 'PROVIDER_NOT_ALLOWED': return t`That provider is off the list Dynamic threads may use, in Settings under Threads. ${nothing}`
     case 'MACHINE_UNAVAILABLE': return t`The machine or system it asked for could not take it: none was connected, it had no copy of this project, or it was not This computer, where delegated threads start for now. ${nothing}`
     case 'BRANCH_UNAVAILABLE': return t`It asked to start from this thread's branch, and the branch could not go: this thread had uncommitted changes and it was not a check, it was not on a branch, or Git could not copy it. ${nothing} Commit first, then ask again.`
     default: return t`Sotto turned it down. ${nothing}`
@@ -279,14 +282,17 @@ export function delegatedNote(parent: string, newest: Pick<DelegatedView, 'outco
 
 /**
  * What kind of delegated work a delegation is, as its row's mark and word say it: a code review, a code review on Muse,
- * or any other kind of work. Not "subagent", which is a provider's own agent (CONTEXT.md, Delegation).
+ * a **check** (#1312, Zach's pick C on October 28, 2026), where Work across machines shows checks, or any other kind of
+ * work. Not "subagent", which is a provider's own agent (CONTEXT.md, Delegation).
  */
-export type DelegatedKind = 'review' | 'muse-review' | 'work'
-export const delegatedKind = (work: DelegationWork, provider: string | undefined): DelegatedKind =>
-  work !== 'code-review' ? 'work' : provider === 'muse' ? 'muse-review' : 'review'
+export type DelegatedKind = 'review' | 'muse-review' | 'check' | 'work'
+export const delegatedKind = (work: DelegationWork, provider: string | undefined, check = false): DelegatedKind =>
+  check ? 'check' : work !== 'code-review' ? 'work' : provider === 'muse' ? 'muse-review' : 'review'
 export const delegatedKindWord = (kind: DelegatedKind, work: DelegationWork): string =>
   kind === 'muse-review' ? t({ message: 'Muse review', comment: 'A kind of delegated work: a code review done on Muse.' })
-    : kind === 'review' ? t({ message: 'Review', context: 'delegated work', comment: 'A kind of delegated work: a code review.' }) : DELEGATION_WORK_TITLES[work]
+    : kind === 'review' ? t({ message: 'Review', context: 'delegated work', comment: 'A kind of delegated work: a code review.' })
+      : kind === 'check' ? t({ message: 'Check', context: 'delegated work', comment: 'A kind of delegated work: a thread started to run tests, which the user calls a check. Not a pull request\'s CI checks.' })
+        : DELEGATION_WORK_TITLES[work]
 
 /**
  * Where a row of delegated work stands: the outcome, told apart where the row says more than the outcome does. A brief
@@ -297,12 +303,15 @@ export type DelegatedState = DelegationOutcome | 'starting' | 'needs-you' | 'ret
 export function delegatedState(view: DelegationView, kind: DelegatedKind, asking: boolean): { readonly id: DelegatedState; readonly word: string } {
   if (!settledDelegation(view) && asking) return { id: 'needs-you', word: t({ message: 'Needs you', context: 'delegated work', comment: 'A delegated thread\'s state: it waits on the user\'s answer.' }) }
   if (view.outcome === 'working' && view.waiting && !view.wait) return { id: 'starting', word: t({ message: 'Starting', comment: 'A delegated thread\'s state: its brief is still being started or sent.' }) }
-  if (view.outcome === 'answered' && kind !== 'work') return { id: 'returned', word: t({ message: 'Returned', comment: 'A delegated review\'s state: it answered, and what it found is in its thread.' }) }
+  if (view.outcome === 'answered' && (kind === 'review' || kind === 'muse-review')) return { id: 'returned', word: t({ message: 'Returned', comment: 'A delegated review\'s state: it answered, and what it found is in its thread.' }) }
   return { id: view.outcome, word: DELEGATION_OUTCOME_WORDS[view.outcome] }
 }
 
 /** A delegation with nothing more to come while no one sends to it: neither working nor running background work. */
 export const settledDelegation = (view: DelegationView): boolean => view.outcome !== 'working' && view.outcome !== 'background'
+
+/** Finished rows leave the open transcript; refusals, unknown outcomes and pauses still tell the user what needs attention. */
+export const finishedDelegation = (view: DelegationView): boolean => view.outcome === 'answered' || view.outcome === 'failed' || view.outcome === 'stopped'
 
 /**
  * What a delegated thread still at work waits on the user for, as its sidebar row picks it: a permission ahead of a
@@ -314,17 +323,17 @@ export function pendingRequestOf(view: DelegationView, thread: Pick<AgentThread,
 }
 
 const MOST_COMMAND = 80
-/** What a delegated thread waits on the user for, from its own pending request. The user answers in that thread. */
+/** What a delegated thread waits on the user for, from its own pending request. Its card stands below, in this pane. */
 function askingLine(request: AgentRequest): string {
-  if (request.kind === 'question') return t`Waiting for your answer to its question. Open it to answer.`
+  if (request.kind === 'question') return t`Waiting for your answer to its question. Answer it below.`
   const command = request.context?.command?.trim()
   const toolName = request.context?.toolName
   if (command) {
     const shown = leftToRight(command.length > MOST_COMMAND ? `${command.slice(0, MOST_COMMAND - 1)}…` : command)
-    return t({ message: `Waiting for your permission: ${shown}. Open it to answer.`, comment: '{shown} is the command the delegated thread asks to run.' })
+    return t({ message: `Waiting for your permission: ${shown}. Answer it below.`, comment: '{shown} is the command the delegated thread asks to run.' })
   }
-  return toolName ? t({ message: `Waiting for your permission to use ${toolName}. Open it to answer.`, comment: '{toolName} is the name of a tool the delegated thread asks to use.' })
-    : t`Waiting for your permission. Open it to answer.`
+  return toolName ? t({ message: `Waiting for your permission to use ${toolName}. Answer it below.`, comment: '{toolName} is the name of a tool the delegated thread asks to use.' })
+    : t`Waiting for your permission. Answer it below.`
 }
 
 /**
@@ -342,24 +351,30 @@ export function delegatedLine(view: DelegationView, state: DelegatedState, now: 
 /**
  * A turn's delegated work in a few words, after its Worked for line: how many of each kind were started or sent, then
  * how many wait on the user, failed, are unknown or were refused, so a closed fold still says so. A refused delegation
- * started nothing, so it counts only as refused. Empty when there is none.
+ * started nothing, so it counts only as refused. With `checks`, where Work across machines shows them, a check counts as
+ * a check (#1312). Empty when there is none.
  */
-export function delegatedSummary(views: readonly DelegationView[], threadOf: (view: DelegationView) => Pick<AgentThread, 'providerId' | 'requests' | 'settledAt' | 'settledOverride' | 'archivedAt'> | undefined): string {
-  const kinds: Record<DelegatedKind, number> = { work: 0, review: 0, 'muse-review': 0 }
+export function delegatedSummary(views: readonly DelegationView[], threadOf: (view: DelegationView) => Pick<AgentThread, 'providerId' | 'requests' | 'settledAt' | 'settledOverride' | 'archivedAt'> | undefined, checks = false, dynamic = false): string {
+  const kinds: Record<DelegatedKind, number> = { work: 0, check: 0, review: 0, 'muse-review': 0 }
   let asking = 0, failed = 0, unknown = 0, refused = 0
   for (const view of views) {
     if (view.outcome === 'refused') { refused++; continue }
     const thread = threadOf(view)
-    kinds[delegatedKind(view.work, thread?.providerId)]++
+    kinds[delegatedKind(view.work, thread?.providerId, checks && view.check === true)]++
     if (pendingRequestOf(view, thread)) asking++
     if (view.outcome === 'failed') failed++
     if (view.outcome === 'unknown') unknown++
   }
-  const work = kinds.work, reviews = kinds.review, museReviews = kinds['muse-review']
+  const work = kinds.work, checked = kinds.check, reviews = kinds.review, museReviews = kinds['muse-review']
+  // A Dynamic thread's workers are told by how many and on how many providers, since which it chose is the point (ADR-0191). Stable keeps its usual words.
+  const overseen = dynamic ? views.filter(view => view.outcome !== 'refused' && view.chosen !== undefined) : []
+  const providers = new Set(overseen.flatMap(view => { const provider = threadOf(view)?.providerId; return provider ? [provider] : [] })).size
   return [
-    work && plural(work, { one: '# delegated thread', other: '# delegated threads' }),
-    reviews && plural(reviews, { one: '# review', other: '# reviews' }),
-    museReviews && plural(museReviews, { one: 'Muse review', other: '# Muse reviews' }),
+    ...overseen.length ? [plural(overseen.length, { one: '# worker', other: '# workers' }) + ' ' + plural(providers, { one: 'on # provider', other: 'on # providers' })]
+      : [work && plural(work, { one: '# delegated thread', other: '# delegated threads' }),
+        checked && plural(checked, { one: '# check', other: '# checks' }),
+        reviews && plural(reviews, { one: '# review', other: '# reviews' }),
+        museReviews && plural(museReviews, { one: 'Muse review', other: '# Muse reviews' })],
     asking && plural(asking, { one: '# needs you', other: '# need you' }),
     failed && t({ message: `${{ failedCount: shownCount(failed) }} failed`, comment: 'How many delegated threads failed.' }),
     unknown && t({ message: `${{ unknownCount: shownCount(unknown) }} unknown`, comment: 'How many delegated threads have an unknown outcome.' }),

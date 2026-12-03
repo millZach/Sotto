@@ -9,7 +9,8 @@ export const requestDraftOwnerSchema = z.object({ kind: z.enum(['thread', 'perso
 export type RequestDraftOwner = z.infer<typeof requestDraftOwnerSchema>
 export const requestDraftTargetSchema = requestDraftOwnerSchema.extend({ requestId: id, questions: agentRequestSchema.shape.questions.unwrap().min(1) }).strict()
 export type RequestDraftTarget = z.infer<typeof requestDraftTargetSchema>
-const questionSelectionSchema = z.object({ optionIds: z.array(id).max(100), other: z.boolean(), text: z.string().max(24_000) }).strict()
+/** One question's draft: its choices and words, or `skipped` when the user skipped it on its own (ADR-0135, November 6, 2026). */
+const questionSelectionSchema = z.object({ optionIds: z.array(id).max(100), other: z.boolean(), text: z.string().max(24_000), skipped: z.literal(true).optional() }).strict()
 export type QuestionSelection = z.infer<typeof questionSelectionSchema>
 export const requestDraftSchema = z.object({
   target: requestDraftTargetSchema, revision: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
@@ -27,7 +28,8 @@ export const requestDraftSchema = z.object({
     if (!question || question.unavailableReason !== undefined || new Set(selection.optionIds).size !== selection.optionIds.length
       || selection.optionIds.some(optionId => !question.options.some(option => option.id === optionId))
       || (!question.multiSelect && selection.optionIds.length + Number(selection.other) > 1)
-      || (!question.allowFreeText && (selection.other || selection.text.length > 0))) {
+      || (!question.allowFreeText && (selection.other || selection.text.length > 0))
+      || (selection.skipped && (question.skippable !== true || selection.optionIds.length > 0 || selection.other || selection.text.length > 0))) {
       context.addIssue({ code: 'custom', message: 'Selections must belong to their original question.' })
     }
   }
@@ -79,6 +81,20 @@ export function requestDraftProvider(host: Pick<AgentHostSnapshot, 'models'>, th
 export const requestDraftKey = (target: RequestDraftTarget): string => JSON.stringify([target.kind, target.providerId, target.ownerId, target.requestId, requestQuestionsSignature(target.questions)])
 export const requestQuestionsSignature = (questions: RequestDraftTarget['questions']): string => JSON.stringify(agentRequestSchema.shape.questions.unwrap().parse(questions))
 export const sameRequestQuestions = (a: RequestDraftTarget['questions'], b: RequestDraftTarget['questions']): boolean => requestQuestionsSignature(a) === requestQuestionsSignature(b)
+
+/**
+ * A form's selections with every **secret answer**'s words left out (#2153): its choices stay, its text is empty. The
+ * renderer saves only this, and main writes only this, so the words never reach `request-drafts.json`. Returns the
+ * selections themselves when no secret question holds words.
+ */
+export function withoutSecretWords<Selection extends { readonly text: string }>(questions: RequestDraftTarget['questions'],
+  selections: Readonly<Record<string, Selection>>): Record<string, Selection> {
+  const secret = questions.filter(question => question.secret === true && selections[question.id]?.text)
+  if (secret.length === 0) return selections as Record<string, Selection>
+  const kept = { ...selections } as Record<string, Selection>
+  for (const question of secret) kept[question.id] = { ...kept[question.id]!, text: '' }
+  return kept
+}
 
 /** Draft identity for native question forms and the single choice offered by a legacy request. */
 export function requestDraftQuestions(request: AgentRequest): NonNullable<AgentRequest['questions']> {

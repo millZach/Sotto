@@ -11,6 +11,7 @@ import { isImmutableActivities, isImmutableActivity, ownBuiltActivity } from './
 import { clonePlainData } from './cloneHostSnapshot'
 import { agentVisualSchema, type AgentVisual } from '../../shared/visuals'
 import { clipText, promptReplyText, THREAD_PROMPT_REPLY_HEAD, THREAD_PROMPT_REPLY_TAIL, THREAD_PROMPT_TEXT, THREAD_PROMPTS_MOST, type AgentThreadPrompt, type AgentThreadPrompts } from '../../shared/threadPrompts'
+import { THREAD_WORDS_BEFORE, THREAD_WORDS_MORE, THREAD_WORDS_MOST, THREAD_WORDS_QUOTE, threadWordQuote, threadWordsQuery, type AgentThreadWords, type ThreadWordMatch } from '../../shared/threadWords'
 import { watcherOwnChangeSchema, watcherObservedChangesSchema } from '../../shared/watcherChanges'
 import { watcherAsksSchema, type WatcherAsk } from '../../shared/watcherAsks'
 import { visitUserMessageInstants, type StoredUserMessageInstant } from './usageHistory/sottoPrompts'
@@ -27,6 +28,27 @@ export interface RecordedUserMessageIdentity { readonly threadId: string; readon
  * over anyway and waits for the lock as any write on main does.
  */
 const TAKE_OVER_PATIENCE_MS = 10_000
+
+/**
+ * A read on main this long or longer is reported (`onSlowRead`). Every read of a pane is a few milliseconds even at the
+ * owner's 1.5 GB store, yet on November 17, 2026 one held main 1.8 s, and a hang recording cannot see inside a native call.
+ */
+export const SLOW_READ_MS = 250
+
+/** Times each `get` and `all` of a statement, and reports one that took `SLOW_READ_MS` or more, by its SQL on one line. */
+function reportSlowReads(statement: StatementSync, sql: string, report: (statement: string, ms: number) => void): void {
+  const name = sql.replace(/\s+/gu, ' ').trim().slice(0, 160)
+  for (const method of ['get', 'all'] as const) {
+    const read = statement[method]
+    Object.defineProperty(statement, method, { configurable: true, value: (...args: unknown[]): unknown => {
+      const started = performance.now()
+      try { return Reflect.apply(read, statement, args) } finally {
+        const ms = performance.now() - started
+        if (ms >= SLOW_READ_MS) report(name, ms)
+      }
+    } })
+  }
+}
 
 /**
  * The projection's shape. A change here means the `messages` table is rebuilt from `events` on the next
@@ -128,6 +150,16 @@ const migrations = [{
   // alone, never its words, so it stays hidden however many come after and through a messages-reset. Null for every other.
   version: 9,
   sql: 'ALTER TABLE wake_ups ADD COLUMN hidden INTEGER;',
+}, {
+  // A reply the provider made of its own API error (#2234), marked by the provider and never read from its text, so
+  // Watcher's room still leaves it out after a restart. Null for every other message.
+  version: 10,
+  sql: 'ALTER TABLE messages ADD COLUMN provider_error INTEGER;',
+}, {
+  // Covers newest-turns boundary lookups (`readMessages`) and role-filtered lookups (`summaryMessages`, `promptsBefore`)
+  // without scanning wide message rows (#2733).
+  version: 11,
+  sql: 'CREATE INDEX IF NOT EXISTS messages_thread_role_position ON messages(thread_id, role, position);',
 }]
 
 /** One visual as the store keeps it: the visual, when it arrived, and where in the thread it was drawn. */
@@ -149,6 +181,13 @@ interface ActivityState {
   resetSequence: number | undefined
   records: Map<string, StoredActivityRecord>
   input?: { activities: readonly AgentActivity[]; redactionRevision: number } | undefined
+  /** Identities of stored rows older than the newest `MAX_AGENT_ACTIVITIES`: not held, and deleted by the next save. */
+  overflow?: readonly string[] | undefined
+}
+
+/** The newest `MAX_AGENT_ACTIVITIES` of rows read in position order: a list over the limit on disk reads as its newest records. */
+function newestActivityRows<T>(rows: readonly T[]): readonly T[] {
+  return rows.length > MAX_AGENT_ACTIVITIES ? rows.slice(-MAX_AGENT_ACTIVITIES) : rows
 }
 
 /** What one thread's activity list changes in the store: worked out before the transaction, written inside it. */
@@ -236,6 +275,7 @@ function messageOf(row: Record<string, SQLOutputValue>): AgentMessage {
     ...(attachments === undefined || attachments.length === 0 ? {} : { attachments }),
     ...(ownChange?.success ? { watcherOwnChange: ownChange.data } : {}),
     ...(observedChanges?.success ? { watcherObservedChanges: observedChanges.data } : {}),
+    ...(row.provider_error === 1 || row.provider_error === 1n ? { providerError: true as const } : {}),
   }
 }
 
@@ -278,6 +318,8 @@ export class ThreadStore {
   private unansweredListener: ((unanswered: readonly UnansweredWrite[]) => void) | undefined
   /** How long this connection waits for the write lock, as it was opened with. */
   private busyTimeoutMs = 5_000
+  /** Hears each read that held this connection's thread `SLOW_READ_MS` or more (`onSlowRead`). */
+  private slowRead: ((statement: string, ms: number) => void) | undefined
 
   /**
    * The main runtime supplies a path under `app.getPath('userData')`. `storeWorker` is the built store worker, or null to
@@ -512,10 +554,17 @@ export class ThreadStore {
     this.memory = false
   }
 
+  /**
+   * Hears every read through this connection's prepared statements (`get` and `all`) that took `SLOW_READ_MS` or more:
+   * the statement, collapsed to one line, and how long. Opening the store and its projection rebuild are not timed. Main's store is given one before it opens, so a freeze inside a read names the read (November 17, 2026).
+   */
+  onSlowRead(listener: ((statement: string, ms: number) => void) | undefined): void { this.slowRead = listener }
+
   private statement(sql: string): StatementSync {
     let statement = this.statements.get(sql)
     if (statement === undefined) {
       statement = this.requireOpen().prepare(sql)
+      if (this.slowRead) reportSlowReads(statement, sql, (name, ms) => { this.slowRead?.(name, ms) })
       this.statements.set(sql, statement)
     }
     return statement
@@ -582,13 +631,16 @@ export class ThreadStore {
     if (state === undefined) {
       const epochRow = this.statement('SELECT epoch, message_reset_seq FROM activity_epochs WHERE thread_id = ?').get(threadId)
       const epoch = epochRow?.epoch
-      const rows = this.statement('SELECT activity_id, position, payload FROM activities WHERE thread_id = ? ORDER BY position').all(threadId)
+      const all = this.statement('SELECT activity_id, position, payload FROM activities WHERE thread_id = ? ORDER BY position').all(threadId)
+      const rows = newestActivityRows(all)
       const records: ActivityState['records'] = new Map()
       for (const row of rows) {
         const activity = ownBuiltActivity(storedActivity(row))
         records.set(activity.id, { position: Number(row.position), activity })
       }
-      state = { known: epochRow !== undefined, epoch: epoch === undefined || epoch === null ? undefined : String(epoch), resetSequence: epochRow?.message_reset_seq === null || epochRow?.message_reset_seq === undefined ? undefined : Number(epochRow.message_reset_seq), records }
+      // More rows than the limit, as the Rust host program's writes once left (ADR-0214): the newest are held, the rest go at the next save.
+      const overflow = all.length > rows.length ? all.slice(0, all.length - rows.length).map(row => String(row.activity_id)) : undefined
+      state = { known: epochRow !== undefined, epoch: epoch === undefined || epoch === null ? undefined : String(epoch), resetSequence: epochRow?.message_reset_seq === null || epochRow?.message_reset_seq === undefined ? undefined : Number(epochRow.message_reset_seq), records, ...(overflow ? { overflow } : {}) }
       this.activityStates.set(threadId, state)
       this.activityMetas.delete(threadId)
     }
@@ -609,7 +661,7 @@ export class ThreadStore {
       meta = { known: epochRow !== undefined,
         epoch: epochRow?.epoch === undefined || epochRow.epoch === null ? undefined : String(epochRow.epoch),
         resetSequence: epochRow?.message_reset_seq === null || epochRow?.message_reset_seq === undefined ? undefined : Number(epochRow.message_reset_seq),
-        count: Number(countRow?.count ?? 0) }
+        count: Math.min(MAX_AGENT_ACTIVITIES, Number(countRow?.count ?? 0)) }
       this.activityMetas.set(threadId, meta)
     }
     return meta
@@ -620,7 +672,7 @@ export class ThreadStore {
    * them still carries words the roster lacks (#918). Until then a start reads every record, as each start used to.
    */
   subagentWordsMoved(): boolean {
-    return readMeta(this.requireOpen(), 'subagentWordsMoved') === '1'
+    return this.statement('SELECT value FROM meta WHERE key = ?').get('subagentWordsMoved')?.value === '1'
   }
 
   markSubagentWordsMoved(): void {
@@ -686,7 +738,7 @@ export class ThreadStore {
   readActivities(threadId: string, options: { keep?: boolean; shared?: boolean } = {}): AgentActivity[] {
     const held = this.activityStates.get(threadId)
     if (held === undefined && options.keep === false && options.shared !== true) {
-      return this.statement('SELECT activity_id, payload FROM activities WHERE thread_id = ? ORDER BY position').all(threadId).map(storedActivity)
+      return newestActivityRows(this.statement('SELECT activity_id, payload FROM activities WHERE thread_id = ? ORDER BY position').all(threadId)).map(storedActivity)
     }
     const records = Array.from((held ?? this.activityState(threadId)).records.values(), ({ activity }) => activity)
     return options.shared === true ? records : clonePlainData(records)
@@ -751,8 +803,9 @@ export class ThreadStore {
   }
 
   /** What one thread's list changes in the store, worked out without writing; undefined when nothing does. */
-  private planActivitySync(threadId: string, activities: readonly AgentActivity[], epoch: string | undefined): ActivitySyncPlan | undefined {
-    if (activities.length > MAX_AGENT_ACTIVITIES) throw new Error('Too many thread activities')
+  private planActivitySync(threadId: string, given: readonly AgentActivity[], epoch: string | undefined): ActivitySyncPlan | undefined {
+    // A list over the limit keeps its newest records rather than failing this save and every save after it.
+    const activities = newestActivityRows(given)
     const previous = this.activityState(threadId)
     const resetSequence = this.readMessageEpoch(threadId)?.sequence ?? 0
     const reset = previous.epoch !== epoch || (previous.resetSequence !== undefined && previous.resetSequence !== resetSequence)
@@ -797,6 +850,7 @@ export class ThreadStore {
       }
     }
     const removed = [...previous.records.keys()].filter(id => !next.records.has(id))
+    if (!reset && previous.overflow) removed.push(...previous.overflow.filter(id => !next.records.has(id)))
     if (previous.known && previous.resetSequence === resetSequence && !reset && changed.length === 0 && moved.length === 0 && removed.length === 0) {
       // Keep what the records were compared from, so the next save of the same records skips the comparison too.
       for (const [id, record] of next.records) { const held = previous.records.get(id); if (held && record.input) held.input = record.input }
@@ -989,6 +1043,44 @@ export class ThreadStore {
       }
     }
     return { prompts, ...(start !== undefined && Number(from) > 0 ? { next: String(start.message_id) } : {}) }
+  }
+
+  /**
+   * The threads whose messages hold `query`, for Search threads (Zach's picks of November 19, 2026): the user's messages
+   * and the agents' replies, never a wake-up, matched as SQLite's LIKE matches, ignoring the case of ASCII letters. The
+   * newest matches lead, at most `THREAD_WORDS_MOST` threads, each with a quote of its newest matching message and how many
+   * others match. Every message is read once, about 0.1 s on the owner's 76,000 (November 19, 2026), so it runs on the
+   * store worker; only the quotes' stretches leave the store.
+   */
+  threadWords(query: string): AgentThreadWords {
+    const needle = threadWordsQuery(query)
+    if (needle === '') return { found: [] }
+    const pattern = `%${needle.replace(/[\\%_]/gu, mark => `\\${mark}`)}%`
+    // The matching messages are read in one pass over the table first: grouped as it is read, SQLite walks the threads'
+    // index instead, which took the owner's store twice as long (November 19, 2026, 114 ms against 51 ms).
+    const threads = this.statement(`WITH hits AS MATERIALIZED (SELECT m.thread_id, m.message_id, m.position, m.created_at FROM messages m
+        WHERE m.role IN ('user', 'assistant') AND m.text LIKE ? ESCAPE '\\')
+      SELECT g.thread_id AS thread_id, g.hits AS hits, g.last AS last FROM (
+        SELECT h.thread_id AS thread_id, COUNT(*) AS hits, MAX(h.position) AS last FROM hits h
+          WHERE NOT EXISTS (SELECT 1 FROM wake_ups w WHERE w.thread_id = h.thread_id AND w.message_id = h.message_id)
+          GROUP BY h.thread_id) g
+      -- A thread's newest match is its last in the conversation, the one it quotes, and threads are ordered by when that was said.
+      JOIN messages n ON n.thread_id = g.thread_id AND n.position = g.last
+      ORDER BY n.created_at DESC LIMIT ${THREAD_WORDS_MOST}`).all(pattern)
+    const stretch = THREAD_WORDS_BEFORE + THREAD_WORDS_QUOTE + 1
+    const from = `max(0, instr(lower(text), lower($needle)) - 1 - ${THREAD_WORDS_BEFORE})`
+    const newest = this.statement(`SELECT role, message_id, length(text) AS size, ${from} AS start, substr(text, ${from} + 1, ${stretch}) AS stretch
+      FROM messages WHERE thread_id = $thread AND position = $position`)
+    const found: ThreadWordMatch[] = []
+    for (const thread of threads) {
+      const threadId = String(thread.thread_id)
+      const hit = newest.get({ needle, thread: threadId, position: Number(thread.last) })
+      if (!hit) continue
+      const start = Number(hit.start)
+      found.push({ threadId, messageId: String(hit.message_id), role: hit.role === 'user' ? 'user' : 'assistant',
+        quote: threadWordQuote(String(hit.stretch ?? ''), start, start + stretch >= Number(hit.size)), more: Math.min(THREAD_WORDS_MORE, Math.max(0, Number(thread.hits) - 1)) })
+    }
+    return { found }
   }
 
   /** How many turns run from this message to the newest, counting its own, or undefined when the store does not hold it. */
@@ -1310,11 +1402,12 @@ function applyEvent(db: DatabaseSync, threadId: string, event: ThreadEvent,
       const row = prepare('SELECT MAX(position) AS last FROM messages WHERE thread_id = ?').get(threadId)
       const position = row?.last === null || row?.last === undefined ? 0 : Number(row.last) + 1
       const { message } = event
-      prepare('INSERT INTO messages (thread_id, position, message_id, role, text, created_at, command_id, attachments, watcher_own_change, watcher_observed_changes, turn_message_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      prepare('INSERT INTO messages (thread_id, position, message_id, role, text, created_at, command_id, attachments, watcher_own_change, watcher_observed_changes, turn_message_id, provider_error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
         .run(threadId, position, message.id, message.role, message.text, message.createdAt,
           message.commandId ?? null, message.attachments === undefined ? null : JSON.stringify(message.attachments),
           message.watcherOwnChange === undefined ? null : JSON.stringify(message.watcherOwnChange),
-          message.watcherObservedChanges === undefined ? null : JSON.stringify(message.watcherObservedChanges), message.turnMessageId ?? null)
+          message.watcherObservedChanges === undefined ? null : JSON.stringify(message.watcherObservedChanges), message.turnMessageId ?? null,
+          message.providerError === true ? 1 : null)
       return
     }
     case 'message-text-appended':
@@ -1324,11 +1417,12 @@ function applyEvent(db: DatabaseSync, threadId: string, event: ThreadEvent,
     case 'message-replaced': {
       const { message } = event
       // Native history has no Sotto mark. An omitted field must not erase history-owned observation.
-      prepare('UPDATE messages SET role = ?, text = ?, created_at = ?, command_id = ?, attachments = ?, watcher_own_change = COALESCE(?, watcher_own_change), watcher_observed_changes = COALESCE(?, watcher_observed_changes), turn_message_id = COALESCE(turn_message_id, ?) WHERE thread_id = ? AND message_id = ?')
+      prepare('UPDATE messages SET role = ?, text = ?, created_at = ?, command_id = ?, attachments = ?, watcher_own_change = COALESCE(?, watcher_own_change), watcher_observed_changes = COALESCE(?, watcher_observed_changes), turn_message_id = COALESCE(turn_message_id, ?), provider_error = COALESCE(?, provider_error) WHERE thread_id = ? AND message_id = ?')
         .run(message.role, message.text, message.createdAt, message.commandId ?? null,
           message.attachments === undefined ? null : JSON.stringify(message.attachments),
           message.watcherOwnChange === undefined ? null : JSON.stringify(message.watcherOwnChange),
-          message.watcherObservedChanges === undefined ? null : JSON.stringify(message.watcherObservedChanges), message.turnMessageId ?? null, threadId, message.id)
+          message.watcherObservedChanges === undefined ? null : JSON.stringify(message.watcherObservedChanges), message.turnMessageId ?? null,
+          message.providerError === true ? 1 : null, threadId, message.id)
       return
     }
     case 'message-aliased': {

@@ -2,6 +2,8 @@
 
 ## Status
 
+December 2, 2026: [ADR-0224](0224-sotto-connect-reaches-a-computer-through-a-relay-that-cannot-read-it.md)'s Android part would add Sotto's Connect relay and Firebase Cloud Messaging to the hosts this app contacts, amending "The app contacts only the computers the user pairs, over the tailnet."
+
 Proposed October 5, 2026, by HermeticOrmus, for the owner's decision. Nothing here is accepted until the owner says so. Amends [ADR-0025](0025-headless-host-and-client-identity.md), which chose an iOS-only first phone client.
 
 ## Context

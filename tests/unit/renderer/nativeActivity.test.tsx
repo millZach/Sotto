@@ -14,7 +14,7 @@ let sequence = 0
 const record = (patch: Partial<AgentActivity> & Pick<AgentActivity, 'id'>): AgentActivity =>
   ({ turnId: 't1', sequence: sequence++, kind: 'tool', status: 'completed', title: 'Tool', ...patch })
 
-// Shapes as the native Claude and Grok projectors write them (src/main/agents/claudeActivity.ts, grokActivity.ts).
+// Shapes as the native Claude and Grok projectors write them (src/main/agents/providers/claude/claudeActivity.ts, grokActivity.ts).
 const claudeRead = record({ id: 'claude-tool-read', title: 'Read', text: JSON.stringify({ file_path: 'D:\\repo\\src\\app.ts', limit: 40 }), output: 'export const ready = true' })
 const claudeTask = record({ id: 'claude-tool-task', kind: 'subagent', title: 'Task', status: 'completed', text: JSON.stringify({ description: 'Audit the tests', prompt: 'Look for flaky tests', subagent_type: 'general-purpose' }) })
 const claudeGrep = record({ id: 'claude-tool-grep', parentId: 'claude-tool-task', title: 'Grep', text: JSON.stringify({ pattern: 'it\\.skip', path: 'tests' }) })
@@ -65,11 +65,11 @@ describe('native activity rows', () => {
     const user = userEvent.setup()
     view([claudeTask, claudeGrep, claudeBash, claudeEdit])
     expect(screen.getAllByRole('button').map(button => button.getAttribute('aria-label'))).toEqual([
-      'Audit the tests, 2 steps, completed', 'Edited src/a.ts, completed',
+      'Audit the tests, 2 steps, completed', 'Edited src/a.ts, 1 line added, 2 lines removed, completed',
     ])
     await user.click(screen.getByRole('button', { name: 'Audit the tests, 2 steps, completed' }))
     const steps = screen.getByRole('list', { name: 'Steps in Audit the tests' })
-    expect(within(steps).getAllByRole('button').map(button => button.getAttribute('aria-label'))).toEqual(['Grep, it\\.skip, completed', 'npm test, completed'])
+    expect(within(steps).getAllByRole('button').map(button => button.getAttribute('aria-label'))).toEqual(['Grep, it\\.skip, completed', 'Run the unit tests, npm test, completed'])
     expect(screen.getByText('Claude did not report this agent’s result.')).toBeTruthy()
     expect(screen.getByLabelText('json code block')).toHaveTextContent('"subagent_type": "general-purpose"')
     await user.click(within(steps).getByRole('button', { name: /npm test/u }))
@@ -80,8 +80,20 @@ describe('native activity rows', () => {
   it('shows an edit as a diff without its raw input', async () => {
     const user = userEvent.setup()
     view([claudeEdit])
-    await user.click(screen.getByRole('button', { name: 'Edited src/a.ts, completed' }))
-    expect(screen.getByLabelText('diff code block')).toHaveTextContent('-a -b +c')
+    await user.click(screen.getByRole('button', { name: 'Edited src/a.ts, 1 line added, 2 lines removed, completed' }))
+    expect(screen.getByRole('group', { name: 'Diff' })).toHaveTextContent(/Removed: a.*Removed: b.*Added: c/u)
     expect(screen.queryByText(/old_string/u)).toBeNull()
+  })
+
+  it('reads an edit by its file type rather than guessing from its lines', async () => {
+    const user = userEvent.setup()
+    const edit = (path: string) => record({ id: path, kind: 'file-change', title: 'Edit', changes: [{ path, kind: 'Edit', diff: '@@ -1 +1 @@\n-const a = 1;\n+const a = 2;' }] })
+    view([edit('docs/notes.md')])
+    await user.click(screen.getByRole('button', { name: /^Edited docs\/notes\.md/u }))
+    expect(screen.getByRole('group', { name: 'Diff' }).querySelector('[data-reading]')).toHaveAttribute('data-reading', 'document')
+    cleanup()
+    view([edit('src/a.ts')])
+    await user.click(screen.getByRole('button', { name: /^Edited src\/a\.ts/u }))
+    expect(screen.getByRole('group', { name: 'Diff' }).querySelector('[data-reading]')).toHaveAttribute('data-reading', 'code')
   })
 })

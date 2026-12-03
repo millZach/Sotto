@@ -39,7 +39,7 @@ const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
 it('never sends a paired host the keys only the desktop reads', () => {
   expect(watcherHostInput('list_threads', { includeSettled: true, limit: 100, watchedOnly: true, detail: 'slim' })).toEqual({ includeSettled: true, limit: 100 })
   expect(watcherHostInput('read_thread', { target: target('a'), limit: 1, includeActivities: false, evidence: 'full' })).toEqual({ target: target('a'), limit: 1, includeActivities: false })
-  expect(watcherHostInput('list_projects', { hostId, projectId: 'p', query: 'sotto', includeModels: true, limit: 100 })).toEqual({ hostId, limit: 100 })
+  expect(watcherHostInput('list_projects', { hostId, projectId: 'p', query: 'sotto', provider: 'antigravity', includeModels: true, limit: 100 })).toEqual({ hostId, limit: 100 })
   const unchanged = { includeSettled: true, limit: 100 }
   expect(watcherHostInput('list_threads', unchanged)).toBe(unchanged)
 })
@@ -74,16 +74,38 @@ it('reads a thread with its pull requests summed up unless every fact is asked f
   expect(watcherSlimRead('read_thread', { evidence: 'full' }, read, () => false)).toBe(read)
 })
 
-it('lists projects without their models unless asked, narrowed by project or a query', () => {
-  const workers = [{ provider: 'codex' as const, modelId: 'model', reasoningEfforts: ['high'], defaultPermission: null, permissionComparable: false }]
-  const project = (projectId: string, title: string) => ({ target: { hostId, projectId }, title, displayRoot: `C:\\work\\${title}`, workers,
-    controlAvailable: true, readsAvailable: true, readOnlyProfileAvailable: true, freshness: 'fresh' as const })
-  const result = { status: 'ok', projects: [project('a', 'Sotto'), project('b', 'Forge')], nextCursor: null, observedAt: at, staleHosts: [] }
+it('lists projects without their models unless asked, deduplicated once per host, narrowed by project, provider or a query on title, folder or repository', () => {
+  const workers = [
+    { provider: 'codex' as const, modelId: 'model', reasoningEfforts: ['high'], defaultPermission: null, permissionComparable: false },
+    { provider: 'antigravity' as const, modelId: 'native:antigravity:model:gemini-4-neon', reasoningEfforts: ['high'], defaultPermission: null, permissionComparable: false },
+  ]
+  const project = (projectId: string, title: string, repository?: string) => ({ target: { hostId, projectId }, title, displayRoot: `C:\\work\\${title}`,
+    ...repository ? { repository } : {}, workers, controlAvailable: true, readsAvailable: true, readOnlyProfileAvailable: true, freshness: 'fresh' as const })
+  const result = { status: 'ok', projects: [project('a', 'Talk to Text Application', 'millZach/Sotto'), project('b', 'Forge', 'millZach/Forge')], nextCursor: null, observedAt: at, staleHosts: [] }
   const slim = watcherSlimRead('list_projects', {}, result, () => false) as typeof result
   expect(slim.projects.map(item => 'workers' in item)).toEqual([false, false])
+  expect(slim).not.toHaveProperty('workersByHost')
   expect(watcherToolSchemas.list_projects.output.parse(slim)).toBeTruthy()
   expect((watcherSlimRead('list_projects', { query: 'forge' }, result, () => false) as typeof result).projects.map(item => item.title)).toEqual(['Forge'])
-  expect((watcherSlimRead('list_projects', { projectId: 'a', includeModels: true }, result, () => false) as typeof result).projects).toEqual([project('a', 'Sotto')])
+  expect((watcherSlimRead('list_projects', { query: 'sotto' }, result, () => false) as typeof result).projects.map(item => item.title)).toEqual(['Talk to Text Application'])
+  const withModels = watcherSlimRead('list_projects', { includeModels: true }, result, () => false) as Extract<WatcherToolOutput<'list_projects'>, { status: 'ok' }>
+  expect(withModels.projects.every(item => !('workers' in item))).toBe(true)
+  expect(withModels.workersByHost).toEqual([{ hostId, workers }])
+  const filtered = watcherSlimRead('list_projects', { projectId: 'a', provider: 'antigravity', includeModels: true }, result, () => false) as Extract<WatcherToolOutput<'list_projects'>, { status: 'ok' }>
+  expect(filtered.workersByHost).toEqual([{ hostId, workers: [workers[1]!] }])
+  // Thirty projects on the same host carry the model list once in workersByHost instead of 30 times.
+  const manyWorkers = Array.from({ length: 40 }, (_, i) => ({
+    provider: 'codex' as const, modelId: `native:codex:model:synthetic-${i}`,
+    reasoningEfforts: ['low', 'medium', 'high'], defaultPermission: null, permissionComparable: false,
+  }))
+  const many = { ...result, projects: Array.from({ length: 30 }, (_, i) => ({
+    ...project(`p-${i}`, `Project ${i}`), workers: manyWorkers,
+  })) }
+  const slimMany = watcherSlimRead('list_projects', { includeModels: true }, many, () => false) as Extract<WatcherToolOutput<'list_projects'>, { status: 'ok' }>
+  expect(slimMany.projects).toHaveLength(30)
+  expect(slimMany.projects.every(item => !('workers' in item))).toBe(true)
+  expect(slimMany.workersByHost).toEqual([{ hostId, workers: manyWorkers }])
+  expect(bytes(slimMany) * 5).toBeLessThan(bytes(many))
 })
 
 it('measures what the slim reads save on a roster the size of the October 19 session', () => {
@@ -136,23 +158,6 @@ it('says in a slim row why a thread needs the user or is not watched, and carrie
   const whole = watcherSlimRead('list_threads', { detail: 'full' }, full, item => item.threadId === 'thread-0') as typeof full
   expect(whole.rows.map(row => (row as { watched?: boolean }).watched)).toEqual([true, false, false])
   expect(watcherToolSchemas.list_threads.output.parse(whole)).toBeTruthy()
-})
-
-it('says on a row and a read that a prototype waits for the user’s review, from the thread itself (ADR-0108)', () => {
-  const full = roster(2, 0), ready = (item: { threadId: string }) => item.threadId === 'thread-0'
-  for (const input of [{}, { detail: 'full' as const }]) {
-    const rows = (watcherSlimRead('list_threads', input, full, () => true, { prototypeReady: ready }) as typeof full).rows
-    expect(watcherToolSchemas.list_threads.output.parse({ ...full, rows })).toBeTruthy()
-    expect(rows[0]).toMatchObject({ prototypeReady: true })
-    expect(rows[1]).not.toHaveProperty('prototypeReady')
-  }
-  const read = { status: 'ok', target: target('thread-0'), messages: [], waitsOn: [], activities: [], evidence: [], historyEpoch: 'epoch',
-    firstPosition: null, lastPosition: null, nextPosition: null, truncated: false, earlierAvailable: false, observedAt: at }
-  for (const input of [{}, { evidence: 'full' as const }]) {
-    const slim = watcherSlimRead('read_thread', input, read, () => true, { prototypeReady: ready })
-    expect(watcherToolSchemas.read_thread.output.parse(slim)).toMatchObject({ prototypeReady: true })
-  }
-  expect(watcherSlimRead('read_thread', {}, read, () => true)).not.toHaveProperty('prototypeReady')
 })
 
 it('counts a watched-only page again from the rows left, as a paired host counted all of them', () => {
@@ -236,4 +241,17 @@ it('fits ten threads with three open and twenty-five merged pull requests each i
   expect(slim.rows.every(row => row.pullRequests.length === 3 && (row as { mergedPullRequests?: number }).mergedPullRequests === 25)).toBe(true)
   expect(bytes(slim)).toBeLessThan(8 * 1_024)
   if (process.env.SOTTO_PERF_REPORT === '1') console.info(JSON.stringify({ full: bytes(full), slim: bytes(slim) }))
+})
+
+it('marks a delegated thread’s row with the thread that delegated it, slim or full, and only where it was delegated (#1217)', () => {
+  const page = roster(2, 1), parent = { hostId, threadId: 'thread-0', title: 'Synthetic thread 0' }
+  const delegatedBy = (at: { threadId: string }) => at.threadId === 'thread-1' ? parent : undefined
+  for (const detail of ['slim', 'full'] as const) {
+    const read = watcherToolSchemas.list_threads.output.parse(watcherSlimRead('list_threads', { detail }, page, () => false, { delegatedBy }))
+    if (read.status !== 'ok') throw new Error('roster-refused')
+    expect(read.rows[1]).toMatchObject({ delegatedBy: parent })
+    expect(read.rows[0]).not.toHaveProperty('delegatedBy')
+  }
+  // A paired host's rows carry no mark of their own: the desktop adds it from its own read of the host's threads.
+  expect(page.rows[1]).not.toHaveProperty('delegatedBy')
 })

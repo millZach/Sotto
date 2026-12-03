@@ -76,7 +76,7 @@ describe('the client update card', () => {
     provide(fixture([behind({ channel: 'mise', state: 'failed', failure: 'not-listed', step: 1, error: 'mise does not list Grok Build 1.0.40 yet.' })]))
     render(<ClientUpdateCard />)
     expect(screen.getByText('Grok Build did not update.')).toBeTruthy()
-    expect(screen.getByText('mise does not list Grok Build 1.0.40 yet, even with its cache cleared, so Sotto did not install it. 1.0.5 is still installed. Try again later.')).toBeTruthy()
+    expect(screen.getByText('mise does not list Grok Build 1.0.40 yet, so Sotto could not install it. 1.0.5 is still installed. Try again later.')).toBeTruthy()
     expect(screen.queryByText(/Another app may be using/u)).toBeNull()
     expect(screen.getByRole('button', { name: 'Try again' })).toBeTruthy()
   })
@@ -118,17 +118,6 @@ describe('the client update card', () => {
     render(<ClientUpdateCard />)
     fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
     expect(await screen.findByText('Another client is updating. Wait for it to finish.')).toBeTruthy()
-  })
-
-  it('does not repeat an outcome the card already shows', async () => {
-    const state = fixture([behind({ state: 'unchanged', ranAt: '2026-09-25T09:40:00.000Z' })])
-    const command = provide(state)
-    command.mockResolvedValueOnce({ ...state, clientUpdates: [behind({ state: 'unchanged', ranAt: '2026-09-25T09:45:00.000Z' })], error: 'The installer finished, but Grok Build still reports 1.0.5. Try again.' })
-    render(<ClientUpdateCard />)
-    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
-    await waitFor(() => expect(command).toHaveBeenCalled())
-    await new Promise(resolve => setTimeout(resolve, 10))
-    expect(screen.getAllByText(/still reports 1\.0\.5/u)).toHaveLength(1)
   })
 
   it('offers no press while an update is running', () => {

@@ -14,7 +14,9 @@ import { RequestDraftService } from '../../src/main/agents/requestDrafts'
 import { ThreadChangesPublisher, ThreadMap, verifyingThreadChanges, type ActivityChangesListener, type ActivityChangesSubscription, type AgentHostChanges } from '../../src/main/agents/threadChanges'
 import { SottoThreadHost, ThreadRegistry } from '../../src/main/agents/threads'
 import { UsageService } from '../../src/main/agents/usageService'
+import { WorkerAdmission } from '../../src/main/agents/workerAdmission'
 import { WatcherService } from '../../src/main/agents/watcher'
+import { WATCHER_LIVE_CLOSED_REQUESTS } from '../../src/main/agents/watcherArchive'
 import { CheckQueue } from '../../src/main/agents/checkQueue'
 import { createWatcherRoomDesktop } from '../../src/main/agents/watcherRoomDesktop'
 import { WatcherToolServer } from '../../src/main/agents/watcherTools'
@@ -28,14 +30,15 @@ import { DesktopHostRouter, type DesktopHostConnection } from '../../src/main/ho
 import { HostUpdates } from '../../src/main/hosts/hostUpdate'
 import { emptyDesktopState } from '../../src/main/hosts/inactiveLocalHost'
 import type { AgentActivity } from '../../src/shared/agentActivity'
-import { EMPTY_AGENT_HOST, publicProviderEntityId, type AgentHostSnapshot, type AgentModel, type AgentRequest, type AgentState, type AgentThread } from '../../src/shared/agents'
+import { defaultAgentConfiguration, EMPTY_AGENT_HOST, type AgentStateBroadcast, publicProviderEntityId, type AgentHostSnapshot, type AgentModel, type AgentRequest, type AgentState, type AgentThread } from '../../src/shared/agents'
 import { hostEntityKey, parseHostEntityKey } from '../../src/shared/clientIdentity'
 import type { HeldProviders } from '../../src/shared/heldProviders'
 import { requestDraftProvider, type RequestDraft, type RequestDraftOwner, type RequestDraftTarget } from '../../src/shared/requestDrafts'
-import type { WatcherThreadTarget } from '../../src/shared/watcher'
+import type { WatcherIdentity, WatcherRecord, WatcherThreadTarget } from '../../src/shared/watcher'
 import type { WatcherRoomListChange, WatcherRoomState, WatcherRoomUpdate } from '../../src/shared/watcherRoom'
 import { FakeProviderHost } from './fakeProviderHost'
-import { addWatcherHistory, ownerRequestDrafts, ownerScaleCounts, type OwnerScale, type OwnerScaleCounts } from './ownerScale'
+import { addWatcherHistory, HOST_SCALE, hostScaleFollowupReceipts, hostScaleLedgers, hostScaleSkillCatalog, ownerRequestDrafts, ownerScaleCounts,
+  pairedDesktopWatcherWork, type OwnerScale, type OwnerScaleCounts } from './ownerScale'
 import { syntheticModelCatalog } from './modelCatalog'
 import { StreamingAdapter } from './streamingAdapter'
 import { testCredentials } from './testCredentials'
@@ -52,6 +55,9 @@ const QUESTIONS: NonNullable<AgentRequest['questions']> = [{ id: 'choice', quest
  * publishes is counted (`threadVisits.ts`). A publication of its activity subscription stays one, so the provider switch
  * keeps it without a copy, as it keeps the real adapter's; the counted snapshot is marked from the one it wraps.
  */
+/** Watcher's provider session (#1759). */
+const WATCHER_SESSION = 'watcher-0'
+
 class SendingAdapter extends StreamingAdapter {
   override subscribe(listener: (snapshot: AgentHostSnapshot) => void): () => void {
     return super.subscribe(snapshot => listener({ ...snapshot, threads: countedThreads(snapshot.threads) }))
@@ -89,6 +95,8 @@ export interface OwnerScalePipeline {
   readonly adapter: StreamingAdapter
   readonly control: AgentControl
   readonly router: DesktopHostRouter
+  /** Encodes what the window is sent: each broadcast, and each command's answer as `registerAgentIpc` does. */
+  readonly broadcaster: AgentStateBroadcaster
   readonly requestDrafts: RequestDraftService
   /** Watcher, open with the owner's record, on Owl. Stable starts none and keeps the record whole. */
   readonly watcher: WatcherService | undefined
@@ -114,6 +122,8 @@ export interface OwnerScalePipeline {
   ownerLookups(): number
   /** The records of Watcher's history (requests, receipts and earlier Watchers) the window's room was sent since the last reset. */
   watcherRoomRecords(): number
+  /** The archived operations Watcher's conversation, shown back, read back from its archive (#1759). */
+  readonly recalledWatcherOperations: number
   resetCounts(): void
   /**
    * With thread changes verified: for each layer, how many of its publications the shadow map applied and checked, and
@@ -126,6 +136,8 @@ export interface OwnerScalePipeline {
     typeInComposer(): Promise<void>
     openThread(): Promise<void>
     send(): Promise<void>
+    /** One of Watcher's tool calls, as its provider makes it: reading the receipt of a start it made on this computer. Nothing on stable. */
+    watcherToolCall(): Promise<void>
   }
   stop(): Promise<void>
 }
@@ -151,6 +163,22 @@ export interface OwnerScalePipelineOptions {
   creationRead?: () => void
   /** The thread-store writer the workspace runs over; absent, the one it makes itself (#1457). */
   storeWriter?: (store: ThreadStore) => ThreadStoreWriter
+  /** The built store worker the thread store writes and reads on (`builtStoreWorker`); absent, it writes on main. */
+  storeWorker?: string | undefined
+  /**
+   * What a running host holds besides its threads, at forge's sizes (`HOST_SCALE`, November 10, 2026 audit): skill lists
+   * read for six threads, the delivery ledgers at their limit and follow-up receipts, saved before main starts as a host
+   * restarting finds them, and `desktop`'s Watcher's work on this computer in Watcher's record. Absent, none of it, as
+   * every budget that builds main here expects.
+   */
+  host?: OwnerScaleHost | undefined
+  /** Each broadcast the window is sent, as it leaves main; absent, broadcasts are encoded and dropped. */
+  window?: ((payload: AgentStateBroadcast) => void) | undefined
+}
+
+/** The paired desktop a host-scale main holds Watcher's work for: its pairing's client ID and its own Watcher. */
+export interface OwnerScaleHost {
+  readonly desktop: { readonly clientId: string; readonly master: WatcherIdentity }
 }
 
 export interface ThreadChangesReport {
@@ -378,7 +406,13 @@ export async function ownerScalePipeline(root: string, scale: OwnerScale, stream
   state.threads.push(thread('asking-0', undefined, [{ id: 'question-1', kind: 'question', text: 'Synthetic question', options: [], questions: QUESTIONS }]))
   for (let index = state.threads.length; index < counts.threads; index++) state.threads.push(thread(`idle-${index}`, index % 10 === 0 ? records(`idle-${index}`, 40) : undefined))
   for (const project of state.projects) await mkdir(project.path, { recursive: true })
+  // A host's provider lists each thread's skills when a client asks, as Claude's does.
+  if (options.host) state.capabilities.skills = true
   const adapter = new SendingAdapter(state)
+  if (options.host) Object.assign(adapter, { listThreadSkills: async (session: string) => {
+    const projectId = state.threads.find(item => item.id === session)?.projectId
+    return hostScaleSkillCatalog(session, state.projects.find(project => project.id === projectId)?.path ?? root)
+  } })
   const shadows = new ShadowThreadMaps(options.verifyThreadChanges ?? verifyingThreadChanges(), options.uncounted ?? (work => work()), options.touched)
   shadows.tapAdapterChanges(adapter)
   const claude = new SottoThreadHost('claude', adapter, registry)
@@ -387,14 +421,30 @@ export async function ownerScalePipeline(root: string, scale: OwnerScale, stream
     hosts: { claude, codex: new FakeProviderHost(), grok: new FakeProviderHost(), devin: new FakeProviderHost(),
       // A held provider's adapter is never built: its stand-in starts nothing, as the runtime's does.
       muse: owl ? new FakeProviderHost(structuredClone(EMPTY_AGENT_HOST)) : new HeldProviderHost('muse'),
-      opencode: owl ? new FakeProviderHost(structuredClone(EMPTY_AGENT_HOST)) : new HeldProviderHost('opencode'), cursor: owl ? new FakeProviderHost(structuredClone(EMPTY_AGENT_HOST)) : new HeldProviderHost('cursor'), deepseek: owl ? new FakeProviderHost(structuredClone(EMPTY_AGENT_HOST)) : new HeldProviderHost('deepseek') } })
+      opencode: owl ? new FakeProviderHost(structuredClone(EMPTY_AGENT_HOST)) : new HeldProviderHost('opencode'), cursor: owl ? new FakeProviderHost(structuredClone(EMPTY_AGENT_HOST)) : new HeldProviderHost('cursor'), deepseek: owl ? new FakeProviderHost(structuredClone(EMPTY_AGENT_HOST)) : new HeldProviderHost('deepseek'), antigravity: owl ? new FakeProviderHost(structuredClone(EMPTY_AGENT_HOST)) : new HeldProviderHost('antigravity'), hermes: owl ? new FakeProviderHost(structuredClone(EMPTY_AGENT_HOST)) : new HeldProviderHost('hermes') } })
   shadows.tapSwitchChanges(native)
-  const workspace = new WorkspaceHost(native, root, () => true, undefined, owl, held, owl, options.storeWriter)
+  const workspace = new WorkspaceHost(native, root, {
+    historyEnabled: () => true,
+    watcherEnabled: owl,
+    heldProviders: held,
+    streamingPublishCostEnabled: owl,
+    ...(options.storeWriter ? { storeWriter: options.storeWriter } : {}),
+    ...(options.storeWorker !== undefined ? { storeWorker: options.storeWorker } : {}),
+  })
   shadows.tapAccept(workspace)
   shadows.tapWorkspaceChanges(workspace)
   shadows.tap(workspace, 'workspace publication')
   shadows.verifyPublication(workspace)
   await workspace.initialize()
+  if (options.host) {
+    // The ledgers a host that has sent many prompts restarts with, on this computer's idle threads: the coordinator's saved
+    // state with only them set, and the follow-up queue's receipts. Each thread's binding is made as the identity wrapper
+    // makes it when it first lists the thread, so its Sotto ID is known before the coordinator reads them.
+    const threadIds = state.threads.filter(item => item.id.startsWith('idle-')).map(item => registry.bind('claude', item.id, item.projectId).threadId)
+    await writeFile(join(root, 'agents.json'), JSON.stringify({ configuration: defaultAgentConfiguration(), activeThreadId: null, activeProjectId: null, draft: '', draftThreadId: null, composing: false,
+      outbox: [], ...hostScaleLedgers(threadIds) }), 'utf8')
+    await writeFile(join(root, 'followups.json'), JSON.stringify({ items: [], receipts: hostScaleFollowupReceipts(threadIds) }), 'utf8')
+  }
   const credentials = await testCredentials(root, { mode: 'unavailable' })
   // Usage is an Owl feature: it reads every one of the workspace's thread changes, beside the coordinator (runtime.ts).
   const usage = owl ? new UsageService({ directory: root, host: workspace, acceptedPromptIdentities: identities => workspace.recordedUserMessages(identities) }) : undefined
@@ -420,8 +470,10 @@ export async function ownerScalePipeline(root: string, scale: OwnerScale, stream
   }
   const localHostId = control.hostId()!
   const idOf = (session: string): string => registry.bySession('claude', session)!.threadId
-  // Owl's Watcher keeps this computer's check queue (#1312), whose pass runs on every publish.
-  const watcher = owl ? new WatcherService({ directory: root, control, host: workspace, historyEnabled: () => true, streamingPublishCost: true, checks: new CheckQueue('This computer') }) : undefined
+  // Owl's Watcher keeps this computer's check queue (#1312), whose pass runs on every publish, and has Owl's worker swarms,
+  // as runtime.ts wires them, with no swarm running: every finished turn a pass asks about asks after a swarm (#2618).
+  const watcher = owl ? new WatcherService({ directory: root, control, host: workspace, historyEnabled: () => true, streamingPublishCost: true, checks: new CheckQueue('This computer'),
+    swarms: { admission: new WorkerAdmission({ ceiling: () => 4, working: () => new Set() }), service: () => undefined, ceiling: () => 4 } }) : undefined
   const tools = watcher ? new WatcherToolServer(watcher) : undefined
   if (tools) workspace.useWatcherTools(tools)
   // As runtime.ts does once the coordinator has started: this starts Watcher's wake-up pass, which runs on every update.
@@ -429,11 +481,13 @@ export async function ownerScalePipeline(root: string, scale: OwnerScale, stream
   let roomRecords = 0
   const room = createWatcherRoomDesktop({ watcherEnabled: owl, streamingPublishCost: owl, watcher, send: payload => { roomRecords += historyRecords(payload); return true } })
   const service = new LocalHostService({ control, events: workspace, ...(usage ? { usage } : {}), ...(watcher ? { watcher } : {}) })
-  const router: DesktopHostRouter = new DesktopHostRouter(() => emptyDesktopState(control.hostId()), { watcherEnabled: owl, heldProviders: held, streamingPublishCost: owl,
+  // Made before the router, as main makes it, so each command reply is numbered as it is built (#306).
+  const broadcaster = new AgentStateBroadcaster()
+  const router: DesktopHostRouter = new DesktopHostRouter(() => emptyDesktopState(control.hostId()), { replyBuilt: broadcaster.replyBuilt, watcherEnabled: owl, heldProviders: held, streamingPublishCost: owl,
     bindRequestDraftDecision: (target, decisionId, answers): Promise<void> => requestDrafts.bindDecision(target, decisionId, answers) })
   watcher?.useRemoteHosts(router.watcherHosts())
   router.add({ hostId: localHostId, name: 'This computer', kind: 'local', service,
-    detail: id => control.threadDetail(id), preview: request => control.attachmentPreview(request), subscribeDetail: listener => control.subscribeThreadDetail(listener) })
+    detail: id => control.threadDetail(id), preview: request => control.attachmentPreview(request), subscribeDetail: listener => control.subscribeThreadDetail(listener, { appends: true }) })
 
   // The remote host, as a socket connection holds it: its last pushed state, copied whole for a `shell()` and read in place
   // for a `view()`. Its threads each held a question the user answered. Its catalog lists a few Muse models, which a
@@ -455,7 +509,9 @@ export async function ownerScalePipeline(root: string, scale: OwnerScale, stream
     requestAnswerRecovery: () => ({ uncertainRequestIds: [], completed: [] }),
     supportsWatcherReads: false, supportsWatcherControl: false, supportsWatcherWorkSettled: true, supportsWatcherOutcomes: true,
   } as unknown as DesktopHostConnection['service']
-  router.add({ hostId: REMOTE_HOST_ID, name: 'forge', kind: 'remote', service: remoteService, detail: () => null, preview: () => ({ ok: false }) as never })
+  // It hears the threads the window shows as a socket connection does, by its own call answered with no shell (#1760).
+  router.add({ hostId: REMOTE_HOST_ID, name: 'forge', kind: 'remote', service: remoteService, detail: () => null, preview: () => ({ ok: false }) as never,
+    observe: async () => undefined })
 
   // The answer-draft store as main starts it, from a file holding the owner's retirements and Watcher owners.
   const localSessions = state.threads.filter(item => item.id.startsWith('idle-')).map(item => item.id)
@@ -475,11 +531,10 @@ export async function ownerScalePipeline(root: string, scale: OwnerScale, stream
     undefined, dormant, () => requestDraftWatcherOwnerIds(control, () => workspace.dormantThreadIds(), router))
   await requestDrafts.start()
 
-  const broadcaster = new AgentStateBroadcaster()
   const statePublisher = coalesceAgentStatePublishes(next => {
     // Every published state asks for answer recovery, as main's does.
     router.scheduleRequestDraftReconcile(requestDrafts)
-    broadcaster.send(next, () => true)
+    broadcaster.send(next, payload => { options.window?.(payload); return true })
   })
   const detailPublisher = coalesceAgentThreadDetailPublishes(() => undefined, { beforeOpening: () => statePublisher.flush() })
   const offState = router.subscribe(next => statePublisher.publish(next))
@@ -497,6 +552,8 @@ export async function ownerScalePipeline(root: string, scale: OwnerScale, stream
   }
 
   const streamIds = streamSessions.map(idOf)
+  let watcherThreadId: string | undefined
+  let recalledWatcherOperations = 0
   const openThread = hostEntityKey(localHostId, idOf(openSession))
   const view = control.requestDraftView()
   const asking = view.host.threads.find(item => item.id === idOf('asking-0'))!
@@ -512,6 +569,22 @@ export async function ownerScalePipeline(root: string, scale: OwnerScale, stream
     const streamed: WatcherThreadTarget[] = streamIds.map(threadId => ({ hostId: localHostId, threadId }))
     const targets: WatcherThreadTarget[] = [...localIds.slice(counts.watches).map(threadId => ({ hostId: localHostId, threadId })),
       ...remoteThreads.map(item => ({ hostId: REMOTE_HOST_ID, threadId: item.id }))]
+    // On a host, the paired desktop's Watcher's work, the threads that stream first among those that took part, so their
+    // progress is in what that desktop is shown of it (`remoteProjection`).
+    const host = options.host
+    const pairedWork = host ? (record: WatcherRecord): void => {
+      const taking = [...streamIds, ...localIds].slice(0, HOST_SCALE.pairedTargets).map(threadId => ({ hostId: localHostId, threadId }))
+      const work = pairedDesktopWatcherWork(taking, { requests: HOST_SCALE.pairedRequests, operations: HOST_SCALE.pairedOperations }, host.desktop)
+      record.requests.push(...work.requests)
+      record.operations.push(...work.operations)
+      ;(record.remoteMasters ??= []).push({ clientId: host.desktop.clientId, masterHostId: host.desktop.master.target.hostId,
+        creationOperationId: host.desktop.master.creationOperationId, createdAt: host.desktop.master.createdAt })
+    } : undefined
+    // Clients asked for some threads' skills, which the coordinator keeps for as long as it runs.
+    if (host) for (const threadId of [...streamIds, idOf(openSession), ...localIds].slice(0, HOST_SCALE.skillCatalogs)) {
+      const read = await control.command({ type: 'refresh-thread-skills', threadId })
+      if (read.skillCatalogs?.find(item => item.threadId === threadId)?.status !== 'ready') throw new Error('A thread\'s skills were not listed.')
+    }
     if (watcher) {
       // Watcher open on this computer, with the owner's record: standing watches, requests with the threads that took
       // part, and the operations Watcher sent them, every one long answered.
@@ -522,24 +595,55 @@ export async function ownerScalePipeline(root: string, scale: OwnerScale, stream
         const result = await watcher.watchThread({ target: { hostId: localHostId, threadId } })
         if (result.status !== 'ok') throw new Error(`Watcher did not watch a thread: ${JSON.stringify(result)}`)
       }
-      await control.updateWatcher(record => { addWatcherHistory(record, targets, counts, undefined, streamed) })
+      await control.watcherRecords.update(record => { addWatcherHistory(record, targets, counts, undefined, streamed) })
+      // Older closed work moves to Watcher's archive (#1759), as it would have long before a record grew this long.
+      await watcher.archiveSettled()
+      if (pairedWork) {
+        // forge's host kept every one of the laptop's requests in its live record (the audit, finding 1), where Watcher's
+        // archive would take all but the newest 200 closed ones (`archivableWatcherRequests`). Why forge's did not was not
+        // traced, so this host's archive takes nothing more rather than a reason being guessed.
+        control.watcherRecords.archiveWork = async () => 0
+        await control.watcherRecords.update(pairedWork)
+      }
+      // Watcher's own conversation, as long as its record makes it (#1759): its thread is bound to a provider session
+      // holding the user's messages and Watcher's replies, and the window shows it below, as the open Watcher pane does.
+      const current = watcher.state().current!
+      watcherThreadId = current.target.threadId
+      registry.reserve(watcherThreadId, 'claude', WATCHER_SESSION, current.projectId)
+      state.threads.push({ ...thread(WATCHER_SESSION), projectId: current.projectId, title: 'Watcher' })
+      // Each request's message and Watcher's reply to it, as the record names them (`addWatcherHistory`).
+      for (let index = 0; index < counts.requests; index++) {
+        adapter.log.add(WATCHER_SESSION, { id: `watcher-prompt-${index}`, role: 'user', text: `Synthetic Watcher instruction ${index}`, createdAt: AT })
+        adapter.log.add(WATCHER_SESSION, { id: `watcher-reply-${index}`, role: 'assistant', text: `Synthetic Watcher reply ${index}`, createdAt: AT })
+      }
+      adapter.emit()
       // One of those starts is a check still holding its place, as a running check does: the pass on every publish reads it
       // by its position, and so must not grow with the history behind it (#1312).
-      const started = control.watcherRecord().operations.findLast(item => item.action === 'start' && item.target.hostId === localHostId)
+      const started = control.watcherRecords.copy().operations.findLast(item => item.action === 'start' && item.target.hostId === localHostId)
       if (started) {
-        const queue = watcher as unknown as { joinChecks(ticket: string): unknown; adoptCheck(check: unknown, operationId: string): void }
-        queue.adoptCheck(queue.joinChecks(started.id), started.id)
+        const queue = watcher as unknown as { joinChecks(ticket: string, title: string): unknown; adoptCheck(check: unknown, operationId: string, threadId: string): void }
+        queue.adoptCheck(queue.joinChecks(started.id, 'A check'), started.id, started.target.threadId)
       }
     } else {
       // Stable starts no Watcher and keeps the record an Owl build left, whole (ADR-0072).
-      control.mutateWatcher(record => {
+      control.watcherRecords.mutate(record => {
         record.watches = watched.map((threadId, index) => ({ id: `00000000-0000-4000-8000-${index.toString(16).padStart(12, '0')}`,
           target: { hostId: localHostId, threadId }, createdAt: AT, generation: 0 }))
         addWatcherHistory(record, targets, counts, { hostId: localHostId, threadId: 'earlier-watcher' }, streamed)
+        pairedWork?.(record)
       })
     }
     // The window shows one thread and watches the streams, as after the owner opened it.
-    await control.command({ type: 'observe-threads', threadIds: [...streamIds, idOf(openSession)] })
+    await control.command({ type: 'observe-threads', threadIds: [...streamIds, idOf(openSession), ...watcherThreadId ? [watcherThreadId] : []] })
+    if (watcherThreadId) {
+      // The window is shown back past the newest closed requests the record keeps, ten requests for each time the thread
+      // is longer than the owner's (#1759): a long Watcher thread reads back a hundred requests of its archived work, cards
+      // and all, so work that grew with what was read back would grow here; the owner's is shown back to its first message.
+      await control.command({ type: 'load-earlier-messages', threadId: watcherThreadId,
+        throughMessageId: `watcher-prompt-${Math.max(0, counts.requests - WATCHER_LIVE_CLOSED_REQUESTS - Math.round(10 * (scale.watcher ?? 1)))}` })
+      await control.watcherRecords.settled()
+      recalledWatcherOperations = control.watcherRecords.recalledWork().operations.length
+    }
   } catch (error) { await stop(); throw error }
 
   const client = desktopWindowClient()
@@ -561,7 +665,8 @@ export async function ownerScalePipeline(root: string, scale: OwnerScale, stream
     openThread: async (): Promise<void> => {
       await router.command({ type: 'select-thread', threadId: openThread }, client)
       await router.threadDetail(openThread)
-      await router.command({ type: 'observe-threads', threadIds: [openThread, ...streamIds.map(id => hostEntityKey(localHostId, id))] }, client)
+      await router.command({ type: 'observe-threads', threadIds: [openThread, ...streamIds.map(id => hostEntityKey(localHostId, id)),
+        ...watcherThreadId ? [hostEntityKey(localHostId, watcherThreadId)] : []] }, client)
     },
     send: async (): Promise<void> => {
       revision++
@@ -574,9 +679,16 @@ export async function ownerScalePipeline(root: string, scale: OwnerScale, stream
       adapter.mark(session.id)
       adapter.publish(false)
     },
+    watcherToolCall: async (): Promise<void> => {
+      if (!tools) return
+      const record = control.watcherRecords.view(), current = record.current!
+      const operation = record.operations.find(item => item.target.hostId === localHostId)!
+      const result = await tools.call(current.target.threadId, 'read_operation', { operationId: operation.id })
+      if (result.isError) throw new Error(`Watcher's read of its receipt was refused: ${JSON.stringify(result.structuredContent)}`)
+    },
   }
   return {
-    track, counts, adapter, control, router, requestDrafts, watcher, streamSessions, openThread, workspace, question, actions,
+    track, counts, adapter, control, router, broadcaster, requestDrafts, watcher, streamSessions, openThread, workspace, question, actions,
     broadcasts: () => broadcasts,
     adapterChangeRecords: () => shadows.carried.adapter,
     wrapperChangeRecords: () => shadows.carried['identity wrapper'],
@@ -584,6 +696,7 @@ export async function ownerScalePipeline(root: string, scale: OwnerScale, stream
     workspaceChangeRecords: () => shadows.carried.workspace,
     ownerLookups: () => lookups,
     watcherRoomRecords: () => roomRecords,
+    recalledWatcherOperations,
     resetCounts: () => { broadcasts = 0; lookups = 0; roomRecords = 0; shadows.reset() },
     // Watcher's observe and wake-up passes, checked against the whole passes in verifying mode, on Owl (#925 step 5), and
     // the window's broadcasts read in part, checked against the whole walk (#925 step 6).

@@ -15,6 +15,10 @@ type Frame = { method?: string; params?: Record<string, unknown> }
 async function providerPanel(page: Page): Promise<Locator> {
   await page.getByRole('link', { name: 'Settings', exact: true }).click()
   await page.getByRole('tab', { name: 'Providers', exact: true }).click()
+  const list = page.getByRole('list', { name: 'Thread providers', exact: true })
+  await expect(list).toBeVisible()
+  const disclosure = list.getByRole('button', { name: /^Disconnected providers/u, expanded: false })
+  if (await disclosure.isVisible()) await disclosure.click()
   return page.getByRole('region', { name: 'OpenCode details', exact: true })
 }
 
@@ -63,7 +67,7 @@ test('uses OpenCode in Owl over its own server, restores each turn under its pro
   try {
     launched = await launch()
     const { page } = launched
-    await page.evaluate(() => window.sotto!.updateSettings({ onboardingComplete: true, appearance: 'dark', reducedMotion: 'on' }))
+    await page.evaluate(() => window.sotto!.updateSettings({ onboardingComplete: true, threadListGrouping: 'project', appearance: 'dark', reducedMotion: 'on' }))
     await page.reload()
 
     // Settings > Providers > OpenCode: connected on Sotto's own folder, its version, and no model source signed in yet.
@@ -118,7 +122,7 @@ test('uses OpenCode in Owl over its own server, restores each turn under its pro
     // An unsent thread is listed once its composer holds text, under that text.
     await page.getByRole('textbox', { name: 'Prompt' }).fill('OpenCode draft')
     await projects.getByRole('button', { name: 'OpenCode draft', exact: true }).hover()
-    await projects.getByRole('button', { name: 'Rename OpenCode draft', exact: true }).click()
+    await projects.getByRole('button', { name: 'OpenCode draft', exact: true }).locator('.thread-nav__title').dblclick()
     await page.getByLabel('Rename OpenCode draft').fill('OpenCode UI check')
     await page.keyboard.press('Enter')
     await expect(page.getByRole('heading', { name: 'OpenCode UI check', exact: true })).toBeVisible()

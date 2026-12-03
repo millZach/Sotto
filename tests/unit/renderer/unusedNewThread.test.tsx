@@ -23,8 +23,19 @@ describe('an unused new thread', () => {
     expect(unusedNewThread(state([thread({})]), project)?.id).toBe('thread')
   })
 
-  it('does not reuse an empty thread the user turned fast mode on for, since a new thread starts with it off', () => {
+  it('does not reuse an empty thread the user chose a faster speed for, since a new thread starts at Standard', () => {
     expect(unusedNewThread(state([thread({ fastMode: true })]), project)).toBeUndefined()
+    expect(unusedNewThread(state([thread({ speed: 'ultrafast' })]), project)).toBeUndefined()
+    expect(unusedNewThread(state([thread({ speed: null })]), project)?.id).toBe('thread')
+  })
+
+  it('reuses only the speed new work will start at on the project’s model', () => {
+    const current = state([thread({}), thread({ id: 'quick', speed: 'ultrafast' })])
+    current.configuration.newThreadSpeed = 'ultrafast'
+    current.host.models[0]!.speeds = [{ id: 'ultrafast', name: 'Ultra fast' }]
+    expect(unusedNewThread(current, project)?.id).toBe('quick')
+    current.host.models[0]!.speeds = [{ id: 'fast', name: 'Fast' }]
+    expect(unusedNewThread(current, project)?.id).toBe('thread')
   })
 
   it('does not reopen an empty thread from workspace-settled work', () => {
@@ -96,6 +107,13 @@ describe('an unused new thread', () => {
       thread({ projectId: 'elsewhere' }),
     ]
     for (const candidate of used) expect(unusedNewThread(state([candidate]), project)).toBeUndefined()
+  })
+
+  it('is not the thread whose first prompt is still on its way, so New thread works right after Send', () => {
+    const draftId = '33333333-3333-4333-8333-333333333333', at = '2026-09-26T00:00:00.000Z'
+    expect(unusedNewThread(state([thread({})]), project, false, [{ threadId: 'thread' }])).toBeUndefined()
+    expect(unusedNewThread({ ...state([thread({})]), deliveries: [{ threadId: 'thread', draftId, status: 'submitting', createdAt: at, updatedAt: at }] }, project)).toBeUndefined()
+    expect(unusedNewThread({ ...state([thread({})]), deliveredDrafts: [{ threadId: 'thread', draftId }] }, project)).toBeUndefined()
   })
 })
 

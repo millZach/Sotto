@@ -1,13 +1,16 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { Dirent, Stats } from 'node:fs'
-import { lstat, mkdir, opendir, readdir, readFile, readlink, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, open, opendir, readdir, readFile, readlink, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path'
-import { RECLAIM_WORKTREE_NEEDS_CONFIRMATION, type AgentWorkingCopyOptions, type AgentWorkingCopySelection, type AgentWorktree } from '../../shared/agents'
+import { fileURLToPath } from 'node:url'
+import { RECLAIM_WORKTREE_NEEDS_CONFIRMATION, type AgentCommand, type AgentWorkingCopyOptions, type AgentWorkingCopySelection, type AgentWorktree } from '../../shared/agents'
 import { movedWorktreeWords } from '../../shared/branchMoves'
 import { CHECK_MOVED_TO, CHECK_WORKTREE_FOLDER } from './checkWorktree'
+import { COUNCIL_WORKTREE_FOLDER } from '../council/councilFolders'
 import { FolderRemovalStalled, removeFolderContents } from './folderRemoval'
-import { launchProcess, runToExit } from './gitLauncher'
-import { QUIET_GIT_ENV } from './gitStatus'
+import { originDefaultBranch } from './mainCheckout'
+import { launchProcess, runToExit } from './git/gitLauncher'
+import { QUIET_GIT_ENV } from './git/gitStatus'
 import { nativeEnvironment } from './subscriptionCodex'
 
 /** A move's incoming ref (ADR-0082 decision 2), `refs/sotto/incoming/<move>/<branch>`, with the moved branch's name. */
@@ -109,7 +112,8 @@ export function runWorktreeGitProcess(cwd: string, args: string[], options: { ex
       void stopping.then(() => {
         if (timedOut || processError || code !== 0) {
           const unavailable = (processError as NodeJS.ErrnoException | undefined)?.code === 'ENOENT'
-          reject(Object.assign(new Error(unavailable ? 'Git is unavailable. Install Git or explicitly choose a shared working copy.' : timedOut ? 'Git took too long.' : Buffer.concat(errors).toString('utf8').trim() || processError?.message || 'Git could not finish this action.'), { code: (processError as NodeJS.ErrnoException | undefined)?.code ?? code, timedOut }))
+          const stderr = Buffer.concat(errors).toString('utf8').trim()
+          reject(Object.assign(new Error(unavailable ? 'Git is unavailable. Install Git or explicitly choose a shared working copy.' : timedOut ? 'Git took too long.' : stderr || processError?.message || 'Git could not finish this action.'), { code: (processError as NodeJS.ErrnoException | undefined)?.code ?? code, timedOut, stderr }))
         } else accept(Buffer.concat(output).toString('utf8'))
       }, () => reject(new Error('Git took too long and its checkout processes could not be stopped. The folder was kept.')))
     })
@@ -233,12 +237,15 @@ const removalsQueued = new Map<string, number>()
  * The branch and time of the last removal of each folder in this process, until the folder is put back. A caller that
  * waited its turn behind that removal may hold a record made before the folder moved branch; this is the newer word.
  */
-const finishedRemovals = new Map<string, { readonly branch: string | undefined; readonly at: string }>()
-function reclaimedRecord(metadata: AgentWorktree, path: string, branch: string | undefined): AgentWorktree {
+const finishedRemovals = new Map<string, { readonly branch: string | undefined; readonly detachedCommit: string | undefined; readonly at: string }>()
+/** A reclaimed record on the branch the folder had, or, for a detached HEAD, on the commit it had, which restore checks out. */
+function reclaimedRecord(metadata: AgentWorktree, path: string, branch: string | undefined, detachedCommit?: string): AgentWorktree {
   const at = new Date().toISOString()
-  finishedRemovals.set(pathKey(path), { branch, at })
-  return { ...withCheckedOutBranch(metadata, branch), status: 'ready', error: undefined, dirty: undefined, reclaimedAt: at }
+  const commit = branch ? undefined : detachedCommit
+  finishedRemovals.set(pathKey(path), { branch, detachedCommit: commit, at })
+  return { ...withCheckedOutBranch(metadata, branch), status: 'ready', error: undefined, dirty: undefined, reclaimedAt: at, detachedCommit: commit }
 }
+const COMMIT_ID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/u
 /** How many removals of this folder are running or waiting their turn; a test reads it to see one wait. */
 export function queuedRemovals(path: string): number { return removalsQueued.get(pathKey(path)) ?? 0 }
 async function removalTurn<T>(path: string, run: () => Promise<T>): Promise<T> {
@@ -304,10 +311,10 @@ export function withCheckedOutBranch(metadata: AgentWorktree, branch: string | u
   return { ...metadata, branch, ...(metadata.temporaryBranch && branch !== metadata.branch ? { temporaryBranch: false } : {}) }
 }
 
-function registeredWorktrees(output: string): Array<{ path: string; branch: string | undefined; locked: boolean; lockReason: string | undefined; prunable: boolean }> {
+function registeredWorktrees(output: string): Array<{ path: string; branch: string | undefined; head: string | undefined; detached: boolean; locked: boolean; lockReason: string | undefined; prunable: boolean }> {
   return output.split('\0\0').filter(Boolean).map(record => {
     const fields = record.split('\0')
-    return { path: fields.find(field => field.startsWith('worktree '))?.slice(9) ?? '', branch: fields.find(field => field.startsWith('branch '))?.slice(7),
+    return { path: fields.find(field => field.startsWith('worktree '))?.slice(9) ?? '', branch: fields.find(field => field.startsWith('branch '))?.slice(7), head: fields.find(field => field.startsWith('HEAD '))?.slice(5), detached: fields.includes('detached'),
       locked: fields.some(field => field === 'locked' || field.startsWith('locked ')), lockReason: fields.find(field => field.startsWith('locked '))?.slice(7), prunable: fields.some(field => field === 'prunable' || field.startsWith('prunable ')) }
   })
 }
@@ -332,7 +339,7 @@ export interface WorktreeReclaimFacts {
   /** Ignored paths other than installed dependencies: build output, captures, anything a rule may not discard unasked. */
   readonly ignored: readonly string[]
   readonly items: readonly { path: string; bytes: number; fileCount: number }[]
-  readonly repositories: readonly { path: string; changeCount: number; unpushedCommitCount?: number | undefined; kind: 'worktree' | 'repository' }[]
+  readonly repositories: readonly NestedRepositoryRow[]
   readonly untracked: readonly string[]
   /** A link inside the folder that leads out of it. Removing the folder could follow it, so nothing is removed while one is there. */
   readonly outsideLink: string | undefined
@@ -341,23 +348,58 @@ export interface WorktreeReclaimOptions {
   /** The exact ignored paths displayed in the user's confirmation. */
   readonly confirmedIgnored?: readonly string[]
   readonly confirmedItems?: readonly { path: string; fileCount: number }[]
-  readonly confirmedRepositories?: readonly { path: string; changeCount: number; unpushedCommitCount?: number | undefined; kind: 'worktree' | 'repository' }[]
+  readonly confirmedRepositories?: readonly NestedRepositoryRow[]
   /** The user's answer to the uncommitted-changes confirmation. */
   readonly withUncommittedChanges?: boolean
-  /** A rule acting on its own: a folder with anything but dependencies in its ignored files is left alone. */
+  /** A rule acting on its own: a folder with anything but dependencies and regenerable build output in its ignored files is left alone. */
   readonly automatic?: boolean
+  /** Recheck the host's cleanup rule immediately before locking the folder. */
+  readonly canRemove?: () => boolean
+}
+
+/** Only the files the user confirmed in the manual removal or deletion question. */
+export function confirmedWorktreeFiles({ confirmedIgnored, confirmedItems, confirmedRepositories }:
+  Extract<AgentCommand, { type: 'reclaim-thread-worktree' | 'delete-thread' }>) {
+  return {
+    ...(confirmedIgnored && { confirmedIgnored }),
+    ...(confirmedItems && { confirmedItems }),
+    ...(confirmedRepositories && { confirmedRepositories }),
+  }
 }
 const DEPENDENCY_FOLDER = /(^|\/)node_modules\/$/u
+/** The Git attribute a repository sets on a build folder its build makes again, such as `/out sotto-build-output`, so a rule may remove it (ADR-0041). */
+export const BUILD_OUTPUT_ATTRIBUTE = 'sotto-build-output'
+/** How a `CACHEDIR.TAG` begins under the Cache Directory Tagging standard, which SwiftPM's `.build/` and Cargo's `target/` follow. */
+const CACHE_DIRECTORY_SIGNATURE = 'Signature: 8a477f597d28d172789f06886806bc55'
 /**
  * The lock reason Sotto gives Git while it removes a worktree (#1297). Git refuses to prune or remove a locked worktree,
  * Sotto's inspection refuses to send into one, and a lock with this reason found later is a removal Sotto started and
  * finishes. Plain words, because `git worktree list` shows them.
  */
 export const REMOVING_LOCK_REASON = 'Sotto is removing this folder'
+const RULE_KEEPS_IGNORED = 'This folder holds ignored files besides installed dependencies and build output, so a rule leaves it alone.'
+/** Whether `folder` holds a `CACHEDIR.TAG` file that begins with the standard's signature. A tag that cannot be read, as one an antivirus holds open on Windows, does not count. */
+async function cacheTagged(folder: string): Promise<boolean> {
+  const tag = join(folder, 'CACHEDIR.TAG')
+  try {
+    if (!(await lstat(tag)).isFile()) return false
+    const handle = await open(tag, 'r')
+    try {
+      const { bytesRead, buffer } = await handle.read(Buffer.alloc(CACHE_DIRECTORY_SIGNATURE.length), 0, CACHE_DIRECTORY_SIGNATURE.length, 0)
+      return buffer.toString('latin1', 0, bytesRead) === CACHE_DIRECTORY_SIGNATURE
+    } finally { await handle.close() }
+  } catch { return false }
+}
+/** Why a folder on a detached HEAD stays: removing it would lose a commit only that folder's HEAD has. */
+const DETACHED_COMMIT_ON_NO_BRANCH = 'This folder has no branch checked out, and no branch or remote branch has its commit, so removing it would lose that commit. Create a branch at it first. Nothing was changed.'
+/** Remove worktree, Settle's question and Delete thread… ask for a branch; only a rule or a clear takes a detached folder. */
+const DETACHED_NEEDS_BRANCH = 'This folder has no branch checked out, so it goes only under a cleanup rule or when its thread is cleared. Switch it to a branch to remove it now. Nothing was changed.'
+/** A send to a thread whose folder was removed on a commit the repository has since lost. */
+const detachedCommitGone = (commit: string) => `This thread’s folder was removed on commit ${commit.slice(0, 7)}, which this repository no longer has, so Sotto cannot put it back. Nothing was changed. Continue the thread in a new worktree.`
 /** The lock reason while Sotto puts back a folder a removal left half done without Sotto's lock; a repair cut off resumes. */
 export const REPAIRING_LOCK_REASON = 'Sotto is repairing this folder'
-const HALF_REMOVED = 'Sotto started removing this worktree’s folder and did not finish, so Git cannot use it. The branch keeps its commits. Choose Refresh to finish removing it; sending to the thread then puts it back on its branch.'
-const PARTLY_REMOVED = 'This worktree’s folder was only partly removed, so Git cannot use it. The branch keeps its commits. Choose Refresh to put its missing files back from Git, then reinstall its dependencies if it had any.'
+const HALF_REMOVED = 'Sotto started removing this worktree’s folder and did not finish, so Git cannot use it. Nothing committed is lost. Choose Refresh to finish removing it; sending to the thread then puts it back on its branch or commit.'
+const PARTLY_REMOVED = 'This worktree’s folder was only partly removed, so Git cannot use it. Nothing committed is lost. Choose Refresh to put its missing files back from Git, then reinstall its dependencies if it had any.'
 /**
  * Kept beside Git's lock in the worktree's registration while Sotto removes it, and removed with it: the nested worktrees
  * whose registrations go too, which a removal finished later would otherwise have lost.
@@ -366,7 +408,7 @@ const REMOVAL_RECORD = 'sotto-removal.json'
 type NestedWorktree = { path: string; commonDirectory: string }
 /** A reason a removal or repair stopped that is already in plain words for the person reading it. */
 class RemovalKept extends Error {}
-const REPAIR_STOPPED = 'Sotto could not put back this worktree’s missing files, so Git cannot use it yet. The branch keeps its commits.'
+const REPAIR_STOPPED = 'Sotto could not put back this worktree’s missing files, so Git cannot use it yet. Nothing committed is lost.'
 const REPAIR_FAILED = `${REPAIR_STOPPED} Check that Sotto can write to the folder, then choose Refresh to try again.`
 /** A repair that stopped, in plain words: what kept it, when Sotto knows, and what to press. */
 function unfinishedRepair(cause: unknown): Error {
@@ -433,6 +475,81 @@ function changedDuringWalk(): Error {
   return new Error('The files changed while Sotto was checking them. Nothing was removed. Choose Remove worktree again to review them.')
 }
 
+/** A FETCH_HEAD line for a commit fetched by its hash, `<commit>\t[not-for-merge]\t'<commit>' of <source>`. */
+const FETCHED_BY_HASH = /^([0-9a-f]{40}(?:[0-9a-f]{24})?)\t(?:not-for-merge)?\t'([0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?)' of (.*)$/u
+/** Past this many commits fetched by hash, FETCH_HEAD is left out, so the command that counts stays short and the row gets no note. */
+const FETCHED_BY_HASH_MAX = 64
+
+/** A URL without its user and password, as Git's `transport_anonymize_url` writes it. */
+function anonymizedUrl(url: string): string {
+  const at = url.indexOf('@'), colon = url.indexOf(':'), slash = url.indexOf('/'), scheme = url.indexOf('://')
+  // A local path keeps its `@`: one with no colon, with a slash before its first colon, or with a drive letter.
+  if (at < 0 || colon < 0 || (slash >= 0 && slash < colon) || /^[A-Za-z]:/u.test(url)) return url
+  const rest = url.slice(at + 1)
+  // `user@host:path`, where the part after the `@` still has its colon.
+  if (scheme < 0) return rest.includes(':') ? rest : url
+  // `scheme://user@host/path`, and not an `@` in the path.
+  const path = url.indexOf('/', scheme + 3)
+  return !/^[A-Za-z0-9+.-]*$/u.test(url.slice(0, scheme)) || (path >= 0 && path < at) ? url : url.slice(0, scheme + 3) + rest
+}
+
+/**
+ * A remote's URL as Git writes it for the source of a fetch in FETCH_HEAD: without a user or password, without
+ * trailing slashes or a `.git` ending, and with a line break as `\n`. Any way this differs from Git's own only leaves
+ * a row without its note.
+ */
+export function fetchHeadSource(url: string): string {
+  const anonymized = anonymizedUrl(url)
+  let end = anonymized.length
+  while (end > 0 && anonymized[end - 1] === '/') end--
+  // Git's test is on the index of the last character kept, so `a.git` keeps its ending.
+  if (end > 5 && anonymized.slice(end - 4, end) === '.git') end -= 4
+  return anonymized.slice(0, end).replaceAll('\n', '\\n')
+}
+
+/** Of a submodule row's commits not on any remote, the ones FETCH_HEAD says were fetched by hash from `remote` (#687). */
+type FetchedByHash = { readonly remote: string; readonly commitCount: number }
+/** A nested repository's or worktree's row in the removal question. */
+type NestedRepositoryRow = { path: string; changeCount: number; unpushedCommitCount?: number | undefined; kind: 'worktree' | 'repository'; fetchedByHash?: FetchedByHash | undefined }
+
+/**
+ * Of a submodule's `unpushed` commits, the ones FETCH_HEAD records as fetched by their hash from one of its remotes,
+ * with their history, and that remote's name (#687). `git submodule update` fetches a recorded commit that no remote
+ * branch has that way, and leaves no remote-tracking ref for it. The record is no proof that the remote has the
+ * commit: Git writes it for a commit it already had, and a remote can drop a commit no branch holds. So the commits
+ * stay counted, and the row only says they may already be there. `run` is Git in the submodule, `read` a file's
+ * text, empty when it cannot be read, and `elsewhere` whether a remote's URL may lead to another copy, given the
+ * submodule's Git directory. Commits fetched from anywhere else get no note, nor do commits from two remotes at once.
+ */
+async function fetchedByHash(run: (args: string[]) => Promise<string>, read: (path: string) => Promise<string>, unpushed: number,
+  elsewhere: (url: string, gitDirectory: string) => Promise<boolean>): Promise<FetchedByHash | undefined> {
+  const fetchHead = (await run(['rev-parse', '--path-format=absolute', '--git-path', 'FETCH_HEAD'])).trim()
+  const fetched = (await read(fetchHead)).split('\n').flatMap(line => {
+    const match = FETCHED_BY_HASH.exec(line)
+    return match && match[1] === match[2]!.toLowerCase() ? [{ commit: match[1]!, source: match[3]! }] : []
+  })
+  if (!fetched.length || fetched.length > FETCHED_BY_HASH_MAX) return undefined
+  // `remote -v` gives each remote's fetch URL as Git fetches from it, with any `insteadOf` applied.
+  const remotes = (await run(['remote', '-v'])).split(/\r?\n/u).flatMap(line => {
+    const match = /^([^\t]*)\t(.*) \(fetch\)(?: \[[^\]]*\])?$/u.exec(line)
+    return match ? [{ name: match[1]!, url: match[2]!, source: fetchHeadSource(match[2]!) }] : []
+  })
+  let from: { source: string; remote: string } | undefined
+  for (const source of new Set(fetched.map(line => line.source))) {
+    for (const remote of remotes) {
+      if (remote.source !== source || !await elsewhere(remote.url, dirname(fetchHead))) continue
+      if (from) return undefined
+      from = { source, remote: remote.name }
+      break
+    }
+  }
+  if (!from) return undefined
+  const source = from.source
+  const commits = [...new Set(fetched.filter(line => line.source === source).map(line => line.commit))]
+  const commitCount = unpushed - Number((await run(['rev-list', '--count', '--ignore-missing', '--all', '--not', '--remotes', ...commits])).trim())
+  return commitCount > 0 ? { remote: from.remote, commitCount } : undefined
+}
+
 /**
  * A long walk (dependency folders included) otherwise awaits one fs promise after another with
  * nothing in between, and Electron's main thread also forwards keyboard input to the window: a walk
@@ -482,8 +599,11 @@ export class ThreadWorktrees {
       .then(listing => !registeredWorktrees(listing).some(entry => pathKey(entry.path) === pathKey(path)), () => false)
   }
 
-  /** Only the fresh token path this add started may be cleaned up after its own deadline. */
-  private async addWorktree(repositoryRoot: string, path: string, branch: string, args: string[], identity: RegistryIdentity): Promise<void> {
+  /**
+   * Only the fresh token path this add started may be cleaned up after its own deadline. `checkout` is what the add checks
+   * out: a branch's full ref, or the commit a detached folder is put back on.
+   */
+  private async addWorktree(repositoryRoot: string, path: string, checkout: string, args: string[], identity: RegistryIdentity): Promise<void> {
     await coordinateRegistry(identity, async () => {
       try { return await this.git(repositoryRoot, args) }
       catch (error) {
@@ -491,14 +611,14 @@ export class ThreadWorktrees {
         try {
           const entries = registeredWorktrees(await this.git(repositoryRoot, ['worktree', 'list', '--porcelain', '-z']))
           const entry = entries.find(item => pathKey(item.path) === pathKey(path))
-          if (entry && (entry.lockReason !== 'initializing' || (entry.branch && entry.branch !== `refs/heads/${branch}`))) throw new Error('The incomplete checkout is no longer initializing on its reserved branch.', { cause: error })
+          if (entry && (entry.lockReason !== 'initializing' || (entry.branch && entry.branch !== checkout))) throw new Error('The incomplete checkout is no longer the one this setup started.', { cause: error })
           if (entry) {
             const present = await lstat(path).then(() => true, (failure: NodeJS.ErrnoException) => { if (failure.code === 'ENOENT') return false; throw failure })
             if (present) {
               if (pathKey(await realpath(path)) !== pathKey(path) || !(await lstat(join(path, '.git'))).isFile()) throw new Error('The incomplete folder was replaced.', { cause: error })
               const common = (await this.git(path, ['rev-parse', '--path-format=absolute', '--git-common-dir'])).trim()
               if (pathKey(common) !== pathKey(identity.common) || await this.outsideLink(path)) throw new Error('The incomplete folder was redirected.', { cause: error })
-              await this.verifyIncompleteCheckout(path, branch)
+              await this.verifyIncompleteCheckout(path, checkout)
             }
             await this.git(repositoryRoot, ['worktree', 'unlock', '--', path])
             await this.git(repositoryRoot, ['worktree', 'remove', '--force', '--', path])
@@ -510,13 +630,13 @@ export class ThreadWorktrees {
           // restore fill that folder, so retrying is all it needs.
           if (!(await this.emptiedAndUnregistered(repositoryRoot, path))) throw new Error('Worktree setup took too long. The incomplete folder was kept because it could not be safely removed. Move any local files out and restore the checkout before retrying.', { cause: cleanupError })
         }
-        throw new Error('Worktree setup took too long. Retry setup to continue on the same branch.', { cause: error })
+        throw new Error(`Worktree setup took too long. Retry setup to continue on the same ${checkout.startsWith('refs/heads/') ? 'branch' : 'commit'}.`, { cause: error })
       }
     })
   }
 
-  /** A killed reset may not have written the index. Compare present files with the branch itself. */
-  private async verifyIncompleteCheckout(path: string, branch: string): Promise<void> {
+  /** A killed reset may not have written the index. Compare present files with what was checked out, a branch's ref or a commit. */
+  private async verifyIncompleteCheckout(path: string, checkout: string): Promise<void> {
     const files: string[] = []
     const links = new Map<string, Buffer>()
     const visit = async (directory: string): Promise<void> => {
@@ -538,7 +658,7 @@ export class ThreadWorktrees {
     for (let offset = 0; offset < files.length; offset += 32) {
       const batch = files.slice(offset, offset + 32)
       // Read only these files, not the whole potentially huge branch tree. Paths are always literal.
-      const tree = await this.git(path, ['--literal-pathspecs', 'ls-tree', '-r', '-z', '--full-tree', `refs/heads/${branch}`, '--', ...batch])
+      const tree = await this.git(path, ['--literal-pathspecs', 'ls-tree', '-r', '-z', '--full-tree', checkout, '--', ...batch])
       const blobs = new Map(tree.split('\0').filter(Boolean).map(record => {
         const tab = record.indexOf('\t')
         const [mode, , hash] = record.slice(0, tab).split(' ')
@@ -561,7 +681,8 @@ export class ThreadWorktrees {
 
   /**
    * Fetches a new worktree's origin base while its first message is typed (ADR-0057), so the send can use that
-   * fetch instead of making its own. Finds the base branch the way `allocate` would and fetches nothing it would not.
+   * fetch instead of making its own. Finds the base branch the way `allocate` would and fetches nothing it would not;
+   * origin's default, which `allocate` takes for a merged folder branch (`mergedBranchBase`), is left to the send.
    */
   async prefetchOriginBase(projectPath: string, baseBranch?: string): Promise<void> {
     const cwd = await existingWorkingDirectory(projectPath)
@@ -625,6 +746,25 @@ export class ThreadWorktrees {
   }
 
   /**
+   * The default base when the project folder is on a branch origin no longer has, as it is once that branch's pull
+   * request merged and GitHub deleted it (ADR-0014, amended November 14, 2026): origin's default branch, fetched, when the
+   * branch once tracked origin and the default holds every commit of it, so starting there loses nothing and the thread
+   * does not start behind. Undefined for a branch that never tracked origin, one with work the default lacks, or a
+   * default that cannot be found or fetched.
+   */
+  private async mergedBranchBase(repositoryRoot: string, branch: string): Promise<string | undefined> {
+    // An upstream is the evidence origin once had the branch; a local branch made from an older commit has none and stays.
+    if (!(await this.git(repositoryRoot, ['config', '--get', `branch.${branch}.merge`]).catch(() => '')).trim()) return undefined
+    const fallback = await originDefaultBranch((cwd, args) => this.git(cwd, [...args]), repositoryRoot)
+    if (!fallback || fallback === branch) return undefined
+    const contained = (): Promise<boolean> => this.git(repositoryRoot, ['merge-base', '--is-ancestor', `refs/heads/${branch}`, `refs/remotes/origin/${fallback}`]).then(() => true, () => false)
+    // Asked of the default as last fetched first, so a branch with unmerged work costs no fetch.
+    if (!await contained()) return undefined
+    // A failure here leaves the local branch as the base, as it was before this rule.
+    return await this.resolveOriginBase(repositoryRoot, fallback).catch(() => undefined) === 'fetched' ? fallback : undefined
+  }
+
+  /**
    * Start from origin, T3's way (ADR-0014, amended September 24, 2026): fetch the base when origin has it, fall back
    * to the local branch when origin does not, and skip the fetch for a project with no origin at all. Only a fetch
    * that fails for another reason, the connection or the credentials, stops setup. The answer is kept on the
@@ -634,22 +774,43 @@ export class ThreadWorktrees {
     // No origin is an answer; Git being unavailable is not, and the message runWorktreeGit gives it must reach the user.
     try { await this.git(repositoryRoot, ['remote', 'get-url', 'origin']) }
     catch (error) { if (error instanceof Error && /Git is unavailable/u.test(error.message)) throw error; return 'no-origin' }
-    const failure = new Error(`The origin branch ${baseBranch} could not be fetched. Check the remote and connection, or choose a local branch under Start from.`)
+    const failure = async (stage: 'ls-remote' | 'fetch', error: unknown): Promise<Error> => {
+      const detail = error as { code?: unknown; timedOut?: boolean; stderr?: string }
+      // Keep the latest failure locally, including a collision that a retry recovered from. Never put Git's
+      // stderr in the pane or an operational log; remote URLs can contain credentials, so redact those here too.
+      const stderr = detail.stderr ?? (error instanceof Error ? error.message : String(error))
+      const path = join(this.directory, 'worktree-origin-fetch-failure.json'), temporary = `${path}.${randomUUID()}.tmp`
+      // Different branches can fail together. Replace the diagnostic whole so their writes cannot mix.
+      await writeFile(temporary, JSON.stringify({
+        at: new Date().toISOString(), repositoryRoot, baseBranch, stage, quiet, code: detail.code,
+        timedOut: detail.timedOut === true, stderr: stderr.replace(/\b(?:https?|ssh):\/\/\S+/gu, '[remote URL]').slice(0, 16_384),
+      }) + '\n', { mode: 0o600 }).then(() => rename(temporary, path)).catch(() => rm(temporary, { force: true }).catch(() => undefined))
+      return new Error(`The origin branch ${baseBranch} could not be fetched. Check the remote and connection, or choose a local branch under Start from.`, { cause: error })
+    }
     // --exit-code answers 2 for a remote that is reachable and has no such branch; anything else is a real failure.
     try { await this.git(repositoryRoot, ['ls-remote', '--exit-code', '--heads', 'origin', `refs/heads/${baseBranch}`], { quiet }) }
-    catch (error) { if ((error as { code?: unknown }).code === 2) return 'not-on-origin'; throw failure }
+    catch (error) { if ((error as { code?: unknown }).code === 2) return 'not-on-origin'; throw await failure('ls-remote', error) }
     // No FETCH_HEAD, as the background fetch writes none: a fetch typing started must not change what a
     // `git merge FETCH_HEAD` in the project would merge. A Git older than 2.29 does not know the flag.
     const fetch = (): Promise<string> => this.git(repositoryRoot, ['fetch', '--no-tags', ...this.fetchHeadFlag ? ['--no-write-fetch-head'] : [],
       'origin', `refs/heads/${baseBranch}:refs/remotes/origin/${baseBranch}`], { quiet })
-    try {
-      await fetch().catch((error: unknown) => {
-        if (!this.fetchHeadFlag || !/no-write-fetch-head/u.test(error instanceof Error ? error.message : String(error))) throw error
-        this.fetchHeadFlag = false
-        return fetch()
-      })
-    } catch { throw failure }
-    return 'fetched'
+    for (let attempt = 0;; attempt++) {
+      try {
+        await fetch().catch((error: unknown) => {
+          if (!this.fetchHeadFlag || !/no-write-fetch-head/u.test(error instanceof Error ? error.message : String(error))) throw error
+          this.fetchHeadFlag = false
+          return fetch()
+        })
+        return 'fetched'
+      } catch (error) {
+        const reported = await failure('fetch', error)
+        // Background fetches and other Git processes share origin refs across every worktree. If another
+        // fetch moved or still holds this ref, try again; connection/auth failures still stop.
+        const collision = error instanceof Error && error.message.split(/\r?\n/u).some(line =>
+          line.startsWith(`error: cannot lock ref 'refs/remotes/origin/${baseBranch}': `))
+        if (!collision || attempt >= 2) throw reported
+      }
+    }
   }
 
   /**
@@ -685,10 +846,13 @@ export class ThreadWorktrees {
       const token = randomUUID()
       return { mode, status: 'pending', path: join(await realpath(this.directory), this.home.folder, token), repositoryRoot: await realpath(repositoryRoot), branch: checkoutBranch, baseCommit: branchCommit, projectRelativePath: relativePath, checkoutBranch: true, temporaryBranch: false }
     }
-    const baseBranch = selection.baseBranch ?? (selection.startFromOrigin ? (await this.git(repositoryRoot, ['branch', '--show-current'])).trim() || undefined : undefined)
+    let baseBranch = selection.baseBranch ?? (selection.startFromOrigin ? (await this.git(repositoryRoot, ['branch', '--show-current'])).trim() || undefined : undefined)
     if (baseBranch) await this.git(repositoryRoot, ['check-ref-format', `refs/heads/${baseBranch}`])
     if (selection.startFromOrigin && !baseBranch) throw new Error('Choose a base branch before starting from origin.')
-    const originBase = selection.startFromOrigin && baseBranch ? await this.resolveOriginBase(repositoryRoot, baseBranch) : undefined
+    let originBase = selection.startFromOrigin && baseBranch ? await this.resolveOriginBase(repositoryRoot, baseBranch) : undefined
+    // Only a base the folder's branch supplied moves; a base the user chose stays theirs.
+    const merged = originBase === 'not-on-origin' && !selection.baseBranch && baseBranch ? await this.mergedBranchBase(repositoryRoot, baseBranch) : undefined
+    if (merged) { baseBranch = merged; originBase = 'fetched' }
     const base = baseBranch ? `${originBase === 'fetched' ? 'refs/remotes/origin/' : 'refs/heads/'}${baseBranch}` : 'HEAD'
     let baseCommit: string
     try { baseCommit = (await this.git(repositoryRoot, ['rev-parse', '--verify', `${base}^{commit}`])).trim() }
@@ -746,7 +910,7 @@ export class ThreadWorktrees {
     return takeTurns(movedBranchPicks, identity.key, async () => {
       for (let attempt = 1; ; attempt++) {
         const branch = await this.freeBranch(repositoryRoot, name, basename(path))
-        try { await this.addWorktree(repositoryRoot, path, branch, ['worktree', 'add', '-b', branch, '--', path, baseCommit], identity); return branch }
+        try { await this.addWorktree(repositoryRoot, path, `refs/heads/${branch}`, ['worktree', 'add', '-b', branch, '--', path, baseCommit], identity); return branch }
         catch (error) {
           const takenMeanwhile = error instanceof Error && /already exists/u.test(error.message) && await this.git(repositoryRoot, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]).then(() => true, () => false)
           if (!takenMeanwhile || attempt >= MOVED_BRANCH_ADD_ATTEMPTS) throw error
@@ -848,8 +1012,11 @@ export class ThreadWorktrees {
     ])
     // The machine's check worktrees are the checks' own (#1312): the next check moves them, so no thread is offered one.
     const checks = await realpath(join(this.directory, CHECK_WORKTREE_FOLDER)).then(folder => pathKey(folder) + sep, () => undefined)
+    // A Council's snapshot is its own threads' (ADR-0177), removed when it is settled, so no other thread is offered one.
+    const councils = await realpath(join(this.directory, COUNCIL_WORKTREE_FOLDER)).then(folder => pathKey(folder) + sep, () => undefined)
     return { isGit: true, currentBranch: branch.trim() || null, branches: branches.split(/\r?\n/u).filter(Boolean),
-      worktrees: registeredWorktrees(entries).filter(entry => !entry.locked && !entry.prunable && !(checks && pathKey(entry.path).startsWith(checks)))
+      worktrees: registeredWorktrees(entries).filter(entry => !entry.locked && !entry.prunable && !(checks && pathKey(entry.path).startsWith(checks))
+        && !(councils && pathKey(entry.path).startsWith(councils)))
         .map(entry => ({ path: entry.path, branch: entry.branch?.replace(/^refs\/heads\//u, '') ?? null })) }
   }
 
@@ -928,9 +1095,12 @@ export class ThreadWorktrees {
       // An existing checkout is reused on whatever branch it has (ADR-0014); inspect records it.
       return (await this.inspectWithin({ ...metadata, status: 'ready', error: undefined }, identity)).worktree
     }
-    if (!branch) throw new Error('The independent working-copy allocation is incomplete.')
+    if (!branch && !metadata.detachedCommit) throw new Error('The independent working-copy allocation is incomplete.')
     // An empty folder here, as a half-finished removal or a timed-out add on Windows leaves, is filled (ADR-0041).
     if (await reservedFolder(metadata.path) === 'occupied') throw new Error('The reserved working folder already exists but is not this thread’s Git worktree. Nothing was changed.')
+    // A folder removed on a detached HEAD comes back only on its commit, which restore above checks out, or says the
+    // repository no longer has.
+    if (!branch) throw new Error(`This thread’s folder was removed on commit ${metadata.detachedCommit!.slice(0, 7)}, and Sotto could not put it back. Nothing was changed. Continue the thread in a new worktree.`)
     // A worker started from a moved branch takes its name, or the next free `<name>-<n>`, only as its worktree is added:
     // the name its allocation read may have been taken since, by another start beside it.
     const moved = metadata.incomingRef && !metadata.checkoutBranch ? INCOMING_REF.exec(metadata.incomingRef)?.[1] : undefined
@@ -943,24 +1113,28 @@ export class ThreadWorktrees {
       const taken = await this.addMovedWorktree(repositoryRoot, metadata.path, moved, baseCommit, identity)
       return (await this.inspectWithin({ ...metadata, branch: taken, status: 'ready', error: undefined }, identity)).worktree
     }
-    await this.addWorktree(repositoryRoot, metadata.path, branch, metadata.checkoutBranch ? ['worktree', 'add', '--', metadata.path, branch] : ['worktree', 'add', '-b', branch, '--', metadata.path, baseCommit], identity)
+    await this.addWorktree(repositoryRoot, metadata.path, `refs/heads/${branch}`, metadata.checkoutBranch ? ['worktree', 'add', '--', metadata.path, branch] : ['worktree', 'add', '-b', branch, '--', metadata.path, baseCommit], identity)
     return (await this.inspectWithin({ ...metadata, status: 'ready', error: undefined }, identity)).worktree
   }
 
   /**
-   * Puts back a checkout Sotto made and then lost, on the branch it recorded (ADR-0014). Best effort: a
-   * folder that is still there with anything in it, a thread with no recorded branch and a branch that no
-   * longer exists are all returned unchanged, so the caller reports the real problem. An empty folder Git
-   * no longer registers is filled like a missing one (ADR-0041). Never resets a branch, never removes a
-   * checkout, and never takes a branch another folder has.
+   * Puts back a checkout Sotto made and then lost, on the branch it recorded (ADR-0014), or, for a folder reclaimed on a
+   * detached HEAD, on the commit it recorded, detached (ADR-0041). Best effort: a folder that is still there with
+   * anything in it, a thread with neither a branch nor such a commit, and a branch or commit that no longer exists are
+   * all returned unchanged, so the caller reports the real problem. An empty folder Git no longer registers is filled
+   * like a missing one (ADR-0041). Never resets a branch, never removes a checkout, and never takes a branch another
+   * folder has.
    */
   async restore(recorded: AgentWorktree): Promise<AgentWorktree> {
-    if (recorded.mode !== 'independent' || !recorded.path || !recorded.repositoryRoot || !recorded.branch) return recorded
-    // A removal that stopped partway is settled first, on the branch the folder had; the folder is then put back like
-    // any reclaimed one.
+    if (recorded.mode !== 'independent' || !recorded.path || !recorded.repositoryRoot) return recorded
+    // A removal that stopped partway is settled first, on the branch or detached commit the folder had; the folder is
+    // then put back like any reclaimed one.
     const metadata = await this.resumeRemoval(recorded)
     const { path, repositoryRoot, branch } = metadata
-    if (!path || !repositoryRoot || !branch) return metadata
+    const commit = branch ? undefined : metadata.detachedCommit
+    if (!path || !repositoryRoot || !(branch || (commit && COMMIT_ID.test(commit)))) return metadata
+    // What the folder is put back on: its branch's ref, or its commit.
+    const checkout = branch ? `refs/heads/${branch}` : commit!
     const folder = await reservedFolder(path)
     // A removal Windows could only half finish leaves the reserved folder there, empty and unregistered.
     // Anything else at the path, a link or junction included, is not Sotto's to fill. An add that times out
@@ -972,11 +1146,16 @@ export class ThreadWorktrees {
     catch { return metadata }
     if (pathKey(dirname(path)) !== pathKey(allocationRoot) || !/^[a-f0-9-]{36}$/u.test(basename(path))) return metadata
     let identity: RegistryIdentity
-    try { identity = await this.registryIdentity(repositoryRoot, `refs/heads/${branch}`) }
-    catch { return metadata }
+    try { identity = await this.registryIdentity(repositoryRoot, branch ? checkout : `${checkout}^{commit}`) }
+    catch {
+      // A commit the repository no longer has cannot come back, which a send says rather than that the folder is missing.
+      if (!branch && await this.registryIdentity(repositoryRoot).then(() => true, () => false)) throw new Error(detachedCommitGone(checkout))
+      return metadata
+    }
     const refuseAnotherFolder = async () => {
       const entries = registeredWorktrees(await this.registry(repositoryRoot, ['worktree', 'list', '--porcelain', '-z'], identity))
-      const occupant = entries.find(entry => entry.branch === `refs/heads/${branch}` && pathKey(entry.path) !== pathKey(path))
+      // A branch is checked out in one folder at a time; a commit can be checked out detached in any number of them.
+      const occupant = branch ? entries.find(entry => entry.branch === checkout && pathKey(entry.path) !== pathKey(path)) : undefined
       if (occupant) throw new Error(`The branch ${branch} is checked out in ${occupant.path}, so this thread’s folder cannot be put back on it. Nothing was lost or changed. Close that folder’s checkout or move it to another branch, then retry.`)
       return entries
     }
@@ -988,11 +1167,14 @@ export class ThreadWorktrees {
     await refuseAnotherFolder()
     await mkdir(allocationRoot, { recursive: true })
     if (pathKey(await realpath(allocationRoot)) !== pathKey(allocationRoot)) throw new Error('The reserved worktree parent folder was redirected. Nothing was changed.')
-    // No -b and no -B: the recorded branch is checked out as it stands, with its commits.
-    try { await this.addWorktree(repositoryRoot, path, branch, ['worktree', 'add', '--', path, branch], identity) }
-    catch (error) { throw new Error(`This thread’s working folder was missing and Sotto could not put it back on ${branch}. Nothing was lost; the branch still has its commits. ${error instanceof Error ? error.message : ''}`.trim(), { cause: error }) }
+    // No -b and no -B: the recorded branch is checked out as it stands, with its commits; a detached folder gets its commit.
+    try { await this.addWorktree(repositoryRoot, path, checkout, branch ? ['worktree', 'add', '--', path, branch] : ['worktree', 'add', '--detach', '--', path, checkout], identity) }
+    catch (error) {
+      const lost = branch ? `${branch}. Nothing was lost; the branch still has its commits.` : `commit ${checkout.slice(0, 7)}. Nothing was lost; the repository still has that commit.`
+      throw new Error(`This thread’s working folder was missing and Sotto could not put it back on ${lost} ${error instanceof Error ? error.message : ''}`.trim(), { cause: error })
+    }
     finishedRemovals.delete(pathKey(path))
-    return { ...metadata, status: 'ready', error: undefined, reclaimedAt: undefined }
+    return { ...metadata, status: 'ready', error: undefined, reclaimedAt: undefined, detachedCommit: undefined }
   }
 
   /**
@@ -1023,8 +1205,10 @@ export class ThreadWorktrees {
     }
 
     const items: Array<{ path: string; bytes: number; fileCount: number }> = []
-    const repositories: Array<{ path: string; changeCount: number; unpushedCommitCount?: number | undefined; kind: 'worktree' | 'repository' }> = []
+    const repositories: NestedRepositoryRow[] = []
     const inspectedSubmoduleDirectories = new Set<string>()
+    /** Each plain nested repository's row and Git directory, whose submodules' history is counted once the walk is done. */
+    const nestedRepositories: Array<{ row: { unpushedCommitCount?: number | undefined }; gitDirectory: string }> = []
     const nestedWorktrees: { path: string; commonDirectory: string }[] = []
     const canonicalRoot = await realpath(path)
     let outsideLink: string | undefined
@@ -1059,6 +1243,25 @@ export class ThreadWorktrees {
     const git = async (cwd: string, args: string[]): Promise<string> => {
       if (pathKey(await waited(realpath(cwd))) !== pathKey(join(canonicalRoot, relative(root, cwd)))) throw changedDuringWalk()
       return waited(this.git(cwd, args))
+    }
+    /** A file's text, empty when it cannot be read: FETCH_HEAD is read only for a row's note, never for its count. */
+    const readText = (file: string): Promise<string> => waited(readFile(file, 'utf8')).catch(() => '')
+    /**
+     * Whether a remote's URL may lead to another copy of a submodule's commits: a network URL, or a path or `file://`
+     * URL that resolves outside the folder being removed and outside the submodule's own Git directory, so never the
+     * submodule itself. A path that does not resolve leads nowhere.
+     */
+    const remoteElsewhere = async (url: string, base: string, gitDirectory: string): Promise<boolean> => {
+      const file = /^file:\/\//iu.test(url), colon = url.indexOf(':'), slash = url.search(/[\\/]/u)
+      // Git reads a URL with no colon, a slash before its first colon or a drive letter as a path (`url_is_local_not_ssh`).
+      if (!file && colon >= 0 && (slash < 0 || slash > colon) && !/^[A-Za-z]:/u.test(url)) return true
+      let place: string
+      try { place = await waited(realpath(file ? fileURLToPath(url) : resolve(base, url))) } catch { return false }
+      const own = await waited(realpath(gitDirectory)).catch(() => gitDirectory)
+      return ![canonicalRoot, own].some(folder => {
+        const delta = relative(pathKey(folder), pathKey(place))
+        return !delta || (!isAbsolute(delta) && delta !== '..' && !delta.startsWith(`..${sep}`))
+      })
     }
     /** A folder's .git, and whether its HEAD and objects make it a candidate bare repository. */
     const repositoryMarkers = async (full: string, children: Listing) => {
@@ -1106,6 +1309,8 @@ export class ThreadWorktrees {
             // Its history is at risk even when its checkout matches the parent's recorded commit.
             const kind = !submodule && gitMarker?.isFile() ? 'worktree' : 'repository'
             const history = kind === 'repository' ? { unpushedCommitCount: Number((await git(full, ['rev-list', '--count', '--all', '--not', '--remotes'])).trim()) } : {}
+            const fetched = submodule && history.unpushedCommitCount
+              ? await fetchedByHash(args => git(full, args), readText, history.unpushedCommitCount, (url, gitDirectory) => remoteElsewhere(url, full, gitDirectory)) : undefined
             if (submodule) {
               const directory = gitMarker!.isFile() ? resolve(full, (await waited(readFile(join(full, '.git'), 'utf8'))).trim().replace(/^gitdir: /u, '')) : join(full, '.git')
               inspectedSubmoduleDirectories.add(pathKey(await waited(realpath(directory))))
@@ -1125,7 +1330,9 @@ export class ThreadWorktrees {
               let changeCount = 0
               for (let i = 0; i < records.length; i++) { changeCount++; if (/^[RC]|^.[RC]/u.test(records[i]!)) i++ }
               const repositoryPath = local + '/'
-              repositories.push({ path: repositoryPath, changeCount, ...history, kind })
+              const repository: (typeof repositories)[number] = { path: repositoryPath, changeCount, ...history, kind, ...fetched ? { fetchedByHash: fetched } : {} }
+              repositories.push(repository)
+              if (!submodule && (bare || gitMarker?.isDirectory())) nestedRepositories.push({ row: repository, gitDirectory: bare ? full : join(full, '.git') })
               if (addIgnored(repositoryPath)) items.push({ path: repositoryPath, bytes: 0, fileCount: 0 })
             }
           }
@@ -1175,6 +1382,26 @@ export class ThreadWorktrees {
       }
     }
     await visit(root, '', undefined)
+    // A nested repository's own submodules keep their history in its Git directory, and a deinitialized
+    // one keeps nothing else, so removal would delete it unseen (#687). It is added to the repository's
+    // row, whose files the walk already counted; history a checkout inside it already counted is skipped.
+    const retainedHistory = async (directory: string): Promise<number> => {
+      if (entryKind(await present(directory)) !== 'directory') return 0
+      if (entryKind(await present(join(directory, 'HEAD'))) === 'file') {
+        const counted = inspectedSubmoduleDirectories.has(pathKey(await waited(realpath(directory))))
+        // Recursive deinit keeps core.worktree pointing at a deleted checkout, so it is overridden.
+        const own = counted ? 0 : Number((await git(directory, ['--git-dir', directory, '--work-tree', directory, 'rev-list', '--count', '--all', '--not', '--remotes'])).trim())
+        return own + await retainedHistory(join(directory, 'modules'))
+      }
+      // A module name with slashes is a folder of folders before its metadata.
+      let count = 0
+      for (const entry of await waited(readdir(directory, { withFileTypes: true }))) if (entry.isDirectory()) count += await retainedHistory(join(directory, entry.name))
+      return count
+    }
+    for (const { row, gitDirectory } of nestedRepositories) {
+      const retained = await retainedHistory(join(gitDirectory, 'modules'))
+      if (retained) row.unpushedCommitCount = (row.unpushedCommitCount ?? 0) + retained
+    }
     // Deinitializing a submodule empties its checkout but keeps its history in this worktree's
     // Git directory. Force removal destroys that metadata too, including recursive submodules.
     const rootMarker = await lstat(join(path, '.git'))
@@ -1198,8 +1425,10 @@ export class ThreadWorktrees {
           if (!inspectedSubmoduleDirectories.has(pathKey(real))) {
             // Recursive deinit keeps core.worktree pointing at a deleted checkout. History reads
             // need no checkout, so override that path with the existing metadata directory.
-            const unpushedCommitCount = Number((await this.git(directory, ['--git-dir', directory, '--work-tree', directory, 'rev-list', '--count', '--all', '--not', '--remotes'])).trim())
+            const run = (args: string[]) => this.git(directory, ['--git-dir', directory, '--work-tree', directory, ...args])
+            const unpushedCommitCount = Number((await run(['rev-list', '--count', '--all', '--not', '--remotes'])).trim())
             if (unpushedCommitCount) {
+              const fetched = await fetchedByHash(run, readText, unpushedCommitCount, (url, gitDirectory) => remoteElsewhere(url, directory, gitDirectory))
               // Read the checkout path from the parent's .gitmodules when it is still recorded;
               // orphaned or recursive metadata retains its own visible path.
               if (!modulePaths) {
@@ -1220,7 +1449,7 @@ export class ThreadWorktrees {
               const repositoryPath = repositories.some(item => item.path === local) ? metadataPath : local
               const existingRow = items.find(item => item.path === repositoryPath)
               const row = existingRow ?? { path: repositoryPath, bytes: 0, fileCount: 0 }
-              repositories.push({ path: repositoryPath, changeCount: 0, unpushedCommitCount, kind: 'repository' })
+              repositories.push({ path: repositoryPath, changeCount: 0, unpushedCommitCount, kind: 'repository', ...fetched ? { fetchedByHash: fetched } : {} })
               addIgnored(repositoryPath)
               if (!existingRow) items.push(row)
               // Git ran in this metadata since it was found to be a folder; a link there now is not walked.
@@ -1244,11 +1473,49 @@ export class ThreadWorktrees {
   }
 
   /**
+   * The commit a detached HEAD in `path` has checked out, when a local branch or remote-tracking ref has it too, so
+   * removing the folder loses nothing (ADR-0041). Undefined for a commit no branch has, which only the folder's own HEAD
+   * keeps from Git's garbage collection.
+   */
+  async keptDetachedCommit(path: string): Promise<string | undefined> {
+    const commit = (await this.git(path, ['rev-parse', '--verify', 'HEAD^{commit}'])).trim()
+    return COMMIT_ID.test(commit) && await this.onABranch(path, commit) ? commit : undefined
+  }
+
+  /**
+   * The ignored paths in `path` a rule may not remove (ADR-0041): all of `ignored` but the folders a build makes again,
+   * which are those the repository marks with the `sotto-build-output` attribute, read from this checkout's own
+   * attributes, and those holding a `CACHEDIR.TAG` that begins with the standard's signature. When Git cannot answer,
+   * all of them are kept.
+   */
+  async ruleKeptIgnored(path: string, ignored: readonly string[]): Promise<string[]> {
+    const folders = ignored.filter(entry => entry.endsWith('/'))
+    const marked = new Set<string>()
+    try {
+      // Bound each argument list on Windows.
+      for (let offset = 0; offset < folders.length; offset += 100) {
+        const answers = (await this.git(path, ['check-attr', '-z', BUILD_OUTPUT_ATTRIBUTE, '--', ...folders.slice(offset, offset + 100)])).split('\0')
+        for (let i = 0; i + 2 < answers.length; i += 3) if (answers[i + 2] === 'set') marked.add(answers[i]!)
+      }
+    } catch { return [...ignored] }
+    const kept: string[] = []
+    for (const entry of ignored) if (!marked.has(entry) && !(entry.endsWith('/') && await cacheTagged(join(path, entry)))) kept.push(entry)
+    return kept
+  }
+
+  /** Whether a local branch or remote-tracking ref has `commit`; tags do not count. */
+  private async onABranch(cwd: string, commit: string): Promise<boolean> {
+    return !(await this.git(cwd, ['rev-list', '--max-count=1', commit, '--not', '--branches', '--remotes'])).trim()
+  }
+
+  /**
    * Removes this thread's own worktree folder and nothing else (ADR-0041). The branch keeps its
    * commits, the thread keeps its record, and `restore` puts the folder back on the next send. It
-   * refuses a folder that is not the registered checkout, one with no branch to come back on, one
-   * holding a link out of itself, and, for a rule acting alone, one with anything but dependencies
-   * among its ignored files. Uncommitted work goes only after the user's answer.
+   * refuses a folder that is not the registered checkout, one on a detached HEAD unless a rule or a
+   * clear asks and a branch or remote branch has its commit, one holding a link out of itself, and,
+   * for a rule acting alone, one with anything but dependencies and marked or cache-tagged build
+   * output among its ignored files. Uncommitted work goes only after the user's answer. A detached
+   * folder is put back on its commit.
    */
   async reclaim(metadata: AgentWorktree, options: WorktreeReclaimOptions = {}): Promise<AgentWorktree> {
     if (metadata.mode !== 'independent' || metadata.reused) throw new Error('Only a worktree Sotto made for this thread can be removed. A shared or reused folder stays.')
@@ -1259,12 +1526,20 @@ export class ThreadWorktrees {
     const resumed = await this.resumeRemoval(metadata)
     if (resumed.reclaimedAt) return resumed
     const { facts, identity } = await this.reclaimFactsWithin(metadata)
-    if (!facts.branch) throw new Error('This folder has no branch checked out, so Sotto could not put it back. Switch it to a branch first. Nothing was changed.')
+    // A detached HEAD whose commit a branch or remote branch has loses nothing with its folder, and comes back on that
+    // commit; only a rule or a clear takes one, since the user's own removal asks for a branch.
+    if (!facts.branch && !options.automatic) throw new Error(DETACHED_NEEDS_BRANCH)
+    const detachedCommit = facts.branch ? undefined : await this.keptDetachedCommit(facts.path)
+    if (!facts.branch && !detachedCommit) throw new Error(DETACHED_COMMIT_ON_NO_BRANCH)
     if (facts.outsideLink) throw new Error(`This folder contains a link to another folder (${facts.outsideLink}). Remove the link first so nothing outside the folder is touched. Nothing was changed.`)
-    if (options.automatic && facts.ignored.length) throw new Error('This folder holds ignored files besides installed dependencies, so a rule leaves it alone.')
+    if (options.automatic && (await this.ruleKeptIgnored(facts.path, facts.ignored)).length) throw new Error(RULE_KEEPS_IGNORED)
     if (!options.automatic && facts.ignored.length && !options.confirmedIgnored) throw new Error('This folder holds ignored files. Nothing was removed. Choose Remove worktree to review them.')
     if (!options.automatic && ((facts.ignored.length && !options.confirmedIgnored) || (options.confirmedIgnored && JSON.stringify([...options.confirmedIgnored].sort()) !== JSON.stringify(facts.ignored)))) throw new Error('The ignored items changed. Nothing was removed. Close this question and choose Remove worktree again to review them.')
-    if (facts.repositories.length && JSON.stringify(options.confirmedRepositories) !== JSON.stringify(facts.repositories)) throw new Error('The nested work changed. Nothing was removed. Choose Remove worktree again to review it.')
+    // A row confirmed without the note on commits fetched from a remote read "not on any remote" for them, as a client
+    // from before the note shows it, so the note is not held against it. A row confirmed with the note must still have it.
+    const confirmable = facts.repositories.map((row, index) => row.fetchedByHash && !options.confirmedRepositories?.[index]?.fetchedByHash
+      ? { path: row.path, changeCount: row.changeCount, unpushedCommitCount: row.unpushedCommitCount, kind: row.kind } : row)
+    if (facts.repositories.length && JSON.stringify(options.confirmedRepositories) !== JSON.stringify(confirmable)) throw new Error('The nested work changed. Nothing was removed. Choose Remove worktree again to review it.')
     // A rule never answers the confirmation on the user's behalf.
     if (facts.dirty && (options.automatic || !options.withUncommittedChanges)) throw new Error(RECLAIM_WORKTREE_NEEDS_CONFIRMATION)
     // A linked worktree's .git is a file; a directory there is a repository of its own and is never removed.
@@ -1288,18 +1563,24 @@ export class ThreadWorktrees {
         if (JSON.stringify(ignoredRows) !== JSON.stringify(facts.ignored) ||
           JSON.stringify(untrackedNow.split('\0').filter(Boolean).sort()) !== JSON.stringify(facts.untracked) ||
           Boolean(statusNow.length) !== facts.dirty) throw new Error('The files changed. Nothing was removed. Choose Remove worktree again to review them.')
+        const registration = (await gitDirectories(facts.path))?.gitDir
+        // Asked last, just before the lock: a build folder may have lost its mark or its cache tag, the folder may have moved
+        // to another commit, or the last branch with its commit been deleted.
+        if (options.automatic && (await this.ruleKeptIgnored(facts.path, facts.ignored)).length) throw new Error(RULE_KEEPS_IGNORED)
+        if (detachedCommit && await this.keptDetachedCommit(facts.path) !== detachedCommit) throw new Error(DETACHED_COMMIT_ON_NO_BRANCH)
         // Nothing is deleted until Git holds the folder locked for Sotto's removal: from here on, a removal cut off by a
         // crash, a quit or a file kept in use is one Sotto recognises and finishes (#1297). The checks above covered
         // submodules, nested work and uncommitted changes, which is what Git's own clean check would have asked about.
-        const registration = (await gitDirectories(facts.path))?.gitDir
+        if (options.canRemove && !options.canRemove()) return undefined
         if (registration) await writeFile(join(registration, REMOVAL_RECORD), JSON.stringify({ nestedWorktrees }))
         await this.git(metadata.repositoryRoot!, ['worktree', 'lock', '--reason', REMOVING_LOCK_REASON, '--', facts.path])
         return nestedWorktrees
       })
+      if (!nestedWorktrees) return metadata
       // Outside the registry lane, so other threads' Git work in the repository does not wait for a large folder.
       try { await this.removeLocked(metadata.repositoryRoot!, facts.path, identity!, nestedWorktrees) }
       catch (error) { throw unfinishedRemoval(error) }
-      return this.withoutIncomingRef(reclaimedRecord(metadata, facts.path, facts.branch))
+      return this.withoutIncomingRef(reclaimedRecord(metadata, facts.path, facts.branch, detachedCommit))
     })
   }
 
@@ -1322,7 +1603,8 @@ export class ThreadWorktrees {
    * for Sotto's removal or reports prunable because its `.git` file is gone from a folder that is still there.
    *
    * Sotto's lock is the record that the removal was decided, by the user or by a rule under every check, so that removal
-   * is finished: the answer is reclaimed, on the branch Git has for the folder, and the next send puts it back. A folder
+   * is finished: the answer is reclaimed, on the branch or detached commit Git has for the folder, and the next send puts
+   * it back. A detached folder whose commit no branch has any more is left locked, with its commit, until one does. A folder
    * Git reports prunable without that lock, as a `git worktree remove` cut off before #1297 left it, carries no such
    * record, so nothing more of it is deleted: its `.git` file is written back and the tracked files missing from it are
    * put back from Git's index, the repair that was made by hand. A folder that cannot be settled is reported in plain words.
@@ -1338,7 +1620,7 @@ export class ThreadWorktrees {
       const afterRemoval = async (): Promise<AgentWorktree> => {
         const finished = finishedRemovals.get(pathKey(path))
         if (!finished || metadata.reclaimedAt || await reservedFolder(path).catch(() => 'occupied' as const) === 'occupied') return metadata
-        return { ...withCheckedOutBranch(metadata, finished.branch), status: 'ready', error: undefined, dirty: undefined, reclaimedAt: finished.at }
+        return { ...withCheckedOutBranch(metadata, finished.branch), status: 'ready', error: undefined, dirty: undefined, reclaimedAt: finished.at, detachedCommit: finished.detachedCommit }
       }
       // Read from disk first, so an ordinary folder starts no Git process here.
       const folder = await lstat(path).catch((error: NodeJS.ErrnoException) => { if (missing(error)) return undefined; throw error })
@@ -1361,7 +1643,7 @@ export class ThreadWorktrees {
       }
       let identity: RegistryIdentity
       try { identity = await this.registryIdentity(repositoryRoot) } catch { return metadata }
-      type Settle = { kind: 'finish'; branch: string | undefined; nested: NestedWorktree[] } | { kind: 'repair' }
+      type Settle = { kind: 'finish'; branch: string | undefined; detachedHead: string | undefined; nested: NestedWorktree[] } | { kind: 'repair' }
       const settle = await coordinateRegistry(identity, async (): Promise<Settle | undefined> => {
         const entry = registeredWorktrees(await this.git(repositoryRoot, ['worktree', 'list', '--porcelain', '-z'])).find(item => pathKey(item.path) === pathKey(path))
         if (!entry) return undefined
@@ -1401,6 +1683,10 @@ export class ThreadWorktrees {
           } catch (error) { throw new Error(REPAIR_FAILED, { cause: error }) }
           return { kind: 'repair' }
         }
+        // A detached folder is finished only while a branch or remote branch has its commit. Until then Git's registration,
+        // which Sotto's lock keeps, holds the commit, and nothing more is removed.
+        const detachedHead = entry.detached ? entry.head : undefined
+        if (detachedHead && !await this.onABranch(repositoryRoot, detachedHead)) throw new Error(`Sotto started removing this worktree’s folder, which has no branch checked out, and no branch or remote branch has its commit ${detachedHead.slice(0, 7)} any more. Nothing more was removed. Create a branch at that commit, then choose Refresh to finish removing the folder.`)
         if (folder) {
           try { await writePointer() }
           catch (error) { throw unfinishedRemoval(error) }
@@ -1408,7 +1694,7 @@ export class ThreadWorktrees {
         const record = registration ? await readFile(join(registration, REMOVAL_RECORD), 'utf8').then(text => JSON.parse(text) as unknown, () => undefined) : undefined
         const listed = record && typeof record === 'object' && Array.isArray((record as { nestedWorktrees?: unknown }).nestedWorktrees) ? (record as { nestedWorktrees: unknown[] }).nestedWorktrees : []
         const nested = listed.filter((item): item is NestedWorktree => Boolean(item) && typeof (item as NestedWorktree).path === 'string' && typeof (item as NestedWorktree).commonDirectory === 'string')
-        return { kind: 'finish', branch: entry.branch?.startsWith('refs/heads/') ? entry.branch.slice('refs/heads/'.length) : undefined, nested }
+        return { kind: 'finish', branch: entry.branch?.startsWith('refs/heads/') ? entry.branch.slice('refs/heads/'.length) : undefined, detachedHead, nested }
       })
       if (!settle) return afterRemoval()
       if (settle.kind === 'repair') {
@@ -1420,7 +1706,8 @@ export class ThreadWorktrees {
       }
       try { await this.removeLocked(repositoryRoot, path, identity, settle.nested) }
       catch (error) { throw unfinishedRemoval(error) }
-      return this.withoutIncomingRef(reclaimedRecord(metadata, path, settle.branch ?? metadata.branch))
+      // A detached folder is reclaimed on the commit Git still records for it, whatever branch an older record names.
+      return this.withoutIncomingRef(reclaimedRecord(metadata, path, settle.detachedHead ? undefined : settle.branch ?? metadata.branch, settle.detachedHead))
     })
   }
 
@@ -1639,6 +1926,6 @@ export class ThreadWorktrees {
     if (pathKey(root.trim()) !== pathKey(path) || pathKey(common.trim()) !== pathKey(identity.common)) throw new Error('The working folder no longer belongs to the original repository.')
     await this.workingDirectory(metadata)
     // A folder that is there was not reclaimed, whatever the record last said.
-    return { identity, worktree: { ...withCheckedOutBranch(metadata, branch), status: 'ready', error: undefined, reclaimedAt: undefined, dirty: (await this.git(path, ['status', '--porcelain', '--untracked-files=normal', ...(reclaiming ? ['--ignore-submodules=none'] : [])])).length > 0 } }
+    return { identity, worktree: { ...withCheckedOutBranch(metadata, branch), status: 'ready', error: undefined, reclaimedAt: undefined, detachedCommit: undefined, dirty: (await this.git(path, ['status', '--porcelain', '--untracked-files=normal', ...(reclaiming ? ['--ignore-submodules=none'] : [])])).length > 0 } }
   }
 }

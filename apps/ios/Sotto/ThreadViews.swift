@@ -7,10 +7,13 @@ import SottoCore
 /// title once the big one has scrolled off). The big title, where the thread runs and its branch chips scroll away with
 /// the conversation, and the agent's steps sit between the messages in time order, each run folded into one line that
 /// opens in place. A waiting question or permission opens as a sheet; dismissed, the reply box offers it again.
-/// Everything here goes to the thread's own computer.
+/// Everything here goes to the thread's own computer. The iPhone Duo has neither the bar nor the big title: the thread's
+/// controls stand on its rail, and its name and chips behind ••• (Zach's picks, November 3, 2026).
 struct ThreadView: View {
     @EnvironmentObject var model: AppModel
     let ref: ThreadRef
+    /// A delegated thread opened from Agents, on the page of the thread that delegated it: Back goes to that thread.
+    var nested = false
     @State private var open: AgentRequest?
     @State private var setAside: Set<String> = []
     /// The request the sheet was opened for, set aside when the sheet closes without an answer.
@@ -23,15 +26,25 @@ struct ThreadView: View {
     @State private var agentsOpen = false
     @State private var agentsCovered = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.duoLayout) private var duo
+    @Environment(\.dismiss) private var dismiss
     private var thread: ThreadSummary? { model.thread(ref) }
+    /// The folded Duo's cover screen, where the rail's thread controls take the tabs' place (`FoldedThreadRail`).
+    private var folded: Bool { if case .folded = duo { return true } else { return false } }
+    /// The iPhone Duo, folded or unfolded, where a thread has no bar (ADR-0151, November 3 amendment): its controls stand
+    /// on the rail. Every other iPhone keeps its bar.
+    private var barless: Bool { duo != .none }
 
     var body: some View {
+        let _ = BenchProbe.body("ThreadView")
         Conversation(ref: ref, stuck: $stuck, titled: $titled) { request in
             shown = request.id
             open = request
         }
-        .background(Palette.canvas)
-        .navigationTitle(thread?.title ?? String(localized: "Thread", comment: "Title for a thread that has no title yet"))
+        .pageGround()
+        // With no bar over it, the page's own ground keeps its words from the clock and battery.
+        .overlay(alignment: .top) { if barless { StatusBarFade() } }
+        .navigationTitle(thread?.shownTitle ?? String(localized: "Thread", comment: "Title for a thread that has no title yet"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) { barTitle }
@@ -39,28 +52,50 @@ struct ThreadView: View {
                 HStack(spacing: Space.s1) {
                     if let agents = model.agentsCount(ref) { AgentsButton(count: agents) { agentsOpen = true } }
                     barPill
-                    if model.watchHost(for: ref) != nil { WatchToggle(ref: ref, title: thread?.title) }
-                    if model.compactionOffered(ref) { ThreadMenu(ref: ref) }
+                    if model.watchHost(for: ref) != nil, thread.map(ThreadGroups.offersWatch) ?? true { WatchToggle(ref: ref, title: thread?.title) }
+                    // An owlet's ••• always has Edit owlet (Zach's pick A, November 21, 2026).
+                    if model.compactionOffered(ref) || model.shelfAction(ref) != nil || thread?.owlet != nil { ThreadMenu(ref: ref) }
                 }
+                // Where the bar is short, iOS gives the group its smallest size, which squeezed Agents' and Watch's words
+                // to nothing; held at its own size, the title gives way instead.
+                .fixedSize()
             }
+            .horizontalOnly()
         }
         .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
         .toolbarBackground(stuck ? .visible : .hidden, for: .navigationBar)
+        .toolbar(barless ? .hidden : .automatic, for: .navigationBar)
+        // With no bar, iOS's own swipe back is kept where nothing else takes the drag: on the cover screen, and for a
+        // delegated thread, which goes back to its thread. Unfolded, a drag on any other thread moves the sidebar.
+        .background { InteractivePop(enabled: folded || (barless && nested)).frame(width: 0, height: 0).accessibilityHidden(true) }
         .toolbar(.hidden, for: .tabBar)
+        .coversTabs()
+        .onChange(of: model.railAsked) { _, asked in
+            guard let asked, asked.ref == ref else { return }
+            model.railAsked = nil
+            switch asked.action {
+            case .back: dismiss()
+            case .agents: agentsOpen = true
+            }
+        }
         // While a request sheet is up its keyboard never squeezes the page behind it, so the conversation keeps its
         // size and its place.
         .ignoresSafeArea(open != nil ? SafeAreaRegions.keyboard : [], edges: .bottom)
         .task(id: ref) { await model.select(ref); offer() }
-        .onDisappear { Task { if model.selected == ref { await model.select(nil) } } }
+        .onAppear { if nested { model.railNested = ref } }
+        .onDisappear {
+            if nested, model.railNested == ref { model.railNested = nil }
+            Task { if model.selected == ref { await model.select(nil) } }
+        }
         .onChange(of: thread?.requests.map(\.id)) { _, _ in offer() }
-        .sheet(item: $open, onDismiss: { if let shown { setAside.insert(shown) }; shown = nil; offer() }) { request in
-            RequestSheet(ref: ref, request: request).presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
+        .duoSheet(item: $open, wash: true, onDismiss: { if let shown { setAside.insert(shown) }; shown = nil; offer() }) { request in
+            RequestSheet(ref: ref, request: request).requestSheetDetents().overThread()
         }
         .agentsSheet(ref: ref, open: $agentsOpen, covered: $agentsCovered) { offer() }
     }
 
     private var barTitle: some View {
-        Text(thread?.title ?? String(localized: "Thread", comment: "Title for a thread that has no title yet"))
+        Text(thread?.shownTitle ?? String(localized: "Thread", comment: "Title for a thread that has no title yet"))
             .font(.sotto(.body, .semibold))
             .foregroundStyle(Palette.ink)
             .lineLimit(1)
@@ -85,27 +120,218 @@ struct ThreadView: View {
     }
 }
 
-/// The thread's state in the bar, in a word: a light, the word and, while it works, how long it has been at it.
-private struct ThreadStatePill: View, Equatable {
+/// A thread's controls in the folded Duo's strip, in place of the tabs (ADR-0151, amended): Back where New thread stands
+/// on the other pages, under the clock and battery, and low down the thread's pill where the tabs' pill stands. The tabs
+/// come back with the list, and a swipe in from the left edge goes back too.
+struct FoldedThreadRail: View, Equatable {
+    /// The thread showing, once its page has read it.
+    let ref: ThreadRef?
+    let clear: CGFloat
+    let back: () -> Void
+    var body: some View {
+        VStack(spacing: 0) {
+            RailBackButton(back: back)
+            Spacer(minLength: Space.s3)
+            if let ref { ThreadRailPill(ref: ref) }
+        }
+        .padding(.top, clear)
+        .padding(.bottom, Space.s5)
+        // No lower limit on the height: with the keyboard up, a rail taller than the page would rise past the clock.
+        .frame(maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+        .ignoresSafeArea(.keyboard)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("duo-thread-rail")
+    }
+    /// It draws the thread and its place under the clock; Back never changes what it draws.
+    static func == (lhs: FoldedThreadRail, rhs: FoldedThreadRail) -> Bool { lhs.ref == rhs.ref && lhs.clear == rhs.clear }
+}
+
+/// Back on the Duo's rail, the same round button as New thread. The thread showing goes back itself (`popThread`).
+struct RailBackButton: View {
+    let back: () -> Void
+    var body: some View {
+        Button(action: back) { Image(systemName: "chevron.backward") }
+            .buttonStyle(GlassCircleStyle(flatOnDuo: true))
+            .accessibilityLabel(String(localized: "Back"))
+            .accessibilityIdentifier("duo-rail-back")
+    }
+}
+
+/// A thread's state, Agents, Watch and ••• in one pill on the Duo's rail, the same pill and tiles as the tabs (Zach's pick
+/// A, November 3, 2026). Folded it stands in the tabs' place; unfolded it stands over them, and its state says how long
+/// the thread has been at it.
+struct ThreadRailPill: View {
+    @EnvironmentObject var model: AppModel
+    let ref: ThreadRef
+    var body: some View {
+        let thread = model.thread(ref)
+        VStack(spacing: DuoRailMetrics.tileGap) {
+            Group {
+                ThreadStatePill(state: thread.map { ThreadState($0) } ?? .done, since: Words.date(thread?.summary?.runningTurnStartedAt),
+                                reachable: model.status(ref.hostID) != .unreachable, vertical: true)
+                    .equatable()
+                if let agents = model.agentsCount(ref) {
+                    AgentsButton(count: agents, tile: true) { model.railAsked = RailAsk(ref: ref, action: .agents) }.equatable()
+                }
+                if model.watchHost(for: ref) != nil, thread.map(ThreadGroups.offersWatch) ?? true { WatchToggle(ref: ref, title: thread?.title, tile: true) }
+            }
+            // As the tabs' names do, they stay at this size; a tile has no room to grow. ••• is left out, since its icon
+            // doesn't grow and the pull request's sheet it opens takes the user's own text size.
+            .dynamicTypeSize(...DynamicTypeSize.large)
+            ThreadMenu(ref: ref, onRail: true)
+        }
+        .padding(DuoRailMetrics.pillInset)
+        .background { DuoRailPillGround().accessibilityHidden(true) }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("duo-thread-pill")
+    }
+}
+
+/// Keeps iOS's swipe back on a page whose navigation bar is hidden, which otherwise loses it, while `enabled`. It answers
+/// the stack's swipe only while there is a page to go back to, and gives the swipe back to iOS when the page goes.
+struct InteractivePop: UIViewControllerRepresentable {
+    let enabled: Bool
+    func makeUIViewController(context: Context) -> Controller { Controller() }
+    func updateUIViewController(_ controller: Controller, context: Context) { controller.enabled = enabled; controller.apply() }
+    final class Controller: UIViewController, UIGestureRecognizerDelegate {
+        var enabled = false
+        private weak var kept: UIGestureRecognizerDelegate?
+        private var holding = false
+        override func viewDidAppear(_ animated: Bool) { super.viewDidAppear(animated); apply() }
+        override func viewWillDisappear(_ animated: Bool) { super.viewWillDisappear(animated); release() }
+        func apply() {
+            guard let pop = navigationController?.interactivePopGestureRecognizer else { return }
+            guard enabled else { release(); return }
+            if !holding { kept = pop.delegate; pop.delegate = self; holding = true }
+            pop.isEnabled = true
+        }
+        private func release() {
+            guard holding, let pop = navigationController?.interactivePopGestureRecognizer else { return }
+            pop.delegate = kept
+            holding = false
+        }
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            (navigationController?.viewControllers.count ?? 0) > 1
+        }
+    }
+}
+
+extension View {
+    /// Counts this sheet as standing over a thread while it shows (`AppModel.sheetsOverThread`).
+    func overThread() -> some View { modifier(OverThread()) }
+}
+private struct OverThread: ViewModifier {
+    @EnvironmentObject var model: AppModel
+    func body(content: Content) -> some View {
+        content
+            .onAppear { model.sheetsOverThread += 1 }
+            .onDisappear { model.sheetsOverThread = max(0, model.sheetsOverThread - 1) }
+    }
+}
+
+extension ToolbarContent {
+    /// Keeps an item in the bar over the page. Where iOS 27.1 stands a vertical bar beside the page, as in the iPhone
+    /// Duo cover screen's strip, it would otherwise move the item there, where only an icon fits (ADR-0151, amended).
+    /// CI's Xcode 26.6 has no iOS 27.1 SDK, hence the compiler check (Swift 6.4 came with Xcode 27).
+    @ToolbarContentBuilder func horizontalOnly() -> some ToolbarContent {
+        #if compiler(>=6.4)
+        if #available(iOS 27.1, *) { axisBehavior(.horizontalOnly) } else { self }
+        #else
+        self
+        #endif
+    }
+}
+
+/// The thread's state in the bar, in a word: a light, the word and, while it works, how long it has been at it, except at
+/// compact width, where the bar's room goes to the thread's title.
+struct ThreadStatePill: View, Equatable {
     let state: ThreadState
     let since: Date?
     let reachable: Bool
+    /// Stacked in one tile of the Duo's rail: the light and the word.
+    var vertical = false
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.duoLayout) private var duo
+    static func == (a: Self, b: Self) -> Bool {
+        a.state == b.state && a.since == b.since && a.reachable == b.reachable && a.vertical == b.vertical
+    }
     var body: some View {
-        HStack(spacing: 6) {
-            if reachable { StatusDot(state: state, size: 7) } else { Light(tone: .off, size: 7) }
-            Text(word)
-            if reachable, state.workInProgress, let since { ElapsedText(since: since) }
+        if vertical, duo != .upright {
+            // Folded and sideways, the light and the word alone, the word at the sidebar row's second-line size where it
+            // had been the smallest words on the page. The tile keeps its width, so Needs you takes two lines, centred,
+            // and a single word shrinks rather than breaking. How long it has been at it goes to VoiceOver only (Zach's
+            // round 7 pick B, November 10, 2026). A point under that size and tracked a little tighter, Working keeps
+            // about 7 points each side of it in the tile, where it had nearly touched both (his round 8 pick A, November
+            // 10, 2026).
+            TimelineView(.periodic(from: Date(), by: 15)) { context in
+                VStack(spacing: 2) {
+                    light
+                    Text(railWord).font(.sotto(.small, .semibold, times: 12.5 / TextScale.small.size)).tracking(-0.3)
+                        .lineLimit(railWord.contains(" ") ? 2 : 1).multilineTextAlignment(.center).minimumScaleFactor(0.6)
+                }
+                .frame(width: DuoRailMetrics.tile, height: DuoRailMetrics.tile)
+                .foregroundStyle(foreground)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(railLabel(at: context.date))
+                .accessibilityIdentifier("thread-state")
+            }
+        } else {
+            pill
+        }
+    }
+    private var pill: some View {
+        Group {
+            if vertical {
+                VStack(spacing: 2) {
+                    light
+                    // Upright, every state word stays on one line, Needs you too, a little tighter and shrinking rather
+                    // than breaking, with room either side inside the tile (the Duo design climb's round 6). Only Can't
+                    // reach it, a phrase, may take two lines.
+                    Text(railWord).tracking(-0.2).lineLimit(reachable ? 1 : 2).multilineTextAlignment(.center).minimumScaleFactor(0.6)
+                        .padding(.horizontal, Space.s1)
+                    // How long it has been at it, in minutes, "12m", where "12m 14s" filled the tile to its edges (Zach's
+                    // pick B, round 4). VoiceOver reads the state alone, as before.
+                    if reachable, state.workInProgress, let since {
+                        TimelineView(.periodic(from: Date(), by: 15)) { context in
+                            Text(Words.runShort(context.date.timeIntervalSince(since))).lineLimit(1).minimumScaleFactor(0.6)
+                        }
+                    }
+                }
+                .frame(width: DuoRailMetrics.tile, height: DuoRailMetrics.tile)
+                .foregroundStyle(foreground)
+            } else {
+                HStack(spacing: 6) {
+                    light
+                    Text(word)
+                    if reachable, state.workInProgress, sizeClass == .regular, let since { ElapsedText(since: since) }
+                }
+                .lineLimit(1)
+                .padding(.leading, Space.s3)
+                .padding(.trailing, 10)
+                .frame(minHeight: 28)
+                .foregroundStyle(foreground)
+                .background(background, in: Capsule())
+                .fixedSize()
+            }
         }
         .font(.sotto(.caption, .semibold).monospacedDigit())
-        .lineLimit(1)
-        .padding(.leading, Space.s3)
-        .padding(.trailing, 10)
-        .frame(minHeight: 28)
-        .foregroundStyle(foreground)
-        .background(background, in: Capsule())
-        .fixedSize()
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(reachable ? state.words : String(localized: "Can’t reach this computer"))
+        .accessibilityLabel(spokenState)
+        .accessibilityIdentifier("thread-state")
+    }
+    private var spokenState: String { reachable ? state.words : String(localized: "Can’t reach this computer") }
+    /// The rail's tile no longer shows how long the thread has been at it, so VoiceOver says it after the state.
+    private func railLabel(at now: Date) -> String {
+        guard reachable, state.workInProgress, let since else { return spokenState }
+        return "\(spokenState), \(Words.runSpoken(now.timeIntervalSince(since)))"
+    }
+    @ViewBuilder private var light: some View {
+        if reachable { StatusDot(state: state, size: 7) } else { Light(tone: .off, size: 7) }
+    }
+    /// On the rail a finished thread says Finished, the Agents sheet's word, where Done read like the teal Done that
+    /// closes every sheet (Zach's pick A, November 9, 2026).
+    private var railWord: String {
+        reachable && state == .done ? String(localized: "Finished", comment: "The heading over delegated threads and agents that have stopped working.") : word
     }
     private var word: String {
         guard reachable else { return String(localized: "Can’t reach it", comment: "A thread's state in its bar: its computer can't be reached") }
@@ -135,67 +361,361 @@ private struct ThreadStatePill: View, Equatable {
 
 /// Watch beside the thread's state (watch B, Zach's pick on October 13, 2026): pressed while Watcher watches the thread,
 /// which then lasts until the user stops it here or on Watched, with no limit on how many. A press asks nothing first;
-/// what it did is said over the reply box with Undo. Its name stays Watch and its value says whether it is on. Only where
-/// a computer that runs Watcher takes it from this iPhone; at the largest text sizes it is the owl alone.
-private struct WatchToggle: View {
+/// what it did is said over the reply box with Undo. Its name stays Watch and its value says whether it is on; its hint
+/// says what the lit owl can't, where a send here takes the thread over or Watcher only steers. Only where
+/// a computer that runs Watcher takes it from this iPhone; at compact width, where the bar's room goes to the thread's
+/// title, and at the largest text sizes it is the owl alone.
+struct WatchToggle: View {
     @EnvironmentObject var model: AppModel
     let ref: ThreadRef
     let title: String?
+    /// Drawn as a tile of the Duo's rail: the owl alone, on the accent's soft tile while Watcher watches.
+    var tile = false
+    @State private var presses = 0
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.sottoTheme) private var theme
     var body: some View {
         let watched = model.watchedByWatcher(ref)
-        let compact = typeSize.isAccessibilitySize
-        Button { Task { await model.setWatched(ref, !watched, title: title) } } label: {
-            HStack(spacing: 6) {
-                if model.changingWatch(ref) { ProgressView().controlSize(.mini) } else { WatcherOwlMark(size: 17).accessibilityHidden(true) }
-                if !compact { Text("Watch").lineLimit(1) }
+        let compact = typeSize.isAccessibilitySize || sizeClass != .regular
+        Button { presses += 1; Task { await model.setWatched(ref, !watched, title: title) } } label: {
+            if tile {
+                // A smaller owl with a + at its corner, a check once on, so Watch reads as a switch and can't pass for
+                // the Watcher tab's owl a thumb below it (Zach's pick B, November 9, 2026).
+                Group {
+                    if model.changingWatch(ref) { ProgressView().controlSize(.mini) } else {
+                        WatcherOwlMark(size: DuoRailMetrics.owl - 4).accessibilityHidden(true)
+                            .overlay(alignment: .bottomTrailing) {
+                                Image(systemName: watched ? "checkmark" : "plus")
+                                    .font(.system(size: 7, weight: .heavy))
+                                    .foregroundStyle(watched ? theme.color(.onAccent) : theme.color(.ink))
+                                    .frame(width: 14, height: 14)
+                                    .background(Circle().fill(watched ? theme.color(.accent) : theme.color(.fillSoft)))
+                                    .overlay(Circle().strokeBorder(watched ? theme.color(.accentSurface) : theme.color(.canvas), lineWidth: 1.5))
+                                    .offset(x: 6, y: 5)
+                                    .accessibilityHidden(true)
+                            }
+                    }
+                }
+                .foregroundStyle(watched ? Palette.accentText : Palette.muted)
+                .frame(width: DuoRailMetrics.tile, height: DuoRailMetrics.tile)
+                .background { if watched { Circle().fill(Palette.accent.opacity(Tint.accentPill)) } }
+                .contentShape(Circle())
+            } else {
+                HStack(spacing: 6) {
+                    if model.changingWatch(ref) { ProgressView().controlSize(.mini) } else { WatcherOwlMark(size: 17).accessibilityHidden(true) }
+                    if !compact { Text("Watch").lineLimit(1) }
+                }
+                .font(.sotto(.small, .semibold))
+                .foregroundStyle(watched ? Palette.accentText : Palette.ink)
+                .padding(.horizontal, compact ? 0 : Space.s3)
+                .frame(minWidth: 32, minHeight: 32)
+                .background(watched ? Palette.accent.opacity(Tint.accentPill) : Palette.fillSoft, in: Capsule())
+                .overlay(Capsule().strokeBorder(watched ? Palette.accent.opacity(0.6) : Palette.hairline, lineWidth: 1))
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
             }
-            .font(.sotto(.small, .semibold))
-            .foregroundStyle(watched ? Palette.accentText : Palette.ink)
-            .padding(.horizontal, compact ? 0 : Space.s3)
-            .frame(minWidth: 32, minHeight: 32)
-            .background(watched ? Palette.accent.opacity(Tint.accentPill) : Palette.fillSoft, in: Capsule())
-            .overlay(Capsule().strokeBorder(watched ? Palette.accent.opacity(0.6) : Palette.hairline, lineWidth: 1))
-            .frame(minWidth: 44, minHeight: 44)
-            .contentShape(Rectangle())
         }
         .buttonStyle(PressStyle())
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: watched)
+        .sensoryFeedback(.selection, trigger: presses)
         .disabled(!model.canChangeWatch(ref))
         .accessibilityLabel("Watch")
         .accessibilityValue(watched ? String(localized: "On", comment: "Whether Watcher watches this thread") : String(localized: "Off", comment: "Whether Watcher watches this thread"))
-        .accessibilityHint(watched ? String(localized: "Stops Watcher watching this thread") : String(localized: "Watcher keeps this thread going until you stop it"))
+        // What the line over the reply box said goes here, ahead of what a press does (ADR-0073, October 31 amendment).
+        .accessibilityHint(watched ? [model.watchFact(ref), String(localized: "Stops Watcher watching this thread")].compactMap { $0 }.joined(separator: " ")
+                           : String(localized: "Watcher keeps this thread going until you stop it"))
         .accessibilityIdentifier("thread-watch")
     }
 }
 
-/// The thread's actions behind ••• beside its state: Compact context, while the thread's provider offers it. A press asks
-/// the provider to compact; one that can't go now says why under its name. Its progress shows as Compacting in the bar.
-private struct ThreadMenu: View {
+/// The thread's actions behind ••• beside its state: Compact context, while the thread's provider offers it, and Settle
+/// or Restore, as on the desktop. A press asks the thread's computer; one that can't go now says why under its name.
+/// Compacting shows its progress in the bar, and a confirmed Settle or Restore says so in the banner. On the Duo's rail,
+/// where a thread has no bar or big title, it also holds what they said: the thread's name, where it runs, its branch and
+/// changes, and its pull request, which opens as the chip does elsewhere (Zach's pick, November 3, 2026).
+struct ThreadMenu: View {
     @EnvironmentObject var model: AppModel
     /// Watched so whether there is history to compact follows the thread as it is read, without redrawing on every streaming chunk.
     @EnvironmentObject var detailMetaStore: DetailMetaStore
     let ref: ThreadRef
+    /// On the Duo's rail: a tile, with the thread's name and chips at the top of the menu.
+    var onRail = false
+    @State private var acted = 0
+    @State private var showingPullRequest = false
+    @State private var showingCard = false
+    /// Edit owlet, from an owlet's ••• (ADR-0213).
+    @State private var editingOwlet = false
+    /// Whether the rail stands on the left, as Settings can put it sideways, so the card opens toward the page.
+    @State private var railOnLeft = false
+    @Environment(\.sottoTheme) private var theme
+    @Environment(\.colorScheme) private var scheme
     var body: some View {
         let _ = detailMetaStore.hasCompactionHistory
-        let held = model.compactionHeld(ref)
-        Menu {
-            Button { Task { await model.compact(ref) } } label: {
+        let chips = GitChips(model.thread(ref)?.worktree)
+        Group {
+            if onRail {
+                Button { showingCard = true } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: DuoRailMetrics.symbol, weight: .medium))
+                        .foregroundStyle(Palette.muted)
+                        .frame(width: DuoRailMetrics.tile, height: DuoRailMetrics.tile)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(PressStyle())
+                .onGeometryChange(for: Bool.self, of: { $0.frame(in: .global).midX < 240 }) { railOnLeft = $0 }
+                .popover(isPresented: $showingCard, attachmentAnchor: .rect(.bounds), arrowEdge: railOnLeft ? .leading : .trailing) {
+                    // A solid card a step off the sheets, like Sotto's cards, where iOS's glass showed a moving light that
+                    // read as a smudge, and the thread's reply box steps away while it is open, as it does beside a sheet
+                    // (Zach's pick A, November 9, 2026, round 4). Its fill is the overlay surface, a step past a card's,
+                    // so its edge reads against the words it covers rather than the page running into it (his round 6
+                    // pick A, November 10, 2026). A 1-point hairline and a soft shadow give it an edge against the
+                    // running text it cuts, with the page under it still undimmed (his round 8 pick A, November 10, 2026).
+                    railCard(chips).presentationCompactAdaptation(.popover)
+                        .background { PopoverEdge(ink: theme.rgb(.ink), dark: scheme == .dark).accessibilityHidden(true) }
+                        .presentationBackground(Palette.overlay)
+                        .overThread()
+                }
+            } else {
+                Menu { actions } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(Palette.ink)
+                        .frame(width: 32, height: 32)
+                        .background(Palette.fillSoft, in: Circle())
+                        .overlay(Circle().strokeBorder(Palette.hairline, lineWidth: 1))
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+            }
+        }
+        .accessibilityLabel("Show thread actions")
+        .accessibilityIdentifier("thread-actions")
+        .sensoryFeedback(.impact(weight: .medium), trigger: acted)
+        .duoSheet(isPresented: $showingPullRequest, toFoot: true) {
+            if let url = chips.pullRequestURL, let number = chips.pullRequest?.number {
+                PullRequestSheet(ref: ref, url: url, number: number).overThread()
+            }
+        }
+        .duoSheet(isPresented: $editingOwlet, onDismiss: { model.creationFeedback = nil }) {
+            OwletSetupSheet(editing: ref, opened: { _ in }).overThread()
+        }
+    }
+
+    /// What the thread can do: change the owlet it is, compact its context, and settle or restore it.
+    @ViewBuilder private var actions: some View {
+        if model.thread(ref)?.owlet != nil {
+            Button { editingOwlet = true } label: { Label("Edit owlet", systemImage: "pencil") }
+                .accessibilityIdentifier("thread-edit-owlet")
+        }
+        if model.compactionOffered(ref) {
+            let held = model.compactionHeld(ref)
+            Button { acted += 1; Task { await model.compact(ref) } } label: {
                 Text("Compact context")
                 Text(held ?? String(localized: "Summarize earlier messages to free room"))
             }
             .disabled(held != nil)
-        } label: {
-            Image(systemName: "ellipsis")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(Palette.ink)
-                .frame(width: 32, height: 32)
-                .background(Palette.fillSoft, in: Circle())
-                .overlay(Circle().strokeBorder(Palette.hairline, lineWidth: 1))
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
         }
-        .accessibilityLabel("Show thread actions")
-        .accessibilityIdentifier("thread-actions")
+        if let action = model.shelfAction(ref) {
+            let held = model.actionHeld(ref)
+            Button { acted += 1; Task { await model.shelve(ref, action) } } label: {
+                Text(action == .settle ? String(localized: "Settle", comment: "Settle the thread: put it away on the Settled shelf.")
+                     : String(localized: "Restore", comment: "Restore a settled thread to open work."))
+                if let held { Text(held) }
+            }
+            .disabled(held != nil)
+            .accessibilityIdentifier(action == .settle ? "thread-settle" : "thread-restore")
+        }
+    }
+
+    /// On the rail: Sotto's own card, because iOS dims a menu's heading too far to read and this is the only place these
+    /// show (Zach's pick B, November 8, 2026). The name at full strength, each fact on its own line with its mark, the pull
+    /// request as a row where this computer offers its sheet (where it doesn't, it reads with the facts, as its chip does),
+    /// and the actions.
+    private func railCard(_ chips: GitChips) -> some View {
+        let thread = model.thread(ref)
+        let opens = model.offersPullRequestSheet(ref.hostID) && chips.pullRequestURL != nil
+        let place = model.placeLine(ref, provider: Words.provider(thread?.providerId), computer: model.name(ref.hostID))
+        let card = VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: Space.s1) {
+                Text(verbatim: thread?.shownTitle ?? String(localized: "Thread", comment: "Title for a thread that has no title yet"))
+                    .font(.sotto(.body, .semibold)).foregroundStyle(Palette.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.bottom, Space.s1)
+                    .accessibilityAddTraits(.isHeader)
+                fact("laptopcomputer") { Text(verbatim: place) }
+                if let branch = chips.branch { fact("arrow.triangle.branch") { Text(verbatim: Self.breaksAtSlashes(branch)) } }
+                if let changes = chips.changes {
+                    // Its plus and minus are small and thin beside the other marks, so it is drawn a step larger and
+                    // heavier to read as strongly as they do (the Duo design climb's round 6).
+                    fact("plus.forwardslash.minus", size: 14, weight: .bold) {
+                        HStack(spacing: Space.s1) {
+                            Text(verbatim: "+\(changes.insertions)").foregroundStyle(Palette.accentText)
+                            Text(verbatim: "−\(changes.deletions)").foregroundStyle(Palette.dangerText)
+                        }
+                    }
+                }
+                if !opens, let pullRequest = chips.pullRequest { fact("arrow.triangle.pull") { Text(verbatim: caption(pullRequest)) } }
+            }
+            .padding(.horizontal, Space.s4)
+            .padding(.vertical, Space.s3)
+            if opens, let pullRequest = chips.pullRequest, let url = chips.pullRequestURL {
+                let checks = model.lastPullRequest(ref, url: url).map { PullRequests.rollup($0.checks) }
+                Rectangle().fill(Palette.hairline).frame(height: 1)
+                cardRow(caption(pullRequest), detail: checks, icon: "arrow.triangle.pull", chevron: true, identifier: "thread-menu-pull-request") {
+                    // The sheet can't rise while the card is still going.
+                    Task { try? await Task.sleep(nanoseconds: 350_000_000); showingPullRequest = true }
+                }
+                .accessibilityLabel(GitChipRow.spokenPullRequest(pullRequest, rollup: checks))
+            }
+            if model.compactionOffered(ref) || model.shelfAction(ref) != nil || thread?.owlet != nil { Rectangle().fill(Palette.hairline).frame(height: 1) }
+            cardActions
+        }
+        .frame(width: 292, alignment: .leading)
+        // At the largest text sizes the card can outgrow the screen; then it scrolls.
+        return ViewThatFits(in: .vertical) { card; ScrollView { card } }
+    }
+
+    /// A branch's name for a line that wraps: it may break after a slash, never after a hyphen, so
+    /// "feat/frosted-window-and-pane-terminal" no longer reads as a hyphenated word cut in two. A zero-width space after
+    /// each slash offers the break, and a word joiner after each hyphen holds it (Zach's pick A, round 4).
+    static func breaksAtSlashes(_ branch: String) -> String {
+        branch.replacingOccurrences(of: "/", with: "/\u{200B}").replacingOccurrences(of: "-", with: "-\u{2060}")
+    }
+
+    private func fact<Content: View>(_ icon: String, size: CGFloat = 12, weight: Font.Weight = .medium,
+                                     @ViewBuilder words: () -> Content) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: Space.s2) {
+            Image(systemName: icon).iconFont(size, weight: weight).foregroundStyle(Palette.muted).frame(width: 18).accessibilityHidden(true)
+            words().font(.sotto(.small)).foregroundStyle(Palette.muted).fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    /// The same actions as `actions`, as the card's rows.
+    @ViewBuilder private var cardActions: some View {
+        if model.thread(ref)?.owlet != nil {
+            cardRow(String(localized: "Edit owlet"), detail: nil, icon: "pencil", identifier: "thread-edit-owlet") {
+                // The sheet can't rise while the card is still going.
+                Task { try? await Task.sleep(nanoseconds: 350_000_000); editingOwlet = true }
+            }
+        }
+        if model.compactionOffered(ref) {
+            let held = model.compactionHeld(ref)
+            cardRow(String(localized: "Compact context"), detail: held ?? String(localized: "Summarize earlier messages to free room"), enabled: held == nil) {
+                acted += 1
+                Task { await model.compact(ref) }
+            }
+        }
+        if let action = model.shelfAction(ref) {
+            let held = model.actionHeld(ref)
+            cardRow(action == .settle ? String(localized: "Settle", comment: "Settle the thread: put it away on the Settled shelf.")
+                    : String(localized: "Restore", comment: "Restore a settled thread to open work."),
+                    detail: held, identifier: action == .settle ? "thread-settle" : "thread-restore", enabled: held == nil) {
+                acted += 1
+                Task { await model.shelve(ref, action) }
+            }
+        }
+    }
+
+    private func cardRow(_ title: String, detail: String?, icon: String? = nil, chevron: Bool = false, identifier: String = "",
+                         enabled: Bool = true, action: @escaping () -> Void) -> some View {
+        Button {
+            showingCard = false
+            action()
+        } label: {
+            // The marks stand in one column with the facts' above, and every row's words start at one edge with theirs,
+            // a row without a mark included (round 5).
+            HStack(spacing: Space.s2) {
+                Group {
+                    if let icon { Image(systemName: icon).iconFont(14, weight: .medium).foregroundStyle(Palette.muted) } else { Color.clear.frame(height: 1) }
+                }
+                .frame(width: 18)
+                .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: title).font(.sotto(.body)).foregroundStyle(enabled ? Palette.ink : Palette.muted)
+                    if let detail { Text(verbatim: detail).font(.sotto(.caption)).foregroundStyle(Palette.muted).fixedSize(horizontal: false, vertical: true) }
+                }
+                Spacer(minLength: 0)
+                if chevron { Image(systemName: "chevron.right").iconFont(12, weight: .semibold).foregroundStyle(Palette.muted).accessibilityHidden(true) }
+            }
+            .padding(.horizontal, Space.s4)
+            .padding(.vertical, Space.s3)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressStyle())
+        .disabled(!enabled)
+        .accessibilityIdentifier(identifier)
+    }
+
+    private func caption(_ pullRequest: GitChips.PullRequest) -> String {
+        String(localized: "#\(String(pullRequest.number)) \(pullRequest.stateWord)", comment: "A pull request chip: its number, then its state, such as #721 open")
+    }
+}
+
+/// The ••• card's edge: a 1-point hairline round the card and a soft shadow under it. iOS draws a popover's frame itself,
+/// so this reaches the views it drew from inside the card: the shadow goes on the popover as a whole, so it follows the
+/// arrow too, and the hairline on the rounded view that clips the card, so it follows the card's corners. Where no such
+/// view is found the hairline goes on the card's own view at a sheet card's corner.
+private struct PopoverEdge: UIViewRepresentable {
+    /// The theme's text colour, which the hairline is a wash of.
+    let ink: ThemeRGB
+    let dark: Bool
+    func makeUIView(context: Context) -> EdgeView { EdgeView(frame: .zero) }
+    func updateUIView(_ view: EdgeView, context: Context) {
+        view.hairline = ink.uiColor(dark ? 0.17 : 0.14).cgColor
+        view.shadow = (opacity: dark ? 0.55 : 0.16, radius: dark ? 16 : 15)
+        view.apply()
+    }
+    final class EdgeView: UIView {
+        var hairline: CGColor?
+        var shadow: (opacity: Float, radius: CGFloat) = (0, 0)
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isUserInteractionEnabled = false
+        }
+        required init?(coder: NSCoder) { fatalError("PopoverEdge is made in code") }
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            apply()
+        }
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            apply()
+        }
+        func apply() {
+            guard window != nil, let presented = presentedController, let content = presented.view,
+                  let container = presented.presentationController?.containerView,
+                  let popover = container.subviews.first(where: { isDescendant(of: $0) }) else { return }
+            popover.clipsToBounds = false
+            popover.layer.shadowColor = UIColor.black.cgColor
+            popover.layer.shadowOpacity = shadow.opacity
+            popover.layer.shadowRadius = shadow.radius
+            popover.layer.shadowOffset = CGSize(width: 0, height: 10)
+            var rounded: UIView?
+            var view: UIView? = content
+            while let step = view, step !== container {
+                if step.layer.cornerRadius > 0 { rounded = step; break }
+                view = step.superview
+            }
+            let edge = rounded ?? content
+            if rounded == nil {
+                edge.layer.cornerRadius = Radius.lg
+                edge.layer.cornerCurve = .continuous
+            }
+            edge.layer.borderWidth = 1
+            edge.layer.borderColor = hairline
+        }
+        /// The controller iOS presented as the popover: the topmost parent of the controller this view is in.
+        private var presentedController: UIViewController? {
+            var responder: UIResponder? = self
+            while let next = responder, !(next is UIViewController) { responder = next.next }
+            var controller = responder as? UIViewController
+            while let parent = controller?.parent { controller = parent }
+            return controller
+        }
     }
 }
 
@@ -220,11 +740,43 @@ private final class FollowBox {
     var followRequests = 0
     /// Coalesces 20 Hz streaming text-append scrolls within a ~65 ms window without dropping the final scroll.
     let streamScroll = StreamScrollCoalescer()
+    /// Incremented whenever the user begins scrolling so a scheduled coalesced follow never overrides a manual scroll-away.
+    var userScrollEpoch = 0
+    /// Where the end sits within the page itself, which only what the page holds moves; scrolling moves `sentinel` alone.
+    var endInPage: CGFloat = 0
+    /// The scroll view says when a hand or a scroll it animates moves the page (iOS 18); before that it can't.
+    let knowsMoves: Bool = { if #available(iOS 18.0, *) { true } else { false } }()
+    /// A hand or the scroll view's own animation, such as a tap on the status bar, is moving the page.
+    var moving = false
+    /// The page itself, found by the end's marker. It knows a finger is on it at once, where `moving` hears so a pass later.
+    weak var page: UIScrollView?
+    /// A finger is on the page or a flick it gave is running out, as the scroll view knows it now.
+    var handOn: Bool { page.map { $0.isTracking || $0.isDragging || $0.isDecelerating } ?? false }
+    /// When the page last changed height, as the end's marker saw it.
+    var resizedAt: CFTimeInterval = -.greatestFiniteMagnitude
+    /// The page changed height a moment ago. A move of the page then, with no hand on it, is the height swinging; one
+    /// without is someone setting the page's offset, as VoiceOver or the bench does, and decides where the reader stands.
+    var swinging: Bool { CACurrentMediaTime() - resizedAt < 1 }
     func settle() { atBottom = sentinel <= dockTop + Self.slack }
 }
 
 /// A message, or a run of steps, as the conversation draws it.
-private struct ConversationRow: Identifiable {
+/// A rule across the conversation naming the model a thread moved from and to (ADR-0171), as quiet as a step's line.
+private struct ModelMovedLine: View {
+    let words: String
+    var body: some View {
+        HStack(spacing: Space.s2) {
+            Rectangle().fill(Palette.hairline).frame(height: 1)
+            Text(verbatim: words).font(.sotto(.caption)).foregroundStyle(Palette.muted).multilineTextAlignment(.center)
+                .layoutPriority(1)
+            Rectangle().fill(Palette.hairline).frame(height: 1)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("thread-model-moved")
+    }
+}
+
+private struct ConversationRow: Identifiable, Equatable {
     let item: TimelineItem
     /// The provider's name heads an answer that doesn't follow another answer.
     let showsWho: Bool
@@ -248,37 +800,42 @@ private struct ConversationRow: Identifiable {
 }
 
 /// The conversation's rows for the detail on screen, worked out once per revision. Timestamps are read once each, and
-/// streaming text appends to the last message update only the tail row in O(1) while keeping `prefixRows` and
-/// `prefixKey` unchanged so SwiftUI skips diffing all earlier rows.
+/// streaming text appends to the last message update only the tail row in O(1) while keeping `olderGeneration`
+/// unchanged so `OlderTurns` skips diffing every earlier row in O(1).
 private final class TimelineCache {
-    struct Snapshot {
-        let rows: [ConversationRow]
-        let prefixRows: [ConversationRow]
-        let prefixKey: String
-        let tailRow: ConversationRow?
-    }
     private var key: String?
-    private var snapshot = Snapshot(rows: [], prefixRows: [], prefixKey: "", tailRow: nil)
-    private var prefixGeneration = 0
+    private var cached: [ConversationRow] = []
+    /// Bumped whenever `cached[..<latestTurnsStart]` may have changed, so `OlderTurns.==` runs in O(1) during streaming.
+    private(set) var olderGeneration = 0
+    /// The index of the first row of the latest turns, which the page lays out whole; the rows before it are made as
+    /// they scroll into view. Set with the rows.
+    private(set) var latestTurnsStart = 0
+    /// That row's identity, so a split held for a selection can be found again in the next revision's rows.
+    private var latestTurnsStartID: String?
     private var cachedThreadID: String?
+    private var cachedCopy = 0
     private var cachedMessageCount = 0
     private var cachedActivityCount = 0
     private var cachedEarlierAvailable = false
     private var cachedStructuralRevision: Int?
     private var dates: [String: Date] = [:]
     /// `held` marks the copy kept on screen while the thread is read again. A fresh copy can carry the same revision, from
-    /// a computer whose Sotto restarted, so it is always drawn anew.
-    func rows(for detail: ThreadDetail?, held: Bool = false, changeKind: DetailChangeKind = .full,
-              structuralRevision: Int = 0) -> Snapshot {
+    /// a computer whose Sotto restarted, so it is always drawn anew. `copy` is the model's count of copies taken in: a step
+    /// window moved back by Show earlier messages keeps its revision and holds more (ADR-0194).
+    func rows(for detail: ThreadDetail?, held: Bool = false, copy: Int = 0, changeKind: DetailChangeKind = .full,
+              structuralRevision: Int = 0) -> [ConversationRow] {
         guard let detail else {
             key = nil
+            cached = []
+            latestTurnsStart = 0
+            latestTurnsStartID = nil
             cachedThreadID = nil
             cachedStructuralRevision = nil
-            snapshot = Snapshot(rows: [], prefixRows: [], prefixKey: "", tailRow: nil)
-            return snapshot
+            olderGeneration &+= 1
+            return []
         }
-        let next = detail.threadId + "#" + String(detail.revision) + "#" + String(structuralRevision) + (held ? "#held" : "")
-        if next == key { return snapshot }
+        let next = detail.threadId + "#" + String(detail.revision) + "#" + String(copy) + "#" + String(structuralRevision) + (held ? "#held" : "")
+        if next == key { return cached }
         key = next
         // Fast path: a streaming delta appended text to the already-last message with no intervening structural or
         // activity changes (verified via `structuralRevision`).
@@ -286,36 +843,44 @@ private final class TimelineCache {
            case .appendedLastMessage(let threadID, let messageID) = changeKind,
            threadID == detail.threadId,
            cachedThreadID == detail.threadId,
+           cachedCopy == copy,
            cachedStructuralRevision == structuralRevision,
            detail.messages.count == cachedMessageCount,
            (detail.activities?.count ?? 0) == cachedActivityCount,
            (detail.earlierAvailable == true) == cachedEarlierAvailable,
            let lastMessage = detail.messages.last,
            lastMessage.id == messageID,
-           let lastRow = snapshot.tailRow,
+           let lastRow = cached.last,
            case .message(let prevMessage) = lastRow.item,
            prevMessage.id == messageID,
            prevMessage.role == lastMessage.role {
-            let updatedTail = ConversationRow(item: .message(lastMessage), showsWho: lastRow.showsWho)
-            var updatedRows = snapshot.rows
-            updatedRows[updatedRows.count - 1] = updatedTail
-            snapshot = Snapshot(rows: updatedRows, prefixRows: snapshot.prefixRows, prefixKey: snapshot.prefixKey, tailRow: updatedTail)
-            return snapshot
+            cached[cached.count - 1] = ConversationRow(item: .message(lastMessage), showsWho: lastRow.showsWho)
+            if latestTurnsStart >= cached.count { olderGeneration &+= 1 }
+            return cached
         }
         if dates.count > 10_000 { dates = [:] }
-        let items = ThreadTimeline.items(messages: detail.messages, activities: detail.activities ?? [],
-                                         earlierAvailable: detail.earlierAvailable == true, date: { self.date($0) })
-        let built = ConversationRow.make(items, date: { self.date($0) })
-        prefixGeneration += 1
-        let prefix = built.count > 1 ? Array(built.dropLast()) : []
-        let prefixKey = detail.threadId + "#" + String(prefixGeneration)
+        cached = BenchProbe.time("timeline.rows") {
+            let items = ThreadTimeline.items(messages: detail.messages, activities: detail.activities ?? [],
+                                             earlierAvailable: detail.earlierAvailable == true, date: { self.date($0) })
+            var start = ThreadTimeline.latestTurnsStart(items)
+            // A new turn moves the oldest whole turn into the lazy stack, which makes its rows again. While words in a
+            // reply are selected the split stays where it was, so the selection and its Add to prompt survive (ADR-0129).
+            if !ReplySelection.views.isEmpty, let held = self.latestTurnsStartID,
+               let index = items.firstIndex(where: { $0.id == held }), index < start {
+                start = index
+            }
+            self.latestTurnsStart = start
+            self.latestTurnsStartID = start < items.count ? items[start].id : nil
+            return ConversationRow.make(items, date: { self.date($0) })
+        }
         cachedThreadID = detail.threadId
+        cachedCopy = copy
         cachedMessageCount = detail.messages.count
         cachedActivityCount = detail.activities?.count ?? 0
         cachedEarlierAvailable = detail.earlierAvailable == true
         cachedStructuralRevision = structuralRevision
-        snapshot = Snapshot(rows: built, prefixRows: prefix, prefixKey: prefixKey, tailRow: built.last)
-        return snapshot
+        olderGeneration &+= 1
+        return cached
     }
     private func date(_ stamp: String) -> Date? {
         if let known = dates[stamp] { return known }
@@ -325,32 +890,35 @@ private final class TimelineCache {
     }
 }
 
-/// All settled rows before the last row of a conversation. While the last message streams in, `prefixKey` stays
-/// unchanged so SwiftUI skips diffing every earlier message and step run in O(1).
-private struct ConversationPrefix: View, Equatable {
-    let prefixKey: String
-    let rows: [ConversationRow]
+/// Everything besides their rows that the turns before the latest are drawn from.
+private struct OlderTurnsInputs: Equatable {
     let ref: ThreadRef
     let provider: String
-    let opensFiles: Bool
+    let working: String?
+    let last: String?
+    let movedAfter: String?
+    let movedWords: String?
     let openRuns: Set<String>
-    let toggleRun: (String) -> Void
-    let openPhotos: (OpenPhotos) -> Void
+    let showsPictures: Bool
+    let opensFiles: Bool
+    let spacing: CGFloat
+}
+
+/// The turns before the latest, made as they scroll into view. They are drawn again only when they or what they are
+/// drawn from change, not for each word streamed into the latest turn: given its rows again, the lazy stack guessed
+/// the heights of the rows it hadn't made afresh each time, the page's height swung by tens of thousands of points
+/// under a reply, and a reader at the end was thrown far above it and back.
+private struct OlderTurns<Row: View>: View, Equatable {
+    let olderGeneration: Int
+    let rows: ArraySlice<ConversationRow>
+    let inputs: OlderTurnsInputs
+    @ViewBuilder let row: (ConversationRow) -> Row
     static func == (a: Self, b: Self) -> Bool {
-        a.prefixKey == b.prefixKey && a.ref == b.ref && a.provider == b.provider
-            && a.opensFiles == b.opensFiles && a.openRuns == b.openRuns
+        a.olderGeneration == b.olderGeneration && a.rows.count == b.rows.count && a.inputs == b.inputs
     }
     var body: some View {
-        ForEach(rows) { row in
-            switch row.item {
-            case .message(let message):
-                MessageView(message: message, provider: provider, showsWho: row.showsWho, ref: ref,
-                            opensFiles: opensFiles, open: openPhotos).equatable()
-            case .steps(let steps):
-                FoldedRun(runID: steps.first?.id ?? row.id, steps: steps, seconds: row.seconds, working: false,
-                          open: openRuns.contains(row.id), last: false) { toggleRun(row.id) }
-                    .equatable()
-            }
+        LazyVStack(alignment: .leading, spacing: inputs.spacing) {
+            ForEach(rows) { row($0) }
         }
     }
 }
@@ -364,8 +932,8 @@ private struct Tail: Equatable {
     let failed: Bool
 }
 
-/// The scrolling page: the wash, the big title and its chips, then messages and steps, with the reply box in glass
-/// over the bottom edge. The page keeps its place: while the user reads at the bottom it stays at the bottom when the
+/// The scrolling page: the wash, the big title and its chips, then messages and steps, with the reply box floating over
+/// the bottom edge. The page keeps its place: while the user reads at the bottom it stays at the bottom when the
 /// reply box changes height, the keyboard opens or closes, a request is answered or new content arrives; once they
 /// have scrolled up to read, nothing moves them.
 private struct Conversation: View {
@@ -386,25 +954,39 @@ private struct Conversation: View {
     @State private var openRuns: Set<String> = []
     @Environment(\.sottoDensity) private var density
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.duoLayout) private var duo
     private static let end = "thread-end"
+    private static let pageSpace = "thread-page"
+    #if DEBUG
+    /// The simulator journeys that pass `--ui-end-probe` read where the conversation's end sits from `EndProbe`.
+    private static let probesEnd = ProcessInfo.processInfo.arguments.contains("--ui-end-probe")
+    #endif
 
     var body: some View {
+        let _ = BenchProbe.body("Conversation")
         let detail = model.shown(for: ref)
-        let held = detail != nil && model.detail(for: ref) == nil
-        let snapshot = timeline.rows(for: detail, held: held, changeKind: detailStore.lastChangeKind,
-                                     structuralRevision: detailStore.structuralRevision)
-        let pending = model.pending(for: ref)
-        let tail = Tail(revision: detail?.revision, rows: snapshot.rows.count, last: snapshot.tailRow?.id, pending: pending.map(\.id),
+        let rows = timeline.rows(for: detail, held: detail != nil && model.detail(for: ref) == nil, copy: model.detailVersion,
+                                 changeKind: detailStore.lastChangeKind, structuralRevision: detailStore.structuralRevision)
+        let pending = model.replyRows(for: ref)
+        let tail = Tail(revision: detail?.revision, rows: rows.count, last: rows.last?.id, pending: pending.map(\.id),
                         failed: model.failedReplies[ref.id] != nil)
-        let tailHasMedia = Self.hasMedia(snapshot.tailRow, pending: pending)
+        let tailHasMedia = Self.hasMedia(rows.last, pending: pending)
         ScrollViewReader { proxy in
             ScrollView {
-                page(detail: detail, snapshot: snapshot, pending: pending, scroll: proxy).readingWidth()
+                page(detail: detail, rows: rows, pending: pending, scroll: proxy).readingWidth()
+                    // Held sideways, the conversation's words are a step larger, so its broad lines are easier to follow
+                    // from one to the next; folded is unchanged (Zach's pick A, November 9, 2026, round 5).
+                    .environment(\.proseScale, duo.sideways ? 1.065 : 1)
+                    .environment(\.replyQuoteBox, ReplyQuoteBox(key: ref.id) { [model, ref] in model.quoteReply($0, into: ref.id) })
+                    .tapPutsAwayKeyboard { [model, ref] in !model.replyHoldsAnything(ref) }
+                    .benchEnvironment("EnvironmentUnderThread")
             }
             .defaultScrollAnchor(.bottom)
             .scrollDismissesKeyboard(.interactively)
+            .onPageMoving { moving in follow.moving = moving }
             .onUserScrolling { scrolling in
                 follow.userScrolling = scrolling
+                if scrolling { follow.userScrollEpoch &+= 1 }
                 guard !scrolling, follow.missedFollow else { return }
                 follow.missedFollow = false
                 // What arrived while they moved the page is followed once they let go at the bottom. A page that
@@ -413,11 +995,24 @@ private struct Conversation: View {
                 if follow.atBottom { toBottom(proxy, settleAfterPhotos: tailHasMedia) }
             }
             .background(barReader)
+            #if DEBUG
+            .overlay(alignment: .topLeading) { if Self.probesEnd { EndProbe(follow: follow) } }
+            #endif
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                ReplyDock(ref: ref, openRequest: openRequest)
+                // It floats, as the desktop's composer does: the conversation runs on under it with no ground behind
+                // the box, and the inset still lets the last message scroll clear of it (Zach, October 31, 2026).
+                // Only a new empty thread keeps the box full. One still opening goes by whether it has had a message.
+                ReplyDock(ref: ref, goesSmall: !rows.isEmpty || !pending.isEmpty || detail?.earlierAvailable == true
+                            || model.thread(ref)?.status == "running" || (detail == nil && model.thread(ref)?.summary?.lastMessageAt != nil),
+                          openRequest: openRequest)
                     .equatable()
                     .readingWidth()
+                    // On the Duo the box steps away while a sheet stands over the thread, where unfolded it showed past
+                    // the sheet's edge (Zach's pick B, November 9, 2026).
+                    .opacity(duo != .none && model.sheetsOverThread > 0 ? 0 : 1)
+                    .animation(.easeInOut(duration: 0.2), value: model.sheetsOverThread > 0)
                     .background(dockReader(proxy))
+                    .sendWatchDock()
             }
             .onChange(of: tail) { before, after in
                 guard follow.atBottom else { return }
@@ -432,24 +1027,17 @@ private struct Conversation: View {
                 toBottom(proxy, settleAfterPhotos: tailHasMedia, coalesce: streamingAppend)
             }
         }
-        .fullScreenCover(item: $viewing) { PhotoViewer(opened: $0) }
+        .fullScreenCover(item: $viewing) { PhotoViewer(opened: $0, box: .thread(ref)) }
         .confirmationDialog("Stop waiting for confirmation?", isPresented: Binding(get: { dismissMarker != nil }, set: { if !$0 { dismissMarker = nil } }), titleVisibility: .visible) {
             Button("I checked the thread") { if let item = dismissMarker { model.acknowledgeUnknown(item.id) }; dismissMarker = nil }
             Button("Cancel", role: .cancel) { dismissMarker = nil }
         } message: { Text("It may already have reached \(model.name(ref.hostID)). Nothing is sent again.") }
     }
 
-    private static func hasMedia(_ tailRow: ConversationRow?, pending: [PendingOperation]) -> Bool {
+    private static func hasMedia(_ tailRow: ConversationRow?, pending: [ReplyRow]) -> Bool {
         if !pending.isEmpty { return true }
         guard let tailRow, case .message(let message) = tailRow.item else { return false }
         return !(message.attachments ?? []).isEmpty
-    }
-
-    /// Where the thread runs: the agent, the computer and the project.
-    private func threadPlace(_ thread: ThreadSummary?) -> String {
-        let base = String(localized: "\(Words.provider(thread?.providerId)) on \(model.name(ref.hostID))", comment: "Where a thread runs: the first %@ is the agent's name, the second the computer's name")
-        guard let projectID = thread?.projectId, let project = model.projectTitle(hostID: ref.hostID, projectID: projectID) else { return base }
-        return base + " · " + project
     }
 
     /// The pull request chip's sheet and dot, where the thread's computer offers the sheet (ADR-0102); nil keeps the chip
@@ -459,20 +1047,50 @@ private struct Conversation: View {
         let last = model.lastPullRequest(ref, url: url)
         return PullRequestChip(url: url, dot: last.flatMap(PullRequests.dot), rollup: last.map { PullRequests.rollup($0.checks) })
     }
-    private func page(detail: ThreadDetail?, snapshot: TimelineCache.Snapshot, pending: [PendingOperation], scroll: ScrollViewProxy) -> some View {
+
+    private func page(detail: ThreadDetail?, rows: [ConversationRow], pending: [ReplyRow], scroll: ScrollViewProxy) -> some View {
         let thread = model.thread(ref)
         let state = thread.map { ThreadState($0) } ?? .done
         return VStack(alignment: .leading, spacing: 0) {
-            ThreadHero(ref: ref, thread: thread, place: threadPlace(thread), watched: model.watchedByWatcher(ref), pullRequest: pullRequestChip(thread),
-                       topMoved: { top in follow.heroTop = top; refreshBar() },
-                       titleMoved: { bottom in follow.titleBottom = bottom; refreshBar() })
-                .equatable()
-            entries(thread: thread, state: state, detail: detail, snapshot: snapshot, pending: pending, scroll: scroll)
-            Color.clear.frame(height: 1).id(Self.end).background(sentinelReader)
+            if duo == .none {
+                let place = model.placeLine(ref, provider: Words.provider(thread?.providerId), computer: model.name(ref.hostID))
+                ThreadHero(ref: ref, thread: thread, place: place, watched: model.watchedByWatcher(ref), pullRequest: pullRequestChip(thread),
+                           topMoved: { top in follow.heroTop = top; refreshBar() },
+                           titleMoved: { bottom in follow.titleBottom = bottom; refreshBar() })
+                    .equatable()
+            } else if case .folded = duo {
+                // Folded, with no sidebar beside it to say which thread is open, the thread's name heads its conversation,
+                // quiet and one line long, and scrolls away with it: still no bar (Zach's pick A, November 9, 2026, round 5).
+                Text(verbatim: thread?.title ?? String(localized: "Thread", comment: "Title for a thread that has no title yet"))
+                    .font(.sotto(.body, .semibold))
+                    .foregroundStyle(Palette.muted)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, Space.s3)
+                    .padding(.bottom, Space.s1)
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("thread-title")
+            } else {
+                // Unfolded, the Duo draws no title (`ThreadMenu` holds it, and the sidebar marks the thread), but VoiceOver
+                // still reads the page's name first.
+                Color.clear
+                    .frame(height: Space.s3)
+                    .accessibilityElement()
+                    .accessibilityLabel(thread?.title ?? String(localized: "Thread", comment: "Title for a thread that has no title yet"))
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("thread-title")
+            }
+            entries(thread: thread, state: state, detail: detail, rows: rows, pending: pending, scroll: scroll)
+            Color.clear.frame(height: 1).id(Self.end).background(sentinelReader(scroll))
+                .background(EndDrawn(follow: follow) { [follow] drawn in endDrawn(drawn, scroll, read: follow.sentinel) })
+            #if DEBUG
+            if SendWatch.isOn { SendWatchAnchor().frame(width: 0, height: 0) }
+            #endif
         }
         .frame(maxWidth: .infinity, minHeight: max(0, visible - Space.s4), alignment: .topLeading)
         .padding(.horizontal, Space.s4)
         .padding(.bottom, Space.s4)
+        .coordinateSpace(.named(Self.pageSpace))
         .background(alignment: .top) {
             // Reaches up under the bar, so at rest the wash meets the top edge; it scrolls away with the title.
             Wash(warm: state.waitsOnYou, tone: washTone(state), height: 720).equatable().offset(y: -200)
@@ -484,23 +1102,30 @@ private struct Conversation: View {
         return state == .failed ? .failed : .quiet
     }
 
-    private func entries(thread: ThreadSummary?, state: ThreadState, detail: ThreadDetail?, snapshot: TimelineCache.Snapshot,
-                         pending: [PendingOperation], scroll: ScrollViewProxy) -> some View {
+    private func entries(thread: ThreadSummary?, state: ThreadState, detail: ThreadDetail?, rows: [ConversationRow],
+                         pending: [ReplyRow], scroll: ScrollViewProxy) -> some View {
         let online = model.online(ref.hostID)
         let provider = Words.provider(thread?.providerId)
-        let opensFiles = model.opensSentFiles(ref.hostID)
-        let working = workingRun(snapshot.tailRow, state)
+        let working = workingRun(rows.last, state)
         // The row the conversation ends on, when nothing waits under it.
-        let last = pending.isEmpty && model.failedReplies[ref.id] == nil ? snapshot.tailRow?.id : nil
+        let last = pending.isEmpty && model.failedReplies[ref.id] == nil ? rows.last?.id : nil
         return VStack(alignment: .leading, spacing: Space.dense(Space.s5, density)) {
             if detail?.earlierAvailable == true || thread?.earlierAvailable == true {
-                Button("Show earlier messages") { Task { await model.earlier(ref) } }
+                // Under a step window, how many steps lie above it (ADR-0194): a picture thread's few long turns hold most of them.
+                Button { Task { await model.earlier(ref) } } label: {
+                    VStack(spacing: 2) {
+                        Text("Show earlier messages")
+                        if let steps = detail?.earlierSteps, steps > 0 {
+                            Text(verbatim: StepRun.count(steps)).font(.sotto(.caption)).foregroundStyle(Palette.muted)
+                        }
+                    }
+                }
                     .buttonStyle(PillButtonStyle(kind: .soft, compact: true))
                     .frame(maxWidth: .infinity)
                     .disabled(!online)
             }
             if detail != nil {
-                if snapshot.rows.isEmpty && pending.isEmpty {
+                if rows.isEmpty && pending.isEmpty {
                     Text("This thread is open on \(model.name(ref.hostID)). Write the first message below.")
                         .font(.sotto(.body)).foregroundStyle(Palette.muted)
                         .multilineTextAlignment(.center)
@@ -508,14 +1133,31 @@ private struct Conversation: View {
                         .padding(.vertical, Space.s7)
                         .paragraphDirection()
                 }
-                if !snapshot.prefixRows.isEmpty {
-                    ConversationPrefix(prefixKey: snapshot.prefixKey, rows: snapshot.prefixRows, ref: ref, provider: provider,
-                                       opensFiles: opensFiles, openRuns: openRuns,
-                                       toggleRun: { toggleRun($0, scroll) }, openPhotos: { viewing = $0 })
-                        .equatable()
+                // Where Sotto moved the thread off a model its provider stopped offering (ADR-0171).
+                let moved = thread?.modelMoved
+                let movedAfter = moved.flatMap { $0.anchor(in: detail?.messages ?? []) }.map { "message-" + $0 }
+                if let moved, movedAfter == nil, !rows.isEmpty { ModelMovedLine(words: moved.words(provider: provider)) }
+                // The latest turns, as many as a thread opens with, are laid out whole, so the page's jump to its end
+                // always lands on rows already made: a lazy stack under that jump once left a thread black until it was
+                // scrolled (#749). The turns before them, from Show earlier messages or a long stay on the thread, are
+                // made as they scroll into view. Laid out whole, every row of a long thread was updated and placed again
+                // for each streamed word, and opening one took seconds (#1702).
+                let split = min(timeline.latestTurnsStart, rows.count)
+                if split > 0 {
+                    let inputs = OlderTurnsInputs(ref: ref, provider: provider, working: working, last: last,
+                                                  movedAfter: movedAfter, movedWords: moved?.words(provider: provider),
+                                                  openRuns: openRuns, showsPictures: model.showsAgentPictures(ref.hostID),
+                                                  opensFiles: model.opensSentFiles(ref.hostID),
+                                                  spacing: Space.dense(Space.s5, density))
+                    OlderTurns(olderGeneration: timeline.olderGeneration, rows: rows[..<split], inputs: inputs) { row in
+                        entry(row, provider: provider, working: working, last: last, moved: moved, movedAfter: movedAfter,
+                              scroll: scroll)
+                    }
+                    .equatable()
+                    .background(HoldsPlaceBelow(rows: split, atEnd: { [follow] in follow.atBottom }))
                 }
-                if let tailRow = snapshot.tailRow {
-                    rowView(tailRow, provider: provider, opensFiles: opensFiles, working: tailRow.id == working, last: tailRow.id == last, scroll: scroll)
+                ForEach(rows[split...]) { row in
+                    entry(row, provider: provider, working: working, last: last, moved: moved, movedAfter: movedAfter, scroll: scroll)
                 }
             } else if model.detailProblem == nil || !online {
                 (model.status(ref.hostID) == .unreachable ? Text("Reconnect to read this thread.") : Text("Reading this thread…"))
@@ -523,9 +1165,10 @@ private struct Conversation: View {
                     .padding(.vertical, Space.s6)
                     .paragraphDirection()
             }
-            ForEach(pending) { item in
-                UnconfirmedRow(item: item, text: model.submitted[item.id], photos: model.submittedPhotos[item.id] ?? [],
-                               files: model.submittedFiles[item.id] ?? [], sending: model.isSending(item)) { dismissMarker = item }
+            ForEach(pending) { row in
+                UnconfirmedRow(item: row.item, text: row.text, photos: row.photos, files: row.files, sending: row.sending) {
+                    dismissMarker = row.item
+                }
             }
             if let text = model.failedReplies[ref.id] {
                 FailedReplyCard(ref: ref, text: text)
@@ -534,16 +1177,33 @@ private struct Conversation: View {
         .padding(.top, Space.s3)
     }
 
-    @ViewBuilder private func rowView(_ row: ConversationRow, provider: String, opensFiles: Bool, working: Bool, last: Bool,
+    /// A row, and under it the line saying Sotto moved the thread off its model, where that happened.
+    @ViewBuilder private func entry(_ row: ConversationRow, provider: String, working: String?, last: String?, moved: ModelMoved?,
+                                    movedAfter: String?, scroll: ScrollViewProxy) -> some View {
+        rowView(row, provider: provider, working: row.id == working, last: row.id == last, scroll: scroll)
+        if let moved, row.id == movedAfter { ModelMovedLine(words: moved.words(provider: provider)) }
+    }
+
+    @ViewBuilder private func rowView(_ row: ConversationRow, provider: String, working: Bool, last: Bool,
                                       scroll: ScrollViewProxy) -> some View {
         switch row.item {
         case .message(let message):
             MessageView(message: message, provider: provider, showsWho: row.showsWho, ref: ref,
-                        opensFiles: opensFiles) { viewing = $0 }.equatable()
+                        opensFiles: model.opensSentFiles(ref.hostID), providerID: model.thread(ref)?.providerId,
+                        showsVideos: model.stagesVideos(ref.hostID)) { viewing = $0 }.equatable()
+                .benchRowFrame("message", row.id, in: .named(Self.pageSpace))
         case .steps(let steps):
             FoldedRun(runID: steps.first?.id ?? row.id, steps: steps, seconds: row.seconds, working: working,
-                      open: openRuns.contains(row.id), last: last) { toggleRun(row.id, scroll) }
+                      open: openRuns.contains(row.id), last: last,
+                      pictures: model.showsAgentPictures(ref.hostID) ? RunPictures(ref: ref, by: provider) { viewing = $0 } : nil) { toggleRun(row.id, scroll) }
                 .equatable()
+                .benchRowFrame("run", row.id, in: .named(Self.pageSpace))
+            // The pictures that stand in the thread stay in view whether the run is open or folded (ADR-0170); the rest sit
+            // in its lines.
+            if model.showsAgentPictures(ref.hostID) {
+                AgentPictures(ref: ref, steps: steps, by: provider) { viewing = $0 }
+                    .benchRowFrame("pictures", row.id, in: .named(Self.pageSpace))
+            }
         }
     }
 
@@ -577,12 +1237,55 @@ private struct Conversation: View {
     }
 
     /// The end of the conversation.
-    private var sentinelReader: some View {
+    private func sentinelReader(_ scroll: ScrollViewProxy) -> some View {
         GeometryReader { proxy in
             Color.clear
-                .onAppear { follow.sentinel = proxy.frame(in: .global).maxY; follow.settle() }
-                .onChange(of: proxy.frame(in: .global).maxY) { _, value in follow.sentinel = value; follow.settle() }
+                .onAppear { endMoved(proxy.frame(in: .global).maxY, inPage: proxy.frame(in: .named(Self.pageSpace)).maxY, scroll) }
+                .onChange(of: proxy.frame(in: .global).maxY) { _, value in
+                    endMoved(value, inPage: proxy.frame(in: .named(Self.pageSpace)).maxY, scroll)
+                }
+                // The reading column grew or shrank, as it does held sideways when the sidebar comes or goes, and every
+                // line wrapped anew. A reader at the end stays there, with the last turn and its working line above the
+                // reply box, rather than trusting the scroll view to keep a page whose height changed under it at its end
+                // (the Duo design climb's round 6).
+                .onChange(of: proxy.size.width) { _, _ in
+                    if follow.atBottom { toBottom(scroll) }
+                }
         }
+    }
+
+    /// An end pushed away from a reader at it by what the page holds is followed: something above it grew, a photo taking
+    /// its own shape or a picture's tile being made, and the reader never left. Taken for the reader leaving, it once
+    /// stranded them short of the end, where the page stopped following (November 1, 2026). An end that moved only on
+    /// the screen moved because the page scrolled, by the user's hand or the status bar, and decides where they stand.
+    /// Any growth that slips the end under the reply box is followed, even less than the slack: a photo a little taller
+    /// than its placeholder would otherwise leave the end's last lines covered with nothing to bring them back.
+    private func endMoved(_ end: CGFloat, inPage: CGFloat, _ scroll: ScrollViewProxy) {
+        let wasAtBottom = follow.atBottom
+        let grew = abs(inPage - follow.endInPage) > 0.5
+        follow.sentinel = end
+        follow.endInPage = inPage
+        if wasAtBottom, grew, end > follow.dockTop + 1 {
+            toBottom(scroll)
+        } else if wasAtBottom, follow.knowsMoves, !follow.moving, !follow.handOn, follow.swinging {
+            // The page moved with no hand on it and no scroll of its own: the turns made as they scroll into view guessed
+            // their heights again, and the page swung by thousands of points for a moment (#2040). A reader at the end is
+            // still there, and taken for one who left, the page stopped following them. The scroll view's own word on a
+            // finger is asked as well: the phase change comes a pass after the page starts moving under one, and a drag
+            // away from the end was pulled back to it (PR #2572's run 43555799514). Only a page changing height swings:
+            // the bench's scrolls, which set the offset, were each pulled back to the end (run 43667622141).
+            if end > follow.dockTop + 1 { toBottom(scroll) }
+        } else {
+            follow.settle()
+        }
+    }
+
+    /// Where UIKit drew the end, when it differs from where the page last read it. SwiftUI stops reporting the end's place
+    /// after the page's offset is set in the middle of its layout, by the hold or the pin below, and read a whole move
+    /// behind, the end of a page resting at it looked to be under the reply box for good (#2040).
+    private func endDrawn(_ drawn: CGFloat, _ scroll: ScrollViewProxy, read: CGFloat) {
+        guard abs(drawn - read) > 1 else { return }
+        endMoved(drawn, inPage: follow.endInPage, scroll)
     }
 
     /// The top of the reply box, which moves when it changes height or the keyboard opens or closes.
@@ -628,9 +1331,11 @@ private struct Conversation: View {
         let box = follow
         guard !box.userScrolling else { box.missedFollow = true; return }
         if coalesce {
+            let scheduledAtBottom = box.atBottom
+            let scrollEpoch = box.userScrollEpoch
             let immediate = box.streamScroll.beginOrSchedule {
-                guard box.atBottom, !box.userScrolling else {
-                    if box.userScrolling { box.missedFollow = true }
+                guard scheduledAtBottom, box.userScrollEpoch == scrollEpoch, !box.userScrolling, !box.handOn else {
+                    if box.userScrolling || box.handOn { box.missedFollow = true }
                     return false
                 }
                 scroll.scrollTo(Self.end, anchor: .bottom)
@@ -654,7 +1359,180 @@ private struct Conversation: View {
     }
 }
 
+/// Reports where UIKit draws the conversation's end, once each pass in which the page scrolled or changed height is over.
+/// It also hands the page to the follow, which asks it whether a finger is on it.
+private struct EndDrawn: UIViewRepresentable {
+    let follow: FollowBox
+    let drawn: (CGFloat) -> Void
+    func makeUIView(context: Context) -> Marker { Marker() }
+    func updateUIView(_ view: Marker, context: Context) {
+        view.drawn = drawn
+        view.follow = follow
+        if let page = view.enclosingPage { follow.page = page }
+    }
+
+    final class Marker: UIView {
+        var drawn: (CGFloat) -> Void = { _ in }
+        weak var follow: FollowBox?
+        private var watches: [NSKeyValueObservation] = []
+        private var pending = false
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isUserInteractionEnabled = false
+            isAccessibilityElement = false
+        }
+        required init?(coder: NSCoder) { nil }
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            guard window != nil else { watches = []; return }
+            guard watches.isEmpty, let page = enclosingPage else { return }
+            follow?.page = page
+            let changed: (UIScrollView) -> Void = { [weak self] _ in MainActor.assumeIsolated { self?.report() } }
+            watches = [page.observe(\.contentOffset) { page, _ in changed(page) },
+                       page.observe(\.contentSize, options: [.old, .new]) { [weak self] page, change in
+                           MainActor.assumeIsolated {
+                               if let old = change.oldValue, let new = change.newValue, abs(new.height - old.height) > 0.5 {
+                                   self?.follow?.resizedAt = CACurrentMediaTime()
+                               }
+                           }
+                           changed(page)
+                       }]
+        }
+        private func report() {
+            guard !pending else { return }
+            pending = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                pending = false
+                guard window != nil else { return }
+                drawn(convert(CGPoint(x: 0, y: bounds.maxY), to: nil).y)
+            }
+        }
+    }
+}
+
+/// Keeps what the reader sees still while the turns made as they scroll into view, all above it, guess their height again.
+/// Their stack guesses the height of the turns it hasn't made from the ones it has, and its guess swings by thousands of
+/// points as it makes and drops them, several times a second on a thread with pictures. The scroll view keeps its offset
+/// through that, so everything below the stack, the end and the reply box's last turn among them, jumped by the swing, and
+/// a reader at the end was left far short of it (#2040, #2080). Sitting behind the stack, this sees its height change and
+/// moves the page's offset by as much for a reader below it, and holds a reader at the end at the bottom. A reader among
+/// those turns sees them as before: the stack keeps the turns it has made in place itself.
+private struct HoldsPlaceBelow: UIViewRepresentable {
+    /// How many turns the stack holds. A turn that joins it from the newest ten, as the next one arrives, changes its height
+    /// without moving anything below it.
+    let rows: Int
+    /// The reader is at the end, as the page's follow decides.
+    let atEnd: () -> Bool
+    func makeUIView(context: Context) -> Holder { Holder() }
+    func updateUIView(_ view: Holder, context: Context) {
+        view.atEnd = atEnd
+        if view.rows != rows {
+            view.rows = rows
+            view.rowsChanged = true
+        }
+    }
+
+    final class Holder: UIView {
+        var atEnd: () -> Bool = { false }
+        var rows: Int?
+        var rowsChanged = false
+        private var height: CGFloat?
+        private var watch: NSKeyValueObservation?
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isUserInteractionEnabled = false
+            isAccessibilityElement = false
+        }
+        required init?(coder: NSCoder) { nil }
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            guard window != nil else { height = nil; watch = nil; return }
+            // The page's height changes in the layout pass that moves what it holds, before this view is told its own
+            // new size, sometimes a frame or more later, and a reply growing at the end changes it too. A reader at the
+            // end is kept there as the page grows or shrinks, so no frame drawn shows the end pushed under the reply box.
+            guard watch == nil, let page = enclosingPage else { return }
+            watch = page.observe(\.contentSize, options: [.old, .new]) { [weak self] page, change in
+                MainActor.assumeIsolated { self?.pageResized(page, from: change.oldValue, to: change.newValue) }
+            }
+        }
+        private func pageResized(_ page: UIScrollView, from old: CGSize?, to new: CGSize?) {
+            guard let old, let new, abs(new.height - old.height) > 0.5, atEnd(), !page.isTracking, !page.isDecelerating
+            else { return }
+            let bottom = page.bottomOffset(height: new.height)
+            if abs(bottom - page.contentOffset.y) > 0.5 { page.contentOffset.y = bottom }
+        }
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            // Recorded before the offset moves, so a layout the move sets off sees this height as the one to hold from.
+            let now = bounds.height
+            let before = height
+            height = now
+            guard let before, abs(now - before) > 0.5 else { return }
+            guard !rowsChanged else { rowsChanged = false; return }
+            guard let page = enclosingPage else { return }
+            // Where the stack ended before it changed, in the page; only a reader wholly below it is held.
+            let end = convert(CGPoint(x: 0, y: before), to: page).y
+            let top = page.contentOffset.y + page.adjustedContentInset.top
+            guard end <= top + 1 else { return }
+            let from = page.contentOffset.y
+            // At the end, the page's own anchor sometimes keeps its end through the swing already, so the end is held
+            // where it is, the bottom, rather than moved by the swing a second time. Up the page, or under a finger still
+            // near the end, the offset moves by it, so nothing pulls the page from under the hand.
+            let held = atEnd() && !page.isTracking && !page.isDecelerating
+            let to = held ? page.bottomOffset(height: page.contentSize.height) : from + now - before
+            if abs(to - from) > 0.5 { page.contentOffset.y = to }
+        }
+    }
+}
+
+private extension UIScrollView {
+    /// The offset that rests the page's end at its bottom, above the reply box, for content this tall.
+    func bottomOffset(height: CGFloat) -> CGFloat {
+        max(-adjustedContentInset.top, height - bounds.height + adjustedContentInset.bottom)
+    }
+}
+
+private extension UIView {
+    /// The scroll view this view sits in: the conversation's page.
+    var enclosingPage: UIScrollView? {
+        var next = superview
+        while let view = next {
+            if let page = view as? UIScrollView { return page }
+            next = view.superview
+        }
+        return nil
+    }
+}
+
+#if DEBUG
+/// The conversation's end, the reply box's top and the bar's bottom, in points from the top of the screen, as one label
+/// the simulator journeys read: in a long page an element's accessibility frame can lag its layout by thousands of
+/// points. It reads the page's place ten times a second and holds no state of the page's, so the page draws as it would
+/// without it. Drawn all but invisibly, so it stays in the accessibility tree.
+private struct EndProbe: View {
+    let follow: FollowBox
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 0.1)) { _ in
+            let words = [follow.sentinel, min(follow.dockTop, 99_999), follow.barBottom].map { String(Int($0.rounded())) }
+                .joined(separator: " ")
+            Text(verbatim: words).font(.system(size: 2)).opacity(0.02).allowsHitTesting(false)
+                .accessibilityIdentifier("thread-end-probe").accessibilityLabel(Text(verbatim: words))
+        }
+    }
+}
+#endif
+
 extension View {
+    /// Says whether anything moves the page: a hand, a flick running out, or a scroll the scroll view animates itself, such as
+    /// a tap on the status bar. iOS 17 can't say, and nothing is reported there.
+    @ViewBuilder func onPageMoving(_ changed: @escaping (Bool) -> Void) -> some View {
+        if #available(iOS 18.0, *) {
+            onScrollPhaseChange { _, phase in changed(phase != .idle) }
+        } else {
+            self
+        }
+    }
     /// Says whether the user is moving the page: dragging it or letting a flick run out. A finger that rests or taps is
     /// not moving it, so pressing a run of steps at the bottom still keeps the page there. iOS 17 can't say, so there the
     /// page follows as it did before.
@@ -689,9 +1567,10 @@ private struct ThreadHero: View, Equatable {
         a.ref == b.ref && a.thread == b.thread && a.place == b.place && a.watched == b.watched && a.pullRequest == b.pullRequest
     }
     var body: some View {
+        let _ = BenchProbe.body("ThreadHero")
         let chips = GitChips(thread?.worktree)
         VStack(alignment: .leading, spacing: 0) {
-            Text(thread?.title ?? String(localized: "Thread", comment: "Title for a thread that has no title yet"))
+            Text(thread?.shownTitle ?? String(localized: "Thread", comment: "Title for a thread that has no title yet"))
                 .font(.sotto(.display, .bold))
                 .headingTracking(-0.6)
                 .foregroundStyle(Palette.ink)
@@ -699,6 +1578,13 @@ private struct ThreadHero: View, Equatable {
                 .accessibilityAddTraits(.isHeader)
                 .accessibilityIdentifier("thread-title")
                 .background(edgeReader(\.maxY, titleMoved))
+            // An owlet's role, in the user's words, under its name (ADR-0213).
+            if let role = thread?.owlet?.role, !role.isEmpty {
+                Text(verbatim: role).font(.sotto(.body)).foregroundStyle(Palette.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, Space.s1)
+                    .accessibilityIdentifier("thread-owlet-role")
+            }
             HStack(spacing: 5) {
                 ProviderMarks(providerID: thread?.providerId, watched: watched)
                 Text(place).lineLimit(1).truncationMode(.middle)
@@ -716,9 +1602,9 @@ private struct ThreadHero: View, Equatable {
         .padding(.bottom, Space.s2)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(edgeReader(\.minY, topMoved))
-        .sheet(isPresented: $showingPullRequest) {
+        .duoSheet(isPresented: $showingPullRequest, toFoot: true) {
             if let pullRequest, let number = chips.pullRequest?.number {
-                PullRequestSheet(ref: ref, url: pullRequest.url, number: number)
+                PullRequestSheet(ref: ref, url: pullRequest.url, number: number).overThread()
             }
         }
     }
@@ -732,6 +1618,26 @@ private struct ThreadHero: View, Equatable {
     }
 }
 
+extension AppModel {
+    /// Every project a computer shares, settled ones too: a thread in a settled project still names it.
+    func projectsListed(_ hostID: String) -> [Project] { live[hostID]?.shell?.host.projects ?? [] }
+    /// The name of the project a thread belongs to, where this iPhone lists the thread.
+    func projectTitle(_ ref: ThreadRef) -> String? {
+        guard let id = thread(ref)?.projectId else { return nil }
+        return project(id, on: ref.hostID)?.title
+    }
+    /// Where a thread runs, as every row and card says it (#1861): provider · project · computer, the project only where
+    /// this iPhone lists the thread. The caller names the provider and computer, since Watcher's records name them for
+    /// threads this iPhone may not list.
+    /// An owlet's project is its own folder, named as the desktop names it, `Owlets/Tawny` (ADR-0213).
+    func placeLine(_ ref: ThreadRef, provider: String, computer: String) -> String {
+        let found = thread(ref)
+        let title = found.flatMap { project($0.projectId, on: ref.hostID)?.title }
+        let name = found?.owlet != nil ? title.map(Owlets.folderLabel) : title
+        return [provider, name, computer].compactMap { $0 }.joined(separator: " · ")
+    }
+}
+
 /// The pull request chip where the computer offers the pull request sheet (ADR-0102): the pull request it opens, and the
 /// checks' dot and roll-up from this iPhone's last read of it, nil before its sheet has opened.
 struct PullRequestChip: Equatable {
@@ -741,18 +1647,28 @@ struct PullRequestChip: Equatable {
 }
 
 /// Branch, changed lines and pull request, from the worktree's Git status. The row reads as one sentence; where the
-/// computer offers the pull request sheet, the pull request chip is a button of its own that opens it.
+/// computer offers the pull request sheet, the pull request chip is a button of its own that opens it. The chips wrap
+/// onto a second line when they don't fit: at the largest text sizes a row that couldn't wrap pushed the whole thread
+/// wider than a small iPhone's screen, cutting the first letters off every line (#1848).
 private struct GitChipRow: View {
     let chips: GitChips
     var sheet: PullRequestChip? = nil
     var open: () -> Void = {}
     var body: some View {
         if let sheet, let pullRequest = chips.pullRequest {
-            HStack(spacing: Space.s2) {
-                if chips.branch != nil || chips.changes != nil {
-                    HStack(spacing: Space.s2) { branchAndChanges }
+            ChipLine(squeezesFirst: chips.branch != nil) {
+                // The branch and changes still read as one sentence: the branch chip says both, and the changes chip
+                // speaks only when there is no branch.
+                if let branch = chips.branch {
+                    branchChip(branch)
                         .accessibilityElement(children: .ignore)
                         .accessibilityLabel(chips.spoken(includingPullRequest: false))
+                }
+                if let changes = chips.changes {
+                    changesChip(changes)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(chips.spoken(includingPullRequest: false))
+                        .accessibilityHidden(chips.branch != nil)
                 }
                 Button(action: open) {
                     HStack(spacing: 5) {
@@ -771,7 +1687,6 @@ private struct GitChipRow: View {
                     .contentShape(Capsule())
                 }
                 .buttonStyle(PressStyle())
-                .fixedSize()
                 .accessibilityLabel(Self.spokenPullRequest(pullRequest, rollup: sheet.rollup))
                 .accessibilityIdentifier("pull-request-chip")
             }
@@ -782,7 +1697,7 @@ private struct GitChipRow: View {
     }
 
     /// The pull request chip as VoiceOver reads it, with the checks' roll-up once its sheet has read them.
-    private static func spokenPullRequest(_ pullRequest: GitChips.PullRequest, rollup: String?) -> String {
+    static func spokenPullRequest(_ pullRequest: GitChips.PullRequest, rollup: String?) -> String {
         let number: String = String(pullRequest.number)
         let state: String = pullRequest.stateWord
         guard let rollup else {
@@ -791,41 +1706,100 @@ private struct GitChipRow: View {
         return String(localized: "Show pull request \(number), \(state). Checks: \(rollup)", comment: "The first %@ is the pull request's number, the second its state, the third its checks' roll-up")
     }
 
-    @ViewBuilder private var branchAndChanges: some View {
-        if let branch = chips.branch {
-            GitChip {
-                Image(systemName: "arrow.triangle.branch").font(.system(size: 11, weight: .semibold))
-                Text(verbatim: branch)
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(Palette.ink)
-                    .truncationMode(.middle)
-            }
+    private func branchChip(_ branch: String) -> some View {
+        GitChip {
+            Image(systemName: "arrow.triangle.branch").font(.system(size: 11, weight: .semibold))
+            Text(verbatim: branch)
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(Palette.ink)
+                .truncationMode(.middle)
         }
-        if let changes = chips.changes {
-            GitChip {
-                Text("+\(changes.insertions)").foregroundStyle(Palette.accentText)
-                Text("−\(changes.deletions)").foregroundStyle(Palette.dangerText)
-                (changes.files == 1 ? Text("1 file") : Text("\(changes.files) files"))
-            }
-            .fixedSize()
+    }
+
+    private func changesChip(_ changes: GitChips.Changes) -> some View {
+        GitChip {
+            Text("+\(changes.insertions)").foregroundStyle(Palette.accentText)
+            Text("−\(changes.deletions)").foregroundStyle(Palette.dangerText)
+            (changes.files == 1 ? Text("1 file") : Text("\(changes.files) files"))
         }
     }
 
     /// The row as it is without the sheet: every chip one sentence.
     private var plain: some View {
-        HStack(spacing: Space.s2) {
-            branchAndChanges
+        ChipLine(squeezesFirst: chips.branch != nil) {
+            if let branch = chips.branch { branchChip(branch) }
+            if let changes = chips.changes { changesChip(changes) }
             if let pullRequest = chips.pullRequest {
                 GitChip {
                     Image(systemName: "arrow.triangle.pull").font(.system(size: 11, weight: .semibold))
                     Text("#\(String(pullRequest.number)) \(pullRequest.stateWord)", comment: "A pull request chip: its number, then its state, such as #721 open")
                 }
-                .fixedSize()
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(chips.spoken)
+    }
+}
+
+/// The Git chips on one line while they fit, the first (the branch) giving up width before anything wraps, as the row
+/// always did; when even a squeezed branch leaves no room, as many lines as it takes, each chip no wider than the row.
+/// Chips of different heights share a line's middle.
+private struct ChipLine: Layout {
+    var spacing: CGFloat = Space.s2
+    var squeezesFirst = false
+    /// The narrowest the first chip gets before the row wraps instead: its icon and a few letters of the branch.
+    private static let narrowest: CGFloat = 96
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let frames = arrange(width: proposal.width ?? .infinity, subviews: subviews)
+        return CGSize(width: proposal.width ?? (frames.map(\.maxX).max() ?? 0), height: frames.map(\.maxY).max() ?? 0)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for (subview, frame) in zip(subviews, arrange(width: bounds.width, subviews: subviews)) {
+            subview.place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY), anchor: .topLeading,
+                          proposal: ProposedViewSize(width: frame.width, height: frame.height))
+        }
+    }
+
+    private func arrange(width: CGFloat, subviews: Subviews) -> [CGRect] {
+        var sizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        guard let first = sizes.first else { return [] }
+        let others = sizes.dropFirst().reduce(CGFloat(0)) { $0 + spacing + $1.width }
+        var rows: [[Int]] = [[]]
+        if squeezesFirst, others + min(first.width, Self.narrowest) <= width {
+            if first.width + others > width {
+                sizes[0] = subviews[0].sizeThatFits(ProposedViewSize(width: width - others, height: nil))
+            }
+            rows = [Array(sizes.indices)]
+        } else {
+            var x: CGFloat = 0
+            for index in sizes.indices {
+                if sizes[index].width > width {
+                    sizes[index] = subviews[index].sizeThatFits(ProposedViewSize(width: width, height: nil))
+                }
+                if x > 0 && x + sizes[index].width > width {
+                    rows.append([])
+                    x = 0
+                }
+                rows[rows.count - 1].append(index)
+                x += sizes[index].width + spacing
+            }
+        }
+        var frames = Array(repeating: CGRect.zero, count: sizes.count)
+        var y: CGFloat = 0
+        for row in rows {
+            let height = row.map { sizes[$0].height }.max() ?? 0
+            var x: CGFloat = 0
+            for index in row {
+                let size = sizes[index]
+                frames[index] = CGRect(x: x, y: y + (height - size.height) / 2, width: size.width, height: size.height)
+                x += size.width + spacing
+            }
+            y += height + spacing
+        }
+        return frames
     }
 }
 
@@ -854,13 +1828,21 @@ private struct MessageView: View, Equatable {
     let ref: ThreadRef
     /// Whether its computer hands sent files back to open in Quick Look (`attachment-files`).
     let opensFiles: Bool
+    /// The provider's ID, for its mark beside its name on the Duo.
+    var providerID: String? = nil
+    /// Whether its computer takes videos (`video-staging`, with `attach-any-file`), so sent videos are tiles; elsewhere a
+    /// sent video is the file it was before.
+    var showsVideos = false
     let open: (OpenPhotos) -> Void
     @Environment(\.sottoDensity) private var density
+    @Environment(\.duoLayout) private var duo
     /// Drawn again only when what it shows changes; opening a photo is the same action for every message.
     static func == (a: Self, b: Self) -> Bool {
         a.message == b.message && a.provider == b.provider && a.showsWho == b.showsWho && a.ref == b.ref && a.opensFiles == b.opensFiles
+            && a.providerID == b.providerID && a.showsVideos == b.showsVideos
     }
     var body: some View {
+        let _ = BenchProbe.body("MessageView")
         if message.role == "user" {
             userMessage
         } else if message.role == "assistant" {
@@ -875,16 +1857,19 @@ private struct MessageView: View, Equatable {
     }
 
     /// The user's words in a bubble at the trailing edge, with their photos standing on their own above, as in Messages,
-    /// and under the photos their files, each a pill that opens it in Quick Look where the computer hands files back.
+    /// then their videos as tiles that say where the video is (ADR-0131, November 9 amendment), and under them their files,
+    /// each a pill that opens it in Quick Look where the computer hands files back.
     private var userMessage: some View {
         let attachments = message.attachments ?? []
         let photos = attachments.filter(\.hasPreview)
-        let files = opensFiles ? attachments.filter { !$0.hasPreview && Files.isFile($0) } : []
+        let videos = showsVideos ? attachments.filter { !$0.hasPreview && Videos.isVideo($0) } : []
+        let files = opensFiles ? attachments.filter { !$0.hasPreview && Files.isFile($0) && !(showsVideos && Videos.isVideo($0)) } : []
         return VStack(alignment: .trailing, spacing: Space.s1) {
             SentPhotoButtons(ref: ref, messageID: message.id, photos: photos, open: open)
+            if !videos.isEmpty { SentVideoTiles(ref: ref, videos: videos) }
             if !files.isEmpty { SentFilePills(ref: ref, messageID: message.id, attachments: files) }
-            if !message.text.isEmpty || photos.count + files.count != attachments.count {
-                content(ink: Palette.bubbleInk, drawn: Set(files.map(\.id)))
+            if !message.text.isEmpty || photos.count + videos.count + files.count != attachments.count {
+                content(ink: Palette.bubbleInk, drawn: Set((videos + files).map(\.id)))
                     .padding(.horizontal, Space.s4)
                     .padding(.vertical, Space.dense(Space.s3, density))
                     .background(Palette.bubble, in: bubble)
@@ -900,16 +1885,25 @@ private struct MessageView: View, Equatable {
         VStack(alignment: .leading, spacing: Space.s2) {
             if showsWho {
                 HStack(spacing: Space.s2) {
-                    Text(String(provider.prefix(1)))
-                        .font(.figtree(10, .caption2, .bold))
-                        .foregroundStyle(Palette.accentText)
-                        .frame(width: 18, height: 18)
-                        .background(Palette.accent.opacity(0.22), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        .accessibilityHidden(true)
+                    // On the Duo the provider's own mark stands beside its name, as on the rows, cards and Agents, where
+                    // a lettered tile read like a placeholder (Zach's pick, November 9, 2026, round 4).
+                    if duo != .none, ProviderLogo.asset(providerID) != nil {
+                        ProviderLogo(providerID: providerID)
+                            .foregroundStyle(Palette.ink)
+                            .frame(width: 18, height: 18)
+                    } else {
+                        Text(String(provider.prefix(1)))
+                            .font(.figtree(10, .caption2, .bold))
+                            .foregroundStyle(Palette.accentText)
+                            .frame(width: 18, height: 18)
+                            .background(Palette.accent.opacity(0.22), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .accessibilityHidden(true)
+                    }
                     Text(provider).font(.sotto(.caption, .semibold)).foregroundStyle(Palette.muted)
                 }
             }
-            content(ink: Palette.ink)
+            // A 3D model's line, from a computer that shows them to this iPhone (the Meshy plan's ticket 7), in place of its words.
+            if let line = message.model3d { ModelLine3d(ref: ref, line: line, createdAt: message.createdAt) } else { content(ink: Palette.ink) }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -918,7 +1912,7 @@ private struct MessageView: View, Equatable {
     private func content(ink: ThemeRole, drawn: Set<String> = []) -> some View {
         VStack(alignment: .leading, spacing: Space.s2) {
             if !message.text.isEmpty {
-                MarkdownText(text: message.text).equatable().foregroundStyle(ink)
+                MarkdownText(text: message.text, quotable: message.role == "assistant").equatable().foregroundStyle(ink)
             }
             // A user's photo its computer keeps is drawn above; any other photo is named, and so is a file, with a
             // document symbol (ADR-0131). Only the four photo types are photos: an SVG or a HEIC is a file here.
@@ -937,13 +1931,16 @@ private struct MessageView: View, Equatable {
 /// Drawn again only when its words change; a message streaming in draws again only the blocks its new words changed.
 struct MarkdownText: View, Equatable {
     let text: String
+    /// An agent's reply, whose selected words offer Add to prompt when the page has a reply box (ADR-0129).
+    var quotable = false
     @Environment(\.sottoDensity) private var density
-    static func == (a: Self, b: Self) -> Bool { a.text == b.text }
+    static func == (a: Self, b: Self) -> Bool { a.text == b.text && a.quotable == b.quotable }
     var body: some View {
+        let _ = BenchProbe.body("MarkdownText")
         let blocks = SottoCore.Markdown.cachedBlocks(text)
         VStack(alignment: .leading, spacing: Space.dense(Space.s3, density)) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
-                MarkdownBlockView(block: block, first: index == 0).equatable()
+                MarkdownBlockView(block: block, first: index == 0, quotable: quotable).equatable()
             }
         }
     }
@@ -952,34 +1949,48 @@ struct MarkdownText: View, Equatable {
 private struct MarkdownBlockView: View, Equatable {
     let block: MarkdownBlock
     let first: Bool
-    static func == (a: Self, b: Self) -> Bool { a.first == b.first && a.block == b.block }
+    let quotable: Bool
+    static func == (a: Self, b: Self) -> Bool { a.first == b.first && a.block == b.block && a.quotable == b.quotable }
+    @Environment(\.replyQuoteBox) private var quoteBox
     @Environment(\.sottoTheme) private var theme
     @Environment(\.sottoDensity) private var density
+    @Environment(\.proseScale) private var scale
     var body: some View {
+        let _ = BenchProbe.body("MarkdownBlockView")
         switch block {
         case .heading(let level, let text):
             Text(InlineStyle.render(text, theme: theme))
-                .font(.sotto(level <= 2 ? .lead : .body, .semibold))
+                .font(.sotto(level <= 2 ? .lead : .body, .semibold, times: scale))
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, first ? 0 : Space.dense(Space.s2, density))
                 .accessibilityAddTraits(.isHeader)
         case .paragraph(let text):
-            Text(InlineStyle.render(text, theme: theme))
-                .font(.sotto(.body))
-                .lineSpacing(3)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
+            if quotable, let quoteBox {
+                ReplyText(inline: text, ink: .ink, box: quoteBox)
+            } else {
+                Text(InlineStyle.render(text, theme: theme))
+                    .font(.sotto(.body, times: scale))
+                    .lineSpacing(3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
         case .list(let items):
-            MarkdownListView(items: items).equatable()
+            MarkdownListView(items: items, quoteBox: quotable ? quoteBox : nil).equatable()
         case .code(let language, let code):
             CodeBlockView(language: language, code: code).equatable()
         case .quote(let text):
-            Text(InlineStyle.render(text, theme: theme))
-                .font(.sotto(.body))
-                .foregroundStyle(Palette.muted)
-                .lineSpacing(3)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
+            Group {
+                if quotable, let quoteBox {
+                    ReplyText(inline: text, ink: .muted, box: quoteBox)
+                } else {
+                    Text(InlineStyle.render(text, theme: theme))
+                        .font(.sotto(.body, times: scale))
+                        .foregroundStyle(Palette.muted)
+                        .lineSpacing(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+            }
                 .padding(.leading, Space.s3)
                 .overlay(alignment: .leading) { Capsule().fill(Palette.border).frame(width: 3) }
         case .rule:
@@ -1001,14 +2012,20 @@ private struct MarkdownTableView: View, Equatable {
     @ScaledMetric(relativeTo: .footnote) private var cellWidth: CGFloat = 180
     /// The widest a card's labels run before they wrap, leaving the rest of the row to the value.
     @ScaledMetric(relativeTo: .footnote) private var labelWidth: CGFloat = 140
+    /// On the Duo held sideways, a column whose words run no wider than this keeps them on one line.
+    @ScaledMetric(relativeTo: .footnote) private var shortColumn: CGFloat = 120
+    @Environment(\.duoLayout) private var duo
+    @Environment(\.dynamicTypeSize) private var typeSize
+    /// How wide the cards stand, so a folded table can tell which of its columns fit on one line (`quietColumns`).
+    @State private var cardsWidth: CGFloat = 0
     static func == (a: Self, b: Self) -> Bool { a.table == b.table }
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Radius.md, style: .continuous)
-        // Render each cell's inline Markdown once and hand the results to both `grid` and `cards` inside `ViewThatFits`.
+        // Render each cell's inline Markdown once and hand the results to both `wide` and `cards` inside `ViewThatFits`.
         let renderedHeader = table.header.map { InlineStyle.render($0, theme: theme) }
         let renderedRows = table.rows.map { row in row.map { InlineStyle.render($0, theme: theme) } }
         ViewThatFits(in: .horizontal) {
-            grid(header: renderedHeader, rows: renderedRows)
+            wide(header: renderedHeader, rows: renderedRows)
             cards(header: renderedHeader, rows: renderedRows)
         }
         .background(Palette.code, in: shape)
@@ -1017,6 +2034,47 @@ private struct MarkdownTableView: View, Equatable {
     }
 
     private var columns: Range<Int> { 0..<table.header.count }
+
+    /// The Duo held sideways sizes each column by its words (`ProportionalColumns`); every other phone keeps the grid.
+    @ViewBuilder private func wide(header: [AttributedString], rows: [[AttributedString]]) -> some View {
+        if duo.sideways { proportionalGrid(header: header, rows: rows) } else { grid(header: header, rows: rows) }
+    }
+
+    private func proportionalGrid(header: [AttributedString], rows: [[AttributedString]]) -> some View {
+        ProportionalColumns(columns: table.header.count, cap: cellWidth, shortColumn: shortColumn) {
+            ForEach(columns, id: \.self) { column in
+                proportionalCell(header[column], column: column, header: true)
+            }
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                ForEach(columns, id: \.self) { column in
+                    proportionalCell(row[column], column: column, header: false)
+                }
+            }
+        }
+    }
+
+    /// A cell of the proportional grid; a row under the header carries the hairline above it.
+    private func proportionalCell(_ text: AttributedString, column: Int, header: Bool) -> some View {
+        let layout = table.alignments[column].layout
+        return cellText(text, column: column, header: header)
+            .frame(maxWidth: .infinity, alignment: layout.frame)
+            .padding(.horizontal, Space.s3)
+            .padding(.vertical, Space.dense(Space.s2, density))
+            .frame(maxHeight: .infinity, alignment: .top)
+            .padding(.top, header ? 0 : 1)
+            .overlay(alignment: .top) {
+                if !header { Rectangle().fill(Palette.hairline).frame(height: 1) }
+            }
+    }
+
+    private func cellText(_ text: AttributedString, column: Int, header: Bool) -> some View {
+        Text(text)
+            .font((header ? Font.sotto(.caption, .semibold) : Font.sotto(.small)).monospacedDigit())
+            .foregroundStyle(header ? Palette.muted : Palette.ink)
+            .multilineTextAlignment(table.alignments[column].layout.text)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
+    }
 
     private func grid(header: [AttributedString], rows: [[AttributedString]]) -> some View {
         Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
@@ -1040,12 +2098,7 @@ private struct MarkdownTableView: View, Equatable {
     private func cell(_ text: AttributedString, column: Int, header: Bool) -> some View {
         let layout = table.alignments[column].layout
         return CappedWidth(width: cellWidth) {
-            Text(text)
-                .font((header ? Font.sotto(.caption, .semibold) : Font.sotto(.small)).monospacedDigit())
-                .foregroundStyle(header ? Palette.muted : Palette.ink)
-                .multilineTextAlignment(layout.text)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
+            cellText(text, column: column, header: header)
         }
         .frame(maxWidth: column == 0 ? .infinity : nil, alignment: layout.frame)
         .padding(.horizontal, Space.s3)
@@ -1064,12 +2117,19 @@ private struct MarkdownTableView: View, Equatable {
                 .padding(.vertical, Space.dense(Space.s3, density))
                 .frame(maxWidth: .infinity, alignment: .leading)
         } else {
+            // Folded, once any column fits on the quiet line the table's cards take the shorter form (`quietCard`).
+            let quiet = duo.isFolded ? quietColumns : []
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
                     if index > 0 { Rectangle().fill(Palette.hairline).frame(height: 1) }
-                    card(row, header: header)
+                    if quiet.isEmpty {
+                        card(row, header: header)
+                    } else {
+                        quietCard(table.rows[index], renderedRow: row, header: header, quiet: quiet)
+                    }
                 }
             }
+            .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { cardsWidth = $0 }
         }
     }
 
@@ -1083,23 +2143,29 @@ private struct MarkdownTableView: View, Equatable {
         return line
     }
 
-    /// A card titled by the row's first cell, at the trailing edge when its column is set there.
-    private func card(_ row: [AttributedString], header: [AttributedString]) -> some View {
+    /// A card's title: the row's first cell under its column's small label, at the trailing edge when its column is set
+    /// there.
+    private func cardTitle(_ title: AttributedString, header: AttributedString) -> some View {
         let trailing = table.alignments[0] == .trailing
-        return VStack(alignment: .leading, spacing: Space.s2) {
-            VStack(alignment: trailing ? .trailing : .leading, spacing: Space.s1) {
-                if !table.header[0].source.isEmpty {
-                    Text(header[0])
-                        .font(.sotto(.caption, .semibold))
-                        .foregroundStyle(Palette.muted)
-                }
-                Text(row[0])
-                    .font(.sotto(.body, .semibold).monospacedDigit())
-                    .multilineTextAlignment(trailing ? .trailing : .leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
+        return VStack(alignment: trailing ? .trailing : .leading, spacing: Space.s1) {
+            if !table.header[0].source.isEmpty {
+                Text(header)
+                    .font(.sotto(.caption, .semibold))
+                    .foregroundStyle(Palette.muted)
             }
-            .frame(maxWidth: .infinity, alignment: trailing ? .trailing : .leading)
+            Text(title)
+                .font(.sotto(.body, .semibold).monospacedDigit())
+                .multilineTextAlignment(trailing ? .trailing : .leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+        }
+        .frame(maxWidth: .infinity, alignment: trailing ? .trailing : .leading)
+    }
+
+    /// A card titled by the row's first cell, with every other column a label and its value.
+    private func card(_ row: [AttributedString], header: [AttributedString]) -> some View {
+        VStack(alignment: .leading, spacing: Space.s2) {
+            cardTitle(row[0], header: header[0])
             if row.count > 1 {
                 Grid(alignment: .topLeading, horizontalSpacing: Space.s3, verticalSpacing: Space.s1) {
                     ForEach(1..<row.count, id: \.self) { column in
@@ -1120,6 +2186,86 @@ private struct MarkdownTableView: View, Equatable {
         .padding(.vertical, Space.dense(Space.s3, density))
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
+    }
+
+    /// Folded, a card whose label and value lines made a tall form of every record: its title as before, then its quiet
+    /// columns' fields on one quiet line joined with " · ", each after its column's name, and each other field under its own small
+    /// label at the card's full width (Zach's round 8 pick A, November 10, 2026, with every field named, his pick A on
+    /// December 1, 2026). VoiceOver hears each quiet field's label with its value.
+    private func quietCard(_ row: [MarkdownInline], renderedRow: [AttributedString], header: [AttributedString], quiet: [Int]) -> some View {
+        let fields = quiet.filter { !row[$0].source.isEmpty }
+        let rest = row.indices.dropFirst().filter { !fields.contains($0) && !row[$0].source.isEmpty }
+        return VStack(alignment: .leading, spacing: Space.s2) {
+            VStack(alignment: .leading, spacing: 2) {
+                cardTitle(renderedRow[0], header: header[0])
+                if !fields.isEmpty {
+                    Text(joined(fields, of: row))
+                        .font(.sotto(.small).monospacedDigit())
+                        .foregroundStyle(Palette.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                        .accessibilityLabel(fields.map { spoken(column: $0, of: row) }.joined(separator: ", "))
+                }
+            }
+            ForEach(rest, id: \.self) { column in
+                VStack(alignment: .leading, spacing: 2) {
+                    if !table.header[column].source.isEmpty {
+                        Text(header[column])
+                            .font(.sotto(.caption, .semibold))
+                            .foregroundStyle(Palette.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    value(renderedRow[column], trailing: table.alignments[column] == .trailing)
+                }
+            }
+        }
+        .padding(.horizontal, Space.s4)
+        .padding(.vertical, Space.dense(Space.s3, density))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+
+    /// The columns on a folded card's quiet line at the cards' width (`DuoWords.quietColumns`). The name and the value are
+    /// measured in the faces `joined` draws them in, bold and code included, so a value judged to fit doesn't wrap.
+    private var quietColumns: [Int] {
+        guard cardsWidth > 0 else { return [] }
+        let traits = UITraitCollection(preferredContentSizeCategory: FilledLines.category(typeSize))
+        let nameFont = UIFont.figtree(TextScale.small.size, .footnote, .semibold, traits: traits)
+        let room = cardsWidth - Space.s4 * 2
+        return DuoWords.quietColumns(header: table.header.map(\.text), rows: table.rows.map { $0.map(\.text) }) { column, row in
+            let name = table.header[column].text
+            let named = name.isEmpty ? 0 : ("\(name): " as NSString).size(withAttributes: [.font: nameFont]).width
+            let value = InlineStyle.attributed(table.rows[row][column], ink: .ink, theme: theme, traits: traits,
+                                               scale: TextScale.small.size / TextScale.body.size, textStyle: .footnote).size().width
+            return ceil(named + value) <= room
+        }
+    }
+
+    /// A row's cells on one line, each after its column's name in a heavier weight ("Nov 25 Baseline: 53 of 67 missing"),
+    /// joined with " · ". A column with no name shows its value alone.
+    private func joined(_ columns: [Int], of row: [MarkdownInline]) -> AttributedString {
+        var line = AttributedString()
+        for (index, column) in columns.enumerated() {
+            if index > 0 { line.append(AttributedString(" · ")) }
+            let header = table.header[column]
+            if !header.source.isEmpty {
+                var name = InlineStyle.render(header, theme: theme)
+                name.append(AttributedString(": "))
+                // Code and key chords keep their own face; the rest of the name takes the semibold one.
+                var semibold = AttributeContainer()
+                semibold[AttributeScopes.SwiftUIAttributes.FontAttribute.self] = Font.sotto(.small, .semibold).monospacedDigit()
+                name.mergeAttributes(semibold, mergePolicy: .keepCurrent)
+                line.append(name)
+            }
+            line.append(InlineStyle.render(row[column], theme: theme))
+        }
+        return line
+    }
+
+    /// What VoiceOver says for one field: its column's name, then its value, or the value alone when the column has none.
+    private func spoken(column: Int, of row: [MarkdownInline]) -> String {
+        let name = table.header[column].text
+        return name.isEmpty ? row[column].text : "\(name), \(row[column].text)"
     }
 
     /// A card's value; a centred column reads as leading, since a card has no column to centre it in.
@@ -1157,17 +2303,80 @@ private struct CappedWidth: Layout {
     }
 }
 
+/// A table's cells, row by row, `columns` to a row, on the Duo held sideways (the Duo design climb's round 6): each
+/// column takes the width in proportion to how wide its words run on one line, so a short column doesn't stand wide while
+/// a long one wraps narrow. A column whose words fit `shortColumn` keeps them on one line. Its ideal width is the grid's,
+/// each column's words up to `cap`, so the table takes the grid's place, or the cards', under the same test.
+private struct ProportionalColumns: Layout {
+    let columns: Int
+    let cap: CGFloat
+    let shortColumn: CGFloat
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard columns > 0 else { return .zero }
+        let natural = naturalWidths(subviews)
+        let width = proposal.width ?? natural.reduce(CGFloat(0)) { $0 + min($1, cap) }
+        let heights = rowHeights(subviews, widths: shares(natural, in: width))
+        return CGSize(width: width, height: heights.reduce(0, +))
+    }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard columns > 0 else { return }
+        let widths = shares(naturalWidths(subviews), in: bounds.width)
+        var y = bounds.minY
+        for (row, height) in rowHeights(subviews, widths: widths).enumerated() {
+            var x = bounds.minX
+            for column in 0..<columns where row * columns + column < subviews.count {
+                subviews[row * columns + column].place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(width: widths[column], height: height))
+                x += widths[column]
+            }
+            y += height
+        }
+    }
+    /// Each column's widest cell with its words on one line.
+    private func naturalWidths(_ subviews: Subviews) -> [CGFloat] {
+        var widths = Array(repeating: CGFloat(0), count: columns)
+        for (index, view) in subviews.enumerated() {
+            widths[index % columns] = max(widths[index % columns], view.sizeThatFits(.unspecified).width)
+        }
+        return widths
+    }
+    /// The width shared in proportion to the columns' words; a column whose share would wrap words that fit
+    /// `shortColumn` keeps that width instead, and the rest share what is left.
+    private func shares(_ natural: [CGFloat], in width: CGFloat) -> [CGFloat] {
+        let floors = natural.map { min($0, shortColumn) }
+        var held = Set<Int>()
+        while true {
+            let open = natural.indices.filter { !held.contains($0) }
+            let room = width - held.reduce(CGFloat(0)) { $0 + floors[$1] }
+            let words = open.reduce(CGFloat(0)) { $0 + natural[$1] }
+            guard words > 0 else { return floors }
+            let short = open.filter { natural[$0] * room / words < floors[$0] }
+            if short.isEmpty { return natural.indices.map { held.contains($0) ? floors[$0] : natural[$0] * room / words } }
+            held.formUnion(short)
+        }
+    }
+    /// Each row as tall as its tallest cell at its column's width.
+    private func rowHeights(_ subviews: Subviews, widths: [CGFloat]) -> [CGFloat] {
+        stride(from: 0, to: subviews.count, by: columns).map { start in
+            (start..<min(start + columns, subviews.count)).reduce(CGFloat(0)) { tallest, index in
+                max(tallest, subviews[index].sizeThatFits(ProposedViewSize(width: widths[index - start], height: nil)).height)
+            }
+        }
+    }
+}
+
 /// A list with hanging indents: the marker in its own column, muted, and the words aligned after it.
 private struct MarkdownListView: View, Equatable {
     let items: [MarkdownListItem]
+    /// Set when the list is in an agent's reply on a page with a reply box (ADR-0129).
+    let quoteBox: ReplyQuoteBox?
     @Environment(\.sottoDensity) private var density
     @ScaledMetric(relativeTo: .body) private var digit: CGFloat = 9
-    static func == (a: Self, b: Self) -> Bool { a.items == b.items }
+    static func == (a: Self, b: Self) -> Bool { a.items == b.items && a.quoteBox == b.quoteBox }
     var body: some View {
         let width = markerWidth
         VStack(alignment: .leading, spacing: Space.dense(Space.s2, density)) {
             ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                MarkdownListItemRow(item: item, width: width).equatable()
+                MarkdownListItemRow(item: item, width: width, quoteBox: quoteBox).equatable()
             }
         }
     }
@@ -1190,71 +2399,165 @@ private struct MarkdownListView: View, Equatable {
 private struct MarkdownListItemRow: View, Equatable {
     let item: MarkdownListItem
     let width: CGFloat
+    let quoteBox: ReplyQuoteBox?
     @Environment(\.sottoTheme) private var theme
-    static func == (a: Self, b: Self) -> Bool { a.item == b.item && a.width == b.width }
+    @Environment(\.proseScale) private var scale
+    static func == (a: Self, b: Self) -> Bool { a.item == b.item && a.width == b.width && a.quoteBox == b.quoteBox }
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: Space.s2) {
             marker
-            Text(InlineStyle.render(item.text, theme: theme))
-                .font(.sotto(.body))
-                .lineSpacing(3)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
+            if let quoteBox {
+                ReplyText(inline: item.text, ink: .ink, box: quoteBox)
+            } else {
+                Text(InlineStyle.render(item.text, theme: theme))
+                    .font(.sotto(.body, times: scale))
+                    .lineSpacing(3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
         }
         .padding(.leading, CGFloat(item.depth) * (width + Space.s2))
     }
     @ViewBuilder private var marker: some View {
         switch item.marker {
         case .bullet:
-            Text("•").font(.sotto(.body, .bold)).foregroundStyle(Palette.muted)
+            Text("•").font(.sotto(.body, .bold, times: scale)).foregroundStyle(Palette.muted)
                 .frame(width: width, alignment: .center)
                 .accessibilityHidden(true)
         case .number(let number):
-            Text("\(number).").font(.sotto(.body).monospacedDigit()).foregroundStyle(Palette.muted)
+            Text("\(number).").font(.sotto(.body, times: scale).monospacedDigit()).foregroundStyle(Palette.muted)
                 .frame(width: width, alignment: .trailing)
         }
     }
 }
 
-/// Code on the code surface, its language above it and Copy beside that; long lines scroll sideways.
+/// Code that wraps at the block's edge, on the Duo in every posture (Zach, November 9, 2026, the Duo design climb's round
+/// 2): each line that runs past the edge goes on under a ↪, so a wrapped line can't pass for two, and Copy still copies
+/// the code as written. The font is monospaced, so a column is one measured character wide and the breaks are worked out
+/// here, at a space where one falls in the last half of the line.
+private struct WrappedCode: View {
+    let code: String
+    /// The code block's ink; a running step's command takes the conversation's.
+    var ink = Palette.codeInk
+    @State private var width: CGFloat = 0
+    @State private var advance: CGFloat = 0
+    @Environment(\.sottoTheme) private var theme
+    struct Line: Hashable { let text: String; let continued: Bool }
+    var body: some View {
+        let columns = advance > 0 && width > 0 ? max(12, Int((width / advance).rounded(.down))) : Int.max
+        VStack(alignment: .leading, spacing: 3) {
+            ForEach(Array(Self.lines(code, columns: columns).enumerated()), id: \.offset) { _, line in
+                Group {
+                    if line.continued {
+                        Text(verbatim: "↪ ").foregroundStyle(theme.color(.muted)) + Text(verbatim: line.text)
+                    } else {
+                        Text(verbatim: line.text.isEmpty ? " " : line.text)
+                    }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .font(.system(.footnote, design: .monospaced))
+        .foregroundStyle(ink)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { width = $0 }
+        .background(alignment: .topLeading) {
+            Text(verbatim: "MMMMMMMMMM").font(.system(.footnote, design: .monospaced)).fixedSize().hidden()
+                .onGeometryChange(for: CGFloat.self, of: { $0.size.width / 10 }) { advance = $0 }
+        }
+        .textSelection(.enabled)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: code))
+    }
+    /// The code's lines cut to `columns`, a continuation two columns shorter for its ↪.
+    static func lines(_ code: String, columns: Int) -> [Line] {
+        var out: [Line] = []
+        for raw in code.replacingOccurrences(of: "\t", with: "    ").components(separatedBy: "\n") {
+            var rest = Substring(raw)
+            var continued = false
+            repeat {
+                let room = continued ? columns - 2 : columns
+                if rest.count <= room { out.append(Line(text: String(rest), continued: continued)); break }
+                var cut = rest.index(rest.startIndex, offsetBy: room)
+                // A break goes after a space or a path's slash in the line's second half, so a name isn't split in its
+                // middle ("terminal" / "Drawer.test.ts"); only a run with neither is cut at the edge.
+                if let space = rest[..<cut].lastIndex(where: { $0 == " " || $0 == "/" }), rest.distance(from: rest.startIndex, to: space) >= room / 2 {
+                    cut = rest.index(after: space)
+                }
+                out.append(Line(text: String(rest[..<cut]), continued: continued))
+                rest = rest[cut...]
+                continued = true
+            } while !rest.isEmpty
+        }
+        return out
+    }
+}
+
+/// Code on the code surface, its language above it and Copy beside that; long lines scroll sideways. On the Duo they wrap
+/// in every posture instead, each break marked ↪ (`WrappedCode`). Folded or sideways, a block of one or two lines has no
+/// header: Copy stands at the code's right end on its first line and the language goes, where the header had stood as
+/// tall as the code (Zach's round 6 pick A, November 10, 2026).
 private struct CodeBlockView: View, Equatable {
     let language: String?
     let code: String
     @State private var copied = false
+    @Environment(\.duoLayout) private var duo
     static func == (a: Self, b: Self) -> Bool { a.language == b.language && a.code == b.code }
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Radius.md, style: .continuous)
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: Space.s2) {
-                Text(language ?? String(localized: "code", comment: "Label over a code block whose language is not named")).font(.sotto(.caption)).foregroundStyle(Palette.muted).lineLimit(1)
-                Spacer(minLength: Space.s2)
-                Button { copy() } label: {
-                    (copied ? Text("Copied", comment: "A code block's copy control, just after a press") : Text("Copy", comment: "A code block's copy control"))
-                        .font(.sotto(.caption, .semibold))
-                        .foregroundStyle(Palette.accentText)
-                        .padding(.horizontal, Space.s3)
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
+            if short {
+                HStack(alignment: .firstTextBaseline, spacing: Space.s1) {
+                    WrappedCode(code: code).padding(.vertical, Space.s3)
+                    copyButton
                 }
-                .buttonStyle(PressStyle())
-                .accessibilityLabel(copied ? String(localized: "Copied", comment: "A code block's copy control, just after a press") : String(localized: "Copy this code"))
-            }
-            .padding(.leading, Space.s3)
-            .padding(.trailing, Space.s1)
-            Rectangle().fill(Palette.hairline).frame(height: 1)
-            ScrollView(.horizontal, showsIndicators: false) {
-                Text(code)
-                    .font(.system(.footnote, design: .monospaced))
-                    .foregroundStyle(Palette.codeInk)
-                    .lineSpacing(3)
-                    .fixedSize()
-                    .padding(Space.s3)
-                    .textSelection(.enabled)
+                .padding(.leading, Space.s3)
+                .padding(.trailing, Space.s1)
+            } else {
+                HStack(spacing: Space.s2) {
+                    Text(language ?? String(localized: "code", comment: "Label over a code block whose language is not named")).font(.sotto(.caption)).foregroundStyle(Palette.muted).lineLimit(1)
+                    Spacer(minLength: Space.s2)
+                    copyButton
+                }
+                .padding(.leading, Space.s3)
+                .padding(.trailing, Space.s1)
+                Rectangle().fill(Palette.hairline).frame(height: 1)
+                if duo != .none {
+                    WrappedCode(code: code).padding(Space.s3)
+                } else {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        Text(code)
+                            .font(.system(.footnote, design: .monospaced))
+                            .foregroundStyle(Palette.codeInk)
+                            .lineSpacing(3)
+                            .fixedSize()
+                            .padding(Space.s3)
+                            .textSelection(.enabled)
+                    }
+                }
             }
         }
         .background(Palette.code, in: shape)
         .clipShape(shape)
         .overlay(shape.strokeBorder(Palette.hairline, lineWidth: 1))
+    }
+    /// Folded or sideways on the Duo, a block of one or two lines as written, however they wrap.
+    private var short: Bool {
+        guard duo != .none, duo != .upright else { return false }
+        let lines = code.trimmingCharacters(in: .newlines).components(separatedBy: "\n")
+        return lines.count <= 2
+    }
+    private var copyButton: some View {
+        Button { copy() } label: {
+            (copied ? Text("Copied", comment: "A code block's copy control, just after a press") : Text("Copy", comment: "A code block's copy control"))
+                .font(.sotto(.caption, .semibold))
+                .foregroundStyle(Palette.accentText)
+                .padding(.horizontal, Space.s3)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(PressStyle())
+        .accessibilityLabel(copied ? String(localized: "Copied", comment: "A code block's copy control, just after a press") : String(localized: "Copy this code"))
     }
     private func copy() {
         UIPasteboard.general.string = code
@@ -1379,6 +2682,197 @@ private enum InlineStyle {
         renderedCache.setObject(StyledBox(out), forKey: cacheKey)
         return out
     }
+    /// The words as `render` draws them at the body step, for a text view: Figtree in the ink given, code on the code
+    /// surface, a key chord on the raised one, scaled to the text size in `traits` as `textStyle` scales.
+    static func attributed(_ inline: MarkdownInline, ink: ThemeRoleName, theme: ThemeSwatch, traits: UITraitCollection,
+                           scale: CGFloat = 1, textStyle: UIFont.TextStyle = .body) -> NSAttributedString {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 3
+        let regular = UIFont.figtree(TextScale.body.size * scale, textStyle, traits: traits)
+        let bold = UIFont.figtree(TextScale.body.size * scale, textStyle, .bold, traits: traits)
+        let parsed = inline.cachedAttributed()
+        let out = NSMutableAttributedString()
+        for run in parsed.runs {
+            var words = String(parsed[run.range].characters)
+            let intent = run.inlinePresentationIntent ?? []
+            var style: [NSAttributedString.Key: Any] = [.paragraphStyle: paragraph, .foregroundColor: UIColor(theme.color(ink)),
+                                                        .font: intent.contains(.stronglyEmphasized) ? bold : regular]
+            if run.attributes[KeyChordAttribute.self] == true {
+                words = "\u{202F}" + words + "\u{202F}"
+                style[.font] = UIFont.figtree(12.5, .footnote, .semibold, traits: traits)
+                style[.foregroundColor] = UIColor(theme.color(.ink))
+                style[.backgroundColor] = UIColor(theme.color(.raised))
+            } else if intent.contains(.code) {
+                style[.font] = UIFont.monospacedSystemFont(ofSize: UIFont.preferredFont(forTextStyle: .footnote, compatibleWith: traits).pointSize, weight: .regular)
+                style[.foregroundColor] = UIColor(theme.color(.codeInk))
+                style[.backgroundColor] = UIColor(theme.color(.code))
+            }
+            // Figtree has no italic face; the slant stands in for it.
+            if intent.contains(.emphasized) { style[.obliqueness] = 0.18 }
+            if intent.contains(.strikethrough) { style[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
+            if let link = run.link { style[.link] = link }
+            out.append(NSAttributedString(string: words, attributes: style))
+        }
+        return out
+    }
+}
+
+// MARK: - Reply quotes
+
+/// Where words quoted from an agent's reply go: the reply box on the reply's page, by its draft key (ADR-0129). Nil
+/// where no box takes them. Equal by the box, so a page drawing again draws no reply again.
+struct ReplyQuoteBox: Equatable {
+    let key: String
+    /// Adds the words to the box and focuses it; false when they are only white space.
+    let add: @MainActor (String) -> Bool
+    static func == (a: Self, b: Self) -> Bool { a.key == b.key }
+}
+
+private struct ReplyQuoteBoxKey: EnvironmentKey { static let defaultValue: ReplyQuoteBox? = nil }
+
+extension EnvironmentValues {
+    var replyQuoteBox: ReplyQuoteBox? {
+        get { self[ReplyQuoteBoxKey.self] }
+        set { self[ReplyQuoteBoxKey.self] = newValue }
+    }
+}
+
+/// A block of an agent's reply in a read-only text view, so a selection of any part of it offers **Add to prompt**
+/// before Copy, as the desktop's button above a selection does (ADR-0129). SwiftUI's selectable `Text` takes no action
+/// of the app's own. The words are drawn as `InlineStyle` draws them.
+private struct ReplyText: UIViewRepresentable {
+    let inline: MarkdownInline
+    let ink: ThemeRoleName
+    let box: ReplyQuoteBox
+    @Environment(\.sottoTheme) private var theme
+    /// Read so a change of text size draws the words again.
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.proseScale) private var scale
+
+    func makeCoordinator() -> Coordinator { Coordinator(box: box) }
+
+    func makeUIView(context: Context) -> UITextView {
+        BenchProbe.count("textview.make")
+        let view = Words()
+        view.isEditable = false
+        view.isScrollEnabled = false
+        view.backgroundColor = .clear
+        view.textContainerInset = .zero
+        view.textContainer.lineFragmentPadding = 0
+        view.dataDetectorTypes = []
+        view.delegate = context.coordinator
+        view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return view
+    }
+
+    func updateUIView(_ view: UITextView, context: Context) {
+        BenchProbe.count("textview.update")
+        context.coordinator.box = box
+        // Set only when the words or their look change, so a selection survives the page drawing again.
+        let words = InlineStyle.attributed(inline, ink: ink, theme: theme, traits: view.traitCollection, scale: scale)
+        if view.attributedText != words { BenchProbe.count("textview.set"); view.attributedText = words }
+        context.coordinator.installed = MeasuredWords.Words(inline: inline, traits: view.traitCollection, scale: scale)
+        view.linkTextAttributes = [.foregroundColor: UIColor(theme.color(.accentText))]
+        view.tintColor = UIColor(theme.color(.accent))
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
+        // Asked without a width, or with an unbounded one, it answers as Text does: its words on one line.
+        let bounded = proposal.width.flatMap { $0.isFinite ? $0 : nil }
+        // Laying words out is the costly part of a text view, and SwiftUI asks for the same size several times while
+        // a row is made, and again when a row scrolled away is made again. The same words at the same width measure
+        // the same, so each is measured once.
+        let words = MeasuredWords.Words(inline: inline, traits: uiView.traitCollection, scale: scale)
+        let key = MeasuredWords.Key(words: words, width: bounded ?? -1)
+        let fitted: CGSize
+        if let known = MeasuredWords.size(for: key) {
+            fitted = known
+        } else {
+            fitted = BenchProbe.time("textview.measure") {
+                uiView.sizeThatFits(CGSize(width: bounded ?? .greatestFiniteMagnitude, height: .greatestFiniteMagnitude))
+            }
+            // Kept only when the view holds these words: asked before its update, it measured what it held before.
+            if context.coordinator.installed == words { MeasuredWords.keep(fitted, for: key) }
+        }
+        return CGSize(width: bounded ?? ceil(fitted.width), height: fitted.height)
+    }
+
+    /// Reads to VoiceOver, and to the UI journeys, as the words themselves, the way a selectable `Text` does.
+    final class Words: UITextView {
+        override var accessibilityLabel: String? { get { text } set {} }
+        override var accessibilityValue: String? { get { nil } set {} }
+        override var accessibilityTraits: UIAccessibilityTraits { get { .staticText } set {} }
+    }
+
+    static func dismantleUIView(_ view: UITextView, coordinator: Coordinator) {
+        ReplySelection.views.remove(ObjectIdentifier(view))
+    }
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var box: ReplyQuoteBox
+        /// The words the view holds since its last update, which its measured size is kept for.
+        var installed: MeasuredWords.Words?
+        init(box: ReplyQuoteBox) { self.box = box }
+
+        func textViewDidChangeSelection(_ textView: UITextView) {
+            if textView.selectedRange.length > 0 {
+                ReplySelection.views.insert(ObjectIdentifier(textView))
+            } else {
+                ReplySelection.views.remove(ObjectIdentifier(textView))
+            }
+        }
+
+        func textView(_ textView: UITextView, editMenuForTextIn range: NSRange, suggestedActions: [UIMenuElement]) -> UIMenu? {
+            // A key chord's narrow spaces are drawing, not words.
+            let words = (textView.text as NSString).substring(with: range).replacingOccurrences(of: "\u{202F}", with: "")
+            guard !words.allSatisfy(\.isWhitespace) else { return nil }
+            let box = box
+            let add = UIAction(title: String(localized: "Add to prompt", comment: "Edit menu action on words selected in an agent's reply: adds them to the reply box as a quote"),
+                               image: UIImage(systemName: "text.quote")) { _ in
+                guard box.add(words) else { return }
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                textView.selectedRange = NSRange(location: 0, length: 0)
+            }
+            return UIMenu(children: [add] + suggestedActions)
+        }
+    }
+}
+
+/// Reply text views' measured sizes, by everything that sizes their words: the Markdown, the text size and Bold Text
+/// that pick `InlineStyle`'s fonts, and the width they were measured at. Colour, from the theme and the ink, sizes nothing.
+@MainActor private enum MeasuredWords {
+    struct Words: Equatable, Hashable {
+        let inline: MarkdownInline
+        let size: UIContentSizeCategory
+        let weight: UILegibilityWeight
+        let scale: CGFloat
+        init(inline: MarkdownInline, traits: UITraitCollection, scale: CGFloat) {
+            self.inline = inline
+            size = traits.preferredContentSizeCategory
+            weight = traits.legibilityWeight
+            self.scale = scale
+        }
+    }
+    struct Key: Hashable {
+        let words: Words
+        let width: CGFloat
+    }
+    private static var sizes: [Key: CGSize] = [:]
+    private static var bytes = 0
+    static func size(for key: Key) -> CGSize? { sizes[key] }
+    static func keep(_ size: CGSize, for key: Key) {
+        // A reply streaming in is a new entry with every word, so the Markdown the entries hold is what bounds them: the
+        // cache starts again rather than growing past 4,000 entries or 2 MB of Markdown.
+        let cost = key.words.inline.source.utf8.count
+        if sizes.count >= 4_000 || bytes + cost > 2_000_000 { sizes = [:]; bytes = 0 }
+        sizes[key] = size
+        bytes += cost
+    }
+}
+
+/// The reply text views holding a selection, so the page keeps their rows where they are while words are selected.
+enum ReplySelection {
+    static var views: Set<ObjectIdentifier> = []
 }
 
 // MARK: - Steps
@@ -1387,6 +2881,14 @@ private enum InlineStyle {
 /// through it, the line shows the working words with a slow light crossing them, and VoiceOver hears the step running
 /// now; once it has ended, how many steps it had and how long they took, quietly. A press opens the steps in place
 /// under their guide, and another folds them.
+/// What a run needs to show its steps' pictures in their lines (ADR-0170, pictures in steps): the thread they are read
+/// from, who made them, for the viewer's callouts, and how the viewer opens. Nil where a computer keeps no pictures.
+struct RunPictures {
+    let ref: ThreadRef
+    let by: String?
+    let open: (OpenPhotos) -> Void
+}
+
 private struct FoldedRun: View, Equatable {
     let runID: String
     let steps: [Activity]
@@ -1395,30 +2897,43 @@ private struct FoldedRun: View, Equatable {
     let open: Bool
     /// The conversation ends on this run, so the line's reach stays inside the page's end.
     let last: Bool
+    var pictures: RunPictures? = nil
     let toggle: () -> Void
     /// Drawn again only when what it shows changes; a press does the same for its run every time.
     static func == (a: Self, b: Self) -> Bool {
         a.runID == b.runID && a.steps == b.steps && a.seconds == b.seconds && a.working == b.working && a.open == b.open
-            && a.last == b.last
+            && a.last == b.last && a.pictures?.ref == b.pictures?.ref && a.pictures?.by == b.pictures?.by
     }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// The video the folded line's strip set playing under it.
+    @State private var playing: String?
 
     var body: some View {
+        let _ = BenchProbe.body("FoldedRun")
+        // Folded, the line shows the newest pictures of all its steps at its end; open, each step shows its own.
+        let items = pictures == nil || open ? [] : StepPictures.inSteps(steps)
         VStack(alignment: .leading, spacing: 0) {
-            Button(action: toggle) {
-                if working {
-                    WorkingLine(open: open)
-                } else {
-                    summaryLine
+            HStack(spacing: Space.s2) {
+                Button(action: toggle) {
+                    if working {
+                        WorkingLine(open: open)
+                    } else {
+                        summaryLine
+                    }
+                }
+                .buttonStyle(FoldLineStyle())
+                .accessibilityLabel(StepRun.press(count: steps.count, open: open))
+                .accessibilityValue(spoken)
+                .accessibilityAddTraits(open ? .isSelected : [])
+                .accessibilityIdentifier("steps-run-\(runID)")
+                if let pictures, !items.isEmpty {
+                    Spacer(minLength: Space.s2)
+                    StepPictureStrip(ref: pictures.ref, items: items, run: steps, by: pictures.by, playing: $playing, open: pictures.open)
                 }
             }
-            .buttonStyle(FoldLineStyle())
-            .accessibilityLabel(StepRun.press(count: steps.count, open: open))
-            .accessibilityValue(spoken)
-            .accessibilityAddTraits(open ? .isSelected : [])
-            .accessibilityIdentifier("steps-run-\(runID)")
+            if let pictures, !items.isEmpty { StepPictureVideo(ref: pictures.ref, items: items, playing: playing) }
             if open {
-                StepTrail(steps: steps)
+                StepTrail(steps: steps, pictures: pictures)
                     .padding(.top, working ? Space.s2 : Space.s1)
                     .padding(.bottom, Space.s3 + Space.s1)
                     .transition(trailTransition)
@@ -1466,6 +2981,7 @@ private struct WorkingLine: View {
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
+        let _ = BenchProbe.body("WorkingLine")
         HStack(spacing: Space.s2) {
             if still {
                 Light(tone: .accent, size: 7, breathing: false)
@@ -1622,7 +3138,7 @@ final class GlowWordsView: LoopingView {
         if window == nil {
             timer?.invalidate()
             timer = nil
-        } else if timer == nil {
+        } else if timer == nil, !DebugFlags.still {
             // The timer holds this view until it leaves the window, where it stops.
             let next = Timer(timeInterval: WorkingWords.seconds, target: self, selector: #selector(nextWord), userInfo: nil, repeats: true)
             next.tolerance = 0.2
@@ -1653,7 +3169,7 @@ private struct FoldChevron: View {
     let open: Bool
     var body: some View {
         Image(systemName: "chevron.right")
-            .font(.system(size: 11, weight: .semibold))
+            .iconFont(11, weight: .semibold)
             .foregroundStyle(Palette.muted)
             .rotationEffect(.degrees(open ? 90 : 0))
             .accessibilityHidden(true)
@@ -1676,11 +3192,12 @@ private struct FoldLineStyle: ButtonStyle {
 /// A run of steps between two messages: small muted lines under a faint guide, quieter than the messages.
 private struct StepTrail: View {
     let steps: [Activity]
+    var pictures: RunPictures? = nil
     @Environment(\.sottoTheme) private var theme
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(steps) { record in
-                StepLine(record: record).equatable()
+                StepLine(record: record, run: steps, pictures: pictures).equatable()
             }
         }
         .padding(.vertical, 2)
@@ -1699,29 +3216,104 @@ private struct StepTrail: View {
 /// has a spinner and its time ticks.
 private struct StepLine: View, Equatable {
     let record: Activity
+    /// The run the step is in, which a viewer opened from its pictures steps through.
+    var run: [Activity] = []
+    var pictures: RunPictures? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    static func == (a: Self, b: Self) -> Bool { a.record == b.record }
+    /// The mark's room, which grows with the step's words so a sub-agent's Bot, which grows too, keeps clear of them.
+    @ScaledMetric(relativeTo: .caption) private var markRoom: CGFloat = 16
+    @Environment(\.duoLayout) private var duo
+    /// The video the step's strip set playing under its line.
+    @State private var playing: String?
+    static func == (a: Self, b: Self) -> Bool {
+        a.record == b.record && a.run == b.run && a.pictures?.ref == b.pictures?.ref && a.pictures?.by == b.pictures?.by
+    }
     var body: some View {
-        HStack(spacing: 7) {
-            mark.frame(width: 16, height: 16)
-            Text(verbatim: record.title)
-                .font(.sotto(.caption, .semibold))
-                .foregroundStyle(verbStyle)
-                .lineLimit(1)
-                .layoutPriority(1)
+        let _ = BenchProbe.body("StepLine")
+        // The step's pictures sit at its line's end, before its time (ADR-0170, pictures in steps).
+        let items = pictures == nil ? [] : StepPictures.inSteps([record])
+        VStack(alignment: .leading, spacing: 0) {
+            Group {
+                if duo == .none {
+                    line(items, whole: false)
+                } else if running {
+                    // On the Duo the running step's command always stands on its own line under Running and its timer, a
+                    // size larger and at the conversation's full strength, where beside them it was a fine grey strand
+                    // (Zach's pick A, November 9, 2026, round 5).
+                    stacked(items, strong: true)
+                } else {
+                    // On the Duo a command that doesn't fit beside its step goes whole on a line under it, rather than cut
+                    // in the middle (Zach, November 9, 2026, the Duo design climb's round 2).
+                    ViewThatFits(in: .horizontal) {
+                        line(items, whole: true)
+                        stacked(items, strong: false)
+                    }
+                }
+            }
+            // A line with pictures keeps them apart, so each opens on its own.
+            .accessibilityElement(children: items.isEmpty ? .combine : .contain)
+            .accessibilityIdentifier("step-\(record.id)")
+            if let pictures, !items.isEmpty { StepPictureVideo(ref: pictures.ref, items: items, playing: playing) }
+        }
+    }
+
+    /// The step over two lines: its kind, its pictures and time, then its command whole under them, `strong` a size
+    /// larger in ink.
+    private func stacked(_ items: [StepPictures.Item], strong: Bool) -> some View {
+        VStack(alignment: .leading, spacing: strong ? 3 : 1) {
+            HStack(spacing: 7) {
+                mark.frame(width: markRoom, height: markRoom)
+                verb
+                Spacer(minLength: Space.s2)
+                strip(items)
+                meta
+            }
+            .frame(minHeight: 26)
             if let subject {
-                Text(subject)
-                    .font(.system(.caption2, design: .monospaced))
-                    .foregroundStyle(Palette.muted)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                Group {
+                    if strong {
+                        // A command that runs past the edge wraps as a code block's line does, under a ↪.
+                        WrappedCode(code: subject, ink: Palette.ink)
+                    } else {
+                        subjectText(subject).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(.leading, markRoom + 7)
+            }
+        }
+    }
+
+    /// The step on one line; `whole` keeps the command whole, so it fits or doesn't, where elsewhere it is cut.
+    private func line(_ items: [StepPictures.Item], whole: Bool) -> some View {
+        HStack(spacing: 7) {
+            mark.frame(width: markRoom, height: markRoom)
+            verb
+            if let subject {
+                if whole { subjectText(subject).fixedSize() } else { subjectText(subject).lineLimit(1).truncationMode(.middle) }
             }
             Spacer(minLength: Space.s2)
+            strip(items)
             meta
         }
         .frame(minHeight: 26)
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("step-\(record.id)")
+    }
+
+    @ViewBuilder private func strip(_ items: [StepPictures.Item]) -> some View {
+        if let pictures, !items.isEmpty {
+            StepPictureStrip(ref: pictures.ref, items: items, run: run, by: pictures.by, playing: $playing, open: pictures.open)
+        }
+    }
+    private var verb: some View {
+        Text(verbatim: record.title)
+            .font(.sotto(.caption, .semibold))
+            .foregroundStyle(verbStyle)
+            .lineLimit(1)
+            .layoutPriority(1)
+    }
+    private func subjectText(_ subject: String) -> some View {
+        Text(subject)
+            .font(.system(.caption2, design: .monospaced))
+            .foregroundStyle(Palette.muted)
     }
 
     private var running: Bool { record.status == "running" }
@@ -1733,9 +3325,12 @@ private struct StepLine: View, Equatable {
             } else {
                 ProgressView().controlSize(.mini).tint(Palette.accentText).accessibilityHidden(true)
             }
+        } else if record.kind == "subagent" {
+            // One agent, as the Agents button and the Agents sheet draw it.
+            AgentMark(size: 13, relativeTo: .caption).foregroundStyle(iconStyle)
         } else {
             Image(systemName: icon)
-                .font(.system(size: 11, weight: .semibold))
+                .iconFont(11, weight: .semibold, relativeTo: .footnote)
                 .foregroundStyle(iconStyle)
                 .accessibilityHidden(true)
         }
@@ -1783,7 +3378,6 @@ private struct StepLine: View, Equatable {
         case "tool": return "wrench.and.screwdriver"
         case "reasoning": return "sparkles"
         case "plan": return "checklist"
-        case "subagent": return "person.2"
         case "compaction": return "arrow.down.right.and.arrow.up.left"
         default: return "info.circle"
         }
@@ -1804,6 +3398,27 @@ private struct StepLine: View, Equatable {
 }
 
 // MARK: - Unconfirmed and failed replies
+
+extension View {
+    /// Words on their way: a small spinner in the gutter to the left of their faint bubble, on its line and taking no room,
+    /// so the row is exactly as tall as the message it becomes and nothing on the page moves when the words land. A line
+    /// saying so under the bubble went when they landed and dropped everything above it by its height, 20.5 points
+    /// (Zach, November 4, 2026: "jumps up then back down after the send"; his pick A). VoiceOver reads the words, then
+    /// that they are sending.
+    @ViewBuilder func sendingBeside(_ words: String?) -> some View {
+        if let words {
+            overlay(alignment: .leading) {
+                ProgressView().controlSize(.mini)
+                    .alignmentGuide(.leading) { $0[.trailing] + Space.s2 }
+                    .accessibilityHidden(true)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityValue(Text(words))
+        } else {
+            self
+        }
+    }
+}
 
 /// A reply, answer or stop on its way to the thread's computer, or one it hasn't confirmed. While the computer
 /// hasn't answered, or says it is still carrying it out, it reads as sending and asks nothing of the user.
@@ -1827,19 +3442,24 @@ private struct UnconfirmedRow: View {
             ForEach(files) { file in
                 FilePill(name: file.name, sizeBytes: file.sizeBytes).opacity(0.6).padding(.leading, 48)
             }
-            if let text, !text.isEmpty {
+            let hasWords = !(text ?? "").isEmpty
+            if let text, hasWords {
                 Text(verbatim: text).font(.sotto(.body)).foregroundStyle(Palette.bubbleInk)
                     .padding(.horizontal, Space.s4).padding(.vertical, Space.s3)
                     .background(Palette.bubble.opacity(0.6), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    .sendingBeside(sending ? words.sending : nil)
                     .padding(.leading, 48)
             }
             if sending {
-                HStack(spacing: 6) {
-                    ProgressView().controlSize(.mini)
-                    Text(words.sending)
+                // With no words to sit beside, the spinner keeps its own line.
+                if !hasWords {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.mini)
+                        Text(words.sending)
+                    }
+                    .font(.sotto(.caption)).foregroundStyle(Palette.muted)
+                    .accessibilityElement(children: .combine)
                 }
-                .font(.sotto(.caption)).foregroundStyle(Palette.muted)
-                .accessibilityElement(children: .combine)
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Image(systemName: "exclamationmark.triangle").accessibilityHidden(true)
@@ -1865,6 +3485,8 @@ private struct UnconfirmedRow: View {
         case "steer": return (String(localized: "Steering…", comment: "A queued message being sent into the running turn"), String(localized: "Steer isn’t confirmed. Check the thread before you steer again."))
         case "remove": return (String(localized: "Removing…", comment: "A queued message being taken out of the queue"), String(localized: "Removing isn’t confirmed. Check the thread’s queue before you remove it again."))
         case "compact": return (String(localized: "Compacting…", comment: "A request to compact the thread's context on its way"), String(localized: "Compacting isn’t confirmed. Check the thread before you compact it again."))
+        case "settle": return (String(localized: "Settling…", comment: "A request to settle the thread on its way"), String(localized: "Settling isn’t confirmed. Check the thread before you settle it again."))
+        case "restore": return (String(localized: "Restoring…", comment: "A request to take the thread off the Settled shelf on its way"), String(localized: "Restoring isn’t confirmed. Check the thread before you restore it again."))
         case "babysit": return (String(localized: "Starting babysitting…", comment: "A request to babysit a pull request on its way"), String(localized: "Babysitting isn’t confirmed. Check the pull request before you press it again."))
         case "stop-babysitting": return (String(localized: "Stopping babysitting…", comment: "A request to stop babysitting a pull request on its way"), String(localized: "Stopping babysitting isn’t confirmed. Check the pull request before you press it again."))
         default: return (String(localized: "Sending…", comment: "A reply on its way to the thread's computer"), String(localized: "Not confirmed. Check the thread before you send it again."))
@@ -1908,54 +3530,43 @@ private struct FailedReplyCard: View {
 
 // MARK: - Reply box
 
-/// The reply box in glass over the bottom of the page, with what the computer or the thread needs said above it.
-/// While a request waits, the box offers it instead of the field. Draft text is watched only by the inner `TextField`,
-/// and empty/non-empty presence only by `ReplyTrailingButtons`, so typing never redraws the dock, glass, shadows or
-/// attachment controls.
+/// The reply box floating over the bottom of the page, with what the computer or the thread needs said above it.
+/// While a request waits, the box offers it instead of the field. Draft text is watched only by `ReplyTextField` and
+/// empty/non-empty presence by `DraftPresenceStore`, so typing never redraws the dock, card or attachment controls.
 private struct ReplyDock: View, Equatable {
     @EnvironmentObject var model: AppModel
+    @EnvironmentObject var draftPresenceStore: DraftPresenceStore
     let ref: ThreadRef
+    /// Whether the thread has content or is running, so the box goes small while nothing is being written (ADR-0184).
+    let goesSmall: Bool
     let openRequest: (AgentRequest) -> Void
     /// Drawn again for what it watches itself, not for each new revision of the conversation above it; a request it
     /// offers opens the same way every time.
-    static func == (a: Self, b: Self) -> Bool { a.ref == b.ref }
+    static func == (a: Self, b: Self) -> Bool { a.ref == b.ref && a.goesSmall == b.goesSmall }
     @FocusState private var focused: Bool
-    @Environment(\.sottoTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var sent = 0
+    @State private var stopped = 0
+    /// Watched for which box listens, which changes only as dictation starts and stops.
+    @ObservedObject private var dictation = Dictation.shared
 
     var body: some View {
+        let _ = BenchProbe.body("ReplyDock")
         VStack(spacing: Space.s2) {
             ComputerBanner(ref: ref)
             if let problem = model.detailProblem, model.online(ref.hostID) {
                 problemNote(problem)
             }
             FollowupStack(ref: ref)
-            // What a Watch press just did, with Undo, in place of what watching means here.
+            // What a Watch press just did, with Undo. What watching means is the lit owl's to say, not a line here
+            // (Zach, October 31, 2026).
             if model.watchNotice?.target == ref { WatchToast(scope: ref) }
-            else if let line = model.watchedLine(ref) { watchedLine(line) }
             dock
         }
         .padding(.horizontal, Space.s3)
         .padding(.top, Space.s2)
         .padding(.bottom, Space.s2)
-    }
-
-    /// What watching means here: Watcher keeps the thread going, and only steers while the user's own turn runs; or, on a
-    /// computer that keeps no standing watches, that a direct instruction here takes the thread over from Watcher.
-    /// Opening the thread or answering its card changes neither.
-    private func watchedLine(_ words: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            WatcherOwlMark(size: 13).accessibilityHidden(true)
-            Text(words).fixedSize(horizontal: false, vertical: true).paragraphDirection()
-        }
-        .font(.sotto(.small))
-        .foregroundStyle(Palette.muted)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, Space.s4)
-        .padding(.vertical, Space.s2)
-        .glass(in: RoundedRectangle(cornerRadius: Radius.md, style: .continuous))
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("watched-takeover")
     }
 
     private func problemNote(_ problem: String) -> some View {
@@ -2006,93 +3617,67 @@ private struct ReplyDock: View, Equatable {
     }
 
     private var replyField: some View {
-        let photos = model.photos(ref), files = model.files(ref)
-        let shape = RoundedRectangle(cornerRadius: photos.isEmpty && files.isEmpty ? 26 : 22, style: .continuous)
+        let _ = draftPresenceStore.hasText(forKey: ref.id)
         let placeholder = model.thread(ref)?.status == "running" ? String(localized: "Reply while it works") : String(localized: "Reply to this thread")
+        let settings = model.threadSettings(ref)
+        let listening = dictation.key == ref.id
+        // Small unless the user is writing here, or the settings have something to say over the box. The accessibility
+        // text sizes stay full: one row can't hold the prompt at those sizes.
+        let small = goesSmall && !DebugFlags.replyBoxStaysFull && !typeSize.isAccessibilitySize && !focused && !written && !listening
+            && !model.preparingSends.contains(ref.id) && settings?.caption == nil && settings?.notices.isEmpty != false
+        // As in Claude's iPhone app (Zach's pick A, November 1, 2026): photos and files wait inside the card above the
+        // words, and the row under them holds the +, the thread's settings as one pill (ADR-0166), the mic and Send.
+        // What the settings still wait on sits above the card.
+        return VStack(alignment: .leading, spacing: Space.s2) {
+            if let settings { ThreadSettingsLines(ref: ref, panel: settings) }
+            // The trace round the card at the top level of the thread's model, and at Max on Claude under Ultracode
+            // (ADR-0019).
+            ComposerCard(small: small, lit: settings?.atTopEffort == true, focus: { focused = true }) {
+                DraftAttachments(box: .thread(ref))
+            } words: {
+                ReplyTextField(ref: ref, placeholder: placeholder, small: small, listening: listening, focused: $focused)
+            } plus: {
+                if listening { ListeningLine() } else { AttachPhotosButton(box: .thread(ref), small: small) }
+            } pill: {
+                if let settings, !listening { ThreadSettingsPill(ref: ref, panel: settings) }
+            } trailing: {
+                trailingButtons()
+            }
+        }
+        .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.85), value: model.canInterrupt(ref))
+        .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.85), value: written)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: listening)
+    }
+
+    /// Whether the box holds something to send: words, photos or files.
+    private var written: Bool { model.replyHoldsAnything(ref) }
+
+    /// The mic, then Send, which is always there: the accent once the box holds something, dim while it's empty. While
+    /// the turn can be stopped, Stop takes Send's place until something is written; then Stop and Send sit side by side,
+    /// and Send queues for after the turn. Sending while the mic listens stops it. The mic waits while a send's photos are
+    /// made ready.
+    @ViewBuilder private func trailingButtons() -> some View {
+        let interrupts = model.canInterrupt(ref)
         let preparing = model.preparingSends.contains(ref.id)
-        return HStack(alignment: .bottom, spacing: Space.s2) {
-            AttachPhotosButton(box: .thread(ref))
-            // Photos wait inside the reply box, above the words, as in Messages, and files under them as pills.
-            VStack(alignment: .leading, spacing: Space.s2) {
-                if !photos.isEmpty { DraftPhotoStrip(box: .thread(ref)).padding(.top, Space.s1) }
-                if !files.isEmpty { DraftFilePills(ref: ref).padding(.top, photos.isEmpty ? Space.s1 : 0) }
-                if let notice = model.photoNotices[ref.id] {
-                    Text(notice).font(.sotto(.small)).foregroundStyle(Palette.dangerText).fixedSize(horizontal: false, vertical: true).paragraphDirection()
-                        .accessibilityAddTraits(.updatesFrequently)
-                }
-                ReplyTextField(draftKey: ref.id, placeholder: placeholder, disabled: preparing, focused: $focused) {
-                    model.drafts[ref.id] = $0
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            ReplyTrailingButtons(ref: ref)
+        let ready = written || preparing
+        let words = Binding<String>(get: { model.drafts[ref.id] ?? "" }, set: { model.drafts[ref.id] = $0 })
+        HStack(spacing: ComposerMetrics.gap) {
+            DictateButton(key: ref.id, words: words).disabled(preparing)
+            if interrupts { stopButton.transition(.scale(scale: 0.6).combined(with: .opacity)) }
+            if ready || !interrupts { sendButton.transition(.scale(scale: 0.6).combined(with: .opacity)) }
         }
-        .padding(6)
-        .glass(in: shape)
-        .overlay(shape.strokeBorder(theme.color(.accent).opacity(focused ? 0.55 : 0), lineWidth: 1))
-        // Two shadows drawn once each and crossfaded, rather than one live shadow redrawn as the conversation moves under it.
-        .background {
-            ZStack {
-                SoftShadow(shape: shape, color: Color.black.opacity(0.22), radius: 16, y: 8).equatable().opacity(focused ? 0 : 1)
-                SoftShadow(shape: shape, color: theme.color(.accent).opacity(0.35), radius: 18).equatable().opacity(focused ? 1 : 0)
-            }
-        }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.4), value: focused)
-    }
-}
-
-/// Only the reply box's `TextField` subscribes to `DraftStore`, so each keystroke redraws the field alone.
-private struct ReplyTextField: View {
-    @EnvironmentObject var draftStore: DraftStore
-    let draftKey: String
-    let placeholder: String
-    let disabled: Bool
-    var focused: FocusState<Bool>.Binding
-    let setDraft: (String) -> Void
-    private var draft: Binding<String> {
-        Binding(get: { draftStore.text[draftKey] ?? "" }, set: setDraft)
-    }
-    var body: some View {
-        TextField("Reply", text: draft, prompt: Text(placeholder).foregroundStyle(Palette.placeholder), axis: .vertical)
-            .font(.sotto(.body))
-            .foregroundStyle(Palette.ink)
-            .lineLimit(1...6)
-            .focused(focused)
-            .padding(.vertical, 11)
-            .accessibilityLabel("Reply to this thread")
-            .accessibilityIdentifier("thread-reply")
-            // Locked while the reply's photos are staged, so nothing typed now joins it.
-            .disabled(disabled)
-    }
-}
-
-/// Stop and Send/Queue in the reply box: watches `DraftPresenceStore` instead of `DraftStore` so it only redraws on
-/// empty/non-empty transitions rather than on every keystroke.
-private struct ReplyTrailingButtons: View {
-    @EnvironmentObject var model: AppModel
-    @EnvironmentObject var draftPresenceStore: DraftPresenceStore
-    let ref: ThreadRef
-
-    /// Stop while the turn can be stopped, and beside it, once the box holds something, the button that queues it for
-    /// after the turn. Otherwise Send, as before.
-    var body: some View {
-        let stops = model.canInterrupt(ref)
-        let written = draftPresenceStore.hasText(forKey: ref.id) || !model.photos(ref).isEmpty || !model.files(ref).isEmpty
-        if stops { stopButton }
-        if !stops || written { sendButton }
     }
 
+    /// A solid disc the size of Send, with a larger square: on the soft fill it read as a dot (Zach, October 31, 2026).
     private var stopButton: some View {
-        Button { Task { await model.interrupt(ref) } } label: {
-            RoundedRectangle(cornerRadius: 3.5, style: .continuous)
-                .frame(width: 13, height: 13)
-                .frame(width: 44, height: 44)
-                .foregroundStyle(Palette.ink)
-                .background(Palette.fillSoft, in: Circle())
-                .overlay(Circle().strokeBorder(Palette.hairline, lineWidth: 1))
-                .contentShape(Circle())
+        Button { stopped += 1; Task { await model.interrupt(ref) } } label: {
+            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                .frame(width: 12, height: 12)
+                .foregroundStyle(Palette.canvas)
+                .composerDisc(Palette.ink)
         }
         .buttonStyle(PressStyle())
+        .sensoryFeedback(.impact(weight: .medium), trigger: stopped)
         .accessibilityLabel("Stop this turn")
     }
 
@@ -2101,19 +3686,237 @@ private struct ReplyTrailingButtons: View {
         let preparing = model.preparingSends.contains(ref.id)
         let canSend = model.canSendReply(ref)
         let queues = model.queuesReply(ref)
-        return Button { Task { await model.send(ref) } } label: {
+        return Button { SendWatch.press(); sent += 1; dictation.cancel(ref.id); Task { await model.send(ref) } } label: {
             Group {
-                if preparing { ProgressView().tint(Palette.onAccent) }
-                else { Image(systemName: queues ? "text.badge.plus" : "arrow.up").font(.system(size: 17, weight: .semibold)) }
+                if preparing { ProgressView().controlSize(.small).tint(Palette.onAccent) }
+                else { Image(systemName: queues ? "text.badge.plus" : "arrow.up").font(.system(size: 15, weight: .bold)) }
             }
-            .frame(width: 44, height: 44)
             .foregroundStyle(canSend || preparing ? Palette.onAccent : Palette.muted)
-            .background(canSend || preparing ? Palette.accent : Palette.fillSoft, in: Circle())
-            .contentShape(Circle())
+            .composerDisc(canSend || preparing ? AnyShapeStyle(Palette.accent) : AnyShapeStyle(Palette.fillSoft))
         }
         .buttonStyle(PressStyle())
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: canSend)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: queues)
+        .sensoryFeedback(.impact(flexibility: .soft), trigger: sent)
         .disabled(!canSend)
         .accessibilityLabel(queues ? (preparing ? String(localized: "Queuing reply") : String(localized: "Queue for after this turn")) : (preparing ? String(localized: "Sending reply") : String(localized: "Send reply")))
+        .accessibilityIdentifier("thread-send")
+    }
+}
+
+/// Only the reply box's `TextField` subscribes to `DraftStore`, so each keystroke redraws the field alone.
+private struct ReplyTextField: View {
+    @EnvironmentObject var model: AppModel
+    @EnvironmentObject var draftStore: DraftStore
+    let ref: ThreadRef
+    let placeholder: String
+    let small: Bool
+    let listening: Bool
+    var focused: FocusState<Bool>.Binding
+    private var draft: Binding<String> {
+        Binding(get: { draftStore.text[ref.id] ?? "" }, set: { model.drafts[ref.id] = $0 })
+    }
+    var body: some View {
+        TextField("Reply", text: draft, prompt: Text(placeholder).foregroundStyle(Palette.placeholder), axis: .vertical)
+            .font(.sotto(.body))
+            .foregroundStyle(Palette.ink)
+            .lineLimit(small ? 1...1 : 1...6)
+            .focused(focused)
+            // Words added from a reply put the caret after them, here (ADR-0129).
+            .onChange(of: draftStore.focus) { _, focus in if focus?.key == ref.id { focused.wrappedValue = true } }
+            .accessibilityLabel("Reply to this thread")
+            .accessibilityIdentifier("thread-reply")
+            .pasteAttaches(to: .thread(ref))
+            .onChange(of: model.focusRequest, initial: true) { if model.focusRequest == ref.id { model.focusRequest = nil; focused.wrappedValue = true } }
+            // Locked while the reply's photos are staged, so nothing typed now joins it, and while the mic writes in it.
+            .disabled(model.preparingSends.contains(ref.id) || listening)
+    }
+}
+
+/// The thread's model, effort, speed and permissions as one pill in the reply box's row (ADR-0166, amended November 1,
+/// 2026: Zach's picks A and C). It shows the model with its provider's logo and the effort dimmer after it, and opens the
+/// settings sheet: the model in use, the models starred on this iPhone that the thread's provider offers, the provider
+/// closed until pressed, then Effort, Speed and Permissions, each a row saying what it is set to. What the agent would
+/// refuse is held as the chips were: the whole pill during a turn, while the thread waits on the user and while a
+/// permission change goes unconfirmed, its hint saying why; the model and effort alone where the provider changes only a
+/// started thread's permissions.
+private struct ThreadSettingsPill: View {
+    @EnvironmentObject var model: AppModel
+    let ref: ThreadRef
+    let panel: ThreadSettingsPanel
+    @State private var picks = 0
+    @State private var open = false
+
+    var body: some View {
+        let pressable = ThreadSettingKind.allCases.contains { panel.pressable($0) }
+        let speedName = panel.speeds.isEmpty ? nil : ThreadSettings.speedName(panel.speed, offered: panel.speeds)
+        Button { open = true } label: {
+            ComposerPill(providerID: panel.providerID, model: panel.model?.name ?? "", effort: effortName, speed: panel.speed,
+                         shield: panel.permission == "full-access" ? .full : panel.permissionGrants ? .grants : .asks,
+                         pending: panel.permissionPending)
+        }
+        .buttonStyle(PressStyle())
+        .disabled(!pressable)
+        .opacity(pressable ? 1 : 0.55)
+        .sensoryFeedback(.selection, trigger: picks)
+        .accessibilityLabel(String(localized: "Thread settings"))
+        .accessibilityValue([panel.model?.name, effortName, speedName, panel.permissionName].compactMap { $0 }.joined(separator: ", "))
+        .accessibilityHint(panel.fixed?.hint ?? String(localized: "Opens this thread’s model, effort, speed and permissions"))
+        .accessibilityIdentifier("thread-settings")
+        .sheet(isPresented: $open) { sheet }
+    }
+
+    private var sheet: some View {
+        ComposerSettingsSheet(title: String(localized: "Thread settings"), current: panel.model,
+                              groups: [ModelGroup(id: panel.providerID ?? panel.provider, name: panel.provider, models: panel.models)],
+                              modelsEnabled: panel.pressable(.model), choose: { choose(.model, $0.id) }) {
+            if panel.effortFixed {
+                Text("\(panel.provider) changes only a started thread’s permissions.", comment: "%@ is the agent's name, such as Devin.")
+            }
+        } foot: {
+            EmptyView()
+        } settings: {
+            effortRow
+            speedRow
+            permissionRow
+        }
+    }
+
+    private var effortName: String? {
+        guard !panel.efforts.isEmpty else { return nil }
+        return panel.effort.isEmpty ? String(localized: "Default effort") : EffortWords.name(panel.effort)
+    }
+
+    /// Chooses a value for the thread, with the light tap a choice makes, and puts the sheet away.
+    private func choose(_ kind: ThreadSettingKind, _ value: String) {
+        picks += 1
+        open = false
+        model.chooseSetting(kind, value, in: ref)
+    }
+
+    private func option(_ name: String, line: String? = nil, chosen: Bool, action: @escaping () -> Void) -> some View {
+        SettingOption(name: name, line: line, chosen: chosen, action: action)
+    }
+
+    @ViewBuilder private var effortRow: some View {
+        if let effortName, let reason = panel.effortFixedReason {
+            FixedSettingRow(name: Text("Effort", comment: "The field for how hard a new thread's model reasons."), value: effortName, reason: reason)
+        } else if let effortName {
+            Menu {
+                ForEach(Array(panel.efforts.enumerated()), id: \.element) { index, level in
+                    option(EffortWords.name(level), line: EffortWords.line(level, index: index, count: panel.efforts.count), chosen: level == panel.effort) {
+                        choose(.effort, level)
+                    }
+                }
+            } label: {
+                SettingRow(name: Text("Effort", comment: "The field for how hard a new thread's model reasons."), value: effortName)
+            }
+            .disabled(!panel.pressable(.effort))
+        }
+    }
+
+    @ViewBuilder private var speedRow: some View {
+        if !panel.speeds.isEmpty {
+            SpeedMenu(speeds: panel.speeds, speed: panel.speed, providerID: panel.providerID) { choose(.speed, $0) }
+                .disabled(!panel.pressable(.speed))
+        }
+    }
+
+    @ViewBuilder private var permissionRow: some View {
+        if !panel.permissions.isEmpty {
+            Menu {
+                ForEach(panel.permissions) { mode in
+                    option(mode.name, line: mode.asks ?? ThreadSettingWords.permissionLine(mode.id, provider: panel.provider, providerID: panel.providerID, computer: model.name(ref.hostID)), chosen: mode.id == panel.permission) {
+                        choose(.permissions, mode.id)
+                    }
+                    .disabled(!panel.mayChoose(mode))
+                }
+                if !panel.mayAnswer {
+                    Text("This iPhone can’t answer on \(model.name(ref.hostID)), so it can only keep this thread asking first.", comment: "%@ is the computer's name.")
+                }
+            } label: {
+                SettingRow(name: Text("Permissions", comment: "The field for the permission mode a new thread starts in."), value: panel.permissionName ?? "")
+            }
+            .disabled(!panel.pressable(.permissions))
+        }
+    }
+}
+
+/// One choice in a setting chip's menu, in a thread's box and in Watcher's. A toggle, so iOS marks the one in force by its
+/// state, which it keeps at the accessibility text sizes where it drops a menu item's images; the line is the item's
+/// second text, its subtitle.
+struct SettingOption: View {
+    let name: String
+    var line: String? = nil
+    let chosen: Bool
+    let action: () -> Void
+    var body: some View {
+        let isOn = Binding(get: { chosen }, set: { if $0 { action() } })
+        if let line {
+            Toggle(isOn: isOn) {
+                Text(verbatim: name)
+                Text(verbatim: line)
+            }
+        } else {
+            Toggle(isOn: isOn) { Text(verbatim: name) }
+        }
+    }
+}
+
+/// A text button in the reply box's row, where Watcher's box offers only its permissions: its value and a small chevron,
+/// no fill at rest (ADR-0113). Drawn 32 points tall and pressed across 44. A change the agent hasn't confirmed draws a
+/// still dot; nothing in the box draws an edge.
+struct SettingChip<Content: View>: View {
+    var pending = false
+    @ViewBuilder let content: Content
+    var body: some View {
+        HStack(spacing: 5) {
+            content
+            Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold)).accessibilityHidden(true)
+            if pending { Circle().fill(Palette.warning).frame(width: 6, height: 6).accessibilityHidden(true) }
+        }
+        .font(.sotto(.small, .medium))
+        .foregroundStyle(Palette.muted)
+        .padding(.horizontal, Space.s2)
+        .frame(minHeight: 32)
+        .frame(minHeight: 44)
+        .contentShape(Rectangle())
+        .padding(.vertical, -6)
+    }
+}
+
+/// Above the reply box: while a permission change waits, what is still in force; after a change the agent refused, why,
+/// with Try again; and a change it never confirmed, with what comes next.
+private struct ThreadSettingsLines: View {
+    @EnvironmentObject var model: AppModel
+    let ref: ThreadRef
+    let panel: ThreadSettingsPanel
+    var body: some View {
+        if panel.caption != nil || !panel.notices.isEmpty {
+            VStack(alignment: .leading, spacing: Space.s2) {
+                if let caption = panel.caption {
+                    Text(caption).font(.sotto(.caption)).foregroundStyle(Palette.muted)
+                        .fixedSize(horizontal: false, vertical: true).paragraphDirection()
+                        .accessibilityIdentifier("thread-settings-in-force")
+                }
+                ForEach(panel.notices) { notice in
+                    HStack(alignment: .firstTextBaseline, spacing: Space.s3) {
+                        Text(notice.text).font(.sotto(.small)).foregroundStyle(Palette.warningText)
+                            .fixedSize(horizontal: false, vertical: true).paragraphDirection()
+                        if notice.retry {
+                            Spacer(minLength: 0)
+                            Button("Try again") { model.retrySetting(notice.kind, in: ref) }
+                                .buttonStyle(PillButtonStyle(kind: .soft, compact: true))
+                                .disabled(!panel.canRetry(notice.kind, wanted: model.threadSettingsPending[ref.id]?.refusals[notice.kind]?.wanted ?? ""))
+                        }
+                    }
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("thread-settings-notice-\(notice.kind.rawValue)")
+                }
+            }
+            .padding(.horizontal, Space.s3)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
 }
 
@@ -2123,6 +3926,7 @@ private struct FollowupStack: View {
     let ref: ThreadRef
     @State private var all = false
     var body: some View {
+        let _ = BenchProbe.body("FollowupStack")
         let items = model.followups(ref)
         if !items.isEmpty {
             let hidden = items.count - FollowupQueue.shownCards
@@ -2151,6 +3955,8 @@ private struct FollowupCard: View {
     @EnvironmentObject var model: AppModel
     let ref: ThreadRef
     let item: Followup
+    @State private var steerPresses = 0
+    @State private var removePresses = 0
     var body: some View {
         let steers = model.steerOffered(item, in: ref)
         let removable = FollowupQueue.removable(item)
@@ -2172,17 +3978,25 @@ private struct FollowupCard: View {
             if steers || removable {
                 HStack(spacing: Space.s2) {
                     if steers {
-                        Button { Task { await model.steer(item, in: ref) } } label: {
+                        Button {
+                            steerPresses += 1
+                            Task { await model.steer(item, in: ref) }
+                        } label: {
                             Label("Steer now", systemImage: "arrow.turn.up.right")
                         }
                         .buttonStyle(PillButtonStyle(kind: .primary))
+                        .sensoryFeedback(.impact(flexibility: .soft), trigger: steerPresses)
                         .disabled(!model.canSteer(item, in: ref))
                         .accessibilityHint("Sends this message now instead of after the turn.")
                     }
                     if removable {
-                        Button("Remove") { Task { await model.removeFollowup(item, in: ref) } }
-                            .buttonStyle(PillButtonStyle(kind: .ghost))
-                            .disabled(!model.canRemove(item, in: ref))
+                        Button("Remove") {
+                            removePresses += 1
+                            Task { await model.removeFollowup(item, in: ref) }
+                        }
+                        .buttonStyle(PillButtonStyle(kind: .ghost))
+                        .sensoryFeedback(.impact(flexibility: .soft), trigger: removePresses)
+                        .disabled(!model.canRemove(item, in: ref))
                             .accessibilityLabel(item.wakeUp == true ? String(localized: "Remove the wake-up from the queue") : String(localized: "Remove this message from the queue"))
                     }
                 }
@@ -2221,6 +4035,40 @@ private struct FollowupCard: View {
 
 // MARK: - Question and permission sheet
 
+extension View {
+    /// A request sheet's heights: half or full, and only full at the accessibility text sizes, where half the screen cut
+    /// the sheet's words off and hid its buttons on a small iPhone.
+    func requestSheetDetents() -> some View { modifier(RequestSheetDetents()) }
+}
+
+private struct RequestSheetDetents: ViewModifier {
+    @Environment(\.dynamicTypeSize) private var typeSize
+    /// How tall the request says it needs to be, on the Duo.
+    @State private var fit: CGFloat?
+    @State private var chosen = PresentationDetent.medium
+    func body(content: Content) -> some View {
+        let heights: Set<PresentationDetent>
+        if typeSize.isAccessibilitySize { heights = [.large] }
+        else if let fit { heights = [.height(fit), .large] }
+        else { heights = [.medium, .large] }
+        return content
+            .onPreferenceChange(RequestSheetFit.self) { height in
+                guard let height, height != fit else { return }
+                if chosen != .large { chosen = .height(height) }
+                fit = height
+            }
+            .presentationDetents(heights, selection: Binding(get: { typeSize.isAccessibilitySize ? .large : chosen }, set: { chosen = $0 }))
+            .presentationDragIndicator(.visible)
+    }
+}
+
+/// How tall a request sheet's words, choices and buttons stand. On the Duo half the screen cut the third choice off with
+/// a band of nothing under the buttons, so the sheet opens exactly this tall (Zach's pick A, November 8, 2026).
+struct RequestSheetFit: PreferenceKey {
+    static let defaultValue: CGFloat? = nil
+    static func reduce(value: inout CGFloat?, nextValue: () -> CGFloat?) { value = nextValue() ?? value }
+}
+
 /// The whole request: its context and every choice, on glass with a warm wash. Nothing is chosen for the user, and a
 /// question is sent only when they press Send answer. It answers the request where it waits: in its own thread, or as a
 /// card in Watcher's page (4B), where the answer is still the user's own, to the thread that asked.
@@ -2232,12 +4080,21 @@ struct RequestSheet: View {
     /// Watched so a card in Watcher's page that is answered or changes elsewhere shows here: Watcher's page publishes on
     /// its own store.
     @EnvironmentObject var watcherStore: WatcherStore
-    @Environment(\.dismiss) var dismiss
+    @Environment(\.dismiss) private var systemDismiss
+    @Environment(\.sheetClose) private var sheetClose
+    @Environment(\.duoLayout) private var duo
+    @Environment(\.colorScheme) private var scheme
     let place: RequestPlace
     let request: AgentRequest
+    /// Closes the sheet: Sotto's own over the page on the Duo held sideways, iOS's anywhere else.
+    private func dismiss() { if let sheetClose { sheetClose() } else { systemDismiss() } }
+    /// The height of what scrolls and of the buttons under it, for the Duo's fit.
+    @State private var wordsHeight: CGFloat = 0
+    @State private var footerHeight: CGFloat = 0
     @State private var answers: [String: QuestionAnswer] = [:]
     @State private var choice: String?
     @State private var text = ""
+    @State private var answered = 0
     /// Questions whose own-answer box is open.
     @State private var writing: Set<String> = []
     /// The question's page open in the in-app browser over the sheet (ADR-0085).
@@ -2250,6 +4107,10 @@ struct RequestSheet: View {
     private var computer: String { model.name(place.hostID) }
     /// The request as the computer holds it now; nil once it is answered or replaced.
     private var current: AgentRequest? { model.waitingRequest(request.id, at: place) }
+    /// Folded, how wide the strip under the clock is. Only the heading keeps clear of it; the choices and the buttons run
+    /// to the sheet's own margin below the clock, where the strip was 95 points of nothing (Zach's pick A, November 9,
+    /// 2026, round 4).
+    private var foldedStrip: CGFloat { if case .folded(let strip) = duo { return strip } else { return 0 } }
 
     var body: some View {
         ScrollView {
@@ -2263,38 +4124,54 @@ struct RequestSheet: View {
             }
             .padding(.horizontal, Space.gutter)
             .padding(.top, Space.s5)
-            .padding(.bottom, Space.s5)
+            .padding(.bottom, choicesMeetFooter ? Space.s2 : Space.s5)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { wordsHeight = $0 }
         }
         .scrollDismissesKeyboard(.interactively)
-        .safeAreaInset(edge: .bottom, spacing: 0) { footer }
+        .ignoresSafeArea(.container, edges: foldedStrip > 0 ? .trailing : [])
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 0) { footer }.onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { footerHeight = $0 }
+                .ignoresSafeArea(.container, edges: foldedStrip > 0 ? .trailing : [])
+        }
+        // iOS adds the bottom safe area to a height detent itself, so it isn't counted here.
+        .preference(key: RequestSheetFit.self, value: duo == .none || wordsHeight == 0 ? nil : wordsHeight + footerHeight)
         .presentationBackground { SheetBackdrop(wash: true) }
+        .environment(\.sottoOnSheet, true)
         .presentationCornerRadius(Radius.xl)
         .onChange(of: current == nil && !model.hasPending(at: place)) { _, gone in if gone { dismiss() } }
         .sheet(item: $opening) { row in SafariPage(url: row.url).ignoresSafeArea() }
+        .sensoryFeedback(.impact(flexibility: .soft), trigger: answered)
     }
 
     @ViewBuilder private func content(_ current: AgentRequest, threadTitle: String, providerID: String?) -> some View {
         let provider = Words.provider(providerID)
         let permission = current.kind == "permission"
         let count = current.questions?.count ?? 0
-        let from = Self.from(permission: permission, count: count, provider: provider, threadTitle: threadTitle)
-        HStack(spacing: Space.s2) {
-            Light(tone: .warning)
-            Text(from).font(.sotto(.small)).foregroundStyle(Palette.muted).lineLimit(2)
+        let from = Self.from(count: count, provider: provider, threadTitle: threadTitle)
+        // Who asks and where is one quiet line over the request, and VoiceOver reads the request first (#1855).
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: Space.s2) {
+                Light(tone: .warning)
+                Text(from).font(.sotto(.small)).foregroundStyle(Palette.muted).lineLimit(2)
+            }
+            .accessibilityElement(children: .combine)
+            // Several questions have no headline: each carries its own, and the text a provider built from them would only
+            // repeat them.
+            if let headline = title(current, provider) {
+                Text(headline)
+                    .font(.sotto(.title, .semibold))
+                    .headingTracking(-0.4)
+                    .foregroundStyle(Palette.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, Space.s3)
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilitySortPriority(1)
+                    .accessibilityIdentifier("request-headline")
+            }
         }
-        .accessibilityElement(children: .combine)
-        // Several questions have no headline: each carries its own, and the text a provider built from them would only
-        // repeat them.
-        if let headline = title(current, provider) {
-            Text(headline)
-                .font(.sotto(.title, .semibold))
-                .headingTracking(-0.4)
-                .foregroundStyle(Palette.ink)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.top, Space.s3)
-                .accessibilityAddTraits(.isHeader)
-        }
+        .padding(.trailing, foldedStrip)
+        .accessibilityElement(children: .contain)
         if !permission, count > 0, let explanation = RequestText.explanation(current) {
             Text(explanation).font(.sotto(.body)).foregroundStyle(Palette.ink).textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true).padding(.top, Space.s3)
@@ -2311,7 +4188,9 @@ struct RequestSheet: View {
                 LinkRows(pages: pages, links: links) { opening = $0 }.padding(.top, Space.s4)
             }
         }
-        if let context = current.context {
+        if permission {
+            permissionBody(current, provider: provider)
+        } else if let context = current.context {
             if let command = context.command { PermissionCommand(command: command).padding(.top, Space.s5) }
             if let cwd = context.cwd { runsIn(cwd) }
             if let details = context.details {
@@ -2319,15 +4198,12 @@ struct RequestSheet: View {
                     .fixedSize(horizontal: false, vertical: true).padding(.top, Space.s4)
             }
         }
-        if permission && current.context?.command == nil {
-            Text(verbatim: current.text).font(.sotto(.body)).foregroundStyle(Palette.ink).textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true).padding(.top, Space.s4)
-        }
         if !current.supported {
             note(String(localized: "This request can’t be answered here. Check the thread, or answer it on \(computer).", comment: "%@ is the computer's name"))
             Button("Not now") { dismiss() }.buttonStyle(PillButtonStyle(kind: .soft, wide: true)).padding(.top, Space.s5)
         } else if !model.mayAnswer(at: place) {
-            note(String(localized: "This iPhone can’t answer on \(computer) yet. Turn on Can answer for it in Sotto on \(computer), or answer there.", comment: "Both %@ are the computer's name; Can answer is a setting's name in Sotto on the computer"))
+            // Pairing lets this iPhone answer (ADR-0033, October 30 amendment), so only a computer from before that says no.
+            note(String(localized: "This request can’t be answered here. Check the thread, or answer it on \(computer).", comment: "%@ is the computer's name"))
             Button("Not now") { dismiss() }.buttonStyle(PillButtonStyle(kind: .soft, wide: true)).padding(.top, Space.s5)
         } else if permission {
             permissionChoices(current)
@@ -2342,24 +4218,60 @@ struct RequestSheet: View {
         }
     }
 
-    /// Who asks, and in which thread, over the headline.
-    private static func from(permission: Bool, count: Int, provider: String, threadTitle: String) -> String {
-        if permission {
-            return String(localized: "Permission for \(provider) in \(threadTitle)", comment: "The first %@ is the agent's name, the second the thread's title")
+    /// What a permission asks: a command under the model's summary of it, or what another request does, on what, with
+    /// every other field in readable lines. The summary is the model's own words, so it is marked as theirs (ADR-0185).
+    @ViewBuilder private func permissionBody(_ current: AgentRequest, provider: String) -> some View {
+        let context = current.context
+        if let command = context?.command {
+            if let context, let summary = context.summary {
+                ModelSummary(heading: RequestText.summaryHeading(context, provider: provider), summary: summary).padding(.top, Space.s3)
+            } else if let context {
+                Text(RequestText.noSummary(context, provider: provider)).font(.sotto(.body)).foregroundStyle(Palette.muted)
+                    .fixedSize(horizontal: false, vertical: true).paragraphDirection().padding(.top, Space.s3)
+            }
+            PermissionCommand(command: command).padding(.top, Space.s4)
+            ForEach(Array((context?.details ?? "").split(separator: "\n").enumerated()), id: \.offset) { _, line in
+                HStack(alignment: .firstTextBaseline, spacing: Space.s2) {
+                    Light(tone: .warning)
+                    Text(verbatim: String(line)).font(.sotto(.body)).foregroundStyle(Palette.ink).textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityElement(children: .combine)
+                .padding(.top, Space.s3)
+            }
+            if let cwd = context?.cwd { runsIn(cwd) }
+        } else {
+            if let context, let summary = context.summary {
+                ModelSummary(heading: RequestText.summaryHeading(context, provider: provider), summary: summary).padding(.top, Space.s3)
+            }
+            // The rest of its words, where its first line is the headline.
+            if let rest = RequestText.permissionLead(current).rest {
+                Text(verbatim: rest).font(.sotto(.body)).foregroundStyle(Palette.ink).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true).padding(.top, Space.s4)
+            }
+            if let target = context?.target {
+                Text(verbatim: target).font(.mono).foregroundStyle(Palette.muted).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true).padding(.top, Space.s1)
+            }
+            if let details = context?.details { PermissionDetails(details: details).padding(.top, Space.s3) }
+            if let cwd = context?.cwd { runsIn(cwd) }
         }
-        if count > 1 {
-            let questions = count == 1
-                ? String(localized: "1 question", comment: "How many questions a request asks")
-                : String(localized: "\(count) questions", comment: "How many questions a request asks")
-            return String(localized: "\(questions) from \(provider) in \(threadTitle)", comment: "The first %@ is how many questions, such as “2 questions”, the second the agent's name, the third the thread's title")
-        }
-        return String(localized: "Question from \(provider) in \(threadTitle)", comment: "The first %@ is the agent's name, the second the thread's title")
     }
 
-    /// The sheet's headline: what a permission is for, a lone question, or a request's own words when it has no
+    /// Who asks, and in which thread, over the headline: "Claude Code · Choose the release target", the same on a
+    /// permission and a question (#1855). Several questions have no headline, so the line counts them first.
+    private static func from(count: Int, provider: String, threadTitle: String) -> String {
+        let place = "\(provider) · \(threadTitle)"
+        guard count > 1 else { return place }
+        let questions = String(localized: "\(count) questions", comment: "How many questions a request asks")
+        return "\(questions) · \(place)"
+    }
+
+    /// The sheet's headline: what a permission asks, a lone question, or a request's own words when it has no
     /// structured questions. Nil for several questions.
     private func title(_ request: AgentRequest, _ provider: String) -> String? {
         if request.kind == "permission" {
+            if let headline = RequestText.permissionLead(request).headline { return headline }
             return request.context?.command != nil
                 ? String(localized: "\(provider) wants to run a command", comment: "%@ is the agent's name")
                 : String(localized: "\(provider) is asking permission", comment: "%@ is the agent's name")
@@ -2426,7 +4338,10 @@ struct RequestSheet: View {
     }
 
     /// Sends against the request as the computer holds it now, never the copy the sheet opened with.
-    private func send(_ current: AgentRequest, choice: String) { Task { await model.answer(current, at: place, choice: choice) } }
+    private func send(_ current: AgentRequest, choice: String) {
+        answered += 1
+        Task { await model.answer(current, at: place, choice: choice) }
+    }
 
     /// Allow once first, then the other allows, then deny and the rest.
     private static func rank(_ choice: PermissionChoice) -> Int {
@@ -2481,14 +4396,78 @@ struct RequestSheet: View {
 
     private func questionField(_ item: Question, showsTitle: Bool, enabled: Bool) -> some View {
         VStack(alignment: .leading, spacing: Space.s2) {
-            if showsTitle {
-                Text(verbatim: item.question).font(.sotto(.body, .semibold)).foregroundStyle(Palette.ink).fixedSize(horizontal: false, vertical: true)
+            if showsTitle && isSkipped(item) {
+                skippedRow(item, enabled: enabled)
+            } else {
+                if showsTitle {
+                    HStack(alignment: .firstTextBaseline, spacing: Space.s2) {
+                        Text(verbatim: item.question).font(.sotto(.body, .semibold)).foregroundStyle(Palette.ink).fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        // A question of several its provider lets the user skip on its own has a Skip of its own (ADR-0135).
+                        if skipsOnItsOwn(item) {
+                            Button("Skip") { answers[item.id] = .skip; if focus == item.id { focus = nil } }
+                                .buttonStyle(PillButtonStyle(kind: .soft, compact: true))
+                                .accessibilityLabel(String(localized: "Skip this question: \(item.question)", comment: "%@ is the question's own words"))
+                                .accessibilityIdentifier("request-skip-\(item.id)")
+                                .disabled(!enabled)
+                        }
+                    }
+                }
+                if let reason = item.unavailableReason {
+                    Text(verbatim: reason).font(.sotto(.small)).foregroundStyle(Palette.muted).fixedSize(horizontal: false, vertical: true)
+                }
+                choices(item).disabled(!enabled)
             }
-            if let reason = item.unavailableReason {
-                Text(verbatim: reason).font(.sotto(.small)).foregroundStyle(Palette.muted).fixedSize(horizontal: false, vertical: true)
-            }
-            choices(item).disabled(!enabled)
         }
+    }
+
+    /// A question skipped on its own folds to one row saying the agent decides, with a way back to answering it (Zach's
+    /// pick, November 6, 2026).
+    private func skippedRow(_ item: Question, enabled: Bool) -> some View {
+        let shape = RoundedRectangle(cornerRadius: Radius.md, style: .continuous)
+        let provider = Words.provider(owner?.providerID)
+        return HStack(alignment: .center, spacing: Space.s3) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: item.question).font(.sotto(.body, .semibold)).foregroundStyle(Palette.ink).fixedSize(horizontal: false, vertical: true)
+                Text(String(localized: "Skipped. \(provider) will use its own judgement.", comment: "Under a skipped question. %@ is the agent's name, such as Claude Code."))
+                    .font(.sotto(.small)).foregroundStyle(Palette.muted).fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .combine)
+            Button("Answer it") { answers[item.id] = nil }
+                .buttonStyle(PillButtonStyle(kind: .soft, compact: true))
+                .accessibilityIdentifier("request-unskip-\(item.id)")
+                .disabled(!enabled)
+        }
+        .padding(Space.s3)
+        .background(Palette.code, in: shape)
+        .accessibilityIdentifier("request-skipped-\(item.id)")
+    }
+
+    private func isSkipped(_ item: Question) -> Bool { answers[item.id]?.skipped == true }
+    /// One question of several that its provider lets the user skip while answering the rest.
+    private func skipsOnItsOwn(_ item: Question) -> Bool {
+        (current?.questions?.count ?? 0) > 1 && item.skippable == true && item.unavailableReason == nil
+    }
+    /// What the user has chosen or written for a question, starting again when it was skipped.
+    private func draft(_ item: Question) -> QuestionAnswer {
+        answers[item.id].flatMap { $0.skipped == true ? nil : $0 } ?? QuestionAnswer()
+    }
+    private func hasAnswer(_ item: Question) -> Bool {
+        guard !isSkipped(item) else { return false }
+        return !(answers[item.id]?.optionIds.isEmpty ?? true) || !(answers[item.id]?.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+    /// Every question at once: the request's own skip where the provider takes one, or each question skipped where only
+    /// that is offered.
+    private func skipsAll(_ request: AgentRequest) -> Bool {
+        guard let questions = request.questions, !questions.isEmpty else { return false }
+        return request.skippable == true || questions.allSatisfy { $0.skippable == true && $0.unavailableReason == nil }
+    }
+    /// The questions Skip the rest would skip: those still open, once another has an answer.
+    private func rest(_ request: AgentRequest) -> [Question] {
+        let questions = request.questions ?? []
+        guard questions.contains(where: hasAnswer) else { return [] }
+        return questions.filter { skipsOnItsOwn($0) && !isSkipped($0) && !hasAnswer($0) }
     }
 
     /// A question's choices and its own-answer box.
@@ -2520,7 +4499,7 @@ struct RequestSheet: View {
     }
 
     private func pick(_ option: RequestOption, in item: Question, chosen: Bool) {
-        var answer = answers[item.id] ?? QuestionAnswer()
+        var answer = draft(item)
         if item.multiSelect {
             if chosen { answer.optionIds.removeAll { $0 == option.id } } else { answer.optionIds.append(option.id) }
         } else {
@@ -2539,7 +4518,7 @@ struct RequestSheet: View {
     /// Opens the box for the user's own words. For a single choice it takes the place of the option chosen; for
     /// several it sits beside them, and closing it takes its words back out.
     private func toggleOwn(_ item: Question) {
-        var answer = answers[item.id] ?? QuestionAnswer()
+        var answer = draft(item)
         if item.multiSelect && writingOwn(item) {
             writing.remove(item.id)
             answer.text = nil
@@ -2556,13 +4535,45 @@ struct RequestSheet: View {
     }
 
     private func ownAnswer(_ item: Question) -> some View {
-        answerField(text: Binding(get: { answers[item.id]?.text ?? "" }, set: { value in
-            var answer = answers[item.id] ?? QuestionAnswer()
+        let text = Binding(get: { answers[item.id]?.text ?? "" }, set: { value in
+            var answer = draft(item)
             answer.text = value
             if !item.multiSelect && !value.isEmpty { answer.optionIds = [] }
             answers[item.id] = answer
-        }), id: item.id, label: String(localized: "Your own answer to: \(item.question)", comment: "%@ is the question's own words"))
+        })
+        let label = String(localized: "Your own answer to: \(item.question)", comment: "%@ is the question's own words")
+        return Group {
+            if item.secret == true {
+                secretField(text: text, id: item.id, label: label)
+            } else {
+                answerField(text: text, id: item.id, label: label)
+            }
+        }
         .disabled(item.unavailableReason != nil)
+    }
+
+    /// A secret answer's box (#2153): one masked line the keyboard neither learns from nor suggests into, held only in
+    /// this view's state like every answer here, with a line saying who keeps the words.
+    private func secretField(text: Binding<String>, id: String, label: String) -> some View {
+        let shape = RoundedRectangle(cornerRadius: Radius.md, style: .continuous)
+        let provider = Words.provider(owner?.providerID)
+        return VStack(alignment: .leading, spacing: Space.s2) {
+            SecureField("Your answer", text: text, prompt: Text("Type your answer").foregroundStyle(Palette.placeholder))
+                .font(.sotto(.body))
+                .foregroundStyle(Palette.ink)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .privacySensitive()
+                .focused($focus, equals: id)
+                .padding(Space.s3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Palette.code, in: shape)
+                .overlay(shape.strokeBorder(focus == id ? Palette.accent.opacity(0.6) : Palette.hairline, lineWidth: 1))
+                .accessibilityLabel(label)
+            Text(verbatim: String(localized: "\(provider) will see this and keep it in its own session file. Sotto does not save it.",
+                                  comment: "Under a masked answer box. %@ is the agent's name, such as Codex."))
+                .font(.sotto(.small)).foregroundStyle(Palette.muted).fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     private func answerField(text: Binding<String>, id: String, label: String) -> some View {
@@ -2582,6 +4593,7 @@ struct RequestSheet: View {
     private func ready(_ request: AgentRequest) -> Bool {
         if let questions = request.questions, !questions.isEmpty {
             return questions.allSatisfy { q in
+                if answers[q.id]?.skipped == true { return q.skippable == true || request.skippable == true }
                 // A required question this iPhone can't answer blocks sending; its reason says why.
                 if q.unavailableReason != nil { return q.required == false }
                 let chosen = !(answers[q.id]?.optionIds.isEmpty ?? true)
@@ -2594,6 +4606,7 @@ struct RequestSheet: View {
     }
 
     private func sendAnswer(_ current: AgentRequest) {
+        answered += 1
         focus = nil
         Task {
             if current.questions?.isEmpty == false { await model.answer(current, at: place, answers: answers) }
@@ -2602,14 +4615,69 @@ struct RequestSheet: View {
         }
     }
 
+    /// Skip the rest, once a question has an answer, and the request's whole Skip (ADR-0135, November 6, 2026). Skip sends
+    /// at once, as on the computer; Skip the rest only marks the open questions skipped, for Send answer to send.
+    @ViewBuilder private func skipLine(_ current: AgentRequest) -> some View {
+        let unanswered = rest(current)
+        let all = skipsAll(current) && !(current.questions ?? []).allSatisfy(isSkipped)
+        if !unanswered.isEmpty || all {
+            HStack(spacing: Space.s2) {
+                if !unanswered.isEmpty {
+                    Button("Skip the rest") { for item in unanswered { answers[item.id] = .skip }; focus = nil }
+                        .buttonStyle(PillButtonStyle(kind: .soft, compact: true))
+                        .accessibilityIdentifier("request-skip-rest")
+                }
+                Spacer(minLength: 0)
+                if all {
+                    Group {
+                        if (current.questions?.count ?? 0) > 1 { Button("Skip all") { skipAll(current) } } else { Button("Skip") { skipAll(current) } }
+                    }
+                    .buttonStyle(PillButtonStyle(kind: .soft, compact: true))
+                    .accessibilityIdentifier("request-skip-all")
+                }
+            }
+            .disabled(!model.canAnswer(current, at: place))
+        }
+    }
+
+    private func skipAll(_ current: AgentRequest) {
+        for item in current.questions ?? [] { answers[item.id] = .skip }
+        sendAnswer(current)
+    }
+
+    /// Whether Not now and Send answer stand in the footer under the question, rather than in what scrolls.
+    private var hasFooter: Bool {
+        guard let current else { return false }
+        return current.kind != "permission" && current.supported && model.mayAnswer(at: place)
+    }
+    /// Folded or sideways, the last choice stands as far above the footer's rule as the choices stand from each other,
+    /// where the page's own 20 points left a band over the footer in a sheet that opens exactly tall enough for its
+    /// choices and its buttons (the Duo design climb's round 8).
+    private var choicesMeetFooter: Bool { duo != .none && duo != .upright && hasFooter }
+    /// Whether Not now is the outline pill: on the Duo in light, and folded or sideways in dark as well.
+    private var notNowRing: Bool { duo != .none && (scheme == .light || duo != .upright) }
+
     /// Not now and Send answer stay in reach under a question, whatever its length.
     @ViewBuilder private var footer: some View {
-        if let current, current.kind != "permission", current.supported, model.mayAnswer(at: place) {
+        if let current, hasFooter {
             VStack(spacing: Space.s2) {
                 sendingLine(current)
+                skipLine(current)
                 HStack(spacing: Space.s2) {
-                    Button("Not now") { dismiss() }.buttonStyle(PillButtonStyle(kind: .soft, wide: true))
-                    Button("Send answer") { sendAnswer(current) }
+                    // On the Duo in light, Not now is a ring on the sheet's own fill, so it can't read as the greyed Send
+                    // answer beside it (Zach's round 6 pick A, November 10, 2026). Folded and sideways it is the ring in
+                    // dark too, where the two had been the same grey pill and Not now's brighter label read as the
+                    // primary (his round 8 pick A, November 10, 2026).
+                    Button("Not now") { dismiss() }
+                        .buttonStyle(PillButtonStyle(kind: notNowRing ? .outline : .soft, wide: true))
+                    // Every question skipped sends a skip, so the button says so (ADR-0135).
+                    Group {
+                        if let questions = current.questions, !questions.isEmpty, questions.allSatisfy(isSkipped) {
+                            if questions.count > 1 { Button("Skip all") { sendAnswer(current) } } else { Button("Skip") { sendAnswer(current) } }
+                        } else {
+                            Button("Send answer") { sendAnswer(current) }
+                        }
+                    }
                         .buttonStyle(PillButtonStyle(kind: .primary, wide: true))
                         .disabled(!model.canAnswer(current, at: place) || !ready(current))
                         .accessibilityIdentifier("request-send-answer")
@@ -2619,7 +4687,8 @@ struct RequestSheet: View {
             .padding(.top, Space.s3)
             .padding(.bottom, Space.s2)
             .background { SheetBackdrop(wash: false) }
-            .overlay(alignment: .top) { Rectangle().fill(Palette.hairline).frame(height: 1) }
+            // The line runs under the folded Duo's strip too, to the sheet's edge, rather than stopping where the strip starts.
+            .overlay(alignment: .top) { Rectangle().fill(Palette.hairline).frame(height: 1).ignoresSafeArea(.container, edges: .horizontal) }
         }
     }
 }
@@ -2657,7 +4726,7 @@ private struct LinkRows: View {
         let shape = RoundedRectangle(cornerRadius: Radius.md, style: .continuous)
         return HStack(spacing: Space.s3) {
             Image(systemName: icon)
-                .font(.system(size: 16, weight: .semibold))
+                .iconFont(16, weight: .semibold)
                 .foregroundStyle(Palette.accentText)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.sotto(.body, .semibold)).foregroundStyle(Palette.ink)
@@ -2669,7 +4738,7 @@ private struct LinkRows: View {
             }
             Spacer(minLength: 0)
             Image(systemName: "arrow.up.right.square")
-                .font(.system(size: 16, weight: .semibold))
+                .iconFont(16, weight: .semibold)
                 .foregroundStyle(Palette.muted)
         }
         .padding(.horizontal, Space.s4)
@@ -2702,6 +4771,7 @@ private struct OptionLabel: View {
     let chosen: Bool
     var multiple = false
     @Environment(\.sottoTheme) private var theme
+    @Environment(\.duoLayout) private var duo
     var body: some View {
         HStack(alignment: .top, spacing: Space.s3) {
             mark.padding(.top, 1)
@@ -2717,16 +4787,68 @@ private struct OptionLabel: View {
         let shape = RoundedRectangle(cornerRadius: multiple ? 6 : 11, style: .continuous)
         return ZStack {
             shape.fill(chosen ? theme.color(.accent) : Color.clear)
-            shape.strokeBorder(chosen ? Color.clear : theme.color(.border), lineWidth: 1.5)
+            // On the Duo an empty mark is a thicker ring in the words' muted grey, where the thin border sank into the
+            // choice's fill (Zach's pick A, November 9, 2026, round 5).
+            shape.strokeBorder(chosen ? Color.clear : theme.color(duo != .none ? .muted : .border), lineWidth: duo != .none ? 2.25 : 1.5)
             Image(systemName: "checkmark")
                 .font(.system(size: 11, weight: .bold))
                 .foregroundStyle(Palette.onAccent)
                 .opacity(chosen ? 1 : 0)
         }
         .frame(width: 22, height: 22)
-        .softShadow(Circle(), color: theme.color(.accent).opacity(0.6), radius: 6, showing: chosen)
+        .glow(Circle(), color: theme.color(.accent), alpha: 0.6, radius: 6, showing: chosen)
         .animation(.easeInOut(duration: 0.25), value: chosen)
         .accessibilityHidden(true)
+    }
+}
+
+/// What a short permission card, which can answer, shows beyond its words: a setting beside a command, or the opening of a
+/// request's change and fields. **Details** opens the whole of it.
+struct CompactPermissionDetails: View {
+    let context: RequestContext?
+    var body: some View {
+        if let details = context?.details, !details.isEmpty {
+            if context?.command != nil {
+                Text(verbatim: details).font(.sotto(.small)).foregroundStyle(Palette.ink).lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, Space.s2)
+            } else {
+                Text(verbatim: details).font(.mono).foregroundStyle(Palette.codeInk).lineLimit(4)
+                    .padding(.horizontal, Space.s3).padding(.vertical, Space.s2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Palette.code, in: RoundedRectangle(cornerRadius: Radius.sm, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: Radius.sm, style: .continuous).strokeBorder(Palette.hairline, lineWidth: 1))
+                    .padding(.top, Space.s2)
+            }
+        }
+    }
+}
+
+/// A summary, under whose words it is: never a headline, since Sotto checked none of them.
+private struct ModelSummary: View {
+    let heading: String
+    let summary: String
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(heading).font(.sotto(.small)).foregroundStyle(Palette.muted)
+            Text(verbatim: summary).font(.sotto(.body)).foregroundStyle(Palette.ink).textSelection(.enabled)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// The rest of what a permission that is not a command asks: its change and every other field, on the code surface.
+private struct PermissionDetails: View {
+    let details: String
+    var body: some View {
+        Text(verbatim: details).font(.mono).foregroundStyle(Palette.codeInk).textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(Space.s3)
+            .background(Palette.code, in: RoundedRectangle(cornerRadius: Radius.md, style: .continuous))
     }
 }
 
@@ -2745,7 +4867,7 @@ private struct PermissionCommand: View {
         .padding(Space.s4)
         .background(Palette.code, in: shape)
         .overlay(shape.strokeBorder(theme.color(.warning).opacity(0.3), lineWidth: 1))
-        .softShadow(shape, color: theme.color(.warning).opacity(0.3), radius: 16, y: 8)
+        .glow(shape, color: theme.color(.warning), alpha: 0.3, radius: 16, y: 8)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Command: \(command)")
     }
@@ -2769,5 +4891,60 @@ struct SheetBackdrop: View {
             if wash { Wash(warm: true, height: 300, drifts: false) }
         }
         .ignoresSafeArea()
+    }
+}
+
+/// The thread page's first use, paid once a second after launch rather than by the first thread opened: a short made-up
+/// thread, read from wire bytes, laid out hidden for a moment and let go. The page's view types, its text views, its date
+/// reader and its decoder are then ready. Opening a long thread took about a fifth less time with it, for about 0.6 s of
+/// work after launch (#1702). It waits while a finger drags or a list glides, so a scroll already under way keeps its
+/// frames; one that starts in the frame its rows are laid out can still meet them.
+struct ThreadPageWarmUp: View {
+    @MainActor private static var done = false
+    @State private var detail: ThreadDetail?
+    var body: some View {
+        Color.clear.overlay(alignment: .topLeading) { if let detail { WarmRows(detail: detail) } }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .task {
+                guard !Self.done else { return }
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled else { return }
+                let data = await Task.detached(priority: .utility) { BenchWire.longDetailFrame(turns: 3, now: Date()) }.value
+                guard case .detail(_, let value)? = try? await Wire.readFrame(data), !Task.isCancelled else { return }
+                // The rows go in during a turn of the main run loop in its default mode, which it leaves while a finger
+                // drags or a list glides, so they aren't set while a scroll is under way.
+                await withCheckedContinuation { (laid: CheckedContinuation<Void, Never>) in
+                    CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue) {
+                        MainActor.assumeIsolated { detail = value }
+                        laid.resume()
+                    }
+                    CFRunLoopWakeUp(CFRunLoopGetMain())
+                }
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                // Cancelled while it waited, the page went out of sight and the rows may never have been laid out.
+                if !Task.isCancelled { Self.done = true }
+                detail = nil
+            }
+    }
+}
+
+private struct WarmRows: View {
+    let detail: ThreadDetail
+    var body: some View {
+        let ref = ThreadRef(hostID: "warm-up", threadID: detail.threadId)
+        let rows = ConversationRow.make(ThreadTimeline.items(messages: detail.messages, activities: detail.activities ?? []), date: Stamp.date)
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(rows) { row in
+                switch row.item {
+                case .message(let message):
+                    MessageView(message: message, provider: "Codex", showsWho: row.showsWho, ref: ref, opensFiles: false) { _ in }.equatable()
+                case .steps(let steps):
+                    FoldedRun(runID: steps.first?.id ?? row.id, steps: steps, seconds: row.seconds, working: false, open: false, last: false) {}
+                        .equatable()
+                }
+            }
+        }
+        .hidden()
     }
 }

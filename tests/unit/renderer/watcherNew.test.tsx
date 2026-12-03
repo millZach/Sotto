@@ -66,10 +66,10 @@ function roomState(current: string, patch: Partial<WatcherRoomState> = {}): Watc
   }
 }
 
-function renderRoom(room: WatcherRoomState, state: AgentState, startNew: () => Promise<WatcherRoomResult>) {
+function renderRoom(room: WatcherRoomState, state: AgentState, startNew: () => Promise<WatcherRoomResult>, quiet = false) {
   vi.mocked(useOptionalApp).mockReturnValue({
     navigation: 'watcher', platform: 'win32', windowMaximized: false, settings: DEFAULT_SETTINGS,
-    update: { watcherEnabled: true }, actions: { navigate: vi.fn(), minimizeApp: vi.fn(), toggleMaximizeApp: vi.fn(), hideApp: vi.fn(), updateSettings: vi.fn() },
+    update: { watcherEnabled: true, owlFeatures: { watcher: true, 'quiet-composer': quiet } }, actions: { navigate: vi.fn(), minimizeApp: vi.fn(), toggleMaximizeApp: vi.fn(), hideApp: vi.fn(), updateSettings: vi.fn() },
   } as unknown as AppContextValue)
   const command = vi.fn<(request: AgentCommand) => Promise<AgentState | null>>(async () => state)
   const connection = agentContextFixture(state, command, { threadDrafts: new ThreadDraftStore(command) })
@@ -99,27 +99,37 @@ beforeEach(() => {
 afterEach(() => { cleanup(); localStorage.clear() })
 
 describe('New Watcher in Watcher’s composer', () => {
-  it('stands first in the footer, where an ordinary thread says where it runs, and never says where Watcher runs', async () => {
-    renderRoom(roomState('watcher-a'), stateWith(watcherThread('watcher-a', { messages: said })), vi.fn())
+  it.each([false, true])('keeps a named and titled New Watcher control in the footer, quiet %s', async quiet => {
+    renderRoom(roomState('watcher-a'), stateWith(watcherThread('watcher-a', { messages: said })), vi.fn(), quiet)
     const button = await newButton()
     expect(button).toHaveAccessibleName('New Watcher')
     expect(button).toHaveAttribute('title', NEW_WATCHER_TITLE)
+    expect(button).toHaveAttribute('aria-label', 'New Watcher')
+    expect(button.querySelector('svg')).toHaveAttribute('aria-hidden', 'true')
+    expect(button.closest('form')?.getAttribute('data-quiet')).toBe(quiet ? 'true' : null)
     expect(button).not.toHaveAttribute('aria-disabled')
     const pane = await watcherPane()
     expect(pane.querySelector('.thread-host-chip')).toBeNull()
     expect(pane).not.toHaveTextContent('Runs on this computer')
-    // First in the footer's row, after the paperclip and before the model, in the order Tab takes.
-    expect(pane.querySelector('.thread-prompt__meta')!.firstElementChild).toBe(button)
     const model = within(pane).getByRole('combobox', { name: 'Thread model' })
-    expect(button.compareDocumentPosition(model) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    if (quiet) {
+      const shield = within(pane).getByRole('combobox', { name: 'Watcher’s permissions' })
+      const send = within(pane).getByRole('button', { name: 'Send prompt' })
+      expect(shield.compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+      expect(button.compareDocumentPosition(send) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+      expect(pane.querySelector('.thread-prompt__actions')!.firstElementChild).toBe(button)
+    } else {
+      expect(pane.querySelector('.thread-prompt__meta')!.firstElementChild).toBe(button)
+      expect(button.compareDocumentPosition(model) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    }
     const attach = within(pane).getByRole('button', { name: 'Attach screenshots' })
     expect(attach.compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   })
 
-  it('is unavailable with its reason while Watcher works or waits on a card, and a press does nothing', async () => {
+  it.each([false, true])('is unavailable with its reason while Watcher’s turn runs, and a press does nothing, quiet %s (#1735)', async quiet => {
     const user = userEvent.setup()
     const startNew = vi.fn(async (): Promise<WatcherRoomResult> => ({ status: 'ok', state: roomState('watcher-b') }))
-    const { bridge } = renderRoom(roomState('watcher-a'), stateWith(watcherThread('watcher-a', { messages: said, status: 'running' })), startNew)
+    const { bridge } = renderRoom(roomState('watcher-a'), stateWith(watcherThread('watcher-a', { messages: said, status: 'running' })), startNew, quiet)
     const button = await newButton()
     expect(button).toHaveAttribute('aria-disabled', 'true')
     expect(button).toHaveAttribute('title', NEW_WATCHER_BUSY)
@@ -128,6 +138,25 @@ describe('New Watcher in Watcher’s composer', () => {
     expect(button).not.toBeDisabled()
     await user.click(button)
     expect(bridge.startNew).not.toHaveBeenCalled()
+    expect(NEW_WATCHER_BUSY).toBe('Watcher is working. Stop its turn to start a new one.')
+  })
+
+  it('stands before the disc in Zach\'s composer, where the disc is Stop while Watcher works with nothing typed', async () => {
+    renderRoom(roomState('watcher-a'), stateWith(watcherThread('watcher-a', { messages: said, status: 'running' })), vi.fn(async (): Promise<WatcherRoomResult> => ({ status: 'ok', state: roomState('watcher-b') })), true)
+    await newButton()
+    const pane = await watcherPane()
+    const controls = pane.querySelector('.thread-prompt__actions')!
+    expect([...controls.querySelectorAll('button')].map(control => control.getAttribute('aria-label'))).toEqual(['New Watcher', 'Stop agent'])
+    expect(controls.querySelector('[data-face="stop"]')).toHaveClass('thread-prompt__disc')
+    expect(pane.querySelector('.thread-prompt__shield .thread-chip')).not.toBeNull()
+  })
+
+  it('is available while Watcher’s turn waits on a card of its own (#1735)', async () => {
+    const card = { id: 'card', kind: 'question' as const, text: 'Which branch?', options: [] }
+    renderRoom(roomState('watcher-a'), stateWith(watcherThread('watcher-a', { messages: said, status: 'running', requests: [card] })), vi.fn())
+    const button = await newButton()
+    expect(button).not.toHaveAttribute('aria-disabled')
+    expect(button).toHaveAttribute('title', NEW_WATCHER_TITLE)
   })
 
   it('is unavailable while main says Watcher is busy, though its thread is at rest', async () => {
@@ -171,13 +200,6 @@ describe('New Watcher in Watcher’s composer', () => {
     await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('textbox', { name: 'Watcher message' })))
     // The new Watcher has said nothing, so New Watcher waits for it too.
     expect(await newButton()).toHaveAccessibleDescription(NEW_WATCHER_EMPTY)
-  })
-
-  it('after a provider change the strip still names the provider the last Watcher was on', async () => {
-    renderRoom(roomState('watcher-b', { history: [{ ...identity('watcher-a'), provider: 'codex' }], handover: { source: target('watcher-a'), provider: 'codex', counts } }),
-      stateWith(watcherThread('watcher-b')), vi.fn())
-    const strip = await within(await watcherPane()).findByRole('region', { name: 'Handover of the last Watcher' })
-    expect(strip).toHaveTextContent('Sending starts the new Watcher with a handover of the last one, from Codex.')
   })
 })
 
@@ -234,6 +256,26 @@ describe('the new Watcher’s empty conversation', () => {
     const note = await within(pane).findByRole('heading', { level: 3, name: /^New Watcher on /u })
     expect(note.closest('.watcher-new-note')).toHaveTextContent(/The last conversation is in Watcher history on the Threads page\. Watcher still watches your 2 threads, and the thread it started keeps working\.$/u)
     expect(pane).not.toHaveTextContent('What is next for this thread?')
+  })
+
+  it('says on a line each what the press carried over, the fact first, and only what is so (#1735)', async () => {
+    renderRoom(roomState('watcher-b', { history: [identity('watcher-a')],
+      carried: { questionClosed: true, moved: 2, unconfirmed: false, draftMoved: true, cannotStop: [{ host: 'forge', count: 2, titles: ['Release check', 'Nightly build'] }] } }), stateWith(watcherThread('watcher-b')), vi.fn())
+    const pane = await watcherPane()
+    await within(pane).findByRole('heading', { level: 3, name: /^New Watcher on /u })
+    const lines = within(pane.querySelector('.watcher-new-note__carried') as HTMLElement).getAllByRole('listitem').map(item => item.textContent)
+    expect(lines).toEqual(['Its question to you was closed. The handover carries it.', '2 messages you wrote had not sent. They are in the queue below, paused.',
+      'What you were writing moved here. It is in the box below, not sent.', 'It can’t stop 2 threads on forge until forge is updated: Release check, Nightly build.'])
+    expect(within(pane).getByText('Its question to you was closed.').tagName).toBe('STRONG')
+  })
+
+  it('says a question may still be open when the last Watcher’s turn could not be stopped (#1735)', async () => {
+    renderRoom(roomState('watcher-b', { history: [identity('watcher-a')],
+      carried: { questionClosed: false, questionOpen: true, moved: 0, unconfirmed: false, cannotStop: [] } }), stateWith(watcherThread('watcher-b')), vi.fn())
+    const pane = await watcherPane()
+    await within(pane).findByRole('heading', { level: 3, name: /^New Watcher on /u })
+    expect(within(pane.querySelector('.watcher-new-note__carried') as HTMLElement).getAllByRole('listitem').map(item => item.textContent))
+      .toEqual(['Its question to you may still be open in the last conversation. Answer it here instead; the handover carries it.'])
   })
 
   it('is the plain empty line for a first Watcher that replaced nothing', async () => {

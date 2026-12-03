@@ -1,15 +1,17 @@
+import { i18n } from '@lingui/core'
+import { useSyncExternalStore } from 'react'
 import { t } from '@lingui/core/macro'
 
 import { hostForThread, PROVIDER_LABELS, isThreadProviderConnected, providerIdOfLabel, threadSummaryOf, type AgentModel, type AgentProject, type AgentRequest, type AgentState, type AgentThread, type ProviderId } from '../../../shared/agents'
-import { hasNoSendableChoice, isUnavailable, permissionSummary, requestMode, textOnly } from './requests/requestAnswers'
 import { resolveModel } from '../../../shared/modelCatalog'
 import { continuedWordsOf } from '../../../shared/continueThread'
 import { HANDOVER_LEAD } from '../../../shared/handover'
 import { babysittingWord } from './babysitting'
 import { restartRowWords } from './restartWords'
-import { isThreadClosed, isWorkspaceThreadSettled } from '../../../shared/threadActivity'
+import { isThreadClosed, isThreadSettled, isWorkspaceThreadSettled } from '../../../shared/threadActivity'
 import { failureUnseen } from '../../../shared/threadFailures'
-import { localeFormatter } from './localeFormat'
+import { localeFormatKey, localeFormatter } from './localeFormat'
+import { share } from './stateSharing'
 
 const DAY_MS = 86_400_000
 const WEEK_MS = 7 * DAY_MS
@@ -43,8 +45,10 @@ export interface ThreadRow {
   readonly providerId: ProviderId | undefined
   /** Whether the thread's own provider is connected; history stays readable either way. */
   readonly connected: boolean
-  /** Set while the thread's host restarts for an update and this computer connects to it again (ADR-0040). */
+  /** Set while the thread's host connection is reconnecting and its threads stay on the page (ADR-0040, ADR-0053). */
   readonly reconnecting: boolean
+  /** True only when `reconnecting` is because the desktop asked the host to restart for an update (ADR-0040). */
+  readonly restartingForUpdate: boolean
   /** Why the row sits in Settled: its project, its own choice, or the provider closed it. Null when open. */
   readonly settledBy: 'project' | 'thread' | 'provider' | null
   readonly state: ThreadRowState
@@ -96,7 +100,7 @@ export function providerKey(provider: string): ProviderKey {
 
 /** Sotto's badge glyph for an agent provider; an unknown provider gets its initial. */
 export function providerGlyph(provider: string): string {
-  const glyphs: Readonly<Record<ProviderKey, string>> = { claude: 'C', codex: '›_', grok: 'X', devin: 'D', muse: 'M', opencode: 'O', cursor: 'Cu', deepseek: 'DS', other: provider.trim().charAt(0).toLocaleUpperCase() }
+  const glyphs: Readonly<Record<ProviderKey, string>> = { claude: 'C', codex: '›_', grok: 'X', devin: 'D', muse: 'M', opencode: 'O', cursor: 'Cu', deepseek: 'DS', hermes: 'H', pi: 'π', antigravity: 'AG', other: provider.trim().charAt(0).toLocaleUpperCase() }
   const glyph = glyphs[providerKey(provider)]
   return glyph === '' ? '?' : glyph
 }
@@ -107,6 +111,22 @@ export function clockLabel(at: number): string {
   const date = new Date(at)
   if (!Number.isFinite(date.valueOf())) return ''
   return clockTime(date).toLocaleLowerCase()
+}
+
+const weekday = localeFormatter({ weekday: 'short' })
+const monthDay = localeFormatter({ month: 'short', day: 'numeric' })
+const monthDayYear = localeFormatter({ month: 'short', day: 'numeric', year: 'numeric' })
+/**
+ * When a thread was settled, in a row's few words, for the Settled shelf by status, whose rows run back over months in
+ * the order they were settled: its clock today ("2:02 pm"), the day within a week ("Mon"), the date before that
+ * ("Nov 2"), and the year with it in another year. A snoozed row's wake time is worded the same way (`wakeWords`).
+ */
+export function settledWords(at: number, now: number = Date.now()): string {
+  const date = new Date(at), today = new Date(now)
+  if (!Number.isFinite(date.valueOf())) return ''
+  if (date.toDateString() === today.toDateString()) return clockLabel(at)
+  if (now - at >= 0 && now - at < 6 * DAY_MS) return weekday(date)
+  return (date.getFullYear() === today.getFullYear() ? monthDay : monthDayYear)(date)
 }
 
 /** "4 min", "2 h", "3 d": how long a working thread has been at it. */
@@ -120,16 +140,14 @@ export function elapsedLabel(since: number, now: number): string {
   return `${Math.floor(hours / 24)} d`
 }
 
-/** "12s", "4m 05s", "2h 07m": a working thread's clock, counted in whole seconds so it can tick. */
+/**
+ * "3 min", "2 h": how long a working thread has been at it, in the words Needs you gives a wait, so the sidebar says a
+ * time one way. Nothing under a minute: the row's Working says it has just begun, and a clock counting seconds beside
+ * every running thread read as timers racing each other.
+ */
 export function workingLabel(since: number, now: number): string {
-  if (!Number.isFinite(since) || !Number.isFinite(now)) return ''
-  const seconds = Math.max(0, Math.floor((now - since) / 1000))
-  if (seconds < 60) return `${seconds}s`
-  const minutes = Math.floor(seconds / 60)
-  if (minutes < 60) return `${minutes}m ${String(seconds % 60).padStart(2, '0')}s`
-  const hours = Math.floor(minutes / 60)
-  if (hours < 48) return `${hours}h ${String(minutes % 60).padStart(2, '0')}m`
-  return `${Math.floor(hours / 24)}d`
+  if (!Number.isFinite(since) || !Number.isFinite(now) || now - since < 60_000) return ''
+  return elapsedLabel(since, now)
 }
 
 /**
@@ -151,10 +169,24 @@ function runStartedAt(thread: AgentThread, lastUserAt: number, activityAt: numbe
   return Number.isFinite(started) ? started : Number.isFinite(lastUserAt) ? lastUserAt : activityAt
 }
 
-function describe(state: AgentState, thread: AgentThread, now: number, continued: boolean): ThreadRow {
-  const project = state.host.projects.find(entry => entry.id === thread.projectId)
-  const model = resolveModel(hostForThread(state.host, thread).models, thread.modelId)
-  const provider = model?.provider ?? (thread.providerId ? PROVIDER_LABELS[thread.providerId] : state.host.name)
+/**
+ * Everything a row reads from the state besides its own thread record. `describe` reads the state through this alone, so
+ * a row described from the same thread record and the same inputs, with the same words and clock, is the same row.
+ */
+interface RowInputs {
+  /** The thread's project, the first with its ID. */
+  readonly project: AgentProject | undefined
+  /** The model catalog of the host the thread runs on. */
+  readonly models: readonly AgentModel[]
+  /** The host's name, the provider a row names when neither its model nor its thread says one. */
+  readonly hostName: string
+  readonly connected: boolean
+}
+
+function describe(thread: AgentThread, inputs: RowInputs, now: number, continued: boolean): ThreadRow {
+  const { project } = inputs
+  const model = resolveModel(inputs.models, thread.modelId)
+  const provider = model?.provider ?? (thread.providerId ? PROVIDER_LABELS[thread.providerId] : inputs.hostName)
   // A row's history facts come from the thread's summary: the shell stream carries it in place of the
   // messages, and a thread whose messages did arrive derives exactly the same thing.
   const { lastAssistant, lastUser: lastUserExcerpt, lastMessageAt } = threadSummaryOf(thread)
@@ -237,7 +269,7 @@ function describe(state: AgentState, thread: AgentThread, now: number, continued
   return {
     thread, project, model, provider, providerKey: key, state: state_, stateLabel, waitingFor, request: decision, attention,
     providerId: thread.providerId ?? model?.providerId ?? (key === 'other' ? undefined : key),
-    connected: isThreadProviderConnected(state.host, thread), reconnecting: thread.clientReconnecting === true, settledBy,
+    connected: inputs.connected, reconnecting: thread.clientReconnecting === true, restartingForUpdate: thread.clientRestartingForUpdate === true, settledBy,
     sentence, activityAt,
     when: state_ === 'working' ? workingLabel(workingSince, now) : clockLabel(activityAt), workingSince,
     lastMessage,
@@ -293,8 +325,93 @@ export function rowStatus(row: Pick<ThreadRow, 'thread' | 'state' | 'stateLabel'
  * Every thread Sotto knows, described from its own state. `continued` is the Owl answer for continuing on another provider
  * (ADR-0089): with it, a continued thread's excerpt is the user's words rather than the handover ahead of them.
  */
-export function describeThreads(state: AgentState, now: number, options: { readonly continued?: boolean } = {}): ThreadRow[] {
-  return state.host.threads.map(thread => describe(state, thread, now, options.continued === true))
+export function describeThreads(state: AgentState, now: number, options: { readonly continued?: boolean } = {}): readonly ThreadRow[] {
+  return threadDescriber()(state, now, options)
+}
+
+/** Every thread described from one state, with the same options as `describeThreads`. */
+export type ThreadDescriber = (state: AgentState, now: number, options?: { readonly continued?: boolean }) => readonly ThreadRow[]
+
+/** A row and everything it was described from. */
+interface DescribedRow extends RowInputs {
+  readonly thread: AgentThread
+  /** The clock a working row counts its time on; undefined for a row that does not read the clock. */
+  readonly now: number | undefined
+  readonly row: ThreadRow
+}
+
+/** Moves on whenever the interface language or its messages change: a row's words are then those of another catalog. */
+let wordsRevision = 0
+i18n.on('change', () => { wordsRevision++ })
+const subscribeToWords = (listener: () => void): (() => void) => i18n.on('change', listener)
+const currentWords = (): number => wordsRevision
+
+/**
+ * The words revision a page's described rows and folders are in, for their memo dependencies. Unlike the locale, it also
+ * moves when messages load into the language already shown, and the page renders again when it does.
+ */
+export function useWordsRevision(): number {
+  return useSyncExternalStore(subscribeToWords, currentWords)
+}
+
+/**
+ * `describeThreads` for a page that describes every new state: it describes again only the threads whose row could have
+ * changed, and gives every other thread the row it gave last time, the same object. Main publishes every update
+ * with the records of unchanged threads kept (issue #1330, and the window's own state sharing), so while threads stream
+ * the work per update follows the threads that changed rather than all of them, and the shared rows let `useShared` and
+ * the memoised sidebar and panes skip the rest at once.
+ *
+ * A row is kept only while everything `describe` reads is unchanged: the thread record, its project, its host's model
+ * catalog, the host's name, whether its provider is connected, and, for a working row, the clock its time counts.
+ * Continuing on another provider being turned on or off, a change of language or of its messages, and a change of the
+ * window's language or time zone, which its clocks are formatted in, describe every row again. A row described again is
+ * shared against the one it replaces, so a row whose facts did not change keeps its reference either way. The result is
+ * always equal to `describeThreads` for the same state.
+ */
+export function threadDescriber(): ThreadDescriber {
+  let held = new Map<string, DescribedRow>()
+  let heldFor = ''
+  let last: readonly ThreadRow[] = []
+  return (state, now, options = {}) => {
+    const continued = options.continued === true
+    const describedFor = `${continued ? 1 : 0}|${wordsRevision}|${localeFormatKey()}`
+    if (describedFor !== heldFor) { held = new Map(); heldFor = describedFor }
+    const { host } = state
+    const projects = new Map<string, AgentProject>()
+    for (const project of host.projects) if (!projects.has(project.id)) projects.set(project.id, project)
+    const catalogs = new Map<string | undefined, readonly AgentModel[]>()
+    const next = new Map<string, DescribedRow>()
+    let same = host.threads.length === last.length
+    const rows = host.threads.map((thread, index) => {
+      let models = catalogs.get(thread.hostId)
+      if (models === undefined) { models = hostForThread(host, thread).models; catalogs.set(thread.hostId, models) }
+      const inputs: RowInputs = { project: projects.get(thread.projectId), models, hostName: host.name, connected: isThreadProviderConnected(host, thread) }
+      const previous = held.get(thread.id)
+      const kept = previous !== undefined && previous.thread === thread && previous.project === inputs.project && previous.models === models
+        && previous.hostName === inputs.hostName && previous.connected === inputs.connected && (previous.now === undefined || previous.now === now)
+      let entry = previous!
+      if (!kept) {
+        const fresh = describe(thread, inputs, now, continued)
+        entry = { ...inputs, thread, now: fresh.state === 'working' ? now : undefined, row: previous === undefined ? fresh : share(previous.row, fresh) }
+      }
+      next.set(thread.id, entry)
+      if (entry.row !== last[index]) same = false
+      return entry.row
+    })
+    held = next
+    if (!same) last = rows
+    return last
+  }
+}
+
+/**
+ * One thread's row from the same inputs `describeThreads` reads, for a pane that answers another thread's request: a
+ * delegated thread's card in the pane of the thread that delegated it, which must name the same provider as its own pane.
+ */
+export function describeThread(state: AgentState, thread: AgentThread, now: number): ThreadRow {
+  const { host } = state
+  return describe(thread, { project: host.projects.find(project => project.id === thread.projectId), models: hostForThread(host, thread).models,
+    hostName: host.name, connected: isThreadProviderConnected(host, thread) }, now, false)
 }
 
 /** A row matches when the query appears anywhere in it: title, project, provider, sentence or your last message. */
@@ -306,12 +423,26 @@ function matchesThreadQuery(row: ThreadRow, query: string): boolean {
 }
 
 /**
- * The rows a search leaves on the page. `matching` is what the query found;
- * `listed` adds pending requests, which stay visible whatever you type.
+ * The rows a search leaves on the page. `matching` is what the query found, in the row or, with `words`, in what was said
+ * in the thread (`wordOnly`, those found only there); `listed` adds pending requests, which stay visible whatever you type.
  */
-export function listThreads(rows: readonly ThreadRow[], query: string): { readonly matching: ThreadRow[]; readonly listed: ThreadRow[] } {
-  const matching = rows.filter(row => matchesThreadQuery(row, query))
-  return { matching, listed: rows.filter(row => row.attention || matching.includes(row)) }
+export function listThreads(rows: readonly ThreadRow[], query: string, words?: ReadonlyMap<string, unknown>): { readonly matching: ThreadRow[]; readonly listed: ThreadRow[]; readonly wordOnly: ReadonlySet<string> } {
+  const wordOnly = new Set<string>()
+  const matching = rows.filter(row => {
+    if (matchesThreadQuery(row, query)) return true
+    if (query.trim() === '' || !words?.has(row.thread.id)) return false
+    wordOnly.add(row.thread.id)
+    return true
+  })
+  const matched = new Set(matching)
+  return { matching, listed: rows.filter(row => row.attention || matched.has(row)), wordOnly }
+}
+
+const NO_WORD_ONLY: ReadonlySet<string> = new Set()
+
+/** A search's own order: a row found in its title or its other words before one found only in what was said in it. */
+function titleMatchesFirst(wordOnly: ReadonlySet<string>, first: ThreadRow, second: ThreadRow): number {
+  return wordOnly.size ? Number(wordOnly.has(first.thread.id)) - Number(wordOnly.has(second.thread.id)) : 0
 }
 
 /** Open work and Settled history (workspace-settled, provider-settled or archived); unknown activity sorts last. */
@@ -353,8 +484,14 @@ export interface ProjectFolder {
   readonly activityAt: number
 }
 
+/** Asleep at `now` (ADR-0175): snoozed until later, and not waiting on the user, since a thread that needs you wakes. */
+export const isSnoozed = (row: ThreadRow, snoozes: ReadonlyMap<string, number> | undefined, now: number): boolean =>
+  row.state !== 'needs' && (snoozes?.get(row.thread.id) ?? 0) > now
+
 export interface WorkspaceOrganization {
   readonly open: readonly ProjectFolder[]
+  /** Open threads the user snoozed until a later time (ADR-0175; Owl only), under their projects. */
+  readonly snoozed?: readonly ProjectFolder[]
   readonly settled: readonly ProjectFolder[]
   /** The Needs you queue over every row, search or none (ADR-0135). */
   readonly needsYou: NeedsYouQueue
@@ -366,6 +503,11 @@ export interface WorkspaceOrganization {
    * while the Owl list keeps delegation off.
    */
   readonly listedAs?: ReadonlyMap<string, string>
+  /**
+   * The rows a search found only in what was said in the thread, never in the row itself (Zach's pick A of November 19,
+   * 2026): each lists after the rows found by their own words and shows a quote of its match. Absent with no such row.
+   */
+  readonly wordOnly?: ReadonlySet<string>
 }
 
 const byActivity = (first: { readonly activityAt: number; readonly id: string }, second: { readonly activityAt: number; readonly id: string }): number => {
@@ -374,26 +516,28 @@ const byActivity = (first: { readonly activityAt: number; readonly id: string },
   return (secondAt - firstAt) || first.id.localeCompare(second.id)
 }
 
+/** Whether a thread is a delegated child rather than a top-level thread (a swarm lead keeps its own row while swarms are on). */
+const isDelegatedChild = (thread: Pick<AgentThread, 'id' | 'delegatedBy' | 'swarm'>, swarms: boolean): boolean =>
+  typeof thread.delegatedBy === 'string' && thread.delegatedBy.trim() !== '' && !(swarms && thread.swarm?.leadThreadId === thread.id)
+
 /**
- * Where each delegated thread is reached from (ADR-0081, as Zach settled it on October 17, 2026): the top of its
- * delegation, the thread at the end of its `delegatedBy` links, which the sidebar lists. A delegated thread whose
- * delegating thread is gone from the state is the top of its own, so it stays listed and is never out of reach; so is
- * every thread in a loop of links. So is an open delegated thread whose delegating thread is settled (`settled`, the
- * sidebar's own answer: the project or the thread settled, or the provider closed it), at either level: it stands in
- * Open with its own attention rather than under a thread on the Settled shelf. Threads no thread started are not in
- * the map.
+ * Where each delegated thread is reached from (ADR-0081, matching iPhone #2866): the top of its delegation, the thread at
+ * the end of its `delegatedBy` links, which the sidebar lists. Settlement does not break the link, so an open delegated
+ * thread whose delegating thread is settled stays folded under that parent (rolling Needs you up to it) rather than leaking
+ * into Open or Recent. Threads with no listed parent, or in a loop of links, are not in the map; `withoutDelegated` still
+ * keeps them out of top-level Open/Recent/Settled and surfaces them only in Needs you when they wait on the user.
  */
-export function delegationTops(threads: readonly Pick<AgentThread, 'id' | 'delegatedBy'>[], settled: (threadId: string) => boolean = () => false): ReadonlyMap<string, string> {
-  const parents = new Map<string, string | undefined>(threads.map(thread => [thread.id, thread.delegatedBy]))
-  // A link holds unless it would put an open thread under a settled one.
-  const linked = (child: string, parent: string): boolean => parents.has(parent) && (!settled(parent) || settled(child))
+export function delegationTops(threads: readonly Pick<AgentThread, 'id' | 'delegatedBy' | 'swarm'>[], swarms = false): ReadonlyMap<string, string> {
+  // A swarm lead has its own row, even when another thread delegated the swarm. Its angles remain under that lead.
+  const parents = new Map<string, string | undefined>(threads.map(thread => [thread.id, isDelegatedChild(thread, swarms) ? thread.delegatedBy : undefined]))
   const tops = new Map<string, string>()
   for (const thread of threads) {
-    if (thread.delegatedBy === undefined || !linked(thread.id, thread.delegatedBy)) continue
+    const parent = parents.get(thread.id)
+    if (parent === undefined || !parents.has(parent)) continue
     const seen = new Set([thread.id])
-    let top = thread.delegatedBy
+    let top = parent
     let loop = false
-    for (let up = parents.get(top); up !== undefined && linked(top, up); up = parents.get(top)) {
+    for (let up = parents.get(top); up !== undefined && parents.has(up); up = parents.get(top)) {
       if (seen.has(top)) { loop = true; break }
       seen.add(top)
       top = up
@@ -407,36 +551,64 @@ export function delegationTops(threads: readonly Pick<AgentThread, 'id' | 'deleg
 const needRank = (row: Pick<ThreadRow, 'state' | 'waitingFor'>): number => row.waitingFor === 'approval' ? 3 : row.waitingFor === 'question' ? 2 : row.state === 'needs' ? 1 : 0
 
 /**
- * The sidebar's rows while delegation is on: no row for a delegated thread, and each thread a delegated thread below it
- * needs the user for says so in the words its own row would: Needs your approval, then Needs your answer, then the
- * error's own words (Needs attention), as one row orders them. Its own waiting wins, and its own error outranks an
- * error below.
+ * The sidebar's rows while delegation is on (ADR-0081): no top-level row for a delegated thread, whether its parent is
+ * open, settled, or absent. Each listed thread a delegated thread below it needs the user for says so in the words its own
+ * row would: Needs your approval, then Needs your answer, then the error's own words (Needs attention), as one row orders
+ * them. Its own waiting wins, and its own error outranks an error below. Working below keeps an otherwise done, open row
+ * working too. An orphaned delegated thread (no listed parent) stays out of `listed` (Open/Working now/Recent/Settled) and
+ * enters `needsRows` only while it waits on the user, so no request is ever stranded.
  */
-function withoutDelegated(rows: readonly ThreadRow[], tops: ReadonlyMap<string, string>): ThreadRow[] {
+function withoutDelegated(rows: readonly ThreadRow[], tops: ReadonlyMap<string, string>, now: number, swarms: boolean): { readonly listed: ThreadRow[]; readonly needsRows: ThreadRow[] } {
   const waiting = new Map<string, ThreadRow>()
+  const working = new Map<string, { stateLabel: string; workingSince: number }>()
+  const waitingLabel = t({ message: 'Waiting', comment: 'A thread row\'s state: a command it started is still running.' })
+  const workingStateLabel = t({ message: 'Working', comment: 'A thread row\'s state: its agent is working.' })
   for (const row of rows) {
     const top = tops.get(row.thread.id)
-    if (top === undefined || needRank(row) === 0) continue
-    const held = waiting.get(top)
-    if (held === undefined || needRank(row) > needRank(held)) waiting.set(top, row)
+    if (top === undefined) continue
+    if (needRank(row) > 0) {
+      const held = waiting.get(top)
+      if (held === undefined || needRank(row) > needRank(held)) waiting.set(top, row)
+    } else if (row.state === 'working') {
+      const held = working.get(top)
+      working.set(top, {
+        stateLabel: row.stateLabel !== waitingLabel || held?.stateLabel === workingStateLabel ? workingStateLabel : row.stateLabel,
+        workingSince: held === undefined || !Number.isFinite(held.workingSince) ? row.workingSince
+          : Number.isFinite(row.workingSince) ? Math.min(held.workingSince, row.workingSince) : held.workingSince,
+      })
+    }
   }
-  return rows.filter(row => !tops.has(row.thread.id)).map((row): ThreadRow => {
+  const listed: ThreadRow[] = []
+  const needsRows: ThreadRow[] = []
+  for (const row of rows) {
+    if (tops.has(row.thread.id)) continue
+    let rolled = row
     const below = waiting.get(row.thread.id)
-    if (below === undefined || row.waitingFor !== null || (below.waitingFor === null && row.state === 'needs')) return row
-    return { ...row, state: 'needs', waitingFor: below.waitingFor, stateLabel: below.stateLabel, attention: true,
-      when: clockLabel(row.activityAt), workingSince: Number.NaN, waitingIn: below.thread.title }
-  })
+    if (below !== undefined && row.waitingFor === null && (below.waitingFor !== null || row.state !== 'needs')) {
+      rolled = { ...row, state: 'needs', waitingFor: below.waitingFor, stateLabel: below.stateLabel, attention: true,
+        when: clockLabel(row.activityAt), workingSince: Number.NaN, waitingIn: below.thread.title }
+    } else {
+      const work = working.get(row.thread.id)
+      if (work !== undefined && row.state === 'done' && row.settledBy === null) {
+        rolled = { ...row, state: 'working', ...work, when: workingLabel(work.workingSince, now) }
+      }
+    }
+    if (isDelegatedChild(row.thread, swarms)) {
+      // Match iPhone (#2866): an orphaned delegated thread never leaks into Open/Recent/Settled, and surfaces in Needs you
+      // only while it (or a child rolled up onto it) has a live approval or question waiting on the user.
+      if (rolled.waitingFor !== null) needsRows.push(rolled)
+      continue
+    }
+    listed.push(rolled)
+    needsRows.push(rolled)
+  }
+  return { listed, needsRows }
 }
 
-/** How many Needs you entries stand before the rest are counted in one line (ADR-0135). */
+/** How many approvals and questions stand in Needs you before the rest are counted in one line (ADR-0135). */
 export const NEEDS_YOU_SHOWN_MAX = 3
-/** The longest permission command, and folder, an entry shows whole; a longer ask is judged in its thread. */
-export const NEEDS_YOU_COMMAND_MAX = 160
-export const NEEDS_YOU_CWD_MAX = 80
-/** The most permission choices, and question options, an entry offers in place. */
-export const NEEDS_YOU_CHOICES_MAX = 3
-export const NEEDS_YOU_OPTIONS_MAX = 4
-
+/** How many failed turns stand under them before the rest are counted too (Zach's pick C, November 5, 2026). */
+export const NEEDS_YOU_FAILED_SHOWN_MAX = 2
 export type NeedsYouKind = 'approval' | 'question' | 'failed'
 
 /** One thread in the sidebar's Needs you queue: what it waits for, since when, and what a press there may do. */
@@ -449,8 +621,10 @@ export interface NeedsYouEntry {
   readonly waitingSince: number
   /** "12 min", "2 h": how long it has waited, from its stamp alone; empty without one. */
   readonly wait: string
-  /** Answer it here, dismiss its failure, or open the thread — the shape of the ask alone decides; the queue's
-   * caller further withholds `answer` while an answer is busy, held, uncertain or half-drafted in the store. */
+  /** It has waited a minute or more by its stamp, so its wait is worth saying in the card's line. */
+  readonly waited: boolean
+  /** Answer its own request in the card the entry pops open, dismiss its own failure, or open the thread where a
+   * delegated thread below it waits (ADR-0135, October 29 amendment). */
   readonly action: 'answer' | 'dismiss' | 'open'
 }
 
@@ -458,31 +632,12 @@ export interface NeedsYouQueue {
   readonly entries: readonly NeedsYouEntry[]
   readonly shown: readonly NeedsYouEntry[]
   readonly overflow: { readonly approval: number; readonly question: number; readonly failed: number; readonly total: number }
-  /** The oldest blocking wait in words, for the heading; empty when nothing blocking carries a stamp. */
+  /** The longest wait of an approval or question in words, for the heading; empty when none has waited a minute. */
   readonly oldestBlockingWait: string
 }
 
 /** The queue with nobody in it, for a sidebar whose rows have not been described yet. */
 export const EMPTY_NEEDS_YOU: NeedsYouQueue = { entries: [], shown: [], overflow: { approval: 0, question: 0, failed: 0, total: 0 }, oldestBlockingWait: '' }
-
-/** Whether an ask can be judged whole from a sidebar entry (ADR-0135); everything else opens its thread. */
-function fitsEntry(request: AgentRequest): boolean {
-  if (request.delivery === 'uncertain' || request.answerRetryReady === true) return false
-  const mode = requestMode(request)
-  if (mode === 'permission') {
-    if (hasNoSendableChoice(request) || request.context?.plan) return false
-    const choices = request.permissionChoices
-    if (choices && (choices.length > NEEDS_YOU_CHOICES_MAX || choices.some(choice => choice.description))) return false
-    const summary = permissionSummary(request)
-    return summary.details === undefined && (summary.command?.length ?? 0) <= NEEDS_YOU_COMMAND_MAX && (summary.cwd?.length ?? 0) <= NEEDS_YOU_CWD_MAX
-  }
-  if (mode !== 'structured') return false
-  const questions = request.questions ?? []
-  if (questions.length !== 1 || request.pages?.length || request.linkMissing) return false
-  const question = questions[0]!
-  return !question.multiSelect && !question.allowFreeText && !isUnavailable(question) && !textOnly(question)
-    && question.options.length >= 1 && question.options.length <= NEEDS_YOU_OPTIONS_MAX
-}
 
 /**
  * The Needs you queue over the sidebar's rows (ADR-0135): one entry per row that needs the user, blocking first —
@@ -501,7 +656,8 @@ export function describeNeedsYou(rows: readonly ThreadRow[], now: number): Needs
     return {
       row, kind, request, waitingSince,
       wait: Number.isFinite(waitingSince) ? elapsedLabel(waitingSince, now) : '',
-      action: kind === 'failed' ? delegated ? 'open' : 'dismiss' : request !== undefined && fitsEntry(request) ? 'answer' : 'open',
+      waited: Number.isFinite(waitingSince) && now - waitingSince >= 60_000,
+      action: delegated ? 'open' : kind === 'failed' ? 'dismiss' : request !== undefined ? 'answer' : 'open',
     }
   }).sort((first, second) => {
     const rank = needRank(second.row) - needRank(first.row)
@@ -510,11 +666,15 @@ export function describeNeedsYou(rows: readonly ThreadRow[], now: number): Needs
       : Number.isFinite(entry.row.activityAt) ? entry.row.activityAt : Number.POSITIVE_INFINITY
     return (at(first) - at(second)) || first.row.thread.id.localeCompare(second.row.thread.id)
   })
-  const rest = entries.slice(NEEDS_YOU_SHOWN_MAX)
-  const oldestBlocking = entries.find(entry => entry.kind !== 'failed' && entry.wait !== '')
+  // What holds an agent still stands first, three of it, and failed turns rest under it, two of them (Zach's pick C,
+  // November 5, 2026); the rest are counted.
+  const blocking = entries.filter(entry => entry.kind !== 'failed'), failures = entries.filter(entry => entry.kind === 'failed')
+  const shown = [...blocking.slice(0, NEEDS_YOU_SHOWN_MAX), ...failures.slice(0, NEEDS_YOU_FAILED_SHOWN_MAX)]
+  const rest = entries.filter(entry => !shown.includes(entry))
+  const oldestBlocking = blocking.filter(entry => entry.waited).reduce<NeedsYouEntry | undefined>((oldest, entry) => oldest === undefined || entry.waitingSince < oldest.waitingSince ? entry : oldest, undefined)
   return {
     entries,
-    shown: entries.slice(0, NEEDS_YOU_SHOWN_MAX),
+    shown,
     overflow: {
       approval: rest.filter(entry => entry.kind === 'approval').length,
       question: rest.filter(entry => entry.kind === 'question').length,
@@ -525,14 +685,118 @@ export function describeNeedsYou(rows: readonly ThreadRow[], now: number): Needs
   }
 }
 
-function folder(id: string, project: AgentProject | undefined, rows: readonly ThreadRow[], settled: boolean): ProjectFolder {
-  const sorted = [...rows].sort((first, second) => byActivity({ activityAt: first.activityAt, id: first.thread.id }, { activityAt: second.activityAt, id: second.thread.id }))
+function folder(id: string, project: AgentProject | undefined, rows: readonly ThreadRow[], settled: boolean, wordOnly: ReadonlySet<string> = NO_WORD_ONLY): ProjectFolder {
+  const sorted = [...rows].sort((first, second) => titleMatchesFirst(wordOnly, first, second)
+    || byActivity({ activityAt: first.activityAt, id: first.thread.id }, { activityAt: second.activityAt, id: second.thread.id }))
   return {
     id, project, title: project?.title ?? rows[0]?.provider ?? t`Project`, settled, rows: sorted,
     working: rows.filter(row => row.state === 'working').length,
     needs: rows.filter(row => row.state === 'needs').length,
     activityAt: rows.reduce((latest, row) => Number.isFinite(row.activityAt) && (!Number.isFinite(latest) || row.activityAt > latest) ? row.activityAt : latest, Number.NaN),
   }
+}
+
+const NOTHING_HELD: ReadonlyMap<string, string> = new Map()
+
+/**
+ * The open folders with each held thread's row put back where it stood, for the held gap (ADR-0167): a Settle pressed with
+ * the pointer over the list leaves its row's place empty until the pointer leaves, so nothing slides under it. Settling
+ * changes no row's activity, so a row put back by activity lands in its own place, and a folder the settle emptied, or
+ * moved down by taking its latest thread, stands where it stood. A folder's counts stay those of its open rows. Only a
+ * thread settled by itself is held, never one whose project was settled; one still open (its settle on its way, or
+ * already restored) is left where it is. `placed` names each row put back with its folder.
+ */
+export function holdSettledRows(open: readonly ProjectFolder[], settled: readonly ProjectFolder[], held: ReadonlySet<string>): { readonly open: readonly ProjectFolder[]; readonly placed: ReadonlyMap<string, string> } {
+  if (held.size === 0) return { open, placed: NOTHING_HELD }
+  const back = settled.filter(item => !item.settled).flatMap(item => item.rows.filter(row => row.settledBy === 'thread' && held.has(row.thread.id)).map(row => ({ row, home: item })))
+  if (back.length === 0) return { open, placed: NOTHING_HELD }
+  const folders = new Map(open.map(item => [item.id, item]))
+  const placed = new Map<string, string>()
+  for (const { row, home } of back) {
+    const base = folders.get(home.id) ?? { ...home, rows: [], working: 0, needs: 0, activityAt: Number.NaN }
+    const rows = [...base.rows, row].sort((first, second) => byActivity({ activityAt: first.activityAt, id: first.thread.id }, { activityAt: second.activityAt, id: second.thread.id }))
+    const activityAt = Number.isFinite(row.activityAt) && (!Number.isFinite(base.activityAt) || row.activityAt > base.activityAt) ? row.activityAt : base.activityAt
+    folders.set(home.id, { ...base, rows, activityAt })
+    placed.set(row.thread.id, home.id)
+  }
+  return { open: [...folders.values()].sort(byActivity), placed }
+}
+
+/** The open part of the sidebar grouped by status (ADR-0201): what is working, then everything else open. */
+export interface StatusGroups {
+  /** Working now: a turn, compaction or background work running, on a provider Sotto can reach. */
+  readonly working: readonly ThreadRow[]
+  /** Recent: every other open thread, the ones standing in Needs you included, which point up to its card. */
+  readonly recent: readonly ThreadRow[]
+}
+
+/**
+ * The open folders' rows in the iPhone's groups and order (ADR-0201, from `FocusThreads` in SottoCore): Working now holds
+ * rows working on a reachable provider, and Recent the rest; a thread out of reach says Disconnected in Recent rather than
+ * Working in the group above, as the iPhone's does. Inside each, rows on a reachable provider come first, then the one
+ * that last moved: its last message or the start of its running turn, whichever is later (`ThreadGroups.latest`), so a
+ * reply streaming in does not reorder the group on every update. Needs you stays the card above the groups (Zach's pick, November 10, 2026), so its
+ * threads keep their rows here, in Recent. Snoozed and Settled are not here: they keep their shelves. `pinned` keeps a
+ * row in the group it was in, whatever its thread does meanwhile: a held gap's (ADR-0167), whose place must not move.
+ */
+export type StatusGroupName = keyof StatusGroups
+export function groupByStatus(open: readonly ProjectFolder[], pinned?: ReadonlyMap<string, StatusGroupName>, wordOnly: ReadonlySet<string> = NO_WORD_ONLY): StatusGroups {
+  const rows = open.flatMap(item => item.rows)
+  // Each row's time read once, not on every comparison.
+  const moved = new Map(rows.map(row => {
+    const { lastMessageAt, runningTurnStartedAt } = threadSummaryOf(row.thread)
+    const times = [parse(lastMessageAt), parse(runningTurnStartedAt)].filter(Number.isFinite)
+    return [row, times.length ? Math.max(...times) : Number.NaN]
+  }))
+  const order = (first: ThreadRow, second: ThreadRow): number => titleMatchesFirst(wordOnly, first, second) || Number(second.connected) - Number(first.connected)
+    || byActivity({ activityAt: moved.get(first)!, id: first.thread.id }, { activityAt: moved.get(second)!, id: second.thread.id })
+  const groupOf = (row: ThreadRow): StatusGroupName => pinned?.get(row.thread.id) ?? (row.state === 'working' && row.connected ? 'working' : 'recent')
+  return {
+    working: rows.filter(row => groupOf(row) === 'working').sort(order),
+    recent: rows.filter(row => groupOf(row) === 'recent').sort(order),
+  }
+}
+
+/**
+ * The Snoozed shelf's rows as one flat list, newest activity first, for the sidebar by status (ADR-0201, Zach's call of
+ * November 10, 2026).
+ */
+export function snoozedShelfRows(folders: readonly ProjectFolder[], wordOnly: ReadonlySet<string> = NO_WORD_ONLY): ThreadRow[] {
+  return folders.flatMap(item => item.rows).sort((first, second) => titleMatchesFirst(wordOnly, first, second) || byActivity({ activityAt: first.activityAt, id: first.thread.id }, { activityAt: second.activityAt, id: second.thread.id }))
+}
+
+/**
+ * When a settled row's thread was settled, in ms: the latest time any of its settlements names, its own Settle, its
+ * project's, an archive or its provider's. NaN for an open thread, or where none names a time. The rule is the one the
+ * host orders an iPhone's Settled shelf by (`settledSince` in `src/host/heldBackSettled.ts`), so both list alike.
+ */
+export function settledAtOf(row: Pick<ThreadRow, 'thread' | 'project' | 'settledBy'>): number {
+  if (row.settledBy === null) return Number.NaN
+  const { thread } = row
+  return [parse(thread.workspaceSettledAt), parse(row.project?.workspaceSettledAt), parse(thread.archivedAt), isThreadSettled(thread) ? parse(thread.settledAt) : Number.NaN]
+    .reduce((latest, at) => Number.isFinite(at) && (!Number.isFinite(latest) || at > latest) ? at : latest, Number.NaN)
+}
+
+/** One row of the Settled shelf by status, with when it was settled, which orders it and is the time it shows. */
+export interface SettledShelfRow {
+  readonly row: ThreadRow
+  /** When the thread was settled, in ms; NaN when no settlement names a time. */
+  readonly settledAt: number
+}
+
+/** How many rows the Settled shelf by status shows when it opens, and how many each Show more adds, as the iPhone's does. */
+export const SETTLED_SHELF_PAGE = 30
+
+/**
+ * The Settled shelf's rows as one list, newest settled first, for the sidebar by status (ADR-0201, Zach's call of
+ * November 13, 2026): no project folders, and the thread put away last leads, as on the iPhone. Threads settled at the same
+ * time, a project's or a thread's and the ones it delegated, keep the order of their last activity; one whose
+ * settlement names no time comes last. A settled project with no thread has no row here.
+ */
+export function settledShelfRows(folders: readonly ProjectFolder[], wordOnly: ReadonlySet<string> = NO_WORD_ONLY): SettledShelfRow[] {
+  return folders.flatMap(item => item.rows).map(row => ({ row, settledAt: settledAtOf(row) }))
+    .sort((first, second) => titleMatchesFirst(wordOnly, first.row, second.row) || byActivity({ activityAt: first.settledAt, id: '' }, { activityAt: second.settledAt, id: '' })
+      || byActivity({ activityAt: first.row.activityAt, id: first.row.thread.id }, { activityAt: second.row.activityAt, id: second.row.thread.id }))
 }
 
 /**
@@ -544,34 +808,41 @@ function folder(id: string, project: AgentProject | undefined, rows: readonly Th
  * that delegated to it, whose row says when it waits on you. The Needs you queue is described from the same rows
  * before the search narrows them, so searching never changes it (ADR-0135).
  */
-export function organizeWorkspace(state: AgentState, allRows: readonly ThreadRow[], query: string, activeProjectId: string | null = null, delegation = false, now: number = Date.now()): WorkspaceOrganization {
-  const settledIds = delegation ? new Set(allRows.filter(row => row.settledBy !== null).map(row => row.thread.id)) : undefined
-  const tops = delegation ? delegationTops(state.host.threads, threadId => settledIds!.has(threadId)) : undefined
-  const rows = tops?.size ? withoutDelegated(allRows, tops) : allRows
-  const { matching, listed } = listThreads(rows, query)
+export function organizeWorkspace(state: AgentState, allRows: readonly ThreadRow[], query: string, activeProjectId: string | null = null, delegation = false, now: number = Date.now(), swarms = false, snoozes?: ReadonlyMap<string, number>, words?: ReadonlyMap<string, unknown>): WorkspaceOrganization {
+  const tops = delegation ? delegationTops(state.host.threads, swarms) : undefined
+  const { listed: rows, needsRows } = delegation ? withoutDelegated(allRows, tops!, now, swarms) : { listed: allRows, needsRows: allRows }
+  const { matching, listed, wordOnly } = listThreads(rows, query, words)
+  const isListed = new Set(listed)
   const needle = query.trim().toLocaleLowerCase()
   const projectMatches = (project: AgentProject): boolean => needle !== '' && `${project.title} ${project.path}`.toLocaleLowerCase().includes(needle)
   const projects = new Map(state.host.projects.map(project => [project.id, project]))
   const threadsByProject = new Map<string, ThreadRow[]>()
-  for (const row of rows) threadsByProject.set(row.thread.projectId, [...threadsByProject.get(row.thread.projectId) ?? [], row])
+  for (const row of rows) {
+    const held = threadsByProject.get(row.thread.projectId)
+    if (held === undefined) threadsByProject.set(row.thread.projectId, [row]); else held.push(row)
+  }
   const ids = new Set([...projects.keys(), ...threadsByProject.keys()])
   const open: ProjectFolder[] = []
+  const snoozed: ProjectFolder[] = []
   const settled: ProjectFolder[] = []
   for (const id of ids) {
     const project = projects.get(id)
     const all = threadsByProject.get(id) ?? []
     const nameMatch = project !== undefined && projectMatches(project)
-    const shown = nameMatch ? all : all.filter(row => listed.includes(row))
+    const shown = nameMatch ? all : all.filter(row => isListed.has(row))
     if (isWorkspaceThreadSettled({ workspaceSettledAt: null }, project)) {
-      if (shown.length || nameMatch || (needle === '' && all.length === 0)) settled.push(folder(id, project, shown, true))
+      if (shown.length || nameMatch || (needle === '' && all.length === 0)) settled.push(folder(id, project, shown, true, wordOnly))
       continue
     }
-    const openRows = shown.filter(row => row.settledBy === null)
+    const unsettled = shown.filter(row => row.settledBy === null)
+    const asleep = snoozes?.size ? unsettled.filter(row => isSnoozed(row, snoozes, now)) : []
+    const openRows = asleep.length ? unsettled.filter(row => !asleep.includes(row)) : unsettled
     const settledRows = shown.filter(row => row.settledBy !== null)
     const emptyOpen = needle === '' && (all.length === 0 || id === activeProjectId) && openRows.length === 0
-    if (openRows.length || emptyOpen || (nameMatch && !settledRows.length)) open.push(folder(id, project, openRows, false))
-    if (settledRows.length) settled.push(folder(id, project, settledRows, false))
+    if (openRows.length || emptyOpen || (nameMatch && !settledRows.length && !asleep.length)) open.push(folder(id, project, openRows, false, wordOnly))
+    if (asleep.length) snoozed.push(folder(id, project, asleep, false, wordOnly))
+    if (settledRows.length) settled.push(folder(id, project, settledRows, false, wordOnly))
   }
   const ordered = (folders: ProjectFolder[]): ProjectFolder[] => folders.sort((first, second) => byActivity(first, second))
-  return { open: ordered(open), settled: ordered(settled), needsYou: describeNeedsYou(rows, now), matching: matching.length, ...(tops ? { listedAs: tops } : {}) }
+  return { open: ordered(open), ...snoozes?.size ? { snoozed: ordered(snoozed) } : {}, settled: ordered(settled), needsYou: describeNeedsYou(needsRows, now), matching: matching.length, ...(tops ? { listedAs: tops } : {}), ...(wordOnly.size ? { wordOnly } : {}) }
 }

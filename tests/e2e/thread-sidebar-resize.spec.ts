@@ -78,19 +78,26 @@ test('project rows resize by pointer and keyboard, retain drafts, and remember c
     await expect(separator(page)).toHaveAttribute('aria-valuemin', '260')
     await expect(separator(page)).toHaveAttribute('aria-valuemax', '480')
     const preview = row(page, 'Grok voice previews')
-    // Row actions temporarily occupy the narrow metadata line on hover or keyboard focus.
+    const previewButton = preview.getByRole('button', { name: 'Grok voice previews', exact: true })
+    // A plain Done row at rest steps back to one line, its name and a muted time, with no ring, mark or word (ADR-0135,
+    // November 5, 2026). The keys and the pointer stay off it here.
     await promptField(page).focus()
     await promptField(page).hover()
-    await expect(preview.locator('.thread-nav__provider')).toBeVisible()
-    // The provider is its mark; its name is the hover text.
-    await expect(preview.locator('.thread-nav__provider svg.provider-mark[data-provider="claude"]')).toBeVisible()
-    await expect(preview.locator('.thread-nav__provider')).toHaveAttribute('title', /^Claude/)
-    await expect(preview.locator('.thread-nav__status')).toBeVisible()
-    await expect(preview.locator('.thread-nav__status')).toContainText('Done')
-    await expect(preview.locator('.thread-nav__model')).toBeHidden()
-    // This fixture has no worktree metadata. A wide row must not invent a branch.
+    await expect(preview).toHaveAttribute('data-steps-back', 'true')
+    await expect(preview.locator('.thread-nav__time')).toBeVisible()
+    await expect(preview.locator('.thread-nav__provider')).toBeHidden()
+    // Its word leaves the screen and stays at the head of what a screen reader hears.
+    await expect(previewButton).toHaveAccessibleDescription(/^Claude, Done/)
+    // The branch line leaves with the word. This fixture has no worktree metadata, so the row must not invent a branch.
+    await expect(preview.locator('.thread-nav__branch')).toBeHidden()
     await expect(preview.locator('.thread-nav__branch svg.lucide-git-branch')).toHaveCount(0)
     await expect(preview.locator('.thread-nav__branch-name')).toHaveText('Project folder')
+    // Pointed at, the provider's mark stands where the ring would be, its name the hover text, and the row's shortcuts take the time's place.
+    await previewButton.hover()
+    await expect(preview.locator('.thread-nav__provider svg.provider-mark[data-provider="claude"]')).toBeVisible()
+    await expect(preview.locator('.thread-nav__provider')).toHaveAttribute('title', /^Claude/)
+    await expect(preview.locator('.thread-nav__time')).toBeHidden()
+    await promptField(page).hover()
     const prompt = promptField(page)
     await fillPrompt(prompt, 'Keep this original draft through every sidebar change.')
     const settings = sidebar(page).getByRole('link', { name: 'Settings', exact: true })
@@ -99,8 +106,9 @@ test('project rows resize by pointer and keyboard, retain drafts, and remember c
 
     await dragWidth(page, 480)
     await expectWidth(page, 480)
-    await expect(preview.locator('.thread-nav__model')).toBeVisible()
-    await expect(preview.locator('.thread-nav__model')).toContainText('Sonnet 4.5')
+    // A wide sidebar does not bring a resting row's second line back.
+    await expect(preview.locator('.thread-nav__time')).toBeVisible()
+    await expect(preview.locator('.thread-nav__branch')).toBeHidden()
     await separator(page).focus()
     await page.keyboard.press('Home')
     await expectWidth(page, 260)
@@ -147,6 +155,32 @@ test('expanded and collapsed sidebars fit desktop sizes in both appearances and 
     await page.emulateMedia({ reducedMotion: 'reduce' })
     for (const [width, height] of [[1600, 1000], [1280, 800], [820, 560]] as const) {
       await resize(launched, width, height)
+      if (width < 1000) {
+        // Below a 1000 pixel window the rail stands and Expand opens the sidebar over the thread (ADR-0110, November 5, 2026).
+        await expect(page.getByRole('button', { name: 'Expand sidebar', exact: true })).toBeVisible()
+        await expect(separator(page)).toBeHidden()
+        for (const appearance of ['dark', 'light'] as const) {
+          await page.evaluate(async mode => window.sotto!.updateSettings({ appearance: mode }), appearance)
+          await expect(page.locator('html')).toHaveAttribute('data-theme', appearance)
+          await expectNoOverflow(page)
+          await expectCollapsedNavigation(page)
+          await page.screenshot({ path: join(evidence, `collapsed-${width}-${appearance}.png`), animations: 'disabled' })
+          const thread = (await page.locator('.thread-workspace').boundingBox())!
+          await page.getByRole('button', { name: 'Expand sidebar', exact: true }).click()
+          const over = page.getByRole('dialog', { name: 'Thread sidebar', exact: true })
+          await expect(over).toBeVisible()
+          expect(Math.round((await over.boundingBox())!.width)).toBe(280)
+          expect(await over.evaluate(element => element.scrollWidth > element.clientWidth)).toBe(false)
+          await expect(over.getByRole('link', { name: 'Settings', exact: true }).locator('svg.lucide-settings')).toBeVisible()
+          // The thread under it has not moved.
+          expect((await page.locator('.thread-workspace').boundingBox())!).toEqual(thread)
+          await page.screenshot({ path: join(evidence, `over-${width}-${appearance}.png`), animations: 'disabled' })
+          await page.keyboard.press('Escape')
+          await expect(over).toBeHidden()
+          await expect(page.getByRole('button', { name: 'Expand sidebar', exact: true })).toBeFocused()
+        }
+        continue
+      }
       if (width === 1600) {
         await separator(page).focus()
         await page.keyboard.press('End')

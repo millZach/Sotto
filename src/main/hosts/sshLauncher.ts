@@ -15,7 +15,7 @@ import { AskpassBroker, type AskpassQuestion } from './sshAskpass'
 import { LAUNCH_REASONS, SshFailure, classifySshExit, failureFix, type SshFailureCode } from './sshFailure'
 import { tailscaleHold, type TailscaleHold } from './tailscaleApproval'
 import { isTailnetAddress } from '../../shared/hostConnection'
-import { TAILSCALE_APPROVAL_MS, type HostSetupStep } from '../../shared/hosts'
+import { HOST_RUNTIMES, TAILSCALE_APPROVAL_MS, type HostRuntime, type HostSetupStep } from '../../shared/hosts'
 import { HOST_ARCHIVE_PATTERN, HOST_SYSTEM_PATTERN, type HostUpdateStep } from '../../shared/hostUpdates'
 import { bootStatusSchema, type BootStatus } from '../../shared/bootStart'
 import { version as desktopVersion } from '../../../package.json'
@@ -72,6 +72,8 @@ export interface SshHostConnection {
    * (ADR-0077). Absent from a launch that did not say.
    */
   readonly system?: string
+  /** The program the host runs, Node or Rust, as the launch reported it (ADR-0214). Absent when the launch could not tell. */
+  readonly runtime?: HostRuntime
   /**
    * The host's tailnet address as its launch reported it, `https://<MagicDNS name>:<port>`, while Tailscale Serve carries
    * its tailnet listener (ADR-0053). Absent until Serve is up, which is often a few seconds after a start.
@@ -81,7 +83,7 @@ export interface SshHostConnection {
   readonly bootStart?: BootStatus
   showHostPairingCode(): Promise<SshPairingCode>
   /** Establish this SSH desktop's default policy once; prior policy decisions are never changed. */
-  ensureDesktopAnswers(clientId: string): Promise<void>
+  ensureDesktopAnswers(clientId: string, desktopHostId?: string): Promise<void>
   revokeClient(clientId: string): Promise<boolean>
   /**
    * The running host's administrative token, which this connection's launch read, for the host's phone access routes on
@@ -124,6 +126,11 @@ export interface SshLauncherDependencies {
   readonly localPort?: () => Promise<number>
   /** The Node the askpass helper runs under. In the app this is Electron's own binary, run as Node. */
   readonly askpassNode?: string
+  /**
+   * The host program this saved host is set to run (ADR-0214): true for the Rust `sotto-host` when it is installed, false
+   * for Node, which clears the host's `use-rust-host` marker. Left out, as stable does, the launch keeps what the host has.
+   */
+  readonly useRustHost?: boolean
 }
 const healthSchema = z.object({ v: z.literal(1), status: z.literal('ready'), hostId: z.uuid(), pid: z.number().int().positive(), port: z.number().int().min(1).max(65535) })
 const readySchema = healthSchema.extend({ type: z.literal('ready'), owned: z.boolean(),
@@ -133,6 +140,8 @@ const readySchema = healthSchema.extend({ type: z.literal('ready'), owned: z.boo
   node: z.string().max(4096).regex(/^[^\p{Cc}]+$/u).optional().catch(undefined),
   /** The launch's `process.platform-process.arch`, as the host archive's name carries it. One Sotto cannot read is left out. */
   system: z.string().max(64).regex(HOST_SYSTEM_PATTERN).optional().catch(undefined),
+  /** The program the host runs, Node or Rust, when the launch script could tell (ADR-0214). */
+  runtime: z.enum(HOST_RUNTIMES).optional().catch(undefined),
   /** The host's tailnet address (ADR-0053). One this build cannot accept reads as absent. */
   tailnetAddress: z.string().max(300).refine(value => isTailnetAddress(value)).optional().catch(undefined),
   /** Start at boot on the host, which every launch reports (ADR-0054). One this build cannot read is left out. */
@@ -315,7 +324,10 @@ export class SshHostLauncher {
       if (attempt.closed) { await broker.close(); throw attempt.failure ?? new SshFailure('cancelled') }
       timeout = setTimeout(expire, authentication)
       const route = attempt.route = await this.resolve(attempt)
-      const result = await this.control(attempt, { op: 'launch', ...(options.start === false ? { start: false as const, ...(options.removeBoot ? { removeBoot: true as const } : {}) } : {}) }, authentication + this.readyTimeout(), 'host-start-failed', { onOutput: signedIn, onStarting: () => { this.advance(attempt, 'start'); this.status(attempt, 'starting') } })
+      const launchOperation: LaunchOperation = options.start === false
+        ? { op: 'launch', start: false as const, ...(options.removeBoot ? { removeBoot: true as const } : {}) }
+        : { op: 'launch', ...this.rustFlag() }
+      const result = await this.control(attempt, launchOperation, authentication + this.readyTimeout(), 'host-start-failed', { onOutput: signedIn, onStarting: () => { this.advance(attempt, 'start'); this.status(attempt, 'starting') } })
       if (result.type === 'error') throw this.launchFailure(result)
       const parsed = readySchema.safeParse(result)
       if (!parsed.success) throw new SshFailure('host-start-failed')
@@ -350,10 +362,10 @@ export class SshHostLauncher {
       this.signedIn(attempt, forward)
       attempt.connected = true
       this.status(attempt, 'ready')
-      return { url: `http://127.0.0.1:${localPort}`, hostId: remote.hostId, owned: remote.owned, route, ...(remote.node ? { node: remote.node } : {}), ...(remote.system ? { system: remote.system } : {}),
+      return { url: `http://127.0.0.1:${localPort}`, hostId: remote.hostId, owned: remote.owned, route, ...(remote.node ? { node: remote.node } : {}), ...(remote.system ? { system: remote.system } : {}), ...(remote.runtime ? { runtime: remote.runtime } : {}),
         ...(remote.bootStart ? { bootStart: remote.bootStart } : {}),
         ...(remote.tailnetAddress ? { tailnetAddress: remote.tailnetAddress } : {}),
-        close: () => this.closeAttempt(attempt), showHostPairingCode: () => this.pairingCode(attempt), ensureDesktopAnswers: clientId => this.ensureDesktopAnswers(attempt, clientId), revokeClient: clientId => this.revokeClient(attempt, clientId),
+        close: () => this.closeAttempt(attempt), showHostPairingCode: () => this.pairingCode(attempt), ensureDesktopAnswers: (clientId, desktopHostId) => this.ensureDesktopAnswers(attempt, clientId, desktopHostId), revokeClient: clientId => this.revokeClient(attempt, clientId),
         hostAdminToken: () => this.adminToken(attempt),
         stopHost: async () => { try { return await this.stopHost(attempt) } finally { await this.closeAttempt(attempt) } },
         updateHost: (operation, options) => this.updateHost(attempt, operation, options), boot: operation => this.boot(attempt, operation) }
@@ -569,6 +581,10 @@ export class SshHostLauncher {
     delete attempt.approval
     attempt.callbacks.onApproval?.(null)
   }
+  /** The host program to name in a launch, an update or a boot change: none when this desktop has no choice to make. */
+  private rustFlag(): { readonly useRustHost?: boolean } {
+    return this.dependencies.useRustHost === undefined ? {} : { useRustHost: this.dependencies.useRustHost }
+  }
   private launchFailure(result: Record<string, unknown>): SshFailure {
     const reason = typeof result.reason === 'string' ? result.reason : ''
     if (!LAUNCH_REASONS.has(reason as SshFailureCode)) return new SshFailure('host-start-failed')
@@ -672,11 +688,11 @@ export class SshHostLauncher {
     if (!attempt.ready.adminToken) throw new SshFailure('admin-failed')
     return attempt.ready.adminToken
   }
-  private async ensureDesktopAnswers(attempt: Attempt, clientId: string): Promise<void> {
+  private async ensureDesktopAnswers(attempt: Attempt, clientId: string, desktopHostId?: string): Promise<void> {
     if (attempt.closed || !attempt.connected || !attempt.ready) throw new SshFailure('not-connected', t`Connect to the SSH host before setting up desktop permissions.`)
     if (!clientId || clientId.length > 512 || /[\p{Cc}]/u.test(clientId)) throw new Error(t`Choose a valid paired client.`)
     const hostId = attempt.ready.hostId
-    await this.request(attempt, { op: 'desktop-answers', hostId, clientId }, 'permission-setup-failed', REQUEST_BUDGET_MS, value => {
+    await this.request(attempt, { op: 'desktop-answers', hostId, clientId, ...(desktopHostId ? { desktopHostId } : {}) }, 'permission-setup-failed', REQUEST_BUDGET_MS, value => {
       const result = desktopAnswersSchema.safeParse(value)
       return result.success && result.data.hostId === hostId ? true : undefined
     })
@@ -696,11 +712,12 @@ export class SshHostLauncher {
   private updateHost(attempt: Attempt, operation: SshHostUpdateOperation, options: SshHostUpdateOptions = {}): Promise<SshHostUpdateResult> {
     if (attempt.closed || !attempt.connected || !attempt.ready) return Promise.reject(new SshFailure('not-connected', t`Connect to the SSH host before updating it.`))
     const hostId = attempt.ready.hostId
+    const rustFlag = this.rustFlag()
     let launch: LaunchOperation, budget: number, stdin: Uint8Array | undefined
-    if (operation.op === 'update-restart') { launch = { op: 'update-restart', hostId, version: operation.version }; budget = HOST_STOP_DRAIN_MS + 2 * this.readyTimeout() + 10_000 }
+    if (operation.op === 'update-restart') { launch = { op: 'update-restart', hostId, version: operation.version, ...rustFlag }; budget = HOST_STOP_DRAIN_MS + 2 * this.readyTimeout() + 10_000 }
     else if (operation.op === 'update-receive') { launch = { op: 'update-receive', file: operation.file, size: operation.size }; budget = 10 * 60_000; stdin = operation.archive }
     else if (operation.op === 'update-fetch') { launch = operation; budget = 2 * HOST_DOWNLOAD_TIMEOUT_MS + 10_000 }
-    else { launch = operation; budget = 2 * 60_000 }
+    else { launch = { ...operation, ...rustFlag }; budget = 2 * 60_000 }
     return this.request(attempt, launch, 'update-failed', budget, value => {
       const parsed = updateResultSchema.safeParse(value)
       return parsed.success ? parsed.data : undefined
@@ -713,7 +730,12 @@ export class SshHostLauncher {
   private boot(attempt: Attempt, operation: SshBootOperation): Promise<SshBootResult> {
     if (attempt.closed || !attempt.connected || !attempt.ready) return Promise.reject(new SshFailure('not-connected', t`Connect to the SSH host before changing whether it starts at boot.`))
     const hostId = attempt.ready.hostId
-    const launch: LaunchOperation = operation.op === 'boot-install' ? { op: 'boot-install', hostId } : operation
+    const rustFlag = this.rustFlag()
+    const launch: LaunchOperation = operation.op === 'boot-install'
+      ? { op: 'boot-install', hostId, ...rustFlag }
+      : operation.op === 'boot-remove'
+        ? { ...operation, ...rustFlag }
+        : operation
     const budget = operation.op === 'boot-status' ? REQUEST_BUDGET_MS : HOST_STOP_DRAIN_MS + 2 * this.readyTimeout() + 60_000
     return this.request(attempt, launch, 'boot-failed', budget, (value): SshBootResult | undefined => {
       const parsed = bootResultSchema.safeParse(value)

@@ -4,7 +4,9 @@ import type { AgentState, AgentThread } from '../../../shared/agents'
 import { parseHostEntityKey } from '../../../shared/clientIdentity'
 import type { WatcherThreadTarget } from '../../../shared/watcher'
 import { isWatchedRow, newerWatcherRoom, type WatcherBridge, type WatcherContinueHandoverRequest, type WatcherHandoverRead, type WatcherMachinesRead, type WatcherRoomResult, type WatcherRoomState } from '../../../shared/watcherRoom'
+import { watcherRoomChanges } from '../../../shared/watcherRoomChanges'
 import { useOptionalAgents } from '../agents/AgentContext'
+import { requestAnswerStore } from '../agents/requests/requestAnswers'
 import type { LaterWords } from '../features/settings/laterWords'
 import { useWatcherEnabled } from '../state/watcherFeature'
 import { firstMessage, useFirstMessageDelivery } from './watcherFirstMessage'
@@ -35,6 +37,8 @@ export interface WatcherRoom {
   readonly handover: WatcherHandoverCalls | null
   /** New Watcher: a new Watcher on the current one's own choices, with the last one's handover offered. Null where the bridge offers none. */
   readonly startNew: (() => Promise<WatcherRoomResult>) | null
+  /** Try now on the band while Watcher's provider is failing (#2234). Null where the bridge offers none. */
+  readonly tryNow: (() => Promise<WatcherRoomResult>) | null
   /** Takes a result's state when main sent one and hands back the refusal's words, or null. */
   readonly settle: (result: WatcherRoomResult) => string | null
   /** Stop all: main's preview of what it would stop, then the stop that preview confirms. Null without a bridge. */
@@ -138,17 +142,24 @@ export function WatcherRoomProvider({ bridge, children }: { readonly bridge?: Wa
   const [error, setError] = useState<LaterWords | null>(null)
   const [answered, setAnswered] = useState(false)
   const live = enabled && bridge !== undefined
+  // Main sends only what changed, and the room is put back together here, so only the change crosses the bridge (#1759).
+  const roomChanges = useMemo(() => bridge === undefined ? undefined : watcherRoomChanges(bridge), [bridge])
   useEffect(() => {
-    if (!live) return
+    if (!live || roomChanges === undefined) return
     let active = true
-    const unsubscribe = bridge.onChanged(next => { if (active) { setState(current => newer(current, next)); setError(null); setAnswered(true) } })
+    const unsubscribe = roomChanges(next => { if (active) { setState(current => newer(current, next)); setError(null); setAnswered(true) } })
     void bridge.get().then(result => {
       if (!active) return
       setAnswered(true)
       if (result.status === 'ok') { setState(current => newer(current, result.state)); setError(null) } else setError(result.message)
     }, () => { if (active) { setAnswered(true); setError(UNREADABLE) } })
     return () => { active = false; unsubscribe() }
-  }, [live, bridge])
+  }, [live, bridge, roomChanges])
+  // Watcher's own questions live here rather than in its thread's requests, so answers to them are forgotten against the
+  // room's list: only once main has sent one, and only for questions it no longer holds open.
+  const questions = state?.questions
+  const hasRoomState = state !== null
+  useEffect(() => { if (hasRoomState) requestAnswerStore.pruneWatcherQuestions(questions ?? []) }, [hasRoomState, questions])
   const settle = useCallback((result: WatcherRoomResult): string | null => {
     if (result.status === 'ok') { setState(current => newer(current, result.state)); setError(null); return null }
     return result.message
@@ -168,10 +179,11 @@ export function WatcherRoomProvider({ bridge, children }: { readonly bridge?: Wa
   // The contract keeps these three optional for stand-ins written before them, so the room asks before offering them.
   // Main's own preload supplies all three.
   const manage = useMemo(() => {
-    const { setPermission, watchThread, unwatchThread, readHandover, continueWithHandover, dismissHandover, startNew, readMachines } = live && bridge !== undefined ? bridge : {} as Partial<WatcherBridge>
+    const { setPermission, watchThread, unwatchThread, readHandover, continueWithHandover, dismissHandover, startNew, tryNow, readMachines } = live && bridge !== undefined ? bridge : {} as Partial<WatcherBridge>
     return {
       readMachines: readMachines === undefined ? null : () => readMachines.call(bridge),
       startNew: startNew === undefined ? null : () => startNew.call(bridge),
+      tryNow: tryNow === undefined ? null : () => tryNow.call(bridge),
       setPermission: setPermission === undefined ? null : (request: Parameters<typeof setPermission>[0]) => setPermission.call(bridge, request),
       handover: readHandover === undefined || continueWithHandover === undefined || dismissHandover === undefined ? null : {
         read: () => readHandover.call(bridge),
@@ -217,6 +229,7 @@ export function WatcherRoomProvider({ bridge, children }: { readonly bridge?: Wa
     unwatchThread: manage.watch?.unwatchThread ?? null,
     handover: manage.handover,
     startNew: manage.startNew,
+    tryNow: manage.tryNow,
     readMachines: manage.readMachines,
     stopAll: live ? { prepare: () => bridge.prepareStopAll(), stop: request => bridge.stopAll(request) } : null,
   }, [enabled, live, answered, state, error, currentThreadId, watchedThreadIds, settle, bridge, manage])

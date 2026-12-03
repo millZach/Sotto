@@ -24,6 +24,11 @@ export class MessageRows {
   private readonly went = new Set<HTMLElement>()
   /** A row the order holds was taken off the page and put back, perhaps somewhere else. */
   private moved = false
+  /**
+   * The reply being written that the transcript holds back, with replies shown only when finished, so no row is drawn for
+   * it until it is whole. The message list says which, before the transcript keeps the reader's place.
+   */
+  heldBack: string | undefined
   /** Adds a drawn row; the function it returns lets that row go. */
   add(messageId: string, element: HTMLElement): () => void {
     this.byId.set(messageId, element)
@@ -121,9 +126,13 @@ export function readingPlace(scroller: HTMLElement, rows: MessageRows, threadId:
 
 /**
  * Scrolls the first of the place's messages still drawn back to where it was. The place that stands after: read afresh
- * once it is back, or held, at the scroll the transcript allows, while the transcript is too short to put it back.
+ * once it is back, or held, at the scroll the transcript allows, while the transcript is too short to put it back, or while
+ * none of its messages is drawn and one of them is the reply held back while it is written (November 9, 2026). A place
+ * whose messages went for any other reason, such as a finished turn folding them away, is read afresh as before.
  */
 export function keepReadingPlace(scroller: HTMLElement, rows: MessageRows, place: ReadingPlace): ReadingPlace | null {
+  if (rows.heldBack !== undefined && place.marks.some(mark => mark.messageId === rows.heldBack)
+    && place.marks.every(mark => rows.element(mark.messageId) === undefined)) return { ...place, top: scroller.scrollTop, held: true }
   for (const mark of place.marks) {
     const row = rows.element(mark.messageId)
     if (row === undefined) continue
@@ -163,4 +172,32 @@ export function scrollsTranscript(event: { readonly key: string; readonly target
   if (event.defaultPrevented || !SCROLL_KEYS.has(event.key)) return false
   if (!(event.target instanceof Element)) return true
   return event.target.closest(event.key === ' ' ? `${OWNS_KEYS}, ${PRESSED_BY_SPACE}` : OWNS_KEYS) === null
+}
+
+/** How near the top of the view a pressed control may come to show what it opened. */
+const REVEAL_TOP_GAP_PX = 4
+
+/**
+ * How far to scroll a transcript down so what a press just opened can be read, as `top` and `bottom` edges in the window:
+ * `view` is the readable part of the transcript (above the composer and Jump to latest), `control` the pressed control and
+ * `opened` what it opened, at full height. Nothing when its end shows already, so a press that opens something whole in
+ * view leaves the control where it was. Otherwise far enough that its end comes into view, wherever the press was, but never
+ * so far that the control goes past the top of the view: a fold taller than the room under its control shows from its start.
+ * Nor does a lift leave one of `lines`, the transcript's other disclosures, cut through by the top of the view, as a press on
+ * a step inside a running turn's opened steps left the working line at the minimum window: the line goes past the top whole.
+ * Where that would take the control past the top too, what opened still ends in view when it can with the control on screen,
+ * and only a fold too tall for that stops short with the line whole in view.
+ */
+export function revealLift(view: { readonly top: number; readonly bottom: number }, control: { readonly top: number },
+  opened: { readonly top: number; readonly bottom: number }, lines: readonly { readonly top: number; readonly bottom: number }[] = []): number {
+  const hidden = opened.bottom - view.bottom
+  if (hidden <= 0.5) return 0
+  const most = control.top - view.top - REVEAL_TOP_GAP_PX
+  const lift = Math.max(0, Math.min(hidden, most))
+  const edge = view.top + lift
+  const cut = lines.find(line => line.top < edge - 0.5 && line.bottom > edge + 0.5)
+  if (cut === undefined) return lift
+  const past = lift + cut.bottom - edge
+  if (past <= most) return past
+  return lift >= hidden ? lift : Math.max(0, cut.top - view.top - REVEAL_TOP_GAP_PX)
 }

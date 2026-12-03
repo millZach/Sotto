@@ -60,7 +60,7 @@ async function root(): Promise<string> {
 }
 
 async function opened(directory: string, adapter = new EventProviderHost(), history: () => boolean = () => true) {
-  const host = new WorkspaceHost(adapter, directory, history)
+  const host = new WorkspaceHost(adapter, directory, { historyEnabled: history })
   let closed = false
   const close = async (): Promise<void> => { if (closed) return; closed = true; host.disconnect(); await host.privacyChanged().catch(() => undefined); host.dispose() }
   cleanup.push(close)
@@ -165,11 +165,17 @@ describe('a visual through the workspace', () => {
     adapter.say(user('u0', 0))
     for (let count = 0; count < 6; count++) expect((await host.addVisual(THREAD, input())).added).toBe(true)
     expect(await host.addVisual(THREAD, input())).toEqual({ added: false, reason: 'turn-limit' })
+    // A 3D model's line is Sotto's, not an agent's drawing: it meets neither limit and takes no agent's place.
+    expect((await host.addVisual(THREAD, { kind: '3d-model', title: 'Oak barrel', source: 'model-1' })).added).toBe(true)
+    // A sound's line is Sotto's too.
+    expect((await host.addVisual(THREAD, { kind: 'sound', title: 'Opening narration', source: 'sound-1' })).added).toBe(true)
     for (let turn = 1; turn <= 16; turn++) {
       adapter.say(user(`u${turn}`, turn))
       for (let count = 0; count < (turn === 16 ? 4 : 6); count++) expect((await host.addVisual(THREAD, input())).added).toBe(true)
     }
     adapter.say(user('u17', 17))
     expect(await host.addVisual(THREAD, input())).toEqual({ added: false, reason: 'thread-limit' })
+    expect((await host.addVisual(THREAD, { kind: '3d-model', title: 'Brass lantern', source: 'model-2' })).added).toBe(true)
+    expect((await host.addVisual(THREAD, { kind: 'sound', title: 'Checkout chime', source: 'sound-2' })).added).toBe(true)
   })
 })

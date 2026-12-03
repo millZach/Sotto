@@ -1,3 +1,4 @@
+import { markDictationTiming } from '../../shared/dictationTiming'
 import { APP_MAXIMIZED, APP_WINDOW_HIDDEN, APP_WINDOW_VISIBLE, WIDGET_VISIBILITY } from '../../shared/channels'
 import { APP_NAME } from '../../shared/constants'
 import type {
@@ -22,6 +23,7 @@ import {
   type WidgetPlacement,
 } from './widgetPlacementMath'
 import type { StoredWidgetPlacement } from '../storage/widgetPlacementRepository'
+import { markStartup } from '../performance/startupMarks'
 
 const WIDGET_EDGE_INSET = 16
 const WIDGET_MONITOR_INTERVAL_MS = 100
@@ -84,7 +86,7 @@ export interface WindowConstructorOptions {
   readonly alwaysOnTop?: true
   readonly skipTaskbar?: true
   readonly focusable?: boolean
-  readonly hasShadow?: true
+  readonly hasShadow?: false
   /** macOS only: a nonactivating panel that can join other apps' full-screen desktops. */
   readonly type?: 'panel'
   /** Absolute path to a window icon file; omitted where the platform ignores it. */
@@ -266,7 +268,7 @@ export interface WindowManagerDependencies {
   readonly brandIconPath: string | null
   readonly isPackaged: boolean
   readonly log: (code: RendererDiagnostic) => void
-  readonly onRendererProcessGone?: (kind: RendererRole) => void
+  readonly onRendererProcessGone?: (kind: WindowKind) => void
   readonly getWidgetPlacement: () => StoredWidgetPlacement | null
   readonly onWidgetMoved: (placement: WidgetPlacement) => void
   /** The main window's title: the running build's name ("Sotto Owl" on that track). Defaults to Sotto. */
@@ -284,7 +286,8 @@ export interface WindowManagerDependencies {
   }
 }
 
-type WindowKind = RendererRole
+/** The windows this manager makes; the popup has its own (`popupWindow.ts`). */
+type WindowKind = Exclude<RendererRole, 'popup'>
 
 export type RendererDiagnostic =
   | 'renderer-load-failed:main:development'
@@ -301,7 +304,7 @@ export interface DevelopmentRendererSources {
 }
 
 export interface WindowRendererIdentity {
-  readonly role: WindowKind
+  readonly role: RendererRole
   readonly webContents: WebContentsLike
   readonly url: string
 }
@@ -525,6 +528,7 @@ export class WindowManager {
       ),
     })
     this.mainWindow = window
+    markStartup('main-window-created')
     this.installMainLifecycle(window)
     this.installRendererProcessLifecycle(window, 'main')
     this.installNavigationPolicy(window)
@@ -537,6 +541,7 @@ export class WindowManager {
     ).then(
       () => {
         this.assertLoadedWindow(window, 'main')
+        markStartup('main-window-loaded')
         this.loadedRendererUrls.set(window, window.webContents.getURL())
         // A window made hidden reports its page visible until it is first shown, and Start minimized may never show it.
         this.sendMainVisibility(window)
@@ -593,7 +598,10 @@ export class WindowManager {
       alwaysOnTop: true,
       skipTaskbar: true,
       focusable: this.dependencies.chrome.widgetFocusable,
-      hasShadow: true,
+      // The capsule paints its own shadow. A native one on a transparent window
+      // is traced from stale pixels on macOS, so it drew a dark frame with a
+      // light rim round the pill, bigger than it, after some size changes.
+      hasShadow: false,
       autoHideMenuBar: true,
       ...(this.dependencies.chrome.widgetIsPanel ? { type: 'panel' as const } : {}),
       ...windowIconOptions(this.dependencies),
@@ -607,6 +615,7 @@ export class WindowManager {
       },
     })
     this.widgetWindow = window
+    markStartup('widget-created')
     this.widgetFocusable = this.dependencies.chrome.widgetFocusable
     // The constructor's alwaysOnTop (and setAlwaysOnTop's default 'floating'
     // level) silently fails to apply WS_EX_TOPMOST on current Windows 11
@@ -642,6 +651,7 @@ export class WindowManager {
     ).then(
       () => {
         this.assertLoadedWindow(window, 'widget')
+        markStartup('widget-loaded')
         this.loadedRendererUrls.set(window, window.webContents.getURL())
         return window
       },
@@ -687,6 +697,7 @@ export class WindowManager {
       window.restore()
     }
     window.show()
+    markStartup('main-window-shown')
     window.focus()
   }
 
@@ -763,6 +774,7 @@ export class WindowManager {
   }
 
   async showWidget(): Promise<void> {
+    markDictationTiming('widget-show-started')
     this.widgetWanted = true
     if (this.widgetSuppressed) return
     const visibilityGeneration = this.widgetVisible
@@ -856,6 +868,7 @@ export class WindowManager {
         this.widgetVisible = true
         this.startWidgetMonitor()
       }
+      markDictationTiming('widget-shown')
     } finally {
       if (this.widgetRevealGeneration === visibilityGeneration) {
         this.widgetRevealGeneration = null

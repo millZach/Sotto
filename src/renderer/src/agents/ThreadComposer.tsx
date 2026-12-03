@@ -1,5 +1,7 @@
+import { modPart } from '../../../shared/modParts'
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
-import { Laptop, MessageSquare, Quote, Server, Sparkles, X } from 'lucide-react'
+import { createPortal } from 'react-dom'
+import { ArrowUp, ArrowUpRight, Laptop, ListPlus, MessageSquare, Quote, Server, Square, X } from 'lucide-react'
 import { msg, t } from '@lingui/core/macro'
 import { Trans, useLingui } from '@lingui/react/macro'
 import type { NextPrompt } from '../../../shared/nextPrompt'
@@ -27,12 +29,15 @@ import { composeReviewMessage, reviewCommentStore, reviewLabel, useReviewComment
 import { composeQuotedMessage, replyQuoteLabel, replyQuoteStore, useReplyQuotes, type ReplyQuote, type ReplyQuoteStore } from './replyQuotes'
 import { useOwlFeature } from '../state/owlFeature'
 import { ScreenshotInput } from './ScreenshotInput'
-import { attachmentRefusal } from './attachmentWords'
+import { draftBroadWork, draftEffortScore } from './effortSuggestion'
 import { SkillPicker, skillOptionId, useSkillPicker } from './SkillPicker'
-import { deliveryFor, deliveryPending, hasDraftContent, queueAdmissionOpen, queuedRevision, submissionStatus, UNCONFIRMED_SUBMISSION, useScreenshotReadPort, useScreenshotReads, useSubmissions, useThreadComposer, type ComposerDraft, type ThreadComposerSnapshot, type SubmissionMode, type SubmissionStatus, type ThreadDraftStore } from './threadDraftStore'
+import { deliveryFor, deliveryPending, hasDraftContent, queueAdmissionOpen, queuedRevision, submissionStatus, useScreenshotReadPort, useScreenshotReads, useSubmissions, useThreadComposer, type ComposerDraft, type ThreadComposerSnapshot, type SubmissionMode, type SubmissionStatus, type ThreadDraftStore } from './threadDraftStore'
 import type { ThreadRow } from './threadFacts'
+import { sendThreadRevision } from './threadSubmission'
+import { THREAD_PROMPT_ID } from './paneDom'
 import { followupsFor, ThreadFollowups } from './ThreadFollowups'
-import { ThreadOptions, watcherPermissionFixedReason } from './ThreadOptions'
+import { ThreadOptions } from './ThreadOptions'
+import { watcherPermissionFixedReason } from './permissionPresentation'
 import { WatcherPermissionChip } from '../watcher/WatcherPermissionChip'
 import { useThreadStarts } from './ThreadStart'
 import { useWatcherSendGate } from '../watcher/WatcherHandover'
@@ -46,6 +51,7 @@ import { PromptEditor, promptSelection, setPromptSelection, type PromptEditorEle
 import { promptDocText } from './promptDocument'
 import { toolbarApplies } from './branchToolbar.logic'
 import { useDelegationsEnabled } from './delegations'
+import { KeyedGlyph, plateSent, rowMoved, type PlateRole } from './composerPlate'
 import { stopLabel, workingDelegatedThreads } from './delegationWords'
 import { ContinueOptions, ContinueStrip } from './ContinueThread'
 import { RestartStrip } from './RestartStopped'
@@ -56,8 +62,6 @@ import './composer.css'
 import './reviewComments.css'
 
 type Command = AgentConnection['command']
-
-export const THREAD_PROMPT_ID = 'thread-workspace-prompt'
 
 const NO_QUOTES: readonly ReplyQuote[] = []
 
@@ -88,62 +92,16 @@ function deliveryOnItsWay(status: SubmissionStatus): boolean {
  * behind anything already queued so the order the user typed is the order the provider receives.
  */
 function queuesByDefault(row: ThreadRow, state: AgentState, localAdmissions: boolean): boolean {
-  return row.thread.status === 'running' || localAdmissions || followupsFor(state, row.thread.id).length > 0
-}
-
-/**
- * Send, queue or steer one revision of a thread's manual prompt. The echo in the transcript (or the
- * queue row) renders before the command leaves the renderer, and the composer is already empty.
- * With `retryDraftId` the prompt is sent again from its own copy, under the revision it already has.
- * Resolves true when main took it, false when it was refused, and null when main's answer never came.
- */
-export async function sendThreadRevision(store: ThreadDraftStore, row: ThreadRow, command: Command, submittedAt: number, mode: SubmissionMode = 'send', retryDraftId?: string,
-  /** A step before the prompt goes, given its draft: Watcher's handover is told which draft carries it. A refusal keeps the prompt back. */
-  beforeSend?: (draftId: string) => Promise<string | null>): Promise<boolean | null> {
-  const threadId = row.thread.id
-  const draft = retryDraftId === undefined ? store.submit(threadId, submittedAt, mode, 'main') : store.retry(threadId, retryDraftId, submittedAt)
-  if (draft === null) return false
-  try {
-    const refused = beforeSend === undefined ? null : await beforeSend(draft.draftId)
-    // Refused before it left the window: it is back in the composer, with why under it.
-    if (refused !== null) { store.resolve(threadId, draft.draftId, refused, true); return false }
-    const payload = {
-      threadId, draftId: draft.draftId, text: draft.text,
-      ...(draft.attachments.length ? { attachments: [...draft.attachments] } : {}),
-      ...(draft.skills.length ? { skills: [...draft.skills] } : {}),
-      ...(draft.files?.length ? { files: [...draft.files] } : {}),
-    }
-    const result = await command(mode === 'queue' ? { type: 'queue-followup', ...payload } : mode === 'steer' ? { type: 'steer', ...payload } : { type: 'manual-send', ...payload })
-    // Exact queue ownership wins an unrelated shell error, even before its publication reaches the draft store.
-    const error = result === null ? UNCONFIRMED_SUBMISSION[mode]
-      : mode === 'queue' && queuedRevision(result, threadId, draft.draftId) ? null : result.error === null ? null : attachmentRefusal(result.error)
-    store.resolve(threadId, draft.draftId, error)
-    return result === null ? null : error === null
-  } catch {
-    store.resolve(threadId, draft.draftId, UNCONFIRMED_SUBMISSION[mode])
-    return null
-  }
-}
-
-const permissionInstruction = (): string => t`Allow or deny the request above to continue.`
-
-/** Every pending permission offers no choice Sotto can send (`permissionChoices: []`): only the provider's app can answer. */
-function permissionsOnlyInProvider(row: ThreadRow): boolean {
-  const permissions = row.thread.requests.filter(request => request.kind === 'permission')
-  return permissions.length > 0 && permissions.every(request => request.permissionChoices?.length === 0)
+  return row.thread.status === 'running' || row.thread.requests.length > 0 || localAdmissions || followupsFor(state, row.thread.id).length > 0
 }
 
 /** Why the primary action is off, in one sentence; null when a prompt can go. */
 function blockedReason(row: ThreadRow, state: AgentState, answering: boolean, inFlight: boolean): string | null {
   const provider = row.provider
   if (row.thread.archivedAt) return t`This thread is archived.`
-  const permission = row.request?.kind === 'permission' || row.thread.requests.some(request => request.kind === 'permission')
-  if (permission && permissionsOnlyInProvider(row)) return t`Sending returns once the request above is answered in ${provider}’s app.`
-  if (permission) return permissionInstruction()
-  // Choices shown in the transcript are answered there; only a plain question takes its answer from the composer.
-  const inline = row.thread.requests.find(request => requestMode(request) !== 'legacy-text')
-  if (inline && !answering) return inline.kind === 'permission' ? t`Answer the request above to continue.` : t`Answer the question above to continue.`
-  if (!row.connected) return row.reconnecting ? t`Its host is restarting after an update. Your draft stays here.` : t`Reconnect to send. Your draft stays here.`
+  if (!row.connected) return row.reconnecting
+    ? row.restartingForUpdate ? t`Its host is restarting after an update. Your draft stays here.` : t`Reconnecting to its host. Your draft stays here.`
+    : t`Reconnect to send. Your draft stays here.`
   if (!capabilitiesForThread(state.host, row.thread).submit) return t`${provider} cannot take prompts from Sotto.`
   // The notice above the composer says why setup stopped and offers the one recovery; this only says when sending returns.
   // A pending checkout runs in the background after the thread opens; a prompt sent meanwhile waits for it.
@@ -160,7 +118,7 @@ function blockedReason(row: ThreadRow, state: AgentState, answering: boolean, in
  * separate, explicit way into the running turn, and Stop takes the send button's place until there is something to queue.
  * Each button says what it does and the key that does it (ADR-0153).
  */
-export function ThreadComposer({ row, state, command, store, onSend, composerId = THREAD_PROMPT_ID, ornament, focused = true, onExplainedError, reviewComments = reviewCommentStore, replyQuotes = replyQuoteStore, watcher = false }: {
+export function ThreadComposer({ row, state, command, store, onSend, composerId = THREAD_PROMPT_ID, ornament, focused = true, onExplainedError, reviewComments = reviewCommentStore, replyQuotes = replyQuoteStore, watcher = false, toolbarSlot, children }: {
   readonly row: ThreadRow
   readonly state: AgentState
   readonly command: Command
@@ -181,13 +139,19 @@ export function ThreadComposer({ row, state, command, store, onSend, composerId 
   readonly replyQuotes?: ReplyQuoteStore
   /** Watcher's own composer: its permissions are Watcher's own choice, and it offers no skills or branch toolbar (ADR-0073). */
   readonly watcher?: boolean
+  /** The quiet composer's existing branch controls live beside the folder in the pane header. */
+  readonly toolbarSlot?: HTMLElement | null
+  /** The pane's metadata follows the composer and knows which composer is drawn. */
+  readonly children?: (quiet: boolean) => ReactNode
 }): ReactNode {
   const { t } = useLingui()
   const threadId = row.thread.id
+  const app = useOptionalApp()
   // An answer written here is kept for Watcher's line about its request, never its words, and only where Watcher is on.
   const watcherOn = useWatcherEnabled()
   const watchActions = useWatchActions()
-  const { draft, save, saveError, answerState, hasContent } = useComposerControls(store, threadId)
+  const quietComposer = useOwlFeature('quiet-composer')
+  const { draft, save, saveError, answerState, hasContent, effortScore, broadWork } = useComposerControls(store, threadId, quietComposer)
   const comments = useReviewComments(reviewComments, threadId)
   // Reply quotes are an Owl feature: stable shows no chip and sends none (ADR-0129).
   const quoting = useOwlFeature('reply-quote')
@@ -198,13 +162,16 @@ export function ThreadComposer({ row, state, command, store, onSend, composerId 
   const readingImages = useScreenshotReads(store, threadId).pending > 0
   // The row under the footer where the option chips say what happened to a refused or unconfirmed change.
   const [settingsNotices, setSettingsNotices] = useState<HTMLDivElement | null>(null)
+  const [toolbarNotices, setToolbarNotices] = useState<HTMLDivElement | null>(null)
+  // Zach's composer draws the permissions first at the footer's end, before the model (ADR-0168).
+  const [shieldSlot, setShieldSlot] = useState<HTMLDivElement | null>(null)
   const field = useRef<PromptEditorElement>(null)
   const caretAfterInsert = useRef<number | null>(null)
   const pendingRequest = row.request?.requestId === undefined ? undefined : row.thread.requests.find(request => request.id === row.request!.requestId)
   const question = row.request?.kind === 'question' && row.request.requestId && (pendingRequest === undefined || requestMode(pendingRequest) === 'legacy-text') ? row.request : undefined
-  const permission = row.request?.kind === 'permission' || row.thread.requests.some(request => request.kind === 'permission')
   const staleAnswer = draft.requestId !== null && draft.requestId !== question?.requestId
   const answering = question !== undefined
+  const cardWaits = row.thread.requests.length > 0 && !answering
   const capabilities = capabilitiesForThread(state.host, row.thread)
   const direct = submissions.filter(item => item.threadId === threadId && item.mode !== 'queue'
     && !deliveryFor(state, threadId, item.draftId)?.setAside).map(item => submissionStatus(item, state).status)
@@ -241,12 +208,12 @@ export function ThreadComposer({ row, state, command, store, onSend, composerId 
     ?? (continueModel?.providerId ? continueProviderRefusal(continueHost, continueModel.providerId) : t`Choose a model to continue on.`)
   const reason = continuing !== undefined ? continueReason
     : blockedReason(row, state, answering, queueing ? queueBlocked : sendInFlight) ?? (staleAnswer ? t`This answer’s question is no longer pending.` : null)
-  const editable = !row.thread.archivedAt && !permission
+  const editable = !row.thread.archivedAt
   const working = row.thread.status === 'running' && !isThreadClosed(row.thread)
   // A thread that began from another asks what its agent should do next, before anything of the user's is in it (#1028).
   const started = useThreadStarts() && row.thread.startedFrom !== undefined && !row.thread.lastUserMessageId && (row.thread.summary?.lastUser === undefined)
   const agent = watcher ? 'Watcher' : provider
-  const placeholder = continuing !== undefined ? t`What should ${continueTarget} do next? It goes after the handover.` : row.thread.archivedAt ? t`This thread is archived.` : permission ? permissionsOnlyInProvider(row) ? t`Waiting on the request above.` : permissionInstruction() : answering ? t`Write your answer…` : working ? (row.thread.compaction?.status === 'running' ? t`Compacting the context. Write a follow-up to queue it.` : t`${agent} is working. Write a follow-up to queue it.`) : watcher ? t`Ask about your threads, or say what to start or send` : started ? t`What should ${provider} do next?` : t`What would you like to do next?`
+  const placeholder = continuing !== undefined ? t`What should ${continueTarget} do next? It goes after the handover.` : row.thread.archivedAt ? t`This thread is archived.` : cardWaits ? t`Queued until you answer the card` : answering ? t`Write your answer…` : working ? (row.thread.compaction?.status === 'running' ? t`Compacting the context. Write a follow-up to queue it.` : t`${agent} is working. Write a follow-up to queue it.`) : watcher ? t`Ask about your threads, or say what to start or send` : started ? t`What should ${provider} do next?` : t`What would you like to do next?`
   // Review comments and reply quotes ride with the next prompt, not with an answer to a question.
   const carried = answering ? [] : comments
   const carriedQuotes = answering ? NO_QUOTES : quotes
@@ -254,8 +221,18 @@ export function ThreadComposer({ row, state, command, store, onSend, composerId 
   const canSend = reason === null && content && !readingImages && !answerState.sending
   const running = row.thread.status === 'running' && !answering
   // Steering is a direct delivery: it waits for any prompt still on its way, the queue's included.
-  const canSteer = running && capabilities.steer === true && canSend && !sendInFlight
+  const canSteer = running && !cardWaits && capabilities.steer === true && canSend && !sendInFlight
   const canStop = working && capabilities.interrupt === true && row.connected && !isThreadBusy(state, threadId)
+  // The row's motion (ADR-0153): which button is the plate, remembered with its thread so opening another moves nothing.
+  const actionsRow = useRef<HTMLDivElement>(null)
+  const rowRole: PlateRole = working ? content ? 'queue' : 'stop' : 'send'
+  const lastRow = useRef({ threadId, role: rowRole }), aside = useRef({ width: 0 })
+  useLayoutEffect(() => {
+    const last = lastRow.current
+    if (last.threadId === threadId && last.role !== rowRole) rowMoved(actionsRow.current, last.role, rowRole, aside.current)
+    else if (last.threadId !== threadId) { aside.current = { width: 0 }; caretAfterInsert.current = null }
+    lastRow.current = { threadId, role: rowRole }
+  }, [threadId, rowRole])
   // Stop names the delegated threads below this one that a press also stops (ADR-0081 decision 6).
   const delegationsOn = useDelegationsEnabled()
   // Counted once per state, not on every keystroke the composer redraws for.
@@ -324,9 +301,11 @@ export function ThreadComposer({ row, state, command, store, onSend, composerId 
     void command({ type: 'select-thread', threadId: result.threadId })
   }
   /** `written`: the text was put in the draft by this press (a Next answer), so the draft read at render is not yet it. */
-  const send = (submittedAt: number, mode: SubmissionMode = queueing ? 'queue' : 'send', written = false): void => {
+  const send = (submittedAt: number, mode: SubmissionMode = queueing ? 'queue' : 'send', written = false, fromKeyboard = false): void => {
     if (mode === 'steer' ? !canSteer : !(canSend || written && reason === null && !readingImages && !answerState.sending)) return
+    app?.actions.dismissPastePermissionNotices()
     if (continuing !== undefined) { if (mode === 'send') void continueSend(continuing); return }
+    if (mode !== 'steer') plateSent(actionsRow.current, fromKeyboard)
     // Sent from a button, which the emptied draft is about to disable: the next prompt starts where the last was written.
     const input = field.current
     if (input !== null && document.activeElement !== input && input.closest('form')?.contains(document.activeElement)) input.focus()
@@ -383,6 +362,9 @@ export function ThreadComposer({ row, state, command, store, onSend, composerId 
         // queueing and a working agent get no caption, and how a sent prompt went is told where it is shown.
         : reason !== null ? reason === placeholder ? null : <span className="thread-prompt__status">{reason}</span> : null
   const primaryLabel = answering ? t`Send answer` : queueing ? t`Queue prompt` : t`Send prompt`
+  // The disc's name, where a continuation or Watcher's handover gives it an action of its own.
+  const discLabel = continuing !== undefined ? t`Continue on ${continueTarget}` : handover !== null && !working ? handover.label : primaryLabel
+  const discTitle = continuing !== undefined ? t`Start a new ${continueTarget} thread with a handover of this one and your message` : discLabel
   // "Continue in a new thread on" in the model chip, for a started thread on this computer (ADR-0089; Owl only).
   const continueOffer = continueEnabled && !watcher && continuing === undefined && row.thread.nativeSessionStarted !== false && row.thread.remoteHost !== true
     && !isThreadArchived(row.thread) && row.thread.kind !== 'watcher' && row.thread.kind !== 'watcher-history' ? {
@@ -398,12 +380,11 @@ export function ThreadComposer({ row, state, command, store, onSend, composerId 
 
   // The next prompt (ADR-0132; Owl only): offered while the thread is at rest and the user's to write to, for the turn
   // that just ended, and gone the moment anything is sent, queued or asked.
-  const app = useOptionalApp()
   const nextOn = useOwlFeature('next-prompt') && app?.settings?.nextPromptSuggestions !== false
   const nextEntry = useNextPrompt(nextOn ? threadId : null)
   const nextAnchor = lastUserMessageIdOf(row.thread) ?? ''
   const next: NextPrompt | null = nextEntry?.prompt && nextEntry.afterUserMessageId === nextAnchor && !working && !answering
-    && !permission && row.thread.requests.length === 0 && editable && continuing === undefined && handover === null && row.connected && !sendInFlight && !localAdmissions
+    && row.thread.requests.length === 0 && editable && continuing === undefined && handover === null && row.connected && !sendInFlight && !localAdmissions
     && followupsFor(state, threadId).length === 0 && !isThreadClosed(row.thread) ? nextEntry.prompt : null
   const dictating = DICTATING.has(app?.dictation?.status ?? 'idle')
   // Tab, Up and the digits answer only where the dictation hotkey does not already mean them.
@@ -427,21 +408,35 @@ export function ThreadComposer({ row, state, command, store, onSend, composerId 
     .every(accelerator => chordClaimed('mod+enter', accelerator, platform)) ? 'mod+enter' : null
   const enterCap = threadChordCap('enter', platform)
   const stopKeys = !watcher && stopChord ? stopChord : null
-  // Kept with the thread it was opened on, so moving to another thread finds it closed and at its first row.
-  const [nextListState, setNextListState] = useState<{ readonly threadId: string; readonly index: number; readonly from: 'prompt' | 'button' } | null>(null)
+  // Zach's composer (ADR-0168, ADR-0172): the prompt, then a footer whose permissions sit before the model, and one disc
+  // that is Stop while a turn runs with nothing typed. Answers, continuations and Watcher's handover draw it too; the
+  // disc takes their primary action's name.
+  const quiet = quietComposer
+  /** In Zach's composer, the permissions go to their slot before the model; elsewhere they stay where they are drawn. */
+  const inSlot = (node: ReactNode): ReactNode => quiet && shieldSlot ? createPortal(node, shieldSlot) : node
+  // The pill's disc turns into Steer while Steer's modifier is held, so it always shows what the key pressed will do.
+  const [steerHeld, setSteerHeld] = useState(false)
+  useEffect(() => {
+    if (!quiet) return
+    const read = (event: globalThis.KeyboardEvent): void => setSteerHeld(platform === 'darwin' ? event.metaKey : event.ctrlKey)
+    const release = (): void => setSteerHeld(false)
+    window.addEventListener('keydown', read); window.addEventListener('keyup', read); window.addEventListener('blur', release)
+    return () => { window.removeEventListener('keydown', read); window.removeEventListener('keyup', read); window.removeEventListener('blur', release); setSteerHeld(false) }
+  }, [quiet, platform])
+  const stopTitle = stopKeys ? `${stopName} ${threadChordLabel(stopKeys, platform).suffix}` : stopName
+  const interrupt = (): void => { void command({ type: 'interrupt', threadId }) }
+  // Queue's glyph follows what Enter does, as the disc's name does, so a provider that sends during a turn shows Send.
+  const discFace = working && content && canSteer && steerHeld ? 'steer' : queueing ? 'queue' : 'send'
+  // Kept with the thread it was opened on, and cleared on switch so returning to a thread finds it closed and at row 0.
+  const [nextListState, setNextListState] = useState<{ readonly threadId: string; readonly index: number } | null>(null)
+  useEffect(() => { setNextListState(null) }, [threadId])
   const nextList = next !== null && nextListState?.threadId === threadId ? nextListState : null
-  const setNextList = (value: { readonly index: number; readonly from: 'prompt' | 'button' } | null): void => { setNextListState(value === null ? null : { ...value, threadId }) }
+  const setNextList = (value: { readonly index: number } | null): void => { setNextListState(value === null ? null : { ...value, threadId }) }
   const nextOpen = nextList !== null
   // Escape in the prompt puts the ghost away for this turn, so Tab moves focus as it always does.
   const [ghostDismissed, setGhostDismissed] = useState<string | null>(null)
   const ghostAway = ghostDismissed === `${threadId}\n${nextAnchor}`
-  const nextButton = useRef<HTMLButtonElement>(null)
   const nextListId = `${composerId}-next`
-  const closeNext = (returnFocus: boolean): void => {
-    const from = nextList?.from
-    setNextList(null)
-    if (returnFocus && from === 'button') nextButton.current?.focus()
-  }
   /** A row chosen: an answer sends at once into an empty prompt, anything else is written into the prompt for the user to send. */
   const chooseNext = (choice: NextRow): void => {
     setNextList(null)
@@ -472,7 +467,7 @@ export function ThreadComposer({ row, state, command, store, onSend, composerId 
         setNextList({ ...nextList, index: (nextList.index + (event.key === 'ArrowDown' ? 1 : rows.length - 1)) % rows.length })
         return true
       }
-      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeNext(true); return true }
+      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); setNextList(null); return true }
       if (event.key === 'Enter' && !event.shiftKey) return take(rows[nextList.index])
       if (/^[1-4]$/u.test(event.key) && !event.shiftKey && nextKeysFree.digit(event.key)) return take(rows.find(item => item.kind === 'suggestion' && item.key === event.key))
       if (event.key === 'Tab' && !event.shiftKey && nextKeysFree.tab) return take(rows.find(item => item.kind === 'ghost'))
@@ -480,17 +475,20 @@ export function ThreadComposer({ row, state, command, store, onSend, composerId 
     }
     if (event.key === 'Escape' && ghostShown) { event.preventDefault(); event.stopPropagation(); setGhostDismissed(`${threadId}\n${nextAnchor}`); return true }
     if (event.key === 'Tab' && !event.shiftKey && ghostShown && nextKeysFree.tab) return take(rows.find(item => item.kind === 'ghost'))
-    if (event.key === 'ArrowUp' && !event.shiftKey && !hasContent && nextKeysFree.up) { event.preventDefault(); setNextList({ index: 0, from: 'prompt' }); return true }
+    if (event.key === 'ArrowUp' && !event.shiftKey && !hasContent && nextKeysFree.up) { event.preventDefault(); setNextList({ index: 0 }); return true }
     return false
   }
+  const toolbar = watcher ? null : <BranchToolbar key={`branch:${threadId}`} row={row} state={state} command={command} focused={focused} onExplainedError={onExplainedError}
+    header={quiet} noticeSlot={quiet ? toolbarNotices : undefined} />
+  const metadata = useMemo(() => children?.(quiet), [children, quiet])
 
   return <>
-    <ThreadFollowups row={row} state={state} command={command} store={store}
+    <ThreadFollowups key={`followups:${threadId}`} row={row} state={state} command={command} store={store}
       onRetryAdmission={draftId => { void sendThreadRevision(store, row, command, performance.now(), 'queue', draftId) }} />
     {/* When Sotto restarts what a limit stopped (ADR-0144; Owl only), before the prompt; a begun continuation takes its place, and Watcher's own pane has the band. */}
-    {continuing === undefined && !watcher ? <RestartStrip thread={row.thread} command={command} composerId={composerId} /> : null}
-    {continuing !== undefined ? <ContinueStrip thread={row.thread} state={state} choice={continuing} composerId={composerId} /> : null}
-    <form className="thread-prompt" data-ornament={Boolean(ornament) || undefined} data-thread-id={threadId} data-answering={answering || undefined} data-running={working || undefined} data-picker={menuOpen || undefined}
+    {continuing === undefined && !watcher ? <RestartStrip key={`restart:${threadId}`} thread={row.thread} command={command} composerId={composerId} /> : null}
+    {continuing !== undefined ? <ContinueStrip key={`continue:${threadId}`} thread={row.thread} state={state} choice={continuing} composerId={composerId} /> : null}
+    <form className="thread-prompt" data-part={modPart('composer')} data-quiet={quiet || undefined} data-ornament={Boolean(ornament) || undefined} data-thread-id={threadId} data-answering={answering || undefined} data-running={working || undefined} data-picker={menuOpen || undefined}
       onSubmit={event => { event.preventDefault(); send(performance.now()) }}
       onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) { leavePickers.current(); setNextList(null) } }}>
       <EffortTrace />
@@ -499,13 +497,13 @@ export function ThreadComposer({ row, state, command, store, onSend, composerId 
         onHighlight={index => setNextList({ ...nextList, index })} onChoose={chooseNext} /> : null}
       {staleAnswer ? <div className="thread-prompt__notice" role="status"><span><Trans>This answer was for a question that is no longer pending.</Trans></span>
         <Button variant="secondary" onClick={() => store.edit(threadId, { text: '', attachments: [], skills: [], files: [], requestId: null })}><Trans>Discard answer</Trans></Button></div> : null}
-      <ThreadComposerEditor key={threadId} row={row} state={state} command={command} store={store} composerId={composerId}
-        editable={editable} answering={answering} placeholder={placeholder} supported={row.model?.supportsImages === true && !answering && !permission} attachable={!answering && !permission} watcher={watcher}
+      <ThreadComposerEditor row={row} state={state} command={command} store={store} composerId={composerId}
+        editable={editable} answering={answering} placeholder={placeholder} supported={row.model?.supportsImages === true && !answering} attachable={!answering} watcher={watcher}
         field={field} caretAfterInsert={caretAfterInsert} leavePickers={leavePickers} onMenuChange={setMenuOpen}
         next={next} nextOpen={nextOpen} nextListId={nextListId} nextActiveId={nextOpen ? nextOptionId(nextListId, nextList.index) : undefined}
         dictating={dictating || ghostAway} nextKey={nextKey}
         fieldLabel={fieldLabel} edit={edit}
-        onSend={event => send(performance.now(), canSteer && steerChord !== null && event !== undefined && chordMatches(event, steerChord, platform) ? 'steer' : undefined)}>
+        onSend={event => send(performance.now(), canSteer && steerChord !== null && event !== undefined && chordMatches(event, steerChord, platform) ? 'steer' : undefined, false, true)}>
         {comments.length > 0 ? <ul className="review-chips" aria-label={t`Review comments`}>
           {comments.map(comment => {
             const label = reviewLabel(comment)
@@ -533,34 +531,49 @@ export function ThreadComposer({ row, state, command, store, onSend, composerId 
       </ThreadComposerEditor>
       <div className="thread-prompt__footer">
         <div className="thread-prompt__meta" id={statusId}>
+          {/* Zach's composer draws the permissions first at the footer's end, before the model, in the order Tab takes them. */}
+          {quiet ? <div ref={setShieldSlot} className="thread-prompt__shield" /> : null}
           {/* Every composer belongs to a thread that already exists on its host, so the host is shown here, not chosen.
-              Watcher always runs on this computer, so its composer has New Watcher in that place instead. */}
-          {watcher ? <WatcherNewButton state={state} thread={row.thread} noticeSlot={settingsNotices} />
-            : threadHost ? <span className="thread-host-chip" title={hostTitle}>
+              Watcher's full composer has New Watcher in that place; the quiet pill keeps it beside Send. */}
+          {watcher && !quiet ? <WatcherNewButton key={`watcher-new:${threadId}`} state={state} thread={row.thread} noticeSlot={settingsNotices} />
+            : !quiet && threadHost ? <span className="thread-host-chip" title={hostTitle}>
             {threadHost.kind === 'local' ? <Laptop size={14} aria-hidden="true" /> : <Server size={14} aria-hidden="true" />}{hostLabel}</span> : null}
-          {continuing !== undefined ? <ContinueOptions thread={row.thread} state={state} choice={continuing} />
+          {continuing !== undefined ? <ContinueOptions thread={row.thread} state={state} choice={continuing} quiet={quiet ? { effortScore, broadWork, shieldSlot } : undefined} />
             : row.thread.nativeSessionStarted === false || capabilities.configureThread || continueOffer !== undefined
-            ? <ThreadOptions key={threadId} thread={row.thread} state={state} command={command} turnNote={false} noticeSlot={settingsNotices} watcher={watcher} continueOffer={continueOffer}
-              {...(editable && !answering && !permission ? { getDraftText: () => store.draft(threadId).text, onDraftText: (text: string) => { caretAfterInsert.current = text.length; edit({ text }); field.current?.focus() } } : {})} />
+            ? <ThreadOptions thread={row.thread} state={state} command={command} turnNote={false} noticeSlot={settingsNotices} watcher={watcher} continueOffer={continueOffer}
+              quiet={quiet ? { effortScore, broadWork, shieldSlot } : undefined}
+              {...(editable && !answering ? { getDraftText: () => store.draft(threadId).text, onDraftText: (text: string) => { caretAfterInsert.current = text.length; edit({ text }); field.current?.focus() } } : {})} />
             : <><span className="thread-prompt__model"><ProviderMark provider={row.providerId} name={row.provider} />{row.model?.name ?? row.provider}<small>{answering ? t`Answer this question` : t`Manual prompt`}</small></span>
-              {watcher ? <WatcherPermissionChip model={row.model} provider={row.provider} inForce={row.thread.runtimeMode} noticeSlot={settingsNotices}
-                disabled={watcherPermissionFixedReason(state, row.thread) !== undefined} fixedReason={watcherPermissionFixedReason(state, row.thread)} /> : null}</>}
-          {next !== null ? <button ref={nextButton} type="button" className="thread-chip next-prompt__open tt-focusable" aria-haspopup="listbox" aria-expanded={nextOpen}
-            aria-controls={nextOpen ? nextListId : undefined} title={nextKeysFree.up ? t`Suggested next prompts (Up in an empty prompt)` : t`Suggested next prompts`}
-            onMouseDown={event => event.preventDefault()}
-            onClick={() => { if (nextOpen) closeNext(false); else { setNextList({ index: 0, from: 'button' }); field.current?.focus() } }}>
-            <Sparkles size={14} aria-hidden="true" /><span>{t({ message: 'Next', context: 'suggested prompts', comment: 'Opens the list of suggested next prompts.' })}</span></button> : null}
+              {watcher ? inSlot(<WatcherPermissionChip model={row.model} provider={row.provider} inForce={row.thread.runtimeMode} noticeSlot={settingsNotices}
+                disabled={watcherPermissionFixedReason(state, row.thread) !== undefined} fixedReason={watcherPermissionFixedReason(state, row.thread)} />) : null}</>}
           {status}
         </div>
-        <div className="thread-prompt__actions">
-          {running && capabilities.steer === true
+        <div ref={actionsRow} className="thread-prompt__actions">
+          {quiet ? <>
+            {watcher ? <WatcherNewButton key={`watcher-new:${threadId}`} state={state} thread={row.thread} noticeSlot={settingsNotices} /> : null}
+            {working && content ? <Button variant="ghost" className="thread-prompt__stop" data-beside aria-label={stopName} aria-keyshortcuts={stopKeys ? threadChordLabel(stopKeys, platform).keys : undefined}
+              title={stopTitle} disabled={!canStop} onClick={interrupt}><Square size={10} fill="currentColor" aria-hidden="true" /></Button> : null}
+            {/* One disc: Send, Queue while a turn runs, Steer while Steer's modifier is held, and Stop while a turn runs with
+                nothing typed, so Stop is never drawn twice. Its glyph says which. An answer, a continuation and Watcher's
+                handover keep the Send glyph and give the disc their own name. */}
+            {working && !content
+              ? <Button className="thread-prompt__send thread-prompt__disc" data-face="stop" aria-label={stopName} aria-keyshortcuts={stopKeys ? threadChordLabel(stopKeys, platform).keys : undefined}
+                title={stopTitle} disabled={!canStop} onClick={interrupt}><Square size={11} fill="currentColor" aria-hidden="true" /></Button>
+              : discFace === 'steer'
+              ? <Button className="thread-prompt__send thread-prompt__disc" data-face="steer" aria-label={t`Steer now`} aria-keyshortcuts={steerChord ? threadChordLabel(steerChord, platform).keys : undefined}
+                title={t`Send this now, without waiting for the turn to end` + (steerChord ? ` ${threadChordLabel(steerChord, platform).suffix}` : '')} onClick={() => send(performance.now(), 'steer')}>
+                <ArrowUpRight size={16} strokeWidth={2.4} aria-hidden="true" /></Button>
+              : <Button className="thread-prompt__send thread-prompt__disc" data-face={discFace} aria-label={discLabel} aria-keyshortcuts="Enter" title={reason ?? discTitle} disabled={!canSend} type="submit">
+                {discFace === 'queue' ? <ListPlus size={16} strokeWidth={2.4} aria-hidden="true" /> : <ArrowUp size={16} strokeWidth={2.4} aria-hidden="true" />}</Button>}
+          </> : <>
+          {running && capabilities.steer === true && content
             ? <Button variant="ghost" className="thread-prompt__steer" aria-label={t`Steer now`} aria-keyshortcuts={steerChord ? threadChordLabel(steerChord, platform).keys : undefined}
-              disabled={!canSteer} title={canSteer ? t`Send this now, without waiting for the turn to end` + (steerChord ? ` ${threadChordLabel(steerChord, platform).suffix}` : '') : reason ?? undefined}
-              onClick={() => send(performance.now(), 'steer')}><KeyedLabel word={t({ message: 'Steer', comment: 'Button: sends the typed prompt into the running turn now. Its full name is Steer now.' })} keyCap={steerChord ? threadChordCap(steerChord, platform) : null} /></Button>
+              disabled={!canSteer} title={canSteer ? t`Send this now, without waiting for the turn to end` + (steerChord ? ` ${threadChordLabel(steerChord, platform).suffix}` : '') : reason ?? (sendInFlight ? t`An earlier send is still on its way; Steer waits for it` : readingImages ? t`Wait for the attachment to be read` : answerState.sending ? t`Wait for the answer to be sent` : undefined)}
+              onClick={() => send(performance.now(), 'steer')}><KeyedGlyph role="steer" keyCap={steerChord ? threadChordCap(steerChord, platform) : null} /></Button>
             : null}
           {/* While a turn runs, Stop carries its trace: the control that ends the turn is the sign that it is running. */}
           {working ? <Button variant="ghost" className="thread-prompt__stop" data-beside={content || undefined} aria-label={stopName} aria-keyshortcuts={stopKeys ? threadChordLabel(stopKeys, platform).keys : undefined} title={stopKeys ? `${stopName} ${threadChordLabel(stopKeys, platform).suffix}` : stopName} disabled={!canStop} onClick={() => void command({ type: 'interrupt', threadId })}>
-            <KeyedLabel word={t({ message: 'Stop', comment: 'Button: stops the running turn.' })} keyCap={stopKeys ? threadChordCap(stopKeys, platform) : null} /><span className="thread-prompt__trace" aria-hidden="true"><i /></span></Button> : null}
+            <KeyedGlyph role="stop" keyCap={stopKeys ? threadChordCap(stopKeys, platform) : null} /><span className="thread-prompt__trace" aria-hidden="true"><i /></span></Button> : null}
           {/* With nothing to send, Stop holds the send button's place; typed text brings the send back to the end, so Enter's button is never Stop. */}
           {/* The filled button is always what Enter does. Its full name stays in the label and title, so Queue prompt is never called Send. */}
           {continuing !== undefined
@@ -571,14 +584,16 @@ export function ThreadComposer({ row, state, command, store, onSend, composerId 
             ? <Button className="thread-prompt__send" data-wide aria-label={handover.label} aria-keyshortcuts="Enter" title={reason ?? handover.label} disabled={!canSend} type="submit">
               <KeyedLabel word={t`Continue`} keyCap={enterCap} /></Button>
             : !working || content ? <Button className="thread-prompt__send" aria-label={primaryLabel} aria-keyshortcuts="Enter" title={reason ?? primaryLabel} disabled={!canSend} type="submit">
-              <KeyedLabel word={queueing ? t({ message: 'Queue', comment: 'Button: puts the typed prompt in the queue to send when the turn ends.' }) : t({ message: 'Send', comment: 'Button: sends the typed prompt or answer.' })} keyCap={enterCap} /></Button> : null}
+              <KeyedGlyph role={queueing ? 'queue' : 'send'} keyCap={enterCap} /></Button> : null}
+          </>}
         </div>
       </div>
       <div ref={setSettingsNotices} className="thread-options-notices" />
     </form>
-    {/* T3's branch toolbar: where the thread runs and works, its pull request and its branch, for a Git repository (ADR-0027).
-        Its own row of buttons under the card, not a strip inside it (#325). */}
-    {watcher ? null : <BranchToolbar row={row} state={state} command={command} focused={focused} onExplainedError={onExplainedError} />}
+    {/* One toolbar owns its menus and shortcuts; the full composer keeps its original row. */}
+    {quiet ? toolbarSlot ? createPortal(toolbar, toolbarSlot) : null : toolbar}
+    {quiet && !watcher ? <div ref={setToolbarNotices} className="branch-toolbar-notices" /> : null}
+    {metadata}
   </>
 }
 
@@ -594,24 +609,31 @@ interface ComposerControls {
   readonly answerState: ThreadComposerSnapshot['answer']
   readonly hasContent: boolean
   readonly hasUltrathink: boolean
+  /** How much thought the draft seems to ask for (`effortSuggestion.ts`), read only by the quiet composer. */
+  readonly effortScore: number
+  /** Whether the draft reads like work that splits across agents (`effortSuggestion.ts`), which may suggest Ultracode. */
+  readonly broadWork: boolean
 }
 
 /** Text edits repaint the editor; the surrounding controls observe only the facts they display. */
-function useComposerControls(store: ThreadDraftStore, threadId: string): ComposerControls {
+function useComposerControls(store: ThreadDraftStore, threadId: string, scoreEffort: boolean): ComposerControls {
   const read = useMemo(() => {
     let previous: ComposerControls | undefined
     return (): ComposerControls => {
       const { draft, save, saveError, answer: answerState } = store.snapshot(threadId)
       const hasContent = hasDraftContent(draft)
       const hasUltrathink = /\bultrathink\b/iu.test(draft.text)
+      // Read only where the quiet composer is on, so no other composer repaints as the score moves.
+      const effortScore = scoreEffort ? draftEffortScore(draft.text) : 0
+      const broadWork = scoreEffort && draftBroadWork(draft.text)
       if (previous && previous.save === save && previous.saveError === saveError
         && previous.answerState === answerState
-        && previous.hasContent === hasContent && previous.hasUltrathink === hasUltrathink
+        && previous.hasContent === hasContent && previous.hasUltrathink === hasUltrathink && previous.effortScore === effortScore && previous.broadWork === broadWork
         && previous.draft.attachments === draft.attachments && previous.draft.skills === draft.skills
         && previous.draft.files === draft.files && previous.draft.requestId === draft.requestId) return previous
-      return previous = { draft, save, saveError, answerState, hasContent, hasUltrathink }
+      return previous = { draft, save, saveError, answerState, hasContent, hasUltrathink, effortScore, broadWork }
     }
-  }, [store, threadId])
+  }, [store, threadId, scoreEffort])
   return useSyncExternalStore(store.subscribe, read)
 }
 
@@ -721,10 +743,10 @@ function ThreadComposerEditor({ row, state, command, store, composerId, editable
     {children}
     {ghost !== null && next !== null ? <span className="tt-visually-hidden" id={ghostId}>{t({ message: `Suggested next prompt: ${ghostText}. Press Tab to take it, or Up for more.`, comment: '{ghostText} is the suggested prompt.' })}</span> : null}
     {/* Screenshots still being staged when the user moves to another thread join this thread's draft as it is then. */}
-    <ScreenshotInput key={threadId} target={threadId} attachments={draft.attachments} disabled={!editable} supported={anyFile ? attachable : supported}
-      imagesSupported={row.model?.supportsImages === true}
+    <ScreenshotInput target={threadId} attachments={draft.attachments} disabled={!editable} supported={anyFile ? attachable : supported}
+      imagesSupported={row.model?.supportsImages === true} answering={answering}
       reads={screenshotReads} onChange={attachments => edit({ attachments })}>
-      <PromptEditor fieldRef={field} caretAfterInsert={caretAfterInsert} id={composerId} text={draft.text} skills={draft.skills} sigils={sigils} catalog={picker.catalog}
+      <PromptEditor owner={threadId} fieldRef={field} caretAfterInsert={caretAfterInsert} id={composerId} text={draft.text} skills={draft.skills} sigils={sigils} catalog={picker.catalog}
         label={fieldLabel} editable={editable} ghost={ghost}
         aria-describedby={ghost !== null ? `${statusId} ${ghostId}` : statusId}
         aria-autocomplete={menus || next !== null ? 'list' : undefined}

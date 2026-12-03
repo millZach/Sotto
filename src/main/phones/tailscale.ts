@@ -36,9 +36,17 @@ export function tailscaleCandidates(platform: NodeJS.Platform = process.platform
   return found
 }
 
+/**
+ * The macOS app bundle's program is the app and the CLI in one, and takes itself for the app unless a shell
+ * started it (it looks for `SHLVL`). Sotto opened from the Dock has none, so every command answered
+ * "The Tailscale GUI failed to start" and Tailscale read as off. `TAILSCALE_BE_CLI` is Tailscale's own switch
+ * for this; the other platforms' CLI ignores it.
+ */
+const CLI_ENV = { TAILSCALE_BE_CLI: '1' }
+
 export const runTailscale: TailscaleRun = (executable, args, options) => new Promise((resolve, reject) => {
   let stopped = false
-  const child = execFile(executable, [...args], { timeout: options.timeoutMs, windowsHide: true, maxBuffer: 4 * 1024 * 1024, encoding: 'utf8', ...(options.signal ? { signal: options.signal } : {}) }, (error, stdout, stderr) => {
+  const child = execFile(executable, [...args], { timeout: options.timeoutMs, windowsHide: true, maxBuffer: 4 * 1024 * 1024, encoding: 'utf8', env: { ...process.env, ...CLI_ENV }, ...(options.signal ? { signal: options.signal } : {}) }, (error, stdout, stderr) => {
     const code = (error as NodeJS.ErrnoException | null)?.code
     if (code === 'ENOENT') { reject(error); return }
     const exit = error === null ? 0 : stopped || typeof (error as { code?: unknown }).code !== 'number' ? null : (error as unknown as { code: number }).code
@@ -59,18 +67,35 @@ export const runTailscale: TailscaleRun = (executable, args, options) => new Pro
 export type TailscaleStatus =
   | { readonly state: 'missing' }
   | { readonly state: 'not-running' }
-  | { readonly state: 'running'; readonly dnsName: string; readonly hostName: string }
+  | { readonly state: 'running'; readonly dnsName: string; readonly hostName: string; readonly others?: readonly TailscalePeer[] }
+/** Another person's computer this node can see: its own name and its MagicDNS name, which says which tailnet it is on. */
+export interface TailscalePeer { readonly name: string; readonly dnsName: string }
+const PEERS_MAX = 50
 
 /** Reads `tailscale status --json`: running only when the backend says so and the node has a MagicDNS name. */
 export function parseTailscaleStatus(output: string): TailscaleStatus {
   let value: unknown
   try { value = JSON.parse(output) } catch { return { state: 'not-running' } }
   if (typeof value !== 'object' || value === null) return { state: 'not-running' }
-  const status = value as { BackendState?: unknown; Self?: { DNSName?: unknown; HostName?: unknown } }
+  const status = value as { BackendState?: unknown; Self?: { DNSName?: unknown; HostName?: unknown; UserID?: unknown }; Peer?: unknown }
   const dnsName = typeof status.Self?.DNSName === 'string' ? status.Self.DNSName.replace(/\.$/u, '') : ''
   const hostName = typeof status.Self?.HostName === 'string' ? status.Self.HostName : ''
   if (status.BackendState !== 'Running' || !/^[A-Za-z0-9.-]{1,253}$/u.test(dnsName)) return { state: 'not-running' }
-  return { state: 'running', dnsName, hostName: hostName.trim() || dnsName.split('.')[0]! }
+  return { state: 'running', dnsName, hostName: hostName.trim() || dnsName.split('.')[0]!, others: otherPeoplesPeers(status.Peer, status.Self?.UserID) }
+}
+/** The peers another user owns: a teammate's computer, on this tailnet or shared in from theirs. This node's owner's own are left out. */
+function otherPeoplesPeers(peers: unknown, self: unknown): TailscalePeer[] {
+  if (typeof peers !== 'object' || peers === null) return []
+  const others: TailscalePeer[] = []
+  for (const peer of Object.values(peers) as { UserID?: unknown; HostName?: unknown; DNSName?: unknown }[]) {
+    if (others.length >= PEERS_MAX) break
+    if (typeof peer !== 'object' || peer === null || peer.UserID === self || typeof peer.DNSName !== 'string') continue
+    const dnsName = peer.DNSName.replace(/\.$/u, '')
+    if (!/^[A-Za-z0-9.-]{1,253}$/u.test(dnsName)) continue
+    const name = typeof peer.HostName === 'string' && peer.HostName.trim() ? peer.HostName.trim().slice(0, 80) : dnsName.split('.')[0]!
+    others.push({ name, dnsName })
+  }
+  return others
 }
 
 /** The parts of `tailscale serve status --json` phone access reads. Anything else in it is left alone. */

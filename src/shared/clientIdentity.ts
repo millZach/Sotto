@@ -78,7 +78,31 @@ export interface ClientAgentStateProjection {
   readonly hostFields: Readonly<Record<string, unknown>>
   /** The records the output's threads were made from, in order: a list of its own, so reading it visits no host's list. */
   readonly threads: readonly AgentThread[]
+  /** How its delegation links were keyed across machines, if they were (`DelegatingKeys`). */
+  readonly across?: DelegatingKeys | undefined
 }
+
+/**
+ * What a desktop with Work across machines on (#1316 part 3, Owl `cross-machine-work`) tells the projection of one host's
+ * state, so a delegated thread's link to the thread that delegated to it finds that thread on whichever machine it runs:
+ * this computer's own host ID, and the client ID that host knows this computer by. Without it, as in Stable, every link is
+ * keyed by the thread's own host, as before #1316.
+ */
+export interface DelegatingKeys {
+  readonly desktopHostId?: string | undefined
+  readonly clientId?: string | undefined
+  /** Previous client IDs that same host knew this desktop by before a re-pair (#2863). */
+  readonly previousClientIds?: readonly string[] | undefined
+  /** Whether this desktop's own remote delegation store proves it created `threadId` on this host for `caller` (#2863). */
+  readonly ownsThread?: ((threadId: string, caller: string) => boolean) | undefined
+  /** Monotonic revision of `ownsThread` so projection memoization stays O(1) when unchanged. */
+  readonly ownsThreadRevision?: number | undefined
+}
+const sameClientIds = (left: readonly string[] | undefined, right: readonly string[] | undefined): boolean =>
+  left === right || (left !== undefined && right !== undefined && left.length === right.length && left.every((id, index) => id === right[index]))
+const sameKeys = (left: DelegatingKeys | undefined, right: DelegatingKeys | undefined): boolean =>
+  left === right || (left !== undefined && right !== undefined && left.desktopHostId === right.desktopHostId && left.clientId === right.clientId
+    && sameClientIds(left.previousClientIds, right.previousClientIds) && left.ownsThread === right.ownsThread && left.ownsThreadRevision === right.ownsThreadRevision)
 
 type Fields = Readonly<Record<string, unknown>>
 
@@ -89,10 +113,11 @@ type Fields = Readonly<Record<string, unknown>>
  * on every broadcast, and a host that had not changed was rewritten whole each time (#1335). The values are the ones
  * `clientAgentState` gives; only unchanged parts keep their identity, and nothing in a projection is written into.
  */
-export function projectClientAgentState(state: AgentState, previous?: ClientAgentStateProjection): ClientAgentStateProjection {
+export function projectClientAgentState(state: AgentState, previous?: ClientAgentStateProjection, across?: DelegatingKeys): ClientAgentStateProjection {
   const hostId = state.hostId ?? state.host.hostId
   if (hostId === undefined) return { hostId, input: state, output: state, fields: {}, hostFields: {}, threads: [] }
-  const last = previous?.hostId === hostId ? previous : undefined
+  // A projection keyed across machines otherwise, or not at all, keyed its links otherwise: none of it is reused.
+  const last = previous?.hostId === hostId && sameKeys(previous.across, across) ? previous : undefined
   if (last?.input === state) return last
   const key = (id: string): string => hostEntityKey(hostId, id)
   const field = (before: Fields | undefined, made: Fields | undefined, parent: Fields, name: string): unknown =>
@@ -111,12 +136,12 @@ export function projectClientAgentState(state: AgentState, previous?: ClientAgen
   const replaced = !kept && last ? threadsReplacedSince(state.host, last.input.host) : undefined
   let threads: AgentThread[], projected: AgentThread[], moved: number[] | undefined
   if (kept) { threads = last.threads as AgentThread[]; projected = last.output.host.threads }
-  else if (replaced && last) ({ threads, projected, moved } = projectReplaced(state.host.threads, replaced, hostId, last))
-  else { threads = [...state.host.threads]; projected = projectThreads(threads, hostId, last) }
+  else if (replaced && last) ({ threads, projected, moved } = projectReplaced(state.host.threads, replaced, hostId, last, across))
+  else { threads = [...state.host.threads]; projected = projectThreads(threads, hostId, last, across) }
   const output = { ...mapped, hostId, host: { ...mappedHost, models: state.host.models, projects, threads: projected } }
   if (kept && last) noteThreadsReplaced(output.host, last.output.host, [])
   else if (moved && last) noteThreadsReplaced(output.host, last.output.host, moved)
-  return { hostId, input: state, fields, hostFields, threads, output }
+  return { hostId, input: state, fields, hostFields, threads, output, across }
 }
 
 /**
@@ -124,7 +149,7 @@ export function projectClientAgentState(state: AgentState, previous?: ClientAgen
  * replaced in place: only those are read and projected again, each as `projectThreads` would, and every other is the last
  * projection's record. `moved` names the positions whose projected record changed.
  */
-function projectReplaced(input: readonly AgentThread[], replaced: ReadonlySet<number>, hostId: string, last: ClientAgentStateProjection): { threads: AgentThread[]; projected: AgentThread[]; moved: number[] } {
+function projectReplaced(input: readonly AgentThread[], replaced: ReadonlySet<number>, hostId: string, last: ClientAgentStateProjection, across?: DelegatingKeys): { threads: AgentThread[]; projected: AgentThread[]; moved: number[] } {
   const made = last.output.host.threads, before = last.threads
   const threads = before.slice(), moved: number[] = []
   let projected: AgentThread[] | undefined
@@ -133,14 +158,14 @@ function projectReplaced(input: readonly AgentThread[], replaced: ReadonlySet<nu
     threads[position] = thread
     const prior = before[position]!
     if (prior.id === thread.id && sameThreadRecord(prior, thread)) continue
-    ;(projected ??= made.slice())[position] = clientThread(thread, hostId)
+    ;(projected ??= made.slice())[position] = clientThread(thread, hostId, across)
     moved.push(position)
   }
   return { threads, projected: projected ?? made, moved }
 }
 
 /** The host's threads as clients name them, each reused from `last` while its record holds the same values. */
-function projectThreads(threads: readonly AgentThread[], hostId: string, last: ClientAgentStateProjection | undefined): AgentThread[] {
+function projectThreads(threads: readonly AgentThread[], hostId: string, last: ClientAgentStateProjection | undefined, across?: DelegatingKeys): AgentThread[] {
   const made = last?.output.host.threads
   const before = last?.threads
   let positions: Map<string, number> | undefined
@@ -156,22 +181,73 @@ function projectThreads(threads: readonly AgentThread[], hostId: string, last: C
       }
     }
     unchanged = false
-    return clientThread(thread, hostId)
+    return clientThread(thread, hostId, across)
   })
   return unchanged ? made! : projected
 }
 
 /** One thread as clients name it, from a host whose state names `hostId`. */
-function clientThread(thread: AgentThread, hostId: string): AgentThread {
+function clientThread(thread: AgentThread, hostId: string, across?: DelegatingKeys): AgentThread {
   const own = thread.hostId ?? hostId
   return { ...thread, id: clientThreadId(hostId, thread.id, thread.hostId), projectId: hostEntityKey(own, thread.projectId),
     // The thread that delegated to this one (ADR-0081), and the threads a continuation links (ADR-0089), are named as the
-    // window names threads, so their links find them.
-    ...(thread.delegatedBy ? { delegatedBy: hostEntityKey(own, thread.delegatedBy) } : {}),
+    // window names threads, so their links find them; across machines only where the desktop keys them so (#1316 part 3).
+    ...(thread.delegatedBy ? { delegatedBy: across ? delegatingKey(own, thread.delegatedBy, across, thread.id) : hostEntityKey(own, thread.delegatedBy) } : {}),
+    ...(thread.swarm ? { swarm: { ...thread.swarm, leadThreadId: hostEntityKey(own, thread.swarm.leadThreadId) } } : {}),
     ...(thread.continuedFrom ? { continuedFrom: keyedLinks(thread.continuedFrom, own) } : {}),
     ...(thread.continuedIn ? { continuedIn: keyedLinks(thread.continuedIn, own) } : {}),
     // So is the thread one began from (#1028), so its note opens it.
-    ...(thread.startedFrom ? { startedFrom: keyedLinks(thread.startedFrom, own) } : {}) }
+    ...(thread.startedFrom ? { startedFrom: keyedLinks(thread.startedFrom, own) } : {}),
+    // And the thread holding the folder a bring-back was refused for (#1866), so the hold's Open finds it. The holder
+    // works on the same machine as that folder, so it is keyed by this thread's host, as a Git action's hold is.
+    ...(thread.bringBack?.heldBy !== undefined ? { bringBack: keyedHolder(thread.bringBack, own) } : {}),
+    ...(thread.broughtBack?.heldBy !== undefined ? { broughtBack: keyedHolder(thread.broughtBack, own) } : {}) }
+}
+
+/** A bring-back record with the thread holding its folder named as the window names threads. */
+function keyedHolder(record: NonNullable<AgentThread['bringBack']>, own: string): NonNullable<AgentThread['bringBack']> {
+  return record.heldBy === undefined ? record : { ...record, heldBy: hostEntityKey(own, record.heldBy) }
+}
+
+/** How a headless host keys a thread on another machine that delegated to one of its threads through a desktop (#1316 part 2). */
+const REMOTE_CALLER = /^relay:([^:]+):([\s\S]+)$/u
+/**
+ * The window's key for the thread that delegated to a thread on `own` (ADR-0081), with Work across machines on. A thread on
+ * the same machine is keyed by that machine, as every link is. One on another machine (#1316) already carries the window's
+ * key: a child the desktop relay started here names its parent `host:<hostId>:<threadId>`, and a child a desktop started on
+ * a host names its caller `relay:<client>:<caller>`, where the caller is that key or, for the desktop's own thread, its own
+ * ID. That ID is this computer's thread only when `<client>` is the client ID the host knows this computer by: another
+ * desktop's thread may carry the same ID, and its child stays keyed under its own host, as before. So a delegated thread is
+ * found under the thread that delegated to it, whichever machine each runs on (#1316 part 3).
+ */
+export function delegatingKey(own: string, delegatedBy: string, across: DelegatingKeys, threadId?: string): string {
+  // A key is made again exactly as it was written; a link that names no machine stays keyed under its own host.
+  const parent = delegatingThreadOfLink(own, delegatedBy, across, threadId)
+  return parent.hostId === undefined ? hostEntityKey(own, delegatedBy) : hostEntityKey(parent.hostId, parent.id)
+}
+
+/**
+ * The thread a `delegatedBy` link on `own` names, by its machine and that machine's ID for it, read as `delegatingKey`
+ * reads it: the same machine's thread, one another machine keys, or a desktop's own thread a relay caller names by its
+ * bare ID. That last is on `across.desktopHostId` only when its client matches this desktop's current or prior client ID
+ * on that host, or when this desktop's own remote delegation store proves it created `threadId` for `caller` (#2863);
+ * another desktop's thread names no machine here, so `hostId` is left out (#1217, Watcher naming the thread to direct).
+ */
+export function delegatingThreadOfLink(own: string, delegatedBy: string, across: DelegatingKeys, threadId?: string): { readonly hostId?: string; readonly id: string } {
+  const keyed = parseHostEntityKey(delegatedBy)
+  if (keyed) return keyed
+  const remote = REMOTE_CALLER.exec(delegatedBy)
+  if (!remote) return { hostId: own, id: delegatedBy }
+  const client = remote[1]!, caller = remote[2]!
+  const keyedCaller = parseHostEntityKey(caller)
+  if (keyedCaller) return keyedCaller
+  if (across.desktopHostId !== undefined) {
+    const ownedByDesktop = across.clientId !== undefined && client === across.clientId
+      || across.previousClientIds !== undefined && across.previousClientIds.includes(client)
+      || threadId !== undefined && across.ownsThread?.(threadId, caller) === true
+    if (ownedByDesktop) return { hostId: across.desktopHostId, id: caller }
+  }
+  return { id: caller }
 }
 
 /**

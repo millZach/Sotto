@@ -1,7 +1,10 @@
 import type { AgentActivity } from '../../shared/agentActivity'
 import type { ThreadEvent } from '../../shared/threadEvents'
 import type { WatcherAsk } from '../../shared/watcherAsks'
+import type { AgentThreadPrompts } from '../../shared/threadPrompts'
+import type { AgentThreadWords } from '../../shared/threadWords'
 import type { StoreWorker, StoreWorkerResult, UnansweredWrite } from './storeWorker'
+import type { WindowReadData } from './storeWorkerProtocol'
 import type { StoredVisual, ThreadStore } from './threadStore'
 
 /**
@@ -50,6 +53,24 @@ export type ActivityReadBack =
   | { readonly unreadable: true }
   | { readonly lost: true }
 
+/** What came back of the message scrubber's read off main: the prompts, that they could not be read, or nothing (lost). */
+export type PromptsReadBack =
+  | { readonly prompts: AgentThreadPrompts }
+  | { readonly unreadable: true }
+  | { readonly lost: true }
+
+/** What came back of Search threads' read of what was said off main: the threads found, that they could not be read, or nothing (lost). */
+export type WordsReadBack =
+  | { readonly words: AgentThreadWords }
+  | { readonly unreadable: true }
+  | { readonly lost: true }
+
+/** What came back of a pane window read off main (#2733): the window and its annotations, unreadable, or lost. */
+export type WindowReadBack =
+  | { readonly data: WindowReadData }
+  | { readonly unreadable: true }
+  | { readonly lost: true }
+
 /** What one write did, once it committed or failed. */
 export interface ThreadStoreWriteOutcome {
   /** The threads whose part did not commit. Empty when all of it did. */
@@ -88,6 +109,18 @@ export interface ThreadStoreWriter {
    * cannot, as with no store worker, or while writes wait unsent: the caller reads on main, as before.
    */
   readActivities?(threadId: string): Promise<ActivityReadBack> | undefined
+  /**
+   * Reads the prompts above a pane's window off main (ADR-0109), behind every write posted before it, leaving out
+   * `wakeUps` (main's own records) and the wake-ups the store holds. Undefined where this writer cannot, as
+   * `readActivities` is: the caller reads on main, as before.
+   */
+  readPrompts?(threadId: string, beforeMessageId: string, wakeUps: ReadonlySet<string>): Promise<PromptsReadBack> | undefined
+  /** Search threads' read of what was said, on the worker as `readPrompts` is; undefined when the caller reads on main. */
+  readWords?(query: string): Promise<WordsReadBack> | undefined
+  /** Reads a thread's message window and store-held annotations on the worker (#2733); undefined when the caller reads on main. */
+  readWindow?(threadId: string, turns: number): Promise<WindowReadBack> | undefined
+  /** True while store-worker writes are held unsent behind a privacy switch or recovery, so external SQLite reads must not answer. */
+  readonly writesHeld?: boolean
 }
 
 export const NO_EVENTS: readonly ThreadEvent[] = Object.freeze([])
@@ -266,6 +299,35 @@ export class ThreadStoreWriterOnWorker implements ThreadStoreWriter {
     const worker = this.store.writer
     if (!worker || this.held > 0 || this.switching || this.recovering) return undefined
     return new Promise(resolve => { worker.read(threadId, resolve) })
+  }
+
+  /** On the worker, behind every write sent before it, as `readActivities` is; with writes held unsent, the caller reads on main. */
+  readPrompts(threadId: string, beforeMessageId: string, wakeUps: ReadonlySet<string>): Promise<PromptsReadBack> | undefined {
+    const worker = this.store.writer
+    if (!worker || this.held > 0 || this.switching || this.recovering) return undefined
+    return new Promise(resolve => { worker.readPrompts(threadId, beforeMessageId, wakeUps, resolve) })
+  }
+
+  /** Writes held unsent are not in the file yet, so a search that read it would miss them. */
+  get writesHeld(): boolean {
+    return this.store.writer !== undefined && (this.held > 0 || this.switching || this.recovering)
+  }
+
+  /** On the worker, behind every write sent before it, as `readPrompts` is; with writes held unsent, the caller reads on main. */
+  readWords(query: string): Promise<WordsReadBack> | undefined {
+    const worker = this.store.writer
+    if (!worker) return undefined
+    // While writes are held behind a switch or a recovery, a read of every message would run on main and hold the window;
+    // the search finds what the rows say this once instead.
+    if (this.writesHeld) return Promise.resolve({ unreadable: true })
+    return new Promise(resolve => { worker.readWords(query, resolve) })
+  }
+
+  /** On the worker, behind every write sent before it, as `readActivities` is; with writes held unsent, the caller reads on main. */
+  readWindow(threadId: string, turns: number): Promise<WindowReadBack> | undefined {
+    const worker = this.store.writer
+    if (!worker || this.held > 0 || this.switching || this.recovering) return undefined
+    return new Promise(resolve => { worker.readWindow(threadId, turns, resolve) })
   }
 
   confirmed(threadId?: string): Promise<void> {

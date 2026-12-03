@@ -6,6 +6,7 @@ import { createVividThemeColors } from '../../../src/shared/themes/engine'
 import { parseThemeFile } from '../../../src/shared/themes/library'
 import { MENU_BAR_OWL_BODIES, MENU_BAR_OWL_EYES } from '../../../src/shared/menuBarOwl'
 import { WATCHER_SCENES } from '../../../src/shared/watcherScene'
+import { workerMachineCeiling } from '../../../src/shared/workerMachine'
 import {
   dictationOn,
   APPEARANCES,
@@ -20,6 +21,7 @@ import {
   parseSettings,
   settingsSchema,
   type AppSettings,
+  cloudTranscriptionOn,
 } from '../../../src/shared/settings'
 
 const aurora = parseThemeFile({ version: 1, name: 'Aurora', appearance: 'dark', colors: createVividThemeColors('dark', '#101820', '#e0a040') })
@@ -34,33 +36,50 @@ const customSettings = {
   effortColor: 'aurora',
   menuBarOwlBody: 'ink',
   menuBarOwlEyes: 'amber',
+  showMenuBarIcon: false,
   watcherScene: 'harbour',
   creature: 'claude',
   showCreature: false,
+  modsOff: ['oak-sidebar'],
   interfaceLanguage: 'ja',
   customThemes: [aurora],
   webLinkDestination: 'embedded',
   responseStreaming: 'complete',
+  threadListGrouping: 'project',
   showBrowserPreviews: false,
   browserWithoutAsking: false,
   visualsInThreads: false,
+  showEveryAgentPicture: false,
   babysitPullRequests: false,
   resumeThreadsAfterRestart: false,
   restartStoppedThreads: false,
   workerRoles: { building: { modelId: 'native:claude:model:sonnet', reasoningEffort: 'xhigh', runtimeMode: 'auto-accept-edits' } },
+  dynamicThreads: { providers: ['claude', 'codex'], highestEffort: 'high', workersAtOnce: 2 },
+  modelRouter: { stayOnFirstModel: true, newThreads: true },
+  workerCeiling: 10,
+  workerMachineCeilings: {},
   watcherSettlesFinishedThreads: false,
   newWorkerMachine: '0f6c2a8e-4d3b-4b1a-9c7e-2f5d8a1b3c4d',
   watcherCompactAtTokens: 650_000,
+  watcherCompactAtMoved: true,
+  sentToStableCarried: true,
+  councilPanelists: [{ modelId: 'claude:model:opus', reasoningEffort: 'high' }, null, { modelId: 'codex:model:gpt-6.1-sol', reasoningEffort: null }],
+  councilChair: { modelId: 'grok:model:grok-4.7-build', reasoningEffort: 'high' },
+  councilLayout: 'round-table',
+  councilStageDeadline: 25,
   compactIdleThreads: false,
   reducedMotion: 'on',
+  clickEffect: false,
   roomTransition: false,
   roomTransitionSpeed: 1.5,
   roomTransitionLook: 'stars',
   microphoneId: 'microphone-1',
   terminalFontSize: 17,
   hotkey: 'Alt+D',
+  hotkeyStandby: false,
   pressShortcuts: ['Alt+Shift+D'],
   holdShortcuts: ['Fn', 'Control+Alt'],
+  popupShortcut: 'Control+Alt+P',
   threadShortcuts: { settle: 'mod+alt+e', restore: null },
   maxRecordingSeconds: 300,
   soundCues: false,
@@ -75,6 +94,8 @@ const customSettings = {
   startMinimized: true,
   showWidgetWhenIdle: false,
   dictationEnabled: true,
+  cloudTranscription: true,
+  cloudSpeechModel: 'elevenlabs/scribe-v2',
   notifyNeedsYou: false,
   notifyFinished: false,
   historyEnabled: false,
@@ -90,6 +111,7 @@ const customSettings = {
   llmMode: 'nitro',
   llmOwnModel: { server: 'own-sparks', model: 'deepseek-v4.1-flash' },
   threadTitles: false,
+  commandSummaries: true,
   nextPromptSuggestions: false,
   threadWorkingCopyDefault: 'independent',
   projectThreadWorkingCopyDefaults: { workshop: 'shared' },
@@ -114,8 +136,11 @@ const customSettings = {
   autoUpdateCheck: false,
   mainFreezeNotice: false,
   localHostEnabled: false,
+  scheduledTasksEnabled: true,
   phoneAccess: true,
   phoneAccessName: 'Studio',
+  localApps: true,
+  popupEnabled: false,
   tailnetConnections: true,
   memoryEnabled: true,
   cloudIphoneMonthlyMinutes: 1_000,
@@ -123,6 +148,19 @@ const customSettings = {
 } satisfies AppSettings
 
 describe('settings', () => {
+  it('keeps worker ceilings with per-machine overrides and defaults older settings to ten', () => {
+    const forge = '0f6c2a8e-4d3b-4b1a-9c7e-2f5d8a1b3c4d'
+    expect(parseSettings({})).toMatchObject({ workerCeiling: 10, workerMachineCeilings: {} })
+    const chosen = parseSettings({ workerCeiling: 6, workerMachineCeilings: { [forge]: 3, 'this-computer': 4 },
+      workerRoles: { research: { modelId: 'chosen', reasoningEffort: 'high', workers: { usual: 2, upTo: 8 } } } })
+    expect(workerMachineCeiling(chosen)).toBe(4)
+    expect(workerMachineCeiling(chosen, forge)).toBe(3)
+    expect(workerMachineCeiling(chosen, '22222222-2222-4222-8222-222222222222')).toBe(6)
+    expect(parseSettings(JSON.parse(JSON.stringify(chosen)))).toEqual(chosen)
+    for (const unusable of [0, -1, 2.5, '6']) expect(parseSettings({ workerCeiling: unusable }).workerCeiling).toBe(10)
+    expect(settingsSchema.shape.workerMachineCeilings.safeParse({ forge: 4 }).success).toBe(false)
+  })
+
   it('counts time saved against 40 words a minute for older profiles, keeps a chosen typing speed, and refuses one out of bounds', () => {
     expect(parseSettings({}).typingSpeedWpm).toBe(40)
     expect(parseSettings({ typingSpeedWpm: 72 }).typingSpeedWpm).toBe(72)
@@ -146,6 +184,11 @@ describe('settings', () => {
     expect(parseSettings({}).browserWithoutAsking).toBe(true)
     expect(parseSettings({ browserWithoutAsking: false }).browserWithoutAsking).toBe(false)
     expect(parseSettings({ browserWithoutAsking: 'no' }).browserWithoutAsking).toBe(true)
+  })
+  it('shows every picture and video an agent makes for older profiles, keeps it off once turned off, and recovers an unusable value (ADR-0170, part 7)', () => {
+    expect(parseSettings({}).showEveryAgentPicture).toBe(true)
+    expect(parseSettings({ showEveryAgentPicture: false }).showEveryAgentPicture).toBe(false)
+    expect(parseSettings({ showEveryAgentPicture: 'no' }).showEveryAgentPicture).toBe(true)
   })
   it('lets agents draw visuals for older profiles, keeps it off once turned off, and recovers an unusable value (ADR-0056)', () => {
     expect(parseSettings({}).visualsInThreads).toBe(true)
@@ -185,6 +228,12 @@ describe('settings', () => {
     expect('watcherInFlightLimit' in parsed).toBe(false)
     expect('watcherInFlightLimit' in settingsSchema.shape).toBe(false)
   })
+  it('reads a saved Show tips as nothing, since Sotto no longer has tips (ADR-0196)', () => {
+    const parsed = parseSettings({ ...DEFAULT_SETTINGS, threadTips: false })
+    expect(parsed).toEqual(DEFAULT_SETTINGS)
+    expect('threadTips' in parsed).toBe(false)
+    expect('threadTips' in settingsSchema.shape).toBe(false)
+  })
   it('starts every worktree cleanup rule off and recovers an unusable rule set to the defaults', () => {
     expect(parseSettings({}).worktreeCleanup).toEqual({ afterDays: null, merged: false, onSettle: false, unchanged: false })
     expect(parseSettings({ worktreeCleanup: { afterDays: 14, merged: false, onSettle: true, unchanged: false } }).worktreeCleanup).toEqual({ afterDays: 14, merged: false, onSettle: true, unchanged: false })
@@ -215,7 +264,8 @@ describe('settings', () => {
       gitWritingStyle: 'haiku', gitWritingInstructions: 'x'.repeat(GIT_WRITING_INSTRUCTIONS_MAX_CHARACTERS + 1), followPullRequestTemplates: 'no',
       autoSettleMergedThreads: null, proactivePanels: 'sometimes',
     }
-    expect(parseSettings({ ...unusable, gitFetchIntervalSeconds: 60 })).toMatchObject({ ...DEFAULT_SETTINGS, gitFetchIntervalSeconds: 60 })
+    // A file without the November 17 mark also starts Clear settled threads after on Never (sentToStableCarried).
+    expect(parseSettings({ ...unusable, gitFetchIntervalSeconds: 60 })).toMatchObject({ ...DEFAULT_SETTINGS, gitFetchIntervalSeconds: 60, clearSettledThreadsAfterDays: null })
   })
   it('keeps main up to date by default, and keeps each project\'s own answer while dropping one it cannot read (ADR-0142)', () => {
     expect(parseSettings({})).toMatchObject({ keepMainCurrent: true, projectKeepMainCurrent: {} })
@@ -282,10 +332,10 @@ describe('settings', () => {
   it('opens a settings file written before appearance existed in dark Sotto, whatever its widget theme', () => {
     for (const theme of ['system', 'light', 'dark'] as const) {
       const legacy = { ...customSettings, theme } as Record<string, unknown>
-      for (const key of ['appearance', 'lightTheme', 'darkTheme', 'appearanceContrast', 'effortColor', 'creature', 'showCreature', 'customThemes']) delete legacy[key]
+      for (const key of ['appearance', 'lightTheme', 'darkTheme', 'appearanceContrast', 'effortColor', 'creature', 'showCreature', 'modsOff', 'customThemes']) delete legacy[key]
       const parsed = parseSettings(legacy)
       // The widget keeps the scheme it already had; appearance never rewrites it.
-      expect(parsed).toEqual({ ...customSettings, theme, appearance: 'dark', lightTheme: 't3-code', darkTheme: 't3-code', appearanceContrast: 100, effortColor: 'ember', creature: 'sotto', showCreature: true, customThemes: [] })
+      expect(parsed).toEqual({ ...customSettings, theme, appearance: 'dark', lightTheme: 't3-code', darkTheme: 't3-code', appearanceContrast: 100, effortColor: 'ember', creature: 'sotto', showCreature: true, modsOff: [], customThemes: [] })
     }
   })
 
@@ -374,7 +424,13 @@ describe('settings', () => {
     expect(settingsSchema.safeParse({ ...DEFAULT_SETTINGS, watcherScene: 'moon-base' }).success).toBe(false)
   })
 
-  it('keeps either creature and recovers an unknown one as Sotto\'s own', () => {
+  it('drops the composer style a settings file saved before there was one composer, and keeps everything else', () => {
+    const saved = parseSettings({ composerStyle: 'pill', creature: 'claude' })
+    expect(saved).not.toHaveProperty('composerStyle')
+    expect(saved.creature).toBe('claude')
+  })
+
+  it('keeps every creature and recovers an unknown one as Sotto\'s own', () => {
     expect(DEFAULT_SETTINGS.creature).toBe('sotto')
     for (const creature of CREATURES) expect(parseSettings({ creature }).creature).toBe(creature)
     expect(parseSettings({ creature: 'dragon' }).creature).toBe('sotto')
@@ -407,16 +463,28 @@ describe('settings', () => {
     expect(SETTINGS_VERSION).toBe(1)
     expect(DEFAULT_SETTINGS).toEqual({
       workerRoles: {},
+      dynamicThreads: { highestEffort: 'xhigh', workersAtOnce: 4 },
+      modelRouter: { stayOnFirstModel: false },
+      workerCeiling: 10,
+      workerMachineCeilings: {},
       watcherSettlesFinishedThreads: true,
       newWorkerMachine: 'this-computer',
-      watcherCompactAtTokens: 400_000,
+      watcherCompactAtTokens: 250_000,
+      watcherCompactAtMoved: true,
+      sentToStableCarried: true,
+      councilPanelists: [null, null, null],
+      councilChair: null,
+      councilLayout: 'long-table',
+      councilStageDeadline: 10,
       terminalFontSize: 13,
       memoryEnabled: false,
       webLinkDestination: 'external',
       responseStreaming: 'live',
+      threadListGrouping: 'status',
       showBrowserPreviews: true,
       browserWithoutAsking: true,
       visualsInThreads: true,
+      showEveryAgentPicture: true,
       babysitPullRequests: true,
       resumeThreadsAfterRestart: true,
       restartStoppedThreads: true,
@@ -430,19 +498,25 @@ describe('settings', () => {
       effortColor: 'ember',
       menuBarOwlBody: 'slate',
       menuBarOwlEyes: 'teal',
+      showMenuBarIcon: true,
       watcherScene: 'night-wood',
       creature: 'sotto',
       showCreature: true,
+      modsOff: [],
       interfaceLanguage: 'system',
       customThemes: [],
       reducedMotion: 'system',
+      clickEffect: true,
       roomTransition: true,
       roomTransitionSpeed: 1,
       roomTransitionLook: 'band',
       microphoneId: null,
       hotkey: 'CommandOrControl+Shift+Space',
+      hotkeyStandby: false,
       pressShortcuts: [],
       holdShortcuts: [],
+      popupEnabled: true,
+      popupShortcut: 'Alt+Shift+Space',
       threadShortcuts: {},
       maxRecordingSeconds: 60,
       soundCues: true,
@@ -457,6 +531,8 @@ describe('settings', () => {
       startMinimized: false,
       showWidgetWhenIdle: true,
       dictationEnabled: true,
+      cloudTranscription: false,
+      cloudSpeechModel: null,
       notifyNeedsYou: true,
       notifyFinished: true,
       historyEnabled: true,
@@ -472,6 +548,7 @@ describe('settings', () => {
       llmMode: 'default',
       llmOwnModel: null,
       threadTitles: true,
+      commandSummaries: true,
       nextPromptSuggestions: true,
       threadWorkingCopyDefault: 'shared',
       projectThreadWorkingCopyDefaults: {},
@@ -496,8 +573,10 @@ describe('settings', () => {
       autoUpdateCheck: true,
       mainFreezeNotice: true,
       localHostEnabled: true,
+      scheduledTasksEnabled: false,
       phoneAccess: false,
       phoneAccessName: '',
+      localApps: false,
       tailnetConnections: false,
       cloudIphoneMonthlyMinutes: 750,
       cloudIphoneIdleMinutes: 5,
@@ -585,13 +664,21 @@ describe('settings', () => {
   it('drops the retired widget style key from persisted settings', () => {
     const parsed = parseSettings({ widgetStyle: 'orb' })
     expect(parsed).not.toHaveProperty('widgetStyle')
-    expect(parsed).toEqual(DEFAULT_SETTINGS)
+    // A file this old was saved before November 17, 2026, so Clear settled threads after starts on Never (sentToStableCarried).
+    expect(parsed).toEqual({ ...DEFAULT_SETTINGS, clearSettledThreadsAfterDays: null })
   })
 
   it('defaults the AI formatting pass off and recovers invalid values', () => {
     expect(parseSettings({}).llmFormatting).toBe(false)
     expect(parseSettings({ llmFormatting: 'yes' }).llmFormatting).toBe(false)
     expect(parseSettings({ llmTimeoutMs: 100 }).llmTimeoutMs).toBe(2_500)
+  })
+
+  it('persists OpenRouter preset references and refuses malformed ones', () => {
+    expect(parseSettings({ llmModel: '@preset/qwen-cerebras' }).llmModel).toBe('@preset/qwen-cerebras')
+    for (const llmModel of ['@preset/', '@preset/bad slug', '@preset/nested/slug', '@other/slug']) {
+      expect(parseSettings({ llmModel }).llmModel).toBeNull()
+    }
   })
 
 
@@ -605,6 +692,15 @@ describe('settings', () => {
     expect(parseSettings({}).dictationEnabled).toBe(true)
     expect(parseSettings({ dictationEnabled: false }).dictationEnabled).toBe(false)
     expect(parseSettings({ dictationEnabled: 'no' }).dictationEnabled).toBe(true)
+  })
+
+  it('keeps Transcribe with OpenRouter off and no OpenRouter speech model chosen for older profiles, and refuses a malformed choice (ADR-0160)', () => {
+    expect(parseSettings({})).toMatchObject({ cloudTranscription: false, cloudSpeechModel: null })
+    expect(parseSettings({ cloudTranscription: true, cloudSpeechModel: 'elevenlabs/scribe-v2' })).toMatchObject({ cloudTranscription: true, cloudSpeechModel: 'elevenlabs/scribe-v2' })
+    expect(parseSettings({ cloudTranscription: 'yes', cloudSpeechModel: 'not a slug!' })).toMatchObject({ cloudTranscription: false, cloudSpeechModel: null })
+    expect(cloudTranscriptionOn({ cloudTranscription: true }, false)).toBe(false)
+    expect(cloudTranscriptionOn({ cloudTranscription: true }, true)).toBe(true)
+    expect(cloudTranscriptionOn({ cloudTranscription: false }, true)).toBe(false)
   })
 
   it('reads the two notification switches on by default and keeps a saved off, recovering anything else (ADR-0117)', () => {
@@ -643,8 +739,8 @@ describe('settings', () => {
     },
   )
 
-  it.each([30, 60, 120, 300] as const)(
-    'accepts the supported %i-second recording limit',
+  it.each([30, 60, 120, 180, 300, 600, 900, 1800, null] as const)(
+    'accepts the supported %s-second recording limit',
     (maxRecordingSeconds) => {
       expect(parseSettings({ maxRecordingSeconds }).maxRecordingSeconds).toBe(maxRecordingSeconds)
     },
@@ -698,20 +794,72 @@ describe('settings', () => {
 })
 
 describe('Compact Watcher at', () => {
-  it('compacts Watcher at 400K by default and keeps a saved point from 200K to 1M on a 50K step', () => {
-    expect(DEFAULT_SETTINGS.watcherCompactAtTokens).toBe(400_000)
-    for (const tokens of [200_000, 250_000, 650_000, 1_000_000]) {
+  it('compacts Watcher at 250K by default and keeps a saved point from 200K to 1M on a 50K step', () => {
+    expect(DEFAULT_SETTINGS.watcherCompactAtTokens).toBe(250_000)
+    for (const tokens of [200_000, 250_000, 400_000, 650_000, 1_000_000]) {
       expect(parseSettings({ ...DEFAULT_SETTINGS, watcherCompactAtTokens: tokens }).watcherCompactAtTokens).toBe(tokens)
     }
   })
 
-  it('falls back to 400K for a point off the slider, or a saved file from before it', () => {
+  it('falls back to 250K for a point off the slider, or a saved file from before it', () => {
     for (const tokens of [150_000, 199_999, 1_050_000, 425_000, Number.NaN, '600000', null]) {
-      expect(parseSettings({ ...DEFAULT_SETTINGS, watcherCompactAtTokens: tokens }).watcherCompactAtTokens, String(tokens)).toBe(400_000)
+      expect(parseSettings({ ...DEFAULT_SETTINGS, watcherCompactAtTokens: tokens }).watcherCompactAtTokens, String(tokens)).toBe(250_000)
     }
     const older: Record<string, unknown> = { ...DEFAULT_SETTINGS }
     delete older.watcherCompactAtTokens
-    expect(parseSettings(older).watcherCompactAtTokens).toBe(400_000)
+    expect(parseSettings(older).watcherCompactAtTokens).toBe(250_000)
+  })
+
+  it('moves a point saved at the old 400K default to 250K once, and keeps a 400K chosen after the move', () => {
+    const before: Record<string, unknown> = { ...DEFAULT_SETTINGS, watcherCompactAtTokens: 400_000 }
+    delete before.watcherCompactAtMoved
+    const moved = parseSettings(before)
+    expect(moved.watcherCompactAtTokens).toBe(250_000)
+    expect(moved.watcherCompactAtMoved).toBe(true)
+    expect(parseSettings({ ...moved, watcherCompactAtTokens: 400_000 }).watcherCompactAtTokens).toBe(400_000)
+    const chosen: Record<string, unknown> = { ...DEFAULT_SETTINGS, watcherCompactAtTokens: 650_000 }
+    delete chosen.watcherCompactAtMoved
+    expect(parseSettings(chosen).watcherCompactAtTokens).toBe(650_000)
+    expect(parseSettings({}).watcherCompactAtMoved).toBe(true)
+  })
+
+  it('carries a profile saved before every Owl feature went to stable over once: Never unless it chose an age, and Resume off kept (November 17, 2026)', () => {
+    // As stable 0.1.42 saved it: Clear settled threads after at 30 days and Restart stopped threads on, neither ever shown.
+    const before: Record<string, unknown> = { ...DEFAULT_SETTINGS, clearSettledThreadsAfterDays: 30, restartStoppedThreads: true, resumeThreadsAfterRestart: false }
+    delete before.sentToStableCarried
+    const carried = parseSettings(before)
+    expect(carried).toMatchObject({ clearSettledThreadsAfterDays: null, restartStoppedThreads: false, resumeThreadsAfterRestart: false, sentToStableCarried: true })
+    // A file with no value at all starts on Never too, and Resume on leaves Restart stopped threads as saved.
+    const bare: Record<string, unknown> = { ...DEFAULT_SETTINGS, restartStoppedThreads: false }
+    delete bare.sentToStableCarried; delete bare.clearSettledThreadsAfterDays
+    expect(parseSettings(bare)).toMatchObject({ clearSettledThreadsAfterDays: null, restartStoppedThreads: false, resumeThreadsAfterRestart: true })
+    // 90 and 180 are ages only a choice on Owl could save, and Never stays Never.
+    for (const days of [90, 180, null] as const) {
+      const chosen: Record<string, unknown> = { ...DEFAULT_SETTINGS, clearSettledThreadsAfterDays: days }
+      delete chosen.sentToStableCarried
+      expect(parseSettings(chosen).clearSettledThreadsAfterDays, String(days)).toBe(days)
+    }
+    // Once carried, every read keeps what is saved: a 30 chosen afterwards, and Restart on beside Resume off.
+    for (const days of [30, 90, 180] as const) expect(parseSettings({ ...carried, clearSettledThreadsAfterDays: days }).clearSettledThreadsAfterDays).toBe(days)
+    expect(parseSettings({ ...carried, restartStoppedThreads: true }).restartStoppedThreads).toBe(true)
+    // A new install starts carried, on 30 days.
+    expect(DEFAULT_SETTINGS).toMatchObject({ clearSettledThreadsAfterDays: 30, sentToStableCarried: true })
+    expect(parseSettings(DEFAULT_SETTINGS).clearSettledThreadsAfterDays).toBe(30)
+  })
+})
+
+describe('Council settings', () => {
+  it('keeps a chosen panel and repairs a damaged seat on its own', () => {
+    const opus = { modelId: 'claude:model:opus', reasoningEffort: 'high' }
+    expect(parseSettings({ ...DEFAULT_SETTINGS, councilPanelists: [opus, { modelId: '' }, null, 'broken'] }).councilPanelists).toEqual([opus, null, null, null])
+    expect(parseSettings({ ...DEFAULT_SETTINGS, councilPanelists: [opus] }).councilPanelists).toEqual([null, null, null])
+    expect(parseSettings({ ...DEFAULT_SETTINGS, councilPanelists: [opus, opus, opus, opus, opus, opus] }).councilPanelists).toHaveLength(5)
+  })
+
+  it('falls back for a layout or deadline it cannot read', () => {
+    expect(parseSettings({ ...DEFAULT_SETTINGS, councilLayout: 'amphitheatre' }).councilLayout).toBe('long-table')
+    for (const minutes of [0, 121, 2.5, '10', null]) expect(parseSettings({ ...DEFAULT_SETTINGS, councilStageDeadline: minutes }).councilStageDeadline, String(minutes)).toBe(10)
+    expect(parseSettings({ ...DEFAULT_SETTINGS, councilStageDeadline: 45 }).councilStageDeadline).toBe(45)
   })
 })
 
@@ -722,12 +870,6 @@ describe('night falls settings', () => {
     const parsed = parseSettings({ ...DEFAULT_SETTINGS, roomTransition: false, roomTransitionSpeed: 0.5 })
     expect(parsed.roomTransition).toBe(false)
     expect(parsed.roomTransitionSpeed).toBe(0.5)
-  })
-
-  it('looks like the band by default and keeps Stars once chosen', () => {
-    expect(DEFAULT_SETTINGS.roomTransitionLook).toBe('band')
-    expect(parseSettings({ ...DEFAULT_SETTINGS, roomTransitionLook: 'stars' }).roomTransitionLook).toBe('stars')
-    expect(parseSettings(JSON.parse(JSON.stringify(parseSettings({ ...DEFAULT_SETTINGS, roomTransitionLook: 'stars' })))).roomTransitionLook).toBe('stars')
   })
 
   it('falls back to the band for a look it does not know, or a saved file from before the look', () => {

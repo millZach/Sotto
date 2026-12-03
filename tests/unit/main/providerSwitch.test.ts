@@ -5,8 +5,10 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ConfiguredProviderHost, providerEntityId } from '../../../src/main/agents/providerSwitch'
 import { SottoThreadHost, ThreadRegistry } from '../../../src/main/agents/threads'
+import { cloneSnapshotSharingActivities, immutableActivities, immutableModels, isImmutableActivity } from '../../../src/main/agents/activitySnapshots'
+import { cloneHostSnapshot } from '../../../src/main/agents/cloneHostSnapshot'
 
-import { agentCommandSchema, agentConfigurationSchema, capabilitiesForThread, defaultAgentConfiguration, enabledThreadProviders, isThreadProviderConnected, selectInstalledProviders, type AgentConfiguration, type ProviderId, } from '../../../src/shared/agents'
+import { EMPTY_AGENT_HOST, agentCommandSchema, agentConfigurationSchema, capabilitiesForThread, defaultAgentConfiguration, enabledThreadProviders, isThreadProviderConnected, selectInstalledProviders, type AgentConfiguration, type ActiveProviderId, type ProviderId } from '../../../src/shared/agents'
 import { MemoryStore } from '../../../src/main/memory/store'
 import { MemoryProfile } from '../../../src/main/memory/profile'
 import { PolicyStore } from '../../../src/main/memory/policies'
@@ -44,7 +46,7 @@ async function fixture() {
   let configuration: AgentConfiguration = { ...defaultAgentConfiguration(), enabledProviders: ['codex', 'claude', 'grok'] }
   const host = new ConfiguredProviderHost({
     directory: root,
-    hosts: { codex: new SottoThreadHost('codex', adapters.codex, registry), claude: new SottoThreadHost('claude', adapters.claude, registry), grok: new SottoThreadHost('grok', adapters.grok, registry), devin: new FakeProviderHost(), muse: new FakeProviderHost(), opencode: new FakeProviderHost(), cursor: new FakeProviderHost(), deepseek: new FakeProviderHost() },
+    hosts: { codex: new SottoThreadHost('codex', adapters.codex, registry), claude: new SottoThreadHost('claude', adapters.claude, registry), grok: new SottoThreadHost('grok', adapters.grok, registry), devin: new FakeProviderHost(), muse: new FakeProviderHost(), opencode: new FakeProviderHost(), cursor: new FakeProviderHost(), deepseek: new FakeProviderHost(), antigravity: new FakeProviderHost(), hermes: new FakeProviderHost() },
     provider: () => configuration.provider, enabledProviders: () => enabledThreadProviders(configuration), threadProvider: id => registry.byThread(id)?.provider,
   })
   cleanup.push(async () => { host.disconnect(); await registry.flush(); await rm(root, { recursive: true, force: true }) })
@@ -66,7 +68,7 @@ describe('independent thread providers', () => {
   it('ignores snapshot and event callbacks retained from an earlier provider connection', async () => {
     const codex = new RetainedCallbacksProvider()
     const host = new ConfiguredProviderHost({
-      hosts: { codex, claude: new FakeProviderHost(), grok: new FakeProviderHost(), devin: new FakeProviderHost(), muse: new FakeProviderHost(), opencode: new FakeProviderHost(), cursor: new FakeProviderHost(), deepseek: new FakeProviderHost() },
+      hosts: { codex, claude: new FakeProviderHost(), grok: new FakeProviderHost(), devin: new FakeProviderHost(), muse: new FakeProviderHost(), opencode: new FakeProviderHost(), cursor: new FakeProviderHost(), deepseek: new FakeProviderHost(), antigravity: new FakeProviderHost(), hermes: new FakeProviderHost() },
       provider: () => 'codex', enabledProviders: () => ['codex'],
     })
     const events: ThreadHostEvent[] = []
@@ -161,7 +163,12 @@ describe('independent thread providers', () => {
   })
   it('aggregates colliding native IDs and routes durable threads independently of the default provider', async () => {
     const f = await fixture(); const snapshot = await f.host.connect()
-    expect(snapshot.providers?.map(provider => provider.connection)).toEqual(['connected', 'connected', 'connected', 'disconnected', 'disconnected', 'disconnected', 'disconnected', 'disconnected'])
+    const connections = {
+      codex: 'connected', claude: 'connected', grok: 'connected',
+      devin: 'disconnected', muse: 'disconnected', opencode: 'disconnected', cursor: 'disconnected',
+      deepseek: 'disconnected', hermes: 'disconnected', antigravity: 'disconnected',
+    } satisfies Record<ActiveProviderId, 'connected' | 'disconnected'>
+    expect(snapshot.providers?.map(provider => [provider.id, provider.connection])).toEqual(Object.entries(connections))
     expect(new Set(snapshot.models.map(model => model.id)).size).toBe(3)
     expect(new Set(snapshot.projects.map(project => project.id)).size).toBe(3)
     expect(new Set(snapshot.threads.map(thread => thread.id)).size).toBe(6)
@@ -220,6 +227,34 @@ await pending1.promise; return connect() })
     f.host.disconnect('grok'); release(); await pending
     expect((await f.host.snapshot('codex')).providers?.find(provider => provider.id === 'grok')?.connection).toBe('disconnected')
     expect(f.adapters.grok.state.connected).toBe(false)
+  })
+  // A read before every send handed back a deep copy of every thread's activity records, which the workspace merged again
+  // record by record and the thread store's worker was sent again whole (October 30, 2026).
+  it('hands a thread read the activity records it holds certified, and a caller its own copy of the rest', async () => {
+    const f = await fixture()
+    const native = f.adapters.codex.state.threads[0]!
+    native.activities = Array.from({ length: 3 }, (_, position) => ({ id: `record-${position}`, turnId: 'turn', sequence: position, kind: 'command' as const, status: 'completed' as const, title: `Command ${position}` }))
+    const connected = await f.host.connect('codex')
+    const thread = connected.threads.find(item => item.providerId === 'codex')!
+    const first = (await f.host.refreshThread(thread.id)).threads.find(item => item.id === thread.id)!
+    const second = (await f.host.refreshThread(thread.id)).threads.find(item => item.id === thread.id)!
+    expect(first.activities).toHaveLength(3)
+    expect(first.activities!.every((record, index) => isImmutableActivity(record) && record === second.activities![index])).toBe(true)
+    // Everything else is the caller's: changing it changes nothing the switch hands out next.
+    first.title = 'Changed by the caller'
+    expect((await f.host.refreshThread(thread.id)).threads.find(item => item.id === thread.id)!.title).not.toBe('Changed by the caller')
+  })
+  // A socket compares a shell's text with the last one it sent; a read's snapshot with its keys moved made every shell
+  // after a read look new to a phone, and Watcher's writing window never held one (October 30, 2026).
+  it('hands a read the same text a deep copy would have, key for key', () => {
+    const snapshot = structuredClone(EMPTY_AGENT_HOST)
+    snapshot.models = immutableModels([{ id: 'model', provider: 'Codex', name: 'Model', ready: true }])
+    snapshot.threads = [{ id: 'thread', projectId: 'project', title: 'Thread', modelId: 'model', status: 'idle', messages: [], requests: [],
+      activities: immutableActivities([{ id: 'record', turnId: 'turn', sequence: 0, kind: 'command', status: 'completed', title: 'Command' }]), summary: { messageCount: 0 } } as never]
+    const handed = cloneSnapshotSharingActivities(snapshot)
+    expect(JSON.stringify(handed)).toBe(JSON.stringify(cloneHostSnapshot(snapshot)))
+    expect(handed.threads[0]!.activities).toBe(snapshot.threads[0]!.activities)
+    expect(handed.threads[0]).not.toBe(snapshot.threads[0])
   })
   it('does not promote a capability supported only by another provider into thread authority', async () => {
     const f = await fixture(); f.adapters.claude.state.capabilities.interrupt = false
@@ -305,7 +340,7 @@ await pending2.promise; return connect() })
     const registry = new ThreadRegistry(f.root)
     const host = new ConfiguredProviderHost({ directory: f.root, provider: () => 'codex', enabledProviders: () => ['codex', 'claude'],
       threadProvider: id => registry.byThread(id)?.provider,
-      hosts: { codex: new SottoThreadHost('codex', f.adapters.codex, registry), claude: new SottoThreadHost('claude', f.adapters.claude, registry), grok: f.adapters.grok, devin: new FakeProviderHost(), muse: new FakeProviderHost(), opencode: new FakeProviderHost(), cursor: new FakeProviderHost(), deepseek: new FakeProviderHost() } })
+      hosts: { codex: new SottoThreadHost('codex', f.adapters.codex, registry), claude: new SottoThreadHost('claude', f.adapters.claude, registry), grok: f.adapters.grok, devin: new FakeProviderHost(), muse: new FakeProviderHost(), opencode: new FakeProviderHost(), cursor: new FakeProviderHost(), deepseek: new FakeProviderHost(), antigravity: new FakeProviderHost(), hermes: new FakeProviderHost() } })
     cleanup.push(async () => { host.disconnect(); await registry.flush() })
     await host.connect()
     await expect(host.execute({ ...create, commandId: 'retry' })).rejects.toThrow('earlier project registration')
@@ -331,7 +366,7 @@ await pending2.promise; return connect() })
     f.host.disconnect()
     const registry = new ThreadRegistry(f.root)
     const host = new ConfiguredProviderHost({ directory: f.root, provider: () => 'grok', enabledProviders: () => ['codex', 'claude', 'grok'],
-      hosts: { codex: new SottoThreadHost('codex', f.adapters.codex, registry), claude: new SottoThreadHost('claude', f.adapters.claude, registry), grok: new SottoThreadHost('grok', f.adapters.grok, registry), devin: new FakeProviderHost(), muse: new FakeProviderHost(), opencode: new FakeProviderHost(), cursor: new FakeProviderHost(), deepseek: new FakeProviderHost() } })
+      hosts: { codex: new SottoThreadHost('codex', f.adapters.codex, registry), claude: new SottoThreadHost('claude', f.adapters.claude, registry), grok: new SottoThreadHost('grok', f.adapters.grok, registry), devin: new FakeProviderHost(), muse: new FakeProviderHost(), opencode: new FakeProviderHost(), cursor: new FakeProviderHost(), deepseek: new FakeProviderHost(), antigravity: new FakeProviderHost(), hermes: new FakeProviderHost() } })
     cleanup.push(async () => { host.disconnect(); await registry.flush() })
     const restarted = await host.connect()
     for (const project of restarted.projects) {

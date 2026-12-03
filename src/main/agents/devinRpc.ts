@@ -1,18 +1,19 @@
 import { stderrRateExceeded } from './stderrRate'
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { homedir } from 'node:os'
-import { isAbsolute, join } from 'node:path'
+import { join } from 'node:path'
 import { z } from 'zod'
-import { findCli, withCliPath, type CliLookupOptions } from './cliLookup'
+import { environmentFolder, findCli, withCliPath, type CliLookupOptions } from './cliLookup'
 
 /**
  * Devin's floor: the oldest client Sotto connects (ADR-0042), and what a host's tile says an update needs
- * (ADR-0035). The reason: 3000.11.92 is the version whose readback of the owned profiles, integration lists and
+ * (ADR-0035). The reason: 3000.14.30821 is the version whose readback of the owned profiles, integration lists and
  * attaching of tool servers passed on `session/new` and `session/load` were checked (ADR-0017, ADR-0022, ADR-0056).
- * 3000.10.31, the floor before it, started supplied servers but never attached them, so its threads could not have
- * Sotto's tools. Move it only after checking a newer one against the adapter contract.
+ * 3000.11.92, the floor before it, could no longer be downloaded by November 18, 2026, and every release after it changed
+ * what the profile reads back. 3000.10.31 started supplied servers but never attached them, so its threads could not
+ * have Sotto's tools. Move it only after checking a newer one against the adapter contract.
  */
-export const DEVIN_CLI_VERSION = '3000.11.92'
+export const DEVIN_CLI_VERSION = '3000.14.30821'
 export const DEVIN_ACP_VERSION = 1
 export class DevinUncertain extends Error {}
 /**
@@ -32,11 +33,16 @@ const safeEnvironment = new Set(['path', 'pathext', 'systemroot', 'windir', 'tem
 export function devinEnvironment(environment: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   return Object.fromEntries(Object.entries(environment).filter(([key]) => safeEnvironment.has(key.toLowerCase())))
 }
-/** Where Devin's CLI is: the shared CLI lookup (ADR-0036), then inside the Devin app. The lookup never reads native credentials. */
+/**
+ * Where Devin's CLI is: the shared CLI lookup (ADR-0036); then on Windows the folder Devin's installer copies its program
+ * to, `%LOCALAPPDATA%\devin\cli\bin`, and the older `devin\bin` it leaves in place; then inside the Devin app. The lookup
+ * never reads native credentials.
+ */
 export async function findDevinExecutable(environment: NodeJS.ProcessEnv = process.env, lookup: Omit<CliLookupOptions, 'environment'> = {}): Promise<string | undefined> {
   const app = join('resources', 'app', 'extensions', 'windsurf', 'devin', 'bin')
+  const local = environmentFolder(environment, 'LOCALAPPDATA')
   const last = (lookup.platform ?? process.platform) === 'win32'
-    ? environment.LOCALAPPDATA && isAbsolute(environment.LOCALAPPDATA) ? [join(environment.LOCALAPPDATA, 'Programs', 'Devin', app)] : []
+    ? local ? [join(local, 'devin', 'cli', 'bin'), join(local, 'devin', 'bin'), join(local, 'Programs', 'Devin', app)] : []
     : ['/Applications/Devin.app/Contents/Resources/app/extensions/windsurf/devin/bin', join(lookup.home ?? homedir(), 'Applications/Devin.app/Contents/Resources/app/extensions/windsurf/devin/bin')]
   return findCli({ name: 'devin', last }, { ...lookup, environment })
 }
@@ -63,6 +69,8 @@ export class DevinRpc {
   private stopped = false
   private frames = Promise.resolve()
   readonly closed: Promise<void>
+  /** Devin's process, for the held-sessions read (#2398). */
+  get pid(): number | undefined { return this.child.pid }
   constructor(executable: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, private readonly timeoutMs: number,
     private readonly receive: (frame: DevinFrame) => Promise<void> | void, private readonly lost: () => void) {
     this.child = spawn(executable, args, { cwd, env: withCliPath(env, executable), windowsHide: true, shell: false, stdio: 'pipe' })

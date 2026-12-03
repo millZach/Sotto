@@ -1,4 +1,7 @@
 // @vitest-environment node
+import { THREAD_WORDS_HOST_WAIT_MS } from '../../../src/shared/threadWords'
+import type { BrowserEvent } from '../../../src/shared/browser'
+import type { HostBrowserFrame } from '../../../src/shared/hostBrowser'
 import { serialize } from 'node:v8'
 import { randomUUID } from 'node:crypto'
 import { describe, expect, it, vi } from 'vitest'
@@ -9,12 +12,13 @@ import { hostRequestSchema, hostVersionMismatch, type HostOperation } from '../.
 import { emptyDesktopState } from '../../../src/main/hosts/inactiveLocalHost'
 import type { RequestAnswerRecovery } from '../../../src/main/agents/hostService'
 import { requestQuestionsDigest } from '../../../src/main/agents/requestDrafts'
-import { desktopWindowClient } from '../../../src/main/agents/hostService'
+import { desktopPopupClient, desktopWindowClient } from '../../../src/main/agents/hostService'
 import { BABYSITTING_RETIRED } from '../../../src/main/agents/babysitting'
 import { HostConnectionError, SocketHostService } from '../../../src/main/agents/socketHostService'
 import { hostEntityKey } from '../../../src/shared/clientIdentity'
 import { agentStateSchema, MAX_DELIVERED_DRAFTS, hostForThread, capabilitiesForThread, noProviderRefusal, SCREENSHOT_WRONG_TYPE, type AgentCommand, type AgentState, type AgentThreadDetailUpdate } from '../../../src/shared/agents'
 import { deferred } from '../../fixtures/deferred'
+import { heldProvidersOf } from '../../../src/shared/heldProviders'
 
 const LOCAL = '11111111-1111-4111-8111-111111111111'
 const REMOTE = '22222222-2222-4222-8222-222222222222'
@@ -30,6 +34,23 @@ function fixture(hostId: string, kind: 'local' | 'remote') {
     service: { shell: () => state, subscribe: () => () => undefined, command }, detail, observe, preview: () => null }
   return { state, command, detail, observe, connection }
 }
+describe('where a paired host\'s thread opens its terminal (ADR-0183)', () => {
+  it('answers from what the host last published, and asks it nothing', () => {
+    const router = new DesktopHostRouter(emptyDesktopState), remote = fixture(REMOTE, 'remote')
+    remote.state.host.threads = [{ ...remote.state.host.threads[0]!, workingDirectory: '/worktrees/thread' }]
+    router.add(remote.connection)
+    expect(router.hostedThreadFolders(hostEntityKey(REMOTE, 'thread'))).toEqual({ hostId: REMOTE, projectId: hostEntityKey(REMOTE, 'project'), workingDirectory: '/worktrees/thread', projectFolder: '/repo' })
+    expect(remote.command).not.toHaveBeenCalled()
+  })
+  it('has no answer for a thread it does not hold, a host it does not know, or this computer', () => {
+    const router = new DesktopHostRouter(emptyDesktopState), remote = fixture(REMOTE, 'remote'), local = fixture(LOCAL, 'local')
+    router.add(remote.connection); router.add(local.connection)
+    expect(router.hostedThreadFolders(hostEntityKey(REMOTE, 'gone'))).toBeUndefined()
+    expect(router.hostedThreadFolders(hostEntityKey('33333333-3333-4333-8333-333333333333', 'thread'))).toBeUndefined()
+    expect(router.hostedThreadFolders(hostEntityKey(LOCAL, 'thread'))).toBeUndefined()
+    expect(router.hostedThreadFolders('thread')).toBeUndefined()
+  })
+})
 function unsupportedComposer() {
   const router = new DesktopHostRouter(emptyDesktopState), remote = fixture(REMOTE, 'remote')
   remote.state.activeThreadId = 'thread'; remote.state.draftThreadId = 'thread'
@@ -195,6 +216,40 @@ describe('desktop host routing', () => {
     router.dispose()
   })
 
+  it('names the thread holding a refused Git command\'s folder by this window\'s key, on that reply alone (#1823)', async () => {
+    const router = new DesktopHostRouter(emptyDesktopState), local = fixture(LOCAL, 'local'), remote = fixture(REMOTE, 'remote')
+    router.add(local.connection); router.add(remote.connection)
+    const words = 'Thread "Task" is waiting for your answer. Nothing was changed. Answer it, then try again.'
+    for (const [entry, hostId] of [[local, LOCAL], [remote, REMOTE]] as const) {
+      entry.command.mockResolvedValueOnce({ ...entry.state, error: words, checkoutHold: { threadId: 'holder' } })
+      const refused = await router.command({ type: 'git-action', threadId: hostEntityKey(hostId, 'thread'), actionId: randomUUID(), action: 'commit' }, desktopWindowClient())
+      expect(refused.checkoutHold).toEqual({ threadId: hostEntityKey(hostId, 'holder') })
+      expect(refused.error).toContain('Nothing was changed.')
+      expect(agentStateSchema.parse(refused).checkoutHold).toEqual({ threadId: hostEntityKey(hostId, 'holder') })
+    }
+    // Held by Sotto itself, the hold names no thread; a refusal that is no hold names none either.
+    local.command.mockResolvedValueOnce({ ...local.state, error: 'Sotto is pulling this folder. Nothing was changed. Try again in a moment.', checkoutHold: {} })
+    expect((await router.command({ type: 'git-action', threadId: hostEntityKey(LOCAL, 'thread'), actionId: randomUUID(), action: 'commit' }, desktopWindowClient())).checkoutHold).toEqual({})
+    local.command.mockResolvedValueOnce({ ...local.state, error: 'Push failed.' })
+    expect((await router.command({ type: 'git-action', threadId: hostEntityKey(LOCAL, 'thread'), actionId: randomUUID(), action: 'commit' }, desktopWindowClient())).checkoutHold).toBeUndefined()
+    router.dispose()
+  })
+
+  it('names the thread holding a refused bring-back\'s folder by this window\'s key, on this computer and a paired host (#1866)', () => {
+    const router = new DesktopHostRouter(emptyDesktopState), local = fixture(LOCAL, 'local'), remote = fixture(REMOTE, 'remote')
+    const held = { actionId: randomUUID(), status: 'refused', target: 'main', branch: 'sotto/task', refusal: 'busy', heldBy: 'holder', at: '2026-10-30T00:00:00.000Z',
+      message: 'Thread "Docs" is working in this folder. Nothing was brought back. Wait for it to finish before changing this folder.' } as const
+    for (const entry of [local, remote]) entry.state.host.threads = [{ ...entry.state.host.threads[0]!, bringBack: held, broughtBack: { ...held, from: 'away' } }]
+    router.add(local.connection); router.add(remote.connection)
+    try {
+      for (const hostId of [LOCAL, REMOTE]) {
+        const thread = agentStateSchema.parse(router.shell()).host.threads.find(item => item.id === hostEntityKey(hostId, 'thread'))
+        expect(thread?.bringBack).toEqual({ ...held, heldBy: hostEntityKey(hostId, 'holder') })
+        expect(thread?.broughtBack?.heldBy).toBe(hostEntityKey(hostId, 'holder'))
+      }
+    } finally { router.dispose() }
+  })
+
   it('names the host in its no-provider refusal by the name this computer saved it under (#459)', async () => {
     const router = new DesktopHostRouter(emptyDesktopState), local = fixture(LOCAL, 'local'), remote = fixture(REMOTE, 'remote')
     router.add(local.connection); router.add({ ...remote.connection, name: 'forge' })
@@ -295,6 +350,26 @@ describe('desktop host routing', () => {
     expect(router.shell().unconfirmedSettings).toBeUndefined()
     remote.state.unconfirmedSettings = [{ threadId: 'thread', runtimeMode: 'full-access' }]
     expect(router.shell().unconfirmedSettings).toEqual([{ threadId: hostEntityKey(REMOTE, 'thread'), runtimeMode: 'full-access' }])
+  })
+  it("keeps this computer's router picks while another machine is the one selected (ADR-0207)", () => {
+    // The first host added is the one selected, and the shell is built on its state.
+    for (const order of [['local', 'remote'], ['remote', 'local']] as const) {
+      const router = new DesktopHostRouter(emptyDesktopState), hosts = { local: fixture(LOCAL, 'local'), remote: fixture(REMOTE, 'remote') }
+      for (const name of order) router.add(hosts[name].connection)
+      expect(router.shell().routerPicks).toBeUndefined()
+      hosts.local.state.routerPicks = [{ threadId: 'thread', state: 'chose', reasoningEffort: 'high', reason: 'Everyday debugging' }]
+      hosts.local.state.unconfirmedSettings = [{ threadId: 'thread', reasoningEffort: 'high' }]
+      const shell = router.shell()
+      // Named by the same client key every other per-thread record of that host carries.
+      expect(shell.routerPicks).toEqual([{ threadId: shell.unconfirmedSettings![0]!.threadId, state: 'chose', reasoningEffort: 'high', reason: 'Everyday debugging' }])
+    }
+  })
+  it("names each host's choices kept for a thread's next turn by the thread's client key (#2158)", () => {
+    const router = new DesktopHostRouter(emptyDesktopState), local = fixture(LOCAL, 'local'), remote = fixture(REMOTE, 'remote')
+    router.add(local.connection); router.add(remote.connection)
+    expect(router.shell().nextTurnSettings).toBeUndefined()
+    remote.state.nextTurnSettings = [{ threadId: 'thread', reasoningEffort: 'high' }]
+    expect(router.shell().nextTurnSettings).toEqual([{ threadId: hostEntityKey(REMOTE, 'thread'), reasoningEffort: 'high' }])
   })
   it('keeps selection client-local and uses the chosen host for commands without references', async () => {
     const router = new DesktopHostRouter(emptyDesktopState), local = fixture(LOCAL, 'local'), remote = fixture(REMOTE, 'remote')
@@ -492,6 +567,40 @@ describe('desktop host routing', () => {
     expect(await router.threadPrompts({ threadId: hostEntityKey(REMOTE, 'thread'), beforeMessageId: 'u3' })).toBeNull()
     expect(threadPrompts).toHaveBeenCalledOnce()
   })
+  it('asks every host what was said in its threads at once, keys each thread as the window does, and drops a host that cannot say', async () => {
+    const router = new DesktopHostRouter(emptyDesktopState), local = fixture(LOCAL, 'local'), remote = fixture(REMOTE, 'remote')
+    const match = (threadId: string, quote: string) => ({ threadId, messageId: 'u0', role: 'user' as const, quote, more: 0 })
+    const here = vi.fn(async () => ({ found: [match('thread', 'purge here')] }))
+    const there = vi.fn(async () => ({ found: [match('thread', 'purge on forge')] }))
+    // No host that can say: the window searches what rows say.
+    router.add(local.connection)
+    expect(await router.threadWords({ query: 'purge' })).toBeNull()
+    router.remove(LOCAL)
+    router.add({ ...local.connection, service: { ...local.connection.service, threadWords: here } })
+    router.add({ ...remote.connection, service: { ...remote.connection.service, threadWords: there } })
+    expect(await router.threadWords({ query: 'purge' })).toEqual({ found: [match(hostEntityKey(LOCAL, 'thread'), 'purge here'), match(hostEntityKey(REMOTE, 'thread'), 'purge on forge')] })
+    expect(here).toHaveBeenCalledExactlyOnceWith('purge')
+    expect(there).toHaveBeenCalledExactlyOnceWith('purge')
+    // A host that fails, and one that is disconnected, add nothing; the others still answer.
+    there.mockRejectedValueOnce(new Error('socket closed'))
+    expect(await router.threadWords({ query: 'purge' })).toEqual({ found: [match(hostEntityKey(LOCAL, 'thread'), 'purge here')] })
+    router.remove(REMOTE)
+    router.add({ ...remote.connection, service: { ...remote.connection.service, threadWords: there }, available: () => false })
+    expect(await router.threadWords({ query: 'purge' })).toEqual({ found: [match(hostEntityKey(LOCAL, 'thread'), 'purge here')] })
+    expect(there).toHaveBeenCalledTimes(2)
+  })
+  it('shows every other host’s word matches without one that has not answered in time', async () => {
+    vi.useFakeTimers()
+    try {
+      const router = new DesktopHostRouter(emptyDesktopState), local = fixture(LOCAL, 'local'), remote = fixture(REMOTE, 'remote')
+      const here = vi.fn(async () => ({ found: [{ threadId: 'thread', messageId: 'u0', role: 'user' as const, quote: 'purge', more: 0 }] }))
+      router.add({ ...local.connection, service: { ...local.connection.service, threadWords: here } })
+      router.add({ ...remote.connection, service: { ...remote.connection.service, threadWords: () => new Promise<never>(() => undefined) } })
+      const read = router.threadWords({ query: 'purge' })
+      await vi.advanceTimersByTimeAsync(THREAD_WORDS_HOST_WAIT_MS)
+      expect((await read)?.found.map(match => match.threadId)).toEqual([hostEntityKey(LOCAL, 'thread')])
+    } finally { vi.useRealTimers() }
+  })
   it('reads a paired host\'s Files, Changes and Agents by its own IDs and hands every ID back as the window\'s key (ADR-0025, October 5 amendment)', async () => {
     const router = new DesktopHostRouter(emptyDesktopState), local = fixture(LOCAL, 'local'), remote = fixture(REMOTE, 'remote')
     const key = hostEntityKey(REMOTE, 'thread'), workspaceId = 'a'.repeat(64)
@@ -501,6 +610,8 @@ describe('desktop host routing', () => {
       threadFiles: vi.fn(async (request: FileListRequest) => ({ ok: true as const, value: { workspace, path: request.path, truncated: false,
         entries: [{ name: 'a.txt', path: request.path ? `${request.path}/a.txt` : 'a.txt', kind: 'file' as const }] } })),
       threadFilePreview: vi.fn(async (request: FileRequest) => ({ ok: true as const, value: { workspace, path: request.path, name: 'a.txt', size: 1, content: { kind: 'text' as const, text: 'a' } } })),
+      threadFileLink: vi.fn(async () => ({ ok: true as const, value: { name: 'plan.md', size: 1, text: 'a' } })),
+      threadLinkedFile: vi.fn(async () => ({ ok: true as const, value: { is: 'place' as const, name: 'a.txt', kind: 'file' as const, size: 1, inside: { workspace, path: 'a.txt' } } })),
       gitChanges: vi.fn(async () => ({ ok: true as const, value: { workspace, branch: 'main', revision: 'r1', files: [], truncated: false } })),
       gitReview: vi.fn(async () => ({ ok: true as const, value: { workspace, revision: 'r1', scope: { kind: 'working' as const }, files: [], truncated: false } })),
       subagentPage: vi.fn(async () => ({ threadId: 'thread', revision: 1, rows: [agentRow], summary: EMPTY_SUBAGENT_SUMMARY })),
@@ -512,6 +623,11 @@ describe('desktop host routing', () => {
     expect(reads.threadFiles).toHaveBeenCalledWith({ threadId: 'thread', path: '' })
     await expect(router.threadFilePreview({ threadId: key, path: 'a.txt', workspaceId })).resolves.toMatchObject({ ok: true, value: { workspace: { threadId: key } } })
     expect(reads.threadFilePreview).toHaveBeenCalledWith({ threadId: 'thread', path: 'a.txt', workspaceId })
+    await expect(router.threadFileLink({ threadId: key, path: '/home/me/plan.md' })).resolves.toMatchObject({ ok: true, value: { name: 'plan.md' } })
+    expect(reads.threadFileLink).toHaveBeenCalledWith({ threadId: 'thread', path: '/home/me/plan.md' })
+    // A linked file's place names the thread's working folder as Files' own listing does, so the window's tree is the one shown.
+    await expect(router.threadLinkedFile({ threadId: key, path: '/home/forge/repo/a.txt', want: 'place' })).resolves.toMatchObject({ ok: true, value: { inside: { path: 'a.txt', workspace: { threadId: key, projectId: hostEntityKey(REMOTE, 'project'), workspaceId } } } })
+    expect(reads.threadLinkedFile).toHaveBeenCalledWith({ threadId: 'thread', path: '/home/forge/repo/a.txt', want: 'place' })
     await expect(router.gitChanges({ threadId: key, workspaceId })).resolves.toMatchObject({ ok: true, value: { workspace: { threadId: key } } })
     await expect(router.gitReview({ threadId: key, workspaceId, scope: { kind: 'working' } })).resolves.toMatchObject({ ok: true, value: { workspace: { threadId: key } } })
     expect(reads.gitReview).toHaveBeenCalledWith({ threadId: 'thread', workspaceId, scope: { kind: 'working' } })
@@ -545,6 +661,45 @@ describe('desktop host routing', () => {
     router.add({ ...remote.connection, threadFiles: vi.fn(), available: () => false })
     await expect(router.threadFiles({ threadId: key, path: '' })).resolves.toMatchObject({ ok: false, error: { code: 'unavailable', message: 'This host is disconnected. Nothing was changed. Connect again to read its files.' } })
     await expect(router.threadFiles({ threadId: hostEntityKey('33333333-3333-4333-8333-333333333333', 'thread'), path: '' })).resolves.toMatchObject({ ok: false, error: { code: 'unavailable' } })
+  })
+  it('drives a paired host\'s browser by its own IDs, hands its pages and events back by the window\'s keys, and tells it the setting (ADR-0198)', async () => {
+    const router = new DesktopHostRouter(emptyDesktopState), local = fixture(LOCAL, 'local'), remote = fixture(REMOTE, 'remote')
+    const key = hostEntityKey(REMOTE, 'thread'), workspaceId = 'a'.repeat(64), pageId = 'f6a804fd-77c9-497c-bc16-ce0d0a7b7a59'
+    const page = { id: pageId, workspace: { threadId: 'thread', projectId: 'project', workingDirectory: '/home/forge/repo', workspaceId }, url: 'http://127.0.0.1:5173/', title: '', status: 'ready' as const,
+      error: null, canGoBack: false, canGoForward: false, sharedOrigin: null, viewport: null }
+    const browserListeners = new Set<(change: BrowserEvent) => void>(), frameListeners = new Set<(frame: HostBrowserFrame) => void>()
+    const browser = vi.fn(async (request: { method: string }) => request.method === 'setting' ? { ok: true as const, value: undefined } : { ok: true as const, value: page })
+    router.add(local.connection)
+    router.add({ ...remote.connection, browser: browser as never,
+      subscribeBrowser: listener => { browserListeners.add(listener); return () => browserListeners.delete(listener) },
+      subscribeBrowserFrames: listener => { frameListeners.add(listener); return () => frameListeners.delete(listener) } })
+    await expect(router.hostedBrowser({ method: 'navigate', payload: { threadId: key, workspaceId, pageId, url: 'http://127.0.0.1:5173/' } }))
+      .resolves.toMatchObject({ ok: true, value: { workspace: { threadId: key, projectId: hostEntityKey(REMOTE, 'project') } } })
+    expect(browser).toHaveBeenLastCalledWith({ method: 'navigate', payload: { threadId: 'thread', workspaceId, pageId, url: 'http://127.0.0.1:5173/' } })
+
+    const changes: BrowserEvent[] = [], frames: HostBrowserFrame[] = []
+    router.subscribeBrowser(change => changes.push(change)); router.subscribeBrowserFrames(frame => frames.push(frame))
+    for (const listener of browserListeners) listener({ type: 'closed', threadId: 'thread', workspaceId, pageId })
+    for (const listener of frameListeners) listener({ pageId, data: 'AAAA', width: 800, height: 600 })
+    expect(changes).toEqual([{ type: 'closed', threadId: key, workspaceId, pageId }])
+    expect(frames).toEqual([{ pageId, data: 'AAAA', width: 800, height: 600 }])
+
+    const connection = [...router.remoteConnections()][0]!
+    await router.tellBrowserSetting(connection, false)
+    expect(browser).toHaveBeenLastCalledWith({ method: 'setting', payload: { withoutAsking: false } })
+    // A host that could not keep it says so; one that takes it only from a desktop that may answer refuses quietly.
+    browser.mockResolvedValueOnce({ ok: false, error: { code: 'unavailable', message: 'The host could not keep this setting.' } } as never)
+    await expect(router.tellBrowserSetting(connection, true)).rejects.toThrow('The host could not keep this setting.')
+    browser.mockRejectedValueOnce(new HostConnectionError('Not allowed.', 'forbidden'))
+    await expect(router.tellBrowserSetting(connection, true)).resolves.toBeUndefined()
+    // This computer's own threads never reach a host's browser, and a host without the browser says to update it.
+    await expect(router.hostedBrowser({ method: 'list', payload: { threadId: hostEntityKey(LOCAL, 'thread') } })).resolves.toMatchObject({ ok: false, error: { code: 'unavailable' } })
+    router.remove(REMOTE)
+    router.add(remote.connection)
+    await expect(router.hostedBrowser({ method: 'list', payload: { threadId: key } })).resolves.toEqual({ ok: false, error: { code: 'unavailable', message: 'Sotto\'s browser isn\'t available on Forge. Nothing was changed. Update Sotto on Forge, then try again.' } })
+    router.remove(REMOTE)
+    router.add({ ...remote.connection, browser: browser as never, available: () => false })
+    await expect(router.hostedBrowser({ method: 'list', payload: { threadId: key } })).resolves.toEqual({ ok: false, error: { code: 'unavailable', message: 'Forge is disconnected. Nothing was changed. Connect again to use its browser.' } })
   })
   it('joins a paired host\'s path in that host\'s own format, never this computer\'s', () => {
     expect(hostAbsolutePath('/home/forge/repo', 'src/a.ts')).toBe('/home/forge/repo/src/a.ts')
@@ -634,6 +789,28 @@ describe('desktop host routing', () => {
       expect(router.windowShows(other)).toBe(false)
     } finally { router.dispose() }
   })
+  it('keeps the popup\'s observed threads apart from the window\'s: each host hears both, and only the window\'s count as shown (ADR-0181)', async () => {
+    const router = new DesktopHostRouter(emptyDesktopState), local = fixture(LOCAL, 'local'), remote = fixture(REMOTE, 'remote')
+    for (const f of [local, remote]) router.add(f.connection)
+    try {
+      const here = hostEntityKey(LOCAL, 'thread'), there = hostEntityKey(REMOTE, 'thread'), mine = hostEntityKey(REMOTE, 'popup')
+      await router.command({ type: 'observe-threads', threadIds: [here, there] }, desktopWindowClient())
+      remote.observe.mockClear(); local.command.mockClear()
+      await router.command({ type: 'observe-threads', threadIds: [mine] }, desktopPopupClient())
+      // A remote host is sent every client's threads at once; this computer's host is told nothing for a client with none there.
+      expect(remote.observe).toHaveBeenLastCalledWith(['thread', 'popup'])
+      expect(local.command).not.toHaveBeenCalled()
+      // The popup's thread is not one the window shows, and the window's panes are as they were.
+      expect([router.windowShows(here), router.windowShows(there), router.windowShows(mine)]).toEqual([true, true, false])
+      // The window changing its panes keeps the popup's thread observed on its host.
+      await router.command({ type: 'observe-threads', threadIds: [here] }, desktopWindowClient())
+      expect(remote.observe).toHaveBeenLastCalledWith(['popup'])
+      // Hidden, the popup observes nothing, and the host is left with the window's threads alone.
+      await router.command({ type: 'observe-threads', threadIds: [] }, desktopPopupClient())
+      expect(remote.observe).toHaveBeenLastCalledWith([])
+      expect(router.windowShows(here)).toBe(true)
+    } finally { router.dispose() }
+  })
   it('says a window is behind another app only to a host that lists failure-seen, whose observe takes the field (ADR-0092)', async () => {
     const remote = fixture(REMOTE, 'remote')
     for (const features of [[], ['failure-seen']]) {
@@ -719,18 +896,61 @@ describe('a host restarting for an update (ADR-0040)', () => {
     router.setReconnecting(REMOTE, true)
     const restarting = router.shell().host.threads.find(thread => thread.hostId === REMOTE)!
     expect(restarting).toMatchObject({ id: hostEntityKey(REMOTE, 'thread'), clientConnected: false, clientReconnecting: true })
+    expect(router.shell().host.clientHosts?.find(host => host.hostId === REMOTE)).toMatchObject({ hostId: REMOTE, connected: false, reconnecting: true })
     expect(router.shell().activeThreadId).toBe(hostEntityKey(REMOTE, 'thread'))
     // This computer's own thread does not read Reconnecting.
     expect(router.shell().host.threads.find(thread => thread.hostId === LOCAL)!.clientReconnecting).toBeUndefined()
+    expect(router.shell().host.clientHosts?.find(host => host.hostId === LOCAL)?.reconnecting).toBeUndefined()
     // The new connection takes its place: same thread, same selection, connected, and no longer reconnecting.
     const next = fixture(REMOTE, 'remote')
     router.replace(next.connection)
     const back = router.shell().host.threads.find(thread => thread.hostId === REMOTE)!
     expect(back).toMatchObject({ id: hostEntityKey(REMOTE, 'thread'), clientConnected: true })
     expect(back.clientReconnecting).toBeUndefined()
+    expect(router.shell().host.clientHosts?.find(host => host.hostId === REMOTE)).toMatchObject({ hostId: REMOTE, connected: true })
+    expect(router.shell().host.clientHosts?.find(host => host.hostId === REMOTE)?.reconnecting).toBeUndefined()
     expect(router.shell().activeThreadId).toBe(hostEntityKey(REMOTE, 'thread'))
     await router.command({ type: 'manual-send', threadId: hostEntityKey(REMOTE, 'thread'), text: 'After the update' }, desktopWindowClient())
     expect(next.command).toHaveBeenCalledWith({ type: 'manual-send', threadId: 'thread', text: 'After the update' }, desktopWindowClient())
+  })
+  it('exposes reconnecting on watcherHosts().hosts() and clears it before notifying watcher subscribers on replace, remove, and add', () => {
+    const router = new DesktopHostRouter(emptyDesktopState, { watcherEnabled: true })
+    const remote = fixture(REMOTE, 'remote')
+    router.add(remote.connection)
+    const remoteHosts = router.watcherHosts()
+    const observed: { connected?: boolean | undefined; reconnecting?: boolean | undefined; snapshotConnected?: boolean | undefined }[] = []
+    remoteHosts.subscribe(hostId => {
+      if (hostId !== REMOTE) return
+      const host = remoteHosts.hosts().find(item => item.hostId === REMOTE)
+      observed.push({
+        ...(host ? { connected: host.connected, reconnecting: host.reconnecting } : {}),
+        snapshotConnected: remoteHosts.snapshot(REMOTE)?.connected,
+      })
+    })
+    router.setReconnecting(REMOTE, true)
+    const firstHosts = remoteHosts.hosts()
+    expect(firstHosts).toEqual([expect.objectContaining({ hostId: REMOTE, connected: false, reconnecting: true })])
+    const since = firstHosts[0]!.reconnectingSince
+    expect(typeof since).toBe('number')
+    router.setReconnecting(REMOTE, true)
+    expect(remoteHosts.hosts()[0]!.reconnectingSince).toBe(since)
+
+    // Replacing clears reconnecting and invalidates stale snapshots before subscribers read hosts() or snapshot().
+    const replacement = fixture(REMOTE, 'remote')
+    router.replace(replacement.connection)
+    expect(observed.at(-1)).toEqual({ connected: true, reconnecting: undefined, snapshotConnected: true })
+    expect(remoteHosts.hosts()[0]!.reconnecting).toBeUndefined()
+    expect(remoteHosts.hosts()[0]!.reconnectingSince).toBeUndefined()
+
+    // Removing also clears reconnecting before notifying subscribers, so a subsequent add sees clean state.
+    router.setReconnecting(REMOTE, true)
+    expect(typeof remoteHosts.hosts()[0]!.reconnectingSince).toBe('number')
+    router.remove(REMOTE)
+    expect(observed.at(-1)).toEqual({ snapshotConnected: undefined })
+    router.add(fixture(REMOTE, 'remote').connection)
+    expect(observed.at(-1)).toEqual({ connected: true, reconnecting: undefined, snapshotConnected: true })
+    expect(remoteHosts.hosts()[0]!.reconnectingSince).toBeUndefined()
+    router.dispose()
   })
   it('passes a host’s client updates to the window only when the host offers them, so an older host shows nothing new (#480)', () => {
     const router = new DesktopHostRouter(emptyDesktopState), older = fixture(LOCAL, 'remote'), newer = fixture(REMOTE, 'remote')
@@ -761,7 +981,7 @@ describe('a host restarting for an update (ADR-0040)', () => {
     expect(remote.command).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'queue-client-updates' }), expect.anything())
   })
   it('sends Settings > Providers’ presses to this computer while another host is selected, answering with their own outcome', async () => {
-    const router = new DesktopHostRouter(emptyDesktopState, { museEnabled: true }), local = fixture(LOCAL, 'local'), remote = fixture(REMOTE, 'remote')
+    const router = new DesktopHostRouter(emptyDesktopState, { heldProviders: heldProvidersOf({ muse: true }) }), local = fixture(LOCAL, 'local'), remote = fixture(REMOTE, 'remote')
     local.state.configuration = { ...local.state.configuration, enabledProviders: ['codex', 'muse'], checkClientUpdates: false }
     remote.state.error = 'Codex did not confirm the connection.'
     router.add(local.connection); router.add(remote.connection)
@@ -784,7 +1004,7 @@ describe('a host restarting for an update (ADR-0040)', () => {
       .toBe('Could not connect Muse. Sign in to Muse on this machine with muse login, then connect it again.')
   })
   it('names a remote host where its provider errors say “this machine”, and leaves this computer’s as they are', () => {
-    const router = new DesktopHostRouter(emptyDesktopState, { museEnabled: true }), local = fixture(LOCAL, 'local'), remote = fixture(REMOTE, 'remote')
+    const router = new DesktopHostRouter(emptyDesktopState, { heldProviders: heldProvidersOf({ muse: true }) }), local = fixture(LOCAL, 'local'), remote = fixture(REMOTE, 'remote')
     const said = 'Could not connect Muse. Sign in to Muse on this machine with muse login, then connect it again.'
     const muse = { id: 'muse' as const, name: 'Muse', capabilities: local.state.host.capabilities, connection: 'error' as const, problem: 'signed-out' as const, version: '1.4.8', error: said }
     local.state.host.providers = [muse]; remote.state.host.providers = [muse]
@@ -1054,12 +1274,24 @@ describe('settings on several computers (ADR-0074)', () => {
   }
   it('keeps new-thread defaults on this computer while another host is selected', async () => {
     const { router, local, remote } = twoComputers()
-    for (const patch of [{ newThreadModelId: 'claude:sonnet' }, { newThreadReasoningEffort: 'high' }, { newThreadRuntimeMode: null }] as const)
+    for (const patch of [{ newThreadModelId: 'claude:sonnet' }, { newThreadReasoningEffort: 'high' }, { newThreadSpeed: 'ultrafast' }, { newThreadRuntimeMode: null }] as const)
       await router.command({ type: 'configure', patch }, desktopWindowClient())
     expect(local.command.mock.calls.map(([command]) => command)).toEqual([{ type: 'configure', patch: { newThreadModelId: 'claude:sonnet' } },
-      { type: 'configure', patch: { newThreadReasoningEffort: 'high' } }, { type: 'configure', patch: { newThreadRuntimeMode: null } }])
+      { type: 'configure', patch: { newThreadReasoningEffort: 'high' } }, { type: 'configure', patch: { newThreadSpeed: 'ultrafast' } }, { type: 'configure', patch: { newThreadRuntimeMode: null } }])
     expect(remote.command).not.toHaveBeenCalled()
     router.dispose()
+  })
+  it('keeps Antigravity’s key on this computer while another host is selected, and sends it nowhere without one (ADR-0212)', async () => {
+    const { router, local, remote } = twoComputers()
+    await router.command({ type: 'credential', slot: 'antigravity', value: 'AIza-synthetic' }, desktopWindowClient())
+    expect(local.command.mock.calls.map(([command]) => command)).toEqual([{ type: 'credential', slot: 'antigravity', value: 'AIza-synthetic' }])
+    expect(remote.command).not.toHaveBeenCalled()
+    router.dispose()
+    const alone = new DesktopHostRouter(emptyDesktopState), only = fixture(REMOTE, 'remote')
+    alone.add(only.connection); alone.select(REMOTE)
+    await expect(alone.command({ type: 'credential', slot: 'antigravity', value: 'AIza-synthetic' }, desktopWindowClient())).rejects.toThrow('Antigravity’s key is kept on this computer')
+    expect(only.command).not.toHaveBeenCalled()
+    alone.dispose()
   })
   it('changes the named computer’s own settings without telling it which host it is, and the selected one’s when none is named', async () => {
     const { router, local, remote } = twoComputers()
@@ -1109,11 +1341,11 @@ describe('settings on several computers (ADR-0074)', () => {
   })
   it('shows this computer’s new-thread defaults over the selected host’s, and each computer’s folder and answer policy', () => {
     const { router, local, remote } = twoComputers()
-    Object.assign(local.state.configuration, { projectsDirectory: 'D:\\Projects', newThreadModelId: 'claude:sonnet', newThreadReasoningEffort: 'high', newThreadRuntimeMode: undefined })
-    Object.assign(remote.state.configuration, { projectsDirectory: '/home/zach/projects', newThreadModelId: 'codex:gpt', newThreadReasoningEffort: 'low', newThreadRuntimeMode: 'full-access' })
+    Object.assign(local.state.configuration, { projectsDirectory: 'D:\\Projects', newThreadModelId: 'claude:sonnet', newThreadReasoningEffort: 'high', newThreadSpeed: 'ultrafast', newThreadRuntimeMode: undefined })
+    Object.assign(remote.state.configuration, { projectsDirectory: '/home/zach/projects', newThreadModelId: 'codex:gpt', newThreadReasoningEffort: 'low', newThreadSpeed: 'fast', newThreadRuntimeMode: 'full-access' })
     Object.assign(remote.state, { clientCapabilities: { mayAnswer: false } })
     const state = router.shell()
-    expect(state.configuration).toMatchObject({ projectsDirectory: '/home/zach/projects', newThreadModelId: 'claude:sonnet', newThreadReasoningEffort: 'high' })
+    expect(state.configuration).toMatchObject({ projectsDirectory: '/home/zach/projects', newThreadModelId: 'claude:sonnet', newThreadReasoningEffort: 'high', newThreadSpeed: 'ultrafast' })
     expect(state.configuration).not.toHaveProperty('newThreadRuntimeMode')
     expect(state.host.clientHosts?.map(({ hostId, projectsDirectory, mayAnswer }) => ({ hostId, projectsDirectory, mayAnswer }))).toEqual([
       { hostId: LOCAL, projectsDirectory: 'D:\\Projects', mayAnswer: true }, { hostId: REMOTE, projectsDirectory: '/home/zach/projects', mayAnswer: false }])
@@ -1320,5 +1552,65 @@ describe('a new version of Sotto has each host check its clients afresh (ADR-007
     await expect(router.checkHostClientsAfresh()).resolves.toBeUndefined()
     expect(checks(muse)).toBe(0)
     expect(checks(refusing)).toBe(1)
+  })
+})
+
+describe('reconnecting reason, linear hosted folder lookup, and listener isolation', () => {
+  it('marks clientRestartingForUpdate only when setReconnecting names an update restart, and clears both on replace or unset', () => {
+    const router = new DesktopHostRouter(emptyDesktopState), local = fixture(LOCAL, 'local'), remote = fixture(REMOTE, 'remote')
+    let available = true
+    router.add(local.connection); router.add({ ...remote.connection, available: () => available })
+    available = false
+    router.setReconnecting(REMOTE, true)
+    const transient = router.view().host.threads.find(thread => thread.hostId === REMOTE)!
+    expect(transient.clientReconnecting).toBe(true)
+    expect(transient.clientRestartingForUpdate).toBeUndefined()
+
+    router.setReconnecting(REMOTE, true, { restartingForUpdate: true })
+    const updating = router.view().host.threads.find(thread => thread.hostId === REMOTE)!
+    expect(updating.clientReconnecting).toBe(true)
+    expect(updating.clientRestartingForUpdate).toBe(true)
+
+    router.replace(fixture(REMOTE, 'remote').connection)
+    const replaced = router.view().host.threads.find(thread => thread.hostId === REMOTE)!
+    expect(replaced.clientReconnecting).toBeUndefined()
+    expect(replaced.clientRestartingForUpdate).toBeUndefined()
+    router.dispose()
+  })
+
+  it('returns only visible remote thread folders in one pass and omits local and hidden threads', () => {
+    const router = new DesktopHostRouter(emptyDesktopState, { watcherEnabled: false, owletsEnabled: false })
+    const local = fixture(LOCAL, 'local'), remote = fixture(REMOTE, 'remote')
+    remote.state.host.threads.push(
+      { id: 'watcher-thread', projectId: 'project', title: 'Watcher', modelId: '', kind: 'watcher', status: 'idle', messages: [], requests: [] },
+      { id: 'owlet-thread', projectId: 'project', title: 'Owlet', modelId: '', owlet: { name: 'Scout', role: 'Helper' }, status: 'idle', messages: [], requests: [] },
+    )
+    router.add(local.connection)
+    router.add({ ...remote.connection, service: { ...remote.connection.service, supportsOwlets: true } })
+    const all = router.allHostedThreadFolders()
+    expect([...all.keys()]).toEqual([hostEntityKey(REMOTE, 'thread')])
+    expect(all.get(hostEntityKey(REMOTE, 'thread'))).toEqual(router.hostedThreadFolders(hostEntityKey(REMOTE, 'thread')))
+    router.dispose()
+  })
+
+  it('isolates throwing state, change, and detail listeners so later listeners still run', () => {
+    const router = new DesktopHostRouter(emptyDesktopState), remote = fixture(REMOTE, 'remote')
+    let pushDetail: ((detail: AgentThreadDetailUpdate) => void) | undefined
+    const afterState = vi.fn(), afterChange = vi.fn(), afterDetail = vi.fn()
+    router.subscribe(() => { throw new Error('boom state') })
+    router.subscribe(afterState)
+    router.subscribeChanges(() => { throw new Error('boom change') })
+    router.subscribeChanges(afterChange)
+    router.subscribeThreadDetail(() => { throw new Error('boom detail') })
+    router.subscribeThreadDetail(afterDetail)
+    expect(() => router.add({
+      ...remote.connection,
+      subscribeDetail: listener => { pushDetail = listener; return () => undefined },
+    })).not.toThrow()
+    expect(afterState).toHaveBeenCalledTimes(1)
+    expect(afterChange).toHaveBeenCalledTimes(1)
+    expect(() => pushDetail?.({ threadId: 'thread', revision: 1, messages: [], activities: [] })).not.toThrow()
+    expect(afterDetail).toHaveBeenCalledTimes(1)
+    router.dispose()
   })
 })

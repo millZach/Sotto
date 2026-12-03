@@ -14,7 +14,7 @@ import { mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { CodexAppServerHost } from '../../src/main/agents/codex'
+import { CodexAppServerHost } from '../../src/main/agents/providers/codex/codex'
 import { WorkerRoles } from '../../src/main/agents/subagentRoles'
 
 /** Every rollout under the Codex home's sessions folder written since `since`. */
@@ -39,7 +39,7 @@ describe('requires SOTTO_CODEX_LIVE=1', () => {
     if (dirname(resolve(directory)) !== resolve(tmpdir()) || !directory.includes('sotto-codex-role-probe-')) throw new Error('Unexpected probe directory')
     const host = new CodexAppServerHost({ userDataPath: directory })
     host.useWorkerRoles(new WorkerRoles(() => [{ kind: 'research', name: 'Research', what: 'Reading code, docs and the web, and reporting back.',
-      provider: 'codex', model: 'gpt-6-luna', modelName: 'GPT-6 Luna', reasoningEffort: 'medium', runtimeMode: 'approval-required' }]))
+      provider: 'codex', model: 'gpt-6-luna', modelName: 'GPT-6 Luna', reasoningEffort: 'medium', speed: null, runtimeMode: 'approval-required' }]))
     const since = Date.now()
     try {
       const snapshot = await host.connect()

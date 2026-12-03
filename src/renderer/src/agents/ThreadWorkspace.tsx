@@ -1,17 +1,32 @@
 import React, { useCallback, useEffect, useRef, type ReactNode } from 'react'
 import { useToolsPanelChrome } from '../tools/toolsPanelStore'
-import { ToolsPanel, ToolsPanelToggle } from '../tools/ToolsPanel'
-import { hideDrawerFromInside, PaneTerminalDrawer } from '../tools/PaneTerminalDrawer'
-import { PaneTerminalToggle, usePaneTerminalShortcut } from '../tools/PaneTerminalToggle'
-import { paneTerminalTarget } from '../tools/paneTerminalShortcut'
-import { paneTerminalChromeStore } from '../tools/paneTerminalStore'
+import { ToolsPanel } from '../tools/ToolsPanel'
+import { PaneTerminalDrawer, usePaneTerminalWorkspace } from '../tools/PaneTerminalDrawer'
+import { useOwlFeature } from '../state/owlFeature'
 import { useAgents } from './AgentContext'
-import { ThreadsView, type ThreadsViewProps } from './ThreadsView'
+import { ThreadsView, type ThreadPaneSlot, type ThreadPaneSlotProps, type ThreadToolsSlot, type ThreadsViewProps } from './ThreadsView'
 import { ThreadWorkingCopy, ThreadWorkingCopyNotice } from './ThreadWorkingCopy'
+import { threadMachineName } from '../tools/TerminalSurface'
+
+// The pane slots are made once, here rather than inline, so each pane's memo boundary sees the same slot on every update
+// and redraws only for what the slot is handed (#993).
+const tools: ThreadToolsSlot = props => <ToolsPanel {...props} />
+const paneWorkingCopy: ThreadPaneSlot = ({ row, command }) => <ThreadWorkingCopy key={`working-copy-chip-${row.thread.id}`} thread={row.thread} project={row.project} command={command} />
+const paneNotice: ThreadPaneSlot = ({ row, command, focusPrompt }) => <ThreadWorkingCopyNotice key={`working-copy-${row.thread.id}`} thread={row.thread} project={row.project} command={command} onRecovered={focusPrompt} />
+/** A thread on a paired host has a drawer only where its shell can run over SSH (ADR-0183; Owl only). Otherwise its pane says where its terminal is. */
+const localPaneTerminal = ({ row }: ThreadPaneSlotProps): boolean => row.thread.remoteHost !== true
+const everyPaneTerminal = (): boolean => true
+const paneDrawerFor = (hosted: boolean): ThreadPaneSlot => ({ row, state }) => row.thread.remoteHost && !hosted ? null : <PaneTerminalDrawer key={`terminal-drawer-${row.thread.id}`} threadId={row.thread.id} thread={row.thread} project={row.project}
+  machine={row.thread.remoteHost ? threadMachineName(state, row.thread) : undefined} />
+const LOCAL_DRAWER = paneDrawerFor(false)
+const HOSTED_DRAWER = paneDrawerFor(true)
 
 /** Connect the shared tools surface, each pane's actual working copy and its own terminal drawer to the workspace. */
 export function ThreadWorkspace(props: Pick<ThreadsViewProps, 'now' | 'updateControl'>): ReactNode {
   const { command, state } = useAgents()
+  const hostedTerminal = useOwlFeature('paired-host-terminal')
+  const paneTerminal = hostedTerminal ? everyPaneTerminal : localPaneTerminal
+  const paneDrawer = hostedTerminal ? HOSTED_DRAWER : LOCAL_DRAWER
   const chrome = useToolsPanelChrome()
   const panes = useRef<readonly string[]>([])
   const mounted = useRef(true)
@@ -35,37 +50,9 @@ export function ThreadWorkspace(props: Pick<ThreadsViewProps, 'now' | 'updateCon
   }, [])
   useEffect(() => { observe(panes.current) }, [chrome.pinnedThreadId, observe])
 
-  // Ctrl+J (Cmd+J on a Mac) toggles the drawer of the pane it lands in, or the selected thread's pane when that
-  // is on screen, including from inside the drawer's own terminal, which passes the chord to the page. Opened by
-  // keyboard, focus moves into the terminal once it is ready; hidden from inside it, focus returns to the pane.
-  const shortcut = usePaneTerminalShortcut()
-  const selectedThreadId = state?.activeThreadId
-  useEffect(() => {
-    if (shortcut === null) return
-    const onKey = (event: globalThis.KeyboardEvent): void => {
-      const threadId = paneTerminalTarget(event, shortcut, selectedThreadId)
-      if (threadId === null) return
-      event.preventDefault()
-      if (paneTerminalChromeStore.get(threadId).open) {
-        if (document.activeElement?.closest('.pane-terminal') != null) hideDrawerFromInside(threadId)
-        else paneTerminalChromeStore.setOpen(threadId, false)
-      } else {
-        paneTerminalChromeStore.requestFocus(threadId)
-        paneTerminalChromeStore.setOpen(threadId, true)
-      }
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [shortcut, selectedThreadId])
+  usePaneTerminalWorkspace(state?.activeThreadId, panes)
 
-  return <ThreadsView {...props}
-    tools={tools => <ToolsPanel {...tools} />}
-    focusedPaneActions={<ToolsPanelToggle />}
-    // A thread on a paired host keeps its terminal on that machine, as Tools says, so its pane has no drawer.
-    paneActions={({ row }) => row.thread.remoteHost ? null : <PaneTerminalToggle threadId={row.thread.id} />}
-    paneWorkingCopy={({ row, command: paneCommand }) => <ThreadWorkingCopy thread={row.thread} project={row.project} command={paneCommand} />}
-    paneNotice={({ row, command: paneCommand, focusPrompt }) => <ThreadWorkingCopyNotice key={`working-copy-${row.thread.id}`} thread={row.thread} project={row.project} command={paneCommand} onRecovered={focusPrompt} />}
-    paneDrawer={({ row }) => row.thread.remoteHost ? null : <PaneTerminalDrawer key={`terminal-drawer-${row.thread.id}`} threadId={row.thread.id} thread={row.thread} project={row.project} />}
-    onPaneThreadsChange={observe}
-  />
+  // Tools and each pane's Terminal drawer are rows of the pane's ··· menu (ADR-0163).
+  return <ThreadsView {...props} tools={tools} paneTools paneTerminal={paneTerminal}
+    paneWorkingCopy={paneWorkingCopy} paneNotice={paneNotice} paneDrawer={paneDrawer} onPaneThreadsChange={observe} />
 }

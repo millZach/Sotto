@@ -13,6 +13,12 @@ const retainedDraftSchema = z.object({ hostId: z.uuid(), registrationId: z.uuid(
   sendAttempt: z.object({ commandId: z.string().min(1).max(512), draftId: z.uuid(), requestId: z.string().nullable(),
     packetDigest: z.string().regex(/^[a-f0-9]{64}$/u).optional() }).strict().optional() }).strict()
 export type RetainedDraft = z.infer<typeof retainedDraftSchema>
+/** Freezes plain data and everything in it: a draft's words, its attachments and the feedback and sizes they carry. */
+function freezeWhole(value: unknown): void {
+  if (value === null || typeof value !== 'object' || Object.isFrozen(value)) return
+  for (const item of Object.values(value)) freezeWhole(item)
+  Object.freeze(value)
+}
 const retainedDraftsSchema = z.array(retainedDraftSchema).max(1024)
 const owner = (hostId: string, threadId: string): string => JSON.stringify([hostId, threadId])
 
@@ -35,9 +41,12 @@ export class RetainedDraftStore {
   /** The providers held to Owl on this run, whose drafts are parked as read; absent holds every one. */
   private readonly held: HeldProviders
   /** A saved record names a held provider, matched in the file's text before it is parsed. */
+  private readonly holdsRemoteProvider: boolean
   private readonly heldProviderWords: RegExp | undefined
-  constructor(private readonly options: { directory?: string; historyEnabled?: () => boolean; watcherEnabled?: boolean; heldProviders?: HeldProviders; museEnabled?: boolean; onRecovery?: () => void; onWriteFailure?: () => void } = {}) {
+  constructor(private readonly options: { directory?: string; historyEnabled?: () => boolean; watcherEnabled?: boolean; heldProviders?: HeldProviders; onRecovery?: () => void; onWriteFailure?: () => void } = {}) {
     this.held = heldProvidersOption(options)
+    // Paired hosts never ran Pi. Its retirement cannot own an unlabelled draft from an older host.
+    this.holdsRemoteProvider = [...this.held].some(id => id !== 'pi')
     this.heldProviderWords = this.held.size ? new RegExp(`"providerId"\\s*:\\s*"(?:${[...this.held].join('|')})"`, 'u') : undefined
     if (options.directory) this.disk = new AtomicJsonStore(join(options.directory, 'remote-drafts.json'), retainedDraftsSchema.parse, () => [], undefined, undefined, options.onRecovery)
   }
@@ -45,7 +54,7 @@ export class RetainedDraftStore {
     return this.options.watcherEnabled !== true && (edit.threadKind === 'watcher' || edit.threadKind === 'watcher-history')
       || edit.providerId !== undefined && this.held.has(edit.providerId)
   }
-  private parksLegacy(edit: Pick<RetainedDraft, 'providerId'>): boolean { return this.held.size > 0 && !providerIdSchema.safeParse(edit.providerId).success }
+  private parksLegacy(edit: Pick<RetainedDraft, 'providerId'>): boolean { return this.holdsRemoteProvider && !providerIdSchema.safeParse(edit.providerId).success }
   private needsPreservation(value: unknown): boolean {
     if (!value || typeof value !== 'object') return false
     const record = value as Pick<RetainedDraft, 'threadKind' | 'providerId'>
@@ -53,7 +62,7 @@ export class RetainedDraftStore {
   }
   private mayHoldDormantWords(text: string): boolean {
     return this.options.watcherEnabled !== true && /"threadKind"\s*:\s*"watcher(?:-history)?"/u.test(text)
-      || this.heldProviderWords !== undefined && (this.heldProviderWords.test(text) || /"(?:hostId|draft)"\s*:/u.test(text))
+      || this.heldProviderWords !== undefined && (this.heldProviderWords.test(text) || this.holdsRemoteProvider && /"(?:hostId|draft)"\s*:/u.test(text))
   }
   private get keepsHistory(): boolean { return this.options.historyEnabled?.() !== false }
   /** History-on unread files stay untouched; history off uses only this window's memory edits. */
@@ -171,8 +180,21 @@ export class RetainedDraftStore {
     const edit = this.edits.get(owner(hostId, threadId))
     return edit && this.acceptsEdit(edit) ? structuredClone(edit) : undefined
   }
+  /** A copy of the host's drafts, for a caller that may change what it is given. */
   list(hostId: string): RetainedDraft[] {
-    return structuredClone([...this.edits.values()].filter(edit => edit.hostId === hostId && this.acceptsEdit(edit)))
+    return structuredClone([...this.read(hostId)])
+  }
+  /**
+   * The host's drafts as the store holds them, without a copy, for a reader that only reads: the socket service's view, which
+   * every Watcher pass and router build reads. Never change what this returns. A draft is never edited in place: a save
+   * replaces it, so a reader holding one holds what it read. Copying them on every read cost main 0.8 s a minute on the
+   * owner's laptop on November 13, 2026, about 1.6 ms a read, twice a read of the view. Each draft handed out is frozen, with
+   * all it holds, so a reader that writes into one fails rather than changes the user's unsent words.
+   */
+  read(hostId: string): readonly Readonly<RetainedDraft>[] {
+    const drafts = [...this.edits.values()].filter(edit => edit.hostId === hostId && this.acceptsEdit(edit))
+    for (const { draft } of drafts) if (!Object.isFrozen(draft)) freezeWhole(draft)
+    return drafts
   }
   put(edit: RetainedDraft): void {
     if (this.parksFeature(edit) || !this.acceptsEdit(edit)) return

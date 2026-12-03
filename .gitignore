@@ -1,4 +1,5 @@
 node_modules/
+/target/
 artifacts/watcher-live/
 artifacts/codex-reasoning-rows/*
 !artifacts/codex-reasoning-rows/before.png
@@ -196,6 +197,7 @@ artifacts/process-creature/
 artifacts/held-action/
 artifacts/working-creature/
 artifacts/claude-bot-creature/
+artifacts/lardo-creature/
 artifacts/background-command/
 artifacts/queued-steering/
 artifacts/ultracode-effort/
@@ -204,12 +206,16 @@ artifacts/ultracode-effort/
 artifacts/question-choices/
 # Floating composer verification captures; the cited ones are committed
 artifacts/composer-float/
+artifacts/pending-card-clearance/
 # Slim composer and Watcher column verification captures; the cited ones are committed
 artifacts/composer-shrink/
 artifacts/needs-you-queue/
 artifacts/watcher-column/
+artifacts/iphone-reply-quote/
 artifacts/composer-slim-steady/
 artifacts/scene-under-column/
+# Click effect verification captures; the cited ones are committed
+artifacts/click-effect/
 # Reply quote verification captures; the cited ones are committed
 artifacts/reply-quote/
 
@@ -221,9 +227,51 @@ artifacts/browser-grant/
 artifacts/remote-thread-tools/
 artifacts/test-iphone/
 artifacts/cloud-iphone/
+artifacts/meshy-3d-models/*
+!artifacts/meshy-3d-models/line-done-dark-1280x800.png
+!artifacts/meshy-3d-models/line-failed-dark-1280x800.png
+!artifacts/meshy-3d-models/line-failed-dark-820x560.png
+!artifacts/meshy-3d-models/line-failed-light-1280x800.png
+!artifacts/meshy-3d-models/line-shape-dark-1280x800.png
+!artifacts/meshy-3d-models/line-texture-dark-1280x800.png
+!artifacts/meshy-3d-models/model-open-dark-1280x800.png
+!artifacts/meshy-3d-models/model-open-dark-1600x1000.png
+!artifacts/meshy-3d-models/model-open-dark-820x560.png
+!artifacts/meshy-3d-models/model-open-light-1280x800.png
+!artifacts/meshy-3d-models/model-open-reduced-motion-dark-1280x800.png
+!artifacts/meshy-3d-models/shape-open-dark-1280x800.png
+!artifacts/meshy-3d-models/page-dark-1280x800.png
+!artifacts/meshy-3d-models/page-dark-1600x1000.png
+!artifacts/meshy-3d-models/page-dark-820x560.png
+!artifacts/meshy-3d-models/page-empty-dark-1280x800.png
+!artifacts/meshy-3d-models/page-files-gone-dark-1280x800.png
+!artifacts/meshy-3d-models/page-files-gone-dark-820x560.png
+!artifacts/meshy-3d-models/page-files-gone-light-1280x800.png
+!artifacts/meshy-3d-models/page-light-1280x800.png
+!artifacts/meshy-3d-models/page-light-1600x1000.png
+!artifacts/meshy-3d-models/page-light-820x560.png
+!artifacts/meshy-3d-models/page-making-dark-1280x800.png
+!artifacts/meshy-3d-models/page-reduced-motion-dark-1280x800.png
+!artifacts/meshy-3d-models/tools-dark-1280x800.png
+!artifacts/meshy-3d-models/tools-dark-1600x1000.png
+!artifacts/meshy-3d-models/tools-dark-820x560.png
+!artifacts/meshy-3d-models/tools-dot-dark-1280x800.png
+!artifacts/meshy-3d-models/tools-light-1280x800.png
+!artifacts/meshy-3d-models/tools-light-1600x1000.png
+!artifacts/meshy-3d-models/tools-light-820x560.png
+!artifacts/meshy-3d-models/tools-making-dark-1280x800.png
+!artifacts/meshy-3d-models/card-dark-1280x800.png
+!artifacts/meshy-3d-models/card-light-1280x800.png
+!artifacts/meshy-3d-models/account-credits-dark-1280x800.png
 artifacts/new-thread-setup/
 artifacts/empty-page-saved-draft/
 artifacts/host-folder-browser-run/
+artifacts/hermes-chatgpt-sign-in/*
+!artifacts/hermes-chatgpt-sign-in/local-chatgpt.png
+!artifacts/hermes-chatgpt-sign-in/paired-device-code-dark.png
+!artifacts/hermes-chatgpt-sign-in/paired-device-code-light.png
+!artifacts/hermes-chatgpt-sign-in/windows-subscription-reply.png
+!artifacts/hermes-chatgpt-sign-in/windows-fresh-project-reply.png
 artifacts/command-receipt/
 artifacts/sidebar-question/
 artifacts/tools-rail-run/
@@ -235,6 +283,8 @@ artifacts/git-settings/
 artifacts/question-message-links/
 artifacts/question-prototype-pages/
 artifacts/prototype-ready/
+# Plain cards and sentence-case labels (#1830, #1829); the cited captures are committed
+artifacts/plain-cards-sentence-case/
 artifacts/phase-three-themes/
 artifacts/thread-browser-player/
 artifacts/new-thread-defaults/
@@ -250,6 +300,12 @@ artifacts/review-667/
 
 # Workspace menu layout verification
 artifacts/workspace-picker/
+# Filled cards and setup's card (#1831, #1824); the cited captures are committed
+artifacts/filled-cards-and-setup-card/
+# Settings' footer status on its own line (#1907); the cited before and after captures are committed
+artifacts/settings-footer-status-clearance/
+# Text sizes and corners on the named scale (#1833); the cited after captures are committed
+artifacts/type-radius-scale/
 artifacts/codex-restored-replies/
 
 # Native iPhone Focus verification captures; force-add only images cited by the note.
@@ -323,6 +379,8 @@ artifacts/linux-hyprland-paste/*
 artifacts/voice-control-removal/merged-setup/
 # Raw benchmark measures; no replies or protocol bodies.
 artifacts/watcher-benchmark/
+# Watcher's start and empty rooms (#1822, #1834); the cited captures are committed
+artifacts/watcher-start-and-empty-rooms/
 artifacts/omarchy-shell-plugin/*
 !artifacts/omarchy-shell-plugin/bar-on-the-left.png
 !artifacts/omarchy-shell-plugin/desktop-catppuccin-latte.png
@@ -512,6 +570,11 @@ artifacts/linux-window-minimum/*
 
 !artifacts/linux-window-minimum/shell-plumbing-proof.txt
 # Linux Settings copy proof; retain only the cited frames and the run log.
+artifacts/page-shortcuts/*
+!artifacts/page-shortcuts/keyboard-switch-pages-1600x1000-dark.png
+!artifacts/page-shortcuts/keyboard-switch-pages-1280x800-light.png
+!artifacts/page-shortcuts/keyboard-switch-pages-820x560-dark.png
+!artifacts/page-shortcuts/keyboard-switch-pages-820x560-light.png
 artifacts/linux-settings-copy/*
 !artifacts/linux-settings-copy/proof.txt
 !artifacts/linux-settings-copy/linux-specs-proof.txt
@@ -553,6 +616,10 @@ artifacts/new-thread-defaults-every-host/*
 artifacts/model-menu-wheel/*
 !artifacts/model-menu-wheel/before.png
 !artifacts/model-menu-wheel/after-one-notch.png
+
+artifacts/combined-model-effort-picker/*
+!artifacts/combined-model-effort-picker/combined-dark-1280.png
+!artifacts/combined-model-effort-picker/combined-codex-dark-1280.png
 
 # Muse provider review evidence; retain only the cited captures and measurements.
 artifacts/muse-provider/*
@@ -615,6 +682,15 @@ artifacts/cursor-provider/*
 !artifacts/cursor-provider/stable-providers.png
 !artifacts/cursor-provider/contrast.json
 !artifacts/cursor-provider/journey.json
+artifacts/antigravity-provider/*
+!artifacts/antigravity-provider/row-1280-dark.png
+!artifacts/antigravity-provider/row-1280-light.png
+!artifacts/antigravity-provider/row-820-dark.png
+!artifacts/antigravity-provider/row-820-light.png
+!artifacts/antigravity-provider/models-1280-dark.png
+!artifacts/antigravity-provider/models-1280-light.png
+!artifacts/antigravity-provider/models-820-dark.png
+!artifacts/antigravity-provider/models-820-light.png
 artifacts/usage-dashboard/*
 !artifacts/usage-dashboard/overview-dark-1600.png
 !artifacts/usage-dashboard/tokens-dark-1280.png
@@ -727,6 +803,9 @@ artifacts/watcher-news-turns/*
 !artifacts/watcher-news-turns/news-folded-dark-1280x800.png
 !artifacts/watcher-news-turns/news-open-dark-820x560.png
 !artifacts/watcher-news-turns/news-open-light-1280x800.png
+artifacts/watcher-reader-place-window/*
+!artifacts/watcher-reader-place-window/reading-before-news-dark-1280x800.png
+!artifacts/watcher-reader-place-window/reading-after-two-news-dark-1280x800.png
 
 # The Core ML speech helper's SwiftPM build (ADR-0071 follow-up)
 native/coreml-asr/.build/
@@ -828,3 +907,134 @@ marketing/launch-video/public/takes/
 marketing/launch-video/public/stills/
 marketing/launch-video/src/takes.json
 marketing/launch-video/out/
+
+artifacts/agent-speed/*
+!artifacts/agent-speed/composer-dark.png
+!artifacts/agent-speed/composer-light.png
+!artifacts/agent-speed/roles-dark.png
+!artifacts/agent-speed/roles-light.png
+!artifacts/agent-speed/quiet-thread-dark.png
+!artifacts/agent-speed/quiet-thread-light.png
+!artifacts/agent-speed/quiet-watcher-dark.png
+!artifacts/agent-speed/quiet-watcher-light.png
+!artifacts/agent-speed/watcher-first-full-dark.png
+!artifacts/agent-speed/watcher-first-full-light.png
+!artifacts/agent-speed/final-thread-dark.png
+!artifacts/agent-speed/final-thread-light.png
+!artifacts/agent-speed/final-watcher-dark.png
+!artifacts/agent-speed/final-watcher-light.png
+!artifacts/agent-speed/stacked-thread-dark-1x.png
+!artifacts/agent-speed/stacked-thread-dark-2x.png
+!artifacts/agent-speed/stacked-thread-light-1x.png
+!artifacts/agent-speed/stacked-thread-light-2x.png
+!artifacts/agent-speed/stacked-watcher-dark-1x.png
+!artifacts/agent-speed/stacked-watcher-dark-2x.png
+!artifacts/agent-speed/stacked-watcher-light-1x.png
+!artifacts/agent-speed/stacked-watcher-light-2x.png
+
+# Headless composer evidence; retain only the captures and checks cited by the verification note.
+artifacts/next-prompt-quiet-composer/*
+!artifacts/next-prompt-quiet-composer/main-thread.png
+!artifacts/next-prompt-quiet-composer/main-watcher.png
+!artifacts/next-prompt-quiet-composer/speed-thread.png
+!artifacts/next-prompt-quiet-composer/speed-watcher.png
+!artifacts/next-prompt-quiet-composer/checks.json
+
+# Worker swarms: only the headless captures cited by the verification note.
+artifacts/worker-swarms/*
+!artifacts/worker-swarms/settings-capacity-dark-1280x800.png
+!artifacts/worker-swarms/settings-capacity-dark-1600x1000.png
+!artifacts/worker-swarms/settings-capacity-dark-820x560.png
+!artifacts/worker-swarms/settings-capacity-light-1280x800.png
+!artifacts/worker-swarms/settings-capacity-light-1600x1000.png
+!artifacts/worker-swarms/settings-capacity-light-820x560.png
+!artifacts/worker-swarms/settings-roles-dark-1280x800.png
+!artifacts/worker-swarms/settings-roles-dark-1600x1000.png
+!artifacts/worker-swarms/settings-roles-dark-820x560.png
+!artifacts/worker-swarms/settings-roles-light-1280x800.png
+!artifacts/worker-swarms/settings-roles-light-1600x1000.png
+!artifacts/worker-swarms/settings-roles-light-820x560.png
+!artifacts/worker-swarms/sidebar-closed-dark.png
+!artifacts/worker-swarms/sidebar-closed-light.png
+!artifacts/worker-swarms/sidebar-dark.png
+!artifacts/worker-swarms/sidebar-light.png
+
+# Watcher pending-card queue evidence.
+artifacts/watcher-card-queue/*
+!artifacts/watcher-card-queue/*-1280.png
+!artifacts/watcher-card-queue/*-820.png
+!artifacts/watcher-card-queue/checks.json
+
+# Keep only the Dock crops cited by the macOS icon verification note.
+artifacts/macos-dock-icon-padding/*
+!artifacts/macos-dock-icon-padding/sidebar-before.png
+!artifacts/macos-dock-icon-padding/sidebar-after.png
+
+# Council Climb CI screenshots and geometry receipts
+artifacts/council-climb/
+
+# Watcher top-lines verification: only the cited frames.
+artifacts/watcher-top-lines/*
+!artifacts/watcher-top-lines/before.png
+!artifacts/watcher-top-lines/after-dark-1600.png
+!artifacts/watcher-top-lines/after-dark-1280.png
+!artifacts/watcher-top-lines/after-dark-820.png
+!artifacts/watcher-top-lines/after-light-1600.png
+!artifacts/watcher-top-lines/after-light-1280.png
+!artifacts/watcher-top-lines/after-light-820.png
+!artifacts/watcher-top-lines/requests-dark-1600.png
+!artifacts/watcher-top-lines/requests-light-1600.png
+!artifacts/watcher-top-lines/stress-cases.png
+!artifacts/watcher-top-lines/beside-dark-820.png
+!artifacts/watcher-top-lines/machine-warning-dark-400.png
+!artifacts/watcher-top-lines/machine-warning-light-400.png
+artifacts/watcher-own-question/*
+!artifacts/watcher-own-question/own-question-card-dark-1600x1000.png
+!artifacts/watcher-own-question/own-question-card-dark-1280x800.png
+!artifacts/watcher-own-question/own-question-card-dark-820x560.png
+!artifacts/watcher-own-question/own-question-card-light-1280x800.png
+!artifacts/watcher-own-question/own-question-card-light-820x560.png
+!artifacts/watcher-own-question/own-question-needs-you-dark-1280x800.png
+!artifacts/watcher-own-question/own-question-needs-you-light-1280x800.png
+!artifacts/watcher-own-question/own-question-mark-dark-1280x800.png
+!artifacts/watcher-own-question/own-question-mark-light-1280x800.png
+!artifacts/watcher-own-question/own-question-answered-dark-1280x800.png
+!artifacts/watcher-own-question/own-question-answered-light-1600x1000.png
+!artifacts/watcher-own-question/readings.json
+!artifacts/watcher-own-question/own-question-skip-card-dark-1280x800.png
+!artifacts/watcher-own-question/own-question-skip-card-dark-820x560.png
+!artifacts/watcher-own-question/own-question-skip-card-light-1280x800.png
+!artifacts/watcher-own-question/own-question-skipped-dark-1280x800.png
+!artifacts/watcher-own-question/own-question-skipped-dark-820x560.png
+!artifacts/watcher-own-question/own-question-skipped-light-1280x800.png
+
+# Watcher bottom navigation: keep the cited headless frames.
+artifacts/watcher-bottom-navigation/*
+!artifacts/watcher-bottom-navigation/before-mac-820.png
+!artifacts/watcher-bottom-navigation/after-mac-820.png
+!artifacts/watcher-bottom-navigation/before-windows-beside-820.png
+!artifacts/watcher-bottom-navigation/after-windows-beside-820.png
+!artifacts/watcher-bottom-navigation/after-mac-beside-1280-light.png
+!artifacts/watcher-bottom-navigation/after-mac-beside-1600-light.png
+
+!artifacts/watcher-bottom-navigation/collapsed-mac-820.png
+!artifacts/watcher-bottom-navigation/collapsed-windows-820.png
+
+# Watcher minimum-window header verification: keep only the cited frames.
+artifacts/watcher-header-820/*
+!artifacts/watcher-header-820/before-dark-en.png
+!artifacts/watcher-header-820/before-dark-en-XA.png
+!artifacts/watcher-header-820/before-light-en.png
+!artifacts/watcher-header-820/before-light-en-XA.png
+!artifacts/watcher-header-820/after-dark-en.png
+!artifacts/watcher-header-820/after-dark-en-XA.png
+!artifacts/watcher-header-820/after-light-en.png
+!artifacts/watcher-header-820/after-light-en-XA.png
+!artifacts/watcher-header-820/before-mac-full-820.png
+!artifacts/watcher-header-820/before-mac-beside-820.png
+!artifacts/watcher-header-820/after-mac-full-820.png
+!artifacts/watcher-header-820/after-mac-beside-820.png
+!artifacts/watcher-header-820/wide-headers.png
+
+# Approved API prototype: only HTML and JSON travel with the implementation.
+design/add-an-api/shots/

@@ -1,6 +1,7 @@
+import { DICTATION_TIMING, dictationTimingMarkSchema, type DictationTimingMark } from '../../shared/dictationTiming'
 import { z } from 'zod'
 import { WATCHER_GET, WATCHER_OPEN, WATCHER_PREPARE_STOP_ALL, WATCHER_STOP_ALL, WATCHER_SET_PERMISSION, WATCHER_WATCH_THREAD, WATCHER_UNWATCH_THREAD,
-  WATCHER_READ_HANDOVER, WATCHER_CONTINUE_HANDOVER, WATCHER_DISMISS_HANDOVER, WATCHER_START_NEW, WATCHER_READ_MACHINES, watcherContinueHandoverRequestSchema,
+  WATCHER_READ_HANDOVER, WATCHER_CONTINUE_HANDOVER, WATCHER_DISMISS_HANDOVER, WATCHER_START_NEW, WATCHER_TRY_NOW, WATCHER_READ_MACHINES, watcherContinueHandoverRequestSchema,
   watcherOpenRequestSchema, watcherStopAllRequestSchema, watcherSetPermissionRequestSchema, watcherWatchThreadRequestSchema, type WatcherBridge } from '../../shared/watcherRoom'
 import { externalLinkSchema } from '../../shared/externalLinks'
 import { questionPageOpenSchema, type QuestionPageOpen, type QuestionPageOpenResult } from '../../shared/questionPageOpen'
@@ -36,6 +37,7 @@ import {
   OUTPUT_COPY_IMAGE,
   OUTPUT_DELIVER,
   RECOVERY_NOTICE_LIST,
+  PASTE_PERMISSION_NOTICE_DISMISS,
   TRANSCRIPTION_CANCEL,
   SPEECH_MODEL_GET_STATUS,
   SPEECH_MODEL_CHOOSE,
@@ -43,8 +45,10 @@ import {
   SPEECH_MODEL_LIST,
   OPENROUTER_CHECK_KEY,
   OPENROUTER_LIST_MODELS,
+  OPENROUTER_LIST_SPEECH_MODELS,
   TRANSCRIPTION_TRANSCRIBE,
   MICROPHONE_ENSURE_ACCESS,
+  MICROPHONE_ACCESS_WAITING,
   TRANSCRIPT_POLISH,
   SETTINGS_GET,
   SETTINGS_RESET,
@@ -68,6 +72,7 @@ import {
   widgetDragSchema,
   widgetPresentationPayloadSchema,
   widgetSnapshotSchema,
+  microphoneAccessRequestSchema,
   type CommandResult,
   type DictationCommand,
   type DictationShortcutsChange,
@@ -80,6 +85,7 @@ import {
   type OutputResult,
   type OpenRouterKeyCheck,
   type OpenRouterModelList,
+  type CloudSpeechModelList,
   type TranscriptionRequest,
   type TranscriptionResult,
   type StartupState,
@@ -99,7 +105,7 @@ import {
   type SettingsPatch,
 } from '../../shared/settings'
 import type { RendererRole } from '../security'
-import type { RecoveryNotice } from '../../shared/recoveryNotice'
+import { pastePermissionNoticeCodeSchema, type PastePermissionNoticeCode, type RecoveryNotice } from '../../shared/recoveryNotice'
 import { OMARCHY_THEME_ID } from '../../shared/themes/omarchy'
 import { INTERFACE_LANGUAGE_GET } from '../../shared/interfaceLanguageBridge'
 import type { InterfaceLanguageState } from '../../shared/interfaceLanguages'
@@ -115,12 +121,15 @@ const settingKeys = [
   'effortColor',
   'menuBarOwlBody',
   'menuBarOwlEyes',
+  'showMenuBarIcon',
   'watcherScene',
   'creature',
   'showCreature',
+  'modsOff',
   'interfaceLanguage',
   'customThemes',
   'reducedMotion',
+  'clickEffect',
   'roomTransition',
   'roomTransitionSpeed',
   'roomTransitionLook',
@@ -138,6 +147,8 @@ const settingKeys = [
   'startMinimized',
   'showWidgetWhenIdle',
   'dictationEnabled',
+  'cloudTranscription',
+  'cloudSpeechModel',
   'notifyNeedsYou',
   'notifyFinished',
   'historyEnabled',
@@ -153,6 +164,7 @@ const settingKeys = [
   'llmMode',
   'llmOwnModel',
   'threadTitles',
+  'commandSummaries',
   'nextPromptSuggestions',
   'threadWorkingCopyDefault',
   'projectThreadWorkingCopyDefaults',
@@ -178,19 +190,33 @@ const settingKeys = [
   'mainFreezeNotice',
   'webLinkDestination',
   'responseStreaming',
+  'threadListGrouping',
   'localHostEnabled',
   'phoneAccess',
   'phoneAccessName',
+  'localApps',
+  'scheduledTasksEnabled',
+  'popupEnabled',
+  'popupShortcut',
   'showBrowserPreviews',
   'browserWithoutAsking',
   'visualsInThreads',
+  'showEveryAgentPicture',
   'babysitPullRequests',
   'resumeThreadsAfterRestart',
   'restartStoppedThreads',
   'workerRoles',
+  'dynamicThreads',
+  'modelRouter',
+  'workerCeiling',
+  'workerMachineCeilings',
   'watcherSettlesFinishedThreads',
   'newWorkerMachine',
   'watcherCompactAtTokens',
+  'councilPanelists',
+  'councilChair',
+  'councilLayout',
+  'councilStageDeadline',
   'compactIdleThreads',
   'memoryEnabled',
   'cloudIphoneMonthlyMinutes',
@@ -202,7 +228,7 @@ const looseSettingsPatchSchema = settingsSchema
   // so a payload naming it is refused rather than dropped (ADR-0053).
   // The speech model is chosen through SPEECH_MODEL_CHOOSE, which also loads it; a plain save would
   // change the setting without the model following, so a payload naming it is refused (ADR-0094).
-  .omit({ hotkey: true, pressShortcuts: true, holdShortcuts: true, launchAtStartup: true, tailnetConnections: true, omarchyTheme: true, shellPillInUse: true, speechModel: true })
+  .omit({ hotkey: true, hotkeyStandby: true, pressShortcuts: true, holdShortcuts: true, launchAtStartup: true, tailnetConnections: true, omarchyTheme: true, shellPillInUse: true, speechModel: true })
   .partial()
   // The retired accent is still accepted from older callers and never copied
   // into the patch below (ADR-0011). The retired glass and frost settings are
@@ -258,6 +284,7 @@ const hotkeySchema = z
 const dictationShortcutsChangeSchema = z.object({
   press: z.array(z.string().min(1).max(64)).min(1).max(4),
   hold: z.array(z.string().min(1).max(64)).max(4),
+  standby: z.boolean().optional(),
 }).strict()
 const UNAVAILABLE = Object.freeze({ ok: false as const, reason: 'unavailable' as const })
 const OK = Object.freeze({ ok: true as const })
@@ -267,6 +294,7 @@ export interface IpcWebContentsLike {
   readonly mainFrame: IpcFrameLike
   getURL(): string
   isDestroyed(): boolean
+  send?(channel: string, payload: unknown): void
 }
 
 export interface IpcFrameLike {
@@ -390,6 +418,8 @@ export interface OpenRouterKeyIpcService {
   check(): Promise<OpenRouterKeyCheck>
   /** Absent while the cleanup model Owl feature is off (ADR-0122). */
   models?: () => Promise<OpenRouterModelList>
+  /** OpenRouter's speech models, best first; absent while the cloud dictation Owl feature is off (ADR-0160). */
+  speechModels?: () => Promise<CloudSpeechModelList>
 }
 
 export interface UpdateIpcService {
@@ -401,11 +431,13 @@ export interface UpdateIpcService {
 
 export interface RecoveryNoticeIpcService {
   list(): readonly RecoveryNotice[] | Promise<readonly RecoveryNotice[]>
+  dismissPastePermission?(code: PastePermissionNoticeCode): void
 }
 
 export interface RegisterIpcDependencies {
+  readonly dictationTiming?: { mark(mark: DictationTimingMark): void }
   /** Supplied only when the immutable Watcher release gate is on. Never served over socket IPC. */
-  readonly watcher?: Required<Omit<WatcherBridge, 'onChanged' | 'readMachines'>> & Pick<WatcherBridge, 'readMachines'>
+  readonly watcher?: Required<Omit<WatcherBridge, 'onChanged' | 'readMachines' | 'tryNow'>> & Pick<WatcherBridge, 'readMachines' | 'tryNow'>
   readonly settings: SettingsIpcService
   readonly history: HistoryIpcService
   readonly startup: StartupIpcService
@@ -429,7 +461,7 @@ export interface RegisterIpcDependencies {
   readonly updates?: UpdateIpcService
   readonly recoveryNotices?: RecoveryNoticeIpcService
   readonly widget?: WidgetIpcService
-  readonly microphoneAccess?: { ensure(): Promise<boolean> }
+  readonly microphoneAccess?: { ensure(onWaiting?: (waiting: boolean) => void): Promise<boolean> }
   /** Supplied only while the `interface-language` Owl feature is on (ADR-0123); both windows ask it as they start. */
   readonly interfaceLanguage?: { current(): InterfaceLanguageState }
 }
@@ -493,7 +525,8 @@ export function isAuthorizedIpcSender(
   return findAuthorizedIpcSenderRole(event, trustedSenders, allowedRoles) !== null
 }
 
-function findAuthorizedIpcSenderRole(
+/** The role of a trusted window that sent `event`, among `allowedRoles`; null for any other sender. */
+export function findAuthorizedIpcSenderRole(
   event: IpcInvocationEvent,
   trustedSenders: readonly TrustedIpcSender[],
   allowedRoles: readonly RendererRole[],
@@ -538,8 +571,8 @@ export function registerIpc(
   const register = <Input, Result>(
     channel: string,
     schema: z.ZodType<Input>,
-    argumentCount: 0 | 1,
-    operation: (input: Input, role: RendererRole) => Result | Promise<Result>,
+    argumentCount: 0 | 1 | 'optional',
+    operation: (input: Input, role: RendererRole, event: IpcInvocationEvent) => Result | Promise<Result>,
     allowedRoles: readonly RendererRole[] = ['main'],
   ): void => {
     ipcMain.handle(channel, async (event, ...args) => {
@@ -551,11 +584,11 @@ export function registerIpc(
       if (role === null) {
         throw new UnauthorizedIpcSenderError()
       }
-      if (args.length !== argumentCount) {
+      if (argumentCount === 'optional' ? args.length > 1 : args.length !== argumentCount) {
         throw new InvalidIpcPayloadError()
       }
       const input = parsePayload(schema, argumentCount === 0 ? undefined : args[0])
-      return operation(input, role)
+      return operation(input, role, event)
     })
     ownership.set(channel, owner)
     ownedChannels.push(channel)
@@ -587,9 +620,13 @@ export function registerIpc(
   }
 
   try {
+    if (dependencies.dictationTiming) {
+      register(DICTATION_TIMING, dictationTimingMarkSchema, 1, mark => { dependencies.dictationTiming!.mark(mark) }, ['main', 'widget'])
+    }
     if (dependencies.watcher) {
       const watcher = dependencies.watcher
-      register(WATCHER_GET, noPayloadSchema, 0, () => watcher.get())
+      // The popup reads the room for its current Watcher's thread (ADR-0181).
+      register(WATCHER_GET, noPayloadSchema, 0, () => watcher.get(), ['main', 'popup'])
       register(WATCHER_OPEN, watcherOpenRequestSchema, 1, request => watcher.open(request))
       register(WATCHER_PREPARE_STOP_ALL, noPayloadSchema, 0, () => watcher.prepareStopAll())
       register(WATCHER_STOP_ALL, watcherStopAllRequestSchema, 1, request => watcher.stopAll(request))
@@ -600,6 +637,9 @@ export function registerIpc(
       register(WATCHER_CONTINUE_HANDOVER, watcherContinueHandoverRequestSchema, 1, request => watcher.continueWithHandover(request))
       register(WATCHER_DISMISS_HANDOVER, noPayloadSchema, 0, () => watcher.dismissHandover())
       register(WATCHER_START_NEW, noPayloadSchema, 0, () => watcher.startNew())
+      // Only while Restart stopped threads is on (#2234): stable registers no Try now.
+      const tryNow = watcher.tryNow
+      if (tryNow) register(WATCHER_TRY_NOW, noPayloadSchema, 0, () => tryNow.call(watcher))
       // Only while Work across machines is on (#1032): Stable registers no machines read.
       const readMachines = watcher.readMachines
       if (readMachines) register(WATCHER_READ_MACHINES, noPayloadSchema, 0, () => readMachines.call(watcher))
@@ -607,14 +647,19 @@ export function registerIpc(
     register(RECOVERY_NOTICE_LIST, noPayloadSchema, 0, () =>
       dependencies.recoveryNotices?.list() ?? [],
     )
-    register(SETTINGS_GET, noPayloadSchema, 0, () => dependencies.settings.get())
+    register(PASTE_PERMISSION_NOTICE_DISMISS, pastePermissionNoticeCodeSchema, 1, code => {
+      dependencies.recoveryNotices?.dismissPastePermission?.(code)
+      return { ok: true as const }
+    })
+    // The popup paints the chosen look and reads the working-copy default for a thread it starts (ADR-0181).
+    register(SETTINGS_GET, noPayloadSchema, 0, () => dependencies.settings.get(), ['main', 'popup'])
     register(SETTINGS_UPDATE, settingsPatchSchema, 1, (patch) =>
       dependencies.settings.update(patch),
     )
     register(SETTINGS_RESET, noPayloadSchema, 0, () => dependencies.settings.reset())
     if (dependencies.interfaceLanguage) {
       const interfaceLanguage = dependencies.interfaceLanguage
-      register(INTERFACE_LANGUAGE_GET, noPayloadSchema, 0, () => interfaceLanguage.current(), ['main', 'widget'])
+      register(INTERFACE_LANGUAGE_GET, noPayloadSchema, 0, () => interfaceLanguage.current(), ['main', 'widget', 'popup'])
     }
 
     // Transcripts saved before Keep local history was turned off stay listed, and can be copied and deleted, while it is off.
@@ -692,7 +737,7 @@ export function registerIpc(
     register(EXTERNAL_LINK_OPEN, externalLinkSchema, 1, async url => {
       if (!dependencies.openExternalLink) return UNAVAILABLE
       try { await dependencies.openExternalLink(url); return OK } catch { return UNAVAILABLE }
-    })
+    }, ['main', 'popup'])
     register(QUESTION_PAGE_OPEN, questionPageOpenSchema, 1, async input => {
       if (!dependencies.openQuestionPage) return UNAVAILABLE
       try { return await dependencies.openQuestionPage(input) } catch { return UNAVAILABLE }
@@ -822,9 +867,15 @@ export function registerIpc(
       const models = dependencies.openRouterKey?.models
       return models === undefined ? { ok: false, reason: 'http' } : models()
     })
-    register(MICROPHONE_ENSURE_ACCESS, noPayloadSchema, 0, async (): Promise<boolean> => {
+    register(OPENROUTER_LIST_SPEECH_MODELS, noPayloadSchema, 0, async (): Promise<CloudSpeechModelList> => {
+      const speechModels = dependencies.openRouterKey?.speechModels
+      return speechModels === undefined ? { ok: false, reason: 'http' } : speechModels()
+    })
+    register(MICROPHONE_ENSURE_ACCESS, microphoneAccessRequestSchema, 'optional', async (requestId, _role, event): Promise<boolean> => {
       if (dependencies.microphoneAccess === undefined) return true
-      return dependencies.microphoneAccess.ensure()
+      return dependencies.microphoneAccess.ensure(requestId === undefined ? undefined : waiting => {
+        if (!event.sender.isDestroyed()) event.sender.send?.(MICROPHONE_ACCESS_WAITING, { requestId, waiting })
+      })
     })
     register(OUTPUT_DELIVER, outputDeliveryRequestSchema, 1, async (request): Promise<OutputResult> => {
       if (dependencies.output === undefined) {
@@ -865,7 +916,7 @@ export function registerIpc(
       } catch {
         return UNAVAILABLE
       }
-    })
+    }, ['main', 'popup'])
   } catch (registrationError) {
     try {
       cleanup()

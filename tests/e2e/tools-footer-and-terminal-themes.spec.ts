@@ -8,7 +8,7 @@ import sharp from 'sharp'
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import { parseHostEntityKey } from '../../src/shared/clientIdentity'
 import { DEFAULT_SETTINGS } from '../../src/shared/settings'
-import { closeSotto, launchSotto, openThreads, type LaunchedSotto } from './support/sottoLaunch'
+import { closeSotto, launchSotto, openThreads, type LaunchedSotto, toggleTools } from './support/sottoLaunch'
 import { forceDomTerminalRenderer, threadTerminal, waitForShellPrompt } from './support/terminal'
 import { evidenceDirectory } from '../fixtures/evidence'
 
@@ -62,7 +62,7 @@ async function workshop(launched: LaunchedSotto): Promise<{ folder: string; pane
   await openThreads(page)
   await page.getByRole('button', { name: 'Workshop', exact: true }).first().click()
   await expect(page.getByRole('heading', { name: 'Workshop', exact: true })).toBeVisible()
-  await page.getByRole('button', { name: 'Tools', exact: true }).click()
+  await toggleTools(page)
   return { folder, panel: page.getByRole('complementary', { name: 'Tools' }) }
 }
 
@@ -86,6 +86,8 @@ test('keeps working-folder actions accessible in the footer while an open diff h
 
     await panel.getByRole('tab', { name: 'Changes' }).click()
     const diff = panel.getByRole('group', { name: 'src/app.ts' })
+    // Files start collapsed (ADR-0027, #271).
+    await panel.getByRole('button', { name: 'Expand all files', exact: true }).click()
     await expect(diff).toContainText('return `Goodbye, ${name}.`')
     const path = panel.locator('.tools-panel__path-text')
     const copy = panel.getByRole('button', { name: 'Copy working folder path' })

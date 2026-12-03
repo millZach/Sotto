@@ -21,7 +21,8 @@ final class AppModelTests: XCTestCase {
         HostConnection.loseAcknowledgement = false
         HostConnection.shells = [:]; HostConnection.commandHandler = nil; HostConnection.observeHandler = nil; HostConnection.folderHandler = nil
         HostConnection.stageHandler = nil; HostConnection.previewHandler = nil
-        HostConnection.receipts = [:]; HostConnection.features = ["host-folders"]
+        HostConnection.receipts = [:]; HostConnection.features = ["host-folders"]; HostConnection.settledPage = .null
+        HostConnection.earlierHandler = nil
         let host = "00000000-0000-4000-8000-000000000001"
         let pairing = try JSONDecoder().decode(Pairing.self, from: Data(#"{"v":1,"hostId":"\#(host)","clientId":"phone","token":"fixture"}"#.utf8))
         let saved = SavedComputer(address: "https://laptop.example.ts.net:8443", pairing: pairing, reportedName: "Laptop")
@@ -457,21 +458,60 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(model.focusThreads().questions.map(\.ref), [ref])
         XCTAssertEqual(model.focusThreads(query: "branch").questions.map(\.ref), [ref])
         XCTAssertTrue(model.focusThreads(query: "nowhere").isEmpty)
+        // Two requests in one thread are one thread that needs the user, as the desktop counts it.
+        try connection.push(.shell(changeShell(requests: [["id": "asked", "kind": "permission", "text": "Which branch?", "options": []],
+                                                          ["id": "also", "kind": "permission", "text": "Read the notes?", "options": []]])))
+        XCTAssertEqual(model.threadsBadge, 1, "The badge counts threads, not requests")
         try connection.push(.shell(changeShell()))
         XCTAssertEqual(model.threadsBadge, 0)
         XCTAssertTrue(model.focusThreads().questions.isEmpty)
         XCTAssertTrue(model.focusThreads(query: "branch").isEmpty)
-        // A thread that finished unseen counts, unless it is the one open here; another computer's filter shows nothing.
+        // A thread that finished unseen is marked on its row, unless it is the one open here, and doesn't add to the badge;
+        // another computer's filter shows nothing.
         var unseen = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(HostConnection.shell)) as? [String: Any])
         var host = try XCTUnwrap(unseen["host"] as? [String: Any])
         var threads = try XCTUnwrap(host["threads"] as? [[String: Any]])
         threads[0]["finishedUnread"] = true; host["threads"] = threads; unseen["host"] = host
         try connection.push(.shell(JSONDecoder().decode(Shell.self, from: JSONSerialization.data(withJSONObject: unseen))))
-        XCTAssertEqual(model.threadsBadge, 1)
+        XCTAssertEqual(model.threadsBadge, 0)
         XCTAssertEqual(model.focusThreads().unreadFinishedCount, 1)
         XCTAssertEqual(model.focusThreads(opened: ref).unreadFinishedCount, 0)
         XCTAssertFalse(model.focusThreads(show: .only(ref.hostID)).isEmpty)
         XCTAssertTrue(model.focusThreads(show: .only("another computer")).isEmpty)
+        model.phase(.background)
+    }
+
+    @MainActor func testSnoozedGroupsAndBadgeWakeTogether() async throws {
+        let (model, ref) = try fixture()
+        model.phase(.active); await model.waitForActivation()
+        let connection = try XCTUnwrap(HostConnection.instances.last)
+        var source = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(HostConnection.shell)) as? [String: Any])
+        var host = try XCTUnwrap(source["host"] as? [String: Any])
+        var threads = try XCTUnwrap(host["threads"] as? [[String: Any]])
+        threads[0]["snoozedUntil"] = ISO8601DateFormatter().string(from: Date().addingTimeInterval(1))
+        host["threads"] = threads; source["host"] = host
+        try connection.push(.shell(JSONDecoder().decode(Shell.self, from: JSONSerialization.data(withJSONObject: source))))
+        XCTAssertEqual(model.focusThreads().snoozed.map(\.ref), [ref])
+        XCTAssertTrue(model.focusThreads().recent.isEmpty)
+        XCTAssertEqual(model.threadsBadge, 0)
+        // No new shell arrives: the phone's own clock invalidates its cached grouping.
+        await until { model.focusThreads().snoozed.isEmpty }
+        XCTAssertEqual(model.focusThreads().recent.map(\.ref), [ref])
+        // A later snooze still arms the clock after the first expired through a synchronous list read.
+        threads[0]["snoozedUntil"] = ISO8601DateFormatter().string(from: Date().addingTimeInterval(1))
+        host["threads"] = threads; source["host"] = host
+        try connection.push(.shell(JSONDecoder().decode(Shell.self, from: JSONSerialization.data(withJSONObject: source))))
+        XCTAssertEqual(model.focusThreads().snoozed.map(\.ref), [ref])
+        await until { model.focusThreads().snoozed.isEmpty }
+        XCTAssertEqual(model.focusThreads().recent.map(\.ref), [ref])
+        // Even a stale snooze field never hides a new request or its badge.
+        threads[0]["snoozedUntil"] = "2099-01-01T00:00:00Z"
+        threads[0]["requests"] = [["id":"ask", "kind":"permission", "text":"Approve?", "options":[]]]
+        host["threads"] = threads; source["host"] = host
+        try connection.push(.shell(JSONDecoder().decode(Shell.self, from: JSONSerialization.data(withJSONObject: source))))
+        XCTAssertEqual(model.focusThreads().questions.map(\.ref), [ref])
+        XCTAssertTrue(model.focusThreads().snoozed.isEmpty)
+        XCTAssertEqual(model.threadsBadge, 1)
         model.phase(.background)
     }
 
@@ -505,6 +545,75 @@ final class AppModelTests: XCTestCase {
         shell["deliveries"] = deliveries
         HostConnection.shell = try JSONDecoder().decode(JSONValue.self, from: JSONSerialization.data(withJSONObject: shell))
         return try HostConnection.shell.decode(Shell.self)
+    }
+    /// The computer's shell with its one thread settled or not, listed or held back, and busy or not.
+    @MainActor private func shelfShell(settled: Bool, listed: Bool = true, busy: Bool = false) throws -> Shell {
+        var shell = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(HostConnection.shell)) as? [String: Any])
+        var host = try XCTUnwrap(shell["host"] as? [String: Any])
+        var threads = try XCTUnwrap((shell["heldThreads"] as? [[String: Any]]) ?? (host["threads"] as? [[String: Any]]))
+        if settled { threads[0]["workspaceSettledAt"] = "2026-11-02T12:00:00.000Z" } else { threads[0].removeValue(forKey: "workspaceSettledAt") }
+        host["threads"] = listed ? threads : []; shell["host"] = host
+        shell["heldThreads"] = threads; shell["busyThreadIds"] = busy ? ["t"] : []; shell["settledHeldBack"] = listed ? 0 : 1
+        HostConnection.shell = try JSONDecoder().decode(JSONValue.self, from: JSONSerialization.data(withJSONObject: shell))
+        return try HostConnection.shell.decode(Shell.self)
+    }
+    @MainActor func testUndoPressesTheOtherOneAndNeverGoesQuietWhenItCannot() async throws {
+        let (model, ref) = try fixture()
+        model.phase(.active); await model.waitForActivation()
+        let connection = try XCTUnwrap(HostConnection.instances.last)
+        _ = try shelfShell(settled: true)
+        await model.shelve(ref, .settle)
+        XCTAssertEqual(model.feedback, "Moved to Settled.")
+        XCTAssertEqual(model.shelfUndoOffered?.action, .restore)
+        _ = try shelfShell(settled: false)
+        await model.undoShelf()
+        XCTAssertEqual(connection.commands.last?["type"], .string("restore-thread"))
+        XCTAssertEqual(model.feedback, "Restored.")
+        XCTAssertEqual(model.shelfUndoOffered?.action, .settle)
+        // The computer can't take it yet: the press says why, and sends nothing.
+        var sent = connection.commands.count
+        try connection.push(.shell(shelfShell(settled: false, busy: true)))
+        let held = try XCTUnwrap(model.actionHeld(ref))
+        await model.undoShelf()
+        XCTAssertEqual(model.feedback, held)
+        XCTAssertEqual(connection.commands.count, sent)
+        // Restored on the desktop after a Settle here: Undo is no longer offered, and a press already on its way sends nothing.
+        model.feedback = nil
+        try connection.push(.shell(shelfShell(settled: false)))
+        _ = try shelfShell(settled: true)
+        await model.shelve(ref, .settle)
+        XCTAssertEqual(model.shelfUndoOffered?.action, .restore)
+        try connection.push(.shell(shelfShell(settled: false)))
+        XCTAssertNil(model.shelfUndoOffered)
+        sent = connection.commands.count
+        await model.undoShelf()
+        XCTAssertEqual(connection.commands.count, sent)
+        XCTAssertEqual(model.feedback, "Moved to Settled.", "The words stay; only Undo goes")
+        model.phase(.background)
+    }
+    @MainActor func testRestoringAThreadReadFromTheShelfMovesItToTheListAndOffersUndo() async throws {
+        let (_, ref) = try fixture()
+        HostConnection.features = ["host-folders", Wire.settledThreadsFeature]
+        _ = try shelfShell(settled: true, listed: false)
+        let threads = try XCTUnwrap(HostConnection.shell["heldThreads"])
+        HostConnection.settledPage = .object(["threads": threads, "next": .null])
+        let model = AppModel(keychain: TestKeychain.store)
+        model.phase(.active); await model.waitForActivation()
+        let connection = try XCTUnwrap(HostConnection.instances.last)
+        await model.readOlderSettled(show: .all, first: true)
+        XCTAssertEqual(model.olderSettledRows(show: .all).map(\.ref), [ref])
+        XCTAssertEqual(model.shelfAction(ref), .restore, "A row read from the computer offers Restore without a list entry")
+        _ = try shelfShell(settled: false)
+        await model.shelve(ref, .restore)
+        XCTAssertEqual(connection.commands.last?["type"], .string("restore-thread"))
+        XCTAssertEqual(model.feedback, "Restored.")
+        XCTAssertTrue(model.olderSettledRows(show: .all).isEmpty, "Its row is now the list's")
+        XCTAssertEqual(model.shelfUndoOffered?.action, .settle)
+        _ = try shelfShell(settled: true)
+        await model.undoShelf()
+        XCTAssertEqual(connection.commands.last?["type"], .string("settle-thread"))
+        XCTAssertEqual(model.feedback, "Moved to Settled.")
+        model.phase(.background)
     }
     @MainActor private func modelWithMarker(_ marker: PendingOperation) throws -> AppModel {
         try TestKeychain.store.write([marker], account: ComputerStore.pendingAccount)
@@ -565,6 +674,24 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(model.feedback, "Answer sent.")
         XCTAssertEqual(connection.operations.filter { $0 == "command" }.count, 1)
         XCTAssertEqual(connection.operations.filter { $0 == "receipt" }.count, 1)
+    }
+    /// The reply to a command is the shell after it. A second read sent the whole shell again, megabytes on a computer
+    /// with many threads, on the one socket every other message waits behind (November 2, 2026).
+    @MainActor func testAnAnswerReadsItsReceiptWithoutTheWholeShellAgain() async throws {
+        let (model, ref) = try fixture()
+        HostConnection.mayAnswer = true
+        _ = try changeShell(requests: [["id": "request", "kind": "permission", "text": "Read files?", "options": []]])
+        model.phase(.active); await model.waitForActivation()
+        let request = try XCTUnwrap(model.thread(ref)?.requests.first)
+        let connection = try XCTUnwrap(HostConnection.instances.last)
+        HostConnection.receipt = .object(["status": .string("completed"), "answerDelivered": .bool(true)])
+        await model.answer(request, in: ref, choice: "allow")
+        XCTAssertEqual(connection.operations.filter { $0 == "command" }.count, 1)
+        XCTAssertEqual(connection.operations.filter { $0 == "receipt" }.count, 1, "Its own receipt still confirms the answer")
+        XCTAssertEqual(connection.operations.filter { $0 == "shell" }.count, 0, "The reply already was the shell")
+        XCTAssertTrue(model.pending.isEmpty)
+        XCTAssertEqual(model.feedback, "Answer sent.")
+        model.phase(.background)
     }
     @MainActor func testReconnectReceiptCheckSurvivesANewerDisappearancePush() async throws {
         let (_, ref) = try fixture()
@@ -739,6 +866,21 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(model.drafts[ref.id], "Keep this reply")
         XCTAssertTrue(model.online(ref.hostID))
     }
+    /// Add to prompt writes the words after the draft as the desktop's reply quote and asks that box for focus (ADR-0129).
+    @MainActor func testQuotingAReplyAddsToTheDraftAndFocusesItsBox() throws {
+        let (model, ref) = try fixture()
+        model.drafts[ref.id] = "Do this:"
+        XCTAssertTrue(model.quoteReply("Read the saved draft first.", into: ref.id))
+        XCTAssertEqual(model.drafts[ref.id], "Do this:\n\nFrom your earlier reply:\n> Read the saved draft first.\n\n")
+        let first = try XCTUnwrap(model.draftStore.focus)
+        XCTAssertEqual(first.key, ref.id)
+        XCTAssertTrue(model.quoteReply("Then skip the write-back.", into: ref.id))
+        XCTAssertNotEqual(model.draftStore.focus, first, "A second quote asks for focus again")
+        let watcher = model.watcherDraftKey(ref.hostID)
+        XCTAssertFalse(model.quoteReply(" \n ", into: watcher))
+        XCTAssertNil(model.drafts[watcher])
+        XCTAssertEqual(model.draftStore.focus?.key, ref.id)
+    }
     @MainActor func testMarkerStorageFailureDuringPushDoesNotDisconnectComputer() async throws {
         let (_, ref) = try fixture()
         let marker = PendingOperation(hostID: ref.hostID, clientID: "phone", threadID: ref.threadID, draftID: "draft", kind: "reply")
@@ -851,6 +993,29 @@ final class AppModelTests: XCTestCase {
         let deadline = Date().addingTimeInterval(10)
         while model.detail(for: ref)?.revision != 10 && Date() < deadline { await Task.yield() }
         XCTAssertEqual(model.detail(for: ref)?.revision, 10)
+    }
+    /// Show earlier messages on a working thread (ADR-0194). An update taken in while the wider answer is on its way leaves
+    /// that answer older than the copy held, so the thread is read again; that read comes at the revision the phone now
+    /// holds and still takes its place, or the earlier messages never show (Zach, November 12, 2026).
+    @MainActor func testShowEarlierMessagesKeepsItsAnswerWhenAnUpdateComesFirst() async throws {
+        let (model, ref) = try fixture()
+        func json(_ text: String) throws -> JSONValue { try JSONDecoder().decode(JSONValue.self, from: Data(text.utf8)) }
+        HostConnection.features = ["host-folders", StepWindow.feature]
+        HostConnection.detail = try json(#"{"threadId":"t","revision":1,"earlierAvailable":true,"earlierSteps":200,"messages":[{"id":"m","role":"assistant","text":"Ready"}]}"#)
+        model.phase(.active); await model.waitForActivation(); await model.select(ref)
+        XCTAssertEqual(model.detail(for: ref)?.messages.map(\.id), ["m"])
+        HostConnection.earlierHandler = { connection in
+            // An update the computer sent before its answer, taken in first.
+            let delta = try JSONDecoder().decode(ThreadDetailDelta.self, from: Data(#"{"threadId":"t","baseRevision":1,"revision":2,"messageDeltas":[{"id":"m","appendText":" now"}],"activityDeltas":[]}"#.utf8))
+            connection.push(.delta(threadID: "t", value: delta))
+            // The thread read again, from the window's new start.
+            HostConnection.detail = try json(#"{"threadId":"t","revision":2,"messages":[{"id":"e","role":"user","text":"Earlier"},{"id":"m","role":"assistant","text":"Ready now"}]}"#)
+            return try json(#"{"threadId":"t","revision":1,"messages":[{"id":"e","role":"user","text":"Earlier"},{"id":"m","role":"assistant","text":"Ready"}]}"#)
+        }
+        await model.earlier(ref)
+        XCTAssertEqual(model.detail(for: ref)?.messages.map(\.id), ["e", "m"], "The earlier message shows")
+        XCTAssertEqual(model.detail(for: ref)?.messages.last?.text, "Ready now", "The update is kept")
+        XCTAssertEqual(model.detail(for: ref)?.revision, 2)
     }
     @MainActor func testAShellThatChangesNothingRedrawsNothing() async throws {
         let (model, ref) = try fixture()
@@ -1119,6 +1284,80 @@ final class AppModelTests: XCTestCase {
         defer { c.cancel(); model.phase(.background) }
         for _ in 0..<50 { connection.push(.shell(repeatShell)) }
         XCTAssertEqual(published, 0)
+    }
+
+    @MainActor func testIndexedThreadAndProjectLookupsStayInSyncAcrossLiveAndSettledUpdates() async throws {
+        let (model, ref) = try fixture()
+        let host = ref.hostID
+        HostConnection.features = ["host-folders", Wire.settledThreadsFeature]
+        let threads = (0..<1_200).map { i in
+            #"{"id":"t-\#(i)","projectId":"p-\#(i % 20)","title":"Thread \#(i)","status":"idle","requests":[]}"#
+        }.joined(separator: ",")
+        let projects = (0..<20).map { i in
+            #"{"id":"p-\#(i)","title":"Project \#(i)"}"#
+        }.joined(separator: ",")
+        HostConnection.shell = try JSONDecoder().decode(JSONValue.self, from: Data(#"{"hostId":"\#(host)","settledHeldBack":1,"host":{"hostId":"\#(host)","name":"Laptop","threads":[\#(threads)],"projects":[\#(projects)],"capabilities":{"submit":true,"interrupt":true,"questions":true,"permissions":true}}}"#.utf8))
+        model.phase(.active); await model.waitForActivation()
+        defer { model.phase(.background) }
+
+        XCTAssertEqual(model.thread(ThreadRef(hostID: host, threadID: "t-0"))?.title, "Thread 0")
+        XCTAssertEqual(model.thread(ThreadRef(hostID: host, threadID: "t-599"))?.title, "Thread 599")
+        XCTAssertEqual(model.thread(ThreadRef(hostID: host, threadID: "t-1199"))?.title, "Thread 1199")
+        XCTAssertNil(model.thread(ThreadRef(hostID: host, threadID: "missing")))
+        XCTAssertEqual(model.project("p-19", on: host)?.title, "Project 19")
+        XCTAssertNil(model.project("p-missing", on: host))
+
+        // Shell update invalidates the per-host index and bumps threadListRevision.
+        let revisionBeforeShell = model.threadListRevision
+        let connection = try XCTUnwrap(HostConnection.instances.last)
+        let updatedShell = #"{"hostId":"\#(host)","settledHeldBack":1,"host":{"hostId":"\#(host)","name":"Laptop","threads":[{"id":"t-1199","projectId":"p-19","title":"Renamed 1199","status":"running","requests":[]}],"projects":[{"id":"p-19","title":"Renamed Project 19"}],"capabilities":{"submit":true,"interrupt":true,"questions":true,"permissions":true}}}"#
+        connection.push(try await Wire.readFrame(Data(#"{"v":1,"event":"shell","state":\#(updatedShell)}"#.utf8)))
+        XCTAssertGreaterThan(model.threadListRevision, revisionBeforeShell)
+        XCTAssertNil(model.thread(ThreadRef(hostID: host, threadID: "t-0")), "Removed thread drops out of the index")
+        XCTAssertEqual(model.thread(ThreadRef(hostID: host, threadID: "t-1199"))?.title, "Renamed 1199")
+        XCTAssertEqual(model.project("p-19", on: host)?.title, "Renamed Project 19")
+
+        // Older settled threads read from the shelf and search are also resolved through the O(1) index.
+        let revisionBeforeSettled = model.threadListRevision
+        HostConnection.settledPage = try JSONDecoder().decode(JSONValue.self, from: Data(#"{"threads":[{"id":"t-settled","projectId":"p-19","title":"Settled thread","status":"idle","settledAt":"2026-10-10T00:00:00.000Z","requests":[]}],"next":null}"#.utf8))
+        await model.readOlderSettled(show: .all)
+        XCTAssertGreaterThan(model.threadListRevision, revisionBeforeSettled)
+        XCTAssertEqual(model.thread(ThreadRef(hostID: host, threadID: "t-settled"))?.title, "Settled thread")
+
+        let revisionBeforeSearch = model.threadListRevision
+        HostConnection.settledPage = try JSONDecoder().decode(JSONValue.self, from: Data(#"{"threads":[{"id":"t-search","projectId":"p-19","title":"Search match","status":"idle","settledAt":"2026-10-09T00:00:00.000Z","requests":[]}],"next":null}"#.utf8))
+        await model.searchSettled("Search", show: .all)
+        XCTAssertGreaterThan(model.threadListRevision, revisionBeforeSearch)
+        XCTAssertEqual(model.thread(ThreadRef(hostID: host, threadID: "t-search"))?.title, "Search match")
+    }
+
+    @MainActor func testVanishedSelectedThreadAndDisconnectKeepDetailMetaStoreInSync() async throws {
+        let (model, ref) = try fixture()
+        HostConnection.detail = try JSONDecoder().decode(JSONValue.self, from: Data(#"{"threadId":"t","revision":1,"messages":[{"id":"m1","role":"assistant","text":"Working"}],"activities":[{"id":"a1","sequence":1,"kind":"command","status":"running","title":"Running","command":"swift test"}]}"#.utf8))
+        model.phase(.active); await model.waitForActivation()
+        defer { model.phase(.background) }
+
+        await model.select(ref)
+        XCTAssertEqual(model.detailMetaStore.shownRef, ref)
+        XCTAssertTrue(model.detailMetaStore.hasCompactionHistory)
+        XCTAssertEqual(model.detailMetaStore.runningStep?.line, "Running swift test")
+
+        // A disconnect holds the thread on screen (ADR-0033) while clearing the live running step immediately.
+        let connection = try XCTUnwrap(HostConnection.instances.last)
+        connection.onDisconnect?()
+        XCTAssertNil(model.detail(for: ref))
+        XCTAssertEqual(model.shown(for: ref)?.threadId, ref.threadID)
+        XCTAssertEqual(model.detailMetaStore.shownRef, ref)
+        XCTAssertNil(model.detailMetaStore.runningStep)
+
+        // Reconnecting with a shell where the selected thread vanished clears selected, held, and detailMetaStore together.
+        HostConnection.shell = try JSONDecoder().decode(JSONValue.self, from: Data(#"{"hostId":"\#(ref.hostID)","host":{"hostId":"\#(ref.hostID)","name":"Laptop","threads":[],"projects":[],"capabilities":{"submit":true,"interrupt":true,"questions":true,"permissions":true}}}"#.utf8))
+        await model.connect(ref.hostID)
+        XCTAssertNil(model.selected)
+        XCTAssertNil(model.detailStore.held)
+        XCTAssertNil(model.detailMetaStore.shownRef)
+        XCTAssertFalse(model.detailMetaStore.hasCompactionHistory)
+        XCTAssertNil(model.detailMetaStore.runningStep)
     }
 
 }

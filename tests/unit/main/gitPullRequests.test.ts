@@ -4,10 +4,10 @@ import { execFileSync } from 'node:child_process'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { GitHubRateLimit } from '../../../src/main/agents/github'
-import { githubRepositoryOf, GitPullRequestLimited, GitPullRequestRefusal, GitPullRequests, pullRequestReadFailureOf } from '../../../src/main/agents/gitPullRequests'
-import { GitUnavailableError, runGitStatusCommand, type RunGitCommand } from '../../../src/main/agents/gitStatus'
-import { gitPullRequestDetailSchema, parsePullRequestReference, type GitPullRequestAction } from '../../../src/shared/gitPullRequests'
+import { GitHubRateLimit } from '../../../src/main/agents/git/github'
+import { githubRepositoryOf, GitPullRequestLimited, GitPullRequestRefusal, GitPullRequests, pullRequestReadFailureOf } from '../../../src/main/agents/git/gitPullRequests'
+import { GitUnavailableError, runGitStatusCommand, type RunGitCommand } from '../../../src/main/agents/git/gitStatus'
+import { gitPullRequestDetailSchema, gitPullRequestListResultSchema, parsePullRequestReference, type GitPullRequestAction } from '../../../src/shared/gitPullRequests'
 import { initializeGitRepository, initializeBareGitRepository } from '../../fixtures/gitRepository'
 
 const URL_74 = 'https://github.com/sotto-fixture/owned/pull/74'
@@ -258,7 +258,7 @@ describe('acting on a pull request, one press at a time', () => {
         if (args[0] === 'pr') { acted = true; return '' }
         return reads(() => answerJson({ pull: acted ? after : {} }))(args) ?? new Error('unexpected')
       })
-      const view = await service.act('C:/repo', URL_74, action, method)
+      const view = await service.act('C:/repo', { url: URL_74, action, method })
       expect(calls.filter(call => call[0] !== 'api')).toEqual([expected])
       expect(view?.number).toBe(74)
     })
@@ -267,7 +267,7 @@ describe('acting on a pull request, one press at a time', () => {
         if (args[0] === 'pr') return new Error('GraphQL: Pull request is not mergeable (mergePullRequest)')
         return reads(() => answerJson({ pull: { isDraft: action === 'ready', state: action === 'reopen' ? 'CLOSED' : 'OPEN', autoMergeRequest: action === 'disable-auto-merge' ? { mergeMethod: 'SQUASH' } : null }, behindBy: 3 }))(args) ?? new Error('unexpected')
       })
-      const refusal = await service.act('C:/repo', URL_74, action, method).then(() => new Error('it acted'), (error: unknown) => error as Error)
+      const refusal = await service.act('C:/repo', { url: URL_74, action, method }).then(() => new Error('it acted'), (error: unknown) => error as Error)
       expect(refusal).toBeInstanceOf(GitPullRequestRefusal)
       expect(refusal.message).toMatch(/^Could not /u)
       expect(refusal.message).toContain('Pull request is not mergeable')
@@ -282,13 +282,13 @@ describe('acting on a pull request, one press at a time', () => {
       if (args[0] === 'pr') { merged = true; return '' }
       return reads(() => answerJson({ pull: merged ? { state: 'MERGED', mergedAt: '2026-09-23T00:00:00Z' } : {} }))(args) ?? new Error('unexpected')
     }, { now: () => now })
-    await service.act('C:/repo', URL_74, 'merge', 'squash')
+    await service.act('C:/repo', { url: URL_74, action: 'merge', method: 'squash' })
     await expect(service.view('C:/repo', URL_74)).resolves.toMatchObject({ state: 'merged' })
     expect(calls.map(call => call[0])).toEqual(['pr', 'api'])
     // A Refresh after that asks GitHub, as does a read that comes too long after the press.
     await service.view('C:/repo', URL_74)
     expect(calls.map(call => call[0])).toEqual(['pr', 'api', 'api'])
-    await service.act('C:/repo', URL_74, 'close')
+    await service.act('C:/repo', { url: URL_74, action: 'close' })
     now += 60_000
     await service.view('C:/repo', URL_74)
     expect(calls.map(call => call[0])).toEqual(['pr', 'api', 'api', 'pr', 'api', 'api'])
@@ -296,7 +296,7 @@ describe('acting on a pull request, one press at a time', () => {
   it('reads GitHub once after a press the rate limit refused to settle: the surface\'s read that follows shows that refusal', async () => {
     let now = 1_000_000
     const { service, calls } = scripted(args => args[0] === 'pr' ? '' : new Error('gh: You have exceeded a secondary rate limit. (HTTP 403)'), { now: () => now })
-    await expect(service.act('C:/repo', URL_74, 'merge', 'squash')).resolves.toBeNull()
+    await expect(service.act('C:/repo', { url: URL_74, action: 'merge', method: 'squash' })).resolves.toBeNull()
     const refusal = await service.view('C:/repo', URL_74).then(() => new Error('it read'), (error: unknown) => error as Error)
     expect(refusal).toBeInstanceOf(GitPullRequestLimited)
     expect((refusal as GitPullRequestLimited).retryAt).toBe(now + 30_000)
@@ -312,20 +312,46 @@ describe('acting on a pull request, one press at a time', () => {
       if (args[1] === 'merge') { merged = true; return new Error('gh did not finish in time.') }
       return reads(() => answerJson({ pull: merged ? { state: 'MERGED', mergedAt: '2026-09-23T00:00:00Z' } : {} }))(args) ?? new Error('unexpected')
     })
-    await expect(service.act('C:/repo', URL_74, 'merge', 'merge')).resolves.toMatchObject({ state: 'merged' })
+    await expect(service.act('C:/repo', { url: URL_74, action: 'merge', method: 'merge' })).resolves.toMatchObject({ state: 'merged' })
     expect(calls.filter(call => call[1] === 'merge')).toHaveLength(1)
   })
   it('gives T3\'s hint when GitHub gives no reason, and the rebase hint for Update with rebase', async () => {
     const { service } = scripted(args => args[1] === 'update-branch' ? new Error('') : reads(() => answerJson())(args) ?? new Error('unexpected'))
-    await expect(service.act('C:/repo', URL_74, 'update-branch', 'rebase')).rejects.toThrow('Could not update this branch. GitHub refused it. A rebase stops at the first commit that does not apply cleanly')
-    await expect(service.act('C:/repo', URL_74, 'update-branch')).rejects.toThrow('Could not update this branch. GitHub refused it. Check that you have write access to the branch')
+    await expect(service.act('C:/repo', { url: URL_74, action: 'update-branch', method: 'rebase' })).rejects.toThrow('Could not update this branch. GitHub refused it. A rebase stops at the first commit that does not apply cleanly')
+    await expect(service.act('C:/repo', { url: URL_74, action: 'update-branch' })).rejects.toThrow('Could not update this branch. GitHub refused it. Check that you have write access to the branch')
+  })
+  it('holds a paired client\'s merge and auto-merge to the head its receipt was given on, and says so when the head moved (#1691)', async () => {
+    const confirmed = 'a'.repeat(40), moved = 'b'.repeat(40)
+    let head = confirmed
+    const { service, calls } = scripted(args => {
+      if (args[0] === 'pr') return args.includes(`--match-head-commit=${head}`) || !args.some(arg => arg.startsWith('--match-head-commit')) ? ''
+        : new Error('GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)')
+      return reads(() => answerJson({ pull: { headRefOid: head } }))(args) ?? new Error('unexpected')
+    })
+    await service.act('C:/repo', { url: URL_74, action: 'merge', method: 'squash', matchHeadCommit: confirmed })
+    await service.act('C:/repo', { url: URL_74, action: 'enable-auto-merge', method: 'merge', matchHeadCommit: confirmed })
+    // Closing takes no head; the window's own presses on this computer carry none, and run as they always have.
+    await service.act('C:/repo', { url: URL_74, action: 'close', matchHeadCommit: confirmed })
+    await service.act('C:/repo', { url: URL_74, action: 'merge', method: 'squash' })
+    expect(calls.filter(call => call[0] === 'pr')).toEqual([
+      ['pr', 'merge', URL_74, '--squash', `--match-head-commit=${confirmed}`],
+      ['pr', 'merge', URL_74, '--auto', '--merge', `--match-head-commit=${confirmed}`],
+      ['pr', 'close', URL_74], ['pr', 'merge', URL_74, '--squash'],
+    ])
+    head = moved
+    await expect(service.act('C:/repo', { url: URL_74, action: 'merge', method: 'squash', matchHeadCommit: confirmed })).rejects.toThrow('Could not merge this pull request. It has new commits since you confirmed, so nothing was merged. Refresh it, look at the new commits, then press Merge again.')
+    await expect(service.act('C:/repo', { url: URL_74, action: 'enable-auto-merge', method: 'squash', matchHeadCommit: confirmed })).rejects.toThrow('auto-merge was not turned on')
+    // Anything but a commit ID is never handed to gh.
+    const before = calls.length
+    await expect(service.act('C:/repo', { url: URL_74, action: 'merge', method: 'squash', matchHeadCommit: '--admin' })).rejects.toThrow('Nothing was changed.')
+    expect(calls).toHaveLength(before)
   })
   it('refuses before asking GitHub: a merge with no method, a squash update, a pull request outside GitHub', async () => {
     const { service, calls } = scripted(() => '')
-    await expect(service.act('C:/repo', URL_74, 'merge')).rejects.toThrow('Choose a merge method first.')
-    await expect(service.act('C:/repo', URL_74, 'enable-auto-merge')).rejects.toThrow('Choose a merge method first.')
-    await expect(service.act('C:/repo', URL_74, 'update-branch', 'squash')).rejects.toThrow('Update the branch with a merge commit or a rebase.')
-    await expect(service.act('C:/repo', 'https://git.example.com/o/r/pull/1', 'close')).rejects.toThrow('Sotto acts on pull requests from GitHub only.')
+    await expect(service.act('C:/repo', { url: URL_74, action: 'merge' })).rejects.toThrow('Choose a merge method first.')
+    await expect(service.act('C:/repo', { url: URL_74, action: 'enable-auto-merge' })).rejects.toThrow('Choose a merge method first.')
+    await expect(service.act('C:/repo', { url: URL_74, action: 'update-branch', method: 'squash' })).rejects.toThrow('Update the branch with a merge commit or a rebase.')
+    await expect(service.act('C:/repo', { url: 'https://git.example.com/o/r/pull/1', action: 'close' })).rejects.toThrow('Sotto acts on pull requests from GitHub only.')
     expect(calls).toEqual([])
   })
 })
@@ -413,5 +439,41 @@ describe('Checkout pull request, Local', () => {
     const refused = scripted(() => new Error('error: Your local changes to the following files would be overwritten by checkout:\n\ta.txt'))
     await expect(refused.service.checkoutLocal('C:/repo', URL_74)).rejects.toThrow('Could not check out the pull request. error: Your local changes to the following files would be overwritten by checkout: a.txt')
     await expect(refused.service.checkoutLocal('C:/repo', 'nope')).rejects.toThrow('Sotto checks out pull requests from GitHub only.')
+  })
+})
+
+describe('the open pull requests of a repository', () => {
+  const listAnswer = (change: Record<string, unknown> = {}) => JSON.stringify({ data: { rateLimit: { limit: 5000, remaining: 4800, resetAt: '2099-01-01T00:00:00Z' }, viewer: { login: 'sotto-fixture' }, repository: { pullRequests: { totalCount: 73, nodes: [
+    { number: 74, title: 'Make the greeting friendlier', url: URL_74, isDraft: false, updatedAt: '2026-09-23T10:00:00Z', additions: 5, deletions: 1, changedFiles: 2, reviewDecision: 'APPROVED', headRefName: 'feat/greeting', author: { login: 'mira' }, commits: { nodes: [{ commit: { statusCheckRollup: { state: 'FAILURE' } } }] }, ...change },
+    { number: 75, title: 'A draft', url: 'https://github.com/sotto-fixture/owned/pull/75', isDraft: true, updatedAt: null, additions: null, deletions: null, changedFiles: null, reviewDecision: '', headRefName: null, author: null, commits: { nodes: [{ commit: { statusCheckRollup: null } }] } },
+    null,
+    { number: 76, title: 'Elsewhere', url: 'https://example.com/pull/76', headRefName: 'x' },
+  ] } } } })
+  it('reads them in one GraphQL query, the most recently updated first, in the list\'s own words', async () => {
+    const { calls, service } = scripted(() => listAnswer())
+    await expect(service.list('C:/app')).resolves.toEqual({ repository: 'sotto-fixture/owned', total: 73, pullRequests: [
+      { number: 74, title: 'Make the greeting friendlier', url: URL_74, draft: false, author: 'mira', headBranch: 'feat/greeting', updatedAt: '2026-09-23T10:00:00Z', additions: 5, deletions: 1, changedFiles: 2, checks: 'failing', reviewDecision: 'approved' },
+      { number: 75, title: 'A draft', url: 'https://github.com/sotto-fixture/owned/pull/75', draft: true, author: null, headBranch: '', updatedAt: null, additions: 0, deletions: 0, changedFiles: 0, checks: 'none', reviewDecision: null },
+    ] })
+    const asked = calls.filter(call => call[0] === 'api')
+    expect(asked).toHaveLength(1)
+    expect(asked[0]!.join(' ')).toMatch(/query PullRequestList[\s\S]*states: OPEN, first: 50, orderBy: \{ field: UPDATED_AT, direction: DESC \}/u)
+    expect(gitPullRequestListResultSchema.safeParse(await service.list('C:/app')).success).toBe(true)
+  })
+  it('answers null for a folder with no GitHub remote, without asking GitHub', async () => {
+    const calls: string[][] = []
+    const service = new GitPullRequests({ run: async (_cwd, command, args) => { calls.push([command, ...args]); if (command === 'git') return ''; throw new Error('gh was asked') } })
+    await expect(service.list('C:/app')).resolves.toBeNull()
+    expect(calls.filter(call => call[0] === 'gh' && call[1] === 'api' && call.join(' ').includes('PullRequestList'))).toEqual([])
+  })
+  it('refuses in plain words, saying why, when gh cannot read them', async () => {
+    const { service } = scripted(() => new Error('gh auth login'))
+    const refusal = await service.list('C:/app').catch((error: unknown) => error)
+    expect(refusal).toBeInstanceOf(GitPullRequestRefusal)
+    expect((refusal as Error).message).toMatch(/^Could not read the open pull requests\./u)
+  })
+  it('reads the pull request\'s whole line counts and its author with its detail', async () => {
+    const { service } = scripted(() => answerJson({ pull: { additions: 2114, deletions: 2097, author: { login: 'zach' } } }))
+    await expect(service.view('C:/app', URL_74)).resolves.toMatchObject({ additions: 2114, deletions: 2097, author: 'zach' })
   })
 })

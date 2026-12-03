@@ -106,15 +106,49 @@ describe('Devin dispatch and decision boundaries', () => {
     expect((await f.driver.requests()).filter(record => record.method === 'session/prompt')).toHaveLength(1)
   })
 
-  it('refuses a changed native model on resume without substituting it or sending', async () => {
+  it('keeps a long turn of large finished edits running past the bound on tool details', async () => {
     await send()
+    // Twelve finished edits of a 384 KiB file send about 9 MiB of tool details, past the 8 MiB the adapter holds.
+    await f.action(threadId, { type: 'edits', count: 12, bytes: 384 * 1024 })
+    await expect.poll(async () => (await thread()).activities?.filter(activity => activity.kind === 'file-change' && activity.status === 'completed').length).toBe(12)
+    await f.driver.completeTurn(threadId, 'Edits done')
+    await expect.poll(async () => (await thread()).status).toBe('idle')
+    expect((await thread()).lastTurn?.status).toBe('completed')
+    expect((await thread()).messages.find(message => message.role === 'assistant')?.text).toBe('Edits done')
+  })
+
+  it('puts a resumed session back on the thread’s own model when Devin reports another', async () => {
+    await send()
+    await f.driver.completeTurn(threadId, 'Finished')
+    await expect.poll(async () => (await thread()).status).toBe('idle')
     const native = await f.realId(threadId)
+    // A Devin process stopped mid-turn never saves its session's model, so a later load reports Devin's default.
     f = await f.driver.restart(); await f.host.connect()
     await f.script({ replayModel: 'different-model', loadModel: 'different-model' })
-    await expect(f.host.refreshThread(threadId)).rejects.toThrow('Restore the original model in Devin')
+    await f.host.refreshThread(threadId)
+    expect((await thread()).status).toBe('idle')
+    expect((await thread()).modelId).toBe(f.modelId)
+    expect(await f.realId(threadId)).toBe(native)
+    const records = await f.driver.requests()
+    const load = records.findLastIndex(record => record.method === 'session/load')
+    expect(records.slice(load).some(record => record.method === 'session/set_config_option' && record.params?.configId === 'model' && record.params?.value === f.modelId)).toBe(true)
+    expect(records.filter(record => record.method === 'session/prompt')).toHaveLength(1)
+    expect(await send()).toEqual({ accepted: true })
+  })
+
+  it('refuses a resumed session whose own model Devin no longer offers, without substituting another or sending', async () => {
+    await f.cleanup()
+    f = await devinFixture(); await f.script({ plainModel: true }); await f.host.connect()
+    await f.host.execute({ type: 'create-project', commandId: randomUUID(), projectId: f.projectId, title: 'Project', path: f.root })
+    threadId = randomUUID()
+    expect(await f.host.execute({ type: 'create-thread', commandId: randomUUID(), threadId, projectId: f.projectId, modelId: 'fixture-plain', title: 'Synthetic thread' })).toEqual({ accepted: true })
+    await send()
+    const native = await f.realId(threadId)
+    f = await f.driver.restart(); await f.script({ loadModel: 'fixture-model' }); await f.host.connect()
+    await expect(f.host.refreshThread(threadId)).rejects.toThrow('no longer offers this thread’s model')
     f.host.observeThreads([threadId])
     await expect.poll(async () => (await thread()).status).toBe('error')
-    expect((await thread()).modelId).toBe(f.modelId)
+    expect((await thread()).modelId).toBe('fixture-plain')
     expect(await f.realId(threadId)).toBe(native)
     expect((await f.driver.requests()).filter(record => record.method === 'session/prompt')).toHaveLength(1)
   })
@@ -144,7 +178,7 @@ describe('Devin dispatch and decision boundaries', () => {
 
   it('keeps Sotto history in memory when local history is off', async () => {
     const directory = join(f.root, 'sotto-workspace')
-    const workspace = new WorkspaceHost(f.host, directory, () => false)
+    const workspace = new WorkspaceHost(f.host, directory, { historyEnabled: () => false })
     try {
       await workspace.initialize(); workspace.observeThreads([threadId])
       await send(threadId, 'PRIVATE_DEVIN_SYNTHETIC_PROMPT')
@@ -315,8 +349,8 @@ describe('Devin dispatch and decision boundaries', () => {
   })
 
   it('rejects model changes and unsupported prompt controls before native dispatch', async () => {
-    await expect(f.host.execute({ type: 'configure-thread', commandId: randomUUID(), threadId, modelId: f.modelId })).rejects.toThrow('only change this thread')
-    await expect(send(threadId, '/compact')).rejects.toThrow('not supported')
+    await expect(f.host.execute({ type: 'configure-thread', commandId: randomUUID(), threadId, modelId: 'another-model' })).rejects.toThrow('only change this thread')
+    await expect(send(threadId, '/compact')).rejects.toThrow('only when it names one of Devin’s skills')
     expect((await f.driver.requests()).filter(record => record.method === 'session/prompt')).toHaveLength(0)
   })
 
@@ -391,13 +425,15 @@ describe('Devin dispatch and decision boundaries', () => {
   })
 
   it('waits for its own history read to let go of a session before reopening it (#464)', async () => {
-    // Watched, so Sotto keeps reading the thread's history while its session changes hands.
+    // A thread its own process holds is read only for a dispatch no replay has confirmed yet (#992); the read is started
+    // here as that wait would start it, and it is still in flight when the session changes hands.
     await send(); await f.driver.completeTurn(threadId, 'Reply')
     await expect.poll(async () => (await thread()).status).toBe('idle')
-    // The next read waits before it takes the session, so it is still in flight when the session stops.
+    // The read waits before it takes the session, so it is still in flight when the session stops.
     const loads = async (): Promise<number> => (await f.driver.requests()).filter(record => record.method === 'session/load').length
     const before = await loads()
     await f.script({ holdLoad: true })
+    const reading = (f.adapter as unknown as { readHistory(id: string): Promise<void> }).readHistory(threadId).catch(() => undefined)
     await expect.poll(loads).toBeGreaterThan(before)
     await f.host.execute({ type: 'configure-thread', commandId: randomUUID(), threadId, providerMode: 'bypass' })
     // Released, the read takes the session its thread just let go of, and holds it until released again.
@@ -410,6 +446,27 @@ describe('Devin dispatch and decision boundaries', () => {
     await writeFile(join(f.root, 'release-reply'), '')
     expect(await reopening).toBe('reopened')
     expect(await thread()).toMatchObject({ status: 'idle', providerMode: 'bypass' })
+    await reading
+  })
+
+  it('reads no history of an idle thread its own process holds, and reads a message typed in Devin when it next opens the thread (#992)', async () => {
+    await send(); await f.driver.completeTurn(threadId, 'Reply')
+    await expect.poll(async () => (await thread()).status).toBe('idle')
+    // Once a replay has confirmed the dispatch, an idle watched thread is not read again. Each read started five processes:
+    // `plugins list` and `mcp list`, a `devin acp` that replayed the whole session, and both lists again to revalidate.
+    await expect.poll(async () => (await f.adapter.snapshot()).threads.find(item => item.id === threadId)?.messages.some(m => m.role === 'user')).toBe(true)
+    const spawns = async (): Promise<number> => (await f.driver.requests()).filter(record => record.method === 'fixture/spawn').length
+    // Five polls, each due (the fixture reads every 20 ms) and awaited: a snapshot runs the poll and waits for its reads.
+    const settled = await spawns()
+    for (let poll = 0; poll < 5; poll++) { await new Promise(resolve => setTimeout(resolve, 30)); await f.adapter.snapshot() }
+    const started = await spawns() - settled
+    console.info(`idle held Devin thread: ${JSON.stringify({ polls: 5, processesStarted: started })}`)
+    expect(started).toBe(0)
+    // Released by Sotto, the session is Devin's again; a message typed there shows when Sotto opens the thread next.
+    f = await f.driver.restart()
+    await f.driver.typeInProvider(threadId, 'Typed in Devin')
+    f.host.observeThreads([threadId]); await f.host.connect()
+    await expect.poll(async () => (await thread()).messages.some(m => m.role === 'user' && m.text === 'Typed in Devin' && m.commandId === undefined)).toBe(true)
   })
 
   it('refuses a permission change while a turn is running, and leaves the recorded mode alone', async () => {
@@ -419,5 +476,95 @@ describe('Devin dispatch and decision boundaries', () => {
     expect(await thread()).toMatchObject({ providerMode: 'ask-first' })
     await f.driver.completeTurn(threadId, 'Done')
     await expect.poll(async () => (await thread()).status).toBe('idle')
+  })
+
+  it('answers Devin 3000.14 ask_user elicitations and leaves the session alive when an unreadable elicitation returns -32602', async () => {
+    await send()
+    await f.action(threadId, {
+      type: 'elicitation',
+      method: 'session/elicitation',
+      params: {
+        requestId: 'ask-1',
+        mode: 'form',
+        message: 'Confirm release step',
+        _meta: { 'cognition.ai/toolCallId': 'tool-ask-1' },
+        requestedSchema: {
+          $schema: 'https://json-schema.org/draft/2020-12/schema',
+          type: 'object',
+          properties: {
+            choice: {
+              type: 'string',
+              title: 'Target',
+              oneOf: [{ const: 'staging', title: 'Staging', description: 'Deploy to staging' }],
+              _meta: { 'cognition.ai/allowOther': true, 'cognition.ai/otherOptionValue': '__other__' },
+            },
+            tags: {
+              type: 'array',
+              items: { anyOf: [{ const: 'smoke', title: 'Smoke tests' }] },
+              minItems: 1,
+              uniqueItems: true,
+            },
+          },
+          required: ['choice', 'tags'],
+        },
+      },
+    })
+    await expect.poll(async () => (await thread()).requests.length).toBe(1)
+    const request = (await thread()).requests[0]!
+    expect(request.kind).toBe('question')
+    expect(request.questions?.[0]).toMatchObject({ allowFreeText: true, options: [{ id: 'staging', label: 'Staging', description: 'Deploy to staging' }] })
+    expect(request.questions?.[1]).toMatchObject({ multiSelect: true, options: [{ id: 'smoke', label: 'Smoke tests' }] })
+    await f.host.execute({
+      type: 'answer',
+      commandId: randomUUID(),
+      threadId,
+      requestId: request.id,
+      answer: '',
+      questionAnswers: { choice: { optionIds: [], text: 'canary' }, tags: { optionIds: ['smoke'] } },
+    })
+    await expect.poll(async () => (await f.driver.requests()).some(record => record.result?.action === 'accept')).toBe(true)
+    const accepted = (await f.driver.requests()).find(record => record.result?.action === 'accept')!
+    expect(accepted.result).toEqual({ action: 'accept', content: { choice: 'canary', tags: ['smoke'] } })
+
+    // Unsupported elicitation (e.g. mode: 'url') replies -32602 and surfaces unreadableRequest('Devin') without closing the Devin RPC connection or failing the host.
+    await f.action(threadId, {
+      type: 'elicitation',
+      method: 'elicitation/create',
+      params: { mode: 'url', message: 'Open URL' },
+    })
+    await expect.poll(async () => (await f.driver.requests()).some(record => record.error?.code === -32602)).toBe(true)
+    expect((await thread()).requestNotice).toMatch(/in a form Sotto could not read, so it was declined without reaching you/iu)
+    expect((await f.host.snapshot()).connected).toBe(true)
+    await f.driver.completeTurn(threadId, 'Continued cleanly after -32602')
+    await expect.poll(async () => (await thread()).status).toBe('idle')
+    expect((await thread()).messages.at(-1)?.text).toBe('Continued cleanly after -32602')
+  })
+
+  it('closes the RPC and clears pending cards if an elicitation reuses a frame id with different params', async () => {
+    await send()
+    await f.action(threadId, {
+      type: 'elicitation',
+      frameId: 'dup-frame-1',
+      method: 'session/elicitation',
+      params: {
+        mode: 'form',
+        message: 'Original question',
+        requestedSchema: { type: 'object', properties: { answer: { type: 'string' } } },
+      },
+    })
+    await expect.poll(async () => (await thread()).requests.length).toBe(1)
+
+    await f.action(threadId, {
+      type: 'elicitation',
+      frameId: 'dup-frame-1',
+      method: 'session/elicitation',
+      params: {
+        mode: 'form',
+        message: 'Mutated question',
+        requestedSchema: { type: 'object', properties: { answer: { type: 'string' } } },
+      },
+    })
+    await expect.poll(async () => (await thread()).requests.length).toBe(0)
+    await expect.poll(async () => (await f.driver.requests()).some(record => record.error?.message === 'Unsupported request')).toBe(true)
   })
 })

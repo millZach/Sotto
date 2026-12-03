@@ -2,6 +2,10 @@
 
 October 8, 2026 amendment: [ADR-0068](0068-remove-voice-control-and-thread-management.md) ends supervision's automatic acceptance of URL elicitations and app-tool confirmations. Native decoding and the user's Continue/Decline answers remain; historical supervision attribution remains readable.
 
+November 4, 2026 amendment (issue #2149): an MCP elicitation in a form mode whose requested schema has no fields, or one of OpenAI's two form spellings that sends no schema, is a **confirmation**. Codex sends its own MCP tool approvals and Computer Use's app access this way (Codex 0.166.0 `build_mcp_tool_approval_elicitation_request`), and its own client answers them with Allow or Deny. Sotto makes it a permission with **Allow once**, which sends `{ action: 'accept', content: {} }`, and **Deny**, which sends `{ action: 'decline', content: null }`, answered only by the user's explicit choice: words and `{}` are refused with "Choose Allow once or Deny." Its first line says what Codex is about to use where the server name says it (`node_repl` is Computer Use, `codex_apps` an app, any other server by its name), and Codex's own question follows. It pops up from the top of the composer the way a question does, and keeps Allow once and Deny: Zach's pick, November 4, 2026. A sign-in Codex takes through its own browser broker (`_meta.codex_approval_kind: 'browser_auth'`) is not a confirmation, since Allow from Sotto would send it no credentials: it stays a question answered in Codex, or skipped to decline. Codex sends no `request` body with an elicitation; the tool an approval is about is read from `_meta.tool_name` and `_meta.tool_params` when the asker names it, which Codex's own tool-call approvals do not, so a confirmation about Sotto's browser names the browser alone then.
+
+Second November 4, 2026 amendment (issue #2154): a Codex form's fields are no longer limited to text. Sotto reads each field against the primitives Codex 0.166.0 forwards in a `form` (`McpElicitationPrimitiveSchema`, each closed to other keys, so a form with any other field is cancelled by Codex before it reaches Sotto): text, with its `minLength`, `maxLength` and `format`; a choice from `enum`, `enum` with `enumNames`, or titled `oneOf`; a `number` or `integer` with its `minimum` and `maximum`; a `boolean`; and an `array` of several choices from `items.enum` or titled `items.anyOf` (or `oneOf`) with its `minItems` and `maxItems`. OpenAI's two spellings go through the same reading. A boolean is asked as **Yes** and **No** and answered `true` or `false`; a number is typed in the ordinary text box, its range said under the question, and answered as a JSON number, refused in words such as "Answer with a whole number from 1 to 5."; several choices are answered as a JSON array. A default is said under the question ("Default: Yes.") and never chosen for the user, so an unanswered optional field is left out and the server applies its own. These are Zach's picks, November 4, 2026. A field outside these, such as an image picker, a `pattern` or an object, says "Sotto can't show this kind of field. Decline it, or answer it in Codex if your Codex app can.": Codex's own terminal client cannot answer numbers or several choices either. Codex does not check `content` against the schema, so Sotto's checks are the only ones before the server.
+
 Amended October 6, 2026: standalone Chats was retired under ADR-0010. References below to personal chats, their provider connections and their voice or memory paths describe historical behavior; those paths are removed. Thread behavior and the remaining beta gates continue as described.
 
 ## Status
@@ -28,7 +32,7 @@ This adds an indirection to [ADR-0002](0002-sotto-owned-thread-identity.md): the
 
 **Route requests into the attention queue and require explicit decisions.** Command and file approvals expose Allow/Deny and respond with `decision: 'accept'` only from an answer command with `approved: true`. Decline, skip, interruption and disconnect never approve; interruption and disconnect send decline/empty-answer responses to pending requests. Additional permission profiles are visible but can only be declined in this version; approving them produces guidance to answer in Codex. For `item/permissions/requestApproval`, the schema has no explicit decline form: an empty grant is the only refusal. The adapter sends `{ permissions: {}, scope: 'turn' }`. We never synthesize a broad permission grant or a persistent provider session grant.
 
-User-input questions retain the JSON-RPC ID while pending. Before writing an answer, the adapter removes it from pending state and remembers the in-flight ID. Repeated answers are rejected, and interruption/disconnect cannot decline an answer already in flight, even after its write deadline. Reset clears in-flight IDs. Single answers become `{ answers: { questionId: { answers: [text] } } }`. Multiple questions display numbered text and options, and accept numbered answer lines or a JSON object keyed by question ID. MCP form elicitations support validated string fields and their offered options; explicit form answers use `action: 'accept'` and structured `content`. This is delivery of the user's answer, not a permission grant. URL elicitations expose Continue and Decline in Sotto. They remain questions, including app-tool confirmations: supervision on a managed thread may answer and accept them. This is the intended behaviour as of September 30, 2026, and is a specific exception to ADR-0004’s rule that supervision follow-ups approve nothing. The owner accepted that these confirmations may be accepted without the user seeing them first. Device-verification, unsupported structured fields and extension forms require an answer in Codex; disconnect sends `action: 'decline'`. `serverRequest/resolved` removes requests answered directly in the provider.
+User-input questions retain the JSON-RPC ID while pending. Before writing an answer, the adapter removes it from pending state and remembers the in-flight ID. Repeated answers are rejected, and interruption/disconnect cannot decline an answer already in flight, even after its write deadline. Reset clears in-flight IDs. Single answers become `{ answers: { questionId: { answers: [text] } } }`. An answer given on Sotto's question card sends each chosen option's label, then any typed words as `user_note: <text>`, the marker Codex's own clients use, so typed words never read as the option they spell; a question without choices takes typed words whatever its `isOther` says (November 4, 2026, #2155 and #2157). Multiple questions display numbered text and options, and accept numbered answer lines or a JSON object keyed by question ID. MCP form elicitations support every field Codex forwards, each answered in its own JSON type, and a form with no fields is a confirmation (November 4, 2026 amendments); explicit form answers use `action: 'accept'` and structured `content`. This is delivery of the user's answer, not a permission grant. URL elicitations expose Continue and Decline in Sotto. They remain questions, including app-tool confirmations: supervision on a managed thread may answer and accept them. This is the intended behaviour as of September 30, 2026, and is a specific exception to ADR-0004’s rule that supervision follow-ups approve nothing. The owner accepted that these confirmations may be accepted without the user seeing them first. Device-verification, unsupported structured fields and extension forms require an answer in Codex; disconnect sends `action: 'decline'`. `serverRequest/resolved` removes requests answered directly in the provider.
 
 **Timeouts preserve uncertainty.** Every client request has a deadline (15 seconds by default); mutation timeouts return `{ accepted: false, uncertain: true }`. The response callback remains registered until its response or child exit so late creation aliases and message confirmations are still applied. The adapter does not retry mutations. A snapshot after uncertain prompt delivery reads the existing provider session with `thread/read`; a confirmed message carries the outbox message ID. A repeated pending creation or message dispatch is not sent again. Late `turn/start` responses cannot change a completed turn back to running. Response validation or pipe failure also retains uncertainty instead of asserting that the provider rejected a mutation.
 
@@ -90,7 +94,7 @@ The check passes only when the newest turn is the one Sotto already holds, has e
 
 Anything else reads the whole transcript, as it always did. This is the full list, and the condition in `confirmNewestTurn` is the same list in code:
 
-- a thread not yet read on this connection, or a paginated one;
+- a thread not yet read on this connection;
 - work or a request in flight, or delivery that is uncertain;
 - a settings change, rewind or compaction not yet confirmed;
 - session-log input not yet shown;
@@ -98,6 +102,8 @@ Anything else reads the whole transcript, as it always did. This is the full lis
 - a reply that does not say it carries the full items, or a message Sotto cannot match;
 - a reply that arrived after the thread moved on;
 - any refusal, or no reply in time. A reply that comes later is dropped, as a late whole read is.
+
+A paginated thread was on this list too until November 18, 2026 (the amendment of that date below).
 
 A refusal that says Codex does not have the request, or does not know a value the request sends, stops Sotto asking on that connection: JSON-RPC's "method not found", or the invalid request naming an unknown variant that 0.157.1 sends for either. The check sends the same values every time, so such a Codex would refuse every send's check and each would cost a whole read on top. Any other refusal is asked again on the next send.
 
@@ -168,3 +174,233 @@ Issue #767. A send rewrote whole stores in series before the provider heard it, 
 - **Codex shows a frame's effect before it saves it.** A frame's message, turn or identity reaches the thread first; the save of `codex-threads.json` behind it is not waited for, and saves made while one is running share the next write. The responses to `turn/start` and `turn/steer` start their save in the frame queue too, and the send waits for it outside the queue, so the reply's frames behind the acknowledgement are not held; a failed save leaves that send uncertain, as a response that could not be applied does. What a crash between them can lose is identities the next read derives again: a reply's from its native item ID, a prompt's from its origin, which was saved before `turn/start`. A save that fails no longer stops the app-server; the next one carries the same state, and the next send's origin write, which a send does wait for, fails the send if the disk is still refusing.
 - **The stores rewritten whole around a send and while a reply streams are written without indentation.** `claude-threads.json`, `codex-threads.json` (1.3 MB indented on the development machine, about 0.86 MB compact) and each provider's usage ledger are compact JSON, as `agents.json` is (ADR-0058). Every reader parses either form, so a file an older version wrote reads as before. A person reading one needs a JSON formatter.
 - **The usage ledger is written at most once a second while a reply streams**, and at once when a turn ends or a compaction is recorded. It is serialized as the write starts rather than copied whole first.
+
+## Amendment: a rollout is read each second only while its thread is in use, from where it was left (October 30, 2026, #992)
+
+The takeover watcher above tailed every saved thread's rollout from its first byte at every connect. It read a megabyte of
+each a tick until it reached the end, and then opened every rollout every second. On the owner's machine that was 394 MB
+over 46 threads: 23.1 s of wall time and 36.6 s of main's CPU after each start, with the connect itself waiting 2.5 to
+3.9 s on its share (#992). Zach decided on October 29, 2026 to check every second only threads open in a pane, working, or
+watched by Watcher. Every other thread catches up when it is opened or sent to, and a thread he comes back to must not
+open slower.
+
+**Each tick reads only the rollouts in use.** Those are the rollouts of the threads the coordinator observes, of the
+threads that are working by the reaper's rule, and of the threads whose app-server did anything since the last tick. A
+rollout that leaves those is read once more on the next tick, so the last lines of its turn land, and a read that failed
+is tried again on the next tick. The adapter's own reads, at connect and for its snapshot, read the rollouts in use and
+any whose read failed, and wait on no other: another thread's rollout could only fill the messages that wait for it to
+be opened, and opening reads it. A thread coming into view reads its rollout to the end at once, even while its session
+still runs from an earlier look and opening it reads nothing more.
+
+**A thread's rollout is read on from where it was left.** Each tail saves a rollout position: the start of the first line
+it has not read whole, the file's identity, and what reading up to there gave. That is the user messages it already
+reported and each turn's identity rows, the turn under way included. A tail restored from it holds exactly what one that
+read the rollout from its first byte to there holds, so identity corroboration and takeover are unchanged. What a tail
+holds stands for one file at no shorter a length: another file found in its place, while Sotto runs or at a later start,
+or one that shrank, is read from its first byte again. A file is known by its whole 64-bit file ID, or by its creation
+time where it has none; a position saved before IDs were read whole (#2145) may hold its ID rounded, and stands for the
+file only when that rounded ID and its creation time both match. A rollout
+gone from where it was is looked for again, and keeps its position where it is the same file. Opening or sending to a
+thread reads on from its position, as its whole read before resuming always did, so it reads only what was written
+since. Taking up a position costs a fraction of the read it replaces: 5 ms for a 20 MB rollout's position of 1 MB,
+against 67 to 69 ms to read the rollout, and opening a thread reads its turns from Codex besides.
+
+Positions are kept in `codex-rollouts/` in the app's data folder, one compact file for each thread, named by its Codex
+thread ID. They are saved at most twice a minute while a rollout grows, and when the adapter stops, and deleted with the
+thread. A position saved late costs only a re-read of what came after it at the next start, and a line read after the
+adapter stopped is left out of it, so input it never reported is read again. They hold digests and native
+IDs, as `codex-threads.json` does, never message text. They take about 5% of the rollouts they stand for: 4.8 MB for
+92 MB in the benchmark. A thread with no position yet, as every thread has on the first run with this change, is caught
+up once by the timer when the user has not settled it, a megabyte a tick as every connect did before, and its position is
+saved then; a settled thread is read when it is opened. Zach picked that on October 30, 2026, over catching up every
+thread or none. The workspace names the settled threads to the providers before they connect (`useSettledThreads`), and
+the connect waits on none of the catch-up.
+
+Measured on forge with 46 and 92 saved threads of 2 MB rollouts, a restart connected in 35 to 39 ms against 454 to
+1,221 ms, read no rollout bytes against 92 to 184 MB, and spent 9 to 11 ms of main's CPU against 0.65 to 1.5 s.
+Opening a thread was unchanged at about 50 ms, and one with work done outside Sotto read only that
+(`docs/perf/2026-10-30-codex-rollout-positions.md`).
+
+## Amendment: what each permission mode says (November 4, 2026, #2161)
+
+A Codex thread's permission menu named its four modes and said nothing about them, while Cursor's (ADR-0128) and
+DeepSeek Harness's (ADR-0138) say what each lets the provider do. Codex's modes differ in more than their names suggest,
+and Auto hands the user's permission requests to a model, so the menu now says it. The adapter maps them in `runtimePolicy`, sent
+on `thread/start` and `thread/settings/update` and, for approval and reviewer, on every `turn/start`:
+
+| Mode | `approvalPolicy` | `approvalsReviewer` | `sandbox` |
+|---|---|---|---|
+| Ask for approval | `untrusted` | `user` | `read-only` |
+| Allow edits (the default when none is chosen) | `on-request` | `user` | `workspace-write` |
+| Auto | `on-request` | `auto_review` | `workspace-write` |
+| Full access | `never` | `user` | `danger-full-access` |
+
+Read in Codex 0.166.0's source: under `untrusted` every shell command asks, even one that only reads, and so does every
+patch. Under `on-request` with `workspace-write`, a command or patch inside the project runs without asking, and the
+network, other folders and the project's `.git` need an escalation, which asks; so a commit asks. `auto_review` sends
+those escalations to Codex's own reviewer, a model on the thread's provider (OpenAI, which Sotto sets), which can allow
+as well as deny and falls back to asking the user when a review fails. `never` with no sandbox asks nothing.
+
+Zach's pick, November 4, 2026: one line per mode, OpenAI named as Auto's reviewer, and Allow edits saying it asks
+before a commit:
+
+- **Ask for approval**: "Codex asks before every command, even one that only reads, and before every edit."
+- **Allow edits**: "Codex edits files and runs commands in the project without asking. It asks before going online,
+  outside the project or committing."
+- **Auto**: "As Allow edits, but Codex’s own reviewer, a model run by OpenAI, answers what would come to you."
+- **Full access**: "Codex runs any command and edits any file without asking, anywhere on this computer and online."
+
+The lines are `codexModeLine` in `ThreadOptions.tsx`, in the interface language, with a comment pinning them to Codex
+0.166.0 and the mapping above; read them again when either changes. While Auto is still in force after a press, the
+caption beside the chips says "Codex’s reviewer still answers what would come to you until it confirms." rather than
+that Codex decides what to ask. A Watcher on Codex gives the same four lines in place of Watcher's general ones, which
+said Allow edits asks before commands and Auto lets Codex decide. The iPhone gives them too, for a Codex thread and a
+Codex Watcher, with one change: its Full access line names the computer the thread runs on, since "this computer" on a
+phone would be wrong. On the desktop, a thread on a paired host names that host the same way. No line says when a change applies; the chip already cannot change while a turn runs.
+
+No Windows line. With Codex's Windows sandbox off, `workspace-write` could fall back to read-only, so a check ran the
+same day on Zach's Windows 11 PC with Codex 0.166.0: under `workspace-write` Codex wrote in the project without asking
+and printed no sandbox warning, and under `read-only` the write was denied. That PC sets `[windows] sandbox =
+"elevated"` in Codex's own config; a PC without it was not checked, and the menu claims nothing about one.
+
+## Amendment: `untrusted` only on requests (November 5, 2026, #2185)
+
+Codex 0.165 and newer refuse `approval_policy = "untrusted"` in a config layer: `config.toml`, a profile or a `-c`
+override stops Codex with "approval_policy = \"untrusted\" is no longer supported; remove this setting". A Windows check
+for #2161 hit it through `codex exec -c`. The same value is still taken as a request override: read in Codex 0.167.0's
+source (`core/src/config/mod.rs`), the refusal checks only the configured value, and `thread/start`,
+`thread/settings/update` and `turn/start` carry an override, which Codex still enforces as before (every command it has
+no rule for asks, and so does every patch). Ask for approval keeps the mapping above. Its line did not stay true as
+written: Sotto runs Codex on the user's own Codex home, so a command the user's Codex rules allow runs without asking.
+Zach's pick on November 6, 2026 rewords it (below).
+
+Sotto sends `untrusted` nowhere else. The app-server's `-c` arguments, side calls and the Council judge use
+`on-request` or `never`. The role files written for an Ask for approval thread's workers still carry
+`approval_policy = "untrusted"`, but Codex 0.165 to 0.167 read only a role's model, effort, speed, instructions and
+narrowing feature switches from that file, and a worker keeps its parent thread's policy; the line is harmless and
+unread.
+
+`tests/integration/codexApprovalPolicyLive.test.ts` (`SOTTO_CODEX_POLICY_LIVE=1`, no model turn, a throwaway
+`CODEX_HOME`) checks that a Codex still takes each mode on `thread/start` and `thread/settings/update`. It passed on
+0.167.0. If a later Codex refuses `untrusted` on requests too, there is no value that keeps this mode's meaning:
+`on-request` with a read-only sandbox asks before every edit and escalation but runs a command that only reads without
+asking, and the granular policy only switches kinds of asking off.
+
+Zach's picks, November 6, 2026:
+
+- **A Codex that refuses Ask for approval turns it off.** If a Codex refuses `untrusted` on a request
+  (`thread/start`, `thread/resume`, `thread/settings/update` or `turn/start`), Ask for approval is turned off for that
+  Codex with a plain line saying so, and Sotto never sends a weaker policy in its place. A saved choice of it is
+  refused, never fitted to a weaker mode, and another version of Codex that takes it offers it again. This is the
+  decided behaviour to build when a Codex actually refuses it; Codex 0.167.0 takes it on every request, so nothing is
+  built yet. #2302 holds the build and the permission mistakes a first attempt in #2281 made, and the live check above
+  is its trigger.
+- **The line under Ask for approval says what Codex does.** "Codex asks before every edit, and before every command
+  your Codex rules don’t already allow, even one that only reads." The same words go on the iPhone and in
+  `docs/guide.md`.
+
+## Amendment: a secret answer is masked and never saved (November 4, 2026, #2153)
+
+Codex marks a `request_user_input` question `isSecret` when it wants the answer masked: its own client shows `*` while
+it is typed and dots in its history. Sotto dropped the mark, so the answer was typed in a plain box, saved with every
+keystroke to `request-drafts.json` like any answer draft, and shown and copied by the Saved answer card. Zach's pick,
+November 4, 2026, variant A: mask it, never save it, the phone can answer too.
+
+**The mark travels as `secret: true`.** The adapter reads `isSecret` and marks the normalized question; the shared
+question schema keeps the mark, so it reaches the window, Needs you, Watcher's room, the popup, a paired desktop and the
+iPhone. Host protocol v1 carries it as an optional field (`docs/host-protocol.md`). A desktop or phone from before it
+drops the field and shows a plain box. The host does not hold the question back from them: telling them apart needs a
+new feature in hello's `accepts` and the question changed for each such client in every shell, detail and delta, which
+is a change of its own.
+
+**The card masks it.** A secret question's own-answer box, alone or as **Write my own answer**, is one password field
+with autocomplete and spelling off and no button to show it. Its accessible name is the question's. A line under it says
+that the provider will see the words and keep them in its own session file, and that Sotto does not save them. On the
+iPhone it is a `SecureField` with the same line.
+
+**Its words are never saved.** The window sends the form's draft without a secret answer's words, and main blanks them
+again before it writes, by its own request's marks as well as the draft's, so `request-drafts.json` holds only its
+choices. The words live in the window only while the user may still send them: they are forgotten once the answer is
+sent or held unconfirmed, and when the last card for the request closes, so leaving the thread, a restart or a reload
+starts the box empty. A question about a prototype with a secret answer is never sent back for its page
+([ADR-0108](0108-a-prototype-waiting-for-review-needs-you.md)), since an answer to Sotto's copy becomes the user's message. Binding a held answer to its delivery compares the answer the user sent with the saved form without the
+secret words, rather than not binding secret answers at all, so a delivered answer is still retired by exact proof and an
+unconfirmed one still waits for Check. A delayed older answer with different secret words and the same choices could bind
+the newer held form; the held form never carries the words, so nothing is resent either way. Turning off **Keep local
+history** is unrelated: it never touched unsent thread answers, and there is now nothing secret in them to remove.
+
+**A saved form says Hidden answer.** The Saved answer and Unconfirmed answer cards show **Hidden answer** for a secret
+question, after any choice made on it, and **Copy answer** leaves the question out. A form whose only content was a
+secret answer is not offered back at all. A secret question never carries an answer's images
+([ADR-0176](0176-images-dropped-on-a-question-card-go-with-the-answer.md)).
+
+Codex itself still sees the words and records them in its rollout as the tool output the model reads, and the model can
+repeat them in a reply, which Sotto then shows. Sotto's own logs never held answer text, and a test now says so for the
+thread's messages, its files and its log lines. Dictation into the field is not turned off: dictation is a system-wide
+paste, and with **Keep local history** on the Journal keeps the transcript of what was dictated.
+
+## Amendment: a history line longer than the frame cap (November 5, 2026, #2268)
+
+The 128 MiB frame cap ended the app-server, and that was more than a limit on one read. Codex 0.166.0 keeps each generated picture's base64 bytes in its `imageGeneration` item. A whole `thread/read` of a thread that had made 106 paintings was one 341 MB line, 340.5 MB of it pictures. Sotto killed the thread's app-server for it in the middle of its turn, and dropped the question that turn had open. Every later send, stop and Watcher read asked for the same read, so each started another app-server and killed it too. Codex 0.166.0 cannot page that history: `thread/items/list` is not supported yet, and the history is one turn.
+
+A line past the cap is now read on by `OversizedLine`. Each string in it longer than 16 KiB that is only base64, or a base64 `data:` URL, is kept as an empty string, and everything else as it came. That thread's line keeps 353 KB. A generated picture is then read from its `savedPath`, and a record that holds a picture already keeps it (ADR-0170), so the read loses nothing Sotto shows. A line still past the cap without its pictures is skipped. The request it answered fails as unconfirmed, and the app-server goes on, since the lines around it are whole. Lines under the cap are read exactly as before. The cap still bounds what one read holds; it no longer ends a thread's session. Watcher's read of a thread whose provider cannot read it back, or has said it could not, now gives the stored history, marked unavailable, as a provider that is not connected already did. A Stop that the thread's app-server takes but does not answer within the request deadline now ends that app-server and marks the turn interrupted. Before, the hung process stayed the thread's runtime and every later action waited on it. The thread's next action starts it again, as after any lost app-server. A resume Codex does not answer in time lets its app-server go, as a refused one already did, so the next action starts a new one rather than waiting on the hung one again. One picture string longer than the whole cap still has its line skipped, since holding it to the end would pass the cap. See [verification](../verification/codex-oversized-history-line.md).
+
+November 18, 2026: pictures nested in a tool result's text are left out too. Computer Use's `node_repl` tool returns each screenshot as JSON inside its text result, `{"content":[{"type":"image","data":"..."}]}`, so its base64 is part of a longer string. Codex also cuts a long result in its middle (`…169519 chars truncated…`), which splits those bytes in two. A Slaker thread that took 4,294 screenshots had a `thread/turns/list` answer of one 260 MiB line, and `OversizedLine` kept all of it. Every send's read before sending failed as too long, and so did the read after compacting, since a paged read still returns every turn. A run of more than 16 KiB of base64 letters inside a string is now left out when it opens or closes a nested string on an escaped quote, a `data:` URL's start allowed after the opening. That line keeps 29 MiB and reads in under 3 seconds. Sotto shows no picture from a text result, so no picture it shows is lost; a base64 literal that long quoted in a message or a command's output is left out with the pictures, and only from a line already past the cap. A run never starts on an escape's letter, so the line stays valid JSON. A long run of base64 letters that neither opens nor closes a nested string is still kept whole.
+
+## Amendment: the newest-turn check on a paginated thread (November 18, 2026)
+
+A paginated thread used to skip the newest-turn check, so every send paged its whole history first, at full detail and 100 turns a page. The exclusion came in with #324, before Sotto could page a history at all, and stayed when `readPaged` was added; it was a gap in that ticket's evidence, not a known hazard. Codex hands some threads back paginated even though Sotto starts them legacy: 39 of the owner's 402 Codex threads are. One is the Slaker thread, whose 4,294 Computer Use screenshots made its history 260 MiB (#2680).
+
+The check now covers paginated threads too. It asks the same endpoint the paged read does, at the same detail, newest first and one turn. Against the installed Codex 0.170.0, read-only on the Slaker thread, `limit: 3`, `sortDirection: 'desc'`, `itemsView: 'full'` gave the three newest turns, each marked `itemsView: 'full'`, with the same IDs, statuses and count of each kind of item as the last three of the paged read. Every other condition on the list above still holds, so a paginated thread's first send on a connection still pages its whole history.
+
+The check stays on `full` items. Codex's `summary` view holds only a turn's first prompt and final answer. On that thread, a second prompt typed into a running turn (`item-76`) appeared only in `full`, and catching such input is what the check is for.
+
+## Amendment: Computer Use runs without the Codex app (November 19, 2026)
+
+Codex's Computer Use in a Sotto thread needed the Codex desktop app open. The app writes `SKY_CUA_NATIVE_PIPE = "1"` and a pipe address into the env of the Computer Use servers each time it starts: `node_repl` in the user's `config.toml`, and `cua_repl` in the installed copy of its bundled `unified-computer-use` plugin (`plugins/cache/openai-bundled/unified-computer-use/<version>/.mcp.json`). That sends Computer Use through a named pipe only the running app serves, and with the app closed every call failed with "Computer Use native pipe is unavailable". In September Zach chose to keep that requirement. On November 19 he asked for Computer Use to work with the app closed, and chose to turn the switch off for every Codex thread, whether the app is open or not. Watcher's threads and Climb judges keep Codex's own definitions.
+
+Before a thread starts or resumes, Sotto reads Codex's effective config (`config/read` without a folder). Everything goes into the thread's one `mcp_servers` table, since Codex applies a thread's config keys in no fixed order and a whole table set after a dotted `mcp_servers.…` key wipes the key out. A `config.toml` server whose env sets the switch to `"1"` gets only `env.SKY_CUA_NATIVE_PIPE = "0"`, which Codex merges into the user's definition. A plugin's server cannot take a partial definition, which Codex refuses ("invalid transport"). So for each enabled plugin, Sotto reads the version Codex loads (`local` if there is one, else the name Codex orders above every other, as releases or else by their bytes, as `active_plugin_version` chooses in Codex 0.170.0; a pre-release Sotto does not order leaves the plugin alone), and only when its `plugin.json` names `./.mcp.json` as its servers. Each server there that sets the switch, whose command is an absolute path that exists, and for which the user's config holds no policy of its own (`plugins."<id>".mcp_servers.<name>`), goes into the table whole, with the switch at `"0"`. Codex uses that definition in place of the plugin's own. With the switch off, Codex's Computer Use library starts its own helper (`codex-computer-use.exe`) as a child of the server. The helper exits with the server, which ends with the thread's app-server. Its question before each app ("Allow Codex to use <app>?") goes through Codex as the app's helper's does, as a confirmation with nothing to fill in. In Full access, the only mode Computer Use runs in, Codex 0.170.0 accepts such a confirmation itself (`can_auto_accept_elicitation`), with the app open or closed, so this change neither adds nor removes a question the user sees. Only on Windows: the switch is read by the library's Windows transport, and a Mac was never tried. Watcher's threads and Climb judges are left alone. A config Sotto cannot read, a version folder Codex would not order the same way, a plugin file it cannot parse, or a server that is not as described leaves Codex's own definition, and the pipe, in place, so nothing is worse than before.
+
+`SKY_CUA_NATIVE_PIPE` is OpenAI's internal switch, not a documented setting, and it has already moved once: in September only `node_repl` used it, and now the model calls `cua_repl`. A Codex update may move it again. If Codex updates while a thread's app-server is running, the copied plugin definition can name the old install until that app-server restarts. Evidence: `docs/verification/2026-11-19-codex-computer-use-without-the-app.md`.
+
+## Amendment: a Rust host loads the session again to change its mode (December 2, 2026, #2973)
+
+Node changes a loaded thread's settings with `thread/settings/update`, saves them as `pendingSettings` before it asks, and
+waits for the `thread/settings/updated` that confirms them. The Rust host (ADR-0214) did none of it, so it refused every
+change of mode on a started Codex thread. It also sent the prompt after a start that came back wider, and after a resume that
+came back wider or failed.
+
+A Rust host does not port the update. When the settings a thread should run in are not the ones its session was loaded in,
+the host lets the idle thread's app-server go, resumes the session on a new one with the whole policy, and reads Codex's
+reply. The reply must name the approval policy, reviewer and sandbox asked for. An app-server whose reply does not, or whose
+resume fails, is let go, and nothing is sent. So this host leaves no change unconfirmed, has no `pendingSettings` to save and
+no notification to wait for, and the next send loads the session in the mode the thread still shows. Node does the same
+restart where a narrower mode has to reach its role files (`releaseNarrowedRoles`).
+
+- **What it costs.** A change takes as long as Codex takes to start, and a command the thread left running in the background
+  may stop with its app-server. Claude Code's adapter on this host restarts for a change too.
+- **When it is asked.** A change of mode is confirmed before Sotto says it is saved. A change of only a model or an effort is
+  loaded by the next send, whose session then differs. A running turn takes no message in another mode.
+- **A loaded session is not resumed again**, as Node's `live` has it. Codex takes no settings from that resume, and it fails
+  for a session with no saved rollout.
+- **Starts and forks** are checked as Node checks them: the mode, the model and any chosen effort. Node does not check the
+  policy a plain resume answers with; this host does. A fork that comes back in other settings, or is not answered, is told as
+  a copy Codex may have kept; only one Codex refused is told as nothing made.
+- **A change Node left unconfirmed** holds the thread as Node's `settingsHold` does, until a permission mode is chosen and Codex
+  confirms it. A change that names no mode is refused meanwhile, since a paired client that may not approve can send one and it
+  would undo a narrowing. From Ask for approval it drops a widening, and choosing the mode shown sends nothing, so there it
+  ends the hold too, once Codex confirms Ask, loading the session in Ask: a send loaded nothing meanwhile, since a held
+  thread sends nothing. As on Node, a chosen mode replaces all of `pendingSettings`, and only once Codex's reply names that
+  mode, its model and the effort chosen or the new model's default, as Node's settings check has it. A session a send loaded,
+  whose reply confirms only the mode, is loaded again first. Unlike on Node, a model or an effort alone on a thread that is not
+  held goes with the next send, as it does with nothing pending, and leaves `pendingSettings` as it is: loading it at once
+  could race a send that took the old model. Nothing else touches `pendingSettings`: Node compares it with what Codex reports after a
+  rollback. A send may run narrower than its record, so the record's mode stays too while a change is pending, or Node would
+  see a hold nobody made. A mode Codex confirmed is saved on the record even where the session already ran in it.
+- **A session whose first message Codex refused** has no rollout to load again, so its record goes and the next send starts
+  another.
+- **Letting an app-server go closes its input too**, as Node's `end` does, since a kill ends only a launcher, as npm's `codex`
+  is, and so does one that would not start. Its end is handled once, before a caller it owed an answer wakes or another
+  app-server can take its place, and nothing it says after that is taken.
+
+None of this was run against a real Codex: the shapes are Node's schemas, and the fake app-server's.

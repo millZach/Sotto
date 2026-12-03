@@ -39,12 +39,17 @@ function hostState(): AgentState {
 
 describe('a client that does not know OpenCode', () => {
   it('is a client whose hello does not accept provider-opencode', () => {
-    expect(PROVIDER_HOST_FEATURES).toEqual({ opencode: 'provider-opencode', cursor: 'provider-cursor' })
-    expect([...providersUnknownTo(undefined)]).toEqual(['opencode', 'cursor'])
-    expect([...providersUnknownTo(['detail-delta', 'model-catalog-revision'])]).toEqual(['opencode', 'cursor'])
+    expect(PROVIDER_HOST_FEATURES).toEqual({ opencode: 'provider-opencode', cursor: 'provider-cursor', deepseek: 'provider-deepseek', hermes: 'provider-hermes', antigravity: 'provider-antigravity' })
+    expect([...providersUnknownTo(undefined)]).toEqual(['opencode', 'cursor', 'deepseek', 'hermes', 'antigravity'])
+    expect([...providersUnknownTo(['detail-delta', 'model-catalog-revision'])]).toEqual(['opencode', 'cursor', 'deepseek', 'hermes', 'antigravity'])
     // A phone that knows OpenCode but not Cursor (ADR-0128) is sent OpenCode and nothing of Cursor's.
-    expect([...providersUnknownTo(['detail-delta', 'provider-opencode'])]).toEqual(['cursor'])
-    expect([...providersUnknownTo(['detail-delta', 'provider-opencode', 'provider-cursor'])]).toEqual([])
+    expect([...providersUnknownTo(['detail-delta', 'provider-opencode'])]).toEqual(['cursor', 'deepseek', 'hermes', 'antigravity'])
+    // A phone from before DeepSeek Harness reached phones (ADR-0138, November 8 amendment) is sent nothing of it.
+    expect([...providersUnknownTo(['detail-delta', 'provider-opencode', 'provider-cursor'])]).toEqual(['deepseek', 'hermes', 'antigravity'])
+    expect([...providersUnknownTo(['provider-opencode', 'provider-cursor', 'provider-deepseek'])]).toEqual(['hermes', 'antigravity'])
+    // A client from before Antigravity (ADR-0212) is sent nothing of it; one that accepts it, everything.
+    expect([...providersUnknownTo(['detail-delta', 'provider-opencode', 'provider-cursor', 'provider-deepseek', 'provider-hermes'])]).toEqual(['antigravity'])
+    expect([...providersUnknownTo(['detail-delta', 'provider-opencode', 'provider-cursor', 'provider-deepseek', 'provider-hermes', 'provider-antigravity'])]).toEqual([])
   })
 
   it('is sent a shell that names OpenCode nowhere: no row, model, project, thread, draft, client update or setting', () => {
@@ -124,7 +129,7 @@ describe('a whole shell with OpenCode in every field', () => {
     expect([codex.continuedFrom, codex.delegatedBy, codex.startedFrom, codex.messages[0]!.handover]).toEqual([undefined, undefined, undefined, undefined])
     expect(codex.messages[0]!.text).toBe('Carry on')
     for (const list of [view.skillCatalogs, view.threadDrafts, view.threadDraftPersistence, view.deliveries, view.followups, view.followupReceipts,
-      view.deliveredDrafts, view.obsoleteDrafts, view.unconfirmedSettings]) expect(list!.map(item => item.threadId)).toEqual([codexThread])
+      view.deliveredDrafts, view.obsoleteDrafts, view.unconfirmedSettings, view.nextTurnSettings]) expect(list!.map(item => item.threadId)).toEqual([codexThread])
     expect(view.busyThreadIds).toEqual([codexThread])
     expect([view.activeThreadId, view.activeProjectId, view.draftThreadId]).toEqual([null, null, null])
     expect(view.host.clientHosts?.[0]?.agentModelId).toBeUndefined()

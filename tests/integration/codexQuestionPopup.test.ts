@@ -30,7 +30,8 @@ async function requestResult(fixture: Awaited<ReturnType<typeof codexFixture>>, 
 it('surfaces an actionable Codex question while its turn continues', async () => {
   const { fixture, threadId } = await projectFixture()
   const start = (await fixture.driver.requests()).find(record => record.method === 'thread/start')!
-  expect(start.params?.config).toMatchObject({ 'features.default_mode_request_user_input': true })
+  // The plan checklist's update_plan is on for a project thread (Codex 0.170.0 keeps it behind this).
+  expect(start.params?.config).toMatchObject({ 'features.default_mode_request_user_input': true, 'tools.update_plan.enabled': true })
   expect(start.params?.developerInstructions).toContain('request_user_input')
   const question = 'Which control should I put first in the toolbar?'
   await fixture.script({ questionWhenAvailable: question })
@@ -48,9 +49,10 @@ it('surfaces an actionable Codex question while its turn continues', async () =>
 it('preserves effective native project instructions before Sotto question guidance', async () => {
   const native = 'Keep the synthetic project naming rule.'
   const { fixture } = await projectFixture({ developerInstructions: native })
-  const reads = (await fixture.driver.requests()).filter(record => record.method === 'config/read')
-  expect(reads).toHaveLength(1)
-  expect(reads[0]!.params).toEqual({ cwd: fixture.root, includeLayers: false })
+  // The read without a folder is for Computer Use's servers (codexComputerUseHelper.ts); the instructions are the project's.
+  const reads = (await fixture.driver.requests()).filter(record => record.method === 'config/read').map(record => record.params)
+  expect(reads).toEqual(expect.arrayContaining([{ cwd: fixture.root, includeLayers: false }, { includeLayers: false }]))
+  expect(reads).toHaveLength(2)
   const start = (await fixture.driver.requests()).find(record => record.method === 'thread/start')!
   expect(start.params?.developerInstructions).toEqual(expect.stringMatching(/^Keep the synthetic project naming rule\.[\s\S]*request_user_input/))
 })
@@ -82,7 +84,7 @@ it('preserves choices and free text in a non-blocking multi-question answer', as
   await fixture.host.execute({ type: 'answer', commandId: randomUUID(), threadId, requestId: request.id, answer: '',
     questionAnswers: { layout: { optionIds: ['Sidebar'] }, reason: { optionIds: [], text: 'Keep the room clear.' } } })
   await expect.poll(() => requestResult(fixture, request.id)).toEqual({ answers: {
-    layout: { answers: ['Sidebar'] }, reason: { answers: ['Keep the room clear.'] },
+    layout: { answers: ['Sidebar'] }, reason: { answers: ['user_note: Keep the room clear.'] },
   } })
 })
 
@@ -105,7 +107,7 @@ it('re-enables the native Default-mode question tool when resuming an older thre
   resumed.host.observeThreads?.([threadId])
   await expect.poll(() => resumed.adapter.resumedThreads().includes(threadId)).toBe(true)
   const resume = (await resumed.driver.requests()).findLast(record => record.method === 'thread/resume')!
-  expect(resume.params?.config).toMatchObject({ 'features.default_mode_request_user_input': true })
+  expect(resume.params?.config).toMatchObject({ 'features.default_mode_request_user_input': true, 'tools.update_plan.enabled': true })
   expect((await resumed.driver.requests()).findLast(record => record.method === 'config/read')?.params).toEqual({ cwd: fixture.root, includeLayers: false })
   expect(resume.params?.developerInstructions).toEqual(expect.stringMatching(/^Keep the synthetic project naming rule\.[\s\S]*request_user_input/))
   await resumed.script({ questionWhenAvailable: 'Choose a new layout?' })

@@ -3,12 +3,23 @@ import { z } from 'zod'
 import type { SottoPlatform } from './platform'
 
 /**
- * The keyboard shortcuts for working in threads (Settings › Keyboard, ADR-0133), in T3's chord spelling
+ * The keyboard shortcuts for working in threads and switching pages (Settings › Keyboard, ADR-0133, ADR-0158), in T3's chord spelling
  * (`mod+shift+n`: mod is Command on macOS and Control elsewhere). They are read from keydown events while
  * Sotto's window holds the keys — never registered with the system, unlike dictation's (`dictationShortcuts.ts`).
  * This module owns the ids, their defaults and the shape a saved chord must have; the renderer owns the words.
  */
+
+/** The page shortcuts (ADR-0158): one for each page the room switch and page links reach, in their order. */
+export const PAGE_SHORTCUT_IDS = ['page-dictate', 'page-watcher', 'page-threads', 'page-usage', 'page-settings'] as const
+export type PageShortcutId = (typeof PAGE_SHORTCUT_IDS)[number]
+
+/** Whether a shortcut opens a page rather than acting in threads. */
+export function isPageShortcut(id: string): id is PageShortcutId {
+  return (PAGE_SHORTCUT_IDS as readonly string[]).includes(id)
+}
+
 export const THREAD_SHORTCUT_IDS = [
+  ...PAGE_SHORTCUT_IDS,
   'new-thread',
   'settle',
   'restore',
@@ -34,8 +45,14 @@ export type ThreadShortcutId = (typeof THREAD_SHORTCUT_IDS)[number]
  * The chord each shortcut answers to until the user picks another. Every chord Sotto already shipped is
  * its own default, so an upgraded install keeps its keys — Zoom pane alone moves, from `ctrl+shift+m` on
  * every platform to the mod pattern the rest follow (on Windows and Linux mod is Ctrl, so nothing moves there).
+ * The page shortcuts are new, and number the pages 1 to 5 in the order the switch and links draw them.
  */
 export const DEFAULT_THREAD_SHORTCUTS: Readonly<Record<ThreadShortcutId, string>> = Object.freeze({
+  'page-dictate': 'mod+1',
+  'page-watcher': 'mod+2',
+  'page-threads': 'mod+3',
+  'page-usage': 'mod+4',
+  'page-settings': 'mod+5',
   'new-thread': 'mod+shift+n',
   'settle': 'mod+shift+e',
   'restore': 'mod+alt+r',
@@ -57,15 +74,37 @@ export const DEFAULT_THREAD_SHORTCUTS: Readonly<Record<ThreadShortcutId, string>
 
 /**
  * The chords the application menu answers before the renderer sees the keys, so no thread shortcut may
- * claim them however they are spelled. Windows and Linux keep Electron's default menu, whose Reload,
- * Force Reload, Toggle Developer Tools, Close and Actual Size these are; a Mac gets Sotto's own menu
- * (`applicationMenu.ts`), whose Close and Actual Size are the recordable ones it owns. The menus' other
- * zoom keys (Ctrl+=/-) and F11 cannot end a thread chord, so they need no entry.
+ * claim them however they are spelled. Every platform has Sotto's own menu (`applicationMenu.ts`, #1825),
+ * whose Close and Actual Size are recordable keys. Off a Mac, an unpackaged run's menu also answers Reload
+ * and Toggle Developer Tools, and the window cannot tell that run from a shipped one, so their keys stay
+ * refused there as they were under Electron's default menu; its Force Reload is gone. The menus' other
+ * zoom keys (Ctrl+=/-), Settings (Ctrl+, or Cmd+,) and a Mac's full screen cannot end a thread chord, so
+ * they need no entry.
  */
-export function menuOwnedChords(platform: SottoPlatform): readonly string[] {
-  return platform === 'darwin'
-    ? ['mod+w', 'mod+0']
-    : ['ctrl+r', 'ctrl+shift+r', 'ctrl+shift+i', 'ctrl+w', 'ctrl+0']
+export function menuOwnedChords(platform: SottoPlatform, modsOn = false): readonly string[] {
+  const own = platform === 'darwin' ? ['mod+w', 'mod+0'] : ['ctrl+r', 'ctrl+shift+i', 'ctrl+w', 'ctrl+0']
+  // Turn off every mod (ADR-0217), only while the `mods` Owl feature puts it in the View menu.
+  return modsOn ? [...own, platform === 'darwin' ? MODS_OFF_CHORD : 'ctrl+alt+shift+m'] : own
+}
+
+/** The View menu's Turn off every mod (ADR-0217): Ctrl+Alt+Shift+M, or Cmd+Option+Shift+M on a Mac. */
+export const MODS_OFF_CHORD = 'mod+alt+shift+m'
+/** The same keys as the menu's accelerator. */
+export const MODS_OFF_ACCELERATOR = 'CommandOrControl+Alt+Shift+M'
+
+/**
+ * Whether a dictation accelerator is the same keys as Turn off every mod's, so the menu leaves the keys to dictation,
+ * whose global shortcut would take them first anyway. Spellings differ (Ctrl, Control, CommandOrControl), so the
+ * modifiers are compared as the platform reads them.
+ */
+export function modsOffKeysTaken(accelerators: readonly (string | undefined)[], platform: SottoPlatform): boolean {
+  const keys = (accelerator: string): string => accelerator.toLowerCase().split('+').map(part => part.trim()).map(part =>
+    ['commandorcontrol', 'cmdorctrl'].includes(part) ? (platform === 'darwin' ? 'meta' : 'ctrl')
+      : ['control', 'ctrl'].includes(part) ? 'ctrl'
+        : ['command', 'cmd', 'super', 'meta'].includes(part) ? 'meta'
+          : part === 'option' ? 'alt' : part).sort().join('+')
+  const own = keys(MODS_OFF_ACCELERATOR)
+  return accelerators.some(accelerator => accelerator !== undefined && keys(accelerator) === own)
 }
 
 /** The modifier spellings `parseChord` (renderer) understands, so a hand-written chord classifies the same way here. */
@@ -91,6 +130,8 @@ export function isThreadChord(chord: string): boolean {
 }
 
 const threadChordSchema = z.string().min(1).max(64).refine(isThreadChord)
+const threadShortcutIdSchema = z.enum(THREAD_SHORTCUT_IDS)
+const threadChordChoiceSchema = threadChordSchema.nullable()
 export const threadShortcutChoicesSchema = z.partialRecord(z.enum(THREAD_SHORTCUT_IDS), threadChordSchema.nullable())
 /**
  * The rows the user chose under Settings › Keyboard, by shortcut. A row left out follows its default in
@@ -104,8 +145,8 @@ export function parseThreadShortcutChoices(input: unknown): ThreadShortcutChoice
   if (typeof input !== 'object' || input === null || Array.isArray(input)) return {}
   const choices: ThreadShortcutChoices = {}
   for (const [key, value] of Object.entries(input)) {
-    const id = z.enum(THREAD_SHORTCUT_IDS).safeParse(key)
-    const chord = threadChordSchema.nullable().safeParse(value)
+    const id = threadShortcutIdSchema.safeParse(key)
+    const chord = threadChordChoiceSchema.safeParse(value)
     if (id.success && chord.success) choices[id.data] = chord.data
   }
   return choices

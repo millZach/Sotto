@@ -4,7 +4,8 @@ import { isBuiltin } from 'node:module'
 import { lingui } from '@lingui/vite-plugin'
 import { defineConfig, externalizeDepsPlugin } from 'electron-vite'
 import { build as buildVite, type Plugin } from 'vite'
-import { storeWorkerBuild } from './scripts/store-worker-build.mjs'
+import { STORE_WORKERS, storeWorkerBuild } from './scripts/store-worker-build.mjs'
+import { HOST_BUNDLED_PACKAGES } from './scripts/release-external-dependencies.mjs'
 
 // Preview code is inert unless the renderer was built with this exact test-only gate.
 const visualPreviewEnvironment = process.env.SOTTO_VISUAL_PREVIEW === '1' ? '1' : '0'
@@ -79,23 +80,38 @@ function headlessHostBuild(): Plugin {
           ssr: true, target: 'node24',
           outDir: resolve(__dirname, 'out/host'), emptyOutDir: true, minify: false,
           rollupOptions: {
-            input: { index: resolve(__dirname, 'src/host/index.ts'), gitLauncherWorker: resolve(__dirname, 'src/main/agents/gitLauncherWorker.ts') },
+            input: { index: resolve(__dirname, 'src/host/index.ts'), gitLauncherWorker: resolve(__dirname, 'src/main/agents/git/gitLauncherWorker.ts') },
             external: id => isBuiltin(id) || id === 'zod' || id === 'node-pty',
             output: { format: 'cjs', entryFileNames: '[name].js' },
           },
         },
       })
-      await buildVite(storeWorkerBuild({ root: __dirname, outDir: resolve(__dirname, 'out/host') }))
+      for (const worker of STORE_WORKERS) await buildVite(storeWorkerBuild({ root: __dirname, outDir: resolve(__dirname, 'out/host'), worker }))
     },
   }
 }
 
 /**
- * Builds the store worker (`threadStoreWorker.ts`), which writes the thread store off main (#1457), beside main's bundle
- * once main is built, as one file on its own (`scripts/store-worker-build.mjs`).
+ * Builds the store workers beside main's bundle once main is built, each as one file on its own
+ * (`scripts/store-worker-build.mjs`): `threadStoreWorker.ts`, which writes the thread store off main (#1457), and
+ * `usageStoreWorker.ts`, which reads and writes Usage's store off main (ADR-0083, October 27 amendment).
  */
 function storeWorkerBesideMain(): Plugin {
-  return { name: 'sotto-store-worker', async closeBundle() { await buildVite(storeWorkerBuild({ root: __dirname, outDir: resolve(__dirname, 'out/main') })) } }
+  return { name: 'sotto-store-worker', async closeBundle() {
+    for (const worker of STORE_WORKERS) await buildVite(storeWorkerBuild({ root: __dirname, outDir: resolve(__dirname, 'out/main'), worker }))
+    await buildVite({
+      root: __dirname, configFile: false, logLevel: 'warn',
+      ssr: { noExternal: [...HOST_BUNDLED_PACKAGES] },
+      build: {
+        ssr: true, target: 'node24', outDir: resolve(__dirname, 'out/main'), emptyOutDir: false, minify: false, copyPublicDir: false,
+        rollupOptions: {
+          input: { pictureWorker: resolve(__dirname, 'src/host/pictureWorker.ts') },
+          external: id => isBuiltin(id),
+          output: { format: 'cjs', entryFileNames: '[name].js' },
+        },
+      },
+    })
+  } }
 }
 
 export default defineConfig({
@@ -109,9 +125,13 @@ export default defineConfig({
       index: resolve(__dirname, 'src/main/index.ts'),
       dictationClient: resolve(__dirname, 'src/main/hotkeys/dictationClient.ts'),
       // Git and gh launch on this worker thread, not on main's, which in Electron is the window's (`gitLauncher.ts`).
-      gitLauncherWorker: resolve(__dirname, 'src/main/agents/gitLauncherWorker.ts'),
+      gitLauncherWorker: resolve(__dirname, 'src/main/agents/git/gitLauncherWorker.ts'),
       // Main's hang watch runs on this worker thread, which can see main stop when main cannot (`hangWatchdog.ts`).
       hangWatchdogWorker: resolve(__dirname, 'src/main/performance/hangWatchdogWorker.ts'),
+      // Parakeet runs in this utility process, so letting go of the model gives its memory back (`parakeetHelper.ts`).
+      parakeetHelper: resolve(__dirname, 'src/main/asr/parakeetHelper.ts'),
+      // The Electron-free desktop engine runs in its own child process behind `out-of-process-engine` (ADR-0210).
+      engineProcess: resolve(__dirname, 'src/main/engine/engineProcess.ts'),
     } } },
     // electron-updater is a devDependency that is compiled into the main chunk,
     // exactly like zod is compiled into the sandboxed preload: production
@@ -123,7 +143,7 @@ export default defineConfig({
       lingui({ macroTransform: true, failOnCompileError: true }),
       externalizeDepsPlugin({ exclude: ['electron-updater'] }),
       headlessHostBuild(),
-      // The thread store's writes and its log's checkpoints run on this worker thread, so no save holds main (`storeWorker.ts`).
+      // The thread store's writes and its log's checkpoints, and every Usage store read and write, run on worker threads (`storeWorker.ts`, `usageStoreClient.ts`).
       storeWorkerBesideMain(),
       externalDependencyInventory('main'),
       bundledDependencyInventory(),
@@ -147,10 +167,16 @@ export default defineConfig({
       'import.meta.env.SOTTO_VISUAL_PREVIEW': JSON.stringify(visualPreviewEnvironment),
     },
     build: {
+      // electron-vite leaves the window's code unminified, and the window parses all of what it loads at start before
+      // React runs (#995, #2396). esbuild minifies its scripts and stylesheets; nothing in the renderer reads a name the
+      // build gives a function or class (`docs/perf/2026-11-10-minified-window.md`). No source maps: `out/**/*` ships.
+      minify: 'esbuild',
       rollupOptions: {
         input: {
           main: resolve(__dirname, 'src/renderer/index.html'),
           widget: resolve(__dirname, 'src/renderer/widget.html'),
+          // The popup (ADR-0181): its own window and page, made only while the Owl feature is on.
+          popup: resolve(__dirname, 'src/renderer/popup.html'),
         },
       },
     },

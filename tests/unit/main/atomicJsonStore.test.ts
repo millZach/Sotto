@@ -16,7 +16,7 @@ import { join } from 'node:path'
 import { z } from 'zod'
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { AtomicJsonStore } from '../../../src/main/storage/atomicJsonStore'
+import { AtomicJsonStore, parseEntries } from '../../../src/main/storage/atomicJsonStore'
 
 const roots: string[] = []
 
@@ -503,6 +503,23 @@ describe('AtomicJsonStore', () => {
     await expect(store.read()).resolves.toEqual({ value: 'three' })
   })
 
+  it('uses the newest supplier when distinct callbacks share a queued latest write', async () => {
+    const filePath = join(await createRoot(), 'store.json')
+    const store = createStore(filePath)
+    const reads: string[] = []
+    const running = store.write({ value: 'running' })
+    const first = store.writeLatest(() => { reads.push('first'); return { value: 'first' } })
+    const second = store.writeLatest(() => { reads.push('second'); return { value: 'second' } })
+    const newest = store.writeLatest(() => { reads.push('newest'); return { value: 'newest' } })
+
+    expect(second).toBe(first)
+    expect(newest).toBe(first)
+    await Promise.all([running, first])
+
+    expect(reads).toEqual(['newest'])
+    await expect(store.read()).resolves.toEqual({ value: 'newest' })
+  })
+
   it('queues one more latest write for a call made while one is running, so no call is left unsaved', async () => {
     const filePath = join(await createRoot(), 'store.json')
     const store = createStore(filePath)
@@ -521,18 +538,72 @@ describe('AtomicJsonStore', () => {
     await expect(store.read()).resolves.toEqual({ value: 'two' })
   })
 
-  it('ends at a later latest call, not at a plain write made between two of them', async () => {
+  it.each(['write', 'writeSerialized'] as const)('keeps latest suppliers ordered around an explicit %s', async method => {
     const filePath = join(await createRoot(), 'store.json')
     const store = createStore(filePath)
-    let current = 'one'
-    const latest = (): Example => ({ value: current })
-    const first = store.writeLatest(latest)
-    const plain = store.write({ value: 'plain' })
-    current = 'newest'
-    const last = store.writeLatest(latest)
+    const first = store.writeLatest(() => ({ value: 'first' }))
+    const before = store.read()
+    const plain = method === 'write' ? store.write({ value: 'plain' }) : store.writeSerialized('{"value":"plain"}')
+    const after = store.read()
+    const last = store.writeLatest(() => ({ value: 'last' }))
 
     expect(last).not.toBe(first)
+    await expect(before).resolves.toEqual({ value: 'first' })
+    // Starting the first batch must not clear the batch queued after the explicit write.
+    const newest = store.writeLatest(() => ({ value: 'newest' }))
+    expect(newest).toBe(last)
     await Promise.all([first, plain, last])
+    await expect(after).resolves.toEqual({ value: 'plain' })
     await expect(store.read()).resolves.toEqual({ value: 'newest' })
+  })
+})
+
+describe('parseEntries', () => {
+  // On a remote host the Rust host program writes the same provider stores (ADR-0214); one record Node refused used to
+  // set every other thread in the file aside.
+  const entries = parseEntries(exampleSchema)
+
+  it('reads each entry on its own, so one it cannot read costs only itself', async () => {
+    const root = await createRoot()
+    const filePath = join(root, 'threads.json')
+    await writeFile(filePath, JSON.stringify({ a: { value: 'kept' }, b: { value: 7 }, c: { value: 'also kept' } }))
+    const store = new AtomicJsonStore(filePath, entries, () => ({}), () => 1000, () => 'aside')
+
+    await expect(store.read()).resolves.toEqual({ a: { value: 'kept' }, c: { value: 'also kept' } })
+    expect((await readdir(root)).sort()).toEqual(['threads.json', 'threads.json.unreadable-1000-aside'])
+    expect(JSON.parse(await readFile(join(root, 'threads.json.unreadable-1000-aside'), 'utf8'))).toEqual({ b: { value: 7 } })
+  })
+
+  it('sets an unreadable entry aside once, however often the store is read before it is saved', async () => {
+    const root = await createRoot()
+    const filePath = join(root, 'threads.json')
+    await writeFile(filePath, JSON.stringify({ a: { value: 'kept' }, b: { value: 7 } }))
+    let id = 0
+    const store = new AtomicJsonStore(filePath, entries, () => ({}), () => 1000, () => `aside-${++id}`)
+
+    await store.read()
+    await store.read()
+    await store.peek()
+    expect((await readdir(root)).sort()).toEqual(['threads.json', 'threads.json.unreadable-1000-aside-1'])
+  })
+
+  it('leaves the file as it was when it only peeks', async () => {
+    const root = await createRoot()
+    const filePath = join(root, 'threads.json')
+    await writeFile(filePath, JSON.stringify({ b: { value: 7 } }))
+    const store = new AtomicJsonStore(filePath, entries, () => ({}))
+
+    await expect(store.peek()).resolves.toEqual({})
+    expect(await readdir(root)).toEqual(['threads.json'])
+  })
+
+  it('still finds a store that is not an object unreadable as a whole', async () => {
+    const root = await createRoot()
+    const filePath = join(root, 'threads.json')
+    await writeFile(filePath, '[]')
+    const store = new AtomicJsonStore(filePath, entries, () => ({}), () => 1000, () => 'corrupt')
+
+    await expect(store.read()).resolves.toEqual({})
+    expect(await readdir(root)).toEqual(['threads.json.corrupt-1000-corrupt'])
   })
 })

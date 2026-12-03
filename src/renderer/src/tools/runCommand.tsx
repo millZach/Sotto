@@ -1,8 +1,8 @@
 import React, { createContext, useContext, useMemo, type ReactNode } from 'react'
 import type { TerminalBridge } from '../../../shared/terminal'
-import { paneDomId } from '../agents/ThreadPanes'
+import { paneDomId } from '../agents/paneDom'
 import { useOwlFeature } from '../state/owlFeature'
-import { drawerHeight, drawerShellSize } from './PaneTerminalDrawer'
+import { drawerHeight, drawerShellSize } from './paneTerminalGeometry'
 import { paneTerminalChromeStore, paneTerminalStore, type PaneTerminalChromeStore } from './paneTerminalStore'
 import { windowTerminalBridge, type TerminalStore } from './terminalStore'
 
@@ -44,7 +44,7 @@ async function startRun(threadId: string, command: string, bridge: TerminalBridg
   // A listing superseded by another (the drawer's own, opened at the same moment) leaves no folder; list once more.
   for (let attempt = 0; attempt < 2 && !store.thread(threadId)?.workspace; attempt++) await store.activate(bridge, threadId)
   const started = store.create(bridge, threadId, startSize(threadId, chromeStore), command)
-  chromeStore.setOpen(threadId, true)
+  chromeStore.show(threadId, 'terminal')
   return started
 }
 

@@ -5,8 +5,11 @@ import { version as packageVersion } from '../../package.json'
 import { startHeadlessHost } from '../../src/host'
 import { desktopWindowClient } from '../../src/main/agents/hostService'
 import { E2EAgentHost, e2eAgentReasoner } from '../../src/main/e2e/agentEffects'
+import { HostBootChanges } from '../../src/main/hosts/hostBootStart'
 import { HostUpdates } from '../../src/main/hosts/hostUpdate'
 import { SshFailure } from '../../src/main/hosts/sshLauncher'
+import type { HostsState } from '../../src/shared/hosts'
+import { deferred } from '../fixtures/deferred'
 import { useDesktopHostFixture } from '../fixtures/desktopHostFixture'
 
 const fixture = useDesktopHostFixture()
@@ -47,7 +50,7 @@ describe('updating a host from the Threads page (ADR-0040)', () => {
       expect(operation).toEqual({ op: 'update-restart', version: packageVersion })
       // The old host stops, which drops this computer's socket; its thread stays, and says why it cannot send.
       await fixture.host.close()
-      await vi.waitFor(() => expect(row(thread)).toMatchObject({ clientConnected: false, clientReconnecting: true }))
+      await vi.waitFor(() => expect(row(thread)).toMatchObject({ clientConnected: false, clientReconnecting: true, clientRestartingForUpdate: true }))
       expect(fixture.router.shell().activeThreadId).toBe(thread)
       fixture.host = await startHeadlessHost({ dataDirectory: join(fixture.root, 'remote'), port: 0, providers: providers(), reasoner: e2eAgentReasoner })
       return { type: 'ready', v: 1, status: 'ready', hostId: fixture.reportedHostId, pid: process.pid, port: fixture.host.descriptor!.port, owned: true }
@@ -56,6 +59,7 @@ describe('updating a host from the Threads page (ADR-0040)', () => {
     expect(fixture.manager.get().hosts[0]).toMatchObject({ phase: 'connected', version: packageVersion })
     expect(row(thread)).toMatchObject({ id: thread })
     expect(row(thread)!.clientReconnecting).toBeUndefined()
+    expect(row(thread)!.clientRestartingForUpdate).toBeUndefined()
     // The same thread, still selected, on a fresh connection, with no retry left behind.
     expect(fixture.router.shell().activeThreadId).toBe(thread)
     const composed = await fixture.router.command({ type: 'compose', text: 'Draft after restart' }, desktopWindowClient('desktop-test'))
@@ -146,5 +150,255 @@ describe('updating a host from the Threads page (ADR-0040)', () => {
     const remote = await add()
     await expect(fixture.manager.restartForUpdate(remote.id, packageVersion)).rejects.toThrow('Sotto did not start the host on Forge fixture')
     expect(fixture.manager.get().hosts[0]!.phase).toBe('connected')
+  })
+
+  it('clears a failed host update when the host is forgotten and does not carry it over when re-added', async () => {
+    const remote = await add()
+    fixture.updateHost = async () => ({ type: 'error', reason: 'checksum-mismatch', file: `Sotto-host-${packageVersion}-linux-x64.tar.gz` })
+    const updates = new HostUpdates({
+      version: packageVersion,
+      releasesUrl: 'https://releases.example/download',
+      threads: { working: () => [], workingNow: () => [], interrupt: async () => undefined, subscribe: () => () => undefined },
+      hosts: {
+        candidates: () => fixture.manager.updateCandidates(),
+        saved: id => fixture.manager.hasSaved(id),
+        run: (id, operation, options) => fixture.manager.runUpdate(id, operation, options),
+        restart: (id, version, options) => fixture.manager.restartForUpdate(id, version, options),
+        subscribe: listener => fixture.manager.subscribe(() => listener()),
+      },
+    })
+    fixture.manager.useUpdates(updates)
+    const published: HostsState[] = []
+    const off = fixture.manager.subscribe(state => published.push(state))
+    try {
+      await fixture.manager.command({ type: 'host-update', id: remote.id, action: 'update' })
+      await vi.waitFor(() => expect(fixture.manager.get().updates).toMatchObject([{ id: remote.id, phase: 'failed' }]))
+
+      // Ordinary disconnect preserves the failed entry while the host remains saved.
+      await fixture.manager.command({ type: 'disconnect', id: remote.id })
+      expect(fixture.manager.get().updates).toMatchObject([{ id: remote.id, phase: 'failed' }])
+
+      // Forgetting the host removes the failed entry completely.
+      published.length = 0
+      const afterForget = await fixture.manager.command({ type: 'forget', id: remote.id })
+      expect(afterForget.updates).toEqual([])
+      expect(updates.state()).toEqual([])
+      expect(published.at(-1)?.updates).toEqual([])
+      await expect(fixture.manager.command({ type: 'host-update', id: remote.id, action: 'update' })).rejects.toThrow('This host is no longer saved.')
+
+      // Re-adding the same host gives it a fresh saved ID with no orphaned failed entry.
+      const readded = await add()
+      expect(readded.id).not.toBe(remote.id)
+      expect(fixture.manager.get().updates).toMatchObject([{ id: readded.id, phase: 'needs' }])
+      expect(fixture.manager.get().updates).toHaveLength(1)
+    } finally {
+      off()
+      updates.dispose()
+    }
+  })
+
+  it('filters updates and updateChecks against saved hosts as defense in depth', async () => {
+    const remote = await add()
+    const staleId = '99999999-9999-4999-8999-999999999999'
+    fixture.manager.useUpdates({
+      state: () => [
+        { id: remote.id, name: 'Forge fixture', from: '0.0.1', to: packageVersion, phase: 'needs', owned: true, working: 0, commands: '' },
+        { id: staleId, name: 'Forgotten', from: '0.0.1', to: packageVersion, phase: 'failed', owned: true, working: 0, commands: '' },
+      ],
+      checking: () => [remote.id, staleId],
+      command: async () => undefined,
+      busy: () => undefined,
+      subscribe: () => () => undefined,
+    })
+    const state = fixture.manager.get()
+    expect(state.updates?.map(item => item.id)).toEqual([remote.id])
+    expect(state.updateChecks).toEqual([remote.id])
+  })
+
+  it('never publishes a stale pre-sync snapshot after a re-entrant DesktopHosts.emit() from HostUpdates or HostBootChanges', async () => {
+    const remote = await add()
+    // Subscribe HostUpdates and HostBootChanges BEFORE the IPC-style listener, matching createDesktopEngine.ts.
+    const updates = new HostUpdates({
+      version: packageVersion,
+      releasesUrl: 'https://releases.example/download',
+      threads: { working: () => [], workingNow: () => [], interrupt: async () => undefined, subscribe: () => () => undefined },
+      hosts: {
+        candidates: () => fixture.manager.updateCandidates(),
+        saved: id => fixture.manager.hasSaved(id),
+        run: (id, operation, options) => fixture.manager.runUpdate(id, operation, options),
+        restart: (id, version, options) => fixture.manager.restartForUpdate(id, version, options),
+        subscribe: listener => fixture.manager.subscribe(() => listener()),
+      },
+    })
+    fixture.manager.useUpdates(updates)
+
+    let working = ['thread-1']
+    const boot = new HostBootChanges({
+      threads: { working: () => working, workingNow: () => working, interrupt: async () => undefined, subscribe: () => () => undefined },
+      hosts: {
+        candidate: id => fixture.manager.bootCandidate(id),
+        keeps: id => fixture.manager.bootKeeps(id),
+        setBootStart: (id, action) => fixture.manager.setBootStart(id, action),
+        subscribe: listener => fixture.manager.subscribe(() => listener()),
+      },
+    })
+    fixture.manager.useBoot(boot)
+
+    const published: HostsState[] = []
+    const off = fixture.manager.subscribe(state => published.push(state))
+    try {
+      expect(fixture.manager.get().updates).toMatchObject([{ id: remote.id, phase: 'needs' }])
+
+      // Disconnecting causes DesktopHosts.emit() -> HostUpdates.sync() deletes the 'needs' entry -> re-entrant emit().
+      // The IPC-style listener registered after HostUpdates must end with updates: [] (never overwritten by stale [needs]).
+      published.length = 0
+      await fixture.manager.command({ type: 'disconnect', id: remote.id })
+      expect(published.length).toBeGreaterThan(0)
+      expect(published.at(-1)?.updates).toEqual([])
+      expect(published.some(state => state.hosts[0]?.phase === 'disconnected' && (state.updates?.length ?? 0) > 0)).toBe(false)
+
+      // Also verify re-entrant HostBootChanges.sync() when switching off a host with a pending boot change.
+      fixture.bootStart = { supported: true, installed: false, enabled: false, active: false, linger: true, nodeDrift: false }
+      await fixture.manager.command({ type: 'connect', id: remote.id })
+      await fixture.manager.command({ type: 'host-boot', id: remote.id, action: 'install' })
+      expect(fixture.manager.get().boot).toMatchObject([{ id: remote.id, phase: 'confirm' }])
+
+      published.length = 0
+      await fixture.manager.command({ type: 'set-enabled', id: remote.id, enabled: false })
+      expect(published.length).toBeGreaterThan(0)
+      expect(published.at(-1)?.boot).toMatchObject([{ id: remote.id, phase: 'failed' }])
+      expect(published.some(state => state.hosts[0]?.enabled === false && state.boot?.[0]?.phase === 'confirm')).toBe(false)
+      working = []
+    } finally {
+      off()
+      boot.dispose()
+      updates.dispose()
+    }
+  })
+
+  it('keeps paired-host update entries and reconnecting clientHost state across a dropped connection until reconnect or disconnect', async () => {
+    const remote = await add()
+    const updates = new HostUpdates({
+      version: packageVersion,
+      releasesUrl: 'https://releases.example/download',
+      threads: { working: () => [], workingNow: () => [], interrupt: async () => undefined, subscribe: () => () => undefined },
+      hosts: {
+        candidates: () => fixture.manager.updateCandidates(),
+        saved: id => fixture.manager.hasSaved(id),
+        reconnecting: id => fixture.manager.holdingReconnect(id),
+        waitWhileReconnecting: id => fixture.manager.waitWhileReconnecting(id),
+        run: (id, operation, options) => fixture.manager.runUpdate(id, operation, options),
+        restart: (id, version, options) => fixture.manager.restartForUpdate(id, version, options),
+        subscribe: listener => fixture.manager.subscribe(() => listener()),
+      },
+    })
+    fixture.manager.useUpdates(updates)
+    const published: HostsState[] = []
+    const off = fixture.manager.subscribe(state => published.push(state))
+    try {
+      expect(fixture.manager.get().updates).toMatchObject([{ id: remote.id, phase: 'needs' }])
+      expect(fixture.router.shell().host.clientHosts?.find(host => host.hostId === fixture.reportedHostId)).toMatchObject({ connected: true })
+
+      // Hold the reconnect attempt so we can observe the live Reconnecting state and press Update during it.
+      const reconnectGate = deferred()
+      fixture.onConnect = () => reconnectGate.promise
+      published.length = 0
+      await fixture.host.close()
+      await vi.waitFor(() => {
+        expect(fixture.manager.holdingReconnect(remote.id)).toBe(true)
+        expect(fixture.router.shell().host.clientHosts?.find(host => host.hostId === fixture.reportedHostId))
+          .toMatchObject({ hostId: fixture.reportedHostId, connected: false, reconnecting: true })
+      })
+      expect(fixture.manager.get().hosts[0]).toMatchObject({ phase: 'connecting', reconnecting: true })
+      expect(fixture.manager.get().updates).toMatchObject([{ id: remote.id, phase: 'needs' }])
+      expect(published.some(state => (state.updates?.length ?? 0) === 0)).toBe(false)
+      expect(published.some(state => state.hosts[0]?.phase === 'disconnected')).toBe(false)
+
+      // Restart the host and release the reconnect: the host reconnects without ever dropping the update offer.
+      fixture.host = await startHeadlessHost({ dataDirectory: join(fixture.root, 'remote'), port: 0, providers: providers(), reasoner: e2eAgentReasoner, sottoVersion: '0.0.1' })
+      reconnectGate.resolve()
+      await vi.waitFor(() => expect(fixture.manager.get().hosts[0]).toMatchObject({ phase: 'connected' }))
+      expect(fixture.manager.holdingReconnect(remote.id)).toBe(false)
+      expect(fixture.manager.get().updates).toMatchObject([{ id: remote.id, phase: 'needs' }])
+      expect(published.some(state => (state.updates?.length ?? 0) === 0)).toBe(false)
+      expect(published.some(state => state.hosts[0]?.phase === 'disconnected')).toBe(false)
+      expect(fixture.router.shell().host.clientHosts?.find(host => host.hostId === fixture.reportedHostId))
+        .toMatchObject({ hostId: fixture.reportedHostId, connected: true })
+      expect(fixture.router.shell().host.clientHosts?.find(host => host.hostId === fixture.reportedHostId)?.reconnecting).toBeUndefined()
+
+      // Explicit disconnect clears the offered update immediately.
+      await fixture.manager.command({ type: 'disconnect', id: remote.id })
+      expect(fixture.manager.get().updates).toEqual([])
+    } finally {
+      off()
+      updates.dispose()
+    }
+  })
+
+  for (const [label, action] of [
+    ['returns an untouched error', async () => ({ type: 'error' as const, reason: 'update-stop-failed' as const })],
+    ['throws an error', async () => { throw new SshFailure('request-busy') }],
+  ] as const) {
+    it(`clears clientRestartingForUpdate when an update restart ${label} while between reconnect retries (L1)`, async () => {
+      const remote = await add()
+      const thread = await remoteThread()
+      // Put this host in updatesOverSsh via an earlier SSH update step so restartForUpdate runs while reconnecting.
+      fixture.updateHost = async () => ({ type: 'update-fetched', file: `Sotto-host-${packageVersion}-linux-x64.tar.gz`, sha256: 'a'.repeat(64) })
+      await fixture.manager.runUpdate(remote.id, { op: 'update-fetch', version: packageVersion, releasesUrl: 'https://releases.example/download' })
+
+      // Drop the live socket (1ms, scheduling retry #1 in 250ms), then mark SSH closed so press() opens an admin connection.
+      const currentLauncher = launchers.at(-1)!
+      let attempt = 0
+      fixture.retryDelay = () => ++attempt === 1 ? 250 : 60_000
+      await fixture.liveSocket(remote.id).close()
+      await vi.waitFor(() => expect(row(thread)).toMatchObject({ clientConnected: false, clientReconnecting: true }))
+      currentLauncher.callbacks!.onDisconnected!('dropped')
+
+      // Hold the admin connection until retry #1 runs disconnect(id, true) and fails, leaving !active && reconnecting(id).
+      const adminGate = deferred()
+      fixture.onConnect = () => adminGate.promise
+      failures.push(new SshFailure('ssh-unreachable'))
+      let sawUpdateFlag = false
+      fixture.updateHost = async () => {
+        sawUpdateFlag = row(thread)?.clientRestartingForUpdate === true
+        return action()
+      }
+      const restarting = fixture.manager.restartForUpdate(remote.id, packageVersion)
+      await vi.waitFor(() => expect(failures).toHaveLength(0), { timeout: 5_000 })
+      adminGate.resolve()
+      await restarting.catch(() => undefined)
+      expect(sawUpdateFlag).toBe(true)
+      expect(row(thread)).toMatchObject({ clientConnected: false, clientReconnecting: true })
+      expect(row(thread)!.clientRestartingForUpdate).toBeUndefined()
+    })
+  }
+
+  it('clears clientRestartingForUpdate when the socket drops during an unsent or untouched update restart (L2)', async () => {
+    const remote = await add()
+    const thread = await remoteThread()
+    const reconnectGate = deferred()
+    fixture.onConnect = () => reconnectGate.promise
+    try {
+      let sawUpdateFlag = false
+      fixture.updateHost = async () => {
+        await fixture.host.close()
+        await vi.waitFor(() => expect(row(thread)).toMatchObject({ clientConnected: false, clientReconnecting: true, clientRestartingForUpdate: true }))
+        sawUpdateFlag = true
+        return { type: 'error', reason: 'update-stop-failed' }
+      }
+      const restarting = fixture.manager.restartForUpdate(remote.id, packageVersion)
+      // Once the untouched operation returns with the socket already down, the retry clears clientRestartingForUpdate.
+      await vi.waitFor(() => {
+        expect(launchers).toHaveLength(2)
+        expect(row(thread)).toMatchObject({ clientConnected: false, clientReconnecting: true })
+        expect(row(thread)!.clientRestartingForUpdate).toBeUndefined()
+      })
+      expect(sawUpdateFlag).toBe(true)
+      fixture.host = await startHeadlessHost({ dataDirectory: join(fixture.root, 'remote'), port: 0, providers: providers(), reasoner: e2eAgentReasoner, sottoVersion: '0.0.1' })
+      reconnectGate.resolve()
+      expect(await restarting).toEqual({ type: 'error', reason: 'update-stop-failed' })
+    } finally {
+      reconnectGate.resolve()
+    }
   })
 })

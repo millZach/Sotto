@@ -1,32 +1,46 @@
 import { t } from '@lingui/core/macro'
 import { randomUUID } from 'node:crypto'
 import { BaseWindow, screen, WebContentsView, nativeImage, session, type BrowserWindow, type Session } from 'electron'
-import { browserCreateSchema, browserRequestSchema, browserNavigateSchema, browserMountSchema, browserOpenLinkSchema, safeBrowserUrl, type BrowserPage, type BrowserEvent, type BrowserBounds, browserShareSchema, browserViewportSchema, browserCaptureSchema, browserStartTaskSchema, browserAgentOpenSchema, browserAgentActionSchema, browserControlTaskSchema, browserAnswerActionSchema, browserFinishTaskSchema, browserTaskRequestSchema, BROWSER_WAITING_TO_OPEN, TEST_IPHONE, type BrowserTask, type BrowserAction, type BrowserAgentResult, type BrowserCapture } from '../../shared/browser'
-import { toolListRequestSchema, toolTargetSchema } from '../../shared/tools'
+import { browserAddProfileSchema, browserCursorStyleSchema, browserDownloadActionSchema, browserRequestSchema, browserMountSchema, browserNoPayloadSchema, browserOpenLinkSchema, browserRemoveProfileSchema, browserZoomSchema, nextZoom, safeBrowserUrl, type BrowserDownload, type BrowserProfile, type BrowserPage, type BrowserEvent, type BrowserBounds, browserViewportSchema, browserCaptureSchema, browserPointModeSchema, BROWSER_WAITING_TO_OPEN, TEST_IPHONE, type BrowserAgentResult, type BrowserCapture, type BrowserPointState } from '../../shared/browser'
 import type { FileWorkspace } from '../../shared/files'
 import type { FilesService } from '../files/service'
-import { BrowserAutomation } from './browserAutomation'
-import { BrowserGrants, grantCovers } from './browserGrants'
-import { ToolOperations, fail, parse, workspace } from './common'
-import { ThreadFilePages } from './threadFilePages'
+import { BrowserAutomation, type PointTarget } from './browserAutomation'
+import { BrowserTasks, type BrowserCreateRequest, type BrowserTaskWords, type TaskPage } from './browserTasks'
+import { fail, parse } from './common'
+import type { ThreadFilePages } from './threadFilePages'
+import type { BrowserFiles } from './browserFiles'
+import { PageRecording } from './pageRecorder'
+import { findLocalServers } from './localServers'
+import { profilePartition, ProfileProblem, type BrowserProfiles } from './browserProfiles'
+import { findImportSources, importCookies, type CookieTarget, type FoundImportSource } from './browserImport'
+import { toolTargetSchema } from '../../shared/tools'
 import { blockSpellcheckDictionaryDownloads } from '../security'
+import { BrowserDownloads, type BrowserDownloadsDependencies } from './browserDownloads'
+import type { SecretSite } from '../../shared/secretRequests'
 
 interface CaptureLease { count: number; window: BaseWindow; bounds: BrowserBounds; throttling: boolean; temporary: boolean }
-/** `madePrivate`: the user pressed Stop sharing, so the thread's browser grant leaves the page private until the user shares it again. */
-interface PageRecord { page: BrowserPage; view: WebContentsView; generation: number; automation: BrowserAutomation; initial: boolean; selection: { id: string; generation: number; capture: BrowserCapture; expiresAt: number } | null; zoom: number; madePrivate: boolean }
+/**
+ * `madePrivate`: the user pressed Stop sharing, so the thread's browser grant leaves the page private until the user
+ * shares it again. `point`: the user turned on Point at something for this page (ADR-0154), one session per turn on. It is `live`
+ * once Chromium's inspect overlay is on, which waits until the pane shows the page, and it lasts through a pick until
+ * the picture is sent to the window, so hiding the page or a navigation meanwhile ends the pick with it.
+ */
+interface PageRecord extends TaskPage { view: WebContentsView; readonly automation: BrowserAutomation; selection: { id: string; generation: number; capture: BrowserCapture; expiresAt: number } | null; zoom: number; point: PointSession | null }
+interface PointSession { readonly session: number; readonly color: { r: number; g: number; b: number }; live: boolean; picking: boolean }
+type PointEnd = Extract<BrowserPointState, { state: 'ended' }>['reason']
 /** Where a page is drawn: the Tools pane or the Browser player for an ordinary page, the phone player for the test iPhone. One of each can show at once. */
 type MountSlot = 'pane' | 'phone'
 const slotOf = (record: PageRecord): MountSlot => record.page.device ? 'phone' : 'pane'
-/** The actions that reach one element, so the element is recorded when asked and must still be there when run. */
-type TargetedAction = Extract<BrowserAction, { type: 'click' | 'type' | 'tap' | 'key' }>
-const targeted = (action: BrowserAction): action is TargetedAction => action.type === 'click' || action.type === 'type' || action.type === 'tap' || action.type === 'key'
-/**
- * How far a swipe must travel. Shorter, Chromium reads it as a tap and clicks what it started on, and a swipe asks
- * nothing, so a short one would be a tap the browser grant never covered.
- */
-const SWIPE_MINIMUM = 24
 /** The phone's page never shows a desktop scrollbar; an iPhone draws none. */
 const PHONE_CSS = 'html { scrollbar-width: none !important; } ::-webkit-scrollbar { display: none !important; }'
+const browserWords = (): BrowserTaskWords => ({
+  openFirst: t`Answer the request to open this page first.`,
+  finished: t`This browser task has finished.`,
+  changedOrExpired: t`This browser request changed or expired. Ask the agent to try again.`,
+  grantNeedsAllow: t`Only an allowed action can be granted for the whole thread. Answer this one once.`,
+  stillRunning: t`A browser action is still running.`,
+  secretSpent: t`This action didn't finish, and the secret it was given can't be used again. If the agent still needs it, it will ask you for it again.`,
+})
 export interface BrowserDependencies {
   files: FilesService
   getWindow(): BrowserWindow | null
@@ -35,40 +49,96 @@ export interface BrowserDependencies {
   openExternal(url: string): Promise<void>
   /** The live **Let agents use the browser without asking** setting (ADR-0029). */
   byDefault(): boolean
+  /** Point at something is on: the `quiet-browser` Owl answer, read once at start (ADR-0072). Off, it is refused. */
+  readonly pointAtSomething?: boolean
   /** Where a thread's own HTML files are served for its agent to open (ADR-0085's October 27 amendment); one is made when absent. */
   filePages?: ThreadFilePages
+  /** A secret request's value for its one-use reference (ADR-0219), from the engine that holds it. */
+  secret?(threadId: string, ref: string): Promise<string | null>
+  /** The site a reference's card named, without using it (ADR-0219, decision 7), from the same engine. */
+  secretSite?(threadId: string, ref: string): Promise<SecretSite | null>
+  /** The full catalog (ADR-0220): the `browser-parity` Owl answer, read once at start. */
+  readonly parity?: boolean
+  /** Where screenshots and recordings an agent saves are kept (ADR-0220). */
+  readonly browserFiles?: BrowserFiles
+  /** The user's browser profiles (ADR-0221), with the full catalog on. */
+  readonly profiles?: BrowserProfiles
+  /** Other browsers' profiles to copy sign-ins from, and the copy itself; tests give their own. */
+  readonly browserImport?: { sources(): Promise<FoundImportSource[]>; copy(folder: string, target: CookieTarget): Promise<{ imported: number; skipped: number }> }
+  /** Sotto's own folder where another browser's cookie file is copied to be read, and deleted after (ADR-0221). */
+  readonly importScratch?: string
+  /** Where a page's downloads wait for the user and are saved, and the system's Save dialog and shell (ADR-0222), with the full catalog on. */
+  readonly downloads?: Omit<BrowserDownloadsDependencies, 'emit'>
 }
+/** A page's zoom key: Chromium keeps zoom by host name, so every port on a host zooms together. */
+const hostOf = (url: string): string => { try { return new URL(url).hostname } catch { return '' } }
+/** The keys that zoom a page, as Chrome's do: Ctrl (Command on a Mac) with =, + or -, and 0 for its own size. */
+function zoomKey(input: Electron.Input): 'in' | 'out' | 'reset' | null {
+  if (input.type !== 'keyDown' || input.alt || !(input.control || input.meta)) return null
+  if (input.key === '=' || input.key === '+' || input.code === 'NumpadAdd') return 'in'
+  if (input.key === '-' || input.key === '_' || input.code === 'NumpadSubtract') return 'out'
+  if (input.key === '0' || input.code === 'Numpad0') return 'reset'
+  return null
+}
+/** The input events that mean the user is using a page (ADR-0220, decision 8); a pointer passing over does not. */
+const USER_INPUT = new Set(['mouseDown', 'keyDown', 'rawKeyDown', 'char', 'mouseWheel', 'gestureScrollBegin', 'touchStart'])
 
 /** Untrusted browsing is wholly separate from the application renderer and its session. */
-export class BrowserService extends ToolOperations {
-  private readonly pages = new Map<string, PageRecord>()
+export class BrowserService extends BrowserTasks<PageRecord> {
   private readonly sessions = new Map<string, Session>()
   private readonly namespace = randomUUID()
-  private readonly taskRecords = new Map<string, BrowserTask>()
-  private readonly pending = new Map<string, { generation: number; url: string; initial: boolean; target?: string }>()
-  private readonly executing = new Set<string>()
-  private readonly taskListeners = new Set<() => void>()
   private readonly captureLeases = new Map<PageRecord, CaptureLease>()
-  /** Per-thread browser grants: on by default, until the user stops one or turns the setting off (ADR-0029). */
-  private readonly grants = new BrowserGrants(() => this.dependencies.byDefault())
-  /** Threads Tools has listed, so a change of the setting reaches a thread with no page yet. */
-  private readonly listed = new Set<string>()
   private readonly mounted = new Map<MountSlot, { record: PageRecord; window: BrowserWindow; cleanup(): void }>()
   private readonly mountVersion: Record<MountSlot, number> = { pane: 0, phone: 0 }
   private readonly desiredPageId: Record<MountSlot, string | null> = { pane: null, phone: null }
-  private readonly filePages: ThreadFilePages
-  constructor(private readonly dependencies: BrowserDependencies) { super(); this.filePages = dependencies.filePages ?? new ThreadFilePages({ live: threadId => dependencies.files.hasThread(threadId) }) }
-  private publish(record: PageRecord): BrowserPage {
-    if (!record.view.webContents.isDestroyed()) {
-      const contents = record.view.webContents
-      const url = safeBrowserUrl(contents.getURL())
-      if (url && record.page.status !== 'loading' && record.page.status !== 'unavailable') record.page.url = url
-      record.page.canGoBack = contents.navigationHistory.canGoBack()
-      record.page.canGoForward = contents.navigationHistory.canGoForward()
+  /** Point sessions, and the newest point request per page, so an Off that overtakes an On wins. */
+  private pointSessions = 0
+  private readonly pointRequests = new Map<string, number>()
+  /** Recordings in progress (ADR-0220): each holds the page drawing while hidden, and its recorder. */
+  private readonly recordings = new Map<PageRecord, { readonly recording: PageRecording; readonly release: () => void; stopping?: Promise<string> }>()
+  /** A recording that stopped itself at its limit, kept until the agent asks for it. */
+  private readonly finishedRecordings = new Map<string, string>()
+  /** The pages' downloads (ADR-0222), with the full catalog on. */
+  private readonly downloadList: BrowserDownloads | null
+  /** The agent's cursor style from the window (ADR-0222), given to every page; null until the window sends it. */
+  private cursor: { color: { r: number; g: number; b: number }; reducedMotion: boolean } | null = null
+  constructor(private readonly dependencies: BrowserDependencies) {
+    super({ files: dependencies.files, emit: event => dependencies.emit(event), byDefault: () => dependencies.byDefault(), words: browserWords,
+      ...dependencies.filePages ? { filePages: dependencies.filePages } : {},
+      ...dependencies.secret ? { secret: (threadId: string, ref: string) => dependencies.secret!(threadId, ref) } : {},
+      ...dependencies.secretSite ? { secretSite: (threadId: string, ref: string) => dependencies.secretSite!(threadId, ref) } : {},
+      ...dependencies.parity ? { parity: true } : {}, ...dependencies.browserFiles ? { browserFiles: dependencies.browserFiles } : {} })
+    this.downloadList = dependencies.parity && dependencies.downloads
+      ? new BrowserDownloads({ ...dependencies.downloads, emit: (download, gone) => { if (!this.disposed) dependencies.emit({ type: 'download', download, ...(gone ? { gone: true as const } : {}) }) } })
+      : null
+    // A download nobody answered in an earlier run is not kept.
+    void this.downloadList?.sweep()
+  }
+  /**
+   * A link that downloads starts a navigation that never commits: the page is still the document it was, so it shows
+   * that address again and stops loading. Sharing is not given back if the download's address had ended it.
+   */
+  private stayed(record: PageRecord): void {
+    const contents = record.view.webContents
+    if (contents.isDestroyed() || record.page.status !== 'loading') return
+    const url = safeBrowserUrl(contents.getURL())
+    if (url) record.page.url = url
+    record.page.status = 'ready'; record.page.error = null
+    this.publish(record)
+  }
+  protected readPage(record: PageRecord): void {
+    if (record.view.webContents.isDestroyed()) return
+    const contents = record.view.webContents
+    const url = safeBrowserUrl(contents.getURL())
+    if (url && record.page.status !== 'loading' && record.page.status !== 'unavailable') record.page.url = url
+    record.page.canGoBack = contents.navigationHistory.canGoBack()
+    record.page.canGoForward = contents.navigationHistory.canGoForward()
+    // Page zoom (ADR-0222): the user's, per site as Chrome keeps it. The test iPhone's zoom is its fit, not the user's.
+    if (this.parity && !record.page.device) {
+      const zoom = contents.getZoomFactor()
+      record.page.zoom = Math.round(zoom * 100) / 100
+      record.automation.setZoom(zoom)
     }
-    const page = { ...record.page }
-    if (!this.disposed && this.pages.has(record.page.id)) this.dependencies.emit({ type: 'page', page })
-    return page
   }
   private issue(record: PageRecord, message: string, unavailable = false): void {
     if (!this.pages.has(record.page.id) || this.disposed) return
@@ -81,18 +151,28 @@ export class BrowserService extends ToolOperations {
    * its own storage, as a separate device does, and Chromium keeps page zoom per origin within a session, so the
    * phone's zoom (which fits its 393-pixel page into the player) never reaches a page in Tools.
    */
-  private browserSession(workspace: FileWorkspace, phone: boolean): Session {
-    const key = phone ? `phone:${workspace.threadId}:${workspace.workspaceId}` : workspace.workspaceId
+  private browserSession(workspace: FileWorkspace, phone: boolean, profile: BrowserProfile | null = null): Session {
+    // A browser profile's session is the user's, kept on disk across threads and runs (ADR-0221); every other one is in memory.
+    const key = profile ? `profile:${profile.id}` : phone ? `phone:${workspace.threadId}:${workspace.workspaceId}` : workspace.workspaceId
     const existing = this.sessions.get(key)
     if (existing) return existing
-    const isolated = session.fromPartition(phone ? `sotto-phone-${this.namespace}-${randomUUID()}` : `sotto-browser-${this.namespace}-${workspace.workspaceId}`)
+    const isolated = session.fromPartition(profile ? profilePartition(profile.id) : phone ? `sotto-phone-${this.namespace}-${randomUUID()}` : `sotto-browser-${this.namespace}-${workspace.workspaceId}`)
     blockSpellcheckDictionaryDownloads(isolated)
     isolated.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
     isolated.setPermissionCheckHandler(() => false)
     isolated.setDevicePermissionHandler(() => false)
-    isolated.on('will-download', (event, _item, contents) => {
-      event.preventDefault()
+    isolated.on('will-download', (event, item, contents) => {
       const record = [...this.pages.values()].find(record => record.view.webContents === contents)
+      if (record) this.stayed(record)
+      // With the full catalog a download waits, paused in Sotto's own folder, for the user to say where it goes (ADR-0222).
+      if (this.downloadList && record && !this.disposed) {
+        let host = ''
+        try { const from = new URL(item.getURL()); host = ['http:', 'https:'].includes(from.protocol) ? from.host : new URL(record.page.url).host } catch { /* No host to show. */ }
+        const { threadId, workspaceId } = record.page.workspace
+        this.downloadList.start(item, { threadId, workspaceId, pageId: record.page.id, host, byAgent: this.agentCaused(record.page.id), shared: this.sharedNow(record.page.id, threadId) })
+        return
+      }
+      event.preventDefault()
       if (record) this.issue(record, t`Downloads are blocked here. Open this page externally to download.`)
     })
     // No file://, Sotto custom protocols, application assets or OS protocol handlers.
@@ -104,82 +184,16 @@ export class BrowserService extends ToolOperations {
     this.sessions.set(key, isolated)
     return isolated
   }
-  /** The thread's working copy. A thread Sotto no longer lists takes its browser grant with it. */
-  private async owner(threadId: string, expected?: string): Promise<FileWorkspace> {
-    try { return await workspace(this.dependencies.files, threadId, expected) }
-    catch (error) {
-      if ((error as { code?: string }).code === 'thread-unavailable') this.forgetThread(threadId)
-      throw error
-    }
-  }
-  private grantView(threadId: string): { grantedAt: number; source: 'settings' | 'user' } | null {
-    const grant = this.grants.active(threadId)
-    return grant ? { grantedAt: grant.grantedAt, source: grant.source } : null
-  }
-  private forgetThread(threadId: string): void {
-    const had = this.grants.active(threadId) !== null
-    this.grants.forget(threadId); this.listed.delete(threadId); this.filePages.forget(threadId)
-    if (had && !this.disposed) this.dependencies.emit({ type: 'browser-grant', threadId, grant: null })
-  }
-  list(payload: unknown) { return this.run(async () => {
-    const request = parse(toolListRequestSchema, payload)
-    const owner = await this.owner(request.threadId, request.workspaceId)
-    this.listed.add(owner.threadId)
-    return { workspace: owner, pages: [...this.pages.values()].filter(record => record.page.workspace.workspaceId === owner.workspaceId && record.page.workspace.threadId === owner.threadId).map(record => ({ ...record.page })), grant: this.grantView(owner.threadId) }
-  }) }
-  /** The user's Stop: the thread asks again, whichever its grant's source. Always allowed, even for a thread that has gone. */
-  stopGrant(payload: unknown) { return this.run(async () => {
-    const request = parse(toolTargetSchema, payload)
-    if (this.grants.stop(request.threadId) && !this.disposed) this.dependencies.emit({ type: 'browser-grant', threadId: request.threadId, grant: null })
-  }) }
-  /** The setting changed; every thread this service still holds pages or tasks for learns its grant again. */
-  settingChanged(): void {
-    if (this.disposed) return
-    const threads = new Set([...this.pages.values()].map(record => record.page.workspace.threadId))
-    for (const task of this.taskRecords.values()) threads.add(task.threadId)
-    for (const threadId of [...this.grants.threads(), ...this.listed]) threads.add(threadId)
-    for (const threadId of threads) {
-      const grant = this.grantView(threadId)
-      this.dependencies.emit({ type: 'browser-grant', threadId, grant })
-      // Turning the setting on shares the thread's pages and answers what was already waiting, as "Allow this thread to use the browser" does.
-      if (grant) { this.shareThreadPages(threadId); void this.performWaitingActions(threadId).catch(() => undefined) }
-    }
-  }
-  /**
-   * While its thread has a browser grant, a page is shared with that thread the moment it opens, whoever opened it,
-   * unless the user made it private (ADR-0029, October 5 amendment). Returns whether this made the page shared.
-   */
-  private shareByGrant(record: PageRecord): boolean {
-    if (record.initial || record.madePrivate || record.page.sharedOrigin || !this.grants.active(record.page.workspace.threadId)) return false
-    const url = safeBrowserUrl(record.page.url)
-    if (!url) return false
-    record.page.sharedOrigin = new URL(url).origin
-    record.automation.observe()
-    return true
-  }
-  /** A grant was given: the thread's pages the user has not made private are shared now, not only the next ones. */
-  private shareThreadPages(threadId: string): void {
-    for (const record of this.pages.values()) if (record.page.workspace.threadId === threadId && this.shareByGrant(record)) this.publish(record)
-  }
-  /**
-   * The page is moving to `url`. While its thread has a browser grant, a shared page stays shared as it goes to
-   * another site, a server's redirect included. Without one, sharing ends at the origin it was given for.
-   */
-  private followSharing(record: PageRecord, url: string): void {
-    const origin = new URL(url).origin
-    if (!record.page.sharedOrigin || record.page.sharedOrigin === origin) return
-    if (this.grants.active(record.page.workspace.threadId)) record.page.sharedOrigin = origin
-    else this.revoke(record)
-  }
-  create(payload: unknown) { return this.run(async () => this.createPage(parse(browserCreateSchema, payload))) }
-  private async createPage(request: ReturnType<typeof browserCreateSchema.parse>, initial = false): Promise<BrowserPage> {
+  protected async createPage(request: BrowserCreateRequest, initial = false): Promise<BrowserPage> {
     const owner = await this.owner(request.threadId, request.workspaceId)
     if (this.disposed) return fail('unavailable', 'Browser is shutting down.')
     if (this.pages.size >= 32) return fail('busy', 'Close a browser page before opening another (32 maximum).')
     const phone = request.device === 'iphone'
     if (phone && this.phoneOf(owner)) return fail('busy', 'This thread already has a test iPhone. Open the address on it instead.')
+    const profile = request.profileId ? await this.profileOf(request.profileId) : null
+    if (profile && phone) return fail('invalid-request', t`The test iPhone keeps its own storage, so it opens without a profile.`)
     const view = new WebContentsView({ webPreferences: {
-      session: this.browserSession(owner, phone), contextIsolation: true, sandbox: true,
+      session: this.browserSession(owner, phone, profile), contextIsolation: true, sandbox: true,
       nodeIntegration: false, nodeIntegrationInWorker: false, nodeIntegrationInSubFrames: false,
       webviewTag: false, webSecurity: true, allowRunningInsecureContent: false,
       navigateOnDragDrop: false, safeDialogs: true, backgroundThrottling: true,
@@ -187,9 +201,14 @@ export class BrowserService extends ToolOperations {
     } })
     // A phone starts at its own size, so a capture before the player ever draws it is already 393 pixels wide.
     view.setBounds(phone ? { x: 0, y: 0, width: TEST_IPHONE.width, height: TEST_IPHONE.height } : { x: 0, y: 0, width: 1280, height: 800 })
-    const record: PageRecord = { view, generation: 0, automation: new BrowserAutomation(view.webContents, () => this.prepareCapture(record), phone), initial, selection: null, zoom: 1, madePrivate: false, page: { id: randomUUID(), workspace: owner, url: request.url, title: '', status: 'loading', error: null, canGoBack: false, canGoForward: false, sharedOrigin: null, viewport: null, device: phone ? 'iphone' : null } }
+    // A page in a profile starts private, so the browser grant never shares a signed-in page: the user shares it (ADR-0221).
+    const record: PageRecord = { view, generation: 0, automation: new BrowserAutomation(view.webContents, () => this.prepareCapture(record), phone), initial, selection: null, zoom: 1, madePrivate: profile !== null, point: null, page: { id: randomUUID(), workspace: owner, url: request.url, title: '', status: 'loading', error: null, canGoBack: false, canGoForward: false, sharedOrigin: null, viewport: null, device: phone ? 'iphone' : null, ...profile ? { profile } : {} } }
     this.pages.set(record.page.id, record)
+    this.track(record)
+    if (!phone) record.automation.cursor = this.cursor
     const contents = view.webContents
+    // The user's own input (an agent's runs while its action holds the page) hands the page to them for a moment.
+    contents.on('input-event', (_event, input) => { if (USER_INPUT.has(input.type) && !this.executing.has(record.page.id)) this.userUsed(record) })
     if (phone) {
       contents.setUserAgent(TEST_IPHONE.userAgent)
       // Each new origin starts at the session's default zoom, so the phone's fit is put back on every document.
@@ -212,20 +231,31 @@ export class BrowserService extends ToolOperations {
     })
     contents.on('will-redirect', (event, url) => blocked(event, url))
     contents.on('will-attach-webview', event => event.preventDefault())
+    // Escape pressed while the page has the keyboard leaves Point at something, as it does in Sotto's own window.
+    // Enter picks the element the keyboard is on, as a click picks the one under the pointer; the page does not get it.
+    contents.on('before-input-event', (event, input) => {
+      // Ctrl or Command with =, - or 0 zooms the page, as in Chrome; the page does not get those keys (ADR-0222).
+      const zoom = this.parity && !phone ? zoomKey(input) : null
+      if (zoom) { event.preventDefault(); this.zoomPage(record, zoom); return }
+      if (!record.point || input.type !== 'keyDown') return
+      if (input.key === 'Enter') { if (record.automation.pickFocused()) event.preventDefault(); return }
+      if (input.key !== 'Escape') return
+      event.preventDefault()
+      // The keyboard goes back to Sotto's window, where the Point button takes it.
+      this.focusWindow(record)
+      this.endPoint(record, 'escape')
+    })
     contents.setWindowOpenHandler(() => {
       this.issue(record, t`A new-window request was blocked. Use a link destination action or open this page externally.`)
       return { action: 'deny' }
     })
-    /** The main frame is moving to `url`: what waited on the old page lapses, and its sharing follows or ends. */
-    const moving = (url: string, mainFrame: boolean): boolean => {
-      const safe = safeBrowserUrl(url)
-      if (!mainFrame || !safe) return false
-      this.invalidate(record)
-      record.generation++
-      this.followSharing(record, safe)
-      record.page.url = safe
-      return true
-    }
+    // Ctrl with the wheel asks to zoom too, a step at a time as the keys do (ADR-0222).
+    if (this.parity && !phone) contents.on('zoom-changed', (_event, direction) => this.zoomPage(record, direction === 'in' ? 'in' : 'out'))
+    // Only a new document committing ends the one a secret was typed into, or the agent ran script in (ADR-0220,
+    // decision 6). Sotto's browser keeps no back-forward cache (`disableChromiumFeatures`), so going back commits a new
+    // document too; this event does not say when a document was given back, so it holds only while that is so.
+    contents.on('did-navigate', () => record.automation.documentCommitted())
+    const moving = (url: string, mainFrame: boolean): boolean => mainFrame && this.moved(record, url)
     contents.on('did-start-navigation', (_event, url, _inPlace, mainFrame) => {
       if (!moving(url, mainFrame)) return
       record.automation.clear()
@@ -248,9 +278,10 @@ export class BrowserService extends ToolOperations {
       this.publish(record)
     })
     contents.on('page-title-updated', (_event, title) => {
-      // Strip controls/bidi marks; URL always remains separately visible in app chrome.
-      // eslint-disable-next-line no-control-regex -- Untrusted title display sanitization.
-      record.page.title = title.replace(/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g, '').slice(0, 512)
+      // Kept as the page wrote it, which Chromium keeps short, and told only by `view`: with no control or bidi mark,
+      // then masked, then cut, so neither the cut nor a mark taken out leaves part of a typed secret (ADR-0219). The
+      // address always stays visible in the window's chrome.
+      record.page.title = title
       this.publish(record)
     })
     contents.on('did-fail-load', (_event, code, _description, url, mainFrame) => {
@@ -262,48 +293,24 @@ export class BrowserService extends ToolOperations {
     else record.page.error = BROWSER_WAITING_TO_OPEN
     return this.publish(record)
   }
-  private load(record: PageRecord, url: string): void {
-    this.invalidate(record)
-    record.automation.clear()
-    this.followSharing(record, url)
-    record.page.url = url; record.page.status = 'loading'; record.page.error = null
-    const generation = ++record.generation
+  protected startLoading(record: PageRecord, url: string, generation: number): void {
     void record.view.webContents.loadURL(url).catch((error: unknown) => {
       if (record.generation === generation && (error as { code?: string }).code !== 'ERR_ABORTED') this.issue(record, t`This page is unavailable. Check the address or start its local server, then reload.`, true)
     })
   }
-  private async owned(request: ReturnType<typeof browserRequestSchema.parse>, validateDirectory = true): Promise<PageRecord> {
-    const record = this.pages.get(request.pageId)
-    if (!record || record.page.workspace.threadId !== request.threadId || record.page.workspace.workspaceId !== request.workspaceId) return fail('page-unavailable', 'This page belongs to another workspace or was closed.')
-    if (validateDirectory) await this.owner(request.threadId, request.workspaceId)
-    if (this.disposed || !this.pages.has(request.pageId) || record.view.webContents.isDestroyed()) return fail('page-unavailable', 'This browser page has closed.')
-    return record
+  protected isGone(record: PageRecord): boolean { return record.view.webContents.isDestroyed() }
+  protected loadedUrl(record: PageRecord): string { return record.view.webContents.getURL() }
+  protected step(record: PageRecord, direction: 'back' | 'forward'): void {
+    const history = record.view.webContents.navigationHistory
+    if (direction === 'back' && history.canGoBack()) history.goBack()
+    else if (direction === 'forward' && history.canGoForward()) history.goForward()
   }
+  protected pageLeft(record: PageRecord, reason: 'navigated' | 'hidden'): void { this.endPoint(record, reason) }
   /** The thread's test iPhone, if it has opened one; a thread has at most one. */
   private phoneOf(owner: FileWorkspace): PageRecord | undefined {
     return [...this.pages.values()].find(record => record.page.device === 'iphone' && record.page.workspace.threadId === owner.threadId && record.page.workspace.workspaceId === owner.workspaceId)
   }
   private isMounted(record: PageRecord): boolean { return this.mounted.get(slotOf(record))?.record === record }
-  navigate(payload: unknown) { return this.run(async () => {
-    const request = parse(browserNavigateSchema, payload)
-    const record = await this.owned(request)
-    record.initial = false
-    this.load(record, request.url)
-    // A page the user loads is the user's own now: under the grant it is shared like any other (ADR-0029).
-    this.shareByGrant(record)
-    return this.publish(record)
-  }) }
-  private history(payload: unknown, action: 'back' | 'forward' | 'reload') { return this.run(async () => {
-    const record = await this.owned(parse(browserRequestSchema, payload))
-    const history = record.view.webContents.navigationHistory
-    if (action === 'reload') { record.initial = false; this.load(record, record.page.url); this.shareByGrant(record) }
-    else if (action === 'back' && history.canGoBack()) history.goBack()
-    else if (action === 'forward' && history.canGoForward()) history.goForward()
-    return this.publish(record)
-  }) }
-  back(payload: unknown) { return this.history(payload, 'back') }
-  forward(payload: unknown) { return this.history(payload, 'forward') }
-  reload(payload: unknown) { return this.history(payload, 'reload') }
   openLink(payload: unknown) { return this.run(async () => {
     const request = parse(browserOpenLinkSchema, payload)
     const destination = request.destination ?? await this.dependencies.destination()
@@ -324,28 +331,48 @@ export class BrowserService extends ToolOperations {
     if (request.bounds !== null) this.desiredPageId[slot] = request.pageId
     else if (this.desiredPageId[slot] === request.pageId) { this.desiredPageId[slot] = null; this.mountVersion[slot]++ }
     const record = await this.owned(request, request.bounds !== null)
-    if (request.bounds === null) { if (this.isMounted(record)) this.removeMountedView(slot); return }
+    // A page nobody shows leaves Point at something.
+    if (request.bounds === null) { if (this.isMounted(record)) this.removeMountedView(slot); this.endPoint(record, 'hidden'); return }
     if (version !== this.mountVersion[slot]) return
     const window = this.dependencies.getWindow()
     if (!window || window.isDestroyed()) return fail('unavailable', t`The main window is unavailable.`)
+    const shown = this.mounted.get(slot)
+    // The same page in the same window only moves, as when the line over the page appears with Point at something: it
+    // keeps its place on the window, and with it the keyboard focus main may just have given it.
+    if (shown?.record === record && shown.window === window) {
+      this.desiredPageId[slot] = request.pageId
+      this.setBounds(record, window, request.bounds)
+      this.startPoint(record)
+      return
+    }
+    const previous = shown?.record
     this.removeMountedView(slot)
+    if (previous && previous !== record) this.endPoint(previous, 'hidden')
     this.desiredPageId[slot] = request.pageId
     this.setBounds(record, window, request.bounds)
     const detach = (): void => this.detach()
+    // A hidden or minimized window shows no page, and the window's own frame loop stops while it is hidden. Ending it
+    // makes a start still being checked stale too, so it cannot finish on the hidden window.
+    const hidden = (): void => this.endPoint(record, 'hidden')
     // Detach on host reload/crash so native content cannot obscure a recovered app screen.
     window.webContents.on('did-start-loading', detach)
     window.webContents.on('render-process-gone', detach)
     window.webContents.on('destroyed', detach)
     window.on('closed', detach)
     window.on('resize', detach)
+    window.on('hide', hidden)
+    window.on('minimize', hidden)
     this.mounted.set(slot, { record, window, cleanup: () => {
       window.webContents.removeListener('did-start-loading', detach)
       window.webContents.removeListener('render-process-gone', detach)
       window.webContents.removeListener('destroyed', detach)
       window.removeListener('closed', detach)
       window.removeListener('resize', detach)
+      window.removeListener('hide', hidden)
+      window.removeListener('minimize', hidden)
     } })
     window.contentView.addChildView(record.view)
+    this.startPoint(record)
   }) }
   private setBounds(record: PageRecord, window: BrowserWindow, bounds: BrowserBounds): void {
     const zoom = window.webContents.getZoomFactor()
@@ -364,7 +391,9 @@ export class BrowserService extends ToolOperations {
     for (const slot of ['pane', 'phone'] as const) {
       this.mountVersion[slot]++
       this.desiredPageId[slot] = null
+      const shown = this.mounted.get(slot)?.record
       this.removeMountedView(slot)
+      if (shown) this.endPoint(shown, 'hidden')
     }
   }
   private removeMountedView(slot: MountSlot): void {
@@ -427,20 +456,209 @@ export class BrowserService extends ToolOperations {
       if (lease.temporary && !lease.window.isDestroyed()) lease.window.destroy()
     }
   }
-  close(payload: unknown) { return this.run(async () => {
-    const request = parse(browserRequestSchema, payload)
-    const record = await this.owned(request, false)
-    await this.destroy(record)
-    this.dependencies.emit({ type: 'closed', ...request })
+  protected async startRecording(record: PageRecord): Promise<void> {
+    if (!this.dependencies.browserFiles) return fail('unavailable', 'Recording is not available in this build.')
+    // The page keeps drawing while it is hidden, since a recording of a page that stopped drawing would stand still.
+    const release = this.prepareCapture(record)
+    const recording = new PageRecording(() => { void this.stopRecordingOf(record, true).catch(() => undefined) })
+    this.recordings.set(record, { recording, release })
+    try { await record.automation.startScreencast(data => recording.frame(data)) }
+    catch (error) { this.recordings.delete(record); recording.close(); release(); throw error }
+    record.page.recording = { startedAt: recording.startedAt }
+  }
+  protected async stopRecordingOf(record: PageRecord, keep = false): Promise<string> {
+    const active = this.recordings.get(record)
+    if (!active) {
+      const finished = this.finishedRecordings.get(record.page.id) ?? fail('blocked', 'This page is not recording.')
+      this.finishedRecordings.delete(record.page.id)
+      return finished
+    }
+    active.stopping ??= (async () => {
+      try {
+        await record.automation.stopScreencast()
+        const video = await active.recording.finish()
+        if (video.length === 0) return fail('unavailable', 'The recording has no pictures: the page did not draw while it ran.')
+        return await this.dependencies.browserFiles!.save(record.page.workspace.threadId, 'recording', 'webm', video)
+      } finally {
+        this.recordings.delete(record)
+        active.release()
+        record.page.recording = null
+        if (this.pages.has(record.page.id)) this.publish(record)
+      }
+    })()
+    const path = await active.stopping
+    if (keep) this.finishedRecordings.set(record.page.id, path)
+    else this.finishedRecordings.delete(record.page.id)
+    return path
+  }
+  /** The user's Open developer tools (ADR-0220): Chromium's own, in a window of their own, for a page here. No agent tool opens them. */
+  devtools(payload: unknown) { return this.run(async () => {
+    this.fullBrowser()
+    const record = await this.owned(parse(browserRequestSchema, payload), false)
+    if (record.view.webContents.isDestroyed()) return fail('page-unavailable', t`This page has closed.`)
+    record.view.webContents.openDevTools({ mode: 'detach', activate: true })
   }) }
-  private destroy(record: PageRecord): Promise<void> {
+  /** The profile a new page names, refused in words when profiles are off or it was removed (ADR-0221). */
+  private async profileOf(id: string): Promise<BrowserProfile> {
+    const profile = await this.profileStore().find(id)
+    return profile ?? fail('unavailable', t`That browser profile was removed. Choose another, or open the page without one.`)
+  }
+  private profileStore(): BrowserProfiles {
+    const profiles = this.dependencies.parity ? this.dependencies.profiles : undefined
+    return profiles ?? fail('unavailable', t`Browser profiles are not on in this version of Sotto.`)
+  }
+  private importer() {
+    return this.dependencies.browserImport ?? { sources: () => findImportSources(), copy: (folder: string, target: CookieTarget) => {
+      const scratch = this.dependencies.importScratch ?? fail('unavailable', 'Copying sign-ins is not available in this build.')
+      return importCookies(folder, target, scratch)
+    } }
+  }
+  private async importSources() {
+    return (await this.importer().sources().catch(() => [])).map(({ id, browser, name }) => ({ id, browser, name }))
+  }
+  /** The user's profiles, and other browsers' profiles on this computer, by name only: their folders stay here (ADR-0221). */
+  profiles(payload: unknown) { return this.run(async () => {
+    parse(browserNoPayloadSchema, payload)
+    const store = this.profileStore()
+    return { profiles: await store.list(), sources: await this.importSources() }
+  }) }
+  /** The user's Add profile, copying another browser's sign-ins into it once when they chose one (ADR-0221). */
+  addProfile(payload: unknown) { return this.run(async () => {
+    const request = parse(browserAddProfileSchema, payload)
+    const store = this.profileStore()
+    const importer = this.importer()
+    const source = request.importFrom ? (await importer.sources().catch(() => [])).find(found => found.id === request.importFrom) : undefined
+    if (request.importFrom && !source) return fail('unavailable', t`That browser's profile is no longer on this computer. Nothing was added.`)
+    let profile: BrowserProfile
+    try { profile = await store.add(request.name) } catch (error) { if (error instanceof ProfileProblem) return fail('invalid-request', error.message); throw error }
+    if (!source) return { profile, imported: 0, skipped: 0 }
+    try {
+      return { profile, ...await importer.copy(source.folder, session.fromPartition(profilePartition(profile.id)).cookies) }
+    } catch {
+      // A failed copy leaves no half-made profile behind.
+      await this.forgetProfile(profile.id)
+      const browser = source.browser
+      return fail('unavailable', t({ message: `Sotto could not read the sign-ins from ${browser}. Close ${browser}, then try again. Nothing was added.`, comment: '{browser} is Firefox or Zen.' }))
+    }
+  }) }
+  /**
+   * The user's Remove: the profile's pages close, then its cookies and site data are deleted (ADR-0221). A list Sotto
+   * cannot read refuses first, so nothing closes or is deleted for a removal that could not be written.
+   */
+  removeProfile(payload: unknown) { return this.run(async () => {
+    const request = parse(browserRemoveProfileSchema, payload)
+    const store = this.profileStore()
+    try { await store.writable() } catch (error) { if (error instanceof ProfileProblem) return fail('blocked', error.message); throw error }
+    for (const record of [...this.pages.values()]) {
+      if (record.page.profile?.id !== request.id) continue
+      const { threadId, workspaceId } = record.page.workspace
+      await this.destroy(record)
+      this.dependencies.emit({ type: 'closed', threadId, workspaceId, pageId: record.page.id })
+    }
+    try { await this.forgetProfile(request.id) } catch (error) { if (error instanceof ProfileProblem) return fail('blocked', error.message); throw error }
+    return { profiles: await store.list(), sources: await this.importSources() }
+  }) }
+  /**
+   * Takes the profile off the list, then deletes its cookies and site data. In that order, a list that fails to change
+   * leaves the sign-ins as they were; data left behind is swept at the next start, as no profile names it.
+   */
+  private async forgetProfile(id: string): Promise<void> {
+    await this.profileStore().remove(id)
+    const stored = this.sessions.get(`profile:${id}`) ?? session.fromPartition(profilePartition(id))
+    await stored.clearData().catch(() => undefined)
+    await stored.clearStorageData().catch(() => undefined)
+    this.sessions.delete(`profile:${id}`)
+  }
+  /**
+   * The user's zoom (ADR-0222): the pane's control or Ctrl with =, - or 0. Chromium keeps zoom per site in a session, as
+   * Chrome does, so every page on that site in the working copy shows it, an agent's included; an agent's coordinates,
+   * screenshots and viewport stay in the page's CSS pixels at any zoom. The test iPhone keeps its own fit.
+   */
+  zoom(payload: unknown) { return this.run(async () => {
+    this.fullBrowser()
+    const request = parse(browserZoomSchema, payload)
+    const record = await this.owned(request, false)
+    if (record.page.device) return fail('blocked', t`The test iPhone keeps its own size.`)
+    this.zoomPage(record, request.zoom)
+    return this.publish(record)
+  }) }
+  private zoomPage(record: PageRecord, direction: 'in' | 'out' | 'reset'): void {
+    const contents = record.view.webContents
+    if (contents.isDestroyed() || record.page.device) return
+    contents.setZoomFactor(nextZoom(contents.getZoomFactor(), direction))
+    // A page's zoom is its site's in its session: every page on that site changes with it, and what an agent held changed.
+    const session = contents.session, host = hostOf(record.page.url)
+    for (const other of this.pages.values()) {
+      if (other.page.device || other.view.webContents.isDestroyed() || other.view.webContents.session !== session || hostOf(other.page.url) !== host) continue
+      other.generation++
+      other.automation.forgetRefs()
+      this.invalidate(other)
+      this.publish(other)
+    }
+  }
+  /** A thread's downloads this run, for the pane (ADR-0222). */
+  downloads(payload: unknown) { return this.run(async (): Promise<BrowserDownload[]> => {
+    this.fullBrowser()
+    const request = parse(toolTargetSchema, payload)
+    await this.owner(request.threadId, request.workspaceId)
+    return this.downloadStore().list(request.threadId)
+  }) }
+  /** The user's answer to a download: Save, Save as, Cancel, Open, Show in folder or Remove from the list (ADR-0222). */
+  download(payload: unknown) { return this.run(async () => {
+    this.fullBrowser()
+    const request = parse(browserDownloadActionSchema, payload)
+    await this.owner(request.threadId, request.workspaceId)
+    return this.downloadStore().act(request.threadId, request.downloadId, request.action)
+  }) }
+  /** What an agent may know of its thread's downloads: names and states, and a path only inside the thread's folder (ADR-0222). */
+  async agentDownloads(threadId: string): Promise<{ file: string; state: BrowserDownload['state']; byAgent: boolean; path?: string }[]> {
+    if (!this.downloadList) return []
+    const owner = await this.owner(threadId).catch(() => null)
+    return owner ? this.downloadList.agentView(threadId, owner.workingDirectory, pageId => this.sharedNow(pageId, threadId), (pageId, text) => this.masked(pageId, text)) : []
+  }
+  /**
+   * Threads their provider closed (archived or settled there) or deleted just now: a download still asking in one is
+   * cancelled, since nobody is left to answer it (ADR-0222, November 27 amendment). The user's Settle is not a close: it
+   * keeps running work and Undo brings it back, so a download in a settled thread still asks. One started later in a
+   * thread opened again waits.
+   */
+  threadsEnded(threadIds: readonly string[]): void {
+    if (this.disposed) return
+    const ended = new Set(threadIds)
+    this.downloadList?.cancelThreads(threadId => ended.has(threadId))
+  }
+  protected actionNote(record: PageRecord, since: number): string | undefined {
+    const threadId = record.page.workspace.threadId
+    const started = this.downloadList?.startedSince(threadId, record.page.id, since, pageId => this.sharedNow(pageId, threadId), (pageId, text) => this.masked(pageId, text)) ?? []
+    if (!started.length) return undefined
+    return `The page started downloading ${started.map(file => JSON.stringify(file)).join(', ')}. Sotto asks the user where to save it, and you are not told where it goes unless they save it in this thread's folder; browser_pages lists it.`
+  }
+  private downloadStore(): BrowserDownloads {
+    return this.downloadList ?? fail('unavailable', t`Downloads are not on in this version of Sotto.`)
+  }
+  /** The window's accent and motion setting for the agent's cursor (ADR-0222); every page draws it so from now on. */
+  cursorStyle(payload: unknown) { return this.run(async () => {
+    this.fullBrowser()
+    this.cursor = parse(browserCursorStyleSchema, payload)
+    for (const record of this.pages.values()) if (!record.page.device) record.automation.cursor = this.cursor
+  }) }
+  /** Loopback servers started from Sotto, for the pane and `browser_servers` (ADR-0220). */
+  localServers(payload: unknown) { return this.run(async () => {
+    this.fullBrowser()
+    parse(toolTargetSchema, payload)
+    return findLocalServers()
+  }) }
+  protected destroy(record: PageRecord): Promise<void> {
+    // A recording on a closing page is kept, as its record_stop would keep it, and no record_stop can ask for it now.
+    if (this.recordings.has(record)) void this.stopRecordingOf(record, true).then(() => this.finishedRecordings.delete(record.page.id), () => undefined)
+    this.finishedRecordings.delete(record.page.id)
     const slot = slotOf(record)
     if (this.desiredPageId[slot] === record.page.id) { this.desiredPageId[slot] = null; this.mountVersion[slot]++ }
     if (this.isMounted(record)) this.removeMountedView(slot)
-    for (const task of this.taskRecords.values()) if (task.pageId === record.page.id && ['working', 'paused'].includes(task.status)) {
-      task.status = 'failed'; task.summary = 'This browser page closed.'; task.output = null; task.thumbnail = null; task.evidence = []; this.publishTask(task)
-    }
-    this.invalidate(record)
+    // Closing says so with its own event; point mode simply goes with the page.
+    record.point = null
+    this.pointRequests.delete(record.page.id)
+    this.endTasks(record)
     record.automation.dispose()
     const lease = this.captureLeases.get(record)
     this.captureLeases.delete(record)
@@ -453,77 +671,6 @@ export class BrowserService extends ToolOperations {
       contents.close({ waitForBeforeUnload: false })
     })
   }
-  private publishTask(task: BrowserTask): BrowserTask {
-    task.updatedAt = Date.now()
-    const result = structuredClone(task)
-    if (!this.disposed) this.dependencies.emit({ type: 'task', task: result })
-    for (const listener of this.taskListeners) listener()
-    return result
-  }
-  private revoke(record: PageRecord): void {
-    record.page.sharedOrigin = null
-    this.invalidate(record)
-    record.automation.dispose()
-    for (const task of this.taskRecords.values()) if (task.pageId === record.page.id) {
-      task.output = null; task.thumbnail = null; task.evidence = []; this.publishTask(task)
-    }
-  }
-  private invalidate(record: PageRecord): void {
-    for (const task of this.taskRecords.values()) if (task.pageId === record.page.id && task.pendingAction) {
-      task.pendingAction = null; this.pending.delete(task.id)
-      task.output = 'The page changed. Request the action again.'
-      this.publishTask(task)
-    }
-  }
-  private task(request: ReturnType<typeof browserTaskRequestSchema.parse>): BrowserTask {
-    const task = this.taskRecords.get(request.taskId)
-    if (!task || task.threadId !== request.threadId || task.workspaceId !== request.workspaceId || task.pageId !== request.pageId) return fail('blocked', 'This browser task belongs to another thread or page.')
-    return task
-  }
-  private working(task: BrowserTask): void {
-    if (task.status !== 'working') fail('blocked', task.status === 'paused' ? 'Browser actions are paused. The user can resume them.' : 'This browser task has finished.')
-  }
-  private shared(record: PageRecord): void {
-    const actual = safeBrowserUrl(record.view.webContents.getURL())
-    if (!actual || !record.page.sharedOrigin || record.page.sharedOrigin !== new URL(record.page.url).origin || record.page.sharedOrigin !== new URL(actual).origin) fail('blocked', 'Ask the user to share this browser page before inspecting or interacting with it.')
-  }
-  private begin(record: PageRecord, description: string): BrowserTask {
-    if ([...this.taskRecords.values()].some(task => task.pageId === record.page.id && ['working', 'paused'].includes(task.status))) return fail('busy', 'Finish this page\'s current browser task first.')
-    if (this.taskRecords.size >= 64) {
-      const oldest = [...this.taskRecords.values()].find(task => ['completed', 'failed'].includes(task.status))
-      if (!oldest) return fail('busy', 'Finish a browser task before starting another.')
-      this.taskRecords.delete(oldest.id)
-    }
-    const task: BrowserTask = { id: randomUUID(), threadId: record.page.workspace.threadId, workspaceId: record.page.workspace.workspaceId, pageId: record.page.id, status: 'working', description, updatedAt: Date.now(), steps: [], thumbnail: null, summary: null, unchecked: [], pendingAction: null, output: null, evidence: [], device: record.page.device ?? null }
-    this.taskRecords.set(task.id, task)
-    return this.publishTask(task)
-  }
-  tasks(payload: unknown) { return this.run(async () => {
-    const request = parse(toolListRequestSchema, payload)
-    const owner = await this.owner(request.threadId, request.workspaceId)
-    const tasks = [...this.taskRecords.values()].filter(task => task.threadId === owner.threadId && task.workspaceId === owner.workspaceId)
-    for (const task of tasks) if (task.pendingAction && task.pendingAction.expiresAt < Date.now()) {
-      task.pendingAction = null; this.pending.delete(task.id); task.output = 'This browser action expired. Request it again.'; this.publishTask(task)
-    }
-    return structuredClone(tasks)
-  }) }
-  share(payload: unknown) { return this.run(async () => {
-    const request = parse(browserShareSchema, payload)
-    const record = await this.owned(request)
-    if (request.enabled && record.initial) return fail('blocked', t`Answer the request to open this page first.`)
-    record.page.sharedOrigin = request.enabled ? new URL(record.page.url).origin : null
-    record.madePrivate = !request.enabled
-    if (request.enabled) record.automation.observe()
-    if (!request.enabled) {
-      record.automation.dispose()
-      for (const task of this.taskRecords.values()) if (task.pageId === record.page.id) {
-        if (task.status === 'working') task.status = 'paused'
-        task.output = null; task.thumbnail = null; task.evidence = []; this.publishTask(task)
-      }
-      this.invalidate(record)
-    }
-    return this.publish(record)
-  }) }
   viewport(payload: unknown) { return this.run(async () => {
     const request = parse(browserViewportSchema, payload)
     const record = await this.owned(request)
@@ -573,27 +720,86 @@ export class BrowserService extends ToolOperations {
     record.selection = { id: randomUUID(), generation, capture: full, expiresAt: Date.now() + 5 * 60_000 }
     return { ...full, captureId: record.selection.id }
   }) }
-  startTask(payload: unknown) { return this.run(async () => {
-    const request = parse(browserStartTaskSchema, payload)
-    const record = await this.owned(request)
-    this.shared(record)
-    return this.begin(record, request.description)
-  }) }
-  agentOpen(payload: unknown) { return this.run(async (): Promise<BrowserAgentResult> => this.open(await this.agentRequest(payload))) }
   /**
-   * What an agent asked to open, as an address: a web address as it is, or an HTML file in the thread's folder at the
-   * loopback address Sotto serves it on (ADR-0085's October 27 amendment). Anything else is refused in words that say what
-   * happened and what to do, and opens nothing.
+   * Point at something (ADR-0154): the user's own action, so it needs neither sharing nor the browser grant. It
+   * turns on for a page the pane shows or is about to show; a page nobody shows answers false and nothing starts.
+   * Requests for a page are answered in the order they were made: an Off made while an On is still being checked
+   * leaves the On with nothing to do.
    */
-  private async agentRequest(payload: unknown): Promise<ReturnType<typeof browserCreateSchema.parse> & { description: string }> {
-    const request = parse(browserAgentOpenSchema, payload)
-    const url = safeBrowserUrl(request.url)
-    if (url) return { ...request, url }
-    const owner = await this.owner(request.threadId, request.workspaceId)
-    const opening = await this.filePages.open(request.url, owner.threadId, owner.workingDirectory)
-    if (!opening) return fail('invalid-request', 'Sotto\'s browser opens an http or https address without a user name or password, or an HTML file in this thread\'s folder. Nothing was opened.')
-    if (!opening.ok) return fail('blocked', opening.message)
-    return { ...request, url: opening.url }
+  point(payload: unknown) { return this.run(async () => {
+    const request = parse(browserPointModeSchema, payload)
+    if (!this.dependencies.pointAtSomething) return fail('unavailable', t`Point at something is not available in this version of Sotto.`)
+    const ticket = ++this.pointSessions
+    this.pointRequests.set(request.pageId, ticket)
+    const record = await this.owned(request, request.on)
+    if (!request.on) { this.endPoint(record, null); return { pointing: false } }
+    if (this.pointRequests.get(request.pageId) !== ticket) return { pointing: false }
+    if (!request.color) return fail('blocked', t`Point at something needs the theme's accent colour from the window.`)
+    const shown = this.isMounted(record) || this.desiredPageId.pane === record.page.id
+    if (record.page.device || record.page.status === 'unavailable' || !shown) return { pointing: false }
+    record.point ??= { session: ticket, color: request.color, live: false, picking: false }
+    this.startPoint(record)
+    return { pointing: true }
+  }) }
+  private emitPoint(record: PageRecord, point: BrowserPointState): void {
+    if (this.disposed || !this.pages.has(record.page.id)) return
+    const { threadId, workspaceId } = record.page.workspace
+    this.dependencies.emit({ type: 'point', threadId, workspaceId, pageId: record.page.id, point })
+  }
+  private focusWindow(record: PageRecord): void {
+    const shown = this.mounted.get('pane')
+    if (shown?.record === record && !shown.window.isDestroyed()) shown.window.webContents.focus()
+  }
+  /**
+   * Turns the overlay on for a page the user asked to point at, once the pane shows it, and gives the page the
+   * keyboard, so Tab moves through its own elements and Enter picks one.
+   */
+  private startPoint(record: PageRecord): void {
+    const point = record.point
+    if (!point || point.live || !this.isMounted(record)) return
+    // A window hidden or minimized before the page was shown in it shows no page either.
+    const shown = this.mounted.get(slotOf(record))
+    if (!shown || shown.window.isDestroyed() || !shown.window.isVisible() || shown.window.isMinimized()) { this.endPoint(record, 'hidden'); return }
+    point.live = true
+    const current = (): boolean => record.point === point
+    void record.automation.point(point.color, {
+      hover: element => { if (current() && !point.picking) this.emitPoint(record, { state: 'hover', ...element }) },
+      pick: target => { if (current() && !point.picking) { point.picking = true; void this.pick(record, point, target) } },
+    }).then(() => { if (current() && !point.picking && !record.view.webContents.isDestroyed()) record.view.webContents.focus() },
+      () => { if (current()) this.endPoint(record, 'unavailable') })
+  }
+  /** Point mode off. `reason` tells the window why, when it was not the window's own doing. */
+  private endPoint(record: PageRecord, reason: PointEnd | null): void {
+    // Whatever ends pointing, a navigation, a hide or Off, also makes a start still being checked for this page stale,
+    // so it cannot turn the overlay on once it is checked.
+    if (this.pages.has(record.page.id)) this.pointRequests.set(record.page.id, ++this.pointSessions)
+    const point = record.point
+    if (!point) return
+    record.point = null
+    if (point.live) void record.automation.unpoint()
+    if (reason) this.emitPoint(record, { state: 'ended', reason })
+  }
+  /**
+   * The user clicked an element, or pressed Enter on one: the overlay goes, the window gets the keyboard back for the
+   * comment, and the page is captured as it looks now, kept as the page's selection the way Comment on page keeps its
+   * capture. The session lasts until the picture is sent, so a hide, a navigation or Off meanwhile ends it, and
+   * nothing is sent for a page nobody shows.
+   */
+  private async pick(record: PageRecord, point: PointSession, target: PointTarget): Promise<void> {
+    const current = (): boolean => record.point === point && this.isMounted(record) && !record.view.webContents.isDestroyed()
+    try {
+      await record.automation.unpoint()
+      if (!current()) return
+      this.focusWindow(record)
+      const pointed = await record.automation.pointed(target)
+      if (!current()) return
+      if (!pointed) { this.endPoint(record, 'unavailable'); return }
+      const full = await record.automation.capture(record.page.url)
+      if (!current()) return
+      record.point = null
+      record.selection = { id: randomUUID(), generation: record.generation, capture: { ...full, element: pointed.element }, expiresAt: Date.now() + 5 * 60_000 }
+      this.emitPoint(record, { state: 'picked', capture: { ...full, captureId: record.selection.id, element: pointed.element }, box: pointed.box })
+    } catch { if (record.point === point) this.endPoint(record, 'unavailable') }
   }
   /**
    * `iphone_open`: the agent opens a URL on the thread's test iPhone (ADR-0045). A thread has one phone, so a phone
@@ -612,171 +818,13 @@ export class BrowserService extends ToolOperations {
     }
     return this.open({ ...request, device: 'iphone' })
   }) }
-  private async open(request: ReturnType<typeof browserCreateSchema.parse> & { description: string }): Promise<BrowserAgentResult> {
-    const page = await this.createPage(request, true)
-    const record = this.pages.get(page.id)!
-    const created = this.begin(record, request.description)
-    const task = this.taskRecords.get(created.id)!
-    return this.requestAction(record, task, { type: 'navigate', url: request.url })
-  }
-  private async requestAction(record: PageRecord, task: BrowserTask, action: BrowserAction): Promise<BrowserAgentResult> {
-    if (task.pendingAction) return fail('busy', 'A browser action is waiting for the user. Read the task before requesting another action.')
-    const generation = record.generation
-    const target = targeted(action) ? await record.automation.target(action) : undefined
-    this.working(task)
-    if (generation !== record.generation || task.pendingAction) return fail('blocked', 'The page changed. Inspect it and request the action again.')
-    if (!record.initial) this.shared(record)
-    // A browser grant answers navigate, click and type exactly as the user's own one-time answer would (ADR-0029).
-    if (grantCovers(action.type) && this.grants.active(record.page.workspace.threadId)) return this.perform(record, task, action, record.initial, target, true)
-    const where = record.page.device ? `on the test iPhone at ${record.page.url}` : `on ${record.page.url}`
-    const description = action.type === 'navigate' ? `${record.initial ? record.page.device ? 'Open this page on the test iPhone and share it with the thread' : 'Open and share this page with the thread' : 'Navigate this page'}: ${action.url}`
-      : action.type === 'click' ? `Click at ${action.x}, ${action.y} ${where}` : action.type === 'tap' ? `Tap at ${action.x}, ${action.y} ${where}`
-        : action.type === 'type' ? `Type ${JSON.stringify(action.text)} into the focused field ${where}` : action.type === 'key' ? `Press ${action.key} ${where}` : action.type
-    task.pendingAction = { id: randomUUID(), action, description, expiresAt: Date.now() + 5 * 60_000 }
-    this.pending.set(task.id, { generation: record.generation, url: record.page.url, initial: record.initial, ...(target ? { target } : {}) })
-    return { task: this.publishTask(task), approvalRequired: true }
-  }
-  action(payload: unknown) { return this.run(async (): Promise<BrowserAgentResult> => {
-    const request = parse(browserAgentActionSchema, payload)
-    const record = await this.owned(request)
-    const task = this.task(request)
-    this.working(task)
-    if (request.action.type !== 'navigate' || !record.initial) this.shared(record)
-    if (request.action.type === 'viewport' && record.page.device) return fail('blocked', 'The test iPhone keeps its own size.')
-    if (request.action.type === 'swipe' && Math.hypot(request.action.toX - request.action.x, request.action.toY - request.action.y) < SWIPE_MINIMUM) return fail('blocked', `A swipe must move at least ${SWIPE_MINIMUM} pixels. Use tap to tap.`)
-    if (this.executing.has(record.page.id)) return fail('busy', 'A browser action is still running.')
-    if (grantCovers(request.action.type)) return this.requestAction(record, task, request.action)
-    if (task.pendingAction) return fail('busy', 'Answer the pending browser action first.')
-    return this.perform(record, task, request.action)
-  }) }
-  controlTask(payload: unknown) { return this.run(async () => {
-    const request = parse(browserControlTaskSchema, payload)
-    await this.owned(request)
-    const task = this.task(request)
-    if (!['working', 'paused'].includes(task.status)) return fail('blocked', t`This browser task has finished.`)
-    task.status = request.control === 'pause' ? 'paused' : 'working'
-    if (request.control === 'pause') { task.pendingAction = null; this.pending.delete(task.id) }
-    return this.publishTask(task)
-  }) }
-  answerAction(payload: unknown) { return this.run(async () => {
-    const request = parse(browserAnswerActionSchema, payload)
-    const record = await this.owned(request)
-    const task = this.task(request), pending = task.pendingAction, scope = this.pending.get(task.id)
-    this.working(task)
-    if (!pending || pending.id !== request.actionId || !scope || pending.expiresAt < Date.now() || scope.generation !== record.generation || scope.url !== record.page.url) return fail('blocked', t`This browser request changed or expired. Ask the agent to try again.`)
-    if (request.forThread && !request.allow) return fail('blocked', t`Only an allowed action can be granted for the whole thread. Answer this one once.`)
-    if (this.executing.has(record.page.id)) return fail('busy', t`A browser action is still running.`)
-    task.pendingAction = null; this.pending.delete(task.id)
-    if (!request.allow) { task.output = 'The user declined this action.'; return this.publishTask(task) }
-    const threadId = record.page.workspace.threadId
-    if (request.forThread) {
-      this.grants.grant(threadId)
-      this.dependencies.emit({ type: 'browser-grant', threadId, grant: this.grantView(threadId) })
-      this.shareThreadPages(threadId)
-    }
-    try { return (await this.perform(record, task, pending.action, scope.initial, scope.target)).task }
-    finally { if (request.forThread) await this.performWaitingActions(threadId) }
-  }) }
-  /**
-   * The grant answers the thread's navigate, click and type requests that were already waiting when it was given,
-   * not only later ones: they asked before the grant existed, and leaving them to wait out their expiry would
-   * contradict it. Each still has to match the page it asked about; one that no longer does keeps asking, as it
-   * would have.
-   */
-  private async performWaitingActions(threadId: string): Promise<void> {
-    for (const task of [...this.taskRecords.values()]) {
-      const pending = task.pendingAction, scope = this.pending.get(task.id), record = this.pages.get(task.pageId)
-      if (task.threadId !== threadId || task.status !== 'working' || !pending || !grantCovers(pending.action.type) || !scope || !record || pending.expiresAt < Date.now()
-        || scope.generation !== record.generation || scope.url !== record.page.url || this.executing.has(record.page.id) || !this.grants.active(threadId)) continue
-      task.pendingAction = null; this.pending.delete(task.id)
-      // One action failing is that task's own failed step; it does not undo the answer the user just gave.
-      await this.perform(record, task, pending.action, scope.initial, scope.target, true).catch(() => undefined)
-    }
-  }
-  private async perform(record: PageRecord, task: BrowserTask, action: BrowserAction, initial = false, approvedTarget?: string, granted = false): Promise<BrowserAgentResult> {
-    if (this.executing.has(record.page.id)) return fail('busy', 'A browser action is still running.')
-    this.executing.add(record.page.id)
-    const generation = record.generation
-    const observedUrl = action.type === 'navigate' ? action.url : record.page.url
-    const guard = (checkGeneration = true): void => {
-      this.working(task)
-      if (checkGeneration && record.generation !== generation) fail('blocked', 'The page changed. Inspect it before trying again.')
-      if (record.view.webContents.isDestroyed() || !this.pages.has(record.page.id)) fail('page-unavailable', 'This page closed.')
-      if (!initial) this.shared(record)
-    }
-    try {
-      guard()
-      if (targeted(action) && (!approvedTarget || await record.automation.target(action) !== approvedTarget)) fail('blocked', 'The target changed. Inspect the page and request the action again.')
-      guard()
-      let output = '', image: string | undefined
-      if (action.type === 'navigate') {
-        record.initial = false
-        // An agent's new page is shared by its Open and share answer, or by the browser grant that stands for it.
-        if (initial) record.page.sharedOrigin = new URL(action.url).origin
-        this.load(record, action.url)
-        if (record.page.sharedOrigin) record.automation.observe()
-        output = 'Navigation started. Inspect the page after it finishes loading.'
-      } else if (action.type === 'inspect') output = await record.automation.inspect()
-      else if (action.type === 'screenshot') { const capture = await record.automation.capture(record.page.url); image = capture.image; output = JSON.stringify({ url: capture.url, width: capture.width, height: capture.height }) }
-      else {
-        await record.automation.input(action, guard)
-        if (action.type === 'viewport') { record.page.viewport = { width: action.width, height: action.height }; this.publish(record) }
-        output = `${action.type} completed.`
-      }
-      if (action.type !== 'navigate') guard(action.type === 'inspect' || action.type === 'screenshot')
-      if (action.type === 'screenshot') {
-        const evidence = record.automation.evidence(image!)
-        guard()
-        if (evidence) task.evidence = [...(task.evidence ?? []), { id: randomUUID(), at: Date.now(), url: record.page.url, viewport: record.page.viewport ?? null, ...evidence }].slice(-3)
-      }
-      // Revocation during an asynchronous capture must not release page evidence.
-      if (action.type !== 'navigate') guard(action.type === 'inspect' || action.type === 'screenshot')
-      const thumbnail = action.type === 'navigate' ? null : await record.automation.thumbnail(image).catch(() => null)
-      if (action.type !== 'navigate') guard(action.type === 'inspect' || action.type === 'screenshot')
-      if (record.page.sharedOrigin && task.status === 'working') task.thumbnail = thumbnail
-      task.output = output
-      const grantNote = granted ? ' Not asked: you let this thread use the browser without asking.' : ''
-      task.steps.push({ id: randomUUID(), action: action.type, status: 'completed', at: Date.now(), detail: action.type === 'type' ? `Entered text in the focused field.${grantNote}` : action.type === 'key' ? `Pressed ${action.key}.${grantNote}` : action.type === 'inspect' ? 'Inspected the page and recent console and network errors.' : granted ? `${output}${grantNote}` : output.slice(0, 2000), url: observedUrl, viewport: record.page.viewport ?? null })
-      task.steps = task.steps.slice(-40)
-      return { task: this.publishTask(task), output, ...(image ? { image } : {}), approvalRequired: false }
-    } catch (error) {
-      task.output = 'The browser action did not finish. Inspect the page before trying again.'
-      task.steps.push({ id: randomUUID(), action: action.type, status: 'failed', at: Date.now(), detail: task.output, url: observedUrl, viewport: record.page.viewport ?? null })
-      task.steps = task.steps.slice(-40); this.publishTask(task)
-      throw error
-    } finally { this.executing.delete(record.page.id); for (const listener of this.taskListeners) listener() }
-  }
-  waitForAction(taskId: string, actionId: string): Promise<BrowserTask | null> {
-    return new Promise(resolve => {
-      const check = (): void => {
-        if (this.disposed) { this.taskListeners.delete(check); clearTimeout(timer); resolve(null); return }
-        const task = this.taskRecords.get(taskId)
-        if (!this.disposed && task?.pendingAction?.id === actionId && task.pendingAction.expiresAt > Date.now()) return
-        const expired = task?.pendingAction?.id === actionId
-        if (expired) { task.pendingAction = null; this.pending.delete(taskId); task.output = 'This browser request expired. Ask the user before requesting it again.' }
-        if (task && this.executing.has(task.pageId)) return
-        this.taskListeners.delete(check)
-        if (timer) clearTimeout(timer)
-        if (expired && task) this.publishTask(task)
-        resolve(task ? structuredClone(task) : null)
-      }
-      this.taskListeners.add(check)
-      const timer = setTimeout(check, Math.max(0, (this.taskRecords.get(taskId)?.pendingAction?.expiresAt ?? Date.now()) - Date.now()) + 1)
-      check()
-    })
-  }
-  finishTask(payload: unknown) { return this.run(async () => {
-    const request = parse(browserFinishTaskSchema, payload)
-    await this.owned(request)
-    const task = this.task(request)
-    this.working(task)
-    if (this.executing.has(task.pageId) || task.pendingAction) return fail('busy', 'Finish the pending browser action first.')
-    task.status = request.status; task.summary = request.summary; task.unchecked = request.unchecked
-    task.pendingAction = null; this.pending.delete(task.id)
-    return this.publishTask(task)
-  }) }
   dispose(): void {
     this.disposed = true
+    // A download still waiting is cancelled and its part deleted now: nobody chose where it goes.
+    this.downloadList?.dispose()
+    for (const [record, active] of this.recordings) { active.recording.close(); active.release(); void record.automation.stopScreencast() }
+    this.recordings.clear()
+    this.finishedRecordings.clear()
     this.detach()
     for (const record of this.pages.values()) void this.destroy(record)
     for (const isolated of this.sessions.values()) {
@@ -784,10 +832,6 @@ export class BrowserService extends ToolOperations {
       void isolated.closeAllConnections().catch(() => undefined)
     }
     this.sessions.clear()
-    this.taskRecords.clear(); this.pending.clear()
-    this.grants.clear()
-    this.filePages.dispose()
-    for (const listener of this.taskListeners) listener()
-    this.taskListeners.clear()
+    this.disposeTasks()
   }
 }

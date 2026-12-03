@@ -1,34 +1,47 @@
 import { i18n } from '@lingui/core'
 import { msg, t } from '@lingui/core/macro'
 import type { AgentThreadPrompts } from '../../shared/threadPrompts'
+import type { AgentThreadWords } from '../../shared/threadWords'
 import { startsThread } from '../../shared/threadStarts'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { createReadStream } from 'node:fs'
+import { open } from 'node:fs/promises'
 import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import type { z } from 'zod'
-import { watcherHostProjectionSchema, type WatcherHostControl, type WatcherHostRead, type WatcherHostProjection, type WatcherRoomThreadInput } from '../../shared/watcherHost'
+import { watcherHostProjectionSchema, withWatcherProgress, type WatcherHostControl, type WatcherHostRead, type WatcherHostProjection, type WatcherRoomThreadInput } from '../../shared/watcherHost'
 import { watcherRoomInputs } from './watcherRoomInput'
 import { type WatcherIdentity, watcherResultFromHostV1, watcherToolSchemas } from '../../shared/watcher'
 import { DEFLATE_OFFER, deflateAccepted, SocketFrames } from '../../host/socketFrames'
-import { HOST_CANNOT_STAGE_FILES, isImageAttachment, PROVIDER_CONNECTION_NOTICES, PROVIDER_LABELS, providerConnectionNotice, agentAttachmentHandleSchema, agentThreadDetailResultSchema, agentAttachmentPreviewResultSchema, type AgentAttachmentContent, type AgentAttachmentHandle, type AgentAttachmentUpload, type AgentCommand, type AgentState, type AgentThreadDetail, type AgentThreadDetailDelta, type AgentThreadDetailUpdate, type AgentAttachmentPreviewRequest, type AgentAttachmentPreviewResult } from '../../shared/agents'
+import type { SocketDisconnectEvent } from '../../host/socketDisconnects'
+import { AGENT_MAX_VIDEO_BYTES, FILE_UPLOAD_MISMATCH, HOST_CANNOT_STAGE_FILES, HOST_CANNOT_STAGE_VIDEOS, isImageAttachment, VIDEO_TOO_LARGE, type AgentAttachmentFileUpload, PROVIDER_CONNECTION_NOTICES, PROVIDER_LABELS, providerConnectionNotice, agentAttachmentHandleSchema, agentThreadDetailResultSchema, agentAttachmentPreviewResultSchema, agentThreadMediaResultSchema, agentThreadMediaPartSchema, type AgentThreadMediaRequest, type AgentThreadMediaResult, type AgentThreadMediaPartRequest, type AgentThreadMediaPart, type AgentAttachmentContent, type AgentAttachmentHandle, type AgentAttachmentUpload, type AgentCommand, type AgentState, type AgentThreadDetail, type AgentThreadDetailDelta, type AgentThreadDetailUpdate, type AgentAttachmentPreviewRequest, type AgentAttachmentPreviewResult } from '../../shared/agents'
 import { applyAgentThreadDetailDelta } from '../../shared/agentThreadDetail'
 import type { StoredThreadEvent } from '../../shared/threadEvents'
 import { gitRefsPageSchema, type GitRefsPage, type GitRefsRequest } from '../../shared/gitRefs'
 import { gitChangedFilesSchema, type GitChangedFiles, type GitChangedFilesRequest } from '../../shared/gitChangedFiles'
-import { gitPullRequestResultSchema, type GitPullRequestRead, type GitPullRequestRequest } from '../../shared/gitPullRequests'
+import { gitPullRequestListResultSchema, gitPullRequestResultSchema, pullRequestConfirmationSchema, type GitPullRequestListRead, type GitPullRequestListRequest, type GitPullRequestRead, type GitPullRequestRequest, type PullRequestConfirmationRequest } from '../../shared/gitPullRequests'
 import { hostFoldersResultSchema, type HostFoldersRequest, type HostFoldersResult } from '../../shared/hostFolders'
-import { fileListingSchema, filePreviewSchema, filesResultSchema, type FileListing, type FileListRequest, type FilePreview, type FileRequest, type FilesResult } from '../../shared/files'
+import { fileLinkPreviewSchema, fileListingSchema, filePreviewSchema, filesResultSchema, linkedFileSchema, type LinkedFile, type LinkedFileRequest, type FileLinkPreview, type FileLinkRequest, type FileListing, type FileListRequest, type FilePreview, type FileRequest, type FilesResult } from '../../shared/files'
 import { gitListingSchema, gitReviewSchema, type GitChangeListing, type GitReview, type GitReviewRequest } from '../../shared/gitChanges'
 import { subagentAssignmentsPageSchema, subagentPageSchema, type SubagentAssignmentsPage, type SubagentAssignmentsRequest, type SubagentPage, type SubagentPageRequest } from '../../shared/subagents'
+import { antigravitySwarmBoardSchema, antigravitySwarmImageSchema, type AntigravitySwarmBoard, type AntigravitySwarmImage, type AntigravitySwarmImageRequest, type AntigravitySwarmReadRequest } from '../../shared/antigravitySwarm'
 import { toolsResultSchema, type ToolListRequest, type ToolsResult } from '../../shared/tools'
 import { hostSignInSchema, type HostSignIn } from '../../shared/hostProviders'
 import { OPENCODE_HOST_ANSWERS, type OpenCodeHostAnswer, type OpenCodeHostCall } from '../../shared/opencodeSignIn'
-import type { AgentThread, ProviderId } from '../../shared/agents'
+import type { AgentModel, AgentThread, ProviderId } from '../../shared/agents'
+import { immutableModels } from './activitySnapshots'
+import { antigravityCatalogGeminiModel } from './antigravityModels'
 import { CONNECT_FAILURES, WordedError, type FailureWords } from '../hosts/hostFailureWords'
-import { commandFromProtocolV1, protocolAgentCommandSchema, protocolAgentStateSchema, managementCommandRefusal, LEGACY_MANAGEMENT_ALLOWED_COMMANDS, LEGACY_MANAGEMENT_UPDATE, hostAttachmentContentSchema, hostIsNewer, hostIsOlder, hostHealthFeatures, hostPairingSchema, hostSessionSchema, hostHelloSchema, hostEventPageSchema, hostResponseSchema, hostPushSchema, hostReceiptSchema, hostStartHandoverSchema, hostActivityBodySchema, hostThreadPromptsSchema, PROVIDER_HOST_FEATURES, HOST_FILE_PART_BYTES } from '../../shared/hostProtocol'
+import { createThreadReassembly, type ThreadReassembly } from '../../shared/threadReassembly'
+import { noteThreadsReplaced } from '../../shared/threadListPatches'
+import { withKeptPartsPutBack, type HeldParts } from '../../shared/keptParts'
+import { commandFromProtocolV1, protocolAgentCommandSchema, protocolAgentStateSchema, managementCommandRefusal, LEGACY_MANAGEMENT_ALLOWED_COMMANDS, LEGACY_MANAGEMENT_UPDATE, hostAttachmentContentSchema, hostIsNewer, hostIsOlder, hostHealthFeatures, hostPairingSchema, hostSessionSchema, hostHelloSchema, hostEventPageSchema, hostResponseSchema, hostPushSchema, hostReceiptSchema, hostStartHandoverSchema, hostActivityBodySchema, hostThreadPromptsSchema, hostThreadWordsSchema, PROVIDER_HOST_FEATURES, HOST_FILE_PART_BYTES } from '../../shared/hostProtocol'
+import { detachedRunElsewhereStopSchema, type DetachedRunElsewhere, type RunMark } from '../../shared/agentMonitoring'
 import type { AgentActivity } from '../../shared/agentActivity'
+import { hostBrowserResultSchemas, type HostBrowserFrame, type HostBrowserMethod, type HostBrowserRequest, type HostBrowserResult } from '../../shared/hostBrowser'
+import type { BrowserEvent } from '../../shared/browser'
 import type { HostFeature, HostAnswerTarget, HostHello, HostOperation, HostPairing, HostSession, HostResponse, HostPush, HostEventPage, HostReceipt, HostErrorCode } from '../../shared/hostProtocol'
-import type { HostService, ClientIdentity, DelegationViewsChange, RequestAnswerRecovery } from './hostService'
+import type { HostService, ClientIdentity, CoordinationRemoteNewsPayload, CoordinationViewsChange, DelegationViewsChange, RequestAnswerRecovery } from './hostService'
 import { requestDraftProvider, requestDraftQuestions } from '../../shared/requestDrafts'
 import { compareOwlHostTarget } from '../../shared/hostUpdates'
 import { getReleaseTrack } from '../../shared/releaseTrack'
@@ -39,14 +52,35 @@ import { heldProviderOfWatcherRequest, heldProviderRefusedBy, heldWatcherRefusal
 import { heldProviderRefusal, heldProvidersOption, type HeldProviderNames, type HeldProviders } from '../../shared/heldProviders'
 import { hostMachineReportSchema, type HostMachineReport } from '../../shared/hostFacts'
 import { branchMoveStepTimeoutMs, type HostBranchMoveRequest } from '../../shared/branchMoves'
+import type { HostThreadMoveRequest } from '../../shared/threadMoves'
 import { HOST_UPDATE_ANSWER_DEADLINES_MS, hostUpdateAnswerSchema, type HostUpdateAnswer, type HostUpdateRequest } from '../../shared/hostSelfUpdate'
 import type { HostUpdateStep } from '../../shared/hostUpdates'
-import { projectOriginsSchema, type ProjectOrigins } from '../../shared/workerMachine'
+import { projectOriginsSchema, projectSetupResultSchema, type ProjectOrigins, type ProjectSetupRequest, type ProjectSetupResult } from '../../shared/workerMachine'
+import type { NextPromptEntry } from '../../shared/nextPrompt'
 import { desktopDefaultsReceiptSchema, type DesktopDefaultsInput, type DesktopDefaultsReceipt } from '../../shared/desktopDefaults'
-import type { DelegationRelayAsk, RelayedReply } from '../../shared/delegationRelay'
+import { heldPluginAccountCopiesSchema, pluginAccountCopyReceiptSchema, pluginAccountCopyRemovedSchema, type HeldPluginAccountCopy, type PluginAccountCopy, type PluginAccountCopyReceipt, type PluginAccountCopyRemoved, spendingReportsSchema, type SpendingReport } from '../../shared/pluginAccountCopies'
+import { gitHubSignInSchema, type GitHubSignIn } from '../../shared/plugins'
+import { model3dHostBytesSchema, model3dListSchema, model3dRemovalSchema, model3dViewOrNullSchema, type HostModelViews, type Model3dHostNews, type Model3dListed } from '../../shared/models3d'
+import { soundHostBytesSchema, soundViewOrNullSchema, type HostSoundViews, type SoundHostNews, type SoundView } from '../../shared/sounds'
+import type { DelegationRelayAsk, DelegationRemoteAsk, RelayedReply } from '../../shared/delegationRelay'
+import type { TellWatcherAnswer, WatcherTellPush } from '../../shared/tellWatcher'
 import type { DelegationNews } from '../../shared/delegation'
 import { delegationBriefSchema, delegationsReadSchema, type DelegationBrief, type DelegationsRead } from '../../shared/delegation'
-import { usageLocalClearRequestSchema, usageLocalClearResultSchema, usageLocalHostReadSchema, usageLocalQuerySchema, usageProviderIdSchema, usageProvidersBeforeMuse, type UsageLocalClearRequest, type UsageLocalClearResult, type UsageLocalHostRead, type UsageLocalQuery } from '../../shared/usageDashboard'
+import { coordinationReadSchema, coordinationReplySchema, type CoordinationExchangeView, type CoordinationNews, type CoordinationRead, type CoordinationReply } from '../../shared/threadCoordination'
+import type { CoordinationRelayAsk, CoordinationRelayedReply, CoordinationRemoteAsk } from '../../shared/threadCoordinationRelay'
+import type { CheckQueueEntry } from '../../shared/checkQueue'
+import { reportsUsageLimits, USAGE_LIMIT_PROVIDERS, usageLocalClearRequestSchema, usageLocalClearResultSchema, usageLocalHostReadSchema, usageLocalQuerySchema, usageProviderIdSchema, usageProvidersBeforeAntigravity, usageProvidersBeforeMuse, type UsageLocalClearRequest, type UsageLocalClearResult, type UsageLocalHostRead, type UsageLocalQuery } from '../../shared/usageDashboard'
+
+/** Answers read on every call, checked against schemas built once rather than on every call. */
+const keepCatalogModel = (model: AgentModel): boolean => model.providerId !== 'antigravity' || antigravityCatalogGeminiModel(model.id)
+const usageProviderIdsSchema = usageProviderIdSchema.array().max(usageProviderIdSchema.options.length)
+const signInAnswerSchema = hostSignInSchema.nullable()
+const fileListingResultSchema = filesResultSchema(fileListingSchema)
+const filePreviewResultSchema = filesResultSchema(filePreviewSchema)
+const fileLinkPreviewResultSchema = filesResultSchema(fileLinkPreviewSchema)
+const linkedFileResultSchema = filesResultSchema(linkedFileSchema)
+const gitListingResultSchema = toolsResultSchema(gitListingSchema)
+const gitReviewResultSchema = toolsResultSchema(gitReviewSchema)
 
 export const REMOTE_COMPOSE_UNSAVED = 'This host cannot save this draft yet. Your draft is kept on this computer and has not been saved on the host. Update the host.'
 const REMOTE_SEND_UNCERTAIN = msg`This draft may already have been sent. Your copy is kept on this computer. Check the original thread before sending again.`
@@ -104,15 +138,37 @@ export interface SocketHostServiceOptions {
    */
   crossMachineEnabled?: boolean
   /**
+   * Sotto's browser for a host's own threads (ADR-0198), as this computer's `paired-host-browser` and `quiet-browser` Owl
+   * answers say at start: only then does its hello accept `browser`, so the host sends it pages, tasks and pictures.
+   */
+  pairedHostBrowser?: boolean
+  /**
+   * A host thread's 3D models shown here (the Meshy plan's ticket 6, part 2), as this computer's `plugins` Owl answer says
+   * at start: only then does its hello accept `plugin-meshy-models`, so the host sends 3D models' lines and their news.
+   */
+  meshyModels?: boolean
+  /**
+   * A host thread's sounds shown here (the plugins plan's slice 12, part 4b), as this computer's `plugins` Owl answer
+   * says at start: only then does its hello accept `plugin-elevenlabs-sounds`, so the host sends sounds' lines and news.
+   */
+  elevenLabsSounds?: boolean
+  /**
+   * Whether this desktop wants a host's next prompts now (ADR-0173): present only while its `next-prompt` Owl answer is on,
+   * which is what makes its hello accept `next-prompts`; read on each connection, and `setNextPromptsWanted` tells a change.
+   */
+  nextPromptsWanted?: () => boolean
+  /**
    * This desktop relays a host's delegations to other machines (#1316): only then, and only with Work across machines on,
    * does its hello accept `delegation-relay`. Stable relays nothing and is asked nothing.
    */
   relaysDelegation?: boolean
+  /** Parent-to-parent thread coordination (ADR-0216 Slice 3; Owl only): accepts `thread-coordination-views` and `thread-coordination-relay`. */
+  parentCoordinationEnabled?: boolean
+  /** Antigravity native `/swarm` board reads (ADR-0223; Owl only): accepts `antigravity-swarm-board`. */
+  antigravitySwarmBoardEnabled?: boolean
   streamingPublishCost?: boolean
   /** The providers held to Owl on this run (ADR-0072); absent holds every one. */
   heldProviders?: HeldProviders
-  /** Muse's answer alone, from before the held set; `heldProviders` wins. */
-  museEnabled?: boolean
   /** The running packaged version, which may override the source manifest during stable packaging. */
   clientVersion?: string
   /**
@@ -142,11 +198,17 @@ export interface SocketHostServiceOptions {
    * in full on every open, which is what a reconnect needs (ADR-0025). Defaults to true.
    */
   catchUpEvents?: boolean
+  /** Whether this socket runs over the host's tailnet or an SSH forward, for disconnect diagnostics. */
+  route?: 'tailnet' | 'ssh'
+  /** Notes why this WebSocket closed (`socket-disconnect-diagnostics.jsonl`), privacy-safe stable reason codes only. */
+  onDisconnect?: (event: SocketDisconnectEvent) => void
 }
 /** The names of this computer, where a forward listens and plain HTTP may go. */
 const LOOPBACK: ReadonlySet<string> = new Set(['127.0.0.1', '[::1]', 'localhost'])
 /** An `afterSeq` past any sequence a host can reach: the host has no event after it, so it sends none. */
 const NO_EVENTS_AFTER = Number.MAX_SAFE_INTEGER
+/** A scope read's projection, read and kept as its answer arrived (`keepProjection`), so its caller does not read it twice. */
+class KeptProjection { constructor(readonly projection: WatcherHostProjection) {} }
 /** One field of a frame not yet read, or undefined when it is not an object. */
 const field = (value: unknown, key: string): unknown => value !== null && typeof value === 'object' ? (value as Record<string, unknown>)[key] : undefined
 /**
@@ -157,9 +219,19 @@ const field = (value: unknown, key: string): unknown => value !== null && typeof
 const refusal = (status: number, otherwise: string | FailureWords, code: HostErrorCode, pairingRequired = false): HostConnectionError =>
   status === 429 ? new HostConnectionError(CONNECT_FAILURES.busy(), 'busy') : status === 403 ? new HostConnectionError(CONNECT_FAILURES.refusedDevice(), 'forbidden')
     : new HostConnectionError(otherwise, code, undefined, pairingRequired)
+/** Known `HostPush['event']` names and error names, so disconnect diagnostics log only a bounded, stable vocabulary. */
+const KNOWN_ERROR_NAMES: ReadonlySet<string> = new Set(['Error', 'TypeError', 'RangeError', 'SyntaxError', 'HostConnectionError', 'ZodError'])
+const KNOWN_HOST_PUSH_EVENTS: ReadonlySet<string> = new Set<HostPush['event']>([
+  'watcher-state', 'watcher-progress', 'shell', 'detail', 'detail-delta', 'answer-receipt', 'error', 'host-update-step',
+  'delegations-changed', 'delegation-relay-ask', 'watcher-tell-ask', 'check-queue', 'next-prompts', 'next-prompt',
+  'browser', 'browser-frame', 'plugin-meshy-spending', 'plugin-elevenlabs-spending', 'plugin-meshy-models',
+  'plugin-elevenlabs-sounds', 'detached-runs-elsewhere', 'delegation-remote-news', 'coordination-changed',
+  'coordination-relay-ask', 'coordination-remote-news',
+])
 /** A transport cache, not a second coordinator. Losing a socket never replays a command. */
 export class SocketHostService implements HostService {
   private frames: SocketFrames | undefined
+  private listenerErrors = 0
   private session?: HostSession
   private cached?: AgentState
   /** Desktop-only feedback: old v1 hosts must receive their original strict connect packet. */
@@ -179,6 +251,8 @@ export class SocketHostService implements HostService {
    */
   private hostVersion: string | undefined
   private features: readonly string[] = []
+  /** What the host's health listed before it knew who was asking: what this listener offers some client, not yet this one. */
+  private listed: readonly string[] = []
   /** Threads being read whole because a delta did not follow the revision held, so a run of them costs one read. */
   private readonly resyncing = new Set<string>()
   /** Threads whose held detail a delta could not follow. Only a whole detail stored afterwards makes one current again. */
@@ -191,18 +265,68 @@ export class SocketHostService implements HostService {
    * asked for the whole thread again, behind the same backlog.
    */
   private readonly lateDetails = new Map<string, string>()
-  /** The model catalog this connection was last sent whole, under the revision the host named (ADR-0028, October 3 amendment). */
-  private catalog: { revision: number; models: unknown } | undefined
+  /**
+   * Each thread's whole read still on its way here, until its answer is held. A delta that arrives with the answer is
+   * handled first, since the answer is held only once its promise settles, so it waits for the read rather than reading
+   * the thread again (#1990).
+   */
+  private readonly reads = new Map<string, Promise<unknown>>()
+  /**
+   * The model catalog this connection was last sent whole, under the revision the host named (ADR-0028, October 3
+   * amendment), and once a shell naming it has been read, that reading frozen and owned (`certified`). A later shell naming
+   * the same revision is read without its catalog and handed the certified one, so no push or answer reads the catalog
+   * again or makes a new array of it, and everything downstream that compares catalogs meets the same array (#996).
+   */
+  private catalog: { revision: number; models: unknown; certified?: AgentModel[] } | undefined
+  /** Each raw shell `restoreCatalog` read with an empty catalog, by its `host`, and the catalog it is handed once read. */
+  private readonly readCatalogs = new WeakMap<object, AgentModel[]>()
+  /** The thread records this connection's shell pushes carried, which each push's changed records are put back on (#996). */
+  private pushedThreads: ThreadReassembly = createThreadReassembly()
+  /**
+   * The parts of the shell push this connection applied last, as it crossed with its kept parts put back, under its thread
+   * records' revision: what a later push's kept parts go back from (`kept-parts`, ADR-0028, November 10 amendment).
+   */
+  private pushedParts: HeldParts | null = null
+  /** The revision each raw shell `restoreCatalog` restored named, by its `host`, so its first reading can be kept. */
+  private readonly namedCatalogs = new WeakMap<object, number>()
   private cachedWatcher: WatcherHostProjection | undefined
+  /**
+   * The scope reads whose answers are kept as they arrive, beside the pushes around them, for a host that lists
+   * `watcher-progress`: it measures its next progress push from the projection such an answer carried.
+   */
+  private readonly projectionReads = new Set<string>()
   /** Native ownership is immutable; an omitted later shell must not reopen a held thread. */
   private readonly dormantProviderThreads = new Map<string, DormantProviderThread>()
   /** The providers held to Owl on this run, read once at start. */
   private readonly held: HeldProviders
-  private readonly watcherListeners = new Set<(projection: WatcherHostProjection) => void>()
+  private readonly watcherListeners = new Set<(projection: WatcherHostProjection | undefined) => void>()
   private readonly delegationListeners = new Set<(change: DelegationViewsChange) => void>()
+  private readonly coordinationViewListeners = new Set<(change: CoordinationViewsChange) => void>()
+  private readonly coordinationRelayListeners = new Set<(askId: string, ask: CoordinationRelayAsk) => void>()
+  private readonly heldCoordinationAsks: { readonly askId: string; readonly ask: CoordinationRelayAsk }[] = []
+  private readonly coordinationRemoteNewsListeners = new Set<(payload: CoordinationRemoteNewsPayload) => void>()
+  /** The host's check queue as it last pushed it (#1312), on this connection only; undefined before a push and once it closes. */
+  private checks: readonly CheckQueueEntry[] | undefined
+  /** The host's next prompts as it pushed them on this connection, by its own thread IDs (ADR-0173). */
+  private readonly nextPromptEntries = new Map<string, NextPromptEntry>()
+  private readonly nextPromptListeners = new Set<(entry: NextPromptEntry) => void>()
+  private readonly checkListeners = new Set<() => void>()
+  /** The detached runs the host last reported with marks none of its threads own (#2749), and who hears them change. */
+  private runsElsewhere: readonly DetachedRunElsewhere[] = []
+  private readonly runsElsewhereListeners = new Set<(runs: readonly DetachedRunElsewhere[]) => void>()
+  private readonly spendingListeners = new Set<(reports?: readonly SpendingReport[]) => void>()
+  private readonly elevenLabsSpendingListeners = new Set<(reports?: readonly SpendingReport[]) => void>()
+  private readonly modelListeners = new Set<(news: Model3dHostNews) => void>()
+  private readonly soundListeners = new Set<(news: SoundHostNews) => void>()
   private readonly relayListeners = new Set<(askId: string, ask: DelegationRelayAsk) => void>()
   /** Asks that came before anything listened, as when a host reads its relayed delegations again during this hello (#1316). */
   private readonly heldAsks: { readonly askId: string; readonly ask: DelegationRelayAsk }[] = []
+  private readonly tellListeners = new Set<(askId: string, ask: WatcherTellPush) => void>()
+  private readonly heldTells: { readonly askId: string; readonly ask: WatcherTellPush }[] = []
+  /** Who hears the host say a delegation it holds for one of this desktop's callers moved (#1316 part 2). */
+  private readonly remoteNewsListeners = new Set<(caller: string, news: DelegationNews, replies: readonly RelayedReply[]) => void>()
+  private readonly browserListeners = new Set<(change: BrowserEvent) => void>()
+  private readonly frameListeners = new Set<(frame: HostBrowserFrame) => void>()
   private readonly listeners = new Set<(state: AgentState) => void>()
   private readonly detailListeners = new Set<(detail: AgentThreadDetailUpdate) => void>()
   private readonly pending = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout>; command: boolean }>()
@@ -216,6 +340,8 @@ export class SocketHostService implements HostService {
   private shown = true
   /** The threads the host confirmed this connection observes: `observed` once its observe was answered, and nothing before. */
   private confirmedObserved: ReadonlySet<string> = new Set()
+  /** The observe the host has not answered yet, and the threads it names: each owed thread comes whole before its answer. */
+  private observing: { threadIds: ReadonlySet<string>; done: Promise<void> } | undefined
   private generation = 0
   private opening: AbortController | undefined
   private previewTail: Promise<unknown> = Promise.resolve()
@@ -301,7 +427,8 @@ export class SocketHostService implements HostService {
     const generation = ++this.generation
     this.opening?.abort()
     const opening = new AbortController(); this.opening = opening
-    this.frames?.close()
+    this.frames?.close('generation-replaced')
+    this.listenerErrors = 0
     // The host says what it speaks before anything is sent to it, so a host of another version is named
     // as one instead of answering a request it cannot read with a refusal or a closed socket.
     const healthResponse = await fetch(this.endpoint('/v1/health'), { signal: AbortSignal.any([opening.signal, AbortSignal.timeout(this.options.healthTimeoutMs ?? 15000)]), redirect: 'error' })
@@ -315,7 +442,7 @@ export class SocketHostService implements HostService {
       this.hostVersion = typeof advertised === 'string' ? advertised : undefined
       throw new HostConnectionError(this.mismatchWords(), 'version_mismatch')
     }
-    this.hostVersion = health.sottoVersion; this.features = []
+    this.hostVersion = health.sottoVersion; this.features = []; this.listed = health.features
     // A host that says it is another one is not sent this device's token at all.
     if (this.options.expectedHostId && health.hostId !== this.options.expectedHostId) throw new WrongHostError()
     const response = await fetch(this.endpoint('/v1/session'), { method: 'POST', headers: { Authorization: 'Bearer ' + this.options.token }, signal: AbortSignal.any([opening.signal, AbortSignal.timeout(15000)]), redirect: 'error' })
@@ -353,11 +480,14 @@ export class SocketHostService implements HostService {
     const opened = offered === 'refused' ? await upgrade(false) : offered
     if (opened === 'refused') throw new HostConnectionError(CONNECT_FAILURES.protocol(), 'invalid_request')
     this.frames = opened
-    if (generation !== this.generation) { this.frames.close(); throw new HostConnectionError(CONNECT_FAILURES.connectionClosed(), 'disconnected') }
+    if (generation !== this.generation) { this.frames.close('generation-replaced'); throw new HostConnectionError(CONNECT_FAILURES.connectionClosed(), 'disconnected') }
     try {
       // This desktop knows every provider Sotto has, OpenCode among them, so it accepts each one's feature (#1107); a provider
       // held on this run is hidden here as on this computer, by the held gate.
-      const accepted = (['client-liveness', 'detail-delta', 'message-aliases', 'client-updates', 'client-update-not-listed', 'answer-receipts', 'usage-history', 'usage-muse-opencode', 'model-catalog-revision', 'host-update', 'activity-bodies', ...Object.values(PROVIDER_HOST_FEATURES), ...this.options.watcherEnabled === true ? ['watcher-reads'] : [], ...this.options.crossMachineEnabled === true ? ['delegation-views'] : [], ...this.relays ? ['delegation-relay'] : []] as const).filter(feature => health.features.includes(feature))
+      // This connection holds no shell push's thread records yet, so the host's first push lists every one (#996).
+      // Nor any push's parts, so its first push keeps none (ADR-0028, November 10 amendment).
+      this.pushedThreads = createThreadReassembly(); this.pushedParts = null
+      const accepted = (['detached-runs-elsewhere', 'client-liveness', 'detail-delta', 'detail-read-held', 'message-aliases', 'client-updates', 'client-update-not-listed', 'answer-receipts', 'usage-history', 'usage-muse-opencode', 'usage-antigravity', 'usage-antigravity-no-limits', 'model-catalog-revision', 'host-update', 'activity-bodies', 'changed-thread-records', 'kept-parts', 'plugin-meshy-spending', 'plugin-elevenlabs-spending', ...Object.values(PROVIDER_HOST_FEATURES), ...this.options.watcherEnabled === true ? ['watcher-reads', 'watcher-tell', 'watcher-ready', 'watcher-progress'] : [], ...this.options.crossMachineEnabled === true ? ['delegation-views', 'check-queue-views'] : [], ...this.options.parentCoordinationEnabled === true ? ['thread-coordination-views', 'thread-coordination-relay'] : [], ...this.options.antigravitySwarmBoardEnabled === true ? ['antigravity-swarm-board'] : [], ...this.options.pairedHostBrowser === true ? ['browser'] : [], ...this.options.meshyModels === true ? ['plugin-meshy-models'] : [], ...this.options.elevenLabsSounds === true ? ['plugin-elevenlabs-sounds'] : [], ...this.options.nextPromptsWanted ? ['next-prompts'] : [], ...this.relays ? ['delegation-relay', 'delegation-relay-send', 'delegation-remote', 'delegation-branch-starts'] : []] as const).filter(feature => health.features.includes(feature))
       const accepts = { accepts: [...accepted] }
       const hello = this.read(hostHelloSchema, await this.call({ op: 'hello', afterSeq: this.catchesUp ? this.latestSeq : NO_EVENTS_AFTER, ...accepts }))
       if (hello.hostId !== session.hostId) throw new HostConnectionError(CONNECT_FAILURES.identityChangedConnect(), 'unauthenticated')
@@ -368,6 +498,8 @@ export class SocketHostService implements HostService {
         let page: HostEventPage = hello
         while (page.hasMore) page = await this.readEvents(this.latestSeq)
       }
+      // Told before the threads this window shows, which is when the host first looks at them for a next prompt (ADR-0173).
+      if (this.supportsNextPrompts) await this.call({ op: 'next-prompts-wanted', wanted: this.options.nextPromptsWanted!() }).catch(() => undefined)
       await this.observe(this.observed, this.shown)
       const pickedThreadId = this.options.getSelectedThreadId ? this.options.getSelectedThreadId() : selectedThreadId
       if (this.threadAvailable(pickedThreadId) && pickedThreadId && hello.shell.host.threads.some(thread => thread.id === pickedThreadId)) {
@@ -378,7 +510,7 @@ export class SocketHostService implements HostService {
       this.options.onConnectionChange?.(true)
       this.recoverDrafts()
       return hello
-    } catch (error) { this.frames?.close(); throw error }
+    } catch (error) { this.frames?.close('connect-failed'); throw error }
   }
   private disconnected(frames: SocketFrames): void {
     // Only the waiters on this connection: a late close of an earlier one says nothing about the one open now.
@@ -387,6 +519,9 @@ export class SocketHostService implements HostService {
     for (const resolve of waiters ?? []) resolve()
     this.cachedWatcher = undefined
     if (this.frames !== frames) return
+    const info = frames.lastClose
+    const pending = this.pending.size
+    const listenerErrors = this.listenerErrors
     this.frames = undefined
     this.resetComposeQueue()
     for (const [id, item] of this.pending) {
@@ -394,24 +529,70 @@ export class SocketHostService implements HostService {
       item.reject(new HostRequestUnanswered(item.command ? CONNECT_FAILURES.closedCommand() : CONNECT_FAILURES.closedRefresh(), 'closed', item.command ? id : undefined))
     }
     this.heldAsks.length = 0
+    this.heldTells.length = 0
+    this.heldCoordinationAsks.length = 0
     this.pending.clear(); this.lateDetails.clear(); this.behind.clear(); this.confirmedObserved = new Set()
+    if (info) {
+      try {
+        this.options.onDisconnect?.({
+          side: 'client',
+          ...(this.options.route ? { route: this.options.route } : {}),
+          pending,
+          ...(listenerErrors > 0 ? { listenerErrors } : {}),
+          ...info,
+        })
+      } catch { /* A listener's failure is its own. */ }
+    }
     if (this.cached) this.publish({ ...this.cached, stale: true })
     this.options.onConnectionChange?.(false)
     if (this.options.crossMachineEnabled === true) this.delegationsChanged({ connected: false })
+    if (this.options.parentCoordinationEnabled === true) this.coordinationViewsChanged({ connected: false })
+    // A queue read on a closed connection is not current: the machine's panel says nothing of it until the host pushes again.
+    if (this.checks !== undefined) { this.checks = undefined; this.checksChanged() }
+    // The runs it reported stay as it last reported them: they run on there, and the thread is not called at rest while
+    // its host is away. The host's next report replaces them, and the router lets them go when the host is removed.
+  }
+  private runsElsewhereChanged(runs: readonly DetachedRunElsewhere[]): void {
+    this.runsElsewhere = runs
+    for (const listener of [...this.runsElsewhereListeners]) { try { listener(runs) } catch { /* A listener's failure is its own. */ } }
+  }
+  private checksChanged(): void {
+    for (const listener of [...this.checkListeners]) { try { listener() } catch { /* A listener's failure is its own. */ } }
+  }
+  private nextPromptChanged(entry: NextPromptEntry): void {
+    if (entry.prompt === null) this.nextPromptEntries.delete(entry.threadId); else this.nextPromptEntries.set(entry.threadId, entry)
+    for (const listener of [...this.nextPromptListeners]) { try { listener(entry) } catch { /* A listener's failure is its own. */ } }
   }
   private delegationsChanged(change: DelegationViewsChange): void {
     for (const listener of [...this.delegationListeners]) { try { listener(change) } catch { /* A listener's failure is its own. */ } }
   }
+  private coordinationViewsChanged(change: CoordinationViewsChange): void {
+    for (const listener of [...this.coordinationViewListeners]) { try { listener(change) } catch { /* A listener's failure is its own. */ } }
+  }
   private receive(text: string): void {
     let raw: unknown
-    try { raw = JSON.parse(text) } catch { this.frames?.close(); return }
+    try { raw = JSON.parse(text) } catch { this.frames?.close('json-parse-failed'); return }
+    // A shell push's kept parts go back first, from the push this connection applied last, so every reading below meets the
+    // whole shell. One measured from another push, or naming a part that push did not have, should not happen: the shell is
+    // read whole, and the host's next push keeps nothing (ADR-0028, November 10 amendment).
+    const pushed = field(raw, 'event') === 'shell' ? this.withPushedParts(raw as Record<string, unknown>) : null
+    if (pushed === undefined) {
+      // Its catalog is remembered first, as every push's is: the host counts a catalog it carried as sent, so the shell read
+      // in its place names that revision without it (#2597). `models` and `modelsRevision` are never kept.
+      this.restoreCatalog(field(raw, 'state'))
+      // So is its event page: the host counts it as sent too, and neither the shell read nor a later push carries it (#2609).
+      // The push is not parsed on this path, so the page is read with its own schema.
+      const page = this.catchesUp ? hostEventPageSchema.safeParse(field(raw, 'eventPage')) : undefined
+      if (page?.success) this.pushedEvents(page.data)
+      void this.readShell().catch(() => this.frames?.close('shell-resync-failed', 'kept-parts')); return
+    }
     // Before any reading, so a catalog carried whole by an answer that arrives too late is still remembered.
     // A shell naming a catalog this connection does not hold cannot be shown, so the connection starts again, and its
     // hello carries the catalog whole (ADR-0028, October 16 amendment).
     const result = field(raw, 'result')
     const restored = field(raw, 'event') === 'shell' ? this.restoreCatalog(field(raw, 'state'))
       : this.restoreCatalog(result) && this.restoreCatalog(field(result, 'shell'))
-    if (!restored) { this.frames?.close(); return }
+    if (!restored) { this.frames?.close('catalog-missing'); return }
     const parsed = raw !== null && typeof raw === 'object' && 'event' in raw ? hostPushSchema.safeParse(raw) : hostResponseSchema.safeParse(raw)
     if (!parsed.success) { this.unreadable(raw); return }
     const message: HostResponse | HostPush = parsed.data
@@ -419,20 +600,68 @@ export class SocketHostService implements HostService {
       if ('event' in message) {
         // hostPushSchema has already read the shell and the detail with their own schemas, catalog required; a shell or a
         // detail can be megabytes, so neither is read a second time.
-        if (message.event === 'shell') { if (message.eventPage && this.catchesUp) { this.cacheEvents(message.eventPage); if (message.eventPage.hasMore) this.catchUp() } this.publish(message.state as AgentState, true) }
+        if (message.event === 'shell') {
+          if (message.eventPage && this.catchesUp) this.pushedEvents(message.eventPage)
+          const state = message.state as AgentState
+          this.adoptCatalog(field(raw, 'state'), state)
+          // The thread records that changed since the last shell push, put back on the records it carried (#996): those
+          // that did not change are the very records this client already read.
+          if (message.threads !== undefined) {
+            const threads = this.pushedThreads(message.threads)
+            // Measured from records this connection does not hold: the shell is read whole, and the host's next push lists
+            // every record.
+            if (threads === undefined) { void this.readShell().catch(() => this.frames?.close('shell-resync-failed', 'threads')); return }
+            state.host.threads = threads
+            const replaced = this.pushedThreads.lastReplaced()
+            if (replaced !== undefined && this.cached) noteThreadsReplaced(state.host, this.cached.host, replaced)
+          }
+          // Its parts, whole, go with the thread records it applied: a later push's kept parts are put back from them.
+          this.pushedParts = message.threads !== undefined && pushed ? { revision: message.threads.revision, top: pushed, host: pushed.host as Record<string, unknown> } : null
+          this.publish(state, true)
+        }
         else if (message.event === 'answer-receipt') { if (this.cacheAcceptedAnswer(message.acceptedAnswer) && this.cached) this.notifyState() }
         else if (message.event === 'watcher-state') {
           if (this.options.watcherEnabled === true && this.supportsWatcherReads && this.cached) {
             this.cachedWatcher = message.projection
-            for (const listener of this.watcherListeners) listener(message.projection)
+            for (const listener of [...this.watcherListeners]) { try { listener(message.projection) } catch { this.listenerErrors += 1 } }
+            this.notifyState()
+          }
+        }
+        // Pushed only to a desktop whose hello accepted `watcher-progress`: the projection held, with its progress moved on.
+        // One measured from a projection this connection does not hold is let go, so Watcher reads the projection again.
+        else if (message.event === 'watcher-progress') {
+          if (this.options.watcherEnabled === true && this.supportsWatcherProgress && this.cached) {
+            const held = this.cachedWatcher
+            const projection = held?.revision === message.progress.baseRevision ? withWatcherProgress(held, message.progress) : undefined
+            this.cachedWatcher = projection
+            for (const listener of [...this.watcherListeners]) { try { listener(projection) } catch { this.listenerErrors += 1 } }
             this.notifyState()
           }
         }
         else if (message.event === 'detail') this.cacheDetail(message.threadId, message.detail)
         else if (message.event === 'detail-delta') this.applyDelta(message.threadId, message.delta)
         // Sent only to a client whose hello accepts `host-update` (ADR-0088), for the update step it asked for.
-        else if (message.event === 'host-update-step') { for (const listener of this.updateSteps) listener(message.step) }
+        else if (message.event === 'host-update-step') { for (const listener of [...this.updateSteps]) { try { listener(message.step) } catch { this.listenerErrors += 1 } } }
         else if (message.event === 'delegations-changed') { if (this.supportsDelegationViews) this.delegationsChanged({ threadIds: message.threadIds }) }
+        // Pushed only to a desktop whose hello accepted `check-queue-views` (#1312), so only where Work across machines is on.
+        // Pushed only to a desktop whose hello accepted `plugin-meshy-spending`: what the host's own threads spent of its copies.
+        // Pushed only to a desktop whose hello accepted `plugin-meshy-models`: a host thread's 3D model, or records that went.
+        else if (message.event === 'plugin-meshy-models') { if (this.supportsPluginMeshyModels) for (const listener of [...this.modelListeners]) { try { listener(message.news) } catch { /* A listener's failure is its own. */ } } }
+        // Pushed only to a desktop whose hello accepted `plugin-elevenlabs-sounds`: a host thread's sound as its record changes.
+        else if (message.event === 'plugin-elevenlabs-sounds') { if (this.supportsPluginElevenLabsSounds) for (const listener of [...this.soundListeners]) { try { listener(message.news) } catch { /* A listener's failure is its own. */ } } }
+        else if (message.event === 'plugin-meshy-spending') { for (const listener of [...this.spendingListeners]) { try { listener(message.reports) } catch { /* A listener's failure is its own. */ } } }
+        // And the same for its ElevenLabs copies, pushed only to a desktop whose hello accepted `plugin-elevenlabs-spending`.
+        else if (message.event === 'plugin-elevenlabs-spending') { for (const listener of [...this.elevenLabsSpendingListeners]) { try { listener(message.reports) } catch { /* A listener's failure is its own. */ } } }
+        else if (message.event === 'detached-runs-elsewhere') this.runsElsewhereChanged(message.runs)
+        else if (message.event === 'check-queue') { if (this.options.crossMachineEnabled === true) { this.checks = message.checks; this.checksChanged() } }
+        // Pushed only to a desktop whose hello accepted `next-prompts` and that said it wants them (ADR-0173).
+        else if (message.event === 'next-prompts') {
+          const pushed = new Map(message.entries.map(entry => [entry.threadId, entry] as const))
+          // What the host no longer holds is let go here too, so a prompt it dropped while this desktop was away goes.
+          for (const [threadId, entry] of this.nextPromptEntries) if (!pushed.has(threadId)) this.nextPromptChanged({ ...entry, prompt: null })
+          for (const entry of pushed.values()) this.nextPromptChanged(entry)
+        }
+        else if (message.event === 'next-prompt') this.nextPromptChanged(message.entry)
         else if (message.event === 'delegation-relay-ask') {
           // A host pushes asks only to a desktop whose hello accepted the feature, so one may come before that hello's answer.
           if (this.relays) {
@@ -440,17 +669,64 @@ export class SocketHostService implements HostService {
             else for (const listener of [...this.relayListeners]) { try { listener(message.askId, message.ask) } catch { /* A listener's failure is its own. */ } }
           }
         }
+        else if (message.event === 'watcher-tell-ask') {
+          // Pushed only to a desktop whose hello accepted `watcher-tell`, so one may come before that hello's answer.
+          if (this.options.watcherEnabled === true) {
+            if (!this.tellListeners.size) { if (this.heldTells.length < 64) this.heldTells.push({ askId: message.askId, ask: message.ask }) }
+            else for (const listener of [...this.tellListeners]) { try { listener(message.askId, message.ask) } catch { /* A listener's failure is its own. */ } }
+          }
+        }
+        // Pushed only to a desktop whose hello accepted `browser` (ADR-0198); a picture only while this desktop watches its page.
+        else if (message.event === 'browser') { if (this.supportsBrowser) for (const listener of [...this.browserListeners]) { try { listener(message.change) } catch { /* A listener's failure is its own. */ } } }
+        else if (message.event === 'browser-frame') { if (this.supportsBrowser) for (const listener of [...this.frameListeners]) { try { listener(message.frame) } catch { /* A listener's failure is its own. */ } } }
+        else if (message.event === 'delegation-remote-news') {
+          // Only to a desktop whose hello accepted `delegation-remote` (#1316 part 2).
+          if (this.supportsDelegationRemote) for (const listener of [...this.remoteNewsListeners]) {
+            try { listener(message.caller, message.news, message.replies ?? []) } catch { /* A listener's failure is its own. */ }
+          }
+        }
+        else if (message.event === 'coordination-changed') {
+          if (this.supportsCoordinationViews) this.coordinationViewsChanged({ threadIds: message.threadIds })
+        }
+        else if (message.event === 'coordination-relay-ask') {
+          if (this.options.parentCoordinationEnabled === true) {
+            if (!this.coordinationRelayListeners.size) {
+              if (this.heldCoordinationAsks.length < 64) this.heldCoordinationAsks.push({ askId: message.askId, ask: message.ask })
+            } else {
+              for (const listener of [...this.coordinationRelayListeners]) {
+                try { listener(message.askId, message.ask) } catch { /* A listener's failure is its own. */ }
+              }
+            }
+          }
+        }
+        else if (message.event === 'coordination-remote-news') {
+          if (this.supportsCoordinationRelay) {
+            const payload: CoordinationRemoteNewsPayload = {
+              callerThreadId: message.callerThreadId,
+              callerHostId: message.callerHostId,
+              news: message.news,
+              ...(message.replies ? { replies: message.replies } : {}),
+              ...(message.exchange ? { exchange: message.exchange } : {}),
+            }
+            for (const listener of [...this.coordinationRemoteNewsListeners]) {
+              try { listener(payload) } catch { /* A listener's failure is its own. */ }
+            }
+          }
+        }
         else { this.pushErrorThread = message.threadId ?? null; if (message.threadId) this.tooLarge.add(message.threadId); this.options.onPushError?.(message.error.message) }
       } else {
         const pending = this.pending.get(message.id)
         if (!pending) { this.lateDetail(message); return }
         this.pending.delete(message.id); clearTimeout(pending.timer)
-        if (message.ok) pending.resolve(message.result)
+        if (message.ok) pending.resolve(this.projectionReads.delete(message.id) ? this.keepProjection(message.result) : message.result)
         // A host of another version refusing a request as unreadable is version skew, not a bad request.
         else if (message.error.code === 'invalid_request' && this.skewed()) pending.reject(new HostConnectionError(this.mismatchWords(), 'version_mismatch', pending.command ? message.id : undefined))
         else pending.reject(new HostConnectionError(message.error.message, message.error.code, pending.command ? message.id : undefined))
       }
-    } catch { this.frames?.close() }
+    } catch (error) {
+      const detail = error instanceof Error ? (KNOWN_ERROR_NAMES.has(error.name) ? error.name : 'Error') : undefined
+      this.frames?.close('receive-error', detail)
+    }
   }
   /**
    * A message this client cannot read. From a host of the same version it is a broken stream, and the
@@ -458,13 +734,30 @@ export class SocketHostService implements HostService {
    * version sentence, or the sentence is reported the way a push error is, and the connection stays up.
    */
   private unreadable(raw: unknown): void {
-    if (!this.skewed()) { this.frames?.close(); return }
+    const kind = field(raw, 'event')
+    const detail = typeof kind === 'string' ? (KNOWN_HOST_PUSH_EVENTS.has(kind) ? kind : 'unknown-event')
+      : field(raw, 'id') !== undefined ? 'response' : undefined
+    if (!this.skewed()) { this.frames?.close('unreadable-message', detail); return }
     const id = raw !== null && typeof raw === 'object' && 'id' in raw && typeof raw.id === 'string' ? raw.id : undefined
     const pending = id === undefined ? undefined : this.pending.get(id)
     // The sentence names no thread and no shell, so no arrival clears it; only a new connection does.
     if (id === undefined || !pending) { this.pushErrorThread = undefined; this.options.onPushError?.(this.mismatch()); return }
     this.pending.delete(id); clearTimeout(pending.timer)
     pending.reject(new HostConnectionError(this.mismatchWords(), 'version_mismatch', pending.command ? id : undefined))
+  }
+  /**
+   * A shell push's state with its kept parts put back from the parts this connection holds (`withKeptPartsPutBack`), placed
+   * back on `raw` so the catalog and the schemas read it whole. Null for a state that is not an object, which the schema
+   * refuses; undefined when it kept parts this connection cannot put back.
+   */
+  private withPushedParts(raw: Record<string, unknown>): Record<string, unknown> | null | undefined {
+    const state = raw.state
+    if (state === null || typeof state !== 'object' || Array.isArray(state)) return null
+    const host = (state as Record<string, unknown>).host
+    if (host === null || typeof host !== 'object' || Array.isArray(host)) return null
+    const whole = withKeptPartsPutBack<Record<string, unknown>>(state as { host: object }, field(raw.threads, 'base'), this.pushedParts)
+    if (whole !== undefined) raw.state = whole
+    return whole
   }
   /** Keeps the answer to a thread read that timed out, as the answer in time would have been kept. */
   private lateDetail(message: HostResponse): void {
@@ -479,17 +772,43 @@ export class SocketHostService implements HostService {
    * Puts a shell's model catalog back as the host wrote it. A shell naming the revision this connection was last sent
    * whole leaves `models` out; one carrying it is remembered. The revision itself is the wire's, and goes no further.
    * False for a shell naming a revision this connection was never sent.
+   *
+   * Once a catalog has been read, a shell naming its revision is read with an empty catalog instead and handed that
+   * reading afterwards (`adoptCatalog`), so no shell reads the catalog again and every one carries the same frozen array:
+   * a push, a command's answer and a `shell` read alike (#996). The raw `host` object is the key, for the schema reads it
+   * when the push arrives or when the caller reads the answer.
    */
   private restoreCatalog(shell: unknown): boolean {
     const host = field(shell, 'host')
     const revision = field(host, 'modelsRevision')
     if (typeof revision !== 'number') return true
     const wire = host as { models?: unknown; modelsRevision?: unknown }
-    if (wire.models !== undefined) this.catalog = { revision, models: wire.models }
+    // A revision names one content, so a catalog carried whole again under the revision already read keeps that reading.
+    if (wire.models !== undefined) this.catalog = { revision, models: wire.models, ...this.catalog?.revision === revision && this.catalog.certified ? { certified: this.catalog.certified } : {} }
+    else if (this.catalog?.revision === revision && this.catalog.certified) { wire.models = []; this.readCatalogs.set(wire, this.catalog.certified) }
     else if (this.catalog?.revision === revision) wire.models = this.catalog.models
     else return false
+    this.namedCatalogs.set(wire, revision)
     delete wire.modelsRevision
     return true
+  }
+  /**
+   * After a shell restored by `restoreCatalog` is read: the catalog already read for its revision in place of the empty
+   * one it was read with, or, the first time its revision is read, that reading, frozen and kept as the revision's.
+   */
+  private adoptCatalog(raw: unknown, read: unknown): void {
+    const wire = field(raw, 'host'), host = field(read, 'host') as AgentState['host'] | undefined
+    if (wire === null || typeof wire !== 'object' || !host) return
+    const held = this.readCatalogs.get(wire)
+    if (held) { host.models = held; return }
+    const revision = this.namedCatalogs.get(wire), catalog = this.catalog
+    // A host from before November 21, 2026 still lists the Claude and GPT models its agy offers; Antigravity is Gemini only (ADR-0212).
+    if (revision !== undefined && catalog?.revision === revision) {
+      host.models = catalog.certified ??= immutableModels(host.models.filter(keepCatalogModel))
+      return
+    }
+    // Legacy full shells without `modelsRevision` get the same Gemini-only filter without extra copying when already clean.
+    if (Array.isArray(host.models) && !host.models.every(keepCatalogModel)) host.models = immutableModels(host.models.filter(keepCatalogModel))
   }
   /** Whether the host runs another Sotto version than this client, by what it advertised. */
   private skewed(): boolean { return this.hostVersion !== undefined && this.hostVersion !== this.clientVersion }
@@ -524,7 +843,7 @@ export class SocketHostService implements HostService {
   /** Reads what the host answered; from a host of another version, an answer this client cannot read is named as skew. */
   private read<T>(schema: z.ZodType<T>, value: unknown): T {
     const parsed = schema.safeParse(value)
-    if (parsed.success) return parsed.data
+    if (parsed.success) { this.adoptCatalog(value, parsed.data); this.adoptCatalog(field(value, 'shell'), field(parsed.data, 'shell')); return parsed.data }
     if (this.skewed()) throw new HostConnectionError(this.mismatchWords(), 'version_mismatch')
     throw parsed.error
   }
@@ -540,9 +859,11 @@ export class SocketHostService implements HostService {
     const held = this.details.get(threadId)
     if (held && delta.revision <= held.revision) return
     const applied = held ? applyAgentThreadDetailDelta(held, delta) : null
+    const reading = applied === null ? this.reads.get(threadId) : undefined
+    if (reading) { void reading.then(() => { this.applyDelta(threadId, delta) }, () => { this.behind.add(threadId); this.resync(threadId) }); return }
     if (applied === null) { this.behind.add(threadId); this.resync(threadId); return }
     this.details.set(threadId, applied)
-    for (const listener of this.detailListeners) listener(structuredClone(delta))
+    for (const listener of [...this.detailListeners]) { try { listener(structuredClone(delta)) } catch { this.listenerErrors += 1 } }
     if (this.pushErrorThread === threadId) this.clearPushError()
   }
   /**
@@ -565,6 +886,8 @@ export class SocketHostService implements HostService {
     this.tooLarge.add(threadId); this.pushErrorThread = threadId; this.options.onPushError?.(error.message)
     return true
   }
+  /** Keeps the event page a shell push carried, and reads on when the page says there is more. */
+  private pushedEvents(page: HostEventPage): void { this.cacheEvents(page); if (page.hasMore) this.catchUp() }
   private catchUp(): void {
     if (this.catchup) return
     const task = (async () => {
@@ -653,8 +976,17 @@ export class SocketHostService implements HostService {
     this.notifyState()
     if (this.pushErrorThread === null) this.clearPushError()
   }
-  /** New acceptance evidence changes recovery, but does not mean an unreadable shell has arrived. */
-  private notifyState(): void { for (const listener of this.listeners) listener(this.state()) }
+  /**
+   * New acceptance evidence changes recovery, but does not mean an unreadable shell has arrived. Listeners are handed
+   * `view()`, read in place as a local host's broadcast is: the router, the only one, reads a few fields of it and builds
+   * what it publishes from its own read. A whole copy of the shell with every held detail laid over it was made on every
+   * push, up to twenty a second while anything on the host streamed (#996).
+   */
+  private notifyState(): void {
+    if (!this.listeners.size) return
+    const view = this.view()
+    for (const listener of [...this.listeners]) { try { listener(view) } catch { this.listenerErrors += 1 } }
+  }
   private clearPushError(): void { this.pushErrorThread = undefined; this.options.onPushErrorCleared?.() }
   private cacheDetail(threadId: string, detail: AgentThreadDetail | null): void {
     if (detail && detail.threadId !== threadId) throw new HostConnectionError(t`The host returned a different thread. Refresh before continuing.`, 'invalid_request')
@@ -662,7 +994,7 @@ export class SocketHostService implements HostService {
     const current = this.details.get(threadId)
     if (detail && current && detail.revision < current.revision) return
     this.details.set(threadId, detail); this.tooLarge.delete(threadId); this.behind.delete(threadId)
-    if (detail) for (const listener of this.detailListeners) listener(detail)
+    if (detail) for (const listener of [...this.detailListeners]) { try { listener(detail) } catch { this.listenerErrors += 1 } }
     if (this.pushErrorThread === threadId) this.clearPushError()
   }
   private sameGeneration(generation: number): void { if (generation !== this.generation) throw new HostConnectionError(CONNECT_FAILURES.earlierConnection(), 'disconnected') }
@@ -684,7 +1016,7 @@ export class SocketHostService implements HostService {
   }
   shell(): AgentState {
     if (!this.cached) throw new Error(t`Connect to the host before reading its state.`)
-    return this.withRetained(structuredClone(this.cached))
+    return this.withRetained(structuredClone(this.cached), this.retainedDrafts.list(this.retainedHostId()))
   }
   /**
    * The shell without a copy of the host's push, for a reader that only reads: the router building what it publishes, a
@@ -694,12 +1026,15 @@ export class SocketHostService implements HostService {
    */
   view(): AgentState {
     if (!this.cached) throw new Error(t`Connect to the host before reading its state.`)
-    return this.withRetained({ ...this.cached })
+    return this.withRetained({ ...this.cached }, this.retainedDrafts.read(this.retainedHostId()))
   }
-  /** The shell as this desktop shows it: the drafts it holds for the host laid over the host's own state. */
-  private withRetained(state: AgentState): AgentState {
+  /**
+   * The shell as this desktop shows it: the drafts it holds for the host laid over the host's own state. `drafts` are copies
+   * for `shell`, whose caller may change what it is given, and the store's own for `view`, whose reader only reads.
+   */
+  private withRetained(state: AgentState, drafts: readonly Readonly<RetainedDraft>[]): AgentState {
     state.notice = this.quietConnectionNotices.get(state.notice) ?? state.notice
-    for (const edit of this.retainedDrafts.list(this.retainedHostId())) {
+    for (const edit of drafts) {
       const draft = edit.saved && edit.hostDraftId ? { ...edit.draft, draftId: edit.hostDraftId } : edit.draft
       state.threadDrafts = [...(state.threadDrafts ?? []).filter(draft => draft.threadId !== edit.draft.threadId), draft]
       if (edit.saved && edit.hostDraftId) state.threadDraftPersistence = [...(state.threadDraftPersistence ?? []).filter(item => item.threadId !== draft.threadId),
@@ -711,14 +1046,17 @@ export class SocketHostService implements HostService {
     }
     const refusal = this.recoveryError
     if (refusal && !state.error) {
-      const edit = this.retainedDrafts.get(this.retainedHostId(), refusal.threadId)
+      const edit = drafts.find(item => item.draft.threadId === refusal.threadId)
       if (edit && !edit.saved && edit.draft.draftId === refusal.draftId) state.error = refusal.message
     }
-    if (!state.error && this.retainedDrafts.list(this.retainedHostId()).some(edit => edit.sendAttempt)) state.error = i18n._(REMOTE_SEND_UNCERTAIN)
+    if (!state.error && drafts.some(edit => edit.sendAttempt)) state.error = i18n._(REMOTE_SEND_UNCERTAIN)
     return state
   }
   threadDetail(threadId: string): AgentThreadDetail | null { if (!this.threadAvailable(threadId)) return null; return structuredClone(this.details.get(threadId) ?? null) }
-  events(afterSeq: number, threadId?: string): StoredThreadEvent[] { return structuredClone([...this.storedEvents.values()].filter(event => this.threadAvailable(event.threadId) && event.seq > afterSeq && (!threadId || event.threadId === threadId)).sort((a, b) => a.seq - b.seq)) }
+  events(afterSeq: number, threadId?: string, limit?: number): StoredThreadEvent[] {
+    const events = [...this.storedEvents.values()].filter(event => this.threadAvailable(event.threadId) && event.seq > afterSeq && (!threadId || event.threadId === threadId)).sort((a, b) => a.seq - b.seq)
+    return structuredClone(limit !== undefined && limit >= 0 ? events.slice(0, limit) : events)
+  }
   subscribe(listener: (state: AgentState) => void): () => void { this.listeners.add(listener); return () => this.listeners.delete(listener) }
   subscribeThreadDetail(listener: (detail: AgentThreadDetailUpdate) => void): () => void { this.detailListeners.add(listener); return () => this.detailListeners.delete(listener) }
   async readShell(): Promise<AgentState> { const generation = this.generation, epoch = this.snapshotEpoch; const state = this.read(protocolAgentStateSchema, await this.call({ op: 'shell' })); this.sameGeneration(generation); if (epoch === this.snapshotEpoch) this.publish(state, true); return this.shell() }
@@ -745,7 +1083,19 @@ export class SocketHostService implements HostService {
     const state = this.read(protocolAgentStateSchema, await this.call({ op: 'check-answer', answer }))
     this.sameGeneration(generation); this.publish(state)
   }
-  async readThreadDetail(threadId: string): Promise<AgentThreadDetail | null> { if (!this.threadAvailable(threadId)) return null; const generation = this.generation; const detail = this.read(agentThreadDetailResultSchema, await this.call({ op: 'detail', threadId })); this.sameGeneration(generation); this.cacheDetail(threadId, detail); return this.threadDetail(threadId) }
+  async readThreadDetail(threadId: string): Promise<AgentThreadDetail | null> {
+    if (!this.threadAvailable(threadId)) return null
+    const generation = this.generation
+    // The answer itself is what a waiting delta waits on, so the read takes no more turns to settle than it did: what
+    // follows a failed read, such as a resync's end, happens when it did (#1990). Its own continuation holds the answer
+    // before a waiting delta's, which was made after it.
+    const answer = this.call({ op: 'detail', threadId })
+    this.reads.set(threadId, answer)
+    let result: unknown
+    try { result = await answer } finally { if (this.reads.get(threadId) === answer) this.reads.delete(threadId) }
+    const detail = this.read(agentThreadDetailResultSchema, result); this.sameGeneration(generation); this.cacheDetail(threadId, detail)
+    return this.threadDetail(threadId)
+  }
   async readEvents(afterSeq: number, threadId?: string): Promise<HostEventPage> { if (!this.threadAvailable(threadId)) return { events: [], latestSeq: this.latestSeq, hasMore: false }; const page = this.read(hostEventPageSchema, await this.call({ op: 'events', afterSeq, ...(threadId ? { threadId } : {}) })); this.cacheEvents(page, threadId === undefined); return page }
   /** Observing a thread again lets one the host found too large be tried again: the host sends whole each observed thread this client does not hold. */
   /** `shown`: false while this desktop's window is behind another app (ADR-0092); absent, its threads are shown. */
@@ -755,19 +1105,43 @@ export class SocketHostService implements HostService {
     this.observed = requested; this.confirmedObserved = new Set(); this.shown = shown
     for (const id of threadIds) this.tooLarge.delete(id)
     // A host from before the seen record refuses a field it does not know, and counts every observed thread as shown.
-    await this.call({ op: 'observe', threadIds, ...(!shown && this.features.includes('failure-seen') ? { shown: false as const } : {}) })
-    if (this.observed === requested) this.confirmedObserved = new Set(requested)
+    const call = this.call({ op: 'observe', threadIds, ...(!shown && this.features.includes('failure-seen') ? { shown: false as const } : {}) })
+    const observing = this.observing = { threadIds: new Set(requested), done: call.then(() => { if (this.observed === requested) this.confirmedObserved = new Set(requested) }) }
+    try { await observing.done } finally { if (this.observing === observing) this.observing = undefined }
+  }
+  /**
+   * A thread's history as the window asks for it (#996). A thread this connection follows is answered from the copy the
+   * host's pushes keep current, and one an unanswered observe names from the copy that observe brings: the host sends
+   * each newly observed thread whole before it answers. Anything else is read from the host. Reading each of them again
+   * cost a whole-thread download as a thread came on screen and as the window caught up on one it already held. The
+   * copy is not made again: the router builds the window's own from it, and the window is sent a serialized one.
+   */
+  async windowDetail(threadId: string): Promise<AgentThreadDetail | null> {
+    if (!this.threadAvailable(threadId)) return null
+    const observing = this.observing
+    if (observing?.threadIds.has(threadId)) await observing.done.catch(() => undefined)
+    const held = this.details.get(threadId)
+    // A thread the host could not send is answered by a read, which reports it, never by an older copy.
+    if (held && this.follows(threadId) && !this.resyncing.has(threadId) && !this.tooLarge.has(threadId) && this.threadAvailable(threadId)) return held
+    return this.readThreadDetail(threadId)
   }
   get supportsAtomicSend(): boolean { return this.features.includes('atomic-send') }
   get supportsWatcherControl(): boolean { return this.options.watcherEnabled === true && this.features.includes('watcher-control') }
   get supportsWatcherReads(): boolean { return this.options.watcherEnabled === true && this.features.includes('watcher-reads') }
+  /** The host sends Watcher's progress apart from its projection (`watcher-progress`, ADR-0073's November 10, 2026 amendment). */
+  get supportsWatcherProgress(): boolean { return this.supportsWatcherReads && this.features.includes('watcher-progress') }
   get supportsWatcherStandingWatch(): boolean { return this.supportsWatcherReads && this.features.includes('watcher-standing-watch') }
   get supportsWatcherWorkSettled(): boolean { return this.supportsWatcherReads && this.features.includes('watcher-work-settled') }
   get supportsWatcherOutcomes(): boolean { return this.supportsWatcherReads && this.features.includes('watcher-outcomes') }
   /** A stable desktop never marks a start as a check, so it uses no host's queue (#1312, ADR-0072). */
   get supportsWatcherCheckQueue(): boolean { return this.options.crossMachineEnabled === true && this.supportsWatcherControl && this.features.includes('watcher-check-queue') }
+  /** Only a desktop that uses the host's queue stops a check waiting in it (#1637). */
+  get supportsWatcherNewOwner(): boolean { return this.supportsWatcherReads && this.features.includes('watcher-new-owner') }
+  get supportsWatcherCheckStop(): boolean { return this.supportsWatcherCheckQueue && this.features.includes('watcher-check-stop') }
   get supportsWatcherMuse(): boolean { return this.supportsWatcherReads && this.features.includes('watcher-muse') }
   get supportsWatcherCursor(): boolean { return this.supportsWatcherReads && this.features.includes('watcher-cursor') }
+  /** The host lists `watcher-antigravity`: it takes Watcher requests whose identity names Antigravity (ADR-0212). */
+  get supportsWatcherAntigravity(): boolean { return this.supportsWatcherReads && this.features.includes('watcher-antigravity') }
   private heldWatcherProvider(request: WatcherHostRead | WatcherHostControl): HeldProviderNames | undefined {
     return heldProviderOfWatcherRequest(request, this.held, this.cached?.host, this.dormantProviderThreads)
   }
@@ -779,7 +1153,7 @@ export class SocketHostService implements HostService {
     guard?.()
     return watcherToolSchemas[request.call.name].output.parse(watcherResultFromHostV1(await this.call({ op: 'watcher-control', request })))
   }
-  subscribeWatcher(listener: (projection: WatcherHostProjection) => void): () => void { this.watcherListeners.add(listener); return () => this.watcherListeners.delete(listener) }
+  subscribeWatcher(listener: (projection: WatcherHostProjection | undefined) => void): () => void { this.watcherListeners.add(listener); return () => this.watcherListeners.delete(listener) }
   cachedWatcherProjection(master: WatcherIdentity): WatcherHostProjection | undefined {
     const projection = this.cachedWatcher
     return this.options.watcherEnabled === true && projection && projection.hostId === this.cached?.host.hostId
@@ -788,23 +1162,53 @@ export class SocketHostService implements HostService {
   async watcherRead(request: WatcherHostRead): Promise<unknown> {
     if (!this.supportsWatcherReads) throw new HostConnectionError(t`Update this host before Watcher reads its threads.`, 'invalid_request')
     if (request.standingWatches !== undefined && !this.supportsWatcherStandingWatch) throw new HostConnectionError(t`Update this host before Watcher watches its threads. Nothing was changed.`, 'invalid_request')
+    if (request.adopt !== undefined && !this.supportsWatcherNewOwner) throw new HostConnectionError(t`Update this host before a new Watcher takes over its threads. Nothing was changed.`, 'invalid_request')
     const held = this.heldWatcherProvider(request)
     if (held) return heldWatcherRefusal(held)
-    const result = await this.call({ op: 'watcher-read', request })
-    if (request.call) return watcherToolSchemas[request.call.name].output.parse(watcherResultFromHostV1(result))
-    this.cachedWatcher = watcherHostProjectionSchema.parse(result)
-    return this.cachedWatcher
+    if (request.call) return watcherToolSchemas[request.call.name].output.parse(watcherResultFromHostV1(await this.call({ op: 'watcher-read', request })))
+    const id = randomUUID()
+    if (this.supportsWatcherProgress) this.projectionReads.add(id)
+    try {
+      const result = await this.call({ op: 'watcher-read', request }, id)
+      if (result instanceof KeptProjection) return result.projection
+      this.cachedWatcher = watcherHostProjectionSchema.parse(result)
+      return this.cachedWatcher
+    } finally { this.projectionReads.delete(id) }
+  }
+  /**
+   * Keeps the projection a scope read answered with as its answer arrives, before any push read after it, so what this
+   * connection holds is what the host measures its next progress push from (`watcher-progress`), and tells Watcher of it
+   * when it is not the projection held. An answer that is not a projection is handed on as it came, for the caller to
+   * refuse.
+   */
+  private keepProjection(result: unknown): unknown {
+    const read = watcherHostProjectionSchema.safeParse(result)
+    if (!read.success) return result
+    const moved = this.cachedWatcher?.revision !== read.data.revision
+    this.cachedWatcher = read.data
+    // The host counts this answer as written, so it pushes this projection to nobody. A read that brings a projection
+    // this connection did not hold tells Watcher here, as that push would have: a receipt, an ownership change or new
+    // evidence in it must not wait for the next push.
+    if (moved && this.options.watcherEnabled === true && this.cached) {
+      for (const listener of [...this.watcherListeners]) { try { listener(read.data) } catch { this.listenerErrors += 1 } }
+      this.notifyState()
+    }
+    return new KeptProjection(read.data)
   }
   get supportsDraftRevisions(): boolean { return this.features.includes('draft-revisions') }
   /** The host lists `pull-request-babysit`: it babysits and takes the user's Babysit pull request (ADR-0061 decision 11). */
   get supportsBabysitting(): boolean { return this.features.includes('pull-request-babysit') }
   /** The host lists `thread-delete`: it deletes one of its settled threads when asked (ADR-0140). */
   get supportsThreadDelete(): boolean { return this.features.includes('thread-delete') }
+  /** The host lists `project-git-init`: it runs `git init` in the folder a new project is made in when asked. */
+  get supportsProjectGitInit(): boolean { return this.features.includes('project-git-init') }
+  /** The host lists `owlets`: it makes and changes owlets (ADR-0213). */
+  get supportsOwlets(): boolean { return this.features.includes('owlets') }
   async command(command: AgentCommand, _client?: ClientIdentity, commandId?: string): Promise<AgentState> {
     this.requireCommandAvailable(command)
     const refusal = managementCommandRefusal(command)
     if (refusal) throw new HostConnectionError(refusal, 'forbidden')
-    if (this.shell().legacyManagement && !LEGACY_MANAGEMENT_ALLOWED_COMMANDS.has(command.type)) {
+    if (this.view().legacyManagement && !LEGACY_MANAGEMENT_ALLOWED_COMMANDS.has(command.type)) {
       throw new HostConnectionError(LEGACY_MANAGEMENT_UPDATE, 'forbidden')
     }
     this.recoveryError = undefined
@@ -812,6 +1216,8 @@ export class SocketHostService implements HostService {
     // A host from before babysitting would refuse the command with no word of why; this says which side to update.
     if ((admitted.type === 'babysit-pull-request' || admitted.type === 'stop-babysitting') && !this.supportsBabysitting) throw new HostConnectionError(this.mismatchWords(), 'version_mismatch')
     if ((admitted.type === 'delete-thread' || admitted.type === 'preview-delete-thread') && !this.supportsThreadDelete) throw new HostConnectionError(this.mismatchWords(), 'version_mismatch')
+    if (admitted.type === 'create-project' && admitted.gitInit && !this.supportsProjectGitInit) throw new HostConnectionError(this.mismatchWords(), 'version_mismatch')
+    if (admitted.type === 'reclaim-thread-worktree' && admitted.afterSettle) this.offers('settle-worktree-cleanup')
     // A host from before the window's own refresh (#820) would refuse the field; it reads the folder as any refresh instead.
     if (admitted.type === 'refresh-thread-worktree' && admitted.background !== undefined && !this.features.includes('background-refresh')) delete admitted.background
     if (admitted.type === 'compose' && admitted.threadId !== undefined) {
@@ -820,8 +1226,9 @@ export class SocketHostService implements HostService {
     }
     // Saves admitted before a command go onto the wire first. Send never waits for their replies.
     this.flushCompose()
-    const owner = admitted.type === 'send' ? admitted.draft?.threadId ?? this.shell().draftThreadId ?? this.shell().activeThreadId
-      : admitted.type === 'cancel-draft' ? this.shell().draftThreadId ?? this.shell().activeThreadId : undefined
+    const shown = admitted.type === 'send' || admitted.type === 'cancel-draft' ? this.view() : undefined
+    const owner = admitted.type === 'send' ? admitted.draft?.threadId ?? shown!.draftThreadId ?? shown!.activeThreadId
+      : admitted.type === 'cancel-draft' ? shown!.draftThreadId ?? shown!.activeThreadId : undefined
     let edit = owner ? this.retainedDrafts.get(this.retainedHostId(), owner) : undefined
     const priorAdmission = this.wireAdmission
     const generation = this.generation
@@ -959,7 +1366,7 @@ export class SocketHostService implements HostService {
     return hostId
   }
   private retainCompose(command: TargetedCompose, commandId?: string): RetainedDraft {
-    const state = this.shell(), previous = this.retainedDrafts.get(this.retainedHostId(), command.threadId)
+    const state = this.view(), previous = this.retainedDrafts.get(this.retainedHostId(), command.threadId)
     // A projected empty local edit is not evidence that a freshly visible question is a prompt.
     const saved = this.cached?.threadDrafts?.find(draft => draft.threadId === command.threadId)
     const thread = state.host.threads.find(item => item.id === command.threadId)
@@ -1069,7 +1476,7 @@ export class SocketHostService implements HostService {
     }
     if (command.type === 'observe-threads') { await this.observe(command.threadIds, this.shown); return this.state() }
     commandId ??= randomUUID()
-    const before = this.shell()
+    const before = this.view()
     const thread = command.type === 'answer' ? before.host.threads.find(item => item.id === command.threadId) : undefined
     const request = command.type === 'answer' ? thread?.requests.find(item => item.id === command.requestId) : undefined
     const questions = request ? requestDraftQuestions(request) : []
@@ -1094,7 +1501,7 @@ export class SocketHostService implements HostService {
     if (command.type === 'connect' && !state.error) {
       const text = providerConnectionNotice(state, command.provider)
       if (quietConnectGeneration === this.explicitConnectionGeneration) {
-        const previous = this.shell().notice
+        const previous = this.view().notice
         this.preserveConnectionFeedback(previous)
         this.quietConnectionNotices.set(text, previous)
       } else if (command.notice !== false && state.notice === text) {
@@ -1137,7 +1544,12 @@ export class SocketHostService implements HostService {
       // A thread this client observes and holds follows in the host's own pushes, which come after this answer on the
       // same socket. Reading it whole as well cost a whole-thread download for every prompt, answer and selection, and
       // each one waited behind whatever the socket was still delivering.
-      if ('threadId' in command && command.threadId && !this.follows(command.threadId)) await this.readThreadDetail(command.threadId)
+      // Selecting changes nothing in a thread's history: the window asks for the history it shows, and the observe that
+      // puts the thread on screen brings it (#996). A thread held behind is still read again on a selection, since a pane
+      // already on screen sends no new observe and the window's copy stops asking (ADR-0025's recovery).
+      const threadId = 'threadId' in command ? command.threadId : undefined
+      const stale = threadId && (command.type === 'select-thread' ? this.behind.has(threadId) && !this.resyncing.has(threadId) : !this.follows(threadId))
+      if (threadId && stale) await this.readThreadDetail(threadId)
       if (this.catchesUp) { let page = await this.readEvents(this.latestSeq); while (page.hasMore) page = await this.readEvents(this.latestSeq) }
     } catch (error) {
       if (generation === this.generation) {
@@ -1187,6 +1599,18 @@ export class SocketHostService implements HostService {
     completed: [...this.acceptedAnswers.values()].filter(item => item.threadId === threadId && item.providerId === providerId)
       .map(({ requestId, questionsDigest, decisionId }) => ({ requestId, questionsDigest, decisionId })) }
   }
+  /** One picture an activity record names (ADR-0170), behind previews, since the host takes one large frame at a time. */
+  threadMedia(request: AgentThreadMediaRequest): Promise<AgentThreadMediaResult> {
+    if (!this.features.includes('thread-media')) return Promise.resolve(null)
+    const result = this.previewTail.then(async () => this.read(agentThreadMediaResultSchema, await this.call({ op: 'thread-media', request })))
+    this.previewTail = result.catch(() => undefined); return result
+  }
+  /** One part of a video an activity record names (ADR-0170, part 4), behind previews as a picture is. */
+  threadMediaPart(request: AgentThreadMediaPartRequest): Promise<AgentThreadMediaPart> {
+    if (!this.features.includes('thread-media-video')) return Promise.resolve(null)
+    const result = this.previewTail.then(async () => this.read(agentThreadMediaPartSchema, await this.call({ op: 'thread-media-part', request })))
+    this.previewTail = result.catch(() => undefined); return result
+  }
   attachmentPreview(request: AgentAttachmentPreviewRequest): Promise<AgentAttachmentPreviewResult> {
     const result = this.previewTail.then(async () => this.read(agentAttachmentPreviewResultSchema, await this.call({ op: 'preview', request })))
     this.previewTail = result.catch(() => undefined); return result
@@ -1229,6 +1653,35 @@ export class SocketHostService implements HostService {
     })
     this.previewTail = result.catch(() => undefined); return result
   }
+  /**
+   * Sends a video from its path on this computer to a host that lists `video-staging`, in 8 MiB parts read one at a time,
+   * so the video is never held whole (ADR-0131, November 9 amendment). It is hashed in a first pass, since every part
+   * names the whole file. Queued behind previews like any large request; the last part's answer is the handle.
+   */
+  stageAttachmentFile(file: AgentAttachmentFileUpload): Promise<AgentAttachmentHandle> {
+    if (!this.features.includes('video-staging')) return Promise.reject(new Error(HOST_CANNOT_STAGE_VIDEOS))
+    const result = this.previewTail.then(async () => {
+      const handle = await open(file.path, 'r')
+      try {
+        const info = await handle.stat()
+        if (!info.isFile() || info.size < 1 || info.size > AGENT_MAX_VIDEO_BYTES) throw new Error(VIDEO_TOO_LARGE)
+        const hash = createHash('sha256')
+        for await (const chunk of createReadStream(file.path)) hash.update(chunk as Buffer)
+        const digest = hash.digest('hex'), sizeBytes = info.size
+        const count = Math.max(1, Math.ceil(sizeBytes / HOST_FILE_PART_BYTES))
+        const uploadId = randomUUID()
+        let answer: unknown = null
+        for (let index = 0; index < count; index += 1) {
+          const part = Buffer.alloc(Math.min(HOST_FILE_PART_BYTES, sizeBytes - index * HOST_FILE_PART_BYTES))
+          const { bytesRead } = await handle.read(part, 0, part.length, index * HOST_FILE_PART_BYTES)
+          if (bytesRead !== part.length) throw new Error(FILE_UPLOAD_MISMATCH)
+          answer = await this.call({ op: 'stage-file-part', part: { uploadId, index, count, name: file.name, mimeType: file.mimeType, sizeBytes, digest, data: part.toString('base64') } })
+        }
+        return this.read(agentAttachmentHandleSchema, answer)
+      } finally { await handle.close() }
+    })
+    this.previewTail = result.catch(() => undefined); return result
+  }
   /** A staged image's bytes, queued behind previews: the host answers one of these large frames at a time. */
   attachmentContent(digest: string): Promise<AgentAttachmentContent | null> {
     if (!this.features.includes('attachment-staging')) return Promise.resolve(null)
@@ -1252,6 +1705,20 @@ export class SocketHostService implements HostService {
     if (!this.features.includes('git-pull-request')) throw new HostConnectionError(this.mismatchWords(), 'version_mismatch')
     return this.read(gitPullRequestResultSchema, await this.call({ op: 'git-pull-request', request }))
   }
+  async gitPullRequestList(request: GitPullRequestListRequest): Promise<GitPullRequestListRead> {
+    if (!this.features.includes('git-pull-request-list')) throw new HostConnectionError(this.mismatchWords(), 'version_mismatch')
+    return this.read(gitPullRequestListResultSchema, await this.call({ op: 'git-pull-request-list', request }))
+  }
+  /** The host lists `pull-request-confirmation`: it takes a merge, close or auto-merge only with its own confirmation receipt (#1691). */
+  get supportsPullRequestConfirmation(): boolean { return this.features.includes('pull-request-confirmation') }
+  /**
+   * The host's confirmation receipt for one merge, close or auto-merge, by its ID for the command's `confirmation`, or null
+   * from a host from before receipts, which takes the press without one. Asked only by the router, after the user's yes.
+   */
+  async pullRequestConfirmation(request: PullRequestConfirmationRequest): Promise<string | null> {
+    if (!this.supportsPullRequestConfirmation) return null
+    return this.read(pullRequestConfirmationSchema, await this.call({ op: 'pull-request-confirmation', request })).confirmation
+  }
   /** A host that does not list `host-folders` is from before the folder browser; the version sentence says which side to bring up to date, and nothing is sent. */
   async hostFolders(request: HostFoldersRequest): Promise<HostFoldersResult> {
     if (!this.features.includes('host-folders')) throw new HostConnectionError(this.mismatchWords(), 'version_mismatch')
@@ -1264,21 +1731,39 @@ export class SocketHostService implements HostService {
    */
   async threadFiles(request: FileListRequest): Promise<FilesResult<FileListing>> {
     this.offers('thread-files')
-    return this.read(filesResultSchema(fileListingSchema), await this.call({ op: 'thread-files', request }))
+    return this.read(fileListingResultSchema, await this.call({ op: 'thread-files', request }))
   }
   threadFilePreview(request: FileRequest): Promise<FilesResult<FilePreview>> {
-    return this.large('thread-files', async () => this.read(filesResultSchema(filePreviewSchema), await this.call({ op: 'thread-file-preview', request })))
+    return this.large('thread-files', async () => this.read(filePreviewResultSchema, await this.call({ op: 'thread-file-preview', request })))
+  }
+  threadFileLink(request: FileLinkRequest): Promise<FilesResult<FileLinkPreview>> {
+    return this.large('thread-file-links', async () => this.read(fileLinkPreviewResultSchema, await this.call({ op: 'thread-file-link', request })))
+  }
+  /** A linked file's place, preview or one part of it (ADR-0120, November 12 amendment), queued as a preview is: a part is a large frame. */
+  threadLinkedFile(request: LinkedFileRequest): Promise<FilesResult<LinkedFile>> {
+    return this.large('thread-linked-files', async () => this.read(linkedFileResultSchema, await this.call({ op: 'thread-linked-file', request })))
   }
   async gitChanges(request: ToolListRequest): Promise<ToolsResult<GitChangeListing>> {
     this.offers('thread-changes')
-    return this.read(toolsResultSchema(gitListingSchema), await this.call({ op: 'thread-changes', request }))
+    return this.read(gitListingResultSchema, await this.call({ op: 'thread-changes', request }))
   }
   gitReview(request: GitReviewRequest): Promise<ToolsResult<GitReview>> {
-    return this.large('thread-changes', async () => this.read(toolsResultSchema(gitReviewSchema), await this.call({ op: 'thread-changes-review', request })))
+    return this.large('thread-changes', async () => this.read(gitReviewResultSchema, await this.call({ op: 'thread-changes-review', request })))
   }
   async subagentPage(request: SubagentPageRequest): Promise<SubagentPage> {
     this.offers('subagents')
     return this.read(subagentPageSchema, await this.call({ op: 'subagent-page', request }))
+  }
+  /** The host lists `antigravity-swarm-board`: it reads Antigravity native `/swarm` boards (ADR-0223). */
+  get supportsAntigravitySwarmBoard(): boolean { return this.options.antigravitySwarmBoardEnabled === true && this.features.includes('antigravity-swarm-board') }
+  async antigravitySwarmRead(request: AntigravitySwarmReadRequest): Promise<AntigravitySwarmBoard> {
+    if (this.options.antigravitySwarmBoardEnabled !== true) throw new HostConnectionError(this.mismatch(), 'version_mismatch')
+    this.offers('antigravity-swarm-board')
+    return this.read(antigravitySwarmBoardSchema, await this.call({ op: 'antigravity-swarm-read', request }))
+  }
+  antigravitySwarmImage(request: AntigravitySwarmImageRequest): Promise<AntigravitySwarmImage> {
+    if (this.options.antigravitySwarmBoardEnabled !== true) return Promise.reject(new HostConnectionError(this.mismatch(), 'version_mismatch'))
+    return this.large('antigravity-swarm-board', async () => this.read(antigravitySwarmImageSchema, await this.call({ op: 'antigravity-swarm-image', request })))
   }
   /** The host lists `host-facts`: it reports its machine's facts and running thread count (#1031). An older host's read unknown. */
   get supportsHostFacts(): boolean { return this.features.includes('host-facts') }
@@ -1296,20 +1781,91 @@ export class SocketHostService implements HostService {
     this.offers('branch-moves')
     return this.call({ op: 'branch-move', request }, undefined, undefined, branchMoveStepTimeoutMs(request.action))
   }
+  /** The host lists `thread-move`: it makes a thread moved there from another machine, once per move (#1178). */
+  get supportsThreadMove(): boolean { return this.features.includes('thread-move') }
+  /** The host lists `thread-move-source`: its own threads can be a move's source (#1178 part 3). */
+  get supportsThreadMoveSource(): boolean { return this.features.includes('thread-move-source') }
+  /** The host lists `thread-move-keep`: it calls off a move it was asked to start (#1178 part 4). */
+  get supportsThreadMoveKeep(): boolean { return this.features.includes('thread-move-keep') }
+  /**
+   * Asks the host to make a move's new thread and send its first prompt (`threadMoves.ts`), answered as the host gave it for the
+   * caller to read. Making a thread and its first send are quick, so the wait is a branch move step's. A host that does not
+   * list `thread-move` is refused before anything is sent.
+   */
+  async threadMove(request: HostThreadMoveRequest): Promise<unknown> {
+    this.offers('thread-move')
+    if (request.action === 'keep') this.offers('thread-move-keep')
+    else if (request.action !== 'start') this.offers('thread-move-source')
+    return this.call({ op: 'thread-move', request }, undefined, undefined, 120_000)
+  }
   /** The host lists `project-origins`: it names each of its projects' GitHub repository (#1032). An older host's cannot be matched. */
   get supportsProjectOrigins(): boolean { return this.features.includes('project-origins') }
   async projectOrigins(): Promise<ProjectOrigins> {
     this.offers('project-origins')
     return this.read(projectOriginsSchema, await this.call({ op: 'project-origins' }, undefined, undefined, 10000))
   }
+  /** The host lists `project-setup`: it gives itself a copy of a repository for a worker placed there (#1690). An older host's cannot. */
+  get supportsProjectSetup(): boolean { return this.features.includes('project-setup') }
+  /** A clone may take minutes: the host stops its own after ten, and this waits a minute longer for its answer. */
+  async setUpProject(request: ProjectSetupRequest): Promise<ProjectSetupResult> {
+    this.offers('project-setup')
+    const result = this.read(projectSetupResultSchema, await this.call({ op: 'project-setup', request }, undefined, undefined, 11 * 60_000))
+    // The host's shell push naming the new project may come later than this answer; the start is admitted against the shell
+    // held here, so it is read now. A failed read leaves admission to say the project is unavailable, as it would have.
+    if (result.ok) await this.readShell().catch(() => undefined)
+    return result
+  }
   /**
    * The host lists `host-delegation`: its own threads delegate on its machine and it keeps the desktop defaults this
    * desktop sends (#1310). An older or stable host takes none, and a desktop never sends it any.
    */
   get supportsHostDelegation(): boolean { return this.features.includes('host-delegation') }
+  get supportsWorkerSwarms(): boolean { return this.features.includes('worker-swarms') }
+  get supportsEveryAgentPicture(): boolean { return this.features.includes('every-agent-picture') }
   async desktopDefaults(defaults: DesktopDefaultsInput): Promise<DesktopDefaultsReceipt> {
     this.offers('host-delegation')
     return this.read(desktopDefaultsReceiptSchema, await this.call({ op: 'desktop-defaults', defaults }, undefined, undefined, 10000))
+  }
+  /**
+   * The host lists `plugin-github-sign-in` (ADR-0205): it says who gh on its own machine is signed in to GitHub as.
+   * A host being added lists it in its health and not yet in this desktop's hello, as with account copies, so the
+   * read is asked where the health listed it: the host reads its record of desktops again before it answers.
+   */
+  get supportsPluginGitHubSignIn(): boolean { return this.features.includes('plugin-github-sign-in') || this.listed.includes('plugin-github-sign-in') }
+  async pluginGitHubSignIn(): Promise<GitHubSignIn> {
+    if (!this.supportsPluginGitHubSignIn) this.offers('plugin-github-sign-in')
+    return this.read(gitHubSignInSchema, await this.call({ op: 'plugin-github-sign-in' }, undefined, undefined, 20000))
+  }
+  /**
+   * The host lists `plugin-account-copies` (ADR-0205, amending ADR-0025): it keeps a plugin account's secret and
+   * settings in its own encrypted credential file, for its own threads. An older or stable host lists none, and is
+   * never sent a secret: each call below refuses before anything leaves this computer. Sending and removing wait for
+   * the host to have said this desktop may, in its hello or by answering the list.
+   */
+  get supportsPluginAccountCopies(): boolean { return this.features.includes('plugin-account-copies') || this.listed.includes('plugin-account-copies') }
+  /** The host lists `plugin-mail-copies`: it keeps a mail account's copy, and its threads ask before they read it. In its health for a host being added, as account copies are. */
+  get supportsPluginMailCopies(): boolean { return this.features.includes('plugin-mail-copies') || this.listed.includes('plugin-mail-copies') }
+  /** The host lists `plugin-meshy-copies`: it keeps a Meshy account's copy, and lists its switch and limit back. */
+  get supportsPluginMeshyCopies(): boolean { return this.features.includes('plugin-meshy-copies') || this.listed.includes('plugin-meshy-copies') }
+  /** The host lists `plugin-elevenlabs-copies`: it keeps an ElevenLabs account's copy, and lists its switch and limit back. */
+  get supportsPluginElevenLabsCopies(): boolean { return this.features.includes('plugin-elevenlabs-copies') || this.listed.includes('plugin-elevenlabs-copies') }
+  async keepPluginAccountCopy(copy: PluginAccountCopy): Promise<PluginAccountCopyReceipt> {
+    this.offers('plugin-account-copies')
+    return this.read(pluginAccountCopyReceiptSchema, await this.call({ op: 'plugin-account-copy', copy }, undefined, undefined, 10000))
+  }
+  async removePluginAccountCopy(accountId: string): Promise<PluginAccountCopyRemoved> {
+    this.offers('plugin-account-copies')
+    return this.read(pluginAccountCopyRemovedSchema, await this.call({ op: 'plugin-account-copy-remove', accountId }, undefined, undefined, 10000))
+  }
+  async pluginAccountCopies(): Promise<HeldPluginAccountCopy[]> {
+    // A host being added records this desktop a moment after its hello, so that hello listed no copies. Its health did,
+    // for it keeps them, so the list is asked anyway: it carries no secret, and a host reads its record of desktops again
+    // before it answers. An answer is the host saying this desktop may send, as a hello now would.
+    if (this.features.includes('plugin-account-copies') || !this.listed.includes('plugin-account-copies')) this.offers('plugin-account-copies')
+    const frames = this.frames
+    const held = this.read(heldPluginAccountCopiesSchema, await this.call({ op: 'plugin-account-copies' }, undefined, undefined, 10000))
+    if (frames === this.frames && !this.features.includes('plugin-account-copies')) this.features = [...this.features, 'plugin-account-copies']
+    return held
   }
   /**
    * The host lists `delegation-views` and this desktop accepted it (#1310): its window reads what the host's own threads
@@ -1340,6 +1896,16 @@ export class SocketHostService implements HostService {
     this.offers('delegation-relay')
     await this.call({ op: 'delegation-relay-answer', askId, result: answer }, undefined, undefined, 10000)
   }
+  /** The host's threads reach this desktop's Watcher: each message they send it comes here (`watcher-tell`). */
+  subscribeWatcherTell(listener: (askId: string, ask: WatcherTellPush) => void): () => void {
+    this.tellListeners.add(listener)
+    for (const held of this.heldTells.splice(0)) { try { listener(held.askId, held.ask) } catch { /* A listener's failure is its own. */ } }
+    return () => { this.tellListeners.delete(listener) }
+  }
+  async answerWatcherTell(askId: string, answer: TellWatcherAnswer): Promise<void> {
+    this.offers('watcher-tell')
+    await this.call({ op: 'watcher-tell-answer', askId, answer }, undefined, undefined, 10000)
+  }
   /** Tells the host the name this desktop saved for it, which its refusal says while no desktop is connected. */
   async delegationRelayName(name: string): Promise<void> {
     if (!this.relays) throw new HostConnectionError(this.mismatch(), 'version_mismatch')
@@ -1351,10 +1917,235 @@ export class SocketHostService implements HostService {
     this.offers('delegation-relay')
     await this.call({ op: 'delegation-relay-news', threadId, news, ...replies?.length ? { replies: [...replies] } : {} }, undefined, undefined, 30000)
   }
+  /** The host lists `delegation-remote` and this desktop accepted it (#1316 part 2): this desktop may start delegated threads there. */
+  get supportsDelegationRemote(): boolean { return this.relays && this.features.includes('delegation-remote') }
+  /** The host lists `delegation-relay-send` and this desktop accepted it: its threads may send a second brief through this desktop. */
+  get supportsDelegationRelaySend(): boolean { return this.supportsDelegationRelay && this.features.includes('delegation-relay-send') }
+  /**
+   * The host lists `delegation-branch-starts` and this desktop accepted it (#1316 part 2): a start there may begin from a
+   * branch this desktop landed, or be a check, and its threads' relayed starts may ask for either.
+   */
+  get supportsDelegationBranchStarts(): boolean { return this.relays && this.features.includes('delegation-branch-starts') }
+  async delegationRemoteAsk(ask: DelegationRemoteAsk, timeoutMs: number): Promise<unknown> {
+    if (!this.relays) throw new HostConnectionError(this.mismatch(), 'version_mismatch')
+    this.offers('delegation-remote')
+    const answer = await this.call({ op: 'delegation-remote-ask', ask }, undefined, undefined, timeoutMs)
+    return answer !== null && typeof answer === 'object' && 'result' in answer ? (answer as { result: unknown }).result : undefined
+  }
+  subscribeDelegationRemoteNews(listener: (caller: string, news: DelegationNews, replies: readonly RelayedReply[]) => void): () => void {
+    this.remoteNewsListeners.add(listener)
+    return () => { this.remoteNewsListeners.delete(listener) }
+  }
+  /** The host lists `thread-coordination-views` and this desktop accepted it (ADR-0216 Slice 3; Owl only). */
+  get supportsCoordinationViews(): boolean { return this.options.parentCoordinationEnabled === true && this.features.includes('thread-coordination-views') }
+  async coordinationViews(threadId: string): Promise<CoordinationRead> {
+    if (this.options.parentCoordinationEnabled !== true) throw new HostConnectionError(this.mismatch(), 'version_mismatch')
+    this.offers('thread-coordination-views')
+    return this.read(coordinationReadSchema, await this.call({ op: 'coordination-views', threadId }, undefined, undefined, 10000))
+  }
+  async coordinationReply(threadId: string, exchangeId: string): Promise<CoordinationReply> {
+    if (this.options.parentCoordinationEnabled !== true) throw new HostConnectionError(this.mismatch(), 'version_mismatch')
+    this.offers('thread-coordination-views')
+    return this.read(coordinationReplySchema, await this.call({ op: 'coordination-reply', threadId, exchangeId }, undefined, undefined, 10000))
+  }
+  subscribeCoordinationViews(listener: (change: CoordinationViewsChange) => void): () => void {
+    this.coordinationViewListeners.add(listener)
+    return () => { this.coordinationViewListeners.delete(listener) }
+  }
+  /** The host lists `thread-coordination-relay` and this desktop accepted it (ADR-0216 Slice 3; Owl only). */
+  get supportsCoordinationRelay(): boolean { return this.options.parentCoordinationEnabled === true && this.features.includes('thread-coordination-relay') }
+  async coordinationRemoteAsk(ask: CoordinationRemoteAsk, timeoutMs: number): Promise<unknown> {
+    if (this.options.parentCoordinationEnabled !== true) throw new HostConnectionError(this.mismatch(), 'version_mismatch')
+    this.offers('thread-coordination-relay')
+    const answer = await this.call({ op: 'coordination-remote-ask', ask }, undefined, undefined, timeoutMs)
+    return answer !== null && typeof answer === 'object' && 'result' in answer ? (answer as { result: unknown }).result : undefined
+  }
+  subscribeCoordinationRelay(listener: (askId: string, ask: CoordinationRelayAsk) => void): () => void {
+    this.coordinationRelayListeners.add(listener)
+    for (const held of this.heldCoordinationAsks.splice(0)) { try { listener(held.askId, held.ask) } catch { /* A listener's failure is its own. */ } }
+    return () => { this.coordinationRelayListeners.delete(listener) }
+  }
+  async answerCoordinationRelay(askId: string, answer: unknown): Promise<void> {
+    if (this.options.parentCoordinationEnabled !== true) throw new HostConnectionError(this.mismatch(), 'version_mismatch')
+    this.offers('thread-coordination-relay')
+    await this.call({ op: 'coordination-relay-answer', askId, result: answer }, undefined, undefined, 10000)
+  }
+  async coordinationRelayNews(threadId: string, news: CoordinationNews, replies?: readonly CoordinationRelayedReply[], exchange?: CoordinationExchangeView): Promise<void> {
+    if (this.options.parentCoordinationEnabled !== true) throw new HostConnectionError(this.mismatch(), 'version_mismatch')
+    this.offers('thread-coordination-relay')
+    await this.call({
+      op: 'coordination-relay-news',
+      threadId,
+      news,
+      ...(replies?.length ? { replies: [...replies] } : {}),
+      ...(exchange ? { exchange } : {}),
+    }, undefined, undefined, 30000)
+  }
+  subscribeCoordinationRemoteNews(listener: (payload: CoordinationRemoteNewsPayload) => void): () => void {
+    this.coordinationRemoteNewsListeners.add(listener)
+    return () => { this.coordinationRemoteNewsListeners.delete(listener) }
+  }
+  /**
+   * The host lists `plugin-meshy-spending` (ADR-0205): one monthly limit for a Meshy account wherever it is. In its
+   * health for a host being added, as account copies are: the host reads its record of desktops again before it
+   * answers, and an answer is the host saying this desktop may.
+   */
+  get supportsPluginMeshySpending(): boolean { return this.features.includes('plugin-meshy-spending') || this.listed.includes('plugin-meshy-spending') }
+  /** Tells the host what its copies' accounts spent everywhere but there this month, and reads what they spent there. */
+  async sharePluginMeshySpending(reports: readonly SpendingReport[]): Promise<SpendingReport[]> {
+    if (!this.supportsPluginMeshySpending) this.offers('plugin-meshy-spending')
+    return this.read(spendingReportsSchema, await this.call({ op: 'plugin-meshy-spending', reports: [...reports] }, undefined, undefined, 10000))
+  }
+  /** The host lists `plugin-elevenlabs-spending`: the same for an ElevenLabs account, each count in whole US cents. */
+  get supportsPluginElevenLabsSpending(): boolean { return this.features.includes('plugin-elevenlabs-spending') || this.listed.includes('plugin-elevenlabs-spending') }
+  async sharePluginElevenLabsSpending(reports: readonly SpendingReport[]): Promise<SpendingReport[]> {
+    if (!this.supportsPluginElevenLabsSpending) this.offers('plugin-elevenlabs-spending')
+    return this.read(spendingReportsSchema, await this.call({ op: 'plugin-elevenlabs-spending', reports: [...reports] }, undefined, undefined, 10000))
+  }
+  /** Hears the host push what its own threads spent of this desktop's ElevenLabs copies. Returns the way to stop. */
+  subscribePluginElevenLabsSpending(listener: (reports?: readonly SpendingReport[]) => void): () => void {
+    this.elevenLabsSpendingListeners.add(listener)
+    return () => { this.elevenLabsSpendingListeners.delete(listener) }
+  }
+  /**
+   * The host's 3D models (`plugin-meshy-models`; the Meshy plan's ticket 6, part 2), where this desktop's hello accepted
+   * them, or its health listed them, as account copies and shared spending are read (Bug Bot on #2617, L1): a host being
+   * added records this desktop a moment after its hello, so that hello listed none. The host reads its record of desktops
+   * again before it answers a list, and from that answer on keeps this desktop's lines; the list is asked as soon as the
+   * host's news is listened to, so that happens on the first connection, not the next one.
+   */
+  get supportsPluginMeshyModels(): boolean {
+    return this.options.meshyModels === true && (this.features.includes('plugin-meshy-models') || this.listed.includes('plugin-meshy-models'))
+  }
+  /** Lists the host's 3D models, and takes an answer as the host saying this desktop may, as a hello now would. */
+  private async listModels(threadId: string | undefined): Promise<Model3dListed[]> {
+    const frames = this.frames
+    const listed = this.read(model3dListSchema, await this.call({ op: 'plugin-meshy-models', request: threadId === undefined ? {} : { threadId } }, undefined, undefined, 30000))
+    if (frames === this.frames && !this.features.includes('plugin-meshy-models')) this.features = [...this.features, 'plugin-meshy-models']
+    return listed
+  }
+  get pluginMeshyModels(): HostModelViews | undefined {
+    if (!this.supportsPluginMeshyModels) return undefined
+    return this.modelViews ??= {
+      list: threadId => this.listModels(threadId),
+      view: async id => this.read(model3dViewOrNullSchema, await this.call({ op: 'plugin-meshy-model', request: { id } }, undefined, undefined, 30000)),
+      // A part is one large frame, so it waits behind previews as a picture does.
+      bytes: request => this.large('plugin-meshy-models', async () => this.read(model3dHostBytesSchema, await this.call({ op: 'plugin-meshy-model-bytes', request }))),
+      remove: async id => this.read(model3dRemovalSchema, await this.call({ op: 'plugin-meshy-model-remove', request: { id } }, undefined, undefined, 30000)),
+      subscribe: listener => {
+        this.modelListeners.add(listener)
+        // A desktop recorded after its hello asks once now, so the host keeps its lines and sends its news from here on.
+        if (!this.features.includes('plugin-meshy-models')) void this.listModels(undefined).catch(() => undefined)
+        return () => { this.modelListeners.delete(listener) }
+      },
+    }
+  }
+  private modelViews: HostModelViews | undefined
+  /**
+   * The host's sounds (`plugin-elevenlabs-sounds`; the plugins plan's slice 12, part 4b), where this desktop's hello
+   * accepted them or its health listed them, as its 3D models are read: a host being added records this desktop a
+   * moment after its hello. The host reads its record of desktops again before it answers this desktop's first view,
+   * and from that answer on keeps this desktop's lines; that view is asked as soon as the host's news is listened to.
+   */
+  get supportsPluginElevenLabsSounds(): boolean {
+    return this.options.elevenLabsSounds === true && (this.features.includes('plugin-elevenlabs-sounds') || this.listed.includes('plugin-elevenlabs-sounds'))
+  }
+  /** Reads a sound's view, and takes an answer as the host saying this desktop may, as a hello now would. */
+  private async soundView(id: string): Promise<SoundView | null> {
+    const frames = this.frames
+    const view = this.read(soundViewOrNullSchema, await this.call({ op: 'plugin-elevenlabs-sound', request: { id } }, undefined, undefined, 30000))
+    if (frames === this.frames && !this.features.includes('plugin-elevenlabs-sounds')) this.features = [...this.features, 'plugin-elevenlabs-sounds']
+    return view
+  }
+  get pluginElevenLabsSounds(): HostSoundViews | undefined {
+    if (!this.supportsPluginElevenLabsSounds) return undefined
+    return this.soundViews ??= {
+      view: id => this.soundView(id),
+      // A part is one large frame, so it waits behind previews as a picture does.
+      bytes: request => this.large('plugin-elevenlabs-sounds', async () => this.read(soundHostBytesSchema, await this.call({ op: 'plugin-elevenlabs-sound-bytes', request }))),
+      subscribe: listener => {
+        this.soundListeners.add(listener)
+        // A desktop recorded after its hello asks once now, for a sound no host holds, so the host keeps its lines and
+        // sends its news from here on. Sound IDs are never "-", so the answer is null.
+        if (!this.features.includes('plugin-elevenlabs-sounds')) void this.soundView('-').catch(() => undefined)
+        return () => { this.soundListeners.delete(listener) }
+      },
+    }
+  }
+  private soundViews: HostSoundViews | undefined
+  /** Hears the host push what its own threads spent of this desktop's copies. Returns the way to stop. */
+  subscribePluginMeshySpending(listener: (reports?: readonly SpendingReport[]) => void): () => void {
+    this.spendingListeners.add(listener)
+    return () => { this.spendingListeners.delete(listener) }
+  }
   /** Hears the host name threads whose delegations changed, and this connection closing. Returns the way to stop. */
   subscribeDelegationViews(listener: (change: DelegationViewsChange) => void): () => void {
     this.delegationListeners.add(listener)
     return () => { this.delegationListeners.delete(listener) }
+  }
+  /**
+   * The host lists `detached-runs-elsewhere` (#2749): it reports the detached runs it finds with a mark none of its own
+   * threads owns, such as one a thread on this desktop started there over ssh, looks again when asked, and stops one of
+   * them when this desktop's user presses its Stop.
+   */
+  get supportsDetachedRunsElsewhere(): boolean { return this.features.includes('detached-runs-elsewhere') }
+  /** The runs the host last reported on this connection; none once it closes. */
+  detachedRunsElsewhere(): readonly DetachedRunElsewhere[] { return this.runsElsewhere }
+  /** Hears the host report them, and this connection closing. Returns the way to stop. */
+  subscribeDetachedRunsElsewhere(listener: (runs: readonly DetachedRunElsewhere[]) => void): () => void {
+    this.runsElsewhereListeners.add(listener)
+    return () => { this.runsElsewhereListeners.delete(listener) }
+  }
+  /** Asks the host to look for detached runs again, a few seconds from now, as a turn ending on this desktop may have started one there. */
+  async lookForDetachedRuns(): Promise<void> {
+    this.offers('detached-runs-elsewhere')
+    await this.call({ op: 'detached-runs-look' })
+  }
+  /** Stops a run the host reported, by its ID, after the host looks again and finds the same process: null once it ended, or why not. */
+  async stopDetachedRunElsewhere(runId: string, mark: RunMark): Promise<string | null> {
+    this.offers('detached-runs-elsewhere')
+    return this.read(detachedRunElsewhereStopSchema, await this.call({ op: 'detached-run-elsewhere-stop', runId, mark })).error
+  }
+  /** The host lists `check-queue-views` and this desktop accepted it (#1312): it pushes its own check queue. */
+  get supportsCheckQueueViews(): boolean { return this.options.crossMachineEnabled === true && this.features.includes('check-queue-views') }
+  /** The host's check queue as it last pushed it on this connection, the running check first, by the host's own thread IDs. */
+  checkQueue(): readonly CheckQueueEntry[] | undefined { return this.supportsCheckQueueViews ? this.checks : undefined }
+  /** Hears the host push its check queue, and this connection closing. Returns the way to stop. */
+  subscribeCheckQueue(listener: () => void): () => void {
+    this.checkListeners.add(listener)
+    return () => { this.checkListeners.delete(listener) }
+  }
+  /** Whether this desktop drives the host's browser: its own Owl answers say so, and the host offers it (ADR-0198). */
+  get supportsBrowser(): boolean { return this.options.pairedHostBrowser === true && this.features.includes('browser') }
+  /** One of the host's browser requests, by the host's own IDs, answered as this computer's browser answers it. */
+  async browser<M extends HostBrowserMethod>(request: Extract<HostBrowserRequest, { method: M }>): Promise<HostBrowserResult<M>> {
+    if (this.options.pairedHostBrowser !== true) throw new HostConnectionError(this.mismatchWords(), 'version_mismatch')
+    this.offers('browser')
+    return this.read(hostBrowserResultSchemas[request.method] as unknown as z.ZodType<HostBrowserResult<M>>, await this.call({ op: 'browser', request }))
+  }
+  /** Hears the host's browser pages, tasks and grants change. Returns the way to stop. */
+  subscribeBrowser(listener: (change: BrowserEvent) => void): () => void {
+    this.browserListeners.add(listener)
+    return () => { this.browserListeners.delete(listener) }
+  }
+  /** Hears pictures of the host's pages this desktop watches. Never logged or kept. Returns the way to stop. */
+  subscribeBrowserFrames(listener: (frame: HostBrowserFrame) => void): () => void {
+    this.frameListeners.add(listener)
+    return () => { this.frameListeners.delete(listener) }
+  }
+  /** The host lists `next-prompts` and this desktop accepted it (ADR-0173): it pushes its threads' next prompts. */
+  get supportsNextPrompts(): boolean { return this.options.nextPromptsWanted !== undefined && this.features.includes('next-prompts') }
+  /** The host's next prompts as it last pushed them, by its own thread IDs, read in place. */
+  nextPrompts(): readonly NextPromptEntry[] { return [...this.nextPromptEntries.values()] }
+  /** Hears each next prompt the host pushes, and each it lets go. Returns the way to stop. */
+  subscribeNextPrompts(listener: (entry: NextPromptEntry) => void): () => void {
+    this.nextPromptListeners.add(listener)
+    return () => { this.nextPromptListeners.delete(listener) }
+  }
+  /** Tells the host whether this desktop wants its next prompts now: its own switch. A lost answer changes nothing here. */
+  setNextPromptsWanted(wanted: boolean): void {
+    if (!this.supportsNextPrompts || !this.frames) return
+    void this.call({ op: 'next-prompts-wanted', wanted }).catch(() => undefined)
   }
   /** The host lists `thread-starts`: it continues agents as threads and reads a started thread's handover (#1028). */
   get supportsThreadStarts(): boolean { return this.features.includes('thread-starts') }
@@ -1388,6 +2179,17 @@ export class SocketHostService implements HostService {
     this.sameGeneration(generation)
     return prompts
   }
+  /**
+   * The threads on this host whose messages hold a search's words, for Search threads (`thread-words`). Null from a host
+   * that does not list it, whose threads a search finds by what their rows say, and while it is disconnected.
+   */
+  async threadWords(query: string): Promise<AgentThreadWords | null> {
+    if (!this.features.includes('thread-words')) return null
+    const generation = this.generation
+    const words = this.read(hostThreadWordsSchema, await this.call({ op: 'thread-words', query }))
+    this.sameGeneration(generation)
+    return words
+  }
   get supportsUsage(): boolean { return this.features.includes('usage-dashboard') }
   async usageRead(query: UsageLocalQuery): Promise<UsageLocalHostRead> {
     this.offers('usage-dashboard')
@@ -1395,16 +2197,27 @@ export class SocketHostService implements HostService {
     const { sources, since, ...older } = usageLocalQuerySchema.parse(query)
     // One from before Muse and OpenCode were counted refuses a query naming either, and has none of their work to read.
     if (!this.features.includes('usage-muse-opencode') && older.providerIds !== undefined) older.providerIds = usageProvidersBeforeMuse(older.providerIds)
+    // One from before Antigravity was counted refuses a query naming it the same way.
+    if (!this.features.includes('usage-antigravity') && older.providerIds !== undefined) older.providerIds = usageProvidersBeforeAntigravity(older.providerIds)
+    // A November 21 Owl host that lists `usage-antigravity` without `usage-antigravity-no-limits` still runs its
+    // Antigravity limits reader on an ordinary usage-read; scope it away from Antigravity (#2770).
+    if (this.features.includes('usage-antigravity') && !this.features.includes('usage-antigravity-no-limits')) {
+      const scoped = usageProvidersBeforeAntigravity(older.providerIds)
+      older.providerIds = this.features.includes('usage-muse-opencode') ? scoped : usageProvidersBeforeMuse(scoped)
+    }
     const sent = this.features.includes('usage-history') ? { ...older, ...(sources ? { sources } : {}), ...(since ? { since } : {}) } : older
     return this.read(usageLocalHostReadSchema, await this.call({ op: 'usage-read', query: sent }, undefined, undefined, 15000))
   }
   async usageRefresh(providerIds?: ProviderId[], background = false): Promise<UsageLocalHostRead> {
     this.offers('usage-dashboard')
-    const named = providerIds === undefined ? undefined : usageProviderIdSchema.array().max(usageProviderIdSchema.options.length).parse(providerIds)
-    const parsed = named === undefined || this.features.includes('usage-muse-opencode') ? named : usageProvidersBeforeMuse(named)
+    // Named even when the caller names none: a host from before November 21, 2026 would otherwise read Antigravity's limits with
+    // agy's own token, which Google's terms forbid (ADR-0212). Every limit provider but Antigravity is named.
+    const named = usageProviderIdsSchema.parse(providerIds ?? [...USAGE_LIMIT_PROVIDERS]).filter(reportsUsageLimits)
+    const known = this.features.includes('usage-antigravity') ? named : usageProvidersBeforeAntigravity(named)
+    const parsed = this.features.includes('usage-muse-opencode') ? known : usageProvidersBeforeMuse(known)
     // A host from before `usage-background-refresh` refuses the field, and reads every refresh afresh.
     const quiet = background && this.features.includes('usage-background-refresh')
-    return this.read(usageLocalHostReadSchema, await this.call({ op: 'usage-refresh', ...(parsed ? { providerIds: parsed } : {}), ...(quiet ? { background: true } : {}) }, undefined, undefined, 15000))
+    return this.read(usageLocalHostReadSchema, await this.call({ op: 'usage-refresh', providerIds: parsed, ...(quiet ? { background: true } : {}) }, undefined, undefined, 15000))
   }
   async usageClear(request: UsageLocalClearRequest, client: ClientIdentity): Promise<UsageLocalClearResult> {
     void client // This socket's authenticated pairing supplies its own host authority.
@@ -1436,17 +2249,18 @@ export class SocketHostService implements HostService {
     // So must one the host answers with nothing cancelled, since it may have overtaken the download it was for on the host.
     // Keep this connection, so a late cancel failure can never close a replacement connection.
     const cancel = (): void => { void this.call({ op: 'host-update', action: 'cancel' }, randomUUID(), undefined, HOST_UPDATE_ANSWER_DEADLINES_MS.cancel)
-      .then(answer => { const parsed = hostUpdateAnswerSchema.safeParse(answer); if (!parsed.success || parsed.data.type !== 'update-cancelled' || !parsed.data.cancelled) frames?.close() }, () => frames?.close()) }
+      .then(answer => { const parsed = hostUpdateAnswerSchema.safeParse(answer); if (!parsed.success || parsed.data.type !== 'update-cancelled' || !parsed.data.cancelled) frames?.close('update-cancel-failed') }, () => frames?.close('update-cancel-failed')) }
     signal?.addEventListener('abort', cancel, { once: true })
     try {
       const operation = { op: 'host-update', action: request.action, ...(request.version ? { version: request.version } : {}),
-        ...(request.file ? { file: request.file } : {}), ...(request.sha256 ? { sha256: request.sha256 } : {}) } as const
+        ...(request.file ? { file: request.file } : {}), ...(request.sha256 ? { sha256: request.sha256 } : {}),
+        ...(request.useRustHost !== undefined ? { useRustHost: request.useRustHost } : {}) } as const
       let answer: unknown
       try { answer = await this.call(operation, randomUUID(), undefined, timeoutMs) }
       catch (error) {
         if (error instanceof HostRequestUnanswered) {
           // The SSH fallback must not leave a timed-out socket download holding the host's update lock.
-          if (request.action === 'fetch' && error.stage === 'timeout') frames?.close()
+          if (request.action === 'fetch' && error.stage === 'timeout') frames?.close('update-fetch-timeout')
           throw new HostUpdateMissed(error.stage)
         }
         const code = error instanceof HostConnectionError ? error.code : undefined
@@ -1498,9 +2312,9 @@ export class SocketHostService implements HostService {
    * the caller hands the window neither the address nor anything to keep. A host that does not list `provider-sign-in`
    * is from before it; the version sentence says which side to bring up to date, and nothing is sent.
    */
-  async signIn(operation: { op: 'sign-in-start'; provider: ProviderId } | { op: 'sign-in-read' | 'sign-in-cancel'; signInId: string } | { op: 'sign-in-code'; signInId: string; code: string }): Promise<HostSignIn | null> {
+  async signIn(operation: { op: 'hermes-sign-out' } | { op: 'sign-in-start'; provider: ProviderId } | { op: 'sign-in-read' | 'sign-in-cancel'; signInId: string } | { op: 'sign-in-code'; signInId: string; code: string }): Promise<HostSignIn | null> {
     if (!this.offersSignIn()) throw new HostConnectionError(this.mismatchWords(), 'version_mismatch')
-    return this.read(hostSignInSchema.nullable(), await this.call(operation))
+    return this.read(signInAnswerSchema, await this.call(operation))
   }
   /** Whether the host signs its own OpenCode in to model sources for this client (#1107). */
   offersOpenCodeSignIn(): boolean { return this.features.includes('opencode-sign-in') }
@@ -1519,5 +2333,5 @@ export class SocketHostService implements HostService {
     if (!response.ok) throw refusal(response.status, t`The host could not forget this device. Connect again and retry.`, 'unavailable')
     await this.close()
   }
-  async close(): Promise<void> { this.cachedWatcher = undefined; this.watcherListeners.clear(); this.resetComposeQueue(); this.generation++; this.opening?.abort(); this.frames?.close() }
+  async close(): Promise<void> { this.cachedWatcher = undefined; this.watcherListeners.clear(); this.resetComposeQueue(); this.generation++; this.opening?.abort(); this.frames?.close('client-close') }
 }

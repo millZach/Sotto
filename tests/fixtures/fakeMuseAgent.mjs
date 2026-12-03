@@ -5,7 +5,7 @@ import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, rmSync, s
 import { join } from 'node:path'
 // A scripted `muse serve` (MSP over stdio), in the shape Sotto's Muse adapter speaks. Files in the root
 // steer it, as with the other fakes: `script.json` (cliVersion, schemaVersion, models, delayTurnMs,
-// suppressNotifications), `control.json` (one driver action at a time), `oneshot.json` (side-writing text).
+// suppressNotifications, dropSteer), `control.json` (one driver action at a time), `oneshot.json` (side-writing text).
 // `reportUsage` makes each completed reply a model call that reports `session/tokenUsage` the way Muse 1.4.9 does (turn,
 // prompt tokens and the durable records it was folded from), after which this host's `usage/read` answers its subscription
 // window, as Muse's serve host keeps the last one it saw; `usageChanged` also says so with `usage/changed`. `noUsageRead`
@@ -21,9 +21,13 @@ import { join } from 'node:path'
 // `session/start` takes a `permissionProfile` (Muse's `:ask-me` and `:auto-review`), refused when script.json says
 // `permissionProfiles: false`; a session started with one reports its reviewer in `permissionState`, or the one
 // script.json's `reviewerAuthority` names, to a connection that asked for the experimental API and unless script.json
-// says `permissionStateHidden`. `session/read` serves a stored session without attaching it.
+// says `permissionStateHidden`. `session/read` serves a stored session without attaching it; `rejectRead` refuses it,
+// `noSessionRead` answers as a host with no such method, as a memory-only one does, or by the JSON-RPC code alone when it
+// is `code`, `pageRead` serves only that many of its items, naming a next page, and `holdRead` never answers it.
 // `parkSetModel` holds one session/setModel for the model it names until a `release-set-model` action answers it,
 // saying nothing.
+// `parkInterruptEnd` answers one turn/interrupt, says `session/contextUsage` of `parkInterruptEnd` tokens, and holds the
+// turn's end until a `release-interrupt-end` action, so a reader of the usage knows the answer was read before the end.
 // `silentSetModel` accepts a model change without session/modelChanged, as an answer can arrive without one.
 // `moveDuringApprovalMode` and `moveDuringResume` each move the session to the model they name once, saying so with
 // session/modelChanged before answering session/setApprovalMode or session/resume: a resume's description is then older
@@ -33,6 +37,9 @@ import { join } from 'node:path'
 // side and says so, as Muse does with session/modelChanged; `moveAfterSetModel` does the same once, to the model it
 // names, after accepting a session/setModel and before answering it. Each turn the session opens records the model it ran on in
 // the stored session's `turnModels`.
+// A command whose `commandId` is not a UUIDv7 is refused, in Muse's own words, on the methods Muse 1.4.25 was seen to refuse
+// a v4 on (`COMMAND_ID_REFUSED`); one without an ID is refused the same way. It took a v4 on session/setApprovalMode, and
+// was not asked about the rest.
 const root = process.argv[2]
 const ephemeral = process.argv.includes('--no-session-log')
 // The serve arguments Sotto started this host with, one line per process, beside the frame logs.
@@ -82,13 +89,17 @@ const cursor = session => `cursor-${session.items.length}-${session.items.reduce
 const REVIEWERS = { ':ask-me': 'human', ':read-only': 'human', ':auto-review': 'autoReview', ':unrestricted': 'none' }
 // `reopenedAsDefault` describes a resumed or read session by the catalog's default model, as Muse 1.4.10 does, though
 // the session runs the model it was started on or last set to, as its start reply and session/modelChanged say.
+// `approvalMode` describes every session with it, whatever mode it is in, and null leaves it out.
+const described = session => { const { approvalMode } = read('script.json', {}); return approvalMode === undefined ? { mode: session.mode, source: 'startup', lastCommandId: null } : approvalMode ?? undefined }
 const view = (session, reopened = false) => ({
   sessionId: session.sessionId, path: `fixture:///${session.sessionId}`, status: session.activeTurnId ? 'running' : 'idle', ephemeral,
-  modelId: reopened && read('script.json', {}).reopenedAsDefault ? MODELS.find(model => model.isDefault)?.modelId ?? session.modelId : session.modelId, providerId: 'meta', workspaceRoot: session.cwd, cwd: session.cwd, approvalMode: { mode: session.mode, source: 'wire' },
+  modelId: reopened && read('script.json', {}).reopenedAsDefault ? MODELS.find(model => model.isDefault)?.modelId ?? session.modelId : session.modelId, providerId: 'meta', workspaceRoot: session.cwd, cwd: session.cwd, approvalMode: described(session),
   activeTurnId: session.activeTurnId ?? null, turnCount: session.turns ?? 0, createdAt: session.createdAt, updatedAt: session.createdAt,
   ...(session.profileId && experimental && !read('script.json', {}).permissionStateHidden ? { permissionState: { profileId: session.profileId, reviewerAttached: false,
     reviewerAuthority: read('script.json', {}).reviewerAuthority ?? REVIEWERS[session.profileId] ?? 'autoReview' } } : {}),
 })
+// The approval modes a real Muse has been seen to name or take (docs/verification/muse-provider.md). Any other is refused.
+const APPROVAL_MODES = ['denyUnmatched', 'promptUnmatched', 'onRequest', 'allowAll']
 const notify = (method, params) => send({ method, params })
 function approvalUpdate(approval) {
   return { approvalId: approval.approvalId, sessionId: approval.sessionId, subject: approval.subject,
@@ -108,10 +119,13 @@ function requestApproval(session, action) {
     warnings: [], judge: { lane: 'policy', verdict: 'prompt', adopted: true }, requirements: [{ approvalId, sourceIndex: 0, promptSeq: 1, status: 'current' }],
     availableChoices: action.choices ?? [{ choiceId: 'yes', decision: 'approved', label: 'Allow once', scope: 'once' }, { choiceId: 'no', decision: 'denied', label: 'Deny', scope: 'once' }],
     currentRequirementId: { approvalId, sourceIndex: 0 }, askedAt: stamp(), fixtureCommand: action.text,
+    ...(action.subagent ? { subagentOrigin: { childRunId: `run-${approvalId}`, childSessionId: `child-${approvalId}`, subagentId: 'researcher' } } : {}),
     fixtureStages: action.stages ?? 1, fixtureUpdateTiming: action.updateTiming ?? 'before' }
   session.pendingApprovals = [...(session.pendingApprovals ?? []), approval]; save()
   if (!read('script.json', {}).suppressApproval) notify('approval/requested', approval)
 }
+const askedInputs = session => (session.pendingInputs ?? []).map(item => ({ userInputId: item.userInputId, sessionId: session.sessionId, turnId: session.activeTurnId ?? 'unknown',
+  toolName: 'request_user_input', questions: item.questions ?? [{ id: 'q1', header: 'Fixture', question: item.text, selection: { mode: 'single' }, options: [] }] }))
 function addItem(session, item, tell = true) {
   const at = session.items.findIndex(candidate => candidate.itemId === item.itemId)
   if (at >= 0) session.items[at] = item; else session.items.push(item)
@@ -132,6 +146,8 @@ function openTurn(session, commandId, text, steered = false, displayText = undef
   addItem(session, { itemId: `item-${randomUUID()}`, kind: 'userMessage', status: 'completed', revision: 1, turnId, recordedAt: stamp(), text, ...(displayText !== undefined ? { displayText } : {}), ...(cut ? { truncated: true } : {}), ...(commandId ? { commandId } : {}), ...(steered ? { steered: true } : {}) }, !script.suppressUserMessage)
   return turnId
 }
+/** The session whose turn `dropSteer: 'gap-end-on-read'` ends just before answering its next resume. */
+let endOnResume
 function endTurn(session, terminal = 'completed', error = undefined) {
   const turnId = session.activeTurnId
   if (!turnId) return
@@ -166,7 +182,7 @@ function completeReply(session, text) {
   endTurn(session)
   if (hostUsage && read('script.json', {}).usageChanged) notify('usage/changed', hostUsage)
 }
-let seenAction, pendingListReply, parkedSetModel
+let seenAction, pendingListReply, parkedSetModel, parkedInterruptEnd, parkedFork
 function check() {
   if (ephemeral) return
   const action = read('control.json', undefined)
@@ -179,10 +195,41 @@ function check() {
   else if (action.type === 'complete') completeReply(session, action.text)
   else if (action.type === 'reply-start') addItem(session, { itemId: `item-${randomUUID()}`, kind: 'agentMessage', status: 'inProgress', revision: 1,
     turnId: session.activeTurnId ?? null, recordedAt: stamp(), text: action.text })
+  // Work a turn leaves running, shaped on Muse Code 1.4.20's live frames (#2636): `background` opens a toolCall (`kind:
+  // 'command'`), a workflow or a standalone subagent and, with `text`, completes the turn while it is still in progress.
+  // `background-end` completes it on the turn that started it, and Muse then runs a turn of its own to report it.
+  else if (action.type === 'background') {
+    // Muse's items always name a turn; with none running, the work comes in a turn of Muse's own.
+    if (!session.activeTurnId) { session.activeTurnId = `turn-${randomUUID()}`; save(); notify('turn/started', { sessionId: session.sessionId, turnId: session.activeTurnId, viewCursor: cursor(session) }) }
+    const kind = action.kind ?? 'command', itemId = `item-${randomUUID()}`
+    const item = kind === 'workflow' ? { itemId, kind: 'workflow', status: 'inProgress', revision: 1, turnId: session.activeTurnId ?? null, recordedAt: stamp(), entryId: action.description, fallbackText: `Workflow: ${action.description}` }
+      : kind === 'subagent' ? { itemId, kind: 'subagent', status: 'inProgress', revision: 1, turnId: session.activeTurnId ?? null, recordedAt: stamp(), controlStatus: 'running', objective: action.description, ...(action.workflowRunId ? { workflowRunId: action.workflowRunId } : {}) }
+      : { itemId, kind: 'toolCall', status: 'inProgress', revision: 1, turnId: session.activeTurnId ?? null, recordedAt: stamp(), tool: 'exec_command', callId: `call-${randomUUID()}`, args: JSON.stringify({ command: action.command ?? 'sleep 45', description: action.description }) }
+    session.backgroundItems = [...session.backgroundItems ?? [], item]; save()
+    addItem(session, item)
+    if (typeof action.text === 'string') completeReply(session, action.text)
+  }
+  else if (action.type === 'background-end') {
+    const item = (session.backgroundItems ?? []).shift(); save()
+    if (item) {
+      // `controlStatus` gives a subagent's own ending, such as Muse's `resultReady`, `timedOut` or `rejected`.
+      addItem(session, { ...item, status: action.status ?? 'completed', revision: item.revision + 1, ...(item.kind === 'subagent' ? { controlStatus: action.controlStatus ?? 'closed' } : {}) })
+      if (action.report !== false) {
+        const turnId = `turn-${randomUUID()}`
+        session.activeTurnId = turnId; session.turns = (session.turns ?? 0) + 1; save()
+        notify('turn/started', { sessionId: session.sessionId, turnId, viewCursor: cursor(session) })
+        completeReply(session, action.reply ?? 'It finished.')
+      }
+    }
+  }
   else if (action.type === 'tool-item') addItem(session, { itemId: `item-${randomUUID()}`, kind: 'toolCall', status: 'completed', revision: 1,
     turnId: session.activeTurnId ?? null, recordedAt: stamp(), tool: action.tool ?? 'read_file', callId: `call-${randomUUID()}`, args: '{}' })
   else if (action.type === 'exit') process.exit(0)
   else if (action.type === 'release-set-model') { const answer = parkedSetModel; parkedSetModel = undefined; answer?.() }
+  else if (action.type === 'release-fork') { const answer = parkedFork; parkedFork = undefined; answer?.() }
+  else if (action.type === 'release-interrupt-end') { const end = parkedInterruptEnd; parkedInterruptEnd = undefined; end?.() }
+  // `line` writes any one line, as it is.
+  else if (action.type === 'line') process.stdout.write(action.line + '\n')
   else if (action.type === 'malformed') notify('item/delta', { sessionId: session.sessionId, itemId: 1 })
   else if (action.type === 'usage') {
     // How full the context is, then token counts that arrive after it.
@@ -200,12 +247,17 @@ function check() {
     const questions = [{ id: 'q1', header: 'Fixture', question: action.text, selection: { mode: 'single' }, options: [] },
       ...(action.optional ? [{ id: 'q2', header: 'Optional', question: 'Anything else?', selection: { mode: 'single', minSelections: 0 }, options: [] }] : [])]
     session.pendingInputs = [...(session.pendingInputs ?? []), { userInputId, text: action.text, questions }]; save()
-    if (!read('script.json', {}).suppressQuestion) notify('userInput/requested', { userInputId, sessionId: session.sessionId, turnId: session.activeTurnId ?? 'unknown', toolName: 'request_user_input', questions })
+    if (!read('script.json', {}).suppressQuestion) notify('userInput/requested', { userInputId, sessionId: session.sessionId, turnId: session.activeTurnId ?? 'unknown', toolName: 'request_user_input', questions, ...(action.omit ? { [action.omit]: undefined } : {}) })
   } else if (action.type === 'permission-update') {
     const approval = session.pendingApprovals?.[0]
     if (!approval) return
     advanceApproval(approval); save()
-    if (!action.silent) notify('approval/updated', approvalUpdate(approval))
+    // `omit` leaves one field out of what Muse says, here and in a repeat or a question.
+    if (!action.silent) notify('approval/updated', { ...approvalUpdate(approval), ...(action.omit ? { [action.omit]: undefined } : {}) })
+  } else if (action.type === 'repeat-permission') {
+    // Muse asks again for the first approval it holds, as a race can, with nothing about it changed.
+    const approval = session.pendingApprovals?.[0]
+    if (approval) notify('approval/requested', { ...approval, ...(action.omit ? { [action.omit]: undefined } : {}) })
   } else if (action.type === 'permission-read-release') {
     pendingListReply?.(); pendingListReply = undefined
   } else if (action.type === 'permission') {
@@ -249,7 +301,8 @@ const loadedServers = new Map()
 // `compactedToolsBug` plays Muse 1.4.12: a compacted session whose runtime a new host builds with tool servers fails
 // every turn at once with a config error. A fork of it builds cleanly; the fork's runtime loads, without servers, in the
 // host that made it, and its history is rebuilt: the compaction's summary takes the first message's item, and an
-// assistant item Muse writes itself follows it. `rejectFork` refuses session/fork.
+// assistant item Muse writes itself follows it. A commandId asked again answers the copy it made. `rejectFork` refuses session/fork.
+// `holdFork` makes the copy and answers only once the driver's `release-fork` says so.
 const auditBroken = new Set()
 const AUDIT_FAILED = { kind: 'configError', message: 'invalid run configuration: MCP startup audit failed; MCP is disabled for this runtime', retryable: false }
 /** The servers themselves, by session, for the model's tool calls. */
@@ -279,6 +332,12 @@ function load(sessionId, config) {
   if (servers) { sessionServers.set(sessionId, servers); void listServerTools(sessionId, servers) }
   return true
 }
+const UUID_V7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+const COMMAND_ID_REFUSED = {
+  'session/start': 'invalid session/start commandId: expected UUIDv7',
+  'session/fork': 'invalid commandId: expected UUIDv7',
+  ...Object.fromEntries(['turn/start', 'turn/interrupt', 'session/setModel', 'session/compact'].map(method => [method, `Invalid params: invalid ${method} commandId: expected UUIDv7`])),
+}
 const textOf = input => (input ?? []).filter(part => part?.type === 'text').map(part => part.text).join('')
 createInterface({ input: process.stdin }).on('line', line => {
   check()
@@ -287,6 +346,11 @@ createInterface({ input: process.stdin }).on('line', line => {
   const p = frame.params ?? {}; const script = read('script.json', {})
   const result = value => send({ id: frame.id, result: value })
   const fail = (kind, message, reason) => send({ id: frame.id, error: { code: -32602, message, data: { kind, ...(reason ? { reason } : {}) } } })
+  // `exitOn` ends this host on the method it names, before that is answered. `answers` gives a method the line it is answered
+  // with instead, as it is written but for `$id`, so it need not be one Muse would write.
+  if (script.exitOn === frame.method) process.exit(0)
+  if (script.answers?.[frame.method]) { process.stdout.write(script.answers[frame.method].replace('$id', frame.id) + '\n'); return }
+  if (Object.hasOwn(COMMAND_ID_REFUSED, frame.method) && !UUID_V7.test(p.commandId)) { fail('invalidParams', COMMAND_ID_REFUSED[frame.method]); return }
   if (frame.method === 'initialize') {
     granted = script.sessionMcp !== false && startup.sessionMcp !== false && (p.capabilities?.requestedCapabilities ?? []).includes('sessionMcp') ? ['sessionMcp'] : []
     experimental = p.capabilities?.experimentalApi === true
@@ -295,6 +359,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   else if (frame.method === 'model/list') result({ models: MODELS, defaultModelId: MODELS.find(model => model.isDefault)?.modelId ?? null, source: script.catalogSource ?? startup.catalogSource ?? (MODELS.length ? 'providerCatalog' : 'bundledCatalog') })
   else if (frame.method === 'session/start') {
     if (p.config?.mcpServers && !granted.includes('sessionMcp')) { capabilityRequired(frame.id); return }
+    if (p.approvalMode !== undefined && !APPROVAL_MODES.includes(p.approvalMode)) { fail('invalidParams', `Unknown approval mode ${p.approvalMode}`); return }
     if (script.ceiling && ['allowAll', 'onRequest'].includes(p.approvalMode)) { fail('commandRejected', 'Refused by the fixture ceiling', 'approval_mode_ceiling'); return }
     if (p.permissionProfile !== undefined && (script.permissionProfiles === false || ephemeral)) { fail('commandRejected', 'Unknown permission profile', ephemeral ? 'permission_profile_ephemeral_fixed' : 'permission_profile_unknown'); return }
     let sessionId = p.sessionId
@@ -322,9 +387,16 @@ createInterface({ input: process.stdin }).on('line', line => {
     if (!session) { fail('sessionNotFound', 'Unknown session'); return }
     if (!load(session.sessionId, p.config)) { fail('commandRejected', 'Session tool servers conflict with the loaded runtime', 'session_configuration_conflict'); return }
     held.add(session.sessionId); holding(session.sessionId, true)
+    if (endOnResume === session.sessionId) { endOnResume = undefined; endTurn(session) }
     const pendingRequests = [...(session.pendingApprovals ?? []).map(item => ({ kind: 'approval', approvalId: item.approvalId })),
       ...(session.pendingInputs ?? []).map(item => ({ kind: 'userInput', userInputId: item.userInputId }))]
     const snapshot = globalThis.structuredClone({ session: view(session, true), history: { mode: 'inline', items: p.excludeItems ? null : session.items, totalItemCount: session.items.length, nextCursor: null, snapshot: null }, pendingRequests, viewCursor: cursor(session) })
+    // `resumeAsksAgain` has Muse ask for everything it holds again before it answers the resume, each approval without the
+    // field it names when it names one.
+    if (script.resumeAsksAgain) {
+      for (const approval of session.pendingApprovals ?? []) notify('approval/requested', { ...approval, [script.resumeAsksAgain]: undefined })
+      for (const input of askedInputs(session)) notify('userInput/requested', input)
+    }
     if (script.moveDuringResume) {
       writeFileSync(path('script.json'), JSON.stringify({ ...script, moveDuringResume: undefined }))
       session.modelId = script.moveDuringResume; save()
@@ -350,9 +422,13 @@ createInterface({ input: process.stdin }).on('line', line => {
       notify('session/contextUsage', { sessionId: session.sessionId, usedTokens: 654 })
     } else result(snapshot)
   } else if (frame.method === 'session/read') {
+    if (script.holdRead) return
+    if (script.noSessionRead === 'code') { send({ id: frame.id, error: { code: -32601, message: 'method not found' } }); return }
+    if (script.noSessionRead) { fail('methodNotFound', 'method not found'); return }
+    if (script.rejectRead) { fail('commandRejected', 'Scripted read refusal'); return }
     const session = sessions[p.sessionId] ?? (ephemeral ? undefined : current().sessions[p.sessionId])
     if (!session) { fail('sessionNotFound', 'Unknown session'); return }
-    result({ session: view(session, true), history: { mode: 'inline', items: p.excludeItems === false ? session.items : null, totalItemCount: session.items.length, nextCursor: null, snapshot: null }, pendingRequests: [], viewCursor: cursor(session) })
+    result({ session: view(session, true), history: { mode: 'inline', items: p.excludeItems === false ? session.items.slice(0, script.pageRead) : null, totalItemCount: session.items.length, nextCursor: script.pageRead < session.items.length ? 'page-2' : null, snapshot: null }, pendingRequests: [], viewCursor: cursor(session) })
   } else if (frame.method === 'session/list') result({ sessions: Object.values(ephemeral ? sessions : current().sessions).map(view) })
   else if (frame.method === 'session/setModel') {
     const session = hold(p.sessionId); if (!session) { fail('sessionNotFound', 'Unknown session'); return }
@@ -376,18 +452,46 @@ createInterface({ input: process.stdin }).on('line', line => {
     result({ modelId: p.model.modelId, previousModelId })
   } else if (frame.method === 'session/setApprovalMode') {
     const session = hold(p.sessionId); if (!session) { fail('sessionNotFound', 'Unknown session'); return }
+    if (!APPROVAL_MODES.includes(p.mode)) { fail('invalidParams', `Unknown approval mode ${p.mode}`); return }
     if (script.ceiling && ['allowAll', 'onRequest'].includes(p.mode)) { fail('commandRejected', 'Refused by the fixture ceiling', 'approval_mode_ceiling'); return }
-    const previousMode = session.mode; session.mode = p.mode; save()
-    notify('session/approvalModeChanged', { sessionId: session.sessionId, mode: p.mode, source: 'wire' })
+    const applyOutcome = session.mode === p.mode ? 'noop' : 'completed'; session.mode = p.mode; save()
+    const effectiveMode = { mode: p.mode, source: 'approvalReconfigure', lastCommandId: p.commandId }
+    notify('session/approvalModeChanged', { sessionId: session.sessionId, commandId: p.commandId, clientName: 'sotto', mode: p.mode, source: effectiveMode.source, viewCursor: cursor(session) })
     if (script.moveDuringApprovalMode) {
       writeFileSync(path('script.json'), JSON.stringify({ ...script, moveDuringApprovalMode: undefined }))
       session.modelId = script.moveDuringApprovalMode; save()
       notify('session/modelChanged', { sessionId: session.sessionId, modelId: session.modelId })
     }
-    result({ mode: p.mode, effectiveMode: p.mode, previousMode })
+    result({ commandId: p.commandId, status: 'accepted', applyOutcome, effectiveMode })
   } else if (frame.method === 'turn/start' || frame.method === 'turn/steer') {
     const session = hold(p.sessionId); if (!session) { fail('sessionNotFound', 'Unknown session'); return }
     const steer = frame.method === 'turn/steer'
+    // `dropSteer` admits one steer and never delivers it, as Muse does when the turn ends first (#1408): `end-turn` ends the
+    // turn just after acknowledging, `end-turn-first` just before, and `hold` leaves the turn running for a later end.
+    // `gap` takes the steer but the stream drops its user message, says so with a gap, and ends the turn before the read.
+    // `gap-end-on-read` does not take it, says there was a gap, and ends the turn while answering the read after it.
+    if (steer && script.dropSteer && session.activeTurnId) {
+      const { dropSteer } = script
+      writeFileSync(path('script.json'), JSON.stringify({ ...script, dropSteer: undefined }))
+      if (dropSteer === 'gap') {
+        const turnId = session.activeTurnId
+        addItem(session, { itemId: `item-${randomUUID()}`, kind: 'userMessage', status: 'completed', revision: 1, turnId, recordedAt: stamp(), text: textOf(p.input), commandId: p.commandId, steered: true }, false)
+        result({ turnId, disposition: 'steered' })
+        notify('view/gap', { sessionId: session.sessionId })
+        endTurn(session)
+        return
+      }
+      if (dropSteer === 'gap-end-on-read') {
+        endOnResume = session.sessionId
+        result({ turnId: session.activeTurnId, disposition: 'steered' })
+        notify('view/gap', { sessionId: session.sessionId })
+        return
+      }
+      if (dropSteer === 'end-turn-first') endTurn(session)
+      result({ turnId: session.activeTurnId ?? p.expectedTurnId, disposition: 'steered' })
+      if (dropSteer === 'end-turn') setImmediate(() => endTurn(session))
+      return
+    }
     const go = () => {
       const turnId = openTurn(session, p.commandId, textOf(p.input), steer, p.displayText)
       if (auditBroken.has(session.sessionId)) { setImmediate(() => endTurn(session, 'failed', AUDIT_FAILED)); return turnId }
@@ -406,10 +510,20 @@ createInterface({ input: process.stdin }).on('line', line => {
     for (const approval of session.pendingApprovals ?? []) notify('approval/resolved', { approvalId: approval.approvalId, sessionId: session.sessionId, decision: 'cancelled', resolvedBy: 'policy' })
     for (const input of session.pendingInputs ?? []) notify('userInput/settled', { userInputId: input.userInputId, sessionId: session.sessionId, outcome: 'cancelled' })
     session.pendingApprovals = []; session.pendingInputs = []; save()
+    if (script.parkInterruptEnd) {
+      writeFileSync(path('script.json'), JSON.stringify({ ...script, parkInterruptEnd: undefined }))
+      notify('session/contextUsage', { sessionId: session.sessionId, usedTokens: script.parkInterruptEnd })
+      parkedInterruptEnd = () => endTurn(session, 'cancelled')
+      return
+    }
     endTurn(session, 'cancelled')
   } else if (frame.method === 'approval/listPending') {
+    // `rejectPendingList` refuses every read of the open requests while it is set, as the kind it names when it names one,
+    // and `pendingList` is served in place of them.
+    if (script.rejectPendingList) { fail(script.rejectPendingList === true ? 'commandRejected' : script.rejectPendingList, 'Scripted list refusal'); return }
+    if (script.pendingList !== undefined) { result(script.pendingList); return }
     const session = hold(p.sessionId); if (!session) { fail('sessionNotFound', 'Unknown session'); return }
-    const snapshot = globalThis.structuredClone({ approvals: session.pendingApprovals ?? [], userInputs: (session.pendingInputs ?? []).map(item => ({ userInputId: item.userInputId, sessionId: session.sessionId, turnId: session.activeTurnId ?? 'unknown', toolName: 'request_user_input', questions: item.questions ?? [{ id: 'q1', header: 'Fixture', question: item.text, selection: { mode: 'single' }, options: [] }] })) })
+    const snapshot = globalThis.structuredClone({ approvals: session.pendingApprovals ?? [], userInputs: askedInputs(session) })
     if (script.pendingListRace) {
       writeFileSync(path('script.json'), JSON.stringify({ ...script, pendingListRace: undefined, holdPendingList: undefined }))
       if (script.pendingListRace === 'request') requestApproval(session, { text: 'A new approval after the read' })
@@ -441,6 +555,10 @@ createInterface({ input: process.stdin }).on('line', line => {
     if (p.requirementId?.approvalId !== approval.currentRequirementId.approvalId
       || p.requirementId?.sourceIndex !== approval.currentRequirementId.sourceIndex) { fail('approvalRequirementStale', 'The requirement changed'); return }
     if (script.rejectApprovalChoice || !approval.availableChoices.some(choice => choice.choiceId === p.choiceId)) { fail('approvalChoiceInvalid', 'This choice was rejected'); return }
+    // `exitOnApprovalDecide` ends this host on the next decision, before it is answered, as a host that goes away does.
+    if (script.exitOnApprovalDecide) { writeFileSync(path('script.json'), JSON.stringify({ ...script, exitOnApprovalDecide: undefined })); process.exit(0) }
+    // `loseApprovalDecide` takes nothing of the next decision and answers it with words that do not read as an acknowledgement.
+    if (script.loseApprovalDecide) { writeFileSync(path('script.json'), JSON.stringify({ ...script, loseApprovalDecide: undefined })); result({ status: 'lost' }); return }
     const terminal = p.choiceId !== 'yes' || approval.currentRequirementId.sourceIndex + 1 >= approval.fixtureStages
     const ack = { commandId: p.commandId, status: 'accepted', approvalId: p.approvalId, terminal }
     const acknowledge = () => result(script.unreadableApprovalAck ? { commandId: p.commandId, status: 'accepted' } : ack)
@@ -469,12 +587,14 @@ createInterface({ input: process.stdin }).on('line', line => {
   } else if (frame.method === 'session/fork') {
     if (script.rejectFork) { fail('commandRejected', 'Scripted fork refusal'); return }
     const source = hold(p.sessionId); if (!source) { fail('sessionNotFound', 'Unknown session'); return }
-    const sessionId = randomUUID(), first = source.items.findIndex(item => item.kind === 'userMessage')
+    const made = Object.values(current().sessions).find(session => session.forkCommandId === p.commandId)
+    const sessionId = made?.sessionId ?? randomUUID(), first = source.items.findIndex(item => item.kind === 'userMessage')
     const items = source.items.filter(item => !source.activeTurnId || item.turnId !== source.activeTurnId).map((item, index) => index === first ? { ...item, text: 'summary: what the conversation held', displayText: undefined } : item)
     if (first >= 0) items.splice(first + 1, 0, { itemId: `item-${randomUUID()}`, kind: 'agentMessage', status: 'completed', revision: 1, turnId: items[first].turnId, recordedAt: stamp(), text: '[Previous turn ended without an assistant reply.]' })
-    const session = { ...globalThis.structuredClone(source), sessionId, items, compacted: false, activeTurnId: undefined, pendingApprovals: [], pendingInputs: [], forkedFrom: source.sessionId }
+    const session = made ? hold(sessionId) : { ...globalThis.structuredClone(source), sessionId, items, compacted: false, activeTurnId: undefined, pendingApprovals: [], pendingInputs: [], forkedFrom: source.sessionId, forkCommandId: p.commandId }
     sessions[sessionId] = session; save(); held.add(sessionId); holding(sessionId, true); load(sessionId, undefined)
-    result({ session: view(session), history: { mode: 'inline', items: p.excludeItems ? null : items, totalItemCount: items.length, nextCursor: null, snapshot: null }, pendingRequests: [], viewCursor: cursor(session) })
+    const answer = () => result({ session: view(session), history: { mode: 'inline', items: p.excludeItems ? null : session.items, totalItemCount: session.items.length, nextCursor: null, snapshot: null }, pendingRequests: [], viewCursor: cursor(session) })
+    if (script.holdFork) parkedFork = answer; else answer()
   }
   else if (frame.method === 'usage/read' && !script.noUsageRead) result(hostUsage ? { usage: hostUsage } : {})
   else if (frame.id !== undefined) fail('methodNotFound', 'Not in this fixture')

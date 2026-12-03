@@ -1,3 +1,5 @@
+import type { ModsBridge } from '../../../../../src/shared/mods'
+import type { ScheduledTasksBridge } from '../../../../../src/shared/scheduledTasks'
 import { threadsStateFixture } from '../../../../fixtures/agentState'
 import { phonesBridgeFixture } from '../../../../fixtures/renderer/hostBridges'
 import { baseProps, settingsTab } from '../../../../fixtures/renderer/settingsViewHarness'
@@ -15,6 +17,7 @@ import {
 import type { NotificationsBridge } from '../../../../../src/shared/desktopNotifications'
 import type { MainActivityBridge, MainActivityState } from '../../../../../src/shared/mainActivity'
 import type { OwnServersBridge } from '../../../../../src/shared/ownModelServers'
+import type { PopupShortcutBridge } from '../../../../../src/shared/popup'
 import type { SottoPlatform } from '../../../../../src/shared/platform'
 import { agentContextFixture } from '../../../../fixtures/agentContext'
 
@@ -33,8 +36,17 @@ function withMain(): void {
   const mainActivity: MainActivityBridge = { read: vi.fn(async () => activity), command: vi.fn(async () => activity), onChanged: () => () => undefined }
   const notifications: NotificationsBridge = { test: vi.fn(async () => 'shown' as const), onOpened: () => () => undefined }
   // Your own model servers, with none saved: the group shows only with its bridge (ADR-0124).
-  const ownServers: OwnServersBridge = { list: vi.fn(async () => []), check: vi.fn(), add: vi.fn(), checkSaved: vi.fn(), remove: vi.fn() }
-  vi.stubGlobal('sotto', { ...window.sotto, phones: phonesBridgeFixture().bridge, mainActivity, notifications, ownServers })
+  const ownServers: OwnServersBridge = { catalogue: vi.fn(async () => ({ entries: [], available: false })), chooseModels: vi.fn(), replaceKey: vi.fn(), list: vi.fn(async () => []), check: vi.fn(), add: vi.fn(), checkSaved: vi.fn(), remove: vi.fn() }
+  // The popup's shortcut row (ADR-0181) shows only with its bridge.
+  const popup: PopupShortcutBridge = { state: vi.fn(async () => ({ status: 'on' as const, chord: 'Alt+Shift+Space' })), onState: () => () => undefined,
+    replace: vi.fn(async () => ({ ok: true as const })), onOpened: () => () => undefined }
+  // Settings › Mods (ADR-0217) shows only with its bridge.
+  const mods: ModsBridge = { list: vi.fn(async () => ({ mods: [] })), make: vi.fn(), openFolder: vi.fn(), reveal: vi.fn(), remove: vi.fn(),
+    onChanged: () => () => undefined, onAllOff: () => () => undefined }
+  // Settings › Scheduled tasks (ADR-0218) shows only with its bridge, here with no tasks yet.
+  const scheduledTasks: ScheduledTasksBridge = { read: vi.fn(async () => ({ available: true, enabled: false, tasks: [], runs: [], playbooks: [], playbooksFolder: '',
+    webhooks: { listening: false }, credentials: true })), command: vi.fn(async () => ({ ok: true as const })), onChanged: () => () => undefined }
+  vi.stubGlobal('sotto', { ...window.sotto, phones: phonesBridgeFixture().bridge, mainActivity, notifications, ownServers, popup, mods, scheduledTasks })
 }
 
 function withAgents(): void {
@@ -134,6 +146,17 @@ describe('Find a setting', () => {
     expect(screen.getByRole('combobox', { name: 'Default merge method' })).toHaveFocus()
   })
 
+  it('opens 3D models, the page directly below Plugins, and puts focus on its heading', async () => {
+    const user = userEvent.setup()
+    withAgents()
+    render(<SettingsView {...baseProps()} />)
+    const tabs = within(screen.getByRole('tablist', { name: 'Settings sections' })).getAllByRole('tab').map(tab => tab.textContent)
+    expect(tabs.indexOf('3D models')).toBe(tabs.indexOf('Plugins') + 1)
+    await user.type(screen.getByRole('searchbox', { name: 'Find a setting' }), 'meshy glb{Enter}')
+    expect(settingsTab('3D models')).toHaveAttribute('aria-selected', 'true')
+    expect(screen.getByRole('heading', { level: 2, name: '3D models' })).toHaveFocus()
+  })
+
   it('finds a setting by what the page says under it', async () => {
     const user = userEvent.setup()
     render(<SettingsView {...baseProps()} />)
@@ -216,9 +239,9 @@ describe('Find a setting', () => {
     render(<SettingsView {...baseProps()} />)
     await waitFor(() => expect(document.getElementById('settings-providers')?.querySelector('.own-servers')).not.toBeNull())
     await user.type(screen.getByRole('searchbox', { name: 'Find a setting' }), 'ollama')
-    await user.click(within(screen.getByRole('list', { name: 'Settings found' })).getByRole('button', { name: /Your own model servers/u }))
+    await user.click(within(screen.getByRole('list', { name: 'Settings found' })).getByRole('button', { name: /APIs and your own model servers/u }))
     expect(settingsTab('Providers')).toHaveAttribute('aria-selected', 'true')
-    expect(screen.getByRole('button', { name: 'Add a server' })).toHaveFocus()
+    expect(screen.getByRole('button', { name: 'Add an API or server' })).toHaveFocus()
   })
 
   it('finds a setting by its translated name and still by its English one, and lands on the translated control', async () => {

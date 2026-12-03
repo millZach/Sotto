@@ -1,5 +1,6 @@
 import { MAX_ACTIVITY_TEXT, planSteps, type AgentActivity } from '../../shared/agentActivity'
-import { object } from './claudeProtocol'
+import { object } from './providers/claude/claudeProtocol'
+import { acpToolMedia, type MediaCapture } from './threadMedia'
 import { acpThinkingActivities, type AcpThinking } from './thinkingActivity'
 
 /**
@@ -11,6 +12,8 @@ import { acpThinkingActivities, type AcpThinking } from './thinkingActivity'
 export interface CursorPlace { readonly turnId: string; readonly afterMessageId?: string | undefined; readonly cwd: string; readonly key?: string | undefined }
 
 export const CURSOR_THINKING_ID_PREFIX = 'cursor-thinking-'
+/** The row a tool call at this place in its turn becomes, live or replayed. */
+export const cursorToolId = (key: string): string => `cursor-tool-${key}`
 /** Updates that say the model has moved on from a thought: its reply, a new tool or a plan. The turn's end is `cursor.ts`'s. */
 const MOVES_ON = new Set(['agent_message_chunk', 'tool_call', 'plan'])
 const CURSOR_THINKING: AcpThinking = { idPrefix: CURSOR_THINKING_ID_PREFIX, settles: update => MOVES_ON.has(String(update.sessionUpdate)) ? 'completed' : undefined }
@@ -24,18 +27,19 @@ const where = (place: CursorPlace) => ({ turnId: place.turnId, ...(place.afterMe
 /**
  * The activity for one `session/update`, live or replayed. A thought (`agent_thought_chunk`) streams into a Thinking row
  * that runs until the model moves on; a tool call becomes a command, a file change with its diff, a read or a tool; and
- * the ACP `plan` update becomes the turn's one plan row.
+ * the ACP `plan` update becomes the turn's one plan row. With `capture`, the thread media store's, given only with the Owl
+ * feature `inline-media` on, a tool's pictures become handles (ADR-0170).
  */
-export function cursorActivities(update: Record<string, unknown>, place: CursorPlace, previous: readonly AgentActivity[] = [], live = false): AgentActivity[] {
+export function cursorActivities(update: Record<string, unknown>, place: CursorPlace, previous: readonly AgentActivity[] = [], live = false, capture?: MediaCapture): AgentActivity[] {
   return acpThinkingActivities(CURSOR_THINKING, update, { turnId: place.turnId, afterMessageId: place.afterMessageId, key: place.key }, previous, live,
-    () => cursorWork(update, place, previous, live))
+    () => cursorWork(update, place, previous, live, capture))
 }
 
-function cursorWork(update: Record<string, unknown>, place: CursorPlace, previous: readonly AgentActivity[], live: boolean): AgentActivity[] {
+function cursorWork(update: Record<string, unknown>, place: CursorPlace, previous: readonly AgentActivity[], live: boolean, capture: MediaCapture | undefined): AgentActivity[] {
   if (update.sessionUpdate === 'plan' && Array.isArray(update.entries)) return planRow(update.entries.map(entry => ({ text: object(entry)?.content, status: object(entry)?.status })), place, previous)
   if (!['tool_call', 'tool_call_update'].includes(String(update.sessionUpdate)) || typeof update.toolCallId !== 'string' || !place.key) return []
   const { bounded, truncated } = bounder()
-  const id = `cursor-tool-${place.key}`; const old = previous.find(row => row.id === id)
+  const id = cursorToolId(place.key); const old = previous.find(row => row.id === id)
   const input = object(update.rawInput); const output = object(update.rawOutput)
   const content = Array.isArray(update.content) ? update.content.map(object).filter(value => value !== undefined) : []
   const texts = content.flatMap(value => { const part = object(value.content); return part?.type === 'text' && typeof part.text === 'string' ? [part.text] : [] })
@@ -62,6 +66,7 @@ function cursorWork(update: Record<string, unknown>, place: CursorPlace, previou
     ...(texts.length ? { output: bounded(texts.join('\n')) } : printed ? { output: bounded(printed) } : read !== undefined ? { output: bounded(read) } : {}),
     ...(Number.isSafeInteger(exitCode) ? { exitCode: exitCode as number } : {}),
     ...(shownChanges.length ? { changes: shownChanges.slice(0, 200) } : {}),
+    ...acpToolMedia(capture, update.content, old),
     ...(truncated() || shownChanges.length > 200 ? { truncated: true } : {}),
   }]
 }
@@ -90,15 +95,18 @@ export function cursorTodos(params: unknown, place: CursorPlace, previous: reado
 
 /**
  * `cursor/task`: one of Cursor's subagents, as a subagent row. Cursor says it once when the task starts and again, with
- * how long it took, when it is done.
+ * how long it took, when its Task tool call returns. That return is the subagent's end unless Cursor moved it to the
+ * background (`stillRunning`: its session still runs it), when it is only how long the move took; the subagent's own
+ * ending settles the row then (`cursorTaskEnded`, #2631).
  */
-export function cursorTask(params: unknown, place: CursorPlace, previous: readonly AgentActivity[], live: boolean): AgentActivity[] {
+export function cursorTask(params: unknown, place: CursorPlace, previous: readonly AgentActivity[], live: boolean, stillRunning = false): AgentActivity[] {
   const value = object(params)
   if (typeof value?.toolCallId !== 'string' || !place.key) return []
   const { bounded, truncated } = bounder()
   const id = `cursor-agent-${place.key}`; const old = previous.find(row => row.id === id); const oldAgent = old?.agents?.[0]
-  const durationMs = typeof value.durationMs === 'number' && Number.isFinite(value.durationMs) && value.durationMs >= 0 ? value.durationMs : undefined
-  const status = durationMs !== undefined ? 'completed' : old?.status ?? 'running'
+  const returned = typeof value.durationMs === 'number' && Number.isFinite(value.durationMs) && value.durationMs >= 0 ? value.durationMs : undefined
+  const durationMs = stillRunning ? undefined : returned
+  const status = stillRunning ? 'running' : durationMs !== undefined ? 'completed' : old?.status ?? 'running'
   const description = typeof value.description === 'string' && value.description ? bounded(value.description) : undefined
   const prompt = typeof value.prompt === 'string' && value.prompt ? bounded(value.prompt) : undefined
   const title = description ?? prompt?.split(/\r?\n/u)[0] ?? oldAgent?.title ?? 'Subagent'
@@ -114,6 +122,20 @@ export function cursorTask(params: unknown, place: CursorPlace, previous: readon
     ...(durationMs !== undefined ? { durationMs, timingSource: 'provider' as const } : {}), ...(truncated() ? { truncated: true } : {}) }]
 }
 
+/**
+ * A subagent's row once its own session has ended, timed from when Sotto saw it start to now. A disconnect leaves the
+ * row's outcome unknown, but its agent has stopped: the roster counts an unknown agent as possibly working, so it reads
+ * interrupted.
+ */
+export function cursorTaskEnded(row: AgentActivity, status: 'completed' | 'failed' | 'interrupted' | 'unknown'): AgentActivity {
+  const completedAt = new Date().toISOString(), agentStatus = status === 'unknown' ? 'interrupted' : status
+  const agent = row.agents?.[0]
+  const started = agent?.startedAt ? Date.parse(agent.startedAt) : Number.NaN
+  const durationMs = Number.isFinite(started) ? Math.max(0, Date.parse(completedAt) - started) : undefined
+  return { ...row, status, ...(durationMs !== undefined ? { durationMs, timingSource: 'observed' as const } : {}),
+    ...(agent ? { agents: [{ ...agent, status: agentStatus, completedAt, ...(durationMs !== undefined ? { durationMs } : {}) }, ...row.agents!.slice(1)] } : {}) }
+}
+
 /** `cursor/generate_image`: an image Cursor made, named by what it shows and where Cursor saved it. */
 export function cursorImage(params: unknown, place: CursorPlace, previous: readonly AgentActivity[]): AgentActivity[] {
   const value = object(params)
@@ -122,6 +144,6 @@ export function cursorImage(params: unknown, place: CursorPlace, previous: reado
   const id = `cursor-image-${place.key}`; const old = previous.find(row => row.id === id)
   const description = typeof value.description === 'string' ? bounded(value.description) : ''
   const file = typeof value.filePath === 'string' ? bounded(value.filePath) : undefined
-  return [{ ...where(place), ...old, id, sequence: old?.sequence ?? 0, kind: 'tool', status: file ? 'completed' : old?.status ?? 'running',
+  return [{ ...where(place), ...old, id, sequence: old?.sequence ?? 0, kind: 'tool', status: file ? 'completed' : old?.status ?? 'running', generates: 'image',
     title: description ? `Image: ${description.split(/\r?\n/u)[0]}` : 'Image', ...(file ? { changes: [{ path: file, kind: 'image' }] } : {}), ...(truncated() ? { truncated: true } : {}) }]
 }

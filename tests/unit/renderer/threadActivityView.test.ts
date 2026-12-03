@@ -4,8 +4,7 @@ import type { AgentActivity } from '../../../src/shared/agentActivity'
 import type { AgentMessage, AgentThread } from '../../../src/shared/agents'
 import { share } from '../../../src/renderer/src/agents/stateSharing'
 import {
-  activityLabel, heldAction, currentAction, fenced, formatDuration, groupSummary, heldLongEnough, liveTurnId, newsWorkLabel, openActivityLabel, placeActivities, splitTurns,
-  statusText, timingNote, turnHeadline, heldLabel, HELD_AFTER_MS,
+  activityLabel, activityLineCounts, changesLineCounts, commandCut, diffLineCounts, heldAction, currentAction, fenced, groupSummary, heldLongEnough, liveTurnId, newsWorkLabel, onlyAMoment, openActivityLabel, placeActivities, quietTurn, recordsLineCounts, splitTurns, statusText, timingNote, turnChanges, turnHeadline, HELD_AFTER_MS, workSummary,
 } from '../../../src/renderer/src/agents/threadActivityView'
 
 const at = '2026-09-12T10:00:00.000Z'
@@ -14,6 +13,81 @@ let sequence = 0
 const record = (patch: Partial<AgentActivity> & Pick<AgentActivity, 'id'>): AgentActivity =>
   ({ turnId: 't1', sequence: sequence++, kind: 'command', status: 'completed', title: 'Command', ...patch })
 const turn = (patch: Partial<AgentActivity> = {}): AgentActivity => record({ id: `turn-${patch.turnId ?? 't1'}`, kind: 'turn', title: 'Turn', ...patch })
+
+describe('a finished turn\'s record', () => {
+  const edit = (id: string, diff: string | undefined, patch: Partial<AgentActivity> = {}): AgentActivity =>
+    record({ id, kind: 'file-change', title: 'Edit', changes: [{ path: `${id}.ts`, kind: 'update', ...(diff === undefined ? {} : { diff }) }], ...patch })
+
+  it('says what the turn did from what it reported', () => {
+    expect(workSummary([record({ id: 'c1' }), record({ id: 'c2' }), record({ id: 't1', kind: 'tool', title: 'Read' }), record({ id: 't2', kind: 'tool', title: 'Grep' }), record({ id: 't3', kind: 'tool', title: 'Read' })]))
+      .toBe('Ran 2 commands, used Read and Grep')
+    expect(workSummary([record({ id: 'p', kind: 'plan', title: 'Plan', steps: [{ text: 'a', status: 'completed' }, { text: 'b', status: 'pending' }] })])).toBe('Plan 1 of 2 done')
+  })
+
+  it('names two tools and counts the rest, and counts tools it has no short name for', () => {
+    const tools = ['Read', 'Grep', 'Glob', 'WebFetch'].map(title => record({ id: title, kind: 'tool', title }))
+    expect(workSummary(tools)).toBe('Used Read, Grep and 2 more')
+    expect(workSummary([record({ id: 'x', kind: 'tool', title: 'mcp__sotto_browser__browser_open' })])).toBe('Used Browser open')
+    expect(workSummary([record({ id: 'y', kind: 'tool', title: 'Tool' }), record({ id: 'z', kind: 'tool', title: 'Tool' })])).toBe('Used 2 tools')
+    expect(workSummary([record({ id: 'w', kind: 'tool', title: 'A name far too long to sit on the line' })])).toBe('Used 1 tool')
+  })
+
+  it('tells a turn that only thought for a moment from one that did work or took its time', () => {
+    const thought = record({ id: 'r', kind: 'reasoning', title: 'Reasoning summary' })
+    const quick = turn({ durationMs: 6_000 })
+    expect(onlyAMoment(quick, at, [], [quick, thought])).toBe(true)
+    expect(onlyAMoment(quick, at, [], [quick, thought, record({ id: 'c' })])).toBe(false)
+    expect(onlyAMoment(turn({ durationMs: 40_000 }), at, [], [thought])).toBe(false)
+    expect(onlyAMoment(turn({ durationMs: 6_000, status: 'failed' }), at, [], [thought])).toBe(false)
+    // With no record of how long it ran, the turn is timed from its message to its last reply or record.
+    expect(onlyAMoment(undefined, at, ['2026-09-12T10:00:04.000Z'], [thought])).toBe(true)
+    expect(onlyAMoment(undefined, undefined, [], [thought])).toBe(false)
+  })
+
+  it('tells a quick turn of one step or none from one that took its time, took more steps or did not finish', () => {
+    expect(quietTurn(turn({ durationMs: 3_000 }), at, [], 1)).toBe(true)
+    expect(quietTurn(turn({ durationMs: 14_999 }), at, [], 0)).toBe(true)
+    expect(quietTurn(turn({ durationMs: 15_000 }), at, [], 1)).toBe(false)
+    expect(quietTurn(turn({ durationMs: 3_000 }), at, [], 2)).toBe(false)
+    expect(quietTurn(turn({ durationMs: 3_000, status: 'failed' }), at, [], 1)).toBe(false)
+    expect(quietTurn(turn({ durationMs: 3_000, status: 'interrupted' }), at, [], 0)).toBe(false)
+    // With no record of how long it ran, the turn is timed from its message to its last reply or record.
+    expect(quietTurn(undefined, at, ['2026-09-12T10:00:04.000Z'], 1)).toBe(true)
+    expect(quietTurn(undefined, undefined, [], 0)).toBe(false)
+  })
+
+  it('leaves out thinking and files, and says nothing of a failed step', () => {
+    expect(workSummary([record({ id: 'r', kind: 'reasoning', title: 'Thinking' }), edit('e', '+a')])).toBe('')
+    expect(workSummary([record({ id: 'c', status: 'failed' })])).toBe('Ran 1 command')
+  })
+
+  it('counts a diff\'s lines as they are drawn, without its file header', () => {
+    expect(diffLineCounts('--- a/x.ts\n+++ b/x.ts\n@@ -1,2 +1,2 @@\n keep\n-old\n+new\n+more')).toEqual({ added: 2, removed: 1 })
+    // Claude and Grok report an edit as its whole before and after text.
+    expect(diffLineCounts('--- before\none\ntwo\n+++ after\nthree')).toEqual({ added: 1, removed: 2 })
+    expect(diffLineCounts('+++plus\n---minus')).toEqual({ added: 1, removed: 1 })
+  })
+
+  it('has no count when any part of it cannot be known', () => {
+    expect(activityLineCounts(edit('a', '+x\n-y'))).toEqual({ added: 1, removed: 1 })
+    expect(activityLineCounts(edit('b', undefined))).toBeNull()
+    expect(activityLineCounts(edit('c', '+x', { status: 'failed' }))).toBeNull()
+    expect(activityLineCounts(edit('d', '+x', { cut: { diffs: [{ index: 0, bytes: 900 }] } }))).toBeNull()
+    expect(recordsLineCounts([edit('e', '+x'), edit('f', '+y\n-z'), record({ id: 'g' })])).toEqual({ added: 2, removed: 1 })
+    expect(recordsLineCounts([edit('e', '+x'), edit('h', undefined)])).toBeNull()
+    expect(recordsLineCounts([record({ id: 'g' })])).toBeNull()
+  })
+
+  it('adds up every edit of a file, and each file, only when all of them can say', () => {
+    const group = (records: AgentActivity[]) => [{ key: 'k', turnId: 't1', anchorMessageId: null, records }]
+    const whole = turnChanges(group([edit('a', '+x'), { ...edit('b', '+y\n-z'), changes: [{ path: 'a.ts', kind: 'update', diff: '+y\n-z' }] }, edit('c', '+w')]))
+    expect(whole.map(change => change.lines)).toEqual([{ added: 2, removed: 1 }, { added: 1, removed: 0 }])
+    expect(changesLineCounts(whole)).toEqual({ added: 3, removed: 1 })
+    const partial = turnChanges(group([edit('a', '+x'), edit('b', undefined)]))
+    expect(partial[1]!.lines).toBeUndefined()
+    expect(changesLineCounts(partial)).toBeUndefined()
+  })
+})
 
 describe('placing activity in the transcript', () => {
   const messages = [message('u1', 'user'), message('a1'), message('u2', 'user'), message('a2')]
@@ -84,6 +158,123 @@ describe('placing activity in the transcript', () => {
     const first = placeActivities(messages, messages, [record({ id: 'a', afterMessageId: 'u1', sequence: 3, status: 'running' })])
     const second = placeActivities(messages, messages, [record({ id: 'a', afterMessageId: 'u1', sequence: 3, status: 'completed' }), record({ id: 'b', afterMessageId: 'u1', sequence: 4 })])
     expect(second.after.get('u1')![0]!.key).toBe(first.after.get('u1')![0]!.key)
+  })
+
+  it('folds persisted unanchored Codex child-turn subagent records into their preceding anchored turn instead of stacking under the latest reply', () => {
+    const history = [
+      message('u0', 'user'), message('a0'),
+      message('u1', 'user'), message('a1'),
+      message('u2', 'user'), message('a2'),
+      message('u3', 'user'), message('a3'),
+    ]
+    const subagent = (id: string, turnId: string, seq: number): AgentActivity => ({
+      id: `codex-activity-${id}`, turnId, sequence: seq, kind: 'subagent', status: 'completed', title: 'Subagent', agents: [],
+    })
+    const activities: AgentActivity[] = [
+      turn({ turnId: 'parent-0', afterMessageId: 'u0', status: 'completed', sequence: 0 }),
+      subagent('child-0-a', 'child-turn-0', 1),
+      record({ id: 'cmd-0', turnId: 'parent-0', afterMessageId: 'u0', sequence: 2 }),
+      turn({ turnId: 'parent-1', afterMessageId: 'u1', status: 'completed', sequence: 10 }),
+      record({ id: 'cmd-1a', turnId: 'parent-1', afterMessageId: 'u1', sequence: 11 }),
+      subagent('child-1-a', 'child-turn-1a', 12),
+      subagent('child-1-b', 'child-turn-1b', 13),
+      subagent('child-1-c', 'child-turn-1b', 14),
+      record({ id: 'cmd-1b', turnId: 'parent-1', afterMessageId: 'u1', sequence: 15 }),
+      turn({ turnId: 'parent-2', afterMessageId: 'u2', status: 'completed', sequence: 20 }),
+      record({ id: 'cmd-2', turnId: 'parent-2', afterMessageId: 'u2', sequence: 21 }),
+      subagent('child-2-a', 'child-turn-2', 22),
+      turn({ turnId: 'parent-3', afterMessageId: 'u3', status: 'completed', sequence: 30 }),
+      record({ id: 'cmd-3', turnId: 'parent-3', afterMessageId: 'u3', sequence: 31 }),
+    ]
+    const windowed = placeActivities(history.slice(2), history.slice(2), activities, false, true)
+    expect(windowed.trailing).toEqual([])
+    expect(windowed.leading).toEqual([])
+    expect(windowed.after.get('u1')).toHaveLength(1)
+    expect(windowed.after.get('u1')![0]!.records.map(item => item.id)).toEqual(['cmd-1a', 'codex-activity-child-1-a', 'codex-activity-child-1-b', 'codex-activity-child-1-c', 'cmd-1b'])
+    expect(windowed.after.get('u2')).toHaveLength(1)
+    expect(windowed.after.get('u2')![0]!.records.map(item => item.id)).toEqual(['cmd-2', 'codex-activity-child-2-a'])
+    expect(windowed.after.get('u3')![0]!.records.map(item => item.id)).toEqual(['cmd-3'])
+
+    const full = placeActivities(history, history, activities)
+    expect(full.trailing).toEqual([])
+    expect(full.after.get('u0')![0]!.records.map(item => item.id)).toEqual(['codex-activity-child-0-a', 'cmd-0'])
+  })
+
+  it('places unanchored child work by parentId or assignmentId ahead of sequence order, and coalesces unplaced subagent-only turns', () => {
+    const history = [message('u0', 'user'), message('a0'), message('u1', 'user'), message('a1'), message('u2', 'user'), message('a2')]
+    const activities: AgentActivity[] = [
+      record({ id: 'old-parent', turnId: 'u0', afterMessageId: 'u0', kind: 'tool', sequence: 0 }),
+      record({ id: 'spawn-1', turnId: 'u1', afterMessageId: 'u1', kind: 'subagent', title: 'Subagent', sequence: 10 }),
+      record({ id: 'cmd-2', turnId: 'u2', afterMessageId: 'u2', sequence: 20 }),
+      // Late child completion arriving after turn 2 whose assignmentId names turn 1's spawn record.
+      { id: 'late-from-1', turnId: 'late-child-turn', sequence: 25, kind: 'subagent', status: 'completed', title: 'Subagent', agents: [{ id: 'a', status: 'completed', assignmentId: 'spawn-1' }] },
+      // Late child notification pointing via parentId at an above-window parent stays hidden until earlier messages load.
+      { id: 'old-child', turnId: 'late-turn-0', parentId: 'old-parent', sequence: 26, kind: 'subagent', status: 'completed', title: 'Subagent' },
+    ]
+    const windowed = placeActivities(history.slice(2), history.slice(2), activities, false, true)
+    expect(windowed.trailing).toEqual([])
+    expect(windowed.leading).toEqual([])
+    expect(windowed.after.get('u1')![0]!.records.map(item => item.id)).toEqual(['spawn-1', 'late-from-1'])
+    expect(windowed.after.get('u2')![0]!.records.map(item => item.id)).toEqual(['cmd-2'])
+
+    const full = placeActivities(history, history, activities)
+    expect(full.trailing).toEqual([])
+    expect(full.after.get('u0')![0]!.records.map(item => item.id)).toEqual(['old-parent', 'old-child'])
+
+    // When no earlier anchored turn exists (all parents evicted, or no turn anchored yet), multiple unanchored
+    // Codex subagent-only turns coalesce into one group instead of stacking separate rows.
+    const orphanOnly: AgentActivity[] = [
+      { id: 'codex-activity-o1', turnId: 'ct-1', sequence: 1, kind: 'subagent', status: 'completed', title: 'Subagent', agents: [] },
+      { id: 'codex-activity-o2', turnId: 'ct-2', sequence: 2, kind: 'subagent', status: 'completed', title: 'Subagent', agents: [] },
+      { id: 'codex-activity-o3', turnId: 'ct-3', sequence: 3, kind: 'subagent', status: 'completed', title: 'Subagent', agents: [] },
+    ]
+    const trailingOnly = placeActivities(messages, messages, orphanOnly)
+    expect(trailingOnly.trailing).toHaveLength(1)
+    expect(trailingOnly.trailing[0]!.records.map(item => item.id)).toEqual(['codex-activity-o1', 'codex-activity-o2', 'codex-activity-o3'])
+
+    const leadingOnly = placeActivities(messages, messages, [...orphanOnly, record({ id: 'later', turnId: 'u2', afterMessageId: 'u2', sequence: 10 })])
+    expect(leadingOnly.trailing).toEqual([])
+    expect(leadingOnly.leading).toHaveLength(1)
+    expect(leadingOnly.leading[0]!.records.map(item => item.id)).toEqual(['codex-activity-o1', 'codex-activity-o2', 'codex-activity-o3'])
+  })
+
+  it('keeps sibling records of one persisted child turn together and never hijacks named, dated, or unresolved-parent turns', () => {
+    const history: AgentMessage[] = [
+      { id: 'u1', role: 'user', text: 'turn 1', createdAt: '2026-12-01T10:00:00.000Z' },
+      { id: 'a1', role: 'assistant', text: 'reply 1', createdAt: '2026-12-01T10:01:00.000Z' },
+      { id: 'u2', role: 'user', text: 'turn 2', createdAt: '2026-12-01T10:02:00.000Z' },
+      { id: 'a2', role: 'assistant', text: 'reply 2', createdAt: '2026-12-01T10:03:00.000Z' },
+      { id: 'a3', role: 'assistant', text: 'news reply', createdAt: '2026-12-01T10:05:00.000Z', turnMessageId: 'news-turn' },
+      { id: 'a4', role: 'assistant', text: 'undated news reply', createdAt: '2026-12-01T10:05:30.000Z', turnMessageId: 'news-turn-undated' },
+      { id: 'a5', role: 'assistant', text: 'dated news reply', createdAt: '2026-12-01T10:05:50.000Z' },
+    ]
+    const activities: AgentActivity[] = [
+      record({ id: 'spawn-1', turnId: 'u1', afterMessageId: 'u1', kind: 'subagent', title: 'Subagent', sequence: 10 }),
+      record({ id: 'cmd-2', turnId: 'u2', afterMessageId: 'u2', sequence: 20 }),
+      // Two undated waits in the same native child turn arriving after turn 2: one names spawn-1, one is empty.
+      // Both must fold into turn 1 rather than splitting across turn 1 and turn 2.
+      { id: 'wait-linked', turnId: 'child-turn-shared', sequence: 25, kind: 'subagent', status: 'completed', title: 'Subagent', agents: [{ id: 'a', status: 'completed', assignmentId: 'spawn-1' }] },
+      { id: 'wait-empty', turnId: 'child-turn-shared', sequence: 26, kind: 'subagent', status: 'completed', title: 'Subagent', agents: [] },
+      // Unshown news turns whose replies explicitly name them via turnMessageId must stay on those replies (dated, undated, or referencing an earlier spawn via assignmentId).
+      { id: 'news-sub', turnId: 'news-turn', sequence: 30, kind: 'subagent', status: 'completed', title: 'Subagent', startedAt: '2026-12-01T10:04:00.000Z' },
+      { id: 'news-sub-undated', turnId: 'news-turn-undated', sequence: 31, kind: 'subagent', status: 'completed', title: 'Subagent', agents: [{ id: 'a', status: 'completed', assignmentId: 'spawn-1' }] },
+      // A dated unshown news turn with no turnMessageId (including an undated sibling wait referencing an earlier spawn) stays on its news reply via timestamp placement.
+      { id: 'news-sub-dated-wait', turnId: 'news-turn-dated-wait', sequence: 32, kind: 'subagent', status: 'completed', title: 'Subagent', startedAt: '2026-12-01T10:05:40.000Z', completedAt: '2026-12-01T10:05:49.000Z', agents: [{ id: 'a', status: 'completed', assignmentId: 'spawn-1' }] },
+      { id: 'news-sub-undated-sibling', turnId: 'news-turn-dated-wait', sequence: 33, kind: 'subagent', status: 'completed', title: 'Subagent', agents: [{ id: 'a', status: 'completed', assignmentId: 'spawn-1' }] },
+      // A dated unshown subagent turn after the last reply stays trailing rather than folding backward into turn 2.
+      { id: 'live-unshown', turnId: 'live-news', sequence: 35, kind: 'subagent', status: 'running', title: 'Subagent', startedAt: '2026-12-01T10:06:00.000Z' },
+      // An unanchored subagent record whose explicit parentId is missing (filtered out or evicted) is not hijacked into turn 2.
+      { id: 'codex-activity-orphan-parent', turnId: 'missing-parent-turn', parentId: 'evicted-parent', sequence: 36, kind: 'subagent', status: 'completed', title: 'Subagent' },
+      // A non-Codex unanchored undated subagent row (e.g., Antigravity restoreChildRow) is not folded backward into turn 2.
+      { id: 'antigravity-child-1', turnId: 'ag-turn', sequence: 37, kind: 'subagent', status: 'completed', title: 'Subagent' },
+    ]
+    const placed = placeActivities(history, history, activities)
+    expect(placed.after.get('u1')![0]!.records.map(item => item.id)).toEqual(['spawn-1', 'wait-linked', 'wait-empty'])
+    expect(placed.after.get('u2')![0]!.records.map(item => item.id)).toEqual(['cmd-2'])
+    expect(placed.unshown.get('a3')![0]!.records.map(item => item.id)).toEqual(['news-sub'])
+    expect(placed.unshown.get('a4')![0]!.records.map(item => item.id)).toEqual(['news-sub-undated'])
+    expect(placed.unshown.get('a5')![0]!.records.map(item => item.id)).toEqual(['news-sub-dated-wait', 'news-sub-undated-sibling'])
+    expect(placed.trailing.map(group => group.records.map(item => item.id))).toEqual([['live-unshown'], ['codex-activity-orphan-parent'], ['antigravity-child-1']])
   })
 })
 
@@ -166,6 +357,15 @@ describe('the newest turn the placement reads', () => {
     expect(placeActivities(messages, messages, activities).newestTurnEnded).toBeUndefined()
     // Another turn runs, but the newest turn's own lifecycle says nothing yet.
     expect(placeActivities(messages, messages, [news]).newestTurnEnded).toBeUndefined()
+  })
+
+  it('says the newest turn was cut short when its own lifecycle failed, stopped or lost its outcome, and nothing of it runs', () => {
+    for (const status of ['failed', 'interrupted', 'unknown'] as const) {
+      expect(placeActivities(messages, messages, [{ ...activities[0]!, status }]).newestTurnCutShort).toBe(true)
+    }
+    // A completed turn may be followed by one the provider began on its own, which may be writing now.
+    expect(placeActivities(messages, messages, activities).newestTurnCutShort).toBeUndefined()
+    expect(placeActivities(messages, messages, [{ ...activities[0]!, status: 'running' }]).newestTurnCutShort).toBeUndefined()
   })
 
   it('reads work a provider leaves running after its turn ended as saying nothing about which turn is going', () => {
@@ -339,19 +539,13 @@ describe('the live turn', () => {
 })
 
 describe('activity wording', () => {
-  it('formats recorded durations compactly', () => {
-    expect(formatDuration(420)).toBe('0.4s')
-    expect(formatDuration(42_900)).toBe('42s')
-    expect(formatDuration(124_000)).toBe('2m 04s')
-    expect(formatDuration(3_720_000)).toBe('1h 02m')
-  })
-
   it('labels commands, files, subagents and notices from what the provider reported', () => {
     expect(activityLabel(record({ id: 'c', command: 'npm   test\n--run' }))).toMatchObject({ subject: 'npm test --run', mono: true })
     expect(activityLabel(record({ id: 'f', kind: 'file-change', title: 'File changes', changes: [{ path: 'src/a.ts', kind: 'add' }] }))).toMatchObject({ lead: 'Created', subject: 'src/a.ts', preview: '' })
     expect(activityLabel(record({ id: 'f2', kind: 'file-change', title: 'File changes', changes: [{ path: 'a.ts', kind: 'update' }, { path: 'b.ts', kind: 'add' }] }))).toMatchObject({ lead: 'Edited', preview: 'and 1 more file' })
     expect(activityLabel(record({ id: 's', kind: 'subagent', title: 'spawnAgent', agents: [{ id: 'x', status: 'running' }] }))).toMatchObject({ subject: 'Spawn agent', preview: '1 agent' })
-    expect(activityLabel(record({ id: 'r', kind: 'reasoning', title: 'Reasoning summary', text: '\n**Checking tests**\nmore' })).preview).toBe('Checking tests')
+    // A reasoning summary reads as its heading, without "Reasoning summary" run into it.
+    expect(activityLabel(record({ id: 'r', kind: 'reasoning', title: 'Reasoning summary', text: '\n**Checking tests**\nmore' }))).toMatchObject({ subject: 'Checking tests', preview: '' })
     expect(activityLabel(record({ id: 'e', kind: 'status', title: 'Codex is retrying', error: 'Stream closed\ntrace' })).preview).toBe('Stream closed')
     expect(activityLabel(record({ id: 't', kind: 'tool', title: 'fixture / inspect', text: '## Reading `src/a.ts`' })).preview).toBe('Reading src/a.ts')
   })
@@ -441,11 +635,73 @@ describe('the action a thread is waiting on', () => {
     expect(action?.id).toBe('second')
     expect(heldLongEnough(action!, Date.parse(later) + HELD_AFTER_MS - 1)).toBe(false)
   })
+})
 
-  it('reads the command as it was run, and falls back to the title the provider gave', () => {
-    expect(heldLabel({ command: 'npm test -- --maxWorkers=2', title: 'Bash' })).toBe('npm test -- --maxWorkers=2')
-    expect(heldLabel({ command: '  npm test\n  --watch  ', title: 'Bash' })).toBe('npm test --watch')
-    expect(heldLabel({ command: undefined, title: 'WebFetch' })).toBe('WebFetch')
-    expect(heldLabel({ command: '   ', title: '  ' })).toBe('Running')
+// #2159: a file change the user denied, or one that failed, never happened, so the turn did not change that file.
+describe('file changes that did not go through', () => {
+  const messages = [message('u1', 'user'), message('a1')]
+  const change = (id: string, path: string, kind: string, patch: Partial<AgentActivity> = {}): AgentActivity =>
+    record({ id, kind: 'file-change', title: 'File changes', afterMessageId: 'u1', changes: [{ path, kind, diff: '+line' }], ...patch })
+  const denied = (): AgentActivity => change('denied', 'tests/new.test.ts', 'add', { status: 'failed', denied: true })
+  const failed = (): AgentActivity => change('failed', 'src/broken.ts', 'update', { status: 'failed' })
+  const done = (): AgentActivity => change('done', 'src/ok.ts', 'update')
+  const groupsOf = (records: AgentActivity[]) => [...placeActivities(messages, messages, [turn({ afterMessageId: 'u1' }), ...records]).after.values()].flat()
+  const ids = (groups: ReturnType<typeof groupsOf>): string[] => groups.flatMap(group => group.records.map(item => item.id))
+  const summary = (groups: ReturnType<typeof groupsOf>): string => groupSummary(groups.flatMap(group => [...group.records]))
+
+  it('counts no file for a turn whose only change was denied, and keeps the denied row among its steps', () => {
+    const groups = groupsOf([denied()])
+    expect(ids(groups)).toContain('denied')
+    expect(turnChanges(groups)).toEqual([])
+    expect(summary(groups)).not.toMatch(/changed/u)
+    expect(statusText(denied(), true)).toBe('Denied')
+    // The lead verb stays the change's own; the status word says it did not happen.
+    expect(activityLabel(denied())).toMatchObject({ lead: 'Created', subject: 'tests/new.test.ts' })
+  })
+
+  it('counts only the completed change beside a denied one', () => {
+    const groups = groupsOf([denied(), done()])
+    expect(ids(groups)).toEqual(expect.arrayContaining(['denied', 'done']))
+    expect(turnChanges(groups).map(item => item.path)).toEqual(['src/ok.ts'])
+    expect(summary(groups)).toBe('Changed 1 file')
+  })
+
+  it('counts no failed change either, and calls it Failed rather than Denied', () => {
+    expect(turnChanges(groupsOf([failed()]))).toEqual([])
+    const groups = groupsOf([failed(), done()])
+    expect(turnChanges(groups).map(item => item.path)).toEqual(['src/ok.ts'])
+    expect(summary(groups)).toBe('Changed 1 file')
+    expect(statusText(failed(), true)).toBe('Failed')
+  })
+
+  it('keeps counting a change a stopped turn cut short or whose end was never seen, since it may be on disk', () => {
+    const stopped = change('stopped', 'src/stopped.ts', 'update', { status: 'interrupted' })
+    const unseen = change('unseen', 'src/unseen.ts', 'update', { status: 'unknown' })
+    const groups = groupsOf([denied(), stopped, unseen])
+    expect(turnChanges(groups).map(item => item.path)).toEqual(['src/stopped.ts', 'src/unseen.ts'])
+    expect(summary(groups)).toBe('Changed 2 files')
+  })
+})
+
+describe('where a folded row’s command gives way', () => {
+  const parts = (command: string): string[][] | undefined => commandCut(command)?.map(part => [part.role, part.text])
+
+  it('cuts in the folders of every file it names, keeping the command’s verb and each file’s name', () => {
+    expect(parts('cat tests/unit/main/workspaceControl.test.ts | head -n 80')).toEqual([
+      ['verb', 'cat '], ['folders', 'tests/unit/main/'], ['name', 'workspaceControl.test.ts'], ['tail', ' | head -n 80'],
+    ])
+    expect(parts('rg -c "this\\.(a|b)" src/main/agents/control.ts')).toEqual([
+      ['verb', 'rg'], ['args', ' -c "this\\.(a|b)" '], ['folders', 'src/main/agents/'], ['name', 'control.ts'],
+    ])
+    expect(parts('type D:\\Projects\\sotto\\README.md')).toEqual([['verb', 'type '], ['folders', 'D:\\Projects\\sotto\\'], ['name', 'README.md']])
+    // Two files: both lose their folders before the second is cut, so "npm tes…" and "tests/integration/wor…" never show.
+    expect(parts('npm test -- tests/integration/threadStoreWorker.test.ts tests/integration/workspaceStoreWorker.test.ts')).toEqual([
+      ['verb', 'npm test'], ['args', ' -- '], ['folders', 'tests/integration/'], ['name', 'threadStoreWorker.test.ts'],
+      ['between', ' '], ['folders', 'tests/integration/'], ['name', 'workspaceStoreWorker.test.ts'],
+    ])
+  })
+
+  it('leaves a command that names no file in a folder to be cut at its end', () => {
+    for (const command of ['npm test', 'rg -n policy src', 'rg -l x src/main src/host', 'cat README.md', 'ls 2>/dev/null', 'node --import=./a/b.mjs run']) expect(commandCut(command), command).toBeNull()
   })
 })

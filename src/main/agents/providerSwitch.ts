@@ -6,9 +6,10 @@ import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import { AtomicJsonStore } from '../storage/atomicJsonStore'
 import { cloneHostSnapshot, clonePlainData } from './cloneHostSnapshot'
-import { ActivitySubscribers, immutableModels, immutableRecord, immutableUpdates, isImmutableModels, ownBuiltRecord, subscribeActivitySnapshots } from './activitySnapshots'
+import { ActivitySubscribers, cloneSnapshotSharingActivities, immutableModels, immutableRecord, immutableUpdates, isImmutableModels, ownBuiltRecord, subscribeActivitySnapshots } from './activitySnapshots'
 import { join, resolve } from 'node:path'
-import { EMPTY_AGENT_HOST, PROVIDER_LABELS, parsePublicProviderEntityId, providerIdSchema, publicProviderEntityId, type AgentCapabilities, type AgentHostSnapshot, type AgentModel, type AgentProviderStatus, type AgentThread, type ProviderId } from '../../shared/agents'
+import { ACTIVE_PROVIDERS, EMPTY_AGENT_HOST, PROVIDER_LABELS, parsePublicProviderEntityId, providerIdSchema, publicProviderEntityId, type AgentCapabilities, type AgentHostSnapshot, type AgentModel, type AgentProviderStatus, type AgentThread, type ActiveProviderId, type ProviderId } from '../../shared/agents'
+import { HeldProviderHost } from './heldProviderGate'
 import { restOf } from './adapterThreadChanges'
 import { ThreadChangesPublisher, ThreadMap, inPlacingOrder, threadChangesBetween, type ActivityChangesListener, type ActivityChangesSubscription, type AgentHostChanges,
   type AgentHostRest, type ThreadChangeSet, type ThreadPlacement } from './threadChanges'
@@ -18,7 +19,7 @@ import { sameSnapshot } from './sameSnapshot'
 import { isUsageProviderId, reportsUsageLimits, type UsageQuotaRead, type UsageTokenObservation } from '../../shared/usageDashboard'
 import { mappedSink, type UsageHistorySink } from './usageHistory/sink'
 import { unavailableProviderQuota } from './providerQuota'
-import { confirmedSettingsSnapshot, type ActivitySubscriptionOptions, type AgentHost, type AgentHostCommand, type AgentHostResult, type AgentSkillScope, type RestoredThreadHistory, type ShortTextPrompt, type ThreadHistorySource, type ThreadHostEvent, type ThreadReadPurpose, type ThreadSessionDraft, type ThreadLaunchProfiles, type ThreadForkRequest, type WorkerRoleSource } from './host'
+import { confirmedSettingsSnapshot, type ActivitySubscriptionOptions, type ProviderHost, type AgentHostCommand, type AgentHostResult, type AgentSkillScope, type RestoredThreadHistory, type ShortTextPrompt, type ShortTextTarget, type ThreadHistorySource, type ThreadHostEvent, type ThreadReadPurpose, type ThreadSessionDraft, type ThreadLaunchProfiles, type ThreadForkRequest, type WorkerRoleSource } from './host'
 
 /** Public IDs are opaque to callers and reversible only at the provider boundary. */
 export function providerEntityId(provider: ProviderId, kind: 'model' | 'project', value: string): string {
@@ -79,10 +80,17 @@ function slotThreads(records: readonly AgentThread[] = []): ThreadMap {
   return map
 }
 
+interface ProviderSwitchOptions {
+  hosts: Record<ActiveProviderId, ProviderHost>; provider: () => ProviderId
+  directory?: string
+  enabledProviders?: () => readonly ProviderId[]
+  threadProvider?: (threadId: string) => string | undefined
+}
+
 /** Independent native connections; durable Sotto thread identity selects the transport, never reasoning settings. */
-export class ConfiguredProviderHost implements AgentHost {
+export class ConfiguredProviderHost implements ProviderHost {
   useLaunchProfiles(profiles: ThreadLaunchProfiles): void {
-    for (const id of providerIdSchema.options) this.options.hosts[id].useLaunchProfiles?.(profiles)
+    for (const id of ACTIVE_PROVIDERS) this.options.hosts[id].useLaunchProfiles?.(profiles)
   }
   profileRefusalHandler(threadId: string) {
     // Each SottoThreadHost stops only its bound or early-start runtime. Include early starts
@@ -91,7 +99,7 @@ export class ConfiguredProviderHost implements AgentHost {
       const handler = host.profileRefusalHandler?.(threadId)
       return handler ? [handler] : []
     })
-    return async (reason: string): Promise<void> => { await Promise.allSettled(handlers.map(async handler => handler(reason))) }
+    return async (reason: string, history?: boolean): Promise<void> => { await Promise.allSettled(handlers.map(async handler => handler(reason, history))) }
   }
   readonly concurrentProviders = true
   private legacyProjectProvider: ProviderId | undefined
@@ -101,6 +109,10 @@ export class ConfiguredProviderHost implements AgentHost {
   private registrationLoad: Promise<void> | undefined
   /** Undefined until something says what it is looking at; a connection never invents a watched set. */
   private observed: readonly string[] | undefined
+  /** The live-session set the coordinator last named, handed to each provider as it connects; undefined until it names one. */
+  private liveSessions: readonly string[] | undefined
+  /** The settled threads the caller last named, handed to each provider as it connects. */
+  private settled: readonly string[] | undefined
   private readonly slots = new Map<ProviderId, Slot>()
   /** Each provider's models as last named, and the catalog last published from them. */
   private readonly namedModels = new Map<ProviderId, { source: AgentModel[]; connected: boolean; models: AgentModel[] }>()
@@ -120,34 +132,32 @@ export class ConfiguredProviderHost implements AgentHost {
   readonly visitUsage?: (threadId: string, visitor: (record: UsageTokenObservation) => void) => void
   readonly readProviderQuota?: (providerId: ProviderId, refresh: boolean, background?: boolean) => Promise<UsageQuotaRead>
   readonly scanUsageHistory?: (sink: UsageHistorySink, signal: AbortSignal) => Promise<void>
-  constructor(private readonly options: {
-    hosts: Record<ProviderId, AgentHost>; provider: () => ProviderId
-    directory?: string
-    enabledProviders?: () => readonly ProviderId[]
-    threadProvider?: (threadId: string) => string | undefined
-  }) {
+  private readonly options: ProviderSwitchOptions & { hosts: Record<ProviderId, ProviderHost> }
+  constructor(options: ProviderSwitchOptions) {
+    // A legacy binding always refuses work, even when an old caller addresses it directly.
+    this.options = { ...options, hosts: { ...options.hosts, pi: new HeldProviderHost('pi') } }
     if (options.directory) this.registrationStore = new AtomicJsonStore(join(options.directory, 'provider-project-registrations.json'), value => z.array(z.string()).parse(value), () => [])
     for (const id of providerIdSchema.options) {
       this.slots.set(id, { view: restOf(structuredClone(EMPTY_AGENT_HOST)), threads: slotThreads(), diverged: false, named: new Map(), wanted: false, epoch: 0,
         status: { id, name: PROVIDER_LABELS[id], version: '', connection: 'disconnected', capabilities: structuredClone(EMPTY_AGENT_HOST.capabilities) } })
     }
-    if (providerIdSchema.options.some(id => options.hosts[id].subscribeEvents)) {
+    if (ACTIVE_PROVIDERS.some(id => this.options.hosts[id].subscribeEvents)) {
       this.subscribeEvents = listener => { this.eventListeners.add(listener); return () => this.eventListeners.delete(listener) }
     }
-    if (providerIdSchema.options.some(id => isUsageProviderId(id) && options.hosts[id].subscribeUsage)) {
+    if (ACTIVE_PROVIDERS.some(id => isUsageProviderId(id) && this.options.hosts[id].subscribeUsage)) {
       this.subscribeUsage = listener => {
         this.usageListeners.add(listener)
         return () => this.usageListeners.delete(listener)
       }
     }
-    if (providerIdSchema.options.some(id => isUsageProviderId(id) && options.hosts[id].visitUsage)) this.visitUsage = (threadId, visitor) => {
-      for (const id of providerIdSchema.options) if (isUsageProviderId(id)) options.hosts[id].visitUsage?.(threadId, record => visitor({ ...record, providerId: id,
+    if (ACTIVE_PROVIDERS.some(id => isUsageProviderId(id) && this.options.hosts[id].visitUsage)) this.visitUsage = (threadId, visitor) => {
+      for (const id of ACTIVE_PROVIDERS) if (isUsageProviderId(id)) this.options.hosts[id].visitUsage?.(threadId, record => visitor({ ...record, providerId: id,
         modelId: providerEntityId(id, 'model', record.modelId) }))
     }
     // Each provider reads its own local records in turn, connected or not: reading them starts no session.
-    if (providerIdSchema.options.some(id => isUsageProviderId(id) && options.hosts[id].scanUsageHistory)) this.scanUsageHistory = async (sink, signal) => {
-      for (const id of providerIdSchema.options) {
-        const host = options.hosts[id]
+    if (ACTIVE_PROVIDERS.some(id => isUsageProviderId(id) && this.options.hosts[id].scanUsageHistory)) this.scanUsageHistory = async (sink, signal) => {
+      for (const id of ACTIVE_PROVIDERS) {
+        const host = this.options.hosts[id]
         if (signal.aborted) return
         if (!isUsageProviderId(id) || !host.scanUsageHistory) continue
         const project = <T extends { providerId: string; modelId: string }>(record: T): T => ({ ...record, providerId: id, modelId: providerEntityId(id, 'model', record.modelId) })
@@ -155,11 +165,11 @@ export class ConfiguredProviderHost implements AgentHost {
         catch { /* One provider's unreadable records leave the others' to read. */ }
       }
     }
-    if (providerIdSchema.options.some(id => options.hosts[id].readProviderQuota)) this.readProviderQuota = async (providerId, refresh, background) => {
+    if (ACTIVE_PROVIDERS.some(id => this.options.hosts[id].readProviderQuota)) this.readProviderQuota = async (providerId, refresh, background) => {
       if (!reportsUsageLimits(providerId)) throw new Error('Usage reads no limits for this provider.')
       const slot = this.slots.get(providerId), epoch = slot?.epoch
       if (slot?.status.connection !== 'connected') return unavailableProviderQuota(providerId, 'not-connected')
-      const quota = await options.hosts[providerId].readProviderQuota?.(providerId, refresh, background)
+      const quota = await this.options.hosts[providerId].readProviderQuota?.(providerId, refresh, background)
         ?? unavailableProviderQuota(providerId, 'unsupported')
       if (slot.epoch !== epoch || slot.status.connection !== 'connected') return unavailableProviderQuota(providerId, 'not-connected')
       return { ...quota, windows: quota.windows.map(window => ({ ...window,
@@ -168,16 +178,19 @@ export class ConfiguredProviderHost implements AgentHost {
   }
   /** Each provider asks the store about the threads it owns; a thread it does not own answers nothing. */
   useBrowserTools(tools: BrowserAgentTools): void {
-    for (const id of providerIdSchema.options) this.options.hosts[id].useBrowserTools?.(tools)
+    for (const id of ACTIVE_PROVIDERS) this.options.hosts[id].useBrowserTools?.(tools)
   }
   useThreadTools(tools: readonly ScopedThreadTools[]): void {
-    for (const id of providerIdSchema.options) this.options.hosts[id].useThreadTools?.(tools)
+    for (const id of ACTIVE_PROVIDERS) this.options.hosts[id].useThreadTools?.(tools)
   }
   useWorkerRoles(roles: WorkerRoleSource): void {
-    for (const id of providerIdSchema.options) this.options.hosts[id].useWorkerRoles?.(roles)
+    for (const id of ACTIVE_PROVIDERS) this.options.hosts[id].useWorkerRoles?.(roles)
+  }
+  useOwletInstructions(read: (threadId: string) => string | undefined): void {
+    for (const id of ACTIVE_PROVIDERS) this.options.hosts[id].useOwletInstructions?.(read)
   }
   useThreadHistory(source: ThreadHistorySource): void {
-    for (const id of providerIdSchema.options) this.options.hosts[id].useThreadHistory?.(source)
+    for (const id of ACTIVE_PROVIDERS) this.options.hosts[id].useThreadHistory?.(source)
   }
   /** Capture the restored legacy project scope before UI configuration can change the default. */
   initialize(): Promise<void> {
@@ -319,7 +332,7 @@ export class ConfiguredProviderHost implements AgentHost {
   private aggregate(threads: false): AgentHostRest
   private aggregate(threads = true): AgentHostSnapshot | AgentHostRest {
     // One copy of every provider's status, not one per provider, so a new provider adds no copy to each publish.
-    const providers = clonePlainData([...this.slots.values()].map(slot => slot.status))
+    const providers = clonePlainData(ACTIVE_PROVIDERS.map(id => this.slots.get(id)!.status))
     const capabilities = { ...EMPTY_AGENT_HOST.capabilities }
     for (const provider of providers.filter(provider => provider.connection === 'connected')) {
       for (const key of Object.keys(provider.capabilities) as (keyof AgentCapabilities)[]) if (provider.capabilities[key]) capabilities[key] = true
@@ -455,11 +468,13 @@ export class ConfiguredProviderHost implements AgentHost {
     this.markRest()
     this.changes.publishChanges((historyFromEvents, published) => this.switchChanges(historyFromEvents, published))
   }
+  /** Every thread of every provider as a caller is handed it: its own copy, with certified activity and catalogs shared. */
+  private handOut(): AgentHostSnapshot { return cloneSnapshotSharingActivities(this.aggregate()) }
   async connect(provider?: ProviderId): Promise<AgentHostSnapshot> {
     const requested = (provider ? [provider] : this.options.enabledProviders?.() ?? [this.options.provider()]).map(id => ({ id, epoch: this.slots.get(id)!.epoch }))
     await this.initialize()
     await Promise.all(requested.filter(({ id, epoch }) => this.slots.get(id)!.epoch === epoch).map(({ id }) => this.connectOne(id)))
-    return cloneHostSnapshot(this.aggregate())
+    return this.handOut()
   }
   private async connectOne(id: ProviderId): Promise<void> {
     const slot = this.slots.get(id)!
@@ -480,7 +495,9 @@ export class ConfiguredProviderHost implements AgentHost {
       for (const listener of this.usageListeners) listener(projected)
     }) : undefined
     this.publish()
+    if (this.liveSessions) this.options.hosts[id].keepSessionsLive?.(this.liveSessions)
     if (this.observed) this.options.hosts[id].observeThreads?.(this.observed)
+    if (this.settled) this.options.hosts[id].useSettledThreads?.(this.settled)
     const pending = (async () => {
       try {
         const snapshot = await this.options.hosts[id].connect()
@@ -548,14 +565,14 @@ export class ConfiguredProviderHost implements AgentHost {
     if (reread) void this.snapshot().catch(() => undefined)
   }
   async snapshot(provider?: ProviderId): Promise<AgentHostSnapshot> {
-    await Promise.all((provider ? [provider] : providerIdSchema.options).map(async id => {
+    await Promise.all((provider ? [provider] : ACTIVE_PROVIDERS).map(async id => {
       const slot = this.slots.get(id)!
       if (!slot.wanted || slot.status.connection !== 'connected') return
       const epoch = slot.epoch
       try { const snapshot = await this.options.hosts[id].snapshot(); if (slot.epoch === epoch) this.accept(id, snapshot) }
       catch (error) { if (slot.epoch === epoch) this.failed(id, error) }
     }))
-    this.publish(); return cloneHostSnapshot(this.aggregate())
+    this.publish(); return this.handOut()
   }
   private owner(threadId: string): ProviderId {
     const durable = this.options.threadProvider?.(threadId)
@@ -583,7 +600,7 @@ export class ConfiguredProviderHost implements AgentHost {
   }
   /** Every provider sees the whole offer and keeps the threads it owns; no binding is needed here. */
   async restoreThreadHistory(threads: readonly RestoredThreadHistory[]): Promise<void> {
-    await Promise.all(providerIdSchema.options.map(id => this.options.hosts[id].restoreThreadHistory?.(threads)))
+    await Promise.all(ACTIVE_PROVIDERS.map(id => this.options.hosts[id].restoreThreadHistory?.(threads)))
   }
   async refreshThread(threadId: string, purpose?: ThreadReadPurpose): Promise<AgentHostSnapshot> {
     const id = this.owner(threadId); this.requireConnected(id)
@@ -599,7 +616,7 @@ export class ConfiguredProviderHost implements AgentHost {
     this.accept(id, whole ?? snapshot)
     // A read before a send that changed nothing publishes nothing (#765): every send makes one.
     if (!read?.beforeSend || !sameSnapshot(before.view, slot.view) || !sameSnapshot(before.threads, slot.threads.threads()) || !sameSnapshot(before.status, slot.status)) this.publish()
-    return cloneHostSnapshot(this.aggregate())
+    return this.handOut()
   }
   rollbackCapability(threadId: string) {
     const provider = this.providerForThread(threadId)
@@ -647,6 +664,12 @@ export class ConfiguredProviderHost implements AgentHost {
     const id = this.providerForThread(threadId)
     if (!id || this.slots.get(id)!.status.connection !== 'connected') return null
     return await this.options.hosts[id].writeShortText?.(threadId, prompt, signal) ?? null
+  }
+  /** The chosen model's own provider writes or nothing does (ADR-0026, ADR-0173), and only while it is connected. */
+  async writeShortTextOn(target: ShortTextTarget, prompt: ShortTextPrompt, signal?: AbortSignal): Promise<string | null> {
+    const model = resolveModel(this.aggregate(false).models, this.resolveModelId(target.modelId))
+    if (!model?.providerId || !model.ready || this.slots.get(model.providerId)!.status.connection !== 'connected') return null
+    return await this.options.hosts[model.providerId].writeShortTextOn?.({ ...target, modelId: nativeEntityId(model.providerId, 'model', model.id) }, prompt, signal) ?? null
   }
   providerForThread(threadId: string): ProviderId | undefined {
     try { return this.owner(threadId) } catch { return undefined }
@@ -740,7 +763,7 @@ export class ConfiguredProviderHost implements AgentHost {
     const whole = await this.whole(id, settings.historyFromEvents === true).catch(() => null)
     if (whole === null || slot.epoch !== epoch) return result
     this.accept(id, whole ?? snapshot)
-    return { ...result, snapshot: cloneHostSnapshot(this.aggregate()) }
+    return { ...result, snapshot: this.handOut() }
   }
   /**
    * A read or settings result that left its messages out, because this connection's subscription asked for none
@@ -763,13 +786,21 @@ export class ConfiguredProviderHost implements AgentHost {
     if (!model?.providerId || !model.ready || this.slots.get(model.providerId)!.status.connection !== 'connected') return
     return this.options.hosts[model.providerId].startThreadSession?.(threadId, { ...draft, modelId: nativeEntityId(model.providerId, 'model', model.id) })
   }
+  useSettledThreads(ids: readonly string[]): void {
+    this.settled = [...ids]
+    for (const [id, slot] of this.slots) if (slot.wanted) this.options.hosts[id].useSettledThreads?.(ids)
+  }
   observeThreads(ids: readonly string[]): void {
     this.observed = [...ids]
     // SottoThreadHost independently maps only the bindings belonging to its adapter.
     for (const [id, slot] of this.slots) if (slot.wanted) this.options.hosts[id].observeThreads?.(ids)
   }
+  keepSessionsLive(ids: readonly string[]): void {
+    this.liveSessions = [...ids]
+    for (const [id, slot] of this.slots) if (slot.wanted) this.options.hosts[id].keepSessionsLive?.(ids)
+  }
   disconnect(provider?: ProviderId): void {
-    for (const id of provider ? [provider] : providerIdSchema.options) {
+    for (const id of provider ? [provider] : ACTIVE_PROVIDERS) {
       const slot = this.slots.get(id)!; slot.wanted = false; ++slot.epoch; slot.connecting = undefined
       slot.unsubscribeSnapshot?.(); slot.unsubscribeEvents?.(); slot.unsubscribeUsage?.()
       slot.unsubscribeSnapshot = undefined; slot.unsubscribeEvents = undefined; slot.unsubscribeUsage = undefined
@@ -779,6 +810,15 @@ export class ConfiguredProviderHost implements AgentHost {
     this.publish()
   }
   /** Handed to the provider's own host whatever its slot holds: an adapter that is not connected does nothing. */
+  /** A thread before its first send has no owner on record yet, so whoever knows its model says whose it is. */
+  async threadInstructionsChanged(threadId: string, provider?: ProviderId): Promise<void> {
+    const owner = provider ?? this.providerForThread(threadId)
+    if (owner) await this.options.hosts[owner].threadInstructionsChanged?.(threadId)
+  }
+  async closeCouncilJudge(threadId: string): Promise<void> {
+    const owner = this.providerForThread(threadId)
+    if (owner) await this.options.hosts[owner].closeCouncilJudge?.(threadId)
+  }
   async clientUpdated(provider: ProviderId): Promise<void> {
     await this.options.hosts[provider].clientUpdated?.(provider)
   }

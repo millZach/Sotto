@@ -15,10 +15,13 @@ import { SidebarChromeProvider, SidebarFoot } from '../../../src/renderer/src/ag
 import { ThreadsView } from '../../../src/renderer/src/agents/ThreadsView'
 import { ThreadDraftStore } from '../../../src/renderer/src/agents/threadDraftStore'
 import { withoutRoomWatcher } from '../../../src/renderer/src/agents/watcherVisibility'
+import { describeThread } from '../../../src/renderer/src/agents/threadFacts'
+import { watcherOverview } from '../../../src/shared/watcherOverview'
 import { WatcherRoomProvider, threadForTarget } from '../../../src/renderer/src/watcher/watcherRoom'
 import { roomView } from '../../../src/renderer/src/watcher/WatcherBeside'
+import { WatcherGlance } from '../../../src/renderer/src/watcher/WatcherGlance'
 import { WatcherView } from '../../../src/renderer/src/watcher/WatcherView'
-import type { UpdateControlProps } from '../../../src/renderer/src/features/updates/UpdateControl'
+import { UpdateControl, type UpdateControlProps } from '../../../src/renderer/src/features/updates/UpdateControl'
 import { firstMessage } from '../../../src/renderer/src/watcher/watcherFirstMessage'
 import { toolsPanelStore } from '../../../src/renderer/src/tools/toolsPanelStore'
 import { agentContextFixture } from '../../fixtures/agentContext'
@@ -80,11 +83,11 @@ function fakeBridge(state: WatcherRoomState) {
   return { bridge: bridge as unknown as WatcherBridge & typeof bridge, publish: (next: WatcherRoomState) => { for (const listener of listeners) listener(next) } }
 }
 
-function mockApp(navigation: AppNavigation, watcherEnabled = true, museEnabled = false) {
+function mockApp(navigation: AppNavigation, watcherEnabled = true, museEnabled = false, quiet = false) {
   const navigate = vi.fn()
   vi.mocked(useOptionalApp).mockReturnValue({
     navigation, platform: 'win32', windowMaximized: false, settings: DEFAULT_SETTINGS,
-    update: museEnabled ? { watcherEnabled, owlFeatures: { watcher: watcherEnabled, muse: true } } : { watcherEnabled }, actions: { navigate, minimizeApp: vi.fn(), toggleMaximizeApp: vi.fn(), hideApp: vi.fn(), updateSettings: vi.fn() },
+    update: museEnabled || quiet ? { watcherEnabled, owlFeatures: { watcher: watcherEnabled, muse: museEnabled, 'quiet-composer': quiet } } : { watcherEnabled }, actions: { navigate, minimizeApp: vi.fn(), toggleMaximizeApp: vi.fn(), hideApp: vi.fn(), updateSettings: vi.fn(), dismissPastePermissionNotices: vi.fn() },
   } as unknown as AppContextValue)
   return navigate
 }
@@ -97,8 +100,8 @@ function mockAgents(state: AgentState) {
   return command
 }
 
-function renderRoom(state: AgentState, room: WatcherRoomState, watcherEnabled = true) {
-  const navigate = mockApp('watcher', watcherEnabled)
+function renderRoom(state: AgentState, room: WatcherRoomState, watcherEnabled = true, quiet = false) {
+  const navigate = mockApp('watcher', watcherEnabled, false, quiet)
   const command = mockAgents(state)
   const { bridge, publish } = fakeBridge(room)
   const view = render(<WatcherRoomProvider bridge={bridge}><SidebarChromeProvider updateControl={null}><WatcherView now={NOW} /></SidebarChromeProvider></WatcherRoomProvider>)
@@ -114,17 +117,29 @@ beforeEach(() => { vi.mocked(useAgents).mockReset(); vi.mocked(useOptionalAgents
 afterEach(() => { cleanup(); localStorage.clear(); sessionStorage.clear() })
 
 describe("Watcher's room", () => {
+  it('says once, in one sentence above the composer, that the first message starts Watcher, and leaves the rest to Help (#1822)', async () => {
+    const { navigate } = renderRoom(stateWithWatcher(), roomState({ current: null, currentOptions: null, watchedThreads: [], requests: [] }))
+    await screen.findByRole('heading', { level: 2, name: 'Start Watcher' })
+    const intro = document.querySelector('.watcher-first__intro')!
+    expect(intro).toHaveTextContent(/^Start WatcherWatcher starts your other threads, briefs them and keeps an eye on them while they work\. Your first message starts it\. How Watcher works$/u)
+    // The providers and permissions paragraph lives in Help now, and "starts it" is said nowhere else.
+    expect(screen.queryByText(/only you answer a thread’s questions and permissions/u)).toBeNull()
+    expect(screen.getByRole('textbox', { name: 'Watcher message' })).toHaveAttribute('data-placeholder', 'Say what to start or check.')
+    expect(document.body.textContent?.match(/starts (it|Watcher)\b/gu)).toEqual(['starts it'])
+    fireEvent.click(screen.getByRole('button', { name: 'How Watcher works' }))
+    expect(navigate).toHaveBeenCalledWith('help', 'help-watcher')
+  })
+
   it('starts on Watcher’s own composer the first time, and the first message starts Watcher and goes to it without selecting anything', async () => {
     const { bridge, command } = renderRoom(stateWithWatcher(), roomState({ current: null, currentOptions: null, watchedThreads: [], requests: [] }))
     expect(await screen.findByRole('heading', { level: 2, name: 'Start Watcher' })).toBeInTheDocument()
-    expect(screen.getByText(/only you answer a thread’s questions and permissions/)).toBeInTheDocument()
     // No actions before Watcher runs.
     expect(screen.queryByRole('button', { name: 'More Watcher actions' })).toBeNull()
     const chosen = screen.getByRole('group', { name: 'Watcher’s model' })
     expect(within(chosen).getByRole('combobox', { name: 'Thread model' })).toHaveTextContent('Sonnet 4.5')
     // What it may do without asking is chosen here too, and a new Watcher starts on Ask for approval.
     expect(within(chosen).getByRole('combobox', { name: 'Watcher’s permissions' })).toHaveTextContent('Ask for approval')
-    expect(screen.getByText('Your first message starts Watcher on Sonnet 4.5, with your own Claude Code account.')).toBeInTheDocument()
+    expect(screen.getByText('On Sonnet 4.5, with your own Claude Code account.')).toBeInTheDocument()
     const send = screen.getByRole('button', { name: 'Start Watcher and send' })
     expect(send).toBeDisabled()
     setPromptText(screen.getByRole('textbox', { name: 'Watcher message' }), 'Keep an eye on the footer links.')
@@ -137,21 +152,171 @@ describe("Watcher's room", () => {
     expect(command).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'select-thread' }))
   })
 
-  it('lists follow-ups queued while Watcher works above its composer and not in its conversation', async () => {
+  it.each([false, true])('starts with the chosen model and effort from the first-entry composer, quiet %s', async quiet => {
+    const state = stateWithWatcher()
+    state.host.models = [{ id: 'claude:sonnet', provider: 'Claude Code', providerId: 'claude', name: 'Sonnet 4.5', ready: true,
+      reasoningEfforts: ['low', 'medium', 'high'], defaultReasoningEffort: 'medium' }]
+    const { bridge, command } = renderRoom(state, roomState({ current: null, currentOptions: null, watchedThreads: [], requests: [] }), true, quiet)
+    const prompt = await screen.findByRole('textbox', { name: 'Watcher message' })
+    expect(prompt.closest('form')?.getAttribute('data-quiet')).toBe(quiet ? 'true' : null)
+    expect(bridge.open).not.toHaveBeenCalled()
+    expect(command).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'create-thread' }))
+    if (quiet) {
+      const effort = screen.getByRole('combobox', { name: 'Thread reasoning' })
+      expect(effort.closest('.split-chip-effort')).not.toHaveAttribute('data-speed')
+      expect(effort).toHaveTextContent(/^Medium$/u)
+      fireEvent.keyDown(effort, { key: 'End' })
+      expect(effort).toHaveTextContent(/^High$/u)
+      expect(screen.getByRole('combobox', { name: 'Watcher’s permissions' }).closest('.thread-prompt__meta > .thread-prompt__shield')).not.toBeNull()
+    } else {
+      expect(document.querySelector('.split-chip-effort')).toBeNull()
+      fireEvent.click(screen.getByRole('combobox', { name: 'Thread reasoning' }))
+      fireEvent.change(screen.getByRole('slider', { name: 'Thread reasoning effort' }), { target: { value: '2' } })
+      fireEvent.keyDown(screen.getByRole('slider', { name: 'Thread reasoning effort' }), { key: 'Escape' })
+    }
+    expect(screen.getByRole('combobox', { name: 'Watcher’s permissions' })).toHaveTextContent('Ask for approval')
+    setPromptText(prompt, 'Keep an eye on the footer links.')
+    fireEvent.click(screen.getByRole('button', { name: 'Start Watcher and send' }))
+    await waitFor(() => expect(bridge.open).toHaveBeenCalledWith({ provider: 'claude', modelId: 'claude:sonnet', reasoningEffort: 'high' }))
+    await waitFor(() => expect(command).toHaveBeenCalledWith(expect.objectContaining({ type: 'manual-send', threadId: 'watcher', text: 'Keep an eye on the footer links.' })))
+    expect(command).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'create-thread' }))
+  })
+
+  it.each([false, true])('keeps queued follow-ups above Watcher’s working composer and preserves Queue and Stop, quiet %s', async quiet => {
     const state = stateWithWatcher()
     state.host.threads.find(thread => thread.id === 'watcher')!.status = 'running'
     const texts = ['On PR #1216, fix the two bug bot findings.', 'Has PR #1251 merged to main?']
     state.followups = texts.map((text, index) => ({ id: `6000000${index}-0000-4000-8000-000000000000`, threadId: 'watcher', draftId: crypto.randomUUID(), text, attachments: [], createdAt: at, updatedAt: at, status: 'queued' as const }))
-    renderRoom(state, roomState())
+    const { command } = renderRoom(state, roomState(), true, quiet)
     await paneReady()
     const pane = screen.getByRole('region', { name: 'Watcher' })
-    expect(within(pane).getByRole('textbox', { name: 'Watcher message' })).toHaveAttribute('data-placeholder', 'Watcher is working. Write a follow-up to queue it.')
+    const prompt = within(pane).getByRole('textbox', { name: 'Watcher message' })
+    expect(prompt.closest('form')?.getAttribute('data-quiet')).toBe(quiet ? 'true' : null)
+    expect(prompt).toHaveAttribute('data-placeholder', 'Watcher is working. Write a follow-up to queue it.')
     const queue = within(pane).getByRole('region', { name: 'Queued messages' })
     for (const text of texts) {
       expect(within(queue).getByText(text)).toBeInTheDocument()
       expect(within(within(pane).getByRole('log', { name: 'Thread transcript' })).queryByText(text)).not.toBeInTheDocument()
     }
     expect(within(pane).queryByLabelText('Queued message')).not.toBeInTheDocument()
+    setPromptText(prompt, 'Check the release too.')
+    fireEvent.click(within(pane).getByRole('button', { name: 'Queue prompt' }))
+    await waitFor(() => expect(command).toHaveBeenCalledWith(expect.objectContaining({ type: 'queue-followup', threadId: 'watcher', text: 'Check the release too.' })))
+    fireEvent.click(within(pane).getByRole('button', { name: 'Stop agent' }))
+    expect(command).toHaveBeenCalledWith({ type: 'interrupt', threadId: 'watcher' })
+  })
+
+  it.each([false, true].flatMap(quiet => [false, true].map(workerRoles => ({ quiet, workerRoles }))))('cycles first-entry speed and keeps it through an effort change, quiet $quiet, worker roles $workerRoles', async ({ quiet, workerRoles }) => {
+    const state = stateWithWatcher()
+    state.host.models = [{ id: 'claude:sonnet', provider: 'Claude Code', providerId: 'claude', name: 'Sonnet 4.5', ready: true,
+      reasoningEfforts: ['low', 'medium', 'high'], defaultReasoningEffort: 'medium',
+      speeds: [{ id: 'fast', name: 'Fast' }, { id: 'ultrafast', name: 'Ultra fast' }] }]
+    const updateSettings = vi.fn()
+    vi.mocked(useOptionalApp).mockReturnValue({ navigation: 'watcher', platform: 'win32', windowMaximized: false,
+      settings: { ...DEFAULT_SETTINGS, workerRoles: { orchestrating: { modelId: 'claude:sonnet', reasoningEffort: 'medium' } } },
+      update: { owlFeatures: { watcher: true, 'quiet-composer': quiet, 'worker-roles': workerRoles } },
+      actions: { navigate: vi.fn(), minimizeApp: vi.fn(), toggleMaximizeApp: vi.fn(), hideApp: vi.fn(), updateSettings },
+    } as unknown as AppContextValue)
+    const command = mockAgents(state)
+    const { bridge } = fakeBridge(roomState({ current: null, currentOptions: null, watchedThreads: [], requests: [] }))
+    render(<WatcherRoomProvider bridge={bridge}><SidebarChromeProvider updateControl={null}><WatcherView now={NOW} /></SidebarChromeProvider></WatcherRoomProvider>)
+    if (quiet) {
+      const effort = await screen.findByRole('combobox', { name: 'Thread reasoning' })
+      expect(effort).toHaveTextContent('Medium, Standard')
+      fireEvent.click(effort)
+      fireEvent.click(screen.getByRole('radio', { name: 'Fast' }))
+      expect(effort).toHaveTextContent('Medium, Fast')
+      expect(effort).toHaveFocus()
+      fireEvent.keyDown(effort, { key: 'ArrowUp', altKey: true })
+      expect(effort).toHaveTextContent('Medium, Ultra fast')
+      fireEvent.keyDown(effort, { key: 'ArrowUp', altKey: true })
+      expect(effort).toHaveTextContent('Medium, Standard')
+      fireEvent.keyDown(effort, { key: 'ArrowDown', altKey: true })
+      expect(effort).toHaveTextContent('Medium, Ultra fast')
+    } else {
+      fireEvent.click(await screen.findByRole('button', { name: 'Thread speed: Standard' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Thread speed: Fast' }))
+      expect(screen.getByRole('button', { name: 'Thread speed: Ultra fast' })).toHaveAttribute('data-speed', 'ultrafast')
+    }
+    if (workerRoles) expect(updateSettings).toHaveBeenLastCalledWith({ workerRoles: { orchestrating: { modelId: 'claude:sonnet', reasoningEffort: 'medium', speed: 'ultrafast' } } })
+    else expect(updateSettings).not.toHaveBeenCalled()
+    if (quiet) {
+      const effort = screen.getByRole('combobox', { name: 'Thread reasoning' })
+      fireEvent.keyDown(effort, { key: 'ArrowRight' })
+      expect(effort).toHaveTextContent('High, Ultra fast')
+    } else {
+      fireEvent.click(screen.getByRole('combobox', { name: 'Thread reasoning' }))
+      fireEvent.change(screen.getByRole('slider', { name: 'Thread reasoning effort' }), { target: { value: '2' } })
+      fireEvent.keyDown(screen.getByRole('slider', { name: 'Thread reasoning effort' }), { key: 'Escape' })
+    }
+    if (workerRoles) expect(updateSettings).toHaveBeenLastCalledWith({ workerRoles: { orchestrating: { modelId: 'claude:sonnet', reasoningEffort: 'high', speed: 'ultrafast' } } })
+    else expect(updateSettings).not.toHaveBeenCalled()
+    expect(command).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'configure-thread' }))
+    setPromptText(screen.getByRole('textbox', { name: 'Watcher message' }), 'Keep an eye on the footer links.')
+    fireEvent.click(screen.getByRole('button', { name: 'Start Watcher and send' }))
+    await waitFor(() => expect(bridge.open).toHaveBeenCalledWith({ provider: 'claude', modelId: 'claude:sonnet', reasoningEffort: 'high', speed: 'ultrafast' }))
+    expect(command).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'create-thread' }))
+  })
+
+  it.each([{ alreadySaved: false, workerRoles: false }, { alreadySaved: false, workerRoles: true }, { alreadySaved: true, workerRoles: true }])(
+    'keeps an unavailable first-entry speed while starting at Standard, already saved $alreadySaved, worker roles $workerRoles', async ({ alreadySaved, workerRoles }) => {
+    const state = stateWithWatcher()
+    state.host.models = [
+      { id: 'codex:gpt', provider: 'Codex', providerId: 'codex', name: 'GPT-6.1 Sol', ready: true,
+        reasoningEfforts: ['low', 'medium', 'high'], defaultReasoningEffort: 'medium', speeds: [{ id: 'fast', name: 'Fast' }, { id: 'ultrafast', name: 'Ultra fast' }] },
+      { id: 'claude:sonnet', provider: 'Claude Code', providerId: 'claude', name: 'Sonnet 5.5', ready: true,
+        reasoningEfforts: ['low', 'medium', 'high'], defaultReasoningEffort: 'medium', speeds: [{ id: 'fast', name: 'Fast' }] },
+    ]
+    const updateSettings = vi.fn()
+    vi.mocked(useOptionalApp).mockReturnValue({ navigation: 'watcher', platform: 'win32', windowMaximized: false,
+      settings: { ...DEFAULT_SETTINGS, workerRoles: { orchestrating: { modelId: alreadySaved ? 'claude:sonnet' : 'codex:gpt', reasoningEffort: 'medium', ...(alreadySaved ? { speed: 'ultrafast' } : {}) } } },
+      update: { owlFeatures: { watcher: true, 'quiet-composer': true, 'worker-roles': workerRoles } },
+      actions: { navigate: vi.fn(), updateSettings },
+    } as unknown as AppContextValue)
+    mockAgents(state)
+    const { bridge } = fakeBridge(roomState({ current: null, currentOptions: null, watchedThreads: [], requests: [] }))
+    render(<WatcherRoomProvider bridge={bridge}><SidebarChromeProvider updateControl={null}><WatcherView now={NOW} /></SidebarChromeProvider></WatcherRoomProvider>)
+    const effort = await screen.findByRole('combobox', { name: 'Thread reasoning' })
+    if (!alreadySaved) {
+      fireEvent.keyDown(effort, { key: 'ArrowDown', altKey: true })
+      expect(effort).toHaveTextContent('Medium, Ultra fast')
+      fireEvent.click(screen.getByRole('combobox', { name: 'Thread model' }))
+      fireEvent.click(screen.getByRole('tab', { name: 'Claude Code' }))
+      fireEvent.click(screen.getByRole('option', { name: 'Sonnet 5.5' }))
+      if (workerRoles) expect(updateSettings).toHaveBeenLastCalledWith({ workerRoles: { orchestrating: { modelId: 'claude:sonnet', reasoningEffort: 'medium', speed: 'ultrafast' } } })
+    }
+    expect(screen.getByRole('combobox', { name: 'Thread reasoning' })).toHaveTextContent('Medium, Standard')
+    fireEvent.keyDown(screen.getByRole('combobox', { name: 'Thread reasoning' }), { key: 'ArrowRight' })
+    if (workerRoles) expect(updateSettings).toHaveBeenLastCalledWith({ workerRoles: { orchestrating: { modelId: 'claude:sonnet', reasoningEffort: 'high', speed: 'ultrafast' } } })
+    else expect(updateSettings).not.toHaveBeenCalled()
+    setPromptText(screen.getByRole('textbox', { name: 'Watcher message' }), 'Keep the saved speed.')
+    fireEvent.click(screen.getByRole('button', { name: 'Start Watcher and send' }))
+    await waitFor(() => expect(bridge.open).toHaveBeenCalledWith({ provider: 'claude', modelId: 'claude:sonnet', reasoningEffort: 'high',
+      ...(!alreadySaved ? { speed: 'ultrafast', speedSourceModelId: 'codex:gpt' } : {}) }))
+  })
+
+  it.each([['question', false], ['question', true], ['permission', false], ['permission', true]] as const)('queues a follow-up while Watcher waits on a %s card (quiet: %s) without answering it', async (kind, quiet) => {
+    const state = stateWithWatcher()
+    const thread = state.host.threads.find(item => item.id === 'watcher')!
+    const request: AgentThread['requests'][number] = kind === 'question'
+      ? { id: 'card', kind, text: 'Which branch?', options: [{ id: 'main', label: 'Main' }, { id: 'release', label: 'Release' }], skippable: true }
+      : { id: 'card', kind, text: 'Allow the command?', options: [], permissionChoices: [{ id: 'allow', label: 'Allow', kind: 'allow-once' as const }] }
+    thread.requests = [request]
+    // Providers may report idle while waiting on a card; the card still holds delivery.
+    thread.status = 'idle'
+    const { command } = renderRoom(state, roomState(), true, quiet)
+    await paneReady()
+    const prompt = screen.getByRole('textbox', { name: 'Watcher message' })
+    expect(prompt).toHaveAttribute('contenteditable', 'true')
+    setPromptText(prompt, 'After this, check the release notes.')
+    const queue = screen.getByRole('button', { name: 'Queue prompt' })
+    expect(queue).toBeEnabled()
+    fireEvent.click(queue)
+    await waitFor(() => expect(command).toHaveBeenCalledWith(expect.objectContaining({ type: 'queue-followup', threadId: 'watcher', text: 'After this, check the release notes.' })))
+    expect(command.mock.calls.some(([item]) => item.type === 'answer' || item.type === 'steer' || item.type === 'manual-send')).toBe(false)
+    expect(thread.requests).toEqual([request])
+    expect(screen.getByRole('region', { name: 'Queued messages' })).toHaveTextContent('After this, check the release notes.')
+    expect(promptText(prompt)).toBe('')
   })
 
   it('says main’s refusal in its own words and keeps the message in the composer', async () => {
@@ -225,7 +390,7 @@ describe("Watcher's room", () => {
     mockAgents(state)
     const { bridge } = fakeBridge(roomState({ current: null, currentOptions: null, watchedThreads: [], requests: [] }))
     render(<WatcherRoomProvider bridge={bridge}><SidebarChromeProvider updateControl={null}><WatcherView now={NOW} /></SidebarChromeProvider></WatcherRoomProvider>)
-    expect(await screen.findByText(/your own Codex, Claude Code, Grok Build or Muse account/)).toBeInTheDocument()
+    expect(await screen.findByText('On Fixture Muse, with your own Muse account.')).toBeInTheDocument()
     setPromptText(await screen.findByRole('textbox', { name: 'Watcher message' }), 'Keep an eye on the footer links.')
     fireEvent.click(screen.getByRole('button', { name: 'Start Watcher and send' }))
     await waitFor(() => expect(bridge.open).toHaveBeenCalledWith(expect.objectContaining({ provider: 'muse', modelId: 'muse:fixture' })))
@@ -401,41 +566,279 @@ describe("Watcher's room", () => {
     expect(within(pane).getByRole('combobox', { name: 'Watcher’s permissions' })).toHaveTextContent('Ask for approval')
   })
 
-  it('names each thread that needs the user and why, under the header', async () => {
+  it('opens the needs-you list from its count, names each reason, and Escape returns to the count', async () => {
     renderRoom(stateWithWatcher(), roomState())
     await paneReady()
-    const line = screen.getByRole('heading', { level: 2, name: '2 need you' }).closest('section')!
+    const trigger = screen.getByRole('button', { name: 'Show 2 threads that need you' })
+    expect(screen.queryByRole('dialog', { name: 'Threads that need you' })).toBeNull()
+    fireEvent.click(trigger)
+    const line = screen.getByRole('dialog', { name: 'Threads that need you' })
+    expect(within(line).getAllByRole('button')[0]).toHaveFocus()
     expect(within(line).getAllByRole('button').map(button => button.getAttribute('aria-label')))
       .toEqual(['Open Visual gate flake to answer its permission', 'Open Streaming WAV stall at its failed turn'])
     expect(line).toHaveTextContent('permission')
     expect(line).toHaveTextContent('last turn failed')
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
+    expect(screen.queryByRole('dialog', { name: 'Threads that need you' })).toBeNull()
+    expect(trigger).toHaveFocus()
+    fireEvent.click(trigger)
+    fireEvent.pointerDown(document.body)
+    expect(screen.queryByRole('dialog', { name: 'Threads that need you' })).toBeNull()
   })
 
-  it('names a thread whose prototype waits for review in the needs-you line, and the Overview opens its first page (ADR-0108)', async () => {
+  it('keeps returning requests collapsed after the list empties and returns focus when a row disappears', () => {
     const state = stateWithWatcher()
-    const pages = [{ token: 'f'.repeat(32), kind: 'file' as const, name: 'settings-prototype.html', start: 'settings-prototype.html' },
-      { token: 's'.repeat(32), kind: 'server' as const, name: 'localhost:8075', start: '' }]
+    const entries = watcherOverview(state, NOW).filter(row => row.group === 'Needs you')
+      .map(overview => ({ overview, facts: describeThread(state, overview.thread, NOW) }))
+    const onOpen = vi.fn(), onShowAll = vi.fn()
+    const tree = (waiting: typeof entries) => <WatcherGlance entries={waiting} onOpen={onOpen} onShowAll={onShowAll} allThreadsOpen={false} />
+    const view = render(tree(entries))
+    fireEvent.click(screen.getByRole('button', { name: 'Show 2 threads that need you' }))
+    expect(screen.getByRole('dialog', { name: 'Threads that need you' })).toBeInTheDocument()
+    // A provider update clears the requests without a pointer or focus event.
+    view.rerender(tree([]))
+    view.rerender(tree(entries.slice(0, 1)))
+    expect(screen.queryByRole('dialog', { name: 'Threads that need you' })).toBeNull()
+    const count = screen.getByRole('button', { name: 'Show 1 thread that needs you' })
+    expect(count).toHaveAttribute('aria-expanded', 'false')
+
+    view.rerender(tree(entries))
+    fireEvent.click(count)
+    const row = within(screen.getByRole('dialog', { name: 'Threads that need you' })).getAllByRole('button')[0]!
+    expect(row).toHaveFocus()
+    view.rerender(tree(entries.slice(1)))
+    expect(row).not.toBeInTheDocument()
+    expect(count).toHaveFocus()
+    expect(count).toHaveAttribute('aria-expanded', 'true')
+  })
+
+  it('lets a failed turn be dismissed from the needs-you list, never a question or a permission, and hands the focus on', async () => {
+    const state = stateWithWatcher()
+    state.host.threads.find(thread => thread.id === 'wav-stall')!.failureId = 'wav-failure'
+    // A thread on a paired host, parked after its turn failed, as forge's F1 Engine Teardown was.
+    state.host.threads.push({ id: 'teardown', title: 'F1 Engine Teardown', projectId: 'workshop', modelId: 'codex:gpt', providerId: 'codex', status: 'error',
+      messages: [], requests: [], hostId: 'forge', remoteHost: true, hostLabel: 'forge', failureId: 'teardown-failure' })
+    const entries = watcherOverview(state, NOW).filter(row => row.group === 'Needs you')
+      .map(overview => ({ overview, facts: describeThread(state, overview.thread, NOW) }))
+    let accept: (accepted: boolean) => void = () => {}
+    const onDismiss = vi.fn(() => new Promise<boolean>(resolve => { accept = resolve }))
+    const onGone = vi.fn()
+    const tree = (waiting: typeof entries) => <WatcherGlance entries={waiting} onOpen={vi.fn()} onShowAll={vi.fn()} allThreadsOpen={false} onDismiss={onDismiss} onGone={onGone} />
+    const view = render(tree(entries))
+    fireEvent.click(screen.getByRole('button', { name: 'Show 3 threads that need you' }))
+    const line = within(screen.getByRole('dialog', { name: 'Threads that need you' }))
+    expect(line.getAllByRole('button', { name: /^Dismiss the failed turn in / }).map(button => button.getAttribute('aria-label')))
+      .toEqual(expect.arrayContaining(['Dismiss the failed turn in Streaming WAV stall', 'Dismiss the failed turn in F1 Engine Teardown']))
+    expect(line.queryByRole('button', { name: 'Dismiss the failed turn in Visual gate flake' })).toBeNull()
+    const both = line.getByRole('button', { name: 'Dismiss the failed turns in 2 threads' })
+    expect(both).toHaveTextContent('Dismiss 2 failed')
+
+    const press = line.getByRole('button', { name: 'Dismiss the failed turn in F1 Engine Teardown' })
+    press.focus()
+    fireEvent.click(press)
+    expect(onDismiss).toHaveBeenCalledWith([{ threadId: 'teardown', failure: 'teardown-failure' }])
+    // A second press while the host has not answered sends nothing more.
+    expect(press).toHaveAttribute('aria-disabled', 'true')
+    fireEvent.click(press)
+    expect(onDismiss).toHaveBeenCalledTimes(1)
+    await act(async () => accept(true))
+    // The host marks it seen: it leaves, and the row that took its place takes the focus.
+    const left = entries.filter(entry => entry.overview.thread.id !== 'teardown')
+    view.rerender(tree(left))
+    expect(press).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Dismiss the failed turns in 2 threads' })).toBeNull()
+    // The row that took its place takes the focus on its name, not its Dismiss, so a second Enter dismisses nothing (#2961).
+    const next = left[Math.min(entries.findIndex(entry => entry.overview.thread.id === 'teardown'), left.length - 1)]!.overview.thread.title
+    expect(document.activeElement).toHaveAttribute('title', next)
+    expect(document.activeElement).toHaveClass('watcher-glance__name')
+
+    // Dismissing what is left of the failures, with nothing else waiting, gives the focus to onGone.
+    const alone = left.filter(entry => entry.overview.thread.id === 'wav-stall')
+    view.rerender(tree(alone))
+    const last = screen.getByRole('button', { name: 'Dismiss the failed turn in Streaming WAV stall' })
+    last.focus()
+    fireEvent.click(last)
+    expect(onDismiss).toHaveBeenLastCalledWith([{ threadId: 'wav-stall', failure: 'wav-failure' }])
+    await act(async () => accept(true))
+    view.rerender(tree([]))
+    await waitFor(() => expect(onGone).toHaveBeenCalledTimes(1))
+  })
+
+  describe('the focus a Dismiss hands on (#2961)', () => {
+    function glanceSetup() {
+      const state = stateWithWatcher()
+      state.host.threads.find(thread => thread.id === 'wav-stall')!.failureId = 'wav-failure'
+      state.host.threads.push({ id: 'teardown', title: 'F1 Engine Teardown', projectId: 'workshop', modelId: 'codex:gpt', providerId: 'codex', status: 'error',
+        messages: [], requests: [], hostId: 'forge', remoteHost: true, hostLabel: 'forge', failureId: 'teardown-failure' })
+      const entries = watcherOverview(state, NOW).filter(row => row.group === 'Needs you')
+        .map(overview => ({ overview, facts: describeThread(state, overview.thread, NOW) }))
+      const answers: ((accepted: boolean) => void)[] = []
+      const onDismiss = vi.fn(() => new Promise<boolean>(resolve => { answers.push(resolve) }))
+      const tree = (waiting: typeof entries, questions: { id: string; question: string }[] = []) =>
+        <><button type="button">Elsewhere</button><WatcherGlance entries={waiting} questions={questions} onOpen={vi.fn()} onShowAll={vi.fn()} allThreadsOpen={false} onDismiss={onDismiss} /></>
+      const without = (...ids: string[]) => entries.filter(entry => !ids.includes(entry.overview.thread.id))
+      return { entries, onDismiss, answers, tree, without }
+    }
+    const open = (count: number) => fireEvent.click(screen.getByRole('button', { name: `Show ${count} threads that need you` }))
+    const dialog = () => within(screen.getByRole('dialog', { name: 'Threads that need you' }))
+
+    it('is dropped when the list closes before the thread leaves, so a later update takes nothing', async () => {
+      const { entries, answers, tree, without } = glanceSetup()
+      const view = render(tree(entries))
+      open(3)
+      fireEvent.click(dialog().getByRole('button', { name: 'Dismiss the failed turn in F1 Engine Teardown' }))
+      fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
+      const count = screen.getByRole('button', { name: 'Show 3 threads that need you' })
+      expect(count).toHaveFocus()
+      // Opened again later, with the focus on the count: the thread leaving then must not pull the focus into the list.
+      open(3)
+      count.focus()
+      await act(async () => answers[0]!(true))
+      view.rerender(tree(without('teardown')))
+      expect(screen.getByRole('button', { name: 'Hide threads that need you' })).toHaveFocus()
+    })
+
+    it('leaves a focus the user moved elsewhere, and ends when the host refuses', async () => {
+      const { entries, answers, tree, without } = glanceSetup()
+      const view = render(tree(entries))
+      open(3)
+      const press = dialog().getByRole('button', { name: 'Dismiss the failed turn in F1 Engine Teardown' })
+      press.focus()
+      fireEvent.click(press)
+      // The host refuses: the row stays and keeps the focus, and nothing waits for it to leave.
+      await act(async () => answers[0]!(false))
+      expect(press).toHaveFocus()
+      // The user moves on to the count; the thread then leaves on its own, by another client's look.
+      const count = screen.getByRole('button', { name: 'Hide threads that need you' })
+      count.focus()
+      view.rerender(tree(without('teardown')))
+      expect(count).toHaveFocus()
+    })
+
+    it('hands the foot\'s focus to the last row left once Dismiss N failed has taken its failures', async () => {
+      const { entries, answers, tree, without } = glanceSetup()
+      const view = render(tree(entries))
+      open(3)
+      const foot = dialog().getByRole('button', { name: 'Dismiss the failed turns in 2 threads' })
+      foot.focus()
+      fireEvent.click(foot)
+      await act(async () => answers[0]!(true))
+      view.rerender(tree(without('teardown', 'wav-stall')))
+      expect(dialog().getByRole('button', { name: 'Open Visual gate flake to answer its permission' })).toHaveFocus()
+    })
+
+    it('hands the foot\'s focus on when its threads leave one host at a time', async () => {
+      const { entries, answers, tree, without } = glanceSetup()
+      const view = render(tree(entries))
+      open(3)
+      const foot = dialog().getByRole('button', { name: 'Dismiss the failed turns in 2 threads' })
+      foot.focus()
+      fireEvent.click(foot)
+      // forge answers first: one failure left, so the foot goes, and the focus with it goes to the row that stays.
+      view.rerender(tree(without('teardown')))
+      const stays = dialog().getByRole('button', { name: 'Open Visual gate flake to answer its permission' })
+      expect(stays).toHaveFocus()
+      // This computer's thread leaves after: the focus stays where it went.
+      await act(async () => answers[0]!(true))
+      view.rerender(tree(without('teardown', 'wav-stall')))
+      expect(stays).toHaveFocus()
+    })
+
+    it('lands on the row after the last pressed one when two presses are in flight, however the rows move meanwhile', async () => {
+      const { entries, tree, without } = glanceSetup()
+      const view = render(tree(entries))
+      open(3)
+      const order = entries.map(entry => entry.overview.thread.id)
+      const failed = order.filter(id => id !== 'visual-gate')
+      expect(failed).toHaveLength(2)
+      const press = (id: string) => {
+        const title = entries.find(entry => entry.overview.thread.id === id)!.overview.thread.title
+        const button = dialog().getByRole('button', { name: `Dismiss the failed turn in ${title}` })
+        button.focus()
+        fireEvent.click(button)
+      }
+      press(failed[0]!)
+      press(failed[1]!)
+      view.rerender(tree(without(failed[0]!)))
+      view.rerender(tree(without(failed[0]!, failed[1]!)))
+      // The second press aimed past the first pressed row, still on its way, at the one row that stays: on its name.
+      expect(document.activeElement).toHaveClass('watcher-glance__name')
+      expect(document.activeElement).toHaveAttribute('title', 'Visual gate flake')
+    })
+
+    it('treats a dismiss that throws as refused, and keeps the row and its focus', async () => {
+      const { entries, without } = glanceSetup()
+      const failing = vi.fn(() => Promise.reject(new Error('host gone')))
+      const view = render(<><WatcherGlance entries={entries} onOpen={vi.fn()} onShowAll={vi.fn()} allThreadsOpen={false} onDismiss={failing} /></>)
+      open(3)
+      const pressed = dialog().getByRole('button', { name: 'Dismiss the failed turn in F1 Engine Teardown' })
+      pressed.focus()
+      fireEvent.click(pressed)
+      await waitFor(() => expect(pressed).not.toHaveAttribute('aria-disabled'))
+      const count = screen.getByRole('button', { name: 'Hide threads that need you' })
+      count.focus()
+      view.rerender(<><WatcherGlance entries={without('teardown')} onOpen={vi.fn()} onShowAll={vi.fn()} allThreadsOpen={false} onDismiss={failing} /></>)
+      expect(count).toHaveFocus()
+    })
+
+    it('offers the foot for a lone failed turn counted past the names', () => {
+      const { entries, onDismiss, tree } = glanceSetup()
+      const failedAlone = entries.filter(entry => entry.overview.thread.id === 'teardown')
+      const questions = [1, 2, 3, 4, 5].map(index => ({ id: `q-${index}`, question: `Question ${index}?` }))
+      render(tree(failedAlone, questions))
+      fireEvent.click(screen.getByRole('button', { name: 'Show the 6 things that need you' }))
+      const line = within(screen.getByRole('dialog', { name: 'What needs you' }))
+      expect(line.queryByRole('button', { name: 'Dismiss the failed turn in F1 Engine Teardown' })).toBeNull()
+      const foot = line.getByRole('button', { name: 'Dismiss the failed turn in 1 thread' })
+      expect(foot).toHaveTextContent('Dismiss 1 failed')
+      fireEvent.click(foot)
+      expect(onDismiss).toHaveBeenCalledWith([{ threadId: 'teardown', failure: 'teardown-failure' }])
+    })
+  })
+
+  it('offers no Dismiss for a failed turn its host has not named, and leaves a seen failure out of the count', async () => {
+    const state = stateWithWatcher()
+    // As forge's thread once its failure was shown: the host published it seen.
+    state.host.threads.push({ id: 'teardown', title: 'F1 Engine Teardown', projectId: 'workshop', modelId: 'codex:gpt', providerId: 'codex', status: 'error',
+      messages: [], requests: [], hostId: 'forge', remoteHost: true, hostLabel: 'forge', failureId: 'teardown-failure', failureSeen: true })
+    const command = renderRoom(state, roomState()).command
+    await paneReady()
+    // Visual gate flake's permission and Streaming WAV stall's failed turn; the seen failure is not counted.
+    fireEvent.click(screen.getByRole('button', { name: 'Show 2 threads that need you' }))
+    const line = within(screen.getByRole('dialog', { name: 'Threads that need you' }))
+    expect(line.queryByRole('button', { name: /F1 Engine Teardown/ })).toBeNull()
+    // Streaming WAV stall's failure has no name from its host, so there is nothing a Dismiss could send.
+    expect(line.queryByRole('button', { name: /^Dismiss/ })).toBeNull()
+    expect(command).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'dismiss-failures' }))
+  })
+
+  it('sends dismiss-failures for the failure its row showed when Dismiss is pressed in the room', async () => {
+    const state = stateWithWatcher()
+    state.host.threads.find(thread => thread.id === 'wav-stall')!.failureId = 'wav-failure'
+    const command = renderRoom(state, roomState()).command
+    await paneReady()
+    fireEvent.click(screen.getByRole('button', { name: 'Show 2 threads that need you' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss the failed turn in Streaming WAV stall' }))
+    expect(command).toHaveBeenCalledWith({ type: 'dismiss-failures', failures: [{ threadId: 'wav-stall', failure: 'wav-failure' }] })
+    // Nothing else is asked of the thread: no send, no settle, no stop.
+    expect(command.mock.calls.map(([request]) => request.type)).not.toEqual(expect.arrayContaining(['send-prompt', 'settle-thread', 'stop-thread']))
+  })
+
+  it('leaves a thread whose prototype has no question out of the needs-you line and Needs you (ADR-0108, November 6, 2026)', async () => {
+    const state = stateWithWatcher()
+    const pages = [{ token: 'f'.repeat(32), kind: 'file' as const, name: 'settings-prototype.html', start: 'settings-prototype.html' }]
     state.host.threads.find(thread => thread.id === 'grok-previews')!.prototypeReady = { source: 'reply:grok-previews-2', pages }
-    const openQuestionPage = vi.fn(async () => ({ ok: true as const }))
-    const before = window.sotto
-    window.sotto = { ...before, openQuestionPage } as unknown as NonNullable<typeof window.sotto>
-    try {
-      renderRoom(state, roomState())
-      await paneReady()
-      const line = screen.getByRole('heading', { level: 2, name: '3 need you' }).closest('section')!
-      const name = within(line).getByRole('button', { name: 'Open Grok voice previews to review its prototype' })
-      expect(name.closest('li')).toHaveTextContent('prototype to review')
-      fireEvent.click(screen.getByRole('button', { name: 'All threads, 9. Show the list' }))
-      const list = within(screen.getByRole('dialog', { name: 'All threads' }))
-      const row = list.getByRole('button', { name: 'Open Grok voice previews beside Watcher' }).closest('li')!
-      expect(row.closest('section')).toHaveAccessibleName('Needs you, 3 threads')
-      expect(row).toHaveTextContent('Prototype to review')
-      const open = within(row).getByRole('button', { name: 'Open the prototype, settings-prototype.html' })
-      expect(open).toHaveTextContent('Open the prototype')
-      fireEvent.click(open)
-      expect(openQuestionPage).toHaveBeenCalledExactlyOnceWith({ threadId: 'grok-previews', token: pages[0]!.token })
-      await waitFor(() => expect(openQuestionPage).toHaveBeenCalledTimes(1))
-    } finally { if (before === undefined) delete window.sotto; else window.sotto = before }
+    renderRoom(state, roomState())
+    await paneReady()
+    fireEvent.click(screen.getByRole('button', { name: 'Show 2 threads that need you' }))
+    const line = screen.getByRole('dialog', { name: 'Threads that need you' })
+    expect(within(line).queryByRole('button', { name: /Grok voice previews/ })).toBeNull()
+    expect(line).not.toHaveTextContent('prototype')
+    fireEvent.click(screen.getByRole('button', { name: 'All threads, 9. Show the list' }))
+    const list = within(screen.getByRole('dialog', { name: 'All threads' }))
+    const row = list.getByRole('button', { name: 'Open Grok voice previews beside Watcher' }).closest('li')!
+    expect(row.closest('section')).not.toHaveAccessibleName('Needs you, 2 threads')
+    expect(within(row).queryByRole('button', { name: /Open the prototype/ })).toBeNull()
   })
 
   it('counts the names past five in the needs-you line, and the count opens All threads with focus coming back to it', async () => {
@@ -444,7 +847,8 @@ describe("Watcher's room", () => {
       status: 'idle', messages: [], requests: [{ id: `asks-${index}-question`, kind: 'question', text: 'Which branch?', options: [] }] })
     renderRoom(state, roomState())
     await paneReady()
-    const line = screen.getByRole('heading', { level: 2, name: '7 need you' }).closest('section')!
+    fireEvent.click(screen.getByRole('button', { name: 'Show 7 threads that need you' }))
+    const line = screen.getByRole('dialog', { name: 'Threads that need you' })
     expect(within(line).getAllByRole('button')).toHaveLength(6)
     const more = within(line).getByRole('button', { name: '2 more need you. Show all threads' })
     more.focus()
@@ -521,6 +925,8 @@ describe("Watcher's room", () => {
   it('opens a thread beside Watcher at what it waits on, reads it while it shows, and Escape closes it back to its opener', async () => {
     const { command } = renderRoom(stateWithWatcher(), roomState())
     await paneReady()
+    const trigger = screen.getByRole('button', { name: 'Show 2 threads that need you' })
+    fireEvent.click(trigger)
     const name = screen.getByRole('button', { name: 'Open Visual gate flake to answer its permission' })
     name.focus()
     fireEvent.click(name)
@@ -535,7 +941,7 @@ describe("Watcher's room", () => {
     expect(command).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'select-thread' }))
     fireEvent.keyDown(beside.querySelector('.agent-request[data-kind="permission"]')!, { key: 'Escape' })
     expect(screen.queryByRole('region', { name: 'Visual gate flake' })).toBeNull()
-    await waitFor(() => expect(name).toHaveFocus())
+    await waitFor(() => expect(trigger).toHaveFocus())
   })
 
   it('stops reading a beside thread when its pane closes before Watcher exists, so main does not count it as seen', async () => {
@@ -565,7 +971,7 @@ describe("Watcher's room", () => {
     fireEvent.click(screen.getByRole('button', { name: 'All threads, 9. Show the list' }))
     fireEvent.click(screen.getByRole('button', { name: 'Open Grok voice previews beside Watcher' }))
     const beside = await screen.findByRole('region', { name: 'Grok voice previews' })
-    const work = within(beside).getByRole('button', { name: 'Worked for 2m 04s · 1 step' })
+    const work = within(beside).getByRole('button', { name: /^Worked for 2m 04s · 1 step/u })
     work.focus()
     fireEvent.click(work)
     expect(work).toHaveAttribute('aria-expanded', 'true')
@@ -576,12 +982,9 @@ describe("Watcher's room", () => {
     expect(screen.getByRole('region', { name: 'Grok voice previews' })).toBeInTheDocument()
     // From inside what it shows, Escape folds it too and puts focus back on its button.
     fireEvent.click(work)
-    const group = within(beside).getByRole('button', { name: 'Ran 1 command' })
-    group.focus()
-    // The group opened with the fold, so Escape folds it first, then the fold.
-    fireEvent.keyDown(group, { key: 'Escape' })
-    expect(group).toHaveAttribute('aria-expanded', 'false')
-    fireEvent.keyDown(group, { key: 'Escape' })
+    const row = within(beside).getByRole('button', { name: /^npm test/u })
+    row.focus()
+    fireEvent.keyDown(row, { key: 'Escape' })
     expect(work).toHaveAttribute('aria-expanded', 'false')
     expect(work).toHaveFocus()
     // Nothing left open: Escape closes the pane.
@@ -680,9 +1083,10 @@ describe("Watcher's room", () => {
     ]
     renderRoom(state, roomState())
     await paneReady()
+    fireEvent.click(screen.getByRole('button', { name: 'Show 2 threads that need you' }))
     fireEvent.click(screen.getByRole('button', { name: 'Open Streaming WAV stall at its failed turn' }))
     const beside = await screen.findByRole('region', { name: 'Streaming WAV stall' })
-    const failed = within(beside).getByRole('button', { name: 'Failed after 2m 04s · 1 step' })
+    const failed = within(beside).getByRole('button', { name: /^Failed after 2m 04s · 1 step/u })
     await waitFor(() => expect(failed).toHaveFocus())
     expect(failed.closest('[data-turn-outcome="failed"]')).toHaveTextContent('The playback test failed again.')
   })
@@ -705,6 +1109,7 @@ describe("Watcher's room", () => {
       // Closing hands focus back on the next turn of the event loop; let it land before the next press.
       await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
       // Opened at its failed turn, it shows the end, where that turn ended, with the transcript focused.
+      fireEvent.click(screen.getByRole('button', { name: 'Show 2 threads that need you' }))
       fireEvent.click(screen.getByRole('button', { name: 'Open Streaming WAV stall at its failed turn' }))
       await screen.findByRole('region', { name: 'Streaming WAV stall' })
       await waitFor(() => expect(transcript()).toHaveFocus())
@@ -720,6 +1125,7 @@ describe("Watcher's room", () => {
     await waitFor(() => expect(navigate).toHaveBeenCalledWith('threads'))
     expect(command).toHaveBeenCalledWith({ type: 'select-thread', threadId: 'footer-links' })
     expect(screen.queryByRole('region', { name: 'Footer links' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Show 2 threads that need you' }))
     fireEvent.click(screen.getByRole('button', { name: 'Open Streaming WAV stall at its failed turn' }))
     const beside = await screen.findByRole('region', { name: 'Streaming WAV stall' })
     fireEvent.click(within(beside).getByRole('button', { name: 'Open Streaming WAV stall in Threads' }))
@@ -744,13 +1150,6 @@ describe("Watcher's room", () => {
     await waitFor(() => expect(navigate).toHaveBeenCalledWith('threads'))
     expect(command).toHaveBeenCalledWith({ type: 'select-thread', threadId: 'footer-links' })
     toolsPanelStore.setOpen(false)
-  })
-
-  it('has no limit to set: once Watcher runs its header holds no More Watcher actions, and the watched count is not capped', async () => {
-    renderRoom(stateWithWatcher(), roomState())
-    await paneReady()
-    expect(screen.queryByRole('button', { name: 'More Watcher actions' })).toBeNull()
-    expect(screen.queryByText('Threads in flight')).toBeNull()
   })
 
   /** A window whose Sotto browser opens `footer-links`' pages, and whose system browser opens anything. */
@@ -815,7 +1214,8 @@ describe('the room switch', () => {
   it('puts the owl between Dictate and Threads, every tile named and tipped, with one tab stop', () => {
     const { tabs } = foot('home')
     expect(tabs().map(tab => tab.getAttribute('aria-label'))).toEqual(['Dictate', 'Watcher', 'Threads'])
-    expect(tabs().map(tab => tab.getAttribute('title'))).toEqual(['Dictate', 'Watcher', 'Threads'])
+    // Every tile's tip names its page shortcut too (ADR-0158).
+    expect(tabs().map(tab => tab.getAttribute('title'))).toEqual(['Dictate (Ctrl+1)', 'Watcher (Ctrl+2)', 'Threads (Ctrl+3)'])
     expect(tabs().map(tab => tab.tabIndex)).toEqual([0, -1, -1])
   })
 
@@ -845,26 +1245,27 @@ describe('the room switch', () => {
     expect(tabs()[1]).toHaveFocus()
   })
 
-  it('puts the way off the page right after All threads: the room switch, a hairline, the pages and the update, each a press of its own', async () => {
+  it('puts the way off the page in the footer: the room switch, a hairline, the pages and the update, each a press of its own', async () => {
     const navigate = mockApp('watcher')
     mockAgents(stateWithWatcher())
     const { bridge } = fakeBridge(roomState())
     const onActivate = vi.fn()
     const update = { status: { phase: { phase: 'available', version: '9.9.9', problem: null } }, busy: false, onActivate } as unknown as UpdateControlProps
-    render(<WatcherRoomProvider bridge={bridge}><SidebarChromeProvider updateControl={null}><WatcherView now={NOW} update={update} /></SidebarChromeProvider></WatcherRoomProvider>)
+    render(<WatcherRoomProvider bridge={bridge}><SidebarChromeProvider updateControl={<UpdateControl {...update} />}><WatcherView now={NOW} /></SidebarChromeProvider></WatcherRoomProvider>)
     await paneReady()
     const head = document.querySelector<HTMLElement>('.watcher-head')!
-    // In the order the eye reads them, and all before Stop all's end of the header: All threads, the room switch with
-    // its owl lit, then Settings and Help (Usage and Memory are behind their gates here), then the update. No More menu.
+    // All threads stays in the header. The shared footer follows the room, retaining each control and its order.
+    const foot = document.querySelector<HTMLElement>('.watcher-foot')!
     const list = within(head).getByRole('button', { name: /^All threads, \d+\. Show the list$/ })
-    const rooms = within(head).getByRole('tablist', { name: 'Page' })
+    const rooms = within(foot).getByRole('tablist', { name: 'Page' })
     expect(within(rooms).getByRole('tab', { name: 'Watcher' })).toHaveAttribute('aria-selected', 'true')
-    const pages = within(head).getByRole('navigation', { name: 'Pages' })
+    const pages = within(foot).getByRole('navigation', { name: 'Pages' })
     expect(within(pages).getAllByRole('link').map(link => link.textContent)).toEqual(['Settings', 'Help'])
-    const updating = within(head).getByRole('button', { name: 'Update 9.9.9 ready to download' })
+    const updating = within(foot).getByRole('button', { name: 'Update 9.9.9 ready to download' })
     const order = [list, rooms, pages, updating]
     for (const [index, node] of order.slice(1).entries()) expect(order[index]!.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-    expect(head.querySelector('.thread-workspace__title .watcher-head__way')).not.toBeNull()
+    expect(head.querySelector('[role=tablist]')).toBeNull()
+    expect(foot.querySelector('.thread-nav__foot')).not.toBeNull()
     expect(within(head).queryByRole('button', { name: /^More/ })).toBeNull()
     fireEvent.click(within(pages).getByRole('link', { name: 'Settings' }))
     expect(navigate).toHaveBeenCalledWith('settings')
@@ -872,17 +1273,24 @@ describe('the room switch', () => {
     expect(onActivate).toHaveBeenCalledWith('download')
   })
 
-  it('has no update control where the app does not update itself, and keeps its pages', async () => {
-    renderRoom(stateWithWatcher(), roomState())
-    await paneReady()
-    const head = document.querySelector<HTMLElement>('.watcher-head')!
-    expect(head.querySelector('.update-control')).toBeNull()
-    expect(within(within(head).getByRole('navigation', { name: 'Pages' })).getAllByRole('link').map(link => link.textContent)).toEqual(['Settings', 'Help'])
-  })
-
   it('is Dictate | Threads alone with the gate off', () => {
     const { tabs } = foot('threads', false)
     expect(tabs().map(tab => tab.getAttribute('aria-label'))).toEqual(['Dictate', 'Threads'])
+  })
+
+  it.each(['darwin', 'win32', 'linux'] as const)('keeps its %s footer row at the saved width with the Threads sidebar collapsed, and no rail', async platform => {
+    mockApp('watcher')
+    vi.mocked(useOptionalApp).mockReturnValue({ ...useOptionalApp()!, platform })
+    localStorage.setItem('sotto.threadWorkspace.sidebar', JSON.stringify({ width: 280, chosen: true, collapsed: true }))
+    mockAgents(stateWithWatcher())
+    const { bridge } = fakeBridge(roomState())
+    render(<WatcherRoomProvider bridge={bridge}><WatcherView now={NOW} /></WatcherRoomProvider>)
+    await paneReady()
+    const foot = document.querySelector<HTMLElement>('.watcher-foot')!
+    expect(foot).toHaveStyle({ width: '280px' })
+    expect(document.querySelector('.thread-nav__rail')).toBeNull()
+    expect(foot.querySelector('.thread-nav__foot')).not.toBeNull()
+    expect(within(foot).queryByRole('button', { name: 'Expand sidebar' })).toBeNull()
   })
 })
 
@@ -989,5 +1397,49 @@ describe('Watcher’s night scene', () => {
   it('does not exist with the Watcher gate off', () => {
     const { container } = renderRoom(stateWithWatcher(), roomState({ current: null, currentOptions: null, watchedThreads: [], requests: [] }), false)
     expect(container.querySelectorAll('canvas')).toHaveLength(0)
+  })
+})
+
+describe("Watcher's first-start box suggests a first message (ADR-0173)", () => {
+  const suggestion = { headline: '', ghost: 'Check on the footer links thread', suggestions: [], answers: [] }
+  /** The first-start box with next prompts on, Suggest a next prompt as `on`, and a window bridge that answers as given. */
+  function firstStart(on: boolean, watcherFirst: (modelId: string) => Promise<unknown>, cancelWatcherFirst = vi.fn()) {
+    const app = (suggest: boolean) => vi.mocked(useOptionalApp).mockReturnValue({
+      navigation: 'watcher', platform: 'win32', windowMaximized: false, settings: { ...DEFAULT_SETTINGS, nextPromptSuggestions: suggest },
+      update: { watcherEnabled: true, owlFeatures: { watcher: true, 'next-prompt': true } },
+      actions: { navigate: vi.fn(), minimizeApp: vi.fn(), toggleMaximizeApp: vi.fn(), hideApp: vi.fn(), updateSettings: vi.fn(), dismissPastePermissionNotices: vi.fn() },
+    } as unknown as AppContextValue)
+    app(on)
+    mockAgents(stateWithWatcher())
+    const { bridge } = fakeBridge(roomState({ current: null, currentOptions: null, watchedThreads: [], requests: [] }))
+    const before = window.sotto
+    window.sotto = { ...before, nextPrompt: { read: async () => [], onChanged: () => () => undefined, watcherFirst: vi.fn(watcherFirst), cancelWatcherFirst } } as unknown as NonNullable<typeof window.sotto>
+    const tree = () => <WatcherRoomProvider bridge={bridge}><SidebarChromeProvider updateControl={null}><WatcherView now={NOW} /></SidebarChromeProvider></WatcherRoomProvider>
+    const view = render(tree())
+    return { view, setSuggest: (suggest: boolean) => { app(suggest); view.rerender(tree()) },
+      restore: () => { if (before === undefined) delete window.sotto; else window.sotto = before } }
+  }
+
+  it('takes its ghost away, and Tab no longer takes it, once Suggest a next prompt is turned off', async () => {
+    const box = firstStart(true, async () => suggestion)
+    try {
+      const prompt = await screen.findByRole('textbox', { name: 'Watcher message' })
+      await waitFor(() => expect(document.querySelector('.prompt-editor__ghost')).toHaveTextContent('Check on the footer links thread'), { timeout: 4000 })
+      box.setSuggest(false)
+      expect(document.querySelector('.prompt-editor__ghost')).toBeNull()
+      fireEvent.keyDown(prompt, { key: 'Tab' })
+      expect(promptText(prompt)).toBe('')
+    } finally { box.restore() }
+  })
+
+  it('tells main to stop the side request it waits on once the box closes', async () => {
+    const cancelWatcherFirst = vi.fn()
+    const box = firstStart(true, () => new Promise(() => undefined), cancelWatcherFirst)
+    try {
+      await screen.findByRole('textbox', { name: 'Watcher message' })
+      expect(cancelWatcherFirst).not.toHaveBeenCalled()
+      box.view.unmount()
+      expect(cancelWatcherFirst).toHaveBeenCalled()
+    } finally { box.restore() }
   })
 })

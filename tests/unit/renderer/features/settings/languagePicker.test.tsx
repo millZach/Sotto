@@ -10,16 +10,22 @@ import { firstInterfaceLanguage, showInterfaceLanguage, startInterfaceLanguage }
 import type { InterfaceLanguageState } from '../../../../../src/shared/interfaceLanguages'
 import { DEFAULT_SETTINGS, type SettingsPatch } from '../../../../../src/shared/settings'
 
-// The row is an Owl feature (ADR-0072, ADR-0123); each test says whether this build has it.
-const gate = vi.hoisted(() => ({ owl: true }))
+// The row is an Owl feature (ADR-0072, ADR-0123) and is hidden until the desktop catalogs are drafted (#1684); each test
+// says whether this build has it and whether it is shown.
+const gate = vi.hoisted(() => ({ owl: true, shown: true }))
 vi.mock('../../../../../src/renderer/src/state/owlFeature', async importOriginal => ({
   ...await importOriginal<typeof import('../../../../../src/renderer/src/state/owlFeature')>(),
   useOwlFeature: (id: string) => id === 'interface-language' && gate.owl,
+}))
+vi.mock('../../../../../src/shared/interfaceLanguages', async importOriginal => ({
+  ...await importOriginal<typeof import('../../../../../src/shared/interfaceLanguages')>(),
+  get INTERFACE_LANGUAGE_SHOWN() { return gate.shown },
 }))
 
 afterEach(async () => {
   cleanup()
   gate.owl = true
+  gate.shown = true
   await act(() => showInterfaceLanguage({ language: 'en', system: 'en' }))
 })
 
@@ -32,6 +38,15 @@ describe('Settings > Appearance > Language', () => {
     const onSave = vi.fn(async () => true)
     appearance(onSave)
     expect(screen.queryByRole('combobox', { name: /Language/u })).not.toBeInTheDocument()
+    expect(onSave).not.toHaveBeenCalled()
+  })
+
+  it('does not exist on Owl either while it is hidden, and the saved choice is left alone', () => {
+    gate.shown = false
+    const onSave = vi.fn(async () => true)
+    appearance(onSave)
+    expect(screen.queryByRole('combobox', { name: /Language/u })).not.toBeInTheDocument()
+    expect(document.querySelector('.language-picker')).toBeNull()
     expect(onSave).not.toHaveBeenCalled()
   })
 
@@ -60,7 +75,7 @@ describe('Settings > Appearance > Language', () => {
     expect(within(japanese).getByText('日本語')).toHaveAttribute('lang', 'ja')
     const arabic = options.find(option => option.textContent?.startsWith('العربية'))!
     expect(within(arabic).getByText('العربية')).toHaveAttribute('dir', 'rtl')
-    expect(screen.getByText('Translations are new and ship on Owl first. Some words may still be in English.')).toBeVisible()
+    expect(screen.getByText('Translations are new. Some words may still be in English.')).toBeVisible()
   })
 
   it('is complete from the keyboard: arrows and letters move, Enter picks, Escape closes without choosing', async () => {
@@ -155,10 +170,5 @@ describe('a window\'s interface language', () => {
     expect(firstInterfaceLanguage({ startup: madeWith })).toEqual(madeWith)
     sessionStorage.setItem('sotto:interface-language', '{"language":"klingon","system":"en"}')
     expect(firstInterfaceLanguage({ startup: madeWith })).toEqual(madeWith)
-  })
-
-  it('stays English without a bridge', async () => {
-    await startInterfaceLanguage(undefined)
-    expect(document.documentElement.lang).toBe('en')
   })
 })

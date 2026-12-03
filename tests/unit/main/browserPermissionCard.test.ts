@@ -1,8 +1,8 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest'
-import { claudePending } from '../../../src/main/agents/claudeRequests'
+import { claudePending } from '../../../src/main/agents/providers/claude/claudeRequests'
 import { grokPending } from '../../../src/main/agents/grokRequests'
-import { pendingRequest } from '../../../src/main/agents/codexRequests'
+import { pendingRequest } from '../../../src/main/agents/providers/codex/codexRequests'
 import { BROWSER_MCP_SERVER } from '../../../src/main/agents/browserAgentServer'
 import { browserToolDefinitions } from '../../../src/main/tools/browserAgentTools'
 
@@ -51,11 +51,12 @@ describe('the browser permission card says what a press does', () => {
   })
 
   it('leaves a tool from another server with the name it came with', () => {
-    const text = ask('mcp__other__do_something', { any: 'thing' })!.request.text
-    expect(text).toContain('mcp__other__do_something')
+    const { request } = ask('mcp__other__do_something', { any: 'thing' })!
+    expect(request.text).toBe('Use do_something from other')
+    expect(request.context?.toolName).toBe('mcp__other__do_something')
   })
 
-  it('still carries the raw arguments for the detail view', () => {
+  it('still carries every argument for the detail view', () => {
     const pending = ask(`mcp__${BROWSER_MCP_SERVER}__browser_open`, { url: 'http://localhost:5173/' })!
     expect(pending.request.context?.details).toContain('http://localhost:5173/')
   })
@@ -100,16 +101,17 @@ const codexAsk = (params: Record<string, unknown>): string =>
   pendingRequest('c1', 'mcpServer/elicitation/request', { threadId: 'n1', ...params }, 'thread')!.request.text
 
 describe('a Codex elicitation about Sotto’s browser says which browser', () => {
-  it('names the tool when the body carries one', () => {
-    expect(codexAsk({ serverName: BROWSER_MCP_SERVER, request: { name: 'browser_open', arguments: { url: 'http://localhost:5173/' } } })).toContain('open http://localhost:5173/')
+  // Codex 0.166.0 names the tool in `_meta` when the asker gives one (issue #2149); there is no `request` body.
+  it('names the tool when Codex’s _meta carries one', () => {
+    expect(codexAsk({ serverName: BROWSER_MCP_SERVER, _meta: { tool_name: 'browser_open', tool_params: { url: 'http://localhost:5173/' } } })).toContain('open http://localhost:5173/')
   })
 
   it('names the test iPhone for the bare iphone_ tool name', () => {
-    expect(codexAsk({ serverName: BROWSER_MCP_SERVER, request: { name: 'iphone_open', arguments: { url: 'http://localhost:5173/' } } })).toContain('open http://localhost:5173/ on the test iPhone')
+    expect(codexAsk({ serverName: BROWSER_MCP_SERVER, _meta: { tool_name: 'iphone_open', tool_params: { url: 'http://localhost:5173/' } } })).toContain('open http://localhost:5173/ on the test iPhone')
   })
 
-  // The body's shape is not established against a real client, so the server alone still has to read.
-  it('names the browser when the body cannot be read', () => {
+  // Codex's own tool-call approvals send the parameters without the name, so the server alone still has to read.
+  it('names the browser when _meta names no tool', () => {
     const text = codexAsk({ serverName: BROWSER_MCP_SERVER, message: 'Approve app tool call?' })
     expect(text).toContain('Sotto’s browser')
     expect(text).toContain('Approve app tool call?')

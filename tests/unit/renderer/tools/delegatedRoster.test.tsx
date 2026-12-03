@@ -6,7 +6,8 @@ import type { DelegatedView, DelegationsBridge, DelegationsChanged, DelegationVi
 import { E2E_THREADS_NOW } from '../../../../src/shared/e2e'
 import { EMPTY_SUBAGENT_SUMMARY, type SubagentRow, type SubagentsBridge } from '../../../../src/shared/subagents'
 import { delegatedBelow, delegatedRoster, mixedRoster, openAction, openDelegatedThread, rosterCounts, threadsMissingStarts, type DelegatedRosterRow, type DelegationReadOf, type DelegationReads } from '../../../../src/renderer/src/tools/delegatedRoster'
-import { ToolsPanel, ToolsPanelToggle } from '../../../../src/renderer/src/tools/ToolsPanel'
+import { ToolsPanel } from '../../../../src/renderer/src/tools/ToolsPanel'
+import { ToolsToggle } from '../../../../src/renderer/src/tools/ToolsToggle'
 import { delegatedStatusWord } from '../../../../src/renderer/src/tools/DelegatedThreads'
 import { ToolsPanelStore } from '../../../../src/renderer/src/tools/toolsPanelStore'
 import { useOptionalApp, type AppContextValue } from '../../../../src/renderer/src/state/AppContext'
@@ -195,19 +196,30 @@ describe('the roster of delegated threads', () => {
     expect(delegatedStatusWord(row())).toBe('Needs your answer')
   })
 
+  it('leaves off Just finished while a second-level thread still works', () => {
+    const state = delegatingState()
+    const merge = state.host.threads.find(thread => thread.id === MERGE)!
+    merge.status = 'idle'; merge.finishedUnread = true
+    const answers = views()
+    answers[PARENT] = [view(MERGE, 13, { outcome: 'answered', outcomeAt: at(2) })]
+    answers[MERGE] = [view(REVIEW, 11)]
+    state.host.threads.find(thread => thread.id === REVIEW)!.status = 'running'
+    const made = new Map(Object.entries(answers).map(([id, list]) => [id, { made: list, received: [] }]))
+    const row = (): DelegatedRosterRow => delegatedRoster(PARENT, state.host.threads, made, state.host).flat().find(item => item.thread.id === MERGE)!
+    expect(row()).toMatchObject({ status: 'answered', finished: false })
+    expect(delegatedStatusWord(row())).toBe('Answered')
+    made.set(MERGE, { made: [view(REVIEW, 11, { outcome: 'background' })], received: [] })
+    expect(row().finished).toBe(false)
+    made.set(MERGE, { made: [view(REVIEW, 11, { outcome: 'answered', outcomeAt: at(1) })], received: [] })
+    expect(delegatedStatusWord(row())).toBe('Just finished')
+  })
+
   it('says what opening does: as a thread, to answer its request, or that it is in the pane', () => {
     const thread = { title: 'PR 1150 to merge' } as AgentThread
     expect(openAction({ thread, waitingFor: null }, false)).toEqual({ kind: 'open', label: 'Open as thread', name: 'Open PR 1150 to merge as a thread' })
     expect(openAction({ thread, waitingFor: 'approval' }, false)).toEqual({ kind: 'answer', label: 'Open to answer', name: 'Open PR 1150 to merge to answer its request' })
     expect(openAction({ thread, waitingFor: 'question' }, false)).toMatchObject({ kind: 'answer', label: 'Open to answer' })
     expect(openAction({ thread, waitingFor: 'approval' }, true)).toEqual({ kind: 'shown' })
-  })
-
-  it('counts delegated threads and agents together, and what needs you', () => {
-    const row = (status: DelegatedRosterRow['status']): DelegatedRosterRow => ({ status } as DelegatedRosterRow)
-    expect(rosterCounts([row('needs'), row('working'), row('answered'), row('answered')], { total: 2, working: 1, unknown: 0 }))
-      .toEqual({ title: '4 delegated threads · 2 agents', detail: '1 needs you · 2 working' })
-    expect(rosterCounts([row('answered')], { total: 0, working: 0, unknown: 0 })).toEqual({ title: '1 delegated thread', detail: 'None working' })
   })
 
   it('marks the delegated threads below a thread that wait on you or work, both levels, from the snapshot', () => {
@@ -237,7 +249,7 @@ describe('Tools › Agents with delegated threads', () => {
     const command = vi.fn(async () => state)
     const subagents = agentsBridge([agent('explore', 2)])
     const ui = (focusedThreadId: string) => <div className="thread-workspace__body">
-      <section className="thread-pane" data-thread-id={focusedThreadId}><ToolsPanelToggle store={store} state={state} /></section>
+      <section className="thread-pane" data-thread-id={focusedThreadId}><ToolsToggle threadId={focusedThreadId} focused store={store} state={state} /></section>
       <ToolsPanel focusedThreadId={focusedThreadId} state={state} command={command} subagents={subagents} store={store} />
     </div>
     const view = render(ui(focused))
@@ -299,7 +311,7 @@ describe('Tools › Agents with delegated threads', () => {
     expect(within(panel()).getByText('1 needs you · 2 working')).toBeInTheDocument()
     expect(within(panel()).getByRole('tab', { name: 'Agents' })).toHaveAccessibleDescription('A delegated thread needs you')
     expect(panel().querySelector('#tools-tab-agents .tools-rail__live')).toHaveAttribute('data-needs')
-    expect(document.querySelector('.tools-toggle__agents-dot')).toHaveAttribute('data-needs')
+    expect(document.querySelector('.tools-dot')).toHaveAttribute('data-needs')
     // Its details: the brief and the latest outcome, never the reply; Escape closes them.
     const head = within(review).getByRole('button', { name: 'PR 1150 native review, delegated thread on Claude Code, Needs your answer' })
     fireEvent.click(head)
@@ -349,10 +361,10 @@ describe('Tools › Agents with delegated threads', () => {
     await waitFor(() => expect(within(list()).getByRole('button', { name: 'Open PR 1121 state scout to answer its request' })).toBeInTheDocument())
     act(() => store.pin(PARENT))
     rerender(MERGE)
-    expect(document.querySelector('.tools-toggle__agents-dot')).toHaveAttribute('data-needs')
+    expect(document.querySelector('.tools-dot')).toHaveAttribute('data-needs')
     // Unpinned, the toggle is the merge thread's own again, and nothing below it waits (#331).
     act(() => store.unpin())
-    expect(document.querySelector('.tools-toggle__agents-dot[data-needs]')).toBeNull()
+    expect(document.querySelector('.tools-dot[data-needs]')).toBeNull()
   })
 
   it('shows none of it in stable: agents alone, following the focused thread, with no pin on Agents', async () => {

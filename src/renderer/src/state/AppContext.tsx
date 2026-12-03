@@ -1,3 +1,4 @@
+import { markDictationTiming, setDictationTimingSink } from '../../../shared/dictationTiming'
 import {
   createContext,
   createElement,
@@ -16,6 +17,7 @@ import type {
   DictationShortcutsResult,
   OpenRouterKeyCheck,
   OpenRouterModelList,
+  CloudSpeechModelList,
   StartupState,
   SottoBridge,
   TranscriptPolishAsrContext,
@@ -23,13 +25,15 @@ import type {
 } from '../../../shared/contracts'
 import type { SpeechModelOption, SpeechModelStatus } from '../../../shared/speechModel'
 import { initialDictationState, type DictationState, type WidgetSnapshot } from '../../../shared/dictation'
+import { LiveLevelStore, type LiveLevel } from '../audio/liveLevel'
 import { E2E_HISTORY_CREATED_AT } from '../../../shared/e2e'
 import type { HistoryEntry } from '../../../shared/history'
 import type { DictationRecord } from '../../../shared/dictationRecord'
 import type { SottoPlatform } from '../../../shared/platform'
-import type { AppSettings, SettingsPatch } from '../../../shared/settings'
-import type { RecoveryNotice } from '../../../shared/recoveryNotice'
+import { cloudTranscriptionOn, dictationOn, type AppSettings, type SettingsPatch } from '../../../shared/settings'
+import { isPastePermissionNotice, type PastePermissionNoticeCode, type RecoveryNotice, type RecoveryNoticeEvent } from '../../../shared/recoveryNotice'
 import { AudioRecorder, type AudioRecorderOptions } from '../audio/audioRecorder'
+import { PreparedAudioCapture } from '../audio/preparedAudioCapture'
 import { SoundCuePlayer } from '../audio/soundCues'
 import {
   DictationController,
@@ -41,12 +45,15 @@ import {
 import { platformCopy, type PlatformCopy } from '../platformCopy'
 import { cancelNightFalls, nightFallsRun, playNightFalls } from '../watcher/nightFalls'
 import type { SettingsSectionId } from '../features/settings/settingsPages'
+import { isHelpTopic, type HelpRequest, type HelpTopicId } from '../features/help/helpTopics'
 import { createUnconfiguredTranscriber, LocalTranscriber, type TranscriptionBridge } from '../transcription/localTranscriber'
 
 export type AppStatus = 'loading' | 'ready' | 'unavailable'
 export type HistoryStatus = 'loading' | 'ready' | 'degraded'
 /** `watcher` is Watcher's room, reachable only while the Watcher gate is on. */
-export type AppNavigation = 'onboarding' | 'home' | 'usage' | 'watcher' | 'threads' | 'memory' | 'settings' | 'help'
+/** 3D models are a Settings page now (ADR-0141, November 16, 2026), not a navigation of their own. */
+/** `owlets` is the Owlets page (ADR-0213), reachable only while its Owl feature is on. */
+export type AppNavigation = 'home' | 'usage' | 'watcher' | 'threads' | 'owlets' | 'memory' | 'settings' | 'help'
 
 /** A request to open Settings somewhere other than its first page; `key` tells two requests for the same place apart. */
 export interface SettingsRequest {
@@ -70,11 +77,11 @@ export interface AppController {
   toggle(): Promise<void>
   /** Stops listening or processing, or returns a cancelled Try again to its kept recording. */
   cancel(): Promise<void>
-  /** Sends a kept recording again. */
-  retry?(): Promise<void>
+  /** Sends a kept recording again; `local` sends it to the speech model on this computer (ADR-0160). */
+  retry?(route?: 'local'): Promise<void>
   /** Clears an error, letting go of a kept recording. */
   dismiss?(): Promise<void>
-  prewarm?(): Promise<void>
+  prewarm?(enabled?: boolean): Promise<void>
   /** Tells main the new controller holds no session, so a widget left over from a reload returns to idle. */
   announceIdle?(): void
   dispose(): void
@@ -86,11 +93,17 @@ export interface AppControllerFactoryBindings {
   readonly addHistory: SottoBridge['addHistory']
   readonly retainOutput?: (entry: HistoryEntry) => void
   readonly publishWidgetState: (snapshot: WidgetSnapshot) => ReturnType<SottoBridge['publishWidgetState']>
+  /** The microphone's level while listening, for the Dictate room's meter alone (#993). */
+  readonly publishLevel?: (level: number) => void
   readonly polishTranscript?: SottoBridge['polishTranscript']
   /** Present when the preload bridge exposes the speech model in main. */
   readonly transcription?: TranscriptionBridge
   /** Whether the speech model can transcribe now; absent where nothing reports it, which counts as ready. */
   readonly speechModelReady?: () => boolean
+  /** Whether OpenRouter transcribes dictation with no key saved (ADR-0160); absent where cloud dictation is off. */
+  readonly openRouterKeyMissing?: () => boolean
+  /** Which kind of model transcribes dictation now, for the history entry. */
+  readonly transcribedWith?: () => 'parakeet' | 'openrouter'
   readonly platform?: SottoPlatform
 }
 
@@ -100,6 +113,7 @@ export type AppControllerFactory = (
 
 export interface ProductionControllerFactories {
   readonly createRecorder: (options: AudioRecorderOptions) => DictationRecorder
+  readonly createAudioCapture?: () => PreparedAudioCapture
   readonly createTranscriber: (bindings: AppControllerFactoryBindings) => DictationTranscriber
   readonly createCuePlayer: () => DictationCuePlayer
 }
@@ -113,6 +127,7 @@ function createProductionTranscriber(
 
 const productionFactories: ProductionControllerFactories = {
   createRecorder: (options) => new AudioRecorder(options),
+  createAudioCapture: () => new PreparedAudioCapture(),
   createTranscriber: createProductionTranscriber,
   createCuePlayer: () => new SoundCuePlayer(),
 }
@@ -123,8 +138,10 @@ export function createProductionDictationController(
 ): AppController {
   const polish = bindings.polishTranscript
   const platform = bindings.platform
+  const audioCapture = factories.createAudioCapture?.()
   const dependencies: DictationControllerDependencies = {
-    createRecorder: factories.createRecorder,
+    createRecorder: audioCapture === undefined ? factories.createRecorder : options => audioCapture.createRecorder(options),
+    ...(audioCapture === undefined ? {} : { audioCapture }),
     transcriber: factories.createTranscriber(bindings),
     cuePlayer: factories.createCuePlayer(),
     getSettings: bindings.getSettings,
@@ -132,7 +149,10 @@ export function createProductionDictationController(
     addHistory: bindings.addHistory,
     ...(bindings.retainOutput ? { retainOutput: bindings.retainOutput } : {}),
     ...(bindings.speechModelReady ? { speechModelReady: bindings.speechModelReady } : {}),
+    ...(bindings.openRouterKeyMissing ? { openRouterKeyMissing: bindings.openRouterKeyMissing } : {}),
+    ...(bindings.transcribedWith ? { transcribedWith: bindings.transcribedWith } : {}),
     publishWidgetState: bindings.publishWidgetState,
+    ...(bindings.publishLevel ? { publishLevel: bindings.publishLevel } : {}),
     ...(platform === undefined ? {} : { platform }),
     ...(polish === undefined
       ? {}
@@ -150,7 +170,11 @@ export interface AppActions {
   toggle(): Promise<void>
   cancel(): Promise<void>
   retry(): Promise<void>
+  /** Transcribe on this computer: a kept recording OpenRouter turned away goes to the speech model here (ADR-0160). */
+  retryOnThisComputer(): Promise<void>
   dismiss(): Promise<void>
+  /** Opens a page; Help can be opened at one of its topics (helpTopics.ts). */
+  navigate(destination: 'help', topic?: HelpTopicId): void
   /** Opens a page; Settings can be opened at one of its pages or groups (settingsPages.ts), and at one setting on it. */
   navigate(destination: AppNavigation, settingsSection?: SettingsSectionId, setting?: string): void
   updateSettings(patch: SettingsPatch): Promise<boolean>
@@ -164,9 +188,13 @@ export interface AppActions {
   clearHistory(): Promise<boolean>
   copyHistory(text: string): Promise<boolean>
   dismissDictationRecovery(id: string): void
+  dismissPastePermissionNotice(code: PastePermissionNoticeCode): void
+  dismissPastePermissionNotices(): void
   checkOpenRouterKey(): Promise<OpenRouterKeyCheck>
   /** OpenRouter's text models for the cleanup model picker (ADR-0122); a failure is a reason, never a throw. */
   listOpenRouterModels(): Promise<OpenRouterModelList>
+  /** OpenRouter's speech models, best first (Owl cloud-dictation, ADR-0160). */
+  listCloudSpeechModels(): Promise<CloudSpeechModelList>
   /** Starts the speech model download, or retries one that failed. */
   downloadSpeechModel(): Promise<void>
   /**
@@ -199,9 +227,13 @@ export interface AppContextValue {
   readonly dictationRecords: readonly DictationRecord[]
   readonly dictationRecovery: readonly HistoryEntry[]
   readonly dictation: DictationState
+  /** The microphone's level while dictating, for the Dictate room's meter alone; never part of `dictation` (#993). */
+  readonly dictationLevel: LiveLevel
   readonly navigation: AppNavigation
   /** The Settings page or group last asked for with `navigate('settings', section)`; Settings opens there. */
   readonly settingsRequest?: SettingsRequest | null
+  /** The Help topic last asked for with `navigate('help', topic)`; Help opens there. */
+  readonly helpRequest?: HelpRequest | null
   readonly recoveryNotices: readonly RecoveryNotice[]
   /** Where the speech model stands (ADR-0071); null until main answers. */
   readonly speechModel: SpeechModelStatus | null
@@ -253,14 +285,21 @@ export function AppProvider({
   const dictationRecordsTailRef = useRef<Promise<void>>(Promise.resolve())
   const [dictationRecovery, setDictationRecovery] = useState<readonly HistoryEntry[]>([])
   const [dictation, setDictation] = useState<DictationState>(initialDictationState)
-  const [navigation, setNavigation] = useState<AppNavigation>('onboarding')
+  const [dictationLevel] = useState(() => new LiveLevelStore())
+  const [navigation, setNavigation] = useState<AppNavigation>('threads')
   const [settingsRequest, setSettingsRequest] = useState<SettingsRequest | null>(null)
+  const [helpRequest, setHelpRequest] = useState<HelpRequest | null>(null)
   const [recoveryNotices, setRecoveryNotices] = useState<readonly RecoveryNotice[]>([])
+  // A clear event can beat the initial list response. Only a newly raised failure can revive the notice.
+  const clearedRecoveryNotices = useRef(new Set<RecoveryNotice['code']>())
   const [update, setUpdate] = useState<UpdateStatus | null>(null)
   // The navigation and the update as of the last render, for navigate(), which is made once.
   const navigationRef = useRef(navigation)
   navigationRef.current = navigation
   const updateRef = useRef(update)
+  /** Whether an OpenRouter speech model transcribes dictation now: the Owl feature and the setting, both on (ADR-0160). */
+  const cloudTranscribing = (): boolean => settingsRef.current !== null
+    && cloudTranscriptionOn(settingsRef.current, updateRef.current?.owlFeatures?.['cloud-dictation'] === true)
   const navigationGenerationRef = useRef(0)
   updateRef.current = update
   const [speechModel, setSpeechModel] = useState<SpeechModelStatus | null>(null)
@@ -285,17 +324,30 @@ export function AppProvider({
   const settingsTailRef = useRef<Promise<void>>(Promise.resolve())
   const historyTailRef = useRef<Promise<void>>(Promise.resolve())
 
-  const commitRecoveryNotice = useCallback((notice: RecoveryNotice): void => {
+  const commitRecoveryNotice = useCallback((notice: RecoveryNoticeEvent): void => {
+    if (notice.cleared === false) clearedRecoveryNotices.current.delete(notice.code)
+    if (notice.cleared) {
+      clearedRecoveryNotices.current.add(notice.code)
+      setRecoveryNotices(current => current.filter(candidate => candidate.code !== notice.code))
+      return
+    }
+    if (clearedRecoveryNotices.current.has(notice.code)) return
     setRecoveryNotices((current) =>
       current.some((candidate) => candidate.code === notice.code)
         ? current
-        : [...current, notice],
+        : [...current, { code: notice.code }],
     )
   }, [])
 
   const commitUpdate = useCallback((next: UpdateStatus): void => {
     setUpdate(next)
   }, [])
+
+  const dismissPastePermissionNotice = useCallback((code: PastePermissionNoticeCode): void => {
+    commitRecoveryNotice({ code, cleared: true })
+    // Dismiss locally at once; a lost bridge reply must not keep the card over the user's work.
+    void bridge?.dismissPastePermissionNotice(code).catch(() => undefined)
+  }, [bridge, commitRecoveryNotice])
 
   const commitSpeechModel = useCallback((next: SpeechModelStatus): void => {
     speechModelRef.current = next
@@ -458,6 +510,7 @@ export function AppProvider({
     setHistory([])
     setDictationRecords([])
     setDictation(initialDictationState)
+    dictationLevel.set(0)
     setRecoveryNotices([])
     setUpdate(null)
     setSpeechModels(null)
@@ -555,8 +608,10 @@ export function AppProvider({
         commitSettings(loadedSettings)
         // Sotto opens on Threads: the work waiting for an answer is what a
         // returning user came back for, and dictation is one tab away.
-        setNavigation(loadedSettings.onboardingComplete ? 'threads' : 'onboarding')
+        // First-run setup is a walk over the real pages (ADR-0200), so a new profile opens on Threads too.
+        setNavigation('threads')
 
+        setDictationTimingSink(bridge.dictationTiming ? mark => bridge.dictationTiming!.mark(mark) : undefined)
         let controller!: AppController
         const bindings: AppControllerFactoryBindings = {
           platform,
@@ -575,8 +630,11 @@ export function AppProvider({
             cancelTranscription: (requestId) =>
               bridge.cancelTranscription(requestId),
           },
-          // Until main has said where the model stands, it is not ready: at launch it is still loading.
-          speechModelReady: () => speechModelRef.current?.state === 'ready',
+          // Until main has said where the model stands, it is not ready: at launch it is still loading. While OpenRouter
+          // transcribes (ADR-0160) the model here is unloaded on purpose, and a missing key is what stops a dictation.
+          speechModelReady: () => cloudTranscribing() || speechModelRef.current?.state === 'ready',
+          openRouterKeyMissing: () => cloudTranscribing() && (settingsRef.current?.llmApiKey ?? '').trim() === '',
+          transcribedWith: () => cloudTranscribing() ? 'openrouter' : 'parakeet',
           addHistory: async (entry) => {
             // E2E dictations get a constant timestamp so design captures do not
             // bake the capture minute into the RECENT log. The widget never sees
@@ -611,6 +669,9 @@ export function AppProvider({
             setDictation(controller.getState())
             return bridge.publishWidgetState(snapshot)
           },
+          publishLevel: (level) => {
+            if (isCurrentGeneration(generation) && localController === controller) dictationLevel.set(level)
+          },
         }
 
         try {
@@ -624,6 +685,7 @@ export function AppProvider({
             commitSettings(authoritativeSettings)
           })
           unsubscribeCommands = bridge.onDictationCommand((command) => {
+            markDictationTiming('dictation-command-received')
             if (!isCurrentGeneration(generation) || localController !== controller) return
             switch (command.type) {
               case 'toggle': void invokeController(controller, (value) => value.toggle()); break
@@ -636,7 +698,6 @@ export function AppProvider({
           })
           setDictation(controller.getState())
           setStatus('ready')
-          void invokeController(controller, (value) => value.prewarm?.() ?? Promise.resolve())
         } catch {
           try { unsubscribeSettings?.() } catch { /* listener is already unreachable */ }
           unsubscribeSettings = null
@@ -680,21 +741,34 @@ export function AppProvider({
     }
   }, [bridge, commitHistory, commitRecoveryNotice, commitSettings, commitUpdate, createController, isCurrentGeneration, refreshDictationRecord, refreshDictationRecords, refreshSpeechModels])
 
+  // Honour a saved off switch while its startup feature answer is still in flight.
+  const captureEnabled = settings !== null && (settings.dictationEnabled ||
+    (update !== null && dictationOn(settings, update.owlFeatures?.['dictation-off'] === true)))
+  useEffect(() => {
+    if (status === 'ready') {
+      void invokeController(controllerRef.current, controller => controller.prewarm?.(captureEnabled) ?? Promise.resolve())
+    }
+  }, [captureEnabled, status])
+
   const actions = useMemo<AppActions>(() => ({
     start: () => invokeController(controllerRef.current, (controller) => controller.start()),
     stop: () => invokeController(controllerRef.current, (controller) => controller.stop()),
     toggle: () => invokeController(controllerRef.current, (controller) => controller.toggle()),
     cancel: () => invokeController(controllerRef.current, (controller) => controller.cancel()),
     retry: () => invokeController(controllerRef.current, (controller) => controller.retry?.() ?? Promise.resolve()),
+    retryOnThisComputer: () => invokeController(controllerRef.current, (controller) => controller.retry?.('local') ?? Promise.resolve()),
     dismiss: () => invokeController(controllerRef.current, (controller) => controller.dismiss?.() ?? Promise.resolve()),
-    navigate: (destination, settingsSection, setting) => {
+    navigate: (destination: AppNavigation, section?: SettingsSectionId | HelpTopicId, setting?: string) => {
+      const helpTopic = destination === 'help' && isHelpTopic(section) ? section : undefined
+      const settingsSection = destination === 'settings' && section !== undefined && !isHelpTopic(section) ? section : undefined
       // Navigations apply in the order they were asked for: a run's deferred page change gives way to any newer one.
       const generation = ++navigationGenerationRef.current
       const go = (): void => {
         if (generation !== navigationGenerationRef.current) return
         setNavigation(destination)
         // A request is for one visit: Settings opened any other way starts on its first page again.
-        setSettingsRequest(request => destination === 'settings' && settingsSection !== undefined ? { section: settingsSection, key: (request?.key ?? 0) + 1, ...(setting !== undefined ? { setting } : {}) } : null)
+        setSettingsRequest(request => settingsSection !== undefined ? { section: settingsSection, key: (request?.key ?? 0) + 1, ...(setting !== undefined ? { setting } : {}) } : null)
+        setHelpRequest(request => helpTopic !== undefined ? { topic: helpTopic, key: (request?.key ?? 0) + 1 } : null)
       }
       // Between Dictate or Threads and Watcher's room the window plays night falls, unless the setting is off.
       const run = nightFallsRun(navigationRef.current, destination, updateRef.current, settingsRef.current)
@@ -767,6 +841,13 @@ export function AppProvider({
       })
     },
     dismissDictationRecovery: id => setDictationRecovery(entries => entries.filter(entry => entry.id !== id)),
+    dismissPastePermissionNotice,
+    dismissPastePermissionNotices: () => {
+      for (const { code } of recoveryNotices) {
+        if (!isPastePermissionNotice(code)) continue
+        dismissPastePermissionNotice(code)
+      }
+    },
     copyHistory: async (text) => {
       if (bridge === undefined || activeGenerationRef.current === 0) return false
       const current = settingsRef.current
@@ -797,7 +878,11 @@ export function AppProvider({
     listOpenRouterModels: async () => {
       if (bridge === undefined) return { ok: false, reason: 'network' }
       try { return await bridge.listOpenRouterModels() } catch { return { ok: false, reason: 'network' } }
+    },    listCloudSpeechModels: async () => {
+      if (bridge === undefined) return { ok: false, reason: 'network' }
+      try { return await bridge.listCloudSpeechModels() } catch { return { ok: false, reason: 'network' } }
     },
+
     downloadSpeechModel: async () => {
       if (bridge === undefined) return
       try { await bridge.downloadSpeechModel() } catch { /* the status it would have changed stays as it was */ }
@@ -863,7 +948,18 @@ export function AppProvider({
         if (isCurrentGeneration(generation)) setFailure('APP_ACTION_FAILED')
       }
     },
-  }), [bridge, commitUpdate, enqueueHistoryMutation, enqueueSettings, isCurrentGeneration, queueDictationRecords, refreshDictationRecord, refreshDictationRecords, refreshSpeechModels])
+  }), [bridge, commitUpdate, dismissPastePermissionNotice, enqueueHistoryMutation, enqueueSettings, isCurrentGeneration, queueDictationRecords, recoveryNotices, refreshDictationRecord, refreshDictationRecords, refreshSpeechModels])
+
+  // The application menu's Settings… (Cmd+, on a Mac, Ctrl+, elsewhere) opens Settings, once setup is done (#1825).
+  useEffect(() => {
+    if (bridge === undefined) return undefined
+    try {
+      return bridge.onSettingsRequested(() => { if (settingsRef.current?.onboardingComplete === true) actions.navigate('settings') })
+    } catch {
+      // Without the menu's request, Settings is still a press or Ctrl+5 away.
+      return undefined
+    }
+  }, [actions, bridge])
 
   const value = useMemo<AppContextValue>(() => ({
     windowMaximized,
@@ -877,8 +973,10 @@ export function AppProvider({
     dictationRecords,
     dictationRecovery,
     dictation,
+    dictationLevel,
     navigation,
     settingsRequest,
+    helpRequest,
     recoveryNotices,
     speechModel,
     speechModels,
@@ -886,7 +984,7 @@ export function AppProvider({
     update,
     updateCheckRequest,
     actions,
-  }), [windowMaximized, actions, copy, dictation, dictationRecords, dictationRecovery, failure, history, historyStatus, navigation, settingsRequest, platform, recoveryNotices, settings, speechModel, speechModels, status, update, updateCheckRequest])
+  }), [windowMaximized, actions, copy, dictation, dictationLevel, dictationRecords, dictationRecovery, failure, history, historyStatus, navigation, settingsRequest, helpRequest, platform, recoveryNotices, settings, speechModel, speechModels, status, update, updateCheckRequest])
 
   return createElement(AppContext.Provider, { value }, children)
 }

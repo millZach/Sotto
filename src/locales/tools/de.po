@@ -8,16 +8,22 @@ msgstr ""
 "Language: de\n"
 
 #. Read after a browser tab's name.
+#. Read after a browser tab's name.
+#: src/renderer/src/tools/BrowserPane.tsx
 #: src/renderer/src/tools/BrowserSurface.tsx
 msgid ", could not load"
 msgstr ""
 
 #. Read after a browser tab's name.
+#. Read after a browser tab's name.
+#: src/renderer/src/tools/BrowserPane.tsx
 #: src/renderer/src/tools/BrowserSurface.tsx
 msgid ", loading"
 msgstr ""
 
 #. Read after a browser tab's name.
+#. Read after a browser tab's name.
+#: src/renderer/src/tools/BrowserPane.tsx
 #: src/renderer/src/tools/BrowserSurface.tsx
 msgid ", waiting for your answer"
 msgstr ""
@@ -35,11 +41,100 @@ msgstr ""
 msgid "(file did not exist)"
 msgstr ""
 
+#. placeholder {0}: board.counts.total
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "{0, plural, one {# member} other {# members}}"
+msgstr ""
+
+#. placeholder {0}: board.totalMessages
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "{0, plural, one {# post} other {# posts}}"
+msgstr ""
+
+#. placeholder {0}: board.counts.waiting
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "{0, plural, one {# waiting} other {# waiting}}"
+msgstr ""
+
+#. placeholder {0}: board.counts.working
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "{0, plural, one {# working} other {# working}}"
+msgstr ""
+
+#. placeholder {0}: killedMembers.length
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "{0, plural, one {Killed (#)} other {Killed (#)}}"
+msgstr ""
+
+#. placeholder {0}: screenshots.length
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "{0, plural, one {View # screenshot} other {View all #}}"
+msgstr ""
+
+#. placeholder {0}: list.pullRequests.length
+#: src/renderer/src/tools/OpenPullRequests.tsx
+msgid "{0, plural, other {The # most recently updated of {total}.}}"
+msgstr ""
+
+#. placeholder {0}: shownCount(board.counts.killed)
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "{0} killed"
+msgstr ""
+
+#. placeholder {0}: shownCount(board.counts.stopped)
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "{0} stopped"
+msgstr ""
+
+#. placeholder {0}: shownCount(board.counts.waiting)
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "{0} waiting"
+msgstr ""
+
+#. placeholder {0}: shownCount(board.counts.working)
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "{0} working"
+msgstr ""
+
+#. placeholder {0}: board.counts.working
+#. placeholder {1}: board.counts.waiting
+#. placeholder {2}: board.counts.stopped
+#. placeholder {3}: board.counts.killed
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "{0} working, {1} waiting, {2} stopped, {3} killed"
+msgstr ""
+
+#. {added} and {removed} are counts of lines in a pull request.
+#: src/renderer/src/tools/PullRequestDetails.tsx
+msgid "{added} added, {removed} removed"
+msgstr ""
+
+#. The line totals of a pull request, which count every line, whitespace changes included.
+#: src/renderer/src/tools/PullRequestDetails.tsx
+msgid "{added} lines added, {removed} removed, counting whitespace changes, as GitHub does."
+msgstr ""
+
+#. {added} and {removed} are counts of lines.
+#: src/renderer/src/tools/ChangesSurface.tsx
+msgid "{added} lines added, {removed} removed, not counting whitespace changes."
+msgstr ""
+
+#. {added} and {removed} are counts of lines.
+#: src/renderer/src/tools/ChangesSurface.tsx
+msgid "{added} lines added, {removed} removed, not counting whitespace changes. GitHub counts those too, so a pull request's numbers can be higher."
+msgstr ""
+
+#. {added}, {removed}, {hiddenAdded} and {hiddenRemoved} are counts of lines.
+#: src/renderer/src/tools/ChangesSurface.tsx
+msgid "{added} lines added, {removed} removed. {hiddenAdded} added and {hiddenRemoved} removed change only whitespace and are hidden below."
+msgstr ""
+
 #: src/renderer/src/tools/ChangesSurface.tsx
 msgid "{additions, plural, other {{added} lines added, {removed} removed}}"
 msgstr ""
 
 #: src/renderer/src/tools/ChangesSurface.tsx
+#: src/renderer/src/tools/DiffBlock.tsx
 msgid "{additions} added, {deletions} removed"
 msgstr ""
 
@@ -49,6 +144,15 @@ msgstr ""
 
 #: src/renderer/src/tools/ToolsPanel.tsx
 msgid "{allWorking, plural, other {# working}}"
+msgstr ""
+
+#. A count of a pull request's checks.
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "{approvalCount} need approval"
+msgstr ""
+
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "{approvals, plural, one {{approvalCount} check needs approval} other {{approvalCount} checks need approval}}"
 msgstr ""
 
 #: src/renderer/src/tools/pullRequestSurface.logic.ts
@@ -95,29 +199,79 @@ msgstr ""
 msgid "{failed, plural, other {# failed}}"
 msgstr ""
 
+#. A count of a pull request's checks.
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "{failedCount} failed"
+msgstr ""
+
 #. {failure} says why the latest read of the pull request failed, in a sentence.
 #: src/renderer/src/tools/PullRequestSurface.tsx
 msgid "{failure} What shows below is from the last read."
+msgstr ""
+
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "{failures, plural, one {{failureCount} check cancelled} other {{failureCount} checks cancelled}}"
+msgstr ""
+
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "{failures, plural, one {{failureCount} check failed} other {{failureCount} checks failed}}"
+msgstr ""
+
+#. {file} is a downloaded file's name.
+#: src/renderer/src/tools/BrowserDownloads.tsx
+msgid "{file} could not be saved"
 msgstr ""
 
 #: src/renderer/src/tools/terminalSearch.ts
 msgid "{found, plural, other {{total} matches}}"
 msgstr ""
 
+#: src/renderer/src/tools/AgentsSurface.tsx
+msgid "{hidden, plural, one {Show {count} earlier step} other {Show {count} earlier steps}}"
+msgstr ""
+
+#. {host} is a website, such as example.com. The user chooses where the file is saved.
+#: src/renderer/src/tools/BrowserDownloads.tsx
+msgid "{host} wants to download a file. Where should it go?"
+msgstr ""
+
+#. {hostName} is the name of a paired host, as in forge.
+#. {hostName} is the name of a paired host, as in forge.
+#: src/renderer/src/tools/ToolsPanel.tsx
+msgid "{hostName} isn’t connected"
+msgstr ""
+
 #: src/renderer/src/tools/IPhoneSurface.tsx
 msgid "{idleMinutes, plural, other {{sessionMinutes} min · ends after # minutes idle}}"
+msgstr ""
+
+#: src/renderer/src/tools/BrowserProfiles.tsx
+msgid "{imported, plural, one {# cookie} other {# cookies}}"
 msgstr ""
 
 #: src/renderer/src/tools/AgentsSurface.tsx
 msgid "{interrupted, plural, other {# interrupted}}"
 msgstr ""
 
-#: src/renderer/src/tools/pullRequestSurface.logic.ts
-msgid "{left, plural, one {# line left before this can merge.} other {# lines left before this can merge.}}"
+#: src/renderer/src/tools/ChangesSurface.tsx
+msgid "{lines, plural, one {{count} whitespace line hidden} other {{count} whitespace lines hidden}}"
+msgstr ""
+
+#. {machine} is the name of a paired host, as in forge.
+#: src/renderer/src/tools/BrowserPane.tsx
+msgid "{machine} has no browser for this thread."
 msgstr ""
 
 #: src/renderer/src/tools/ChangesSurface.tsx
 msgid "{MAX_REVIEW_COMMENTS, plural, other {A message carries at most # comments. Send it or delete one first.}}"
+msgstr ""
+
+#: src/renderer/src/tools/PullRequestDetails.tsx
+msgid "{more, plural, one {# more file} other {# more files}}"
+msgstr ""
+
+#: src/renderer/src/tools/PullRequestSurface.tsx
+msgid "{more, plural, one {# more pull request} other {# more pull requests}}"
 msgstr ""
 
 #: src/renderer/src/tools/pullRequestSurface.logic.ts
@@ -133,6 +287,7 @@ msgid "{more, plural, other {{name} was cancelled, and # more}}"
 msgstr ""
 
 #. {name} is a file name.
+#. {name} is a file name.
 #: src/renderer/src/tools/FilePreview.tsx
 msgid "{name} contents"
 msgstr ""
@@ -143,6 +298,11 @@ msgstr ""
 
 #: src/renderer/src/tools/pullRequestSurface.logic.ts
 msgid "{name} failed: {description}"
+msgstr ""
+
+#. {name} is a file name.
+#: src/renderer/src/tools/FileDownload.tsx
+msgid "{name} is a program or script, so it was shown in its folder. Nothing was run."
 msgstr ""
 
 #: src/renderer/src/tools/AgentsSurface.tsx
@@ -185,6 +345,16 @@ msgstr ""
 #. {name} is a file name; {state} its Git status, as in Modified.
 #: src/renderer/src/tools/ChangesSurface.tsx
 msgid "{name}, {state}"
+msgstr ""
+
+#. {name} is a file name; {state} its Git status, as in Modified; {additions} and {deletions} its line counts.
+#: src/renderer/src/tools/ChangesSurface.tsx
+msgid "{name}, {state}, {additions} added, {deletions} removed"
+msgstr ""
+
+#. {name} is a file name; {state} its Git status, as in Modified; {additions} and {deletions} its line counts; {folder} its folder.
+#: src/renderer/src/tools/ChangesSurface.tsx
+msgid "{name}, {state}, {additions} added, {deletions} removed, in {folder}"
 msgstr ""
 
 #. {name} is a file name; {state} its Git status, as in Modified; {folder} its folder.
@@ -231,6 +401,16 @@ msgstr ""
 msgid "{passed} passed, {skipped} skipped"
 msgstr ""
 
+#. A count of a pull request's checks.
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "{passedCount} passed"
+msgstr ""
+
+#. Which file of a comparison is in view, as in "3 of 30".
+#: src/renderer/src/tools/ChangesSurface.tsx
+msgid "{place} of {total}"
+msgstr ""
+
 #. Which match of the found ones is selected, as in "3 of 12".
 #: src/renderer/src/tools/terminalSearch.ts
 msgid "{position} of {total}"
@@ -238,6 +418,11 @@ msgstr ""
 
 #: src/renderer/src/tools/AgentsSurface.tsx
 msgid "{queued, plural, other {# waiting to start}}"
+msgstr ""
+
+#. {repository} is a GitHub repository, as in owner/name.
+#: src/renderer/src/tools/OpenPullRequests.tsx
+msgid "{repository} has no open pull requests."
 msgstr ""
 
 #: src/renderer/src/tools/GitActions.tsx
@@ -259,6 +444,19 @@ msgstr ""
 msgid "{reveal}: working folder"
 msgstr ""
 
+#: src/renderer/src/tools/AgentsSurface.tsx
+msgid "{runCount, plural, one {# detached run} other {# detached runs}}"
+msgstr ""
+
+#. A count of a pull request's checks: running or queued.
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "{runningCount} running"
+msgstr ""
+
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "{runs, plural, one {{runningCount} check running} other {{runningCount} checks running}}"
+msgstr ""
+
 #: src/renderer/src/tools/PhonePlayer.tsx
 msgid "{sessionMinutes, plural, other {{shownMinutes} min}}"
 msgstr ""
@@ -266,6 +464,15 @@ msgstr ""
 #. {size} is a file size, as in "12 KB".
 #: src/renderer/src/tools/FilePreview.tsx
 msgid "{size} · Read only"
+msgstr ""
+
+#. A count of a pull request's checks.
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "{skippedCount} skipped"
+msgstr ""
+
+#: src/renderer/src/tools/ModelsSurface.tsx
+msgid "{spent, plural, one {# credit in this thread} other {# credits in this thread}}"
 msgstr ""
 
 #: src/renderer/src/tools/BrowserTaskDetails.tsx
@@ -276,9 +483,17 @@ msgstr ""
 msgid "{steps, plural, other {# recorded steps}}, {unchecked, plural, other {# unchecked}}"
 msgstr ""
 
+#: src/renderer/src/tools/AgentsSurface.tsx
+msgid "{stepsCount, plural, one {· {count} step} other {· {count} steps}}"
+msgstr ""
+
 #. {surfaceLabel} is a Tools surface's name, as in Terminal.
 #: src/renderer/src/tools/ToolsPanel.tsx
 msgid "{surfaceLabel} is on the host machine."
+msgstr ""
+
+#: src/renderer/src/tools/ToolsPanel.tsx
+msgid "{swarmWorking, plural, one {# swarm member is working} other {# swarm members are working}}"
 msgstr ""
 
 #: src/renderer/src/tools/delegatedRoster.ts
@@ -290,8 +505,21 @@ msgstr ""
 msgid "{total, plural, one {# agent} other {# agents}}"
 msgstr ""
 
+#: src/renderer/src/tools/SwarmHeaderBadge.tsx
+msgid "{total, plural, one {Swarm · # member} other {Swarm · # members}}"
+msgstr ""
+
 #: src/renderer/src/tools/AgentsSurface.tsx
 msgid "{total, plural, other {{completed} of # finished}}"
+msgstr ""
+
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "{total} checks passed"
+msgstr ""
+
+#. How many more downloads wait for the user's answer.
+#: src/renderer/src/tools/BrowserDownloads.tsx
+msgid "{waiting} more waiting"
 msgstr ""
 
 #: src/renderer/src/tools/ToolsPanel.tsx
@@ -302,6 +530,10 @@ msgstr ""
 msgid "{working, plural, one {# working} other {# working}}"
 msgstr ""
 
+#: src/renderer/src/tools/SwarmHeaderBadge.tsx
+msgid "{working, plural, one {Swarm · # working} other {Swarm · # working}}"
+msgstr ""
+
 #: src/renderer/src/tools/AgentsSurface.tsx
 #: src/renderer/src/tools/delegatedRoster.ts
 msgid "{working, plural, other {# working}}"
@@ -310,6 +542,11 @@ msgstr ""
 #. {headBranch} and {baseBranch} are Git branch names; {state} is the pull request's state, as in Open.
 #: src/renderer/src/tools/PullRequestDialogs.tsx
 msgid "#{number} · <0>{headBranch}</0> to <1>{baseBranch}</1> <2>{state}</2>"
+msgstr ""
+
+#. {number} is a pull request's number.
+#: src/renderer/src/tools/PullRequestDetails.tsx
+msgid "#{number} is not linked to this thread"
 msgstr ""
 
 #. {branch} is a Git branch name.
@@ -327,17 +564,43 @@ msgstr ""
 msgid "<0>End {name}?</0> Whatever is running in it stops."
 msgstr ""
 
+#. Short for 3D models: the Tools surface's word on the narrow rail.
+#: src/renderer/src/tools/toolsPanelStore.ts
+msgid "3D"
+msgstr ""
+
+#. The Tools surface that shows the 3D models a thread made.
+#. The Tools surface that shows the 3D models a thread made.
+#: src/renderer/src/tools/ModelsSurface.tsx
+#: src/renderer/src/tools/ToolsPanel.tsx
+msgid "3D models"
+msgstr ""
+
 #. {width} and {height} are sizes in pixels.
 #: src/renderer/src/tools/IPhoneSurface.tsx
 msgid "A {width} by {height} page in Sotto’s browser with iOS Safari’s user agent and touch. It is not iOS."
 msgstr ""
 
 #: src/renderer/src/tools/ToolsPanel.tsx
+msgid "A 3D model is being made"
+msgstr ""
+
+#: src/renderer/src/tools/ToolsPanel.tsx
+#: src/renderer/src/tools/ToolsToggle.tsx
 msgid "A browser request is waiting for your answer"
 msgstr ""
 
 #: src/renderer/src/tools/ToolsPanel.tsx
 msgid "A browser task is working"
+msgstr ""
+
+#. Said of a pull request in the list of open ones.
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "A check failed"
+msgstr ""
+
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "a check is approved on GitHub"
 msgstr ""
 
 #: src/renderer/src/tools/ToolsPanel.tsx
@@ -348,8 +611,16 @@ msgstr ""
 msgid "A cloud iPhone session is running"
 msgstr ""
 
-#: src/renderer/src/tools/ToolsPanel.tsx
+#: src/renderer/src/tools/ToolsToggle.tsx
 msgid "A delegated thread needs you"
+msgstr ""
+
+#: src/renderer/src/tools/webLinks.tsx
+msgid "A folder is not downloaded. It is open in Files, where each file can be."
+msgstr ""
+
+#: src/renderer/src/tools/BrowserProfiles.tsx
+msgid "A fresh page"
 msgstr ""
 
 #: src/renderer/src/tools/TerminalSurface.tsx
@@ -370,12 +641,34 @@ msgstr ""
 msgid "Activity not confirmed"
 msgstr ""
 
+#. {percent} is the page's zoom now, such as 175%. Puts the browser page back at 100%.
+#: src/renderer/src/tools/BrowserParity.tsx
+msgid "Actual size (now {percent})"
+msgstr ""
+
 #: src/renderer/src/tools/ChangesSurface.tsx
 msgid "Add a comment…"
 msgstr ""
 
+#: src/renderer/src/tools/BrowserPane.tsx
+msgid "Add a picture of this page to the message"
+msgstr ""
+
+#: src/renderer/src/tools/BrowserProfiles.tsx
+msgid "Add a profile that keeps sign-ins"
+msgstr ""
+
+#: src/renderer/src/tools/BrowserProfiles.tsx
+msgid "Add profile"
+msgstr ""
+
 #: src/renderer/src/tools/BrowserFeedback.tsx
 msgid "Add to draft"
+msgstr ""
+
+#: src/renderer/src/tools/BrowserDraw.tsx
+#: src/renderer/src/tools/BrowserPoint.tsx
+msgid "Add to message"
 msgstr ""
 
 #. A changed file's Git status.
@@ -383,9 +676,26 @@ msgstr ""
 msgid "Added"
 msgstr ""
 
+#. {added} is the profile name; {copied} is a count of cookies, as in 12 cookies.
+#: src/renderer/src/tools/BrowserProfiles.tsx
+msgid "Added {added} and copied its sign-ins ({copied}). New pages open in it."
+msgstr ""
+
+#. {added} is the profile name.
+#: src/renderer/src/tools/BrowserProfiles.tsx
+msgid "Added {added}. New pages open in it, signed out until you sign in."
+msgstr ""
+
 #. {text} is the line of code itself.
 #: src/renderer/src/tools/diffSelection.ts
 msgid "Added line {number}: {text}"
+msgstr ""
+
+#. {threadTitle} is a thread's title.
+#. {threadTitle} is a thread's title.
+#. {threadTitle} is a thread's title.
+#: src/renderer/src/tools/BrowserPane.tsx
+msgid "Added to the draft for {threadTitle}"
 msgstr ""
 
 #. {title} is a thread's title.
@@ -393,19 +703,22 @@ msgstr ""
 msgid "Added to the draft for {title}"
 msgstr ""
 
+#: src/renderer/src/tools/BrowserPane.tsx
 #: src/renderer/src/tools/BrowserSurface.tsx
 msgid "Added to the draft for this thread"
 msgstr ""
 
 #. Read before an added line of a diff.
-#: src/renderer/src/tools/ChangesSurface.tsx
+#: src/renderer/src/tools/DiffBlock.tsx
 msgid "Added: "
 msgstr ""
 
+#: src/renderer/src/tools/BrowserPane.tsx
 #: src/renderer/src/tools/BrowserSurface.tsx
 msgid "Address"
 msgstr ""
 
+#: src/renderer/src/tools/BrowserPane.tsx
 #: src/renderer/src/tools/BrowserSurface.tsx
 msgid "Address for a new page"
 msgstr ""
@@ -422,6 +735,11 @@ msgstr ""
 msgid "After turn"
 msgstr ""
 
+#. After the scope of Changes and before the base branch it compares with, as in "Branch changes against origin/main".
+#: src/renderer/src/tools/ChangesBasePicker.tsx
+msgid "against"
+msgstr ""
+
 #: src/renderer/src/tools/ChangesSurface.tsx
 msgid "Against HEAD"
 msgstr ""
@@ -429,6 +747,21 @@ msgstr ""
 #. What the thread's agent can do with the test iPhone.
 #: src/renderer/src/tools/IPhoneSurface.tsx
 msgid "Agent"
+msgstr ""
+
+#. Said at the foot of the browser while a thread's agent works on the page.
+#: src/renderer/src/tools/browserSteps.ts
+msgid "Agent is browsing"
+msgstr ""
+
+#. {label} is a browser page’s title or host.
+#: src/renderer/src/tools/BrowserPane.tsx
+msgid "Agent is browsing {label}"
+msgstr ""
+
+#. Accessible name for the list of steps a subagent took.
+#: src/renderer/src/tools/AgentsSurface.tsx
+msgid "Agent steps"
 msgstr ""
 
 #: src/renderer/src/tools/AgentsSurface.tsx
@@ -443,7 +776,12 @@ msgstr ""
 msgid "Agents"
 msgstr ""
 
-#: src/renderer/src/tools/ToolsPanel.tsx
+#. Heading over a thread’s agents and delegated threads, under its detached runs.
+#: src/renderer/src/tools/AgentsSurface.tsx
+msgid "Agents and delegated threads"
+msgstr ""
+
+#: src/renderer/src/tools/ToolsToggle.tsx
 msgid "Agents are working"
 msgstr ""
 
@@ -455,6 +793,25 @@ msgstr ""
 msgid "All agents"
 msgstr ""
 
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "All channels"
+msgstr ""
+
+#. Opens the list of a comparison's files over its lines in Changes, where the panel has no room for it beside them.
+#: src/renderer/src/tools/ChangesSurface.tsx
+msgid "All files"
+msgstr ""
+
+#. Opens the list of a comparison's files over its lines, in a narrow panel; it shows which file is in view, as in "All files, 3 of 30".
+#: src/renderer/src/tools/ChangesSurface.tsx
+msgid "All files, {place} of {total}"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "All members"
+msgstr ""
+
+#: src/renderer/src/tools/BrowserPane.tsx
 #: src/renderer/src/tools/BrowserPlayer.tsx
 #: src/renderer/src/tools/BrowserTaskDetails.tsx
 #: src/renderer/src/tools/PhonePlayer.tsx
@@ -466,6 +823,7 @@ msgstr ""
 msgid "Allow this thread"
 msgstr ""
 
+#: src/renderer/src/tools/BrowserPane.tsx
 #: src/renderer/src/tools/BrowserTaskDetails.tsx
 msgid "Allow this thread to use the browser"
 msgstr ""
@@ -488,11 +846,16 @@ msgid "An agent opens your app here when it tests it. You can also load a web bu
 msgstr ""
 
 #. Stands in for a thread's title, as in "Tools are pinned to another thread".
-#: src/renderer/src/tools/ToolsPanel.tsx
+#: src/renderer/src/tools/ToolsToggle.tsx
 msgid "another thread"
 msgstr ""
 
+#: src/renderer/src/tools/TerminalSurface.tsx
+msgid "Anything running in this shell stopped. Its output stays here until you close it."
+msgstr ""
+
 #. A pull request's review approved it.
+#. Said of a pull request in the list of open ones: its review approved it.
 #: src/renderer/src/tools/pullRequestSurface.logic.ts
 msgid "Approved"
 msgstr ""
@@ -507,6 +870,10 @@ msgstr ""
 
 #: src/renderer/src/tools/DelegatedThreads.tsx
 msgid "as of {time}"
+msgstr ""
+
+#: src/renderer/src/tools/BrowserPane.tsx
+msgid "Ask before this thread uses the browser"
 msgstr ""
 
 #: src/renderer/src/tools/PullRequestDialogs.tsx
@@ -538,12 +905,28 @@ msgstr ""
 
 #. Goes back a page in the browser.
 #. Goes back a page in the browser.
+#. Goes back a page in the browser.
+#: src/renderer/src/tools/BrowserPane.tsx
 #: src/renderer/src/tools/BrowserSurface.tsx
 msgid "Back"
 msgstr ""
 
+#. {backTo} is a thread's title. Closes a Markdown file to show that thread again.
+#: src/renderer/src/tools/LinkedFilePanel.tsx
+msgid "Back to {backTo}"
+msgstr ""
+
+#. {backTo} is the number of the thread's own pull request.
+#: src/renderer/src/tools/PullRequestSurface.tsx
+msgid "Back to #{backTo}"
+msgstr ""
+
 #: src/renderer/src/tools/AgentsSurface.tsx
 msgid "Back to all agents"
+msgstr ""
+
+#: src/renderer/src/tools/PullRequestSurface.tsx
+msgid "Back to this thread's pull request"
 msgstr ""
 
 #. Heads the side of a split diff that shows the base branch.
@@ -563,6 +946,11 @@ msgstr ""
 msgid "Before the turn"
 msgstr ""
 
+#. {base} is a Git branch name, as in main.
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "Behind {base}"
+msgstr ""
+
 #: src/renderer/src/tools/ChangesSurface.tsx
 msgid "Binary file: no text diff."
 msgstr ""
@@ -573,6 +961,11 @@ msgstr ""
 
 #: src/renderer/src/tools/changesStore.ts
 msgid "Binary or larger than 256 KiB: no text diff."
+msgstr ""
+
+#. Swarm board Messages tab showing the chronological message feed.
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Board"
 msgstr ""
 
 #. Column heading in the base branch list.
@@ -593,18 +986,27 @@ msgstr ""
 msgid "Branch changes"
 msgstr ""
 
+#. Badge on a swarm coordinator worker brief post.
 #. Heading over the instructions a delegated thread was sent.
 #: src/renderer/src/tools/DelegatedThreads.tsx
+#: src/renderer/src/tools/SwarmSurface.tsx
 msgid "Brief"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Briefs & done"
 msgstr ""
 
 #. The Tools surface that shows a thread's browser pages.
 #. The Tools surface that shows a thread's browser pages.
+#. The Tools surface that shows a thread's browser pages.
+#: src/renderer/src/tools/BrowserPane.tsx
 #: src/renderer/src/tools/BrowserSurface.tsx
 #: src/renderer/src/tools/toolsPanelStore.ts
 msgid "Browser"
 msgstr ""
 
+#: src/renderer/src/tools/BrowserPane.tsx
 #: src/renderer/src/tools/BrowserPlayer.tsx
 #: src/renderer/src/tools/BrowserTaskDetails.tsx
 msgid "Browser action permission"
@@ -623,6 +1025,7 @@ msgid "Browser control is unavailable."
 msgstr ""
 
 #: src/renderer/src/tools/BrowserFeedback.tsx
+#: src/renderer/src/tools/BrowserPane.tsx
 msgid "Browser feedback"
 msgstr ""
 
@@ -635,9 +1038,14 @@ msgstr ""
 msgid "Browser for {title}"
 msgstr ""
 
+#: src/renderer/src/tools/browserPageView.tsx
+#: src/renderer/src/tools/BrowserPane.tsx
 #: src/renderer/src/tools/browserStore.ts
-#: src/renderer/src/tools/BrowserSurface.tsx
 msgid "Browser is not available in this window."
+msgstr ""
+
+#: src/renderer/src/tools/ToolsPanel.tsx
+msgid "Browser is on the host machine."
 msgstr ""
 
 #: src/renderer/src/tools/BrowserPlayer.tsx
@@ -649,6 +1057,15 @@ msgstr ""
 msgid "Browser viewport size"
 msgstr ""
 
+#. Says what the Tools panel holds, after Show Tools in the pane header button's tooltip.
+#: src/renderer/src/tools/ToolsToggle.tsx
+msgid "Browser, files, changes and more"
+msgstr ""
+
+#: src/renderer/src/tools/browserSteps.ts
+msgid "Browsing paused"
+msgstr ""
+
 #. The app build a cloud iPhone runs.
 #: src/renderer/src/tools/IPhoneSurface.tsx
 msgid "Build"
@@ -658,12 +1075,35 @@ msgstr ""
 msgid "Can read and screenshot this page."
 msgstr ""
 
+#. The Merge button while something still blocks the merge. {number} is the pull request's number.
+#: src/renderer/src/tools/PullRequestSurface.tsx
+msgid "Can't merge #{number} yet"
+msgstr ""
+
+#. Cancels a file a web page is downloading; nothing is saved.
+#. Cancels a file a web page is downloading; nothing is saved.
+#. Closes the comment on a page element and goes back to pointing.
+#. Dismisses a web page's dialog.
 #: src/renderer/src/tools/AgentContinue.tsx
+#: src/renderer/src/tools/BrowserDownloads.tsx
 #: src/renderer/src/tools/BrowserFeedback.tsx
+#: src/renderer/src/tools/BrowserParity.tsx
+#: src/renderer/src/tools/BrowserPoint.tsx
+#: src/renderer/src/tools/BrowserProfiles.tsx
 #: src/renderer/src/tools/ChangesSurface.tsx
 #: src/renderer/src/tools/PullRequestDialogs.tsx
 #: src/renderer/src/tools/PullRequestSurface.tsx
 msgid "Cancel"
+msgstr ""
+
+#. A check on a pull request was cancelled.
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "Cancelled"
+msgstr ""
+
+#. {file} is a downloaded file's name.
+#: src/renderer/src/tools/BrowserDownloads.tsx
+msgid "Cancelled {file}"
 msgstr ""
 
 #: src/renderer/src/tools/IPhoneSurface.tsx
@@ -688,8 +1128,16 @@ msgstr ""
 msgid "Change the base. Comparing {head} with {shownBase}, chosen automatically"
 msgstr ""
 
+#. The files a pull request changes, which fold away.
+#. The list of files a pull request changes.
 #: src/renderer/src/tools/ChangesSurface.tsx
+#: src/renderer/src/tools/PullRequestDetails.tsx
+#: src/renderer/src/tools/PullRequestSurface.tsx
 msgid "Changed files"
+msgstr ""
+
+#: src/renderer/src/tools/browserSteps.ts
+msgid "changed the page size"
 msgstr ""
 
 #. The Tools surface that shows a thread's changed files.
@@ -708,8 +1156,31 @@ msgstr ""
 msgid "Changes is not available in this window."
 msgstr ""
 
+#. A line of the merge checklist: a reviewer asked for changes.
+#. Said of a pull request in the list of open ones: a reviewer asked for changes.
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "Changes requested"
+msgstr ""
+
 #: src/renderer/src/tools/pullRequestSurface.logic.ts
 msgid "Changes were asked for"
+msgstr ""
+
+#. Marks a row in Tools › Agents as a check: a test run that waits its turn on a machine, not a CI check.
+#: src/renderer/src/tools/WaitingChecks.tsx
+msgid "Check"
+msgstr ""
+
+#: src/renderer/src/tools/BrowserPane.tsx
+msgid "Check again"
+msgstr ""
+
+#: src/renderer/src/tools/WaitingChecks.tsx
+msgid "check on {machine}"
+msgstr ""
+
+#: src/renderer/src/tools/WaitingChecks.tsx
+msgid "check on this computer"
 msgstr ""
 
 #: src/renderer/src/tools/GitActions.tsx
@@ -723,6 +1194,10 @@ msgstr ""
 #. {number} is the pull request's number.
 #: src/renderer/src/tools/PullRequestDialogs.tsx
 msgid "Checked out PR #{number}."
+msgstr ""
+
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "Checking for conflicts"
 msgstr ""
 
 #: src/renderer/src/tools/PullRequestDialogs.tsx
@@ -746,8 +1221,37 @@ msgstr ""
 msgid "Checkpoints are unavailable in this window."
 msgstr ""
 
+#. A pull request's checks, listed in a fold.
+#. The list of a pull request's checks.
+#: src/renderer/src/tools/PullRequestDetails.tsx
+#: src/renderer/src/tools/PullRequestSurface.tsx
+msgid "Checks"
+msgstr ""
+
 #: src/renderer/src/tools/pullRequestSurface.logic.ts
-msgid "Checks passing"
+msgid "Checks could not be read"
+msgstr ""
+
+#. Said of a pull request in the list of open ones.
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "Checks passed"
+msgstr ""
+
+#. Said of a pull request in the list of open ones.
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "Checks running"
+msgstr ""
+
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "Checks skipped"
+msgstr ""
+
+#: src/renderer/src/tools/AgentsSurface.tsx
+msgid "Checks waiting their turn"
+msgstr ""
+
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "Checks: {passed} passed, {skipped} skipped"
 msgstr ""
 
 #: src/renderer/src/tools/BrowserFeedback.tsx
@@ -756,6 +1260,19 @@ msgstr ""
 
 #: src/renderer/src/tools/BrowserFeedback.tsx
 msgid "Click an element, or use arrow keys and Enter."
+msgstr ""
+
+#: src/renderer/src/tools/BrowserPane.tsx
+msgid "Click something on the page to tell the agent about it"
+msgstr ""
+
+#. Shown over a browser page while the user points at something on it. Enter and Esc are keys.
+#: src/renderer/src/tools/BrowserPoint.tsx
+msgid "Click something, or Tab to it and press <0>Enter</0> · <1>Esc</1> to stop"
+msgstr ""
+
+#: src/renderer/src/tools/browserSteps.ts
+msgid "clicked in the page"
 msgstr ""
 
 #. Closes the list of links in a terminal's output.
@@ -771,16 +1288,20 @@ msgstr ""
 msgid "Close {name}"
 msgstr ""
 
+#: src/renderer/src/tools/BrowserPane.tsx
 #: src/renderer/src/tools/BrowserSurface.tsx
 msgid "Close page"
 msgstr ""
 
 #. {label} is a page's title or host.
+#. {label} is a page's title or host.
+#: src/renderer/src/tools/BrowserPane.tsx
 #: src/renderer/src/tools/BrowserSurface.tsx
 msgid "Close page: {label}"
 msgstr ""
 
 #: src/renderer/src/tools/FilePreview.tsx
+#: src/renderer/src/tools/SwarmSurface.tsx
 msgid "Close preview"
 msgstr ""
 
@@ -807,6 +1328,10 @@ msgstr ""
 
 #: src/renderer/src/tools/terminalLinks.ts
 msgid "Close terminal links"
+msgstr ""
+
+#: src/renderer/src/tools/BrowserProfiles.tsx
+msgid "Close that browser first. Sotto copies its cookies once, and later sign-ins stay separate."
 msgstr ""
 
 #: src/renderer/src/tools/IPhoneSurface.tsx
@@ -861,6 +1386,11 @@ msgstr ""
 msgid "Collapse {path}"
 msgstr ""
 
+#. Folds every file of a comparison in Changes.
+#: src/renderer/src/tools/ChangesSurface.tsx
+msgid "Collapse all"
+msgstr ""
+
 #: src/renderer/src/tools/ChangesSurface.tsx
 msgid "Collapse all files"
 msgstr ""
@@ -869,8 +1399,10 @@ msgstr ""
 msgid "Collapse diff"
 msgstr ""
 
+#. Heads the words the user writes for the agent about what they drew on a browser page.
 #. Opens a comment on the picked lines of a diff.
 #. Puts the written comment on the next message.
+#: src/renderer/src/tools/BrowserDraw.tsx
 #: src/renderer/src/tools/ChangesSurface.tsx
 msgid "Comment"
 msgstr ""
@@ -900,7 +1432,12 @@ msgid "Conflicted"
 msgstr ""
 
 #: src/renderer/src/tools/pullRequestSurface.logic.ts
-msgid "Conflicts with {base}. Resolve them in the branch and push"
+msgid "Conflicts not checked"
+msgstr ""
+
+#. {base} is a Git branch name, as in main.
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "Conflicts with {base}"
 msgstr ""
 
 #. {agent} is a subagent's title.
@@ -922,6 +1459,27 @@ msgstr ""
 
 #: src/renderer/src/tools/PullRequestSurface.tsx
 msgid "Convert to draft"
+msgstr ""
+
+#. Role badge for the swarm coordinator.
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Coordinator"
+msgstr ""
+
+#: src/renderer/src/tools/DiffBlock.tsx
+msgid "Copied"
+msgstr ""
+
+#: src/renderer/src/tools/DiffBlock.tsx
+msgid "Copy diff"
+msgstr ""
+
+#: src/renderer/src/tools/DiffBlock.tsx
+msgid "Copy diff, once the rest arrives"
+msgstr ""
+
+#: src/renderer/src/tools/DiffBlock.tsx
+msgid "Copy failed"
 msgstr ""
 
 #: src/renderer/src/tools/PullRequestSurface.tsx
@@ -947,8 +1505,16 @@ msgstr ""
 msgid "Copy path: {path}"
 msgstr ""
 
+#: src/renderer/src/tools/BrowserProfiles.tsx
+msgid "Copy sign-ins from"
+msgstr ""
+
 #: src/renderer/src/tools/ToolsPanel.tsx
 msgid "Copy working folder path"
+msgstr ""
+
+#: src/renderer/src/tools/DiffBlock.tsx
+msgid "Copy works once the rest arrives"
 msgstr ""
 
 #: src/renderer/src/tools/BrowserFeedback.tsx
@@ -972,6 +1538,10 @@ msgstr ""
 msgid "Could not copy the path"
 msgstr ""
 
+#: src/renderer/src/tools/LinkedFilePanel.tsx
+msgid "Could not copy the path."
+msgstr ""
+
 #: src/renderer/src/tools/terminalView.ts
 msgid "Could not copy. Your selection is kept. Try Ctrl+C again."
 msgstr ""
@@ -985,6 +1555,7 @@ msgid "Could not go there."
 msgstr ""
 
 #: src/renderer/src/tools/PullRequestDialogs.tsx
+#: src/renderer/src/tools/PullRequestSurface.tsx
 msgid "Could not link the pull request."
 msgstr ""
 
@@ -994,6 +1565,19 @@ msgstr ""
 
 #: src/renderer/src/tools/AgentsSurface.tsx
 msgid "Could not load assignments. Saved work is unchanged."
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Could not load image"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Could not load the swarm board."
+msgstr ""
+
+#: src/renderer/src/tools/BrowserDraw.tsx
+#: src/renderer/src/tools/BrowserPane.tsx
+msgid "Could not make the marked copy. Nothing was added."
 msgstr ""
 
 #: src/renderer/src/tools/browserStore.ts
@@ -1009,6 +1593,7 @@ msgstr ""
 msgid "Could not open the page."
 msgstr ""
 
+#: src/renderer/src/tools/BrowserPane.tsx
 #: src/renderer/src/tools/BrowserSurface.tsx
 msgid "Could not open the system browser"
 msgstr ""
@@ -1019,6 +1604,10 @@ msgstr ""
 
 #: src/renderer/src/tools/PullRequestDialogs.tsx
 msgid "Could not read that pull request. Check the reference and your gh sign-in."
+msgstr ""
+
+#: src/renderer/src/tools/OpenPullRequests.tsx
+msgid "Could not read the open pull requests from GitHub. Check your gh sign-in and connection, then refresh."
 msgstr ""
 
 #: src/renderer/src/tools/PullRequestSurface.tsx
@@ -1053,6 +1642,13 @@ msgstr ""
 
 #: src/renderer/src/tools/PullRequestSurface.tsx
 msgid "Could not unlink the pull request."
+msgstr ""
+
+#. The drawer's tab that shows the Council under a thread, before its shells' tabs (ADR-0177).
+#. The pane header button that shows the Council in the drawer under the thread (ADR-0177).
+#: src/renderer/src/tools/PaneTerminalDrawer.tsx
+#: src/renderer/src/tools/PaneTerminalToggle.tsx
+msgid "Council"
 msgstr ""
 
 #: src/renderer/src/tools/PullRequestSurface.tsx
@@ -1102,11 +1698,16 @@ msgstr ""
 msgid "Delete comment on {label}"
 msgstr ""
 
+#: src/renderer/src/tools/BrowserProfiles.tsx
+msgid "Delete sign-ins"
+msgstr ""
+
 #. A changed file's Git status.
 #: src/renderer/src/tools/changesStore.ts
 msgid "Deleted"
 msgstr ""
 
+#: src/renderer/src/tools/BrowserPane.tsx
 #: src/renderer/src/tools/BrowserPlayer.tsx
 #: src/renderer/src/tools/BrowserTaskDetails.tsx
 #: src/renderer/src/tools/PhonePlayer.tsx
@@ -1118,8 +1719,23 @@ msgstr ""
 msgid "Description"
 msgstr ""
 
+#. Heading over the agent runs a thread started and left running, which Sotto found.
+#: src/renderer/src/tools/AgentsSurface.tsx
+msgid "Detached runs"
+msgstr ""
+
 #: src/renderer/src/tools/IPhoneSurface.tsx
 msgid "Device"
+msgstr ""
+
+#. Sotto's dictation can fill the comment on a drawing of a browser page.
+#: src/renderer/src/tools/BrowserDraw.tsx
+msgid "Dictation types here while this field has the focus."
+msgstr ""
+
+#. Names the box that shows one change to a file in the transcript.
+#: src/renderer/src/tools/DiffBlock.tsx
+msgid "Diff"
 msgstr ""
 
 #: src/renderer/src/tools/ChangesSurface.tsx
@@ -1134,10 +1750,7 @@ msgstr ""
 msgid "Disable auto-merge"
 msgstr ""
 
-#: src/renderer/src/tools/ChangesSurface.tsx
-msgid "Disable line wrapping"
-msgstr ""
-
+#: src/renderer/src/tools/FileDownload.tsx
 #: src/renderer/src/tools/FilesSurface.tsx
 #: src/renderer/src/tools/PullRequestSurface.tsx
 msgid "Dismiss"
@@ -1149,13 +1762,43 @@ msgid "Does not block"
 msgstr ""
 
 #. A merge checklist line's state, said before its words.
+#. A swarm work group whose members finished their tasks.
+#. Badge on a swarm worker completion post.
 #: src/renderer/src/tools/PullRequestSurface.tsx
+#: src/renderer/src/tools/SwarmSurface.tsx
 msgid "Done"
 msgstr ""
 
 #. A pull request command went through.
 #: src/renderer/src/tools/PullRequestSurface.tsx
 msgid "Done."
+msgstr ""
+
+#. {name} is a file name.
+#: src/renderer/src/tools/FilePreview.tsx
+msgid "Download {name} to this computer"
+msgstr ""
+
+#: src/renderer/src/tools/FileDownload.tsx
+msgid "Download progress"
+msgstr ""
+
+#: src/renderer/src/tools/FileDownload.tsx
+msgid "Download stopped. Nothing was saved."
+msgstr ""
+
+#: src/renderer/src/tools/FilePreview.tsx
+msgid "Download to this computer"
+msgstr ""
+
+#. {host} is the name of a paired host, as in forge; {percent} is a whole number from 0 to 99.
+#: src/renderer/src/tools/FileDownload.tsx
+msgid "Downloading from {host}… {percent}%"
+msgstr ""
+
+#. Heads the files this thread's browser pages downloaded since Sotto started.
+#: src/renderer/src/tools/BrowserDownloads.tsx
+msgid "Downloads this session"
 msgstr ""
 
 #. A pull request's state.
@@ -1187,6 +1830,24 @@ msgstr ""
 msgid "Drag to resize · Double-click to reset to a third"
 msgstr ""
 
+#: src/renderer/src/tools/PaneTerminalDrawer.tsx
+msgid "Drag to resize · Double-click to reset to half"
+msgstr ""
+
+#: src/renderer/src/tools/BrowserPane.tsx
+msgid "Draw on a picture of this page and send it to the agent with a comment"
+msgstr ""
+
+#. Freezes a picture of the browser page so the user can draw on it and send it to the agent with a comment.
+#: src/renderer/src/tools/BrowserPane.tsx
+msgid "Draw on the page"
+msgstr ""
+
+#. Names the marked picture of a browser page in the message draft. {name} is the page's title or address.
+#: src/renderer/src/tools/BrowserPane.tsx
+msgid "Drawing on {name}"
+msgstr ""
+
 #. An element of a web page, chosen to give feedback on.
 #: src/renderer/src/tools/BrowserFeedback.tsx
 msgid "Element"
@@ -1202,10 +1863,6 @@ msgstr ""
 
 #: src/renderer/src/tools/pullRequestSurface.logic.ts
 msgid "Enable auto-merge?"
-msgstr ""
-
-#: src/renderer/src/tools/ChangesSurface.tsx
-msgid "Enable line wrapping"
 msgstr ""
 
 #: src/renderer/src/tools/IPhoneSurface.tsx
@@ -1229,8 +1886,13 @@ msgstr ""
 msgid "Enter a web address."
 msgstr ""
 
+#: src/renderer/src/tools/BrowserPane.tsx
 #: src/renderer/src/tools/BrowserSurface.tsx
 msgid "Enter a website or local server address above. Pages keep their place while you work elsewhere."
+msgstr ""
+
+#: src/renderer/src/tools/BrowserPane.tsx
+msgid "Enter an address, such as localhost:5173"
 msgstr ""
 
 #: src/renderer/src/tools/ChangesSurface.tsx
@@ -1243,6 +1905,11 @@ msgstr ""
 
 #: src/renderer/src/tools/pullRequestSurface.logic.ts
 msgid "Every commit, replayed onto {base}"
+msgstr ""
+
+#. A subagent command step that exited with a non-zero exit code.
+#: src/renderer/src/tools/AgentsSurface.tsx
+msgid "Exit {code}"
 msgstr ""
 
 #. A terminal's shell has exited.
@@ -1258,6 +1925,11 @@ msgstr ""
 #. {path} is a file's path.
 #: src/renderer/src/tools/ChangesSurface.tsx
 msgid "Expand {path}"
+msgstr ""
+
+#. Opens every file of a comparison in Changes.
+#: src/renderer/src/tools/ChangesSurface.tsx
+msgid "Expand all"
 msgstr ""
 
 #: src/renderer/src/tools/ChangesSurface.tsx
@@ -1276,8 +1948,11 @@ msgstr ""
 msgid "Expand tools panel"
 msgstr ""
 
+#. A check on a pull request failed.
+#. A subagent step that failed.
 #. A subagent's state.
 #: src/renderer/src/tools/AgentsSurface.tsx
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
 msgid "Failed"
 msgstr ""
 
@@ -1292,12 +1967,14 @@ msgid "Failing"
 msgstr ""
 
 #: src/renderer/src/tools/ChangesSurface.tsx
+#: src/renderer/src/tools/ChangesViewMenu.tsx
 msgid "File tree"
 msgstr ""
 
 #. The Tools surface that shows a thread's working folder.
 #. The Tools surface that shows a thread's working folder.
 #: src/renderer/src/tools/FilesSurface.tsx
+#: src/renderer/src/tools/ModelsSurface.tsx
 #: src/renderer/src/tools/toolsPanelStore.ts
 msgid "Files"
 msgstr ""
@@ -1314,6 +1991,10 @@ msgstr ""
 msgid "Files could not read the working folder."
 msgstr ""
 
+#: src/renderer/src/tools/ModelsSurface.tsx
+msgid "files gone"
+msgstr ""
+
 #: src/renderer/src/tools/FilesSurface.tsx
 msgid "Files in {folder}"
 msgstr ""
@@ -1326,6 +2007,10 @@ msgstr ""
 msgid "Files is busy."
 msgstr ""
 
+#: src/renderer/src/tools/webLinks.tsx
+msgid "Files is busy. Nothing was opened. Try again shortly."
+msgstr ""
+
 #: src/renderer/src/tools/filesBrowser.ts
 msgid "Files is busy. Try again shortly."
 msgstr ""
@@ -1333,6 +2018,18 @@ msgstr ""
 #: src/renderer/src/tools/filesBrowser.ts
 #: src/renderer/src/tools/FilesSurface.tsx
 msgid "Files is not available in this window."
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Filter board by channel"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Filter board by member"
+msgstr ""
+
+#: src/renderer/src/tools/ChangesSurface.tsx
+msgid "Filter files"
 msgstr ""
 
 #. Placeholder of the field that finds text in a terminal's output.
@@ -1358,6 +2055,11 @@ msgstr ""
 msgid "Fit pane"
 msgstr ""
 
+#: src/renderer/src/tools/BrowserPane.tsx
+msgid "Fit the pane"
+msgstr ""
+
+#: src/renderer/src/tools/BrowserPane.tsx
 #: src/renderer/src/tools/BrowserSurface.tsx
 msgid "Float the browser over the thread"
 msgstr ""
@@ -1368,8 +2070,16 @@ msgstr ""
 
 #. Goes forward a page in the browser.
 #. Goes forward a page in the browser.
+#. Goes forward a page in the browser.
+#: src/renderer/src/tools/BrowserPane.tsx
 #: src/renderer/src/tools/BrowserSurface.tsx
 msgid "Forward"
+msgstr ""
+
+#. {host} is a website. The download waits for the user to choose where it goes.
+#. placeholder {0}: download.host
+#: src/renderer/src/tools/BrowserDownloads.tsx
+msgid "From {0}, waiting for you"
 msgstr ""
 
 #: src/renderer/src/tools/ChangesSurface.tsx
@@ -1394,6 +2104,14 @@ msgstr ""
 
 #: src/renderer/src/tools/pullRequestSurface.logic.ts
 msgid "GitHub did not let Sotto read the checks"
+msgstr ""
+
+#: src/renderer/src/tools/PullRequestDetails.tsx
+msgid "GitHub did not list the files."
+msgstr ""
+
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "GitHub finishes checking for conflicts"
 msgstr ""
 
 #. {when} is a time, or a date and time.
@@ -1431,6 +2149,15 @@ msgstr ""
 msgid "GitHub reports none for this pull request"
 msgstr ""
 
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Group members"
+msgstr ""
+
+#. Gives a browser page the user took over back to the agent.
+#: src/renderer/src/tools/BrowserPane.tsx
+msgid "Hand back"
+msgstr ""
+
 #: src/renderer/src/tools/pullRequestSurface.logic.ts
 msgid "Has every commit on {base}"
 msgstr ""
@@ -1441,13 +2168,21 @@ msgstr ""
 
 #. Hides the browser player.
 #. Hides the phone player.
+#: src/renderer/src/tools/BrowserDownloads.tsx
 #: src/renderer/src/tools/BrowserPlayer.tsx
 #: src/renderer/src/tools/PhonePlayer.tsx
 msgid "Hide"
 msgstr ""
 
-#: src/renderer/src/tools/ChangesSurface.tsx
-msgid "Hide file tree"
+#. {file} is a downloaded file's name. Takes it off the page; the empty pane still lists it.
+#. placeholder {0}: download.file
+#: src/renderer/src/tools/BrowserDownloads.tsx
+msgid "Hide {0}"
+msgstr ""
+
+#: src/renderer/src/tools/PaneTerminalDrawer.tsx
+#: src/renderer/src/tools/PaneTerminalToggle.tsx
+msgid "Hide Council"
 msgstr ""
 
 #: src/renderer/src/tools/IPhoneSurface.tsx
@@ -1472,6 +2207,16 @@ msgstr ""
 msgid "Hide the cloud iPhone; the agent keeps working"
 msgstr ""
 
+#. Folds away the checks that passed or were skipped.
+#: src/renderer/src/tools/PullRequestDetails.tsx
+msgid "Hide the ones that finished"
+msgstr ""
+
+#. Folds away the checks that passed.
+#: src/renderer/src/tools/PullRequestDetails.tsx
+msgid "Hide the ones that passed"
+msgstr ""
+
 #: src/renderer/src/tools/IPhoneSurface.tsx
 msgid "Hide the test iPhone over the thread"
 msgstr ""
@@ -1480,12 +2225,30 @@ msgstr ""
 msgid "Hide the test iPhone; the agent keeps working"
 msgstr ""
 
-#: src/renderer/src/tools/ChangesSurface.tsx
+#: src/renderer/src/tools/ToolsToggle.tsx
+msgid "Hide Tools"
+msgstr ""
+
+#: src/renderer/src/tools/ChangesViewMenu.tsx
 msgid "Hide whitespace changes"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Image unavailable"
+msgstr ""
+
+#. {folder} is the folder a downloaded file was saved in, such as Downloads.
+#: src/renderer/src/tools/BrowserDownloads.tsx
+msgid "in {folder}"
 msgstr ""
 
 #: src/renderer/src/tools/DelegatedThreads.tsx
 msgid "In the pane"
+msgstr ""
+
+#. {machine} is the name of a paired host, as in forge.
+#: src/renderer/src/tools/BrowserPane.tsx
+msgid "Install Chromium or Google Chrome on {machine}, then press Check again."
 msgstr ""
 
 #. A subagent's state.
@@ -1495,6 +2258,15 @@ msgstr ""
 
 #: src/renderer/src/tools/PhonePlayer.tsx
 msgid "iPhone · cloud"
+msgstr ""
+
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "it is marked ready for review"
+msgstr ""
+
+#. Ends the sentence "You can merge once ...". Several are joined into one list. {base} is a Git branch name, as in main.
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "it is up to date with {base}"
 msgstr ""
 
 #: src/renderer/src/tools/DelegatedThreads.tsx
@@ -1509,12 +2281,25 @@ msgstr ""
 msgid "It still needs an approving review"
 msgstr ""
 
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "It was never marked ready for review"
+msgstr ""
+
 #: src/renderer/src/tools/AgentContinue.tsx
 msgid "It’s still working. Continue it once it finishes."
 msgstr ""
 
+#: src/renderer/src/tools/ToolsPanel.tsx
+msgid "Its 3D models show here again once it is."
+msgstr ""
+
 #: src/renderer/src/tools/DelegatedThreads.tsx
 msgid "Its agent reported an error. Open it to see what happened."
+msgstr ""
+
+#. Ends the sentence "You can merge once ...". Several are joined into one list. {base} is a Git branch name, as in main.
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "its conflicts with {base} are resolved"
 msgstr ""
 
 #: src/renderer/src/tools/ChangesSurface.tsx
@@ -1525,12 +2310,37 @@ msgstr ""
 msgid "Its output stays here until you close it."
 msgstr ""
 
+#: src/renderer/src/tools/ToolsPanel.tsx
+msgid "Its swarm board shows here again once it is."
+msgstr ""
+
+#: src/renderer/src/tools/WaitingChecks.tsx
+msgid "Its turn has come, and its thread is being made."
+msgstr ""
+
 #: src/renderer/src/tools/DelegatedThreads.tsx
 msgid "Just finished"
 msgstr ""
 
+#: src/renderer/src/tools/BrowserProfiles.tsx
+msgid "Keep"
+msgstr ""
+
 #: src/renderer/src/tools/TerminalSurface.tsx
 msgid "Keep running"
+msgstr ""
+
+#: src/renderer/src/tools/BrowserProfiles.tsx
+msgid "Keeps nothing after Sotto closes"
+msgstr ""
+
+#: src/renderer/src/tools/BrowserProfiles.tsx
+msgid "Keeps sign-ins"
+msgstr ""
+
+#. An Antigravity swarm member that has been ended.
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Killed"
 msgstr ""
 
 #. A size of the phone player.
@@ -1552,7 +2362,18 @@ msgid "Last update"
 msgstr ""
 
 #: src/renderer/src/tools/DelegatedThreads.tsx
+#: src/renderer/src/tools/WaitingChecks.tsx
 msgid "Latest outcome"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Latest post"
+msgstr ""
+
+#. Heading for a swarm member latest board post.
+#. placeholder {0}: member.latestActivitySeq
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Latest post (#{0})"
 msgstr ""
 
 #: src/renderer/src/tools/ChangesSurface.tsx
@@ -1563,6 +2384,16 @@ msgstr ""
 msgid "Latest update"
 msgstr ""
 
+#. Leaves a web page that asked to stay.
+#: src/renderer/src/tools/BrowserParity.tsx
+msgid "Leave"
+msgstr ""
+
+#. A web page asks before it is left.
+#: src/renderer/src/tools/BrowserParity.tsx
+msgid "Leave this page? Changes may not be saved"
+msgstr ""
+
 #: src/renderer/src/tools/BrowserSurface.tsx
 msgid "Let the agent in this thread read page contents and screenshots. Opening, clicking and typing still ask you."
 msgstr ""
@@ -1571,8 +2402,14 @@ msgstr ""
 msgid "Let the agent in this thread read the test iPhone and take screenshots"
 msgstr ""
 
+#: src/renderer/src/tools/BrowserPane.tsx
 #: src/renderer/src/tools/BrowserTaskDetails.tsx
 msgid "Let this thread open, navigate, click and type in Sotto's browser without asking, and see every page in its browser, until you stop it or Sotto closes."
+msgstr ""
+
+#. Where a part of a diff starts in the file; {line} is a line number.
+#: src/renderer/src/tools/DiffBlock.tsx
+msgid "Line {line}"
 msgstr ""
 
 #. {text} is the line of code itself.
@@ -1599,6 +2436,10 @@ msgstr ""
 msgid "Link pull request"
 msgstr ""
 
+#: src/renderer/src/tools/PullRequestDetails.tsx
+msgid "Link to this thread"
+msgstr ""
+
 #: src/renderer/src/tools/pullRequestSurface.logic.ts
 msgid "Linked by you"
 msgstr ""
@@ -1609,6 +2450,10 @@ msgstr ""
 
 #: src/renderer/src/tools/PullRequestDialogs.tsx
 msgid "Linking..."
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Live stream"
 msgstr ""
 
 #. Loads the address typed beside it on the test iPhone.
@@ -1641,8 +2486,17 @@ msgstr ""
 msgid "Loading assignments…"
 msgstr ""
 
+#: src/renderer/src/tools/BrowserPane.tsx
 #: src/renderer/src/tools/BrowserSurface.tsx
 msgid "Loading pages…"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Loading screenshot…"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Loading swarm board…"
 msgstr ""
 
 #: src/renderer/src/tools/TerminalSurface.tsx
@@ -1657,6 +2511,7 @@ msgstr ""
 #: src/renderer/src/tools/FilePreview.tsx
 #: src/renderer/src/tools/FilesSurface.tsx
 #: src/renderer/src/tools/FileTree.tsx
+#: src/renderer/src/tools/SwarmSurface.tsx
 msgid "Loading…"
 msgstr ""
 
@@ -1675,6 +2530,36 @@ msgstr ""
 
 #: src/renderer/src/tools/FilePreview.tsx
 msgid "Long Markdown is shown as source."
+msgstr ""
+
+#: src/renderer/src/tools/BrowserParity.tsx
+msgid "Look for local servers again"
+msgstr ""
+
+#: src/renderer/src/tools/browserSteps.ts
+msgid "looked at the page"
+msgstr ""
+
+#: src/renderer/src/tools/ModelsSurface.tsx
+msgid "Made from a photo"
+msgstr ""
+
+#: src/renderer/src/tools/ModelsSurface.tsx
+msgid "Made from words"
+msgstr ""
+
+#: src/renderer/src/tools/ModelsSurface.tsx
+msgid "Made in this thread"
+msgstr ""
+
+#. {name} is the name the user gave a Meshy account, such as Studio; {credits} is "60 credits in this thread".
+#: src/renderer/src/tools/ModelsSurface.tsx
+msgid "Made with the Meshy account {name} · {credits}"
+msgstr ""
+
+#. {names} lists the names the user gave Meshy accounts; {credits} is "60 credits in this thread".
+#: src/renderer/src/tools/ModelsSurface.tsx
+msgid "Made with the Meshy accounts {names} · {credits}"
 msgstr ""
 
 #: src/renderer/src/tools/PhonePlayer.tsx
@@ -1701,6 +2586,14 @@ msgstr ""
 msgid "Make the test iPhone small"
 msgstr ""
 
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "Mark it ready for review when the work is done"
+msgstr ""
+
+#: src/renderer/src/tools/LinkedFilePanel.tsx
+msgid "Markdown files open here up to 512 KB. Nothing was opened."
+msgstr ""
+
 #: src/renderer/src/tools/PullRequestSurface.tsx
 msgid "Marking ready..."
 msgstr ""
@@ -1708,6 +2601,10 @@ msgstr ""
 #. A size of the phone player.
 #: src/renderer/src/tools/phonePlayerStore.ts
 msgid "Medium"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Members"
 msgstr ""
 
 #. {number} is the pull request's number.
@@ -1785,6 +2682,10 @@ msgstr ""
 msgid "Modified"
 msgstr ""
 
+#: src/renderer/src/tools/BrowserPane.tsx
+msgid "More browser actions"
+msgstr ""
+
 #: src/renderer/src/tools/PullRequestSurface.tsx
 msgid "More pull request actions"
 msgstr ""
@@ -1813,8 +2714,21 @@ msgstr ""
 msgid "Move the test iPhone. Drag, or use the arrow keys; hold Shift to move further."
 msgstr ""
 
+#: src/renderer/src/tools/BrowserProfiles.tsx
+msgid "Name the profile first."
+msgstr ""
+
 #: src/renderer/src/tools/IPhoneSurface.tsx
 msgid "Native builds can run on a cloud iPhone. Add a run.cloud key in Settings > Cloud iPhone."
+msgstr ""
+
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "Needs a review"
+msgstr ""
+
+#. A check on a pull request waits for someone to approve it on GitHub.
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "Needs approval"
 msgstr ""
 
 #: src/renderer/src/tools/DelegatedThreads.tsx
@@ -1829,6 +2743,12 @@ msgstr ""
 msgid "Needs your approval"
 msgstr ""
 
+#. A check on a pull request finished without passing or failing.
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "Neutral"
+msgstr ""
+
+#: src/renderer/src/tools/BrowserPane.tsx
 #: src/renderer/src/tools/BrowserSurface.tsx
 msgid "New page"
 msgstr ""
@@ -1850,12 +2770,34 @@ msgstr ""
 msgid "New worktree from {branch}"
 msgstr ""
 
+#: src/renderer/src/tools/ChangesSurface.tsx
+msgid "Next file"
+msgstr ""
+
+#. {next.path} is a file's path.
+#. placeholder {0}: next.path
+#: src/renderer/src/tools/ChangesSurface.tsx
+msgid "Next file: {0}"
+msgstr ""
+
 #: src/renderer/src/tools/terminalSearch.ts
 msgid "Next match"
 msgstr ""
 
 #: src/renderer/src/tools/terminalSearch.ts
 msgid "Next match (Enter)"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Next screenshot"
+msgstr ""
+
+#: src/renderer/src/tools/ModelsSurface.tsx
+msgid "No 3D models in this thread yet"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "No active members right now."
 msgstr ""
 
 #: src/renderer/src/tools/AgentsSurface.tsx
@@ -1874,6 +2816,7 @@ msgstr ""
 msgid "No app on the test iPhone"
 msgstr ""
 
+#. Said of a pull request in the list of open ones.
 #: src/renderer/src/tools/pullRequestSurface.logic.ts
 msgid "No checks"
 msgstr ""
@@ -1890,12 +2833,16 @@ msgstr ""
 msgid "No conflicts"
 msgstr ""
 
-#: src/renderer/src/tools/PullRequestSurface.tsx
+#: src/renderer/src/tools/PullRequestDetails.tsx
 msgid "No description."
 msgstr ""
 
 #: src/renderer/src/tools/ChangesSurface.tsx
 msgid "No diff is available for this file."
+msgstr ""
+
+#: src/renderer/src/tools/ChangesSurface.tsx
+msgid "No files match."
 msgstr ""
 
 #: src/renderer/src/tools/ChangesSurface.tsx
@@ -1910,7 +2857,20 @@ msgstr ""
 msgid "No matching refs."
 msgstr ""
 
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "No messages posted to the board yet."
+msgstr ""
+
+#: src/renderer/src/tools/OpenPullRequests.tsx
+msgid "No open pull request matches that search."
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "No posts match these filters."
+msgstr ""
+
 #: src/renderer/src/tools/FilePreview.tsx
+#: src/renderer/src/tools/LinkedFilePanel.tsx
 msgid "No preview for this file."
 msgstr ""
 
@@ -1934,12 +2894,20 @@ msgstr ""
 msgid "No review required"
 msgstr ""
 
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "No swarm running in this thread yet."
+msgstr ""
+
 #: src/renderer/src/tools/TerminalSurface.tsx
 msgid "No terminal is open for this thread."
 msgstr ""
 
 #: src/renderer/src/tools/terminalLinks.ts
 msgid "No web links in this output."
+msgstr ""
+
+#: src/renderer/src/tools/BrowserParity.tsx
+msgid "No web server started from Sotto is answering. Start one in a terminal here, then look again."
 msgstr ""
 
 #: src/renderer/src/tools/pullRequestSurface.logic.ts
@@ -1959,12 +2927,25 @@ msgstr ""
 msgid "Not a draft"
 msgstr ""
 
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "Not approved"
+msgstr ""
+
 #: src/renderer/src/tools/BrowserTaskDetails.tsx
 msgid "Not checked: {uncheckedList}"
 msgstr ""
 
+#. {base} is a Git branch name, as in main.
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "Not compared with {base}"
+msgstr ""
+
 #: src/renderer/src/tools/AgentsSurface.tsx
 msgid "not connected"
+msgstr ""
+
+#: src/renderer/src/tools/ModelsSurface.tsx
+msgid "not found"
 msgstr ""
 
 #: src/renderer/src/tools/TerminalSurface.tsx
@@ -1979,9 +2960,27 @@ msgstr ""
 msgid "Nothing to merge yet"
 msgstr ""
 
+#: src/renderer/src/tools/BrowserProfiles.tsx
+msgid "Nothing. Start signed out"
+msgstr ""
+
+#. Accepts a web page's dialog.
+#: src/renderer/src/tools/BrowserParity.tsx
+msgid "OK"
+msgstr ""
+
 #. {host} is the name of a paired host, as in forge.
+#. {host} is the name of a paired host, as in forge.
+#: src/renderer/src/tools/LinkedFilePanel.tsx
 #: src/renderer/src/tools/ToolsPanel.tsx
 msgid "on {host}"
+msgstr ""
+
+#. {machine} is the name of a paired host, as in forge. Says which machine a browser page runs on.
+#. {machine} is the name of a paired host, as in forge. Says which machine a terminal's shell runs on.
+#: src/renderer/src/tools/HostPageView.tsx
+#: src/renderer/src/tools/TerminalSurface.tsx
+msgid "on {machine}"
 msgstr ""
 
 #. {base} is the default Git branch, as in main.
@@ -2006,6 +3005,10 @@ msgstr ""
 msgid "One commit on {base}"
 msgstr ""
 
+#: src/renderer/src/tools/ChangesViewMenu.tsx
+msgid "One file at a time"
+msgstr ""
+
 #: src/renderer/src/tools/PullRequestDialogs.tsx
 msgid "Only a thread that has not started can take a worktree of its own."
 msgstr ""
@@ -2020,6 +3023,13 @@ msgstr ""
 
 #: src/renderer/src/tools/webLinks.tsx
 msgid "Only web pages open in Sotto’s browser."
+msgstr ""
+
+#. Opens a downloaded file in its own app.
+#. Opens a downloaded file with the computer's app for it.
+#: src/renderer/src/tools/BrowserDownloads.tsx
+#: src/renderer/src/tools/FileDownload.tsx
+msgid "Open"
 msgstr ""
 
 #. Opens the address typed beside it as a new browser page.
@@ -2060,6 +3070,26 @@ msgstr ""
 msgid "Open {name}"
 msgstr ""
 
+#. {name} is a check's name; {word} is its state, as in Failed.
+#: src/renderer/src/tools/PullRequestDetails.tsx
+msgid "Open {name} in the browser. {word}"
+msgstr ""
+
+#. {name} is a check's name; {word} is its state, as in Failed; {took} how long it took.
+#: src/renderer/src/tools/PullRequestDetails.tsx
+msgid "Open {name} in the browser. {word}, {took}"
+msgstr ""
+
+#. {name} is a check's name; {word} is its state, as in Failed.
+#: src/renderer/src/tools/PullRequestDetails.tsx
+msgid "Open {name} on GitHub. {word}"
+msgstr ""
+
+#. {name} is a check's name; {word} is its state, as in Failed; {took} how long it took.
+#: src/renderer/src/tools/PullRequestDetails.tsx
+msgid "Open {name} on GitHub. {word}, {took}"
+msgstr ""
+
 #. {path} is a file's path.
 #: src/renderer/src/tools/ChangesSurface.tsx
 msgid "Open {path}"
@@ -2068,6 +3098,11 @@ msgstr ""
 #. {path} is a file's path.
 #: src/renderer/src/tools/ChangesSurface.tsx
 msgid "Open {path} in Files"
+msgstr ""
+
+#. {path} is a file's path; {added} and {removed} are counts of lines.
+#: src/renderer/src/tools/PullRequestDetails.tsx
+msgid "Open {path} on GitHub. {added} added, {removed} removed"
 msgstr ""
 
 #. {title} is a thread's title.
@@ -2080,6 +3115,14 @@ msgstr ""
 msgid "Open {title} to answer its request"
 msgstr ""
 
+#. {where} is a page address, such as localhost:5173/notes.
+#. {where} is a page address, such as localhost:5173/notes.
+#: src/renderer/src/tools/BrowserPane.tsx
+#: src/renderer/src/tools/BrowserParity.tsx
+msgid "Open {where}"
+msgstr ""
+
+#: src/renderer/src/tools/BrowserPane.tsx
 #: src/renderer/src/tools/BrowserSurface.tsx
 msgid "Open a page"
 msgstr ""
@@ -2094,6 +3137,10 @@ msgstr ""
 
 #: src/renderer/src/tools/ToolsPanel.tsx
 msgid "Open a thread to review its changes."
+msgstr ""
+
+#: src/renderer/src/tools/ToolsPanel.tsx
+msgid "Open a thread to see its 3D models."
 msgstr ""
 
 #: src/renderer/src/tools/ToolsPanel.tsx
@@ -2112,6 +3159,14 @@ msgstr ""
 msgid "Open a thread to use its test iPhone."
 msgstr ""
 
+#: src/renderer/src/tools/PullRequestDetails.tsx
+msgid "Open all checks on GitHub"
+msgstr ""
+
+#: src/renderer/src/tools/ToolsPanel.tsx
+msgid "Open an Antigravity thread to see its swarm board."
+msgstr ""
+
 #: src/renderer/src/tools/BrowserSurface.tsx
 msgid "Open another page"
 msgstr ""
@@ -2124,16 +3179,46 @@ msgstr ""
 msgid "Open check"
 msgstr ""
 
+#: src/renderer/src/tools/BrowserPane.tsx
+msgid "Open developer tools"
+msgstr ""
+
+#: src/renderer/src/tools/PullRequestDetails.tsx
+msgid "Open files on GitHub"
+msgstr ""
+
+#: src/renderer/src/tools/browserPageView.tsx
+#: src/renderer/src/tools/BrowserPane.tsx
 #: src/renderer/src/tools/BrowserSurface.tsx
 msgid "Open in system browser"
+msgstr ""
+
+#: src/renderer/src/tools/PullRequestDetails.tsx
+msgid "Open in the browser"
+msgstr ""
+
+#. {name} is the name the user gave a browser profile, such as Work.
+#: src/renderer/src/tools/BrowserProfiles.tsx
+msgid "Open in the profile {name}, which keeps its sign-ins. The agent sees this page only when you share it."
 msgstr ""
 
 #: src/renderer/src/tools/DelegatedThreads.tsx
 msgid "Open it to see where it stands."
 msgstr ""
 
+#. Heads the choice of browser profile, or none, that a new browser page opens in.
+#: src/renderer/src/tools/BrowserProfiles.tsx
+msgid "Open new pages in"
+msgstr ""
+
+#: src/renderer/src/tools/PullRequestDetails.tsx
 #: src/renderer/src/tools/PullRequestSurface.tsx
 msgid "Open on GitHub"
+msgstr ""
+
+#. The fold listing every open pull request of the repository.
+#: src/renderer/src/tools/OpenPullRequests.tsx
+msgid "Open pull requests"
 msgstr ""
 
 #: src/renderer/src/tools/PullRequestSurface.tsx
@@ -2142,6 +3227,14 @@ msgstr ""
 
 #: src/renderer/src/tools/IPhoneSurface.tsx
 msgid "Open Settings"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmHeaderBadge.tsx
+msgid "Open Swarm board"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmHeaderBadge.tsx
+msgid "Open Swarm board: {label}"
 msgstr ""
 
 #: src/renderer/src/tools/terminalLinks.ts
@@ -2162,6 +3255,11 @@ msgstr ""
 msgid "Open to answer"
 msgstr ""
 
+#. {author} is a GitHub user name.
+#: src/renderer/src/tools/PullRequestDetails.tsx
+msgid "Opened by {author}."
+msgstr ""
+
 #. {threadTitle} is a thread's title.
 #: src/renderer/src/tools/webLinks.tsx
 msgid "Opened in {threadTitle}’s browser, and Tools is pinned to another thread. Unpin it to see the page."
@@ -2172,17 +3270,55 @@ msgstr ""
 msgid "Opened in {threadTitle}’s browser. Open Tools > Browser in that thread to see it."
 msgstr ""
 
+#. Heads the addresses this thread's browser opened since Sotto started.
+#: src/renderer/src/tools/BrowserPane.tsx
+msgid "Opened this session"
+msgstr ""
+
+#. Swarm board Overview tab showing goal, groups, and roster.
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Overview"
+msgstr ""
+
+#: src/renderer/src/tools/BrowserPane.tsx
 #: src/renderer/src/tools/BrowserSurface.tsx
 msgid "Page address"
+msgstr ""
+
+#. The browser page is told the reader prefers a dark colour scheme.
+#: src/renderer/src/tools/BrowserParity.tsx
+msgid "Page in dark colours"
+msgstr ""
+
+#. The browser page is told the reader prefers a light colour scheme.
+#: src/renderer/src/tools/BrowserParity.tsx
+msgid "Page in light colours"
+msgstr ""
+
+#. The browser page follows the computer's light or dark setting.
+#: src/renderer/src/tools/BrowserParity.tsx
+msgid "Page in the computer's colours"
 msgstr ""
 
 #: src/renderer/src/tools/BrowserFeedback.tsx
 msgid "Page to annotate"
 msgstr ""
 
+#. {label} is a browser page's title or host. The page runs on a paired host and is drawn here from its pictures.
+#: src/renderer/src/tools/HostPageView.tsx
+msgid "Page: {label}"
+msgstr ""
+
 #. The tabs of a thread's browser pages.
+#. The tabs of a thread's browser pages.
+#: src/renderer/src/tools/BrowserPane.tsx
 #: src/renderer/src/tools/BrowserSurface.tsx
 msgid "Pages"
+msgstr ""
+
+#. A check on a pull request passed.
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "Passed"
 msgstr ""
 
 #: src/renderer/src/tools/PullRequestDialogs.tsx
@@ -2194,9 +3330,15 @@ msgstr ""
 msgid "Path copied"
 msgstr ""
 
+#: src/renderer/src/tools/LinkedFilePanel.tsx
+msgid "Path copied."
+msgstr ""
+
 #. Pauses a browser task.
 #. Pauses a browser task.
 #. Pauses a browser task.
+#. Pauses a browser task.
+#: src/renderer/src/tools/BrowserPane.tsx
 #: src/renderer/src/tools/BrowserPlayer.tsx
 #: src/renderer/src/tools/BrowserTaskDetails.tsx
 #: src/renderer/src/tools/PhonePlayer.tsx
@@ -2220,6 +3362,28 @@ msgstr ""
 #. Tools stays on this thread.
 #: src/renderer/src/tools/ToolsPanel.tsx
 msgid "Pinned"
+msgstr ""
+
+#. {label} is a page element, such as button · Sign in.
+#: src/renderer/src/tools/BrowserPoint.tsx
+msgid "Point at {label}"
+msgstr ""
+
+#. Lets the user click an element on the browser page to tell the agent about it.
+#: src/renderer/src/tools/BrowserPane.tsx
+msgid "Point at something"
+msgstr ""
+
+#: src/renderer/src/tools/BrowserPane.tsx
+msgid "Point at something could not read the theme's colours. Try again."
+msgstr ""
+
+#: src/renderer/src/tools/BrowserPane.tsx
+msgid "Point at something stopped because the page did not answer. Try again."
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Post was cut short to keep the board responsive."
 msgstr ""
 
 #. Short for pull request: the Tools surface's word on the narrow rail.
@@ -2249,13 +3413,37 @@ msgstr ""
 msgid "Preparing worktree..."
 msgstr ""
 
+#. {key} is a key name, such as Enter.
+#: src/renderer/src/tools/browserSteps.ts
+msgid "pressed {key}"
+msgstr ""
+
+#: src/renderer/src/tools/browserSteps.ts
+msgid "pressed a key"
+msgstr ""
+
 #: src/renderer/src/tools/FilePreview.tsx
 msgid "Preview of {name}"
+msgstr ""
+
+#. Button that opens a swarm timeline screenshot preview.
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Preview screenshot: {caption}"
 msgstr ""
 
 #. {status} is the assignment's state, as in Finished.
 #: src/renderer/src/tools/AgentsSurface.tsx
 msgid "Previous assignment · {status}"
+msgstr ""
+
+#: src/renderer/src/tools/ChangesSurface.tsx
+msgid "Previous file"
+msgstr ""
+
+#. {previous.path} is a file's path.
+#. placeholder {0}: previous.path
+#: src/renderer/src/tools/ChangesSurface.tsx
+msgid "Previous file: {0}"
 msgstr ""
 
 #: src/renderer/src/tools/terminalSearch.ts
@@ -2266,11 +3454,20 @@ msgstr ""
 msgid "Previous match (Shift+Enter)"
 msgstr ""
 
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Previous screenshot"
+msgstr ""
+
+#: src/renderer/src/tools/BrowserProfiles.tsx
+msgid "Profile name"
+msgstr ""
+
 #: src/renderer/src/tools/ToolsPanel.tsx
 msgid "Project folder"
 msgstr ""
 
 #: src/renderer/src/tools/DelegatedThreads.tsx
+#: src/renderer/src/tools/WaitingChecks.tsx
 msgid "Provider"
 msgstr ""
 
@@ -2292,9 +3489,35 @@ msgstr ""
 msgid "Pull request URL or #42"
 msgstr ""
 
+#: src/renderer/src/tools/OpenPullRequests.tsx
 #: src/renderer/src/tools/PullRequestDialogs.tsx
 #: src/renderer/src/tools/PullRequestSurface.tsx
 msgid "Pull requests are not available in this window."
+msgstr ""
+
+#. Says what the Council is, after Show Council in the pane header button’s tooltip (ADR-0177).
+#: src/renderer/src/tools/PaneTerminalToggle.tsx
+msgid "Puts one question to threads on several providers"
+msgstr ""
+
+#. A check on a pull request has not started.
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "Queued"
+msgstr ""
+
+#: src/renderer/src/tools/FilePreview.tsx
+msgid "Read {name} again"
+msgstr ""
+
+#. Highest board sequence number this swarm member has read.
+#. placeholder {0}: member.lastReadSeq
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Read #{0}"
+msgstr ""
+
+#: src/renderer/src/tools/FilePreview.tsx
+#: src/renderer/src/tools/LinkedFilePanel.tsx
+msgid "Read again"
 msgstr ""
 
 #: src/renderer/src/tools/FilePreview.tsx
@@ -2315,6 +3538,14 @@ msgstr ""
 
 #: src/renderer/src/tools/GitActions.tsx
 msgid "Reading checkpoints…"
+msgstr ""
+
+#: src/renderer/src/tools/PullRequestDetails.tsx
+msgid "Reading it changes nothing. Link it to merge it or change it from here."
+msgstr ""
+
+#: src/renderer/src/tools/OpenPullRequests.tsx
+msgid "Reading the open pull requests…"
 msgstr ""
 
 #: src/renderer/src/tools/PullRequestSurface.tsx
@@ -2347,7 +3578,22 @@ msgstr ""
 msgid "Rebase"
 msgstr ""
 
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Recent screenshots"
+msgstr ""
+
+#. {machine} is the name of a paired host, as in forge.
+#: src/renderer/src/tools/BrowserPane.tsx
+msgid "Reconnecting to {machine}. The page stays open there, and the agent keeps browsing."
+msgstr ""
+
+#. An agent is recording a browser page to a video file.
+#: src/renderer/src/tools/BrowserParity.tsx
+msgid "Recording this page"
+msgstr ""
+
 #: src/renderer/src/tools/FileTree.tsx
+#: src/renderer/src/tools/SwarmSurface.tsx
 msgid "Refresh"
 msgstr ""
 
@@ -2367,8 +3613,16 @@ msgstr ""
 msgid "Refresh folder"
 msgstr ""
 
+#: src/renderer/src/tools/OpenPullRequests.tsx
+msgid "Refresh open pull requests"
+msgstr ""
+
 #: src/renderer/src/tools/PullRequestSurface.tsx
 msgid "Refresh pull request"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Refresh swarm board"
 msgstr ""
 
 #: src/renderer/src/tools/ChangesBasePicker.tsx
@@ -2384,6 +3638,7 @@ msgstr ""
 msgid "Region selected"
 msgstr ""
 
+#: src/renderer/src/tools/BrowserPane.tsx
 #: src/renderer/src/tools/BrowserSurface.tsx
 #: src/renderer/src/tools/IPhoneSurface.tsx
 msgid "Reload"
@@ -2402,6 +3657,7 @@ msgstr ""
 msgid "Remote"
 msgstr ""
 
+#: src/renderer/src/tools/AgentsSurface.tsx
 #: src/renderer/src/tools/delegatedRoster.ts
 msgid "Remote host"
 msgstr ""
@@ -2410,13 +3666,37 @@ msgstr ""
 msgid "Remote only"
 msgstr ""
 
+#. {file} is a downloaded file's name. The file itself stays where it was saved.
+#. placeholder {0}: download.file
+#: src/renderer/src/tools/BrowserDownloads.tsx
+msgid "Remove {0} from the list"
+msgstr ""
+
+#. Removes a browser profile; {named} is the name the user gave it, such as Work.
+#: src/renderer/src/tools/BrowserProfiles.tsx
+msgid "Remove {named}"
+msgstr ""
+
+#: src/renderer/src/tools/BrowserDownloads.tsx
+msgid "Remove from the list. The file stays where it was saved."
+msgstr ""
+
+#: src/renderer/src/tools/BrowserProfiles.tsx
+msgid "Remove this profile and delete its sign-ins"
+msgstr ""
+
+#. {removed} is the profile name.
+#: src/renderer/src/tools/BrowserProfiles.tsx
+msgid "Removed {removed} and deleted its sign-ins."
+msgstr ""
+
 #. {text} is the line of code itself.
 #: src/renderer/src/tools/diffSelection.ts
 msgid "Removed line {number}: {text}"
 msgstr ""
 
 #. Read before a removed line of a diff.
-#: src/renderer/src/tools/ChangesSurface.tsx
+#: src/renderer/src/tools/DiffBlock.tsx
 msgid "Removed: "
 msgstr ""
 
@@ -2451,6 +3731,10 @@ msgid "Reopening..."
 msgstr ""
 
 #: src/renderer/src/tools/PaneTerminalDrawer.tsx
+msgid "Resize Council"
+msgstr ""
+
+#: src/renderer/src/tools/PaneTerminalDrawer.tsx
 msgid "Resize terminal"
 msgstr ""
 
@@ -2464,6 +3748,10 @@ msgstr ""
 
 #: src/renderer/src/tools/PullRequestDialogs.tsx
 msgid "Resolve a GitHub pull request, then check it out in this thread's folder, or in a worktree of its own for a thread that has not started."
+msgstr ""
+
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "Resolve them in the branch and push"
 msgstr ""
 
 #: src/renderer/src/tools/PullRequestDialogs.tsx
@@ -2495,6 +3783,8 @@ msgstr ""
 #. Lets a paused browser task carry on.
 #. Lets a paused browser task carry on.
 #. Lets a paused browser task carry on.
+#. Lets a paused browser task carry on.
+#: src/renderer/src/tools/BrowserPane.tsx
 #: src/renderer/src/tools/BrowserPlayer.tsx
 #: src/renderer/src/tools/BrowserTaskDetails.tsx
 #: src/renderer/src/tools/PhonePlayer.tsx
@@ -2515,17 +3805,33 @@ msgstr ""
 msgid "Revert needs recovery."
 msgstr ""
 
-#. A line of the merge checklist: the pull request's review.
-#: src/renderer/src/tools/pullRequestSurface.logic.ts
-msgid "Review"
-msgstr ""
-
 #: src/renderer/src/tools/pullRequestSurface.logic.ts
 msgid "Review approved"
 msgstr ""
 
+#: src/renderer/src/tools/PullRequestDetails.tsx
+msgid "Review in Changes"
+msgstr ""
+
 #: src/renderer/src/tools/pullRequestSurface.logic.ts
 msgid "Reviewers wait until it is ready"
+msgstr ""
+
+#. Turns the device the browser page is shown as on its side.
+#: src/renderer/src/tools/BrowserParity.tsx
+msgid "Rotate to landscape"
+msgstr ""
+
+#. Turns the device the browser page is shown as upright.
+#: src/renderer/src/tools/BrowserParity.tsx
+msgid "Rotate to portrait"
+msgstr ""
+
+#. A check on a pull request is running now.
+#. A subagent step that is currently running.
+#: src/renderer/src/tools/AgentsSurface.tsx
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "Running"
 msgstr ""
 
 #. A cloud iPhone session is running.
@@ -2548,6 +3854,60 @@ msgstr ""
 msgid "Same folder"
 msgstr ""
 
+#. Opens the system's Save dialog for a file a web page downloaded.
+#: src/renderer/src/tools/BrowserDownloads.tsx
+msgid "Save as…"
+msgstr ""
+
+#. Saves a file a web page downloaded in the user's Downloads folder.
+#: src/renderer/src/tools/BrowserDownloads.tsx
+msgid "Save to Downloads"
+msgstr ""
+
+#. {file} is a downloaded file's name.
+#: src/renderer/src/tools/BrowserDownloads.tsx
+msgid "Saved {file}"
+msgstr ""
+
+#. {name} is the name a downloaded file was saved under.
+#: src/renderer/src/tools/FileDownload.tsx
+msgid "Saved {name} to Downloads on this computer."
+msgstr ""
+
+#. {file} is a downloaded file's name.
+#: src/renderer/src/tools/BrowserDownloads.tsx
+msgid "Saving {file}"
+msgstr ""
+
+#. Accessible label for swarm screenshot lightbox.
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Screenshot preview: {caption}"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Screenshot timeline"
+msgstr ""
+
+#: src/renderer/src/tools/BrowserPane.tsx
+msgid "Screenshot to message"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Screenshot unavailable."
+msgstr ""
+
+#: src/renderer/src/tools/browserSteps.ts
+msgid "scrolled the page"
+msgstr ""
+
+#: src/renderer/src/tools/OpenPullRequests.tsx
+msgid "Search open pull requests by title, number, author or branch"
+msgstr ""
+
+#: src/renderer/src/tools/OpenPullRequests.tsx
+msgid "Search pull requests"
+msgstr ""
+
 #: src/renderer/src/tools/ChangesBasePicker.tsx
 msgid "Search refs"
 msgstr ""
@@ -2558,6 +3918,10 @@ msgstr ""
 
 #: src/renderer/src/tools/terminalSearch.ts
 msgid "Search terminal output"
+msgstr ""
+
+#: src/renderer/src/tools/OpenPullRequests.tsx
+msgid "See them all on GitHub"
 msgstr ""
 
 #. {modes} is a list to choose from: Element or Region of the page.
@@ -2592,17 +3956,67 @@ msgstr ""
 msgid "Send Ctrl+C (stop the running command)"
 msgstr ""
 
+#. Heads the local web servers that Sotto terminals or agents started, as the browser pane found them.
+#: src/renderer/src/tools/BrowserParity.tsx
+msgid "Servers started from Sotto"
+msgstr ""
+
+#: src/renderer/src/tools/BrowserPane.tsx
 #: src/renderer/src/tools/BrowserSurface.tsx
 #: src/renderer/src/tools/IPhoneSurface.tsx
 msgid "Share with agent"
 msgstr ""
 
-#: src/renderer/src/tools/ChangesSurface.tsx
-msgid "Show all"
+#. {count} is how many checks passed or were skipped.
+#: src/renderer/src/tools/PullRequestDetails.tsx
+msgid "Show {count} finished"
+msgstr ""
+
+#. {count} is how many checks passed.
+#: src/renderer/src/tools/PullRequestDetails.tsx
+msgid "Show {count} passed"
+msgstr ""
+
+#. {name} is a 3D model's file, such as Oak barrel.glb; Files is the Tools surface.
+#: src/renderer/src/tools/ModelsSurface.tsx
+msgid "Show {name} in Files"
+msgstr ""
+
+#. {checks} says how its checks stand, as in Checks passed.
+#: src/renderer/src/tools/OpenPullRequests.tsx
+msgid "Show #{number}: {title}. {checks}. {added} added, {removed} removed"
 msgstr ""
 
 #: src/renderer/src/tools/ChangesSurface.tsx
-msgid "Show file tree"
+#: src/renderer/src/tools/DiffBlock.tsx
+msgid "Show all"
+msgstr ""
+
+#. {name} is a device, such as iPhone 12 Pro. The browser page takes its size.
+#: src/renderer/src/tools/BrowserParity.tsx
+msgid "Show as {name}"
+msgstr ""
+
+#. A browser page size in CSS pixels, such as Show at 1280 x 800.
+#: src/renderer/src/tools/BrowserPane.tsx
+msgid "Show at {width} x {height}"
+msgstr ""
+
+#: src/renderer/src/tools/PaneTerminalToggle.tsx
+msgid "Show Council"
+msgstr ""
+
+#. {checks} says how its checks stand, as in Checks passed.
+#: src/renderer/src/tools/OpenPullRequests.tsx
+msgid "Show draft #{number}: {title}. {checks}. {added} added, {removed} removed"
+msgstr ""
+
+#: src/renderer/src/tools/ChangesSurface.tsx
+msgid "Show every file in this comparison"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Show full post"
 msgstr ""
 
 #: src/renderer/src/tools/FilePreview.tsx
@@ -2617,8 +4031,26 @@ msgstr ""
 msgid "Show in Finder"
 msgstr ""
 
+#. Shows a downloaded file in the computer's file manager.
+#: src/renderer/src/tools/BrowserDownloads.tsx
+msgid "Show in folder"
+msgstr ""
+
 #: src/renderer/src/tools/PhonePlayer.tsx
 msgid "Show in Tools"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Show less"
+msgstr ""
+
+#: src/renderer/src/tools/BrowserPane.tsx
+msgid "Show page"
+msgstr ""
+
+#. {label} is a browser page’s title or host.
+#: src/renderer/src/tools/BrowserPane.tsx
+msgid "Show page: {label}"
 msgstr ""
 
 #: src/renderer/src/tools/IPhoneSurface.tsx
@@ -2642,6 +4074,11 @@ msgstr ""
 msgid "Show the cloud iPhone in Tools"
 msgstr ""
 
+#. Tooltip on the mark at the edge of Changes where a line of code runs on past the panel; a press scrolls to its end.
+#: src/renderer/src/tools/ChangesSurface.tsx
+msgid "Show the end of this line"
+msgstr ""
+
 #: src/renderer/src/tools/PhonePlayer.tsx
 msgid "Show the test iPhone in Tools"
 msgstr ""
@@ -2650,21 +4087,34 @@ msgstr ""
 msgid "Show the test iPhone over the thread"
 msgstr ""
 
-#: src/renderer/src/tools/ChangesSurface.tsx
-msgid "Show whitespace changes"
+#: src/renderer/src/tools/ToolsToggle.tsx
+msgid "Show Tools"
 msgstr ""
 
 #. {pinnedTitle} is a thread's title.
-#: src/renderer/src/tools/ToolsPanel.tsx
+#: src/renderer/src/tools/ToolsToggle.tsx
 msgid "Showing {pinnedTitle}, pinned"
 msgstr ""
 
 #: src/renderer/src/tools/ChangesSurface.tsx
+#: src/renderer/src/tools/DiffBlock.tsx
 msgid "Showing {shownCount} of {lineCount} lines."
+msgstr ""
+
+#. {shown} and {all} are counts of files.
+#: src/renderer/src/tools/PullRequestDetails.tsx
+msgid "Showing the {shown} first of {all} files."
 msgstr ""
 
 #: src/renderer/src/tools/FileTree.tsx
 msgid "Showing the first 1,000 items"
+msgstr ""
+
+#. Shown when older child-agent steps were trimmed beyond the retained cap.
+#. placeholder {0}: shownCount(steps.length)
+#. placeholder {1}: shownCount(count)
+#: src/renderer/src/tools/AgentsSurface.tsx
+msgid "Showing the latest {0} of {1} steps."
 msgstr ""
 
 #: src/renderer/src/tools/BrowserPlayer.tsx
@@ -2680,13 +4130,34 @@ msgstr ""
 msgid "Size: {sizeLabel}"
 msgstr ""
 
+#. A check on a pull request was skipped.
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "Skipped"
+msgstr ""
+
 #. A size of the phone player.
 #: src/renderer/src/tools/phonePlayerStore.ts
 msgid "Small"
 msgstr ""
 
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "Some checks could not be read"
+msgstr ""
+
 #: src/renderer/src/tools/TerminalViewProblem.tsx
 msgid "Some drafts could not be saved. The window was not reloaded, and your drafts are still here. Try again."
+msgstr ""
+
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "someone approves it"
+msgstr ""
+
+#: src/renderer/src/tools/webLinks.tsx
+msgid "Sotto cannot open files from here. Nothing was opened."
+msgstr ""
+
+#: src/renderer/src/tools/LinkedFilePanel.tsx
+msgid "Sotto cannot read this file from here. Nothing was opened."
 msgstr ""
 
 #: src/renderer/src/tools/webLinks.tsx
@@ -2713,10 +4184,25 @@ msgstr ""
 msgid "Sotto could not confirm this. Refresh to see what GitHub has."
 msgstr ""
 
+#: src/renderer/src/tools/FileDownload.tsx
+msgid "Sotto could not download this file. Nothing was saved. Try again."
+msgstr ""
+
+#: src/renderer/src/tools/FileDownload.tsx
+#: src/renderer/src/tools/webLinks.tsx
+msgid "Sotto could not open this file. Nothing was opened."
+msgstr ""
+
+#: src/renderer/src/tools/LinkedFilePanel.tsx
+msgid "Sotto could not read this file. Nothing was opened. Try again."
+msgstr ""
+
 #: src/renderer/src/tools/ChangesBasePicker.tsx
 msgid "Sotto could not read this repository’s branches."
 msgstr ""
 
+#: src/renderer/src/tools/FileDownload.tsx
+#: src/renderer/src/tools/LinkedFilePanel.tsx
 #: src/renderer/src/tools/webLinks.tsx
 msgid "Sotto could not show this file. Nothing was opened."
 msgstr ""
@@ -2731,10 +4217,15 @@ msgstr ""
 msgid "Sotto did not confirm this action. Refresh before trying again."
 msgstr ""
 
+#: src/renderer/src/tools/BrowserDownloads.tsx
+msgid "Sotto does not open programs or scripts. Open it from its folder if you trust it."
+msgstr ""
+
 #: src/renderer/src/tools/ChangesSurface.tsx
 msgid "Sotto found no base branch to compare with. Choose one."
 msgstr ""
 
+#: src/renderer/src/tools/BrowserPane.tsx
 #: src/renderer/src/tools/BrowserSurface.tsx
 msgid "Sotto keeps at most 32 pages"
 msgstr ""
@@ -2752,7 +4243,7 @@ msgstr ""
 msgid "Spawned agents"
 msgstr ""
 
-#: src/renderer/src/tools/ChangesSurface.tsx
+#: src/renderer/src/tools/ChangesViewMenu.tsx
 msgid "Split diff view"
 msgstr ""
 
@@ -2761,8 +4252,12 @@ msgstr ""
 msgid "Squash"
 msgstr ""
 
-#: src/renderer/src/tools/ChangesSurface.tsx
+#: src/renderer/src/tools/ChangesViewMenu.tsx
 msgid "Stacked diff view"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Start a swarm with /swarm to see its goal, workers, message board, and screenshot timeline here."
 msgstr ""
 
 #: src/renderer/src/tools/AgentContinue.tsx
@@ -2792,17 +4287,31 @@ msgstr ""
 msgid "Starting…"
 msgstr ""
 
+#. Stays on a web page that asked before being left.
+#: src/renderer/src/tools/BrowserParity.tsx
+msgid "Stay"
+msgstr ""
+
+#. Heading over the live tool and command steps a subagent took.
+#: src/renderer/src/tools/AgentsSurface.tsx
+msgid "Steps"
+msgstr ""
+
 #: src/renderer/src/tools/pullRequestSurface.logic.ts
 msgid "Still a draft"
 msgstr ""
 
+#. Stops a file download.
 #. Stops babysitting a pull request.
 #. Stops letting this thread use the browser and test iPhone without asking.
 #. Stops letting this thread use the browser and test iPhone without asking.
 #. Stops letting this thread use the browser without asking.
 #. Stops letting this thread use the browser without asking.
+#. Stops recording a browser page.
+#: src/renderer/src/tools/BrowserParity.tsx
 #: src/renderer/src/tools/BrowserPlayer.tsx
 #: src/renderer/src/tools/BrowserSurface.tsx
+#: src/renderer/src/tools/FileDownload.tsx
 #: src/renderer/src/tools/IPhoneSurface.tsx
 #: src/renderer/src/tools/PhonePlayer.tsx
 #: src/renderer/src/tools/PullRequestSurface.tsx
@@ -2819,6 +4328,15 @@ msgstr ""
 msgid "Stop letting this thread use the browser without asking"
 msgstr ""
 
+#: src/renderer/src/tools/BrowserPane.tsx
+msgid "Stop pointing at the page"
+msgstr ""
+
+#: src/renderer/src/tools/BrowserParity.tsx
+msgid "Stop recording and keep the video in this thread's browser files"
+msgstr ""
+
+#: src/renderer/src/tools/BrowserPane.tsx
 #: src/renderer/src/tools/BrowserSurface.tsx
 #: src/renderer/src/tools/IPhoneSurface.tsx
 msgid "Stop sharing"
@@ -2832,6 +4350,14 @@ msgstr ""
 msgid "Stop sharing the test iPhone with the agent"
 msgstr ""
 
+#. A subagent step that was stopped before finishing.
+#. A swarm work group whose members are stopped.
+#. An Antigravity swarm member that is not loaded.
+#: src/renderer/src/tools/AgentsSurface.tsx
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Stopped"
+msgstr ""
+
 #. {number} is a pull request's number.
 #: src/renderer/src/tools/PullRequestSurface.tsx
 msgid "Stopped babysitting #{number}"
@@ -2841,9 +4367,55 @@ msgstr ""
 msgid "Stopping..."
 msgstr ""
 
+#. Short for Swarm board: the Tools surface showing an Antigravity thread's native /swarm.
+#: src/renderer/src/tools/toolsPanelStore.ts
+msgid "Swarm"
+msgstr ""
+
+#. The Tools surface that shows an Antigravity thread's native /swarm board.
+#: src/renderer/src/tools/SwarmSurface.tsx
+#: src/renderer/src/tools/ToolsPanel.tsx
+msgid "Swarm board"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Swarm board views"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Swarm goal"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Swarm message board"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Swarm roster"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Swarm screenshot timeline"
+msgstr ""
+
+#: src/renderer/src/tools/browserSteps.ts
+msgid "swiped in the page"
+msgstr ""
+
+#. Takes a browser page over from the agent, which waits.
+#: src/renderer/src/tools/BrowserPane.tsx
+msgid "Take over"
+msgstr ""
+
+#: src/renderer/src/tools/browserSteps.ts
+msgid "tapped in the page"
+msgstr ""
+
+#. Heading for a swarm member task summary.
 #. Heading over what a subagent was asked to do.
 #. Heading over what a subagent was asked to do.
 #: src/renderer/src/tools/AgentsSurface.tsx
+#: src/renderer/src/tools/SwarmSurface.tsx
 msgid "Task"
 msgstr ""
 
@@ -2859,6 +4431,7 @@ msgid "Terminal could not list its sessions."
 msgstr ""
 
 #: src/renderer/src/tools/PaneTerminalToggle.tsx
+#: src/renderer/src/tools/TerminalSurface.tsx
 msgid "Terminal drawer"
 msgstr ""
 
@@ -2889,7 +4462,13 @@ msgid "Text previews up to 512 KB and images up to 8 MB."
 msgstr ""
 
 #: src/renderer/src/tools/FilePreview.tsx
+#: src/renderer/src/tools/LinkedFilePanel.tsx
 msgid "Text, Markdown and PNG, JPEG, GIF or WebP images preview here."
+msgstr ""
+
+#: src/renderer/src/tools/FilePreview.tsx
+#: src/renderer/src/tools/LinkedFilePanel.tsx
+msgid "Text, Markdown and PNG, JPEG, GIF or WebP images preview here. Download it to open it on this computer."
 msgstr ""
 
 #: src/renderer/src/tools/browserStore.ts
@@ -2907,10 +4486,18 @@ msgstr ""
 msgid "The agent in this thread can see and use this page. Stop sharing keeps it private."
 msgstr ""
 
-#: src/renderer/src/tools/BrowserSurface.tsx
+#. {host} is a website, such as example.com. The user chooses where the file is saved.
+#: src/renderer/src/tools/BrowserDownloads.tsx
+msgid "The agent's action started a download from {host}. Where should it go?"
+msgstr ""
+
+#: src/renderer/src/tools/browserPageView.tsx
 msgid "The browser could not list its pages."
 msgstr ""
 
+#: src/renderer/src/tools/BrowserDownloads.tsx
+#: src/renderer/src/tools/BrowserPane.tsx
+#: src/renderer/src/tools/BrowserParity.tsx
 #: src/renderer/src/tools/BrowserSurface.tsx
 msgid "The browser did not answer. Try again."
 msgstr ""
@@ -2939,6 +4526,12 @@ msgstr ""
 msgid "The command did not run. Sotto could not reach this thread’s terminals. Try again."
 msgstr ""
 
+#. {machine} is the name of a paired host, as in forge.
+#: src/renderer/src/tools/TerminalSurface.tsx
+msgid "The connection to {machine} ended."
+msgstr ""
+
+#: src/renderer/src/tools/BrowserPane.tsx
 #: src/renderer/src/tools/BrowserSurface.tsx
 msgid "The draft for this thread is not available."
 msgstr ""
@@ -2947,9 +4540,25 @@ msgstr ""
 msgid "The draft is full. Shorten it before adding browser feedback."
 msgstr ""
 
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "the failing check passes"
+msgstr ""
+
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "the failing checks pass"
+msgstr ""
+
 #. Where a new thread runs, when the paired host has no name.
 #: src/renderer/src/tools/ToolsPanel.tsx
 msgid "The host"
+msgstr ""
+
+#: src/renderer/src/tools/HostPageView.tsx
+msgid "The host didn't answer, so this picture may be old. Nothing was changed. Try again."
+msgstr ""
+
+#: src/renderer/src/tools/ToolsPanel.tsx
+msgid "The host isn’t connected"
 msgstr ""
 
 #: src/renderer/src/tools/terminalStore.ts
@@ -2964,17 +4573,40 @@ msgstr ""
 msgid "The link could not open. Copy it into your browser."
 msgstr ""
 
+#: src/renderer/src/tools/BrowserDraw.tsx
+msgid "The marked picture and your comment go into the message. The page stays as it was."
+msgstr ""
+
+#. Before the words of a web page's confirm or prompt dialog.
+#: src/renderer/src/tools/BrowserParity.tsx
+msgid "The page asks"
+msgstr ""
+
 #: src/renderer/src/tools/BrowserFeedback.tsx
 msgid "The page changed. Cancel and capture it again before selecting."
 msgstr ""
 
+#. Before the words of a web page's alert dialog.
+#: src/renderer/src/tools/BrowserParity.tsx
+msgid "The page says"
+msgstr ""
+
+#: src/renderer/src/tools/browserPageView.tsx
 #: src/renderer/src/tools/BrowserPlayer.tsx
-#: src/renderer/src/tools/BrowserSurface.tsx
 msgid "The page steps aside while a menu or dialog is open."
+msgstr ""
+
+#. {label} is a page element, such as button · Sign in.
+#: src/renderer/src/tools/BrowserPoint.tsx
+msgid "The page when you pointed at {label}"
 msgstr ""
 
 #: src/renderer/src/tools/PhonePlayer.tsx
 msgid "The phone steps aside while a menu or dialog is open."
+msgstr ""
+
+#: src/renderer/src/tools/BrowserDraw.tsx
+msgid "The picture of the page could not be shown. Try again."
 msgstr ""
 
 #: src/renderer/src/tools/ToolsPanel.tsx
@@ -2985,12 +4617,29 @@ msgstr ""
 msgid "The preview could not load."
 msgstr ""
 
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "the running check finishes"
+msgstr ""
+
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "the running checks finish"
+msgstr ""
+
 #: src/renderer/src/tools/ToolsPanel.tsx
 msgid "The selected thread is no longer listed."
 msgstr ""
 
 #: src/renderer/src/tools/TerminalSurface.tsx
 msgid "The shell could not start in this folder."
+msgstr ""
+
+#. {hostName} is the name of a paired host, as in forge.
+#: src/renderer/src/tools/ToolsPanel.tsx
+msgid "The Sotto on {hostName} is an older one, or one without plugins. Its 3D models stay in its threads’ folders there."
+msgstr ""
+
+#: src/renderer/src/tools/ToolsPanel.tsx
+msgid "The Sotto on the host is an older one, or one without plugins. Its 3D models stay in its threads’ folders there."
 msgstr ""
 
 #: src/renderer/src/tools/DelegatedThreads.tsx
@@ -3021,6 +4670,14 @@ msgstr ""
 msgid "The text size could not be saved. Try the shortcut again."
 msgstr ""
 
+#: src/renderer/src/tools/BrowserProfiles.tsx
+msgid "The window could not reach Sotto. Nothing was added."
+msgstr ""
+
+#: src/renderer/src/tools/BrowserProfiles.tsx
+msgid "The window could not reach Sotto. Nothing was removed."
+msgstr ""
+
 #: src/renderer/src/tools/TerminalViewProblem.tsx
 msgid "The window could not reload. Your terminal and drafts are still here. Try again."
 msgstr ""
@@ -3041,8 +4698,8 @@ msgstr ""
 msgid "The working folder changed."
 msgstr ""
 
+#: src/renderer/src/tools/browserPageView.tsx
 #: src/renderer/src/tools/browserStore.ts
-#: src/renderer/src/tools/BrowserSurface.tsx
 #: src/renderer/src/tools/ChangesSurface.tsx
 #: src/renderer/src/tools/FilesSurface.tsx
 #: src/renderer/src/tools/TerminalSurface.tsx
@@ -3080,6 +4737,7 @@ msgstr ""
 msgid "This comparison could not be read."
 msgstr ""
 
+#: src/renderer/src/tools/AgentsSurface.tsx
 #: src/renderer/src/tools/delegatedRoster.ts
 #: src/renderer/src/tools/ToolsPanel.tsx
 msgid "This computer"
@@ -3089,8 +4747,21 @@ msgstr ""
 msgid "This draft answers a question. Finish that answer before adding browser feedback."
 msgstr ""
 
+#: src/renderer/src/tools/LinkedFilePanel.tsx
+msgid "This file could not be read. Nothing was opened."
+msgstr ""
+
 #: src/renderer/src/tools/FilePreview.tsx
 msgid "This file is no longer here."
+msgstr ""
+
+#: src/renderer/src/tools/LinkedFilePanel.tsx
+#: src/renderer/src/tools/webLinks.tsx
+msgid "This file is not on the computer this thread runs on, or it has moved. Nothing was opened."
+msgstr ""
+
+#: src/renderer/src/tools/LinkedFilePanel.tsx
+msgid "This file is not text, so it cannot be read here. Nothing was opened."
 msgstr ""
 
 #: src/renderer/src/tools/FilePreview.tsx
@@ -3105,12 +4776,41 @@ msgstr ""
 msgid "This folder is no longer here."
 msgstr ""
 
+#: src/renderer/src/tools/webLinks.tsx
+msgid "This folder is on another computer, outside what Files shows here. Nothing was opened. Copy its path from the link’s menu instead."
+msgstr ""
+
 #: src/renderer/src/tools/filesBrowser.ts
 msgid "This folder is on the host machine. Open it there."
 msgstr ""
 
 #: src/renderer/src/tools/AgentContinue.tsx
 msgid "This handover is thin. {providerName} keeps a subagent’s working history inside its own session, where Sotto can’t fork it, so the new thread knows only the task and the result."
+msgstr ""
+
+#: src/renderer/src/tools/ToolsPanel.tsx
+msgid "This host does not show its 3D models here."
+msgstr ""
+
+#: src/renderer/src/tools/ToolsPanel.tsx
+msgid "This host does not show its swarm board here."
+msgstr ""
+
+#: src/renderer/src/tools/LinkedFilePanel.tsx
+msgid "This link does not lead to a Markdown file. Nothing was opened."
+msgstr ""
+
+#: src/renderer/src/tools/LinkedFilePanel.tsx
+msgid "This link is not a file path. Nothing was opened."
+msgstr ""
+
+#: src/renderer/src/tools/LinkedFilePanel.tsx
+msgid "This link is not a file. Nothing was opened."
+msgstr ""
+
+#: src/renderer/src/tools/LinkedFilePanel.tsx
+#: src/renderer/src/tools/webLinks.tsx
+msgid "This link points outside the thread’s folder. Nothing was opened."
 msgstr ""
 
 #. {base} is a Git branch name; {how} is the merge method, as in "squash and merge".
@@ -3132,12 +4832,12 @@ msgstr ""
 msgid "This month"
 msgstr ""
 
-#: src/renderer/src/tools/BrowserSurface.tsx
+#: src/renderer/src/tools/browserPageView.tsx
 msgid "This page could not be shown."
 msgstr ""
 
+#: src/renderer/src/tools/browserPageView.tsx
 #: src/renderer/src/tools/BrowserPlayer.tsx
-#: src/renderer/src/tools/BrowserSurface.tsx
 #: src/renderer/src/tools/PhonePlayer.tsx
 msgid "This page could not load."
 msgstr ""
@@ -3146,14 +4846,30 @@ msgstr ""
 msgid "This page could not load. Check that its server is running, then reload."
 msgstr ""
 
+#. {percent} is the browser page's zoom, such as 175%.
+#: src/renderer/src/tools/BrowserParity.tsx
+msgid "This page is at {percent}. Press to show it at 100%."
+msgstr ""
+
 #: src/renderer/src/tools/BrowserSurface.tsx
 msgid "This page is private. Share it with the agent in this thread."
 msgstr ""
 
+#: src/renderer/src/tools/BrowserPane.tsx
 #: src/renderer/src/tools/BrowserSurface.tsx
 msgid "This page is private. The agent cannot see it"
 msgstr ""
 
+#. {machine} is the name of a paired host, as in forge.
+#: src/renderer/src/tools/HostPageView.tsx
+msgid "This page runs on {machine}"
+msgstr ""
+
+#: src/renderer/src/tools/OpenPullRequests.tsx
+msgid "This project has no GitHub remote, so it has no pull requests to list."
+msgstr ""
+
+#: src/renderer/src/tools/BrowserPane.tsx
 #: src/renderer/src/tools/BrowserSurface.tsx
 #: src/renderer/src/tools/IPhoneSurface.tsx
 msgid "This provider does not support Sotto browser tools."
@@ -3185,6 +4901,11 @@ msgstr ""
 msgid "This session"
 msgstr ""
 
+#. {machine} is the name of a paired host, as in forge.
+#: src/renderer/src/tools/TerminalSurface.tsx
+msgid "This shell runs on {machine}"
+msgstr ""
+
 #. Stands in for a terminal's name, as in "End this terminal?".
 #: src/renderer/src/tools/TerminalSurface.tsx
 msgid "this terminal"
@@ -3214,7 +4935,7 @@ msgstr ""
 msgid "This thread is not available to Terminal."
 msgstr ""
 
-#: src/renderer/src/tools/BrowserSurface.tsx
+#: src/renderer/src/tools/browserPageView.tsx
 msgid "This thread is not available to the browser."
 msgstr ""
 
@@ -3236,6 +4957,19 @@ msgstr ""
 msgid "This thread will ask before opening, tapping or typing again"
 msgstr ""
 
+#: src/renderer/src/tools/webLinks.tsx
+msgid "This thread’s folder is not available on its computer. Nothing was opened."
+msgstr ""
+
+#. {host} is the name of a paired host, as in forge.
+#: src/renderer/src/tools/PaneTerminalToggle.tsx
+msgid "This thread’s terminal is on {host}. Open it there."
+msgstr ""
+
+#: src/renderer/src/tools/PaneTerminalToggle.tsx
+msgid "This thread’s terminal is on the host machine. Open it there."
+msgstr ""
+
 #: src/renderer/src/tools/ChangesSurface.tsx
 msgid "This turn changed no files."
 msgstr ""
@@ -3248,6 +4982,18 @@ msgstr ""
 msgid "This turn is no longer listed."
 msgstr ""
 
+#: src/renderer/src/tools/BrowserDownloads.tsx
+msgid "This window cannot answer downloads."
+msgstr ""
+
+#: src/renderer/src/tools/BrowserParity.tsx
+msgid "This window cannot answer the page's dialog."
+msgstr ""
+
+#: src/renderer/src/tools/BrowserParity.tsx
+msgid "This window cannot stop the recording."
+msgstr ""
+
 #: src/renderer/src/tools/ChangesSurface.tsx
 msgid "This working folder is not a Git repository."
 msgstr ""
@@ -3257,12 +5003,18 @@ msgstr ""
 msgid "Thread"
 msgstr ""
 
+#. Swarm board Timeline tab showing worker screenshots.
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Timeline"
+msgstr ""
+
 #. A merge checklist line's state, said before its words.
 #: src/renderer/src/tools/PullRequestSurface.tsx
 msgid "To do"
 msgstr ""
 
 #: src/renderer/src/tools/FilePreview.tsx
+#: src/renderer/src/tools/LinkedFilePanel.tsx
 msgid "Too large to preview."
 msgstr ""
 
@@ -3270,24 +5022,87 @@ msgstr ""
 msgid "Too large to show as a diff."
 msgstr ""
 
+#: src/renderer/src/tools/browserSteps.ts
+msgid "took a picture of the page"
+msgstr ""
+
 #. The panel beside a thread that holds its browser, terminal, files, changes and agents.
 #. The panel beside a thread that holds its browser, terminal, files, changes and agents.
 #. The panel beside a thread that holds its browser, terminal, files, changes and agents.
 #: src/renderer/src/tools/ToolsPanel.tsx
+#: src/renderer/src/tools/ToolsToggle.tsx
 msgid "Tools"
 msgstr ""
 
 #. {pinnedTitle} is a thread's title.
-#: src/renderer/src/tools/ToolsPanel.tsx
+#: src/renderer/src/tools/ToolsToggle.tsx
 msgid "Tools are pinned to {pinnedTitle}"
 msgstr ""
 
+#: src/renderer/src/tools/browserSteps.ts
+msgid "tried to change the page size"
+msgstr ""
+
+#: src/renderer/src/tools/browserSteps.ts
+msgid "tried to click in the page"
+msgstr ""
+
+#. {where} is a page address, such as localhost:5173/notes.
+#: src/renderer/src/tools/browserSteps.ts
+msgid "tried to go to {where}"
+msgstr ""
+
+#: src/renderer/src/tools/browserSteps.ts
+msgid "tried to go to another page"
+msgstr ""
+
+#: src/renderer/src/tools/browserSteps.ts
+msgid "tried to look at the page"
+msgstr ""
+
+#. {key} is a key name, such as Enter.
+#: src/renderer/src/tools/browserSteps.ts
+msgid "tried to press {key}"
+msgstr ""
+
+#: src/renderer/src/tools/browserSteps.ts
+msgid "tried to press a key"
+msgstr ""
+
+#: src/renderer/src/tools/browserSteps.ts
+msgid "tried to scroll the page"
+msgstr ""
+
+#: src/renderer/src/tools/browserSteps.ts
+msgid "tried to swipe in the page"
+msgstr ""
+
+#: src/renderer/src/tools/browserSteps.ts
+msgid "tried to take a picture of the page"
+msgstr ""
+
+#: src/renderer/src/tools/browserSteps.ts
+msgid "tried to tap in the page"
+msgstr ""
+
+#: src/renderer/src/tools/browserSteps.ts
+msgid "tried to type into the page"
+msgstr ""
+
+#: src/renderer/src/tools/browserSteps.ts
+msgid "tried to work in the page"
+msgstr ""
+
 #: src/renderer/src/tools/AgentsSurface.tsx
+#: src/renderer/src/tools/browserPageView.tsx
+#: src/renderer/src/tools/BrowserPane.tsx
 #: src/renderer/src/tools/BrowserSurface.tsx
 #: src/renderer/src/tools/ChangesSurface.tsx
 #: src/renderer/src/tools/IPhoneSurface.tsx
+#: src/renderer/src/tools/OpenPullRequests.tsx
 #: src/renderer/src/tools/PhonePlayer.tsx
 #: src/renderer/src/tools/PullRequestSurface.tsx
+#: src/renderer/src/tools/SwarmSurface.tsx
 #: src/renderer/src/tools/TerminalSurface.tsx
 msgid "Try again"
 msgstr ""
@@ -3330,7 +5145,13 @@ msgstr ""
 msgid "Type changed"
 msgstr ""
 
+#: src/renderer/src/tools/browserSteps.ts
+msgid "typed into the page"
+msgstr ""
+
 #. A merge checklist line's state, said before its words.
+#. A subagent step whose outcome is unknown.
+#: src/renderer/src/tools/AgentsSurface.tsx
 #: src/renderer/src/tools/PullRequestSurface.tsx
 msgid "Unknown"
 msgstr ""
@@ -3361,6 +5182,24 @@ msgstr ""
 
 #: src/renderer/src/tools/PullRequestSurface.tsx
 msgid "Update branch"
+msgstr ""
+
+#. {hostName} is the name of a paired host, as in forge.
+#: src/renderer/src/tools/ToolsPanel.tsx
+msgid "Update Sotto on {hostName} in Settings > Hosts & phones to use it here."
+msgstr ""
+
+#. {hostName} is the name of a paired host, as in forge.
+#: src/renderer/src/tools/ToolsPanel.tsx
+msgid "Update Sotto on {hostName} in Settings > Hosts & phones to view its swarm boards here."
+msgstr ""
+
+#: src/renderer/src/tools/ToolsPanel.tsx
+msgid "Update Sotto on the host in Settings > Hosts & phones to use it here."
+msgstr ""
+
+#: src/renderer/src/tools/ToolsPanel.tsx
+msgid "Update Sotto on the host in Settings > Hosts & phones to view its swarm boards here."
 msgstr ""
 
 #: src/renderer/src/tools/pullRequestSurface.logic.ts
@@ -3398,8 +5237,20 @@ msgstr ""
 msgid "Uses the browser without asking"
 msgstr ""
 
+#. Opens the choices of how Changes draws a comparison.
+#: src/renderer/src/tools/ChangesViewMenu.tsx
+msgid "View"
+msgstr ""
+
+#: src/renderer/src/tools/ChangesViewMenu.tsx
+msgid "View options"
+msgstr ""
+
 #. A merge checklist line's state, said before its words.
+#. A swarm work group whose members are waiting.
+#. An Antigravity swarm member asleep on the board until mentioned.
 #: src/renderer/src/tools/PullRequestSurface.tsx
+#: src/renderer/src/tools/SwarmSurface.tsx
 msgid "Waiting"
 msgstr ""
 
@@ -3408,8 +5259,22 @@ msgstr ""
 msgid "Waiting for your answer"
 msgstr ""
 
+#. {label} is a browser page’s title or host.
+#: src/renderer/src/tools/BrowserPane.tsx
+msgid "Waiting for your answer on {label}"
+msgstr ""
+
 #: src/renderer/src/tools/IPhoneSurface.tsx
 msgid "Web build"
+msgstr ""
+
+#. {where} is a page address, such as localhost:5173/notes.
+#: src/renderer/src/tools/browserSteps.ts
+msgid "went to {where}"
+msgstr ""
+
+#: src/renderer/src/tools/browserSteps.ts
+msgid "went to another page"
 msgstr ""
 
 #: src/renderer/src/tools/AgentsSurface.tsx
@@ -3420,12 +5285,38 @@ msgstr ""
 msgid "What should change?"
 msgstr ""
 
+#: src/renderer/src/tools/BrowserDraw.tsx
+#: src/renderer/src/tools/BrowserPoint.tsx
+msgid "What should the agent know about this?"
+msgstr ""
+
 #: src/renderer/src/tools/IPhoneSurface.tsx
 msgid "What the agent did on the test iPhone"
 msgstr ""
 
 #: src/renderer/src/tools/DelegatedThreads.tsx
 msgid "When Sotto last read it"
+msgstr ""
+
+#: src/renderer/src/tools/ModelsSurface.tsx
+msgid "When the thread makes one with Meshy, it shows here with its files."
+msgstr ""
+
+#. Beside a comparison's line counts, while Hide whitespace changes is on: the counts leave whitespace-only changes out.
+#: src/renderer/src/tools/ChangesSurface.tsx
+msgid "without whitespace"
+msgstr ""
+
+#: src/renderer/src/tools/BrowserProfiles.tsx
+msgid "Work"
+msgstr ""
+
+#: src/renderer/src/tools/SwarmSurface.tsx
+msgid "Work groups"
+msgstr ""
+
+#: src/renderer/src/tools/browserSteps.ts
+msgid "worked in the page"
 msgstr ""
 
 #. A run of several subagents a provider started together.
@@ -3436,7 +5327,10 @@ msgid "Workflow"
 msgstr ""
 
 #. A subagent's state.
+#. A swarm work group with at least one working member.
+#. An Antigravity swarm member that is actively working.
 #: src/renderer/src/tools/AgentsSurface.tsx
+#: src/renderer/src/tools/SwarmSurface.tsx
 msgid "Working"
 msgstr ""
 
@@ -3478,4 +5372,46 @@ msgstr ""
 
 #: src/renderer/src/tools/FilePreview.tsx
 msgid "Wrap lines: on"
+msgstr ""
+
+#: src/renderer/src/tools/ChangesViewMenu.tsx
+msgid "Wrap long lines"
+msgstr ""
+
+#. The user is clicking or typing in a page an agent works on.
+#: src/renderer/src/tools/BrowserPane.tsx
+msgid "You are using the page. The agent waits until you stop"
+msgstr ""
+
+#. {list} is what has to happen first, as in "the failing checks pass and someone approves it".
+#: src/renderer/src/tools/pullRequestSurface.logic.ts
+msgid "You can merge once {list}."
+msgstr ""
+
+#. The user took a browser page over from the agent.
+#: src/renderer/src/tools/BrowserPane.tsx
+msgid "You have the page. The agent waits until you hand it back"
+msgstr ""
+
+#: src/renderer/src/tools/BrowserParity.tsx
+msgid "Your answer to the page"
+msgstr ""
+
+#: src/renderer/src/tools/HostPageView.tsx
+msgid "Your click or key didn't reach the page. Nothing was changed there. Try again."
+msgstr ""
+
+#. {percent} is the browser page's zoom, such as 175%. Pressing it puts the page back at 100%.
+#: src/renderer/src/tools/BrowserParity.tsx
+msgid "Zoom {percent}. Back to 100%"
+msgstr ""
+
+#. Makes the browser page larger.
+#: src/renderer/src/tools/BrowserParity.tsx
+msgid "Zoom in"
+msgstr ""
+
+#. Makes the browser page smaller.
+#: src/renderer/src/tools/BrowserParity.tsx
+msgid "Zoom out"
 msgstr ""

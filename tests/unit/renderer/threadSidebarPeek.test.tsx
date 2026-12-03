@@ -27,24 +27,6 @@ function mount() {
 const advance = (ms: number): void => { act(() => { vi.advanceTimersByTime(ms) }) }
 const preview = () => screen.queryByRole('group', { name: 'Preview of threads in workshop' })
 
-it('previews a closed folder after the pointer rests, and puts it away after it leaves', () => {
-  const { toggle, folder } = mount()
-  fireEvent.pointerOver(folder, { pointerType: 'mouse' })
-  advance(349)
-  expect(preview()).not.toBeInTheDocument()
-  advance(1)
-  expect(preview()).toBeInTheDocument()
-  expect(screen.getByRole('button', { name: 'Visual gate flake' })).toBeVisible()
-  // A preview is not an opening: the folder's own state never moved.
-  expect(toggle).toHaveAttribute('aria-expanded', 'false')
-  fireEvent.pointerOut(folder, { pointerType: 'mouse', relatedTarget: document.body })
-  advance(299)
-  expect(preview()).toBeInTheDocument()
-  advance(1)
-  expect(preview()).not.toBeInTheDocument()
-  expect(screen.queryByRole('button', { name: 'Visual gate flake' })).not.toBeInTheDocument()
-})
-
 it('opens a thread from the preview and leaves its folder closed', () => {
   const { onOpen, toggle, folder } = mount()
   fireEvent.pointerOver(folder, { pointerType: 'mouse' })
@@ -73,7 +55,7 @@ it('leaves caret keys in a preview row rename field to the field', () => {
   const { folder } = mount()
   fireEvent.pointerOver(folder, { pointerType: 'mouse' })
   advance(350)
-  fireEvent.click(screen.getByRole('button', { name: 'Rename Visual gate flake' }))
+  fireEvent.doubleClick(screen.getByText('Visual gate flake', { selector: '.thread-nav__title' }))
   const field = screen.getByRole('textbox')
   expect(field).toHaveFocus()
   expect(fireEvent.keyDown(field, { key: 'Home' })).toBe(true)

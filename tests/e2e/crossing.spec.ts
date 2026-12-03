@@ -12,7 +12,7 @@ test('Crossing keeps dictation, history, settings and sessions usable', async ()
   page.setDefaultTimeout(5_000)
   try {
     await completeFirstRunSetup(page, { microphone: 'test' })
-    // Onboarding hands over to Threads now, so dictation is a deliberate stop.
+    // First-run setup ends on the Threads page, so dictation is a deliberate stop.
     await openPage(page, 'Dictate')
     await page.screenshot({ animations: 'disabled', path: join(evidence, 'dictate.png') })
     await page.getByRole('button', { name: 'Start dictation', exact: true }).click()
@@ -35,7 +35,7 @@ test('Crossing keeps dictation, history, settings and sessions usable', async ()
     await expect.poll(() => page.evaluate(async () => (await window.sotto!.getSettings()).pasteDelayMs)).toBe(250)
     await page.getByRole('tablist', { name: 'Settings sections' }).getByRole('tab', { name: 'Threads', exact: true }).click()
     const coordinator = page.locator('#settings-agents')
-    await expect(coordinator.getByLabel('Default projects directory', { exact: true })).toBeVisible()
+    await expect(coordinator.getByRole('button', { name: /^(Choose|Change) the default projects directory on this computer$/ })).toBeVisible()
     await page.getByRole('link', { name: 'Help', exact: true }).click()
     await page.screenshot({ animations: 'disabled', path: join(evidence, 'help.png') })
     await page.keyboard.press('Control+k')

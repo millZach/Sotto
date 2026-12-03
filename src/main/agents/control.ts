@@ -1,28 +1,39 @@
+import { confirmedWorktreeFiles } from './threadWorktrees'
+import type { ThreadMediaStore } from './threadMedia'
+import { dormantProviderConfigurationSchema, parkedChoices, type DormantProviderConfiguration } from './parkedChoices'
+import { changeOwlet, makeOwlet, owletsRoot, strayOwletFolder } from './owlets'
+import { atomicDraftDigest } from './draftDigest'
+import { OWLET_REFUSALS, OWLETS_HELD, type AgentOwlet } from '../../shared/owlets'
 import { catalogWithoutHeld, heldProviderChosenBy } from './heldProviderGate'
-import { firstHeldProvider, heldProviderRefusal, heldProvidersOption, type HeldProviders } from '../../shared/heldProviders'
-import { WatcherMessageDisplay } from './watcherMessageDisplay'
-import { clonePlainData } from './cloneHostSnapshot'
-import { CheckoutSendRefusal, type CheckoutPendingWork } from './checkoutMutations'
+import { heldProviderRefusal, heldProvidersOption, type HeldProviders } from '../../shared/heldProviders'
+import { clonePlainData, freezePlainData } from './cloneHostSnapshot'
+import { CheckoutHeldRefusal, CheckoutSendRefusal, type CheckoutPendingWork } from './checkoutMutations'
 import type { ShortTextPurpose, ShortTextFailureReason } from '../llm/shortTextWriter'
 import type { AgentSkillReference } from '../../shared/agentSkills'
 import type { AgentFileReference } from '../../shared/agentFiles'
-import type { AgentActivity } from '../../shared/agentActivity'
-import { immutableActivities, immutableUpdates, isImmutableActivity, isImmutableActivities, isImmutableModels, subscribeActivitySnapshots } from './activitySnapshots'
-import { FollowupStore, followupDigest, isWaitingWakeUp, UNKNOWN_TURN, WATCHER_STOP_PAUSE, type QueuedFollowup } from './followups'
+import { AGENT_VIDEO_PART_BYTES, type AgentActivity, type AgentActivityMedia, type AgentVideoMimeType } from '../../shared/agentActivity'
+import { readVideo } from './shownMedia'
+import { immutableUpdates, isImmutableModels, subscribeActivitySnapshots } from './activitySnapshots'
+import { FollowupStore, followupDigest, isWaitingWakeUp, UNKNOWN_TURN, WATCHER_STOP_PAUSE, type MovedPrompt, type QueuedFollowup } from './followups'
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, stat } from 'node:fs/promises'
+import { stat } from 'node:fs/promises'
 import { isAbsolute, join, resolve } from 'node:path'
+import { makeProjectFolder, projectFolderKey } from './projectFolders'
+import type { ProjectAddition } from '../../shared/watcherHost'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import {
   agentConfigurationSchema, agentAttachmentHandlesSchema, agentAttachmentHandleSchema, agentAttachmentSchema, attachmentDigestSchema, AGENT_MAX_ATTACHMENTS, agentThreadOptionsSchema, agentThreadDraftSchema, agentDeliverySchema,
-  providerUpgradeSchema, defaultAgentConfiguration, PROVIDER_REJECTED_ACTION, PROVIDER_RESULT_UNCONFIRMED, PROJECT_FOLDER_MISSING, THREAD_SETTINGS_UNRECONCILED, EMPTY_AGENT_HOST, PROVIDER_LABELS, providerConnectionNotice, isSubscriptionReasoning, agentDeliveryReceiptsSchema, MAX_DELIVERED_DRAFTS, enabledThreadProviders, selectInstalledProviders, capabilitiesForThread, isThreadProviderConnected, providerIdSchema, threadSummaryOf, summarizeThread, lastUserMessageIdOf, noProviderRefusal, isVisualMessage,
-  type AgentMessage, type AgentRequest, type AgentThreadDetail, type AgentThreadDetailDelta, type AgentThreadDetailUpdate, type ProviderId, type AgentModel, type AgentRuntimeMode, type AgentAttachmentHandle, type AgentAttachmentUpload, type AgentAttachmentContent, type AgentAttachmentPreviewRequest, type AgentAttachmentPreviewResult, type AgentCommand, type AgentConfiguration, type AgentDelivery, type AgentFollowup, type AgentThreadDraft, type AgentHostSnapshot, type AgentProject, type AgentState, type AgentThread, type AgentThreadSummary, type ProviderClientUpdate, type SubscriptionProvider,
+  providerUpgradeSchema, defaultAgentConfiguration, PROVIDER_REJECTED_ACTION, PROVIDER_RESULT_UNCONFIRMED, STEER_NOT_TAKEN, PROJECT_FOLDER_MISSING, THREAD_SETTINGS_UNRECONCILED, EMPTY_AGENT_HOST, PROVIDER_LABELS, providerConnectionNotice, isSubscriptionReasoning, agentDeliveryReceiptsSchema, MAX_DELIVERED_DRAFTS, enabledThreadProviders, selectInstalledProviders, capabilitiesForThread, isThreadProviderConnected, providerIdSchema, threadSummaryOf, summarizeThread, lastUserMessageIdOf, noProviderRefusal,
+  type AgentThreadOptions, type AgentMessage, type AgentRequest, type AgentThreadDetail, type AgentThreadDetailUpdate, type ProviderId, type AgentModel, type AgentRuntimeMode, type AgentAttachmentHandle, type AgentAttachmentUpload, type AgentAttachmentFileUpload, type AgentAttachmentContent, type AgentAttachmentPreviewRequest, type AgentAttachmentPreviewResult, type AgentThreadMediaRequest, type AgentThreadMediaResult, type AgentThreadMediaPartRequest, type AgentThreadMediaPart, type AgentCommand, type AgentConfiguration, type AgentDelivery, type AgentFollowup, type AgentThreadDraft, type AgentHostSnapshot, type AgentProject, type AgentState, type AgentThread, type AgentThreadSummary, type SubscriptionProvider,
 } from '../../shared/agents'
 import type { BabysitNews } from './babysitNews'
 import { BABYSITTING_RETIRED, BABYSIT_REFUSALS, type Babysitter } from './babysitting'
 import { pullRequestAddress } from '../../shared/gitPullRequests'
-import { queuedWakeUpText, isAnyRestartNews, isDelegationNews, isDelegationOnlyWakeUp, isHiddenWakeUp, isLimitRestartNews, isRestartNews, isWatcherNews, isWatcherOnlyWakeUp, watcherNewsAsks, watcherWakeUpNote, type WakeUpNews } from './wakeUp'
+import { queuedWakeUpText, isAnyRestartNews, isCoordinationNews, isCoordinationOnlyWakeUp, isDelegationNews, isDelegationOnlyWakeUp, isHiddenWakeUp, isLimitRestartNews, isRestartNews, isWatcherNews, isWatcherOnlyWakeUp, watcherNewsAsks, watcherWakeUpNote, type WakeUpNews } from './wakeUp'
+import { HostThreadIndex, PositionQueue, type HostThreadsChange, type HostThreadsView } from './hostThreadIndex'
+export type { HostThreadsChange, HostThreadsView } from './hostThreadIndex'
+import type { CoordinationCommand, CoordinationControlHooks } from './threadCoordination'
 import { watcherWakeUpShown, watcherWakeUpsAsShown } from './watcherNews'
 import { HiddenWakeUpSettlements, hiddenEvents, hiddenWakeUpStep, type HiddenWakeUpOutcome } from './hiddenWakeUp'
 import { samePlainValue, withoutHiddenWakeUps } from './hiddenWakeUpDisplay'
@@ -30,32 +41,45 @@ import type { UsagePromptRecorder } from './usageService'
 import { isUsageProviderId } from '../../shared/usageDashboard'
 import type { WatcherEvent } from '../../shared/watcherNews'
 import type { CheckpointObservation, PullRequestObservation } from './watcherEvidence'
+import { fitSpeed } from '../../shared/workerRoles'
 import { nearestReasoningEffort, resolveNewThreadPermission } from '../../shared/newThreadDefaults'
 import { AtomicJsonStore } from '../storage/atomicJsonStore'
 import type { AgentCredentials } from './credentials'
+import type { AntigravityRuntime } from './antigravityInstall'
+import { antigravitySignInChanged, guardAntigravityPath, restartAntigravity } from './antigravitySignIn'
 import { classifyRiskyAction, mayGrantLocally, REMOTE_PERMISSION_DENIED, UNPAIRED_CLIENT_ERROR, type Authority } from './authority'
 import { desktopWindowClient, RequestAnswerCheckRefusal, type ClientIdentity } from './hostService'
-import type { AgentHost, AgentHostCommand, PromptImage, StartHandoverSent, ThreadReadPurpose } from './host'
+import type { AgentHost, AgentHostCommand, PromptImage, StartHandoverSent, ThreadHistorySource, ThreadReadPurpose } from './host'
 import type { AgentReasoner } from './reasoning'
 import { addTurnContext, type ActiveTurn, type TurnRecorder } from './turns'
 import { FirstOutputWatches, lendSendStages, SendStageClock } from './sendStages'
 import { noteThreadsReplaced } from '../../shared/threadListPatches'
 import { ThreadChangesDrift, ThreadMap, verifyingThreadChanges, type ActivityChangesSubscription, type AgentHostChanges } from './threadChanges'
-import { isThreadArchived, isThreadClosed, isThreadTurnRunning, isWatcherWakeUpTurn, isWorkspaceThreadSettled } from '../../shared/threadActivity'
+import { isThreadArchived, isThreadClosed, isThreadTurnRunning, isUnsentThread, isWatcherWakeUpTurn, isWorkspaceThreadSettled } from '../../shared/threadActivity'
 import { maintainProviderRecovery, retireLegacyProvider, stripRetiredEndpoint } from './providerRetirement'
-import { clientVersionOf, compareClientVersions, isComparableVersion } from './clientVersions'
-import { compareMuseVersions } from './museClientInstall'
-import { CLIENT_CHECK_INTERVAL_MS, locateClient as locateClientOnDisk, ProviderClients } from './providerClients'
+import { ClientUpdates } from './clientUpdates'
+import { ThreadTitles } from './threadTitles'
+import { DetailRevisions } from './detailRevisions'
+import { DetailSends } from './detailSends'
+// Tests still import this from here; the follow-up that moves them removes this line.
+export { TITLE_WRITE_CLOSING_WAIT_MS } from './threadTitles'
+import { ProviderClients } from './providerClients'
 import { opencodeFolders } from './opencodeServer'
 import { resolveModel } from '../../shared/modelCatalog'
 import { validatePromptAttachments, validateThreadOptions } from './threadOptions'
+import { NextTurnChoices, pressedOnto, stillToChange, type NextTurnChoice, type NextTurnOptions } from './nextTurnChoices'
+import { RoutedSends, type RouterEvent } from './routedSend'
+import { DEFAULT_MODEL_ROUTER, type ModelRouterSettings } from '../../shared/modelRouter'
+import { compactionPending } from '../../shared/compaction'
 import { AttachmentPreviews } from './attachmentPreviews'
 import { AttachmentStore, inlineStager, type StageInline } from './attachmentStore'
 import type { ThreadTitleExchange } from '../llm/threadTitle'
 import type { NextPromptHooks } from './nextPrompts'
 import { requestQuestionsDigest, type BindRequestDraftDecision } from './requestDrafts'
 import { requestDraftProvider, requestDraftQuestions } from '../../shared/requestDrafts'
-import { agentActivitySignature, applyAgentThreadDetailDelta, diffAgentThreadDetail, isAgentThreadDetailDelta, mergeAgentThreadDetailUpdates } from '../../shared/agentThreadDetail'
+import { AGENT_STATE_BROADCAST_INTERVAL_MS, realPublishScheduler, type PublishScheduler } from './statePublishers'
+// Tests still import these from here; the follow-up that moves them removes this line.
+export { AGENT_STATE_BROADCAST_INTERVAL_MS, AGENT_STATE_PUBLISH_INTERVAL_MS, coalesceAgentStatePublishes, coalesceAgentThreadDetailPublishes, type CoalescedAgentStatePublisher, type CoalescedThreadDetailPublisher, type PublishScheduler } from './statePublishers'
 import { resolveFilesBinding } from '../files/binding'
 import { THREAD_SCOPED_COMMAND_TYPES } from '../../shared/threadLanes'
 import type { FilesBinding } from '../files/service'
@@ -69,21 +93,27 @@ import { NATIVE_FORKS, START_HANDOVER_UNREADABLE, startsThread } from '../../sha
 import { FailuresSeen } from './failuresSeen'
 import { BRING_BACK_UNSUPPORTED } from '../../shared/bringChangesBack'
 import { RequestWaits } from './requestWaits'
+import { CommandSummaries, type CommandSummaryWrite } from './commandSummaries'
 import { FinishedUnread, settledIn } from './finishedUnread'
+import { ThreadSnoozes } from './threadSnoozes'
 import { PrototypeReady } from './prototypeReady'
 import { PrototypeQuestions, startTimer, type PrototypeSendBack } from './prototypeQuestions'
 import { withoutLegacyManagement, type HostAnswerTarget, type HostAttachmentFile, type HostAttachmentFileRequest } from '../../shared/hostProtocol'
 import { agentCommandSchema } from '../../shared/agents'
 import type { WatcherCommand, WatcherCommandOrigin, WatcherControlHooks } from './watcherCommands'
 import type { DelegationCommand, DelegationControlHooks } from './delegation'
-import { threadClearHold, threadDelegators, type ThreadClearFacts } from './threadClearing'
+import type { CouncilControlHooks, CouncilCoordinatorCommand } from '../council/councilService'
+import type { AutomationControlHooks, AutomationCommand } from '../automation/taskRuns'
+import { threadClearHold, threadDelegators, unsentThreadRemovable, type ThreadClearFacts, type UnsentThreadFacts } from './threadClearing'
 import { quietLongerThan, THREAD_CLEAR_MAX, threadClearKeptWords, threadQuietSince, type ThreadClearKept, type ThreadClearKeptReason, type ThreadClearPreview } from '../../shared/threadClear'
-import { watcherRecordSchema, emptyWatcherRecord, type WatcherRecord, type WatcherThreadTarget } from '../../shared/watcher'
-import { isImageAttachment, parsePublicProviderEntityId, threadProviderOf } from '../../shared/agents'
+import { watcherRecordSchema, type WatcherRecord, type WatcherRequest, type WatcherThreadTarget } from '../../shared/watcher'
+import { answerImageCarrier, isImageAttachment, parsePublicProviderEntityId, SCREENSHOT_WRONG_TYPE, threadProviderOf } from '../../shared/agents'
+import { attachedFileRelativePath, attachedFilesNote, saveAttachedFiles } from './attachedFiles'
 import { isResumeNoteText } from '../../shared/restartResume'
-import { isLimitRestartNoteText } from '../../shared/limitRestart'
+import { isLimitRestartNoteText, type ScheduledRestart } from '../../shared/limitRestart'
+import { failedTurnReason } from '../../shared/threadFailures'
 import type { LimitRestart } from './limitRestart'
-import { migrateWatcherRecord, prunePromptTurns, WATCHER_PROMPT_TURNS_KEPT, watcherRecordForDisk } from './watcherRecords'
+import { migrateWatcherRecord, WatcherRecords } from './watcherRecords'
 
 /** One shared empty array stands in for every shell thread's history; the clone that follows copies nothing. */
 const EMPTY_MESSAGES: AgentMessage[] = []
@@ -92,122 +122,14 @@ const EMPTY_MESSAGES: AgentMessage[] = []
 class AnswerDeliveryUnconfirmed extends Error {
   delivered = false
 }
+/** A prompt the provider took whose echo was not yet in its state; the banner it raised goes once the echo arrives. */
+class SendUnconfirmed extends Error {
+  constructor(readonly commandId: string) { super('The provider has not confirmed this user message in its state. Refresh to reconcile the existing send; it will not be replayed.') }
+}
 const EMPTY_ACTIVITIES: AgentActivity[] = []
 /** Stands in for a certified catalog while the shell is cloned; the catalog itself goes in afterwards, shared. */
 const EMPTY_MODELS: AgentModel[] = []
 const EMPTY_THREADS: AgentThread[] = []
-/**
- * The coordinator's host snapshot's threads, read without a walk of its list (ADR-0016, #925 step 5): Watcher's and
- * delegation's passes look threads up here rather than search the list for each. Only ever for the host snapshot it was
- * asked of (`AgentControl.hostThreadsOf`), and only while the coordinator holds that snapshot.
- */
-export interface HostThreadsView {
-  /** The thread with this ID, the first a search of the list finds. */
-  thread(id: string): AgentThread | undefined
-  /** Where the thread with this ID is in the list, the first place a search finds it. */
-  position(id: string): number | undefined
-  /** The threads that name this one as the thread that delegated them (ADR-0081), in no order. */
-  delegatedFrom(parentId: string): ReadonlySet<string> | undefined
-  /** Watcher's conversations, current and earlier. */
-  readonly watcherKinds: ReadonlySet<string>
-  /** Whether a thread names a host other than this one, which a look-up by this host's ID would not find as a search does. */
-  readonly foreign: boolean
-}
-/**
- * What an accept of thread changes changed in the host snapshot (#925 step 5), handed to Watcher with the snapshot it
- * made. Each thread it does not name is the very record `from` listed, in the same place.
- */
-export interface HostThreadsChange {
-  /** The host snapshot the change was made from. A reader that last read another reads this one whole. */
-  readonly from: AgentHostSnapshot
-  /** The threads shown again, in display order: the records the host snapshot now lists. */
-  readonly threads: readonly AgentThread[]
-  /** Each named thread's record as `from` listed it; a thread `from` did not list has none. */
-  readonly previous: ReadonlyMap<string, AgentThread>
-}
-/**
- * The host snapshot's threads by ID and by position, for the very list they were read from (#925). An accept of thread
- * changes keeps it up to date as it patches the list; any other list is indexed afresh the first time it is read. It is
- * also how Watcher and delegation read the host's threads without a walk of the list (`HostThreadsView`, #925 step 5).
- */
-class HostThreadIndex implements HostThreadsView {
-  readonly byId = new Map<string, AgentThread>()
-  readonly at = new Map<string, number>()
-  /** Threads that carry hidden wake-ups, which the detail broadcast keeps projections for. */
-  readonly hidden = new Set<string>()
-  /** Watcher's conversations, shown again whenever Watcher's requests move. */
-  readonly watcherKinds = new Set<string>()
-  /** The threads each thread delegated to, by its ID. */
-  private readonly children = new Map<string, Set<string>>()
-  /** Threads that name a host other than the host snapshot's own. */
-  private readonly elsewhere = new Set<string>()
-  /**
-   * `list` is the list the host snapshot carries; `raw` the same threads in a list of the index's own, which a change
-   * copies and replaces threads in. `hostId` is the host snapshot's own.
-   */
-  constructor(public list: readonly AgentThread[], public raw: AgentThread[], readonly hostId: string | undefined) {}
-  get foreign(): boolean { return this.elsewhere.size > 0 }
-  thread(id: string): AgentThread | undefined { return this.byId.get(id) }
-  position(id: string): number | undefined { return this.at.get(id) }
-  delegatedFrom(parentId: string): ReadonlySet<string> | undefined { return this.children.get(parentId) }
-  /** Notes what a thread newly read into the index says, `previous` being the record it replaced, if any. */
-  note(thread: AgentThread, previous?: AgentThread): void {
-    if (thread.hiddenWakeUpMessageIds?.length) this.hidden.add(thread.id); else this.hidden.delete(thread.id)
-    if (isWatcherKind(thread)) this.watcherKinds.add(thread.id); else this.watcherKinds.delete(thread.id)
-    if (thread.hostId !== undefined && thread.hostId !== this.hostId) this.elsewhere.add(thread.id); else this.elsewhere.delete(thread.id)
-    if (previous?.delegatedBy === thread.delegatedBy) return
-    if (previous?.delegatedBy !== undefined) {
-      const siblings = this.children.get(previous.delegatedBy)
-      siblings?.delete(thread.id)
-      if (siblings?.size === 0) this.children.delete(previous.delegatedBy)
-    }
-    if (thread.delegatedBy === undefined) return
-    const siblings = this.children.get(thread.delegatedBy)
-    if (siblings) siblings.add(thread.id); else this.children.set(thread.delegatedBy, new Set([thread.id]))
-  }
-}
-const isWatcherKind = (thread: AgentThread): boolean => thread.kind === 'watcher' || thread.kind === 'watcher-history'
-/**
- * Thread IDs taken out in the order of their place, smallest first: a binary heap, so each push and pop costs the log of
- * what it holds. An ID already held is not held twice.
- */
-class PositionQueue {
-  private readonly heap: string[] = []
-  private readonly held = new Set<string>()
-  constructor(private readonly position: (id: string) => number) {}
-  push(id: string): void {
-    if (this.held.has(id)) return
-    this.held.add(id)
-    const heap = this.heap
-    heap.push(id)
-    for (let at = heap.length - 1; at > 0;) {
-      const parent = (at - 1) >> 1
-      if (this.position(heap[parent]!) <= this.position(heap[at]!)) break
-      ;[heap[parent], heap[at]] = [heap[at]!, heap[parent]!]
-      at = parent
-    }
-  }
-  pop(): string | undefined {
-    const heap = this.heap
-    if (!heap.length) return undefined
-    const top = heap[0]!
-    const last = heap.pop()!
-    if (heap.length) {
-      heap[0] = last
-      for (let at = 0; ;) {
-        const left = at * 2 + 1, right = left + 1
-        let least = at
-        if (left < heap.length && this.position(heap[left]!) < this.position(heap[least]!)) least = left
-        if (right < heap.length && this.position(heap[right]!) < this.position(heap[least]!)) least = right
-        if (least === at) break
-        ;[heap[least], heap[at]] = [heap[at]!, heap[least]!]
-        at = least
-      }
-    }
-    this.held.delete(top)
-    return top
-  }
-}
 /** The history every thread record a broadcast lists stands on: frozen, as the records that share it are. */
 const BROADCAST_MESSAGES = Object.freeze([]) as unknown as AgentMessage[]
 const BROADCAST_ACTIVITIES = Object.freeze([]) as unknown as AgentActivity[]
@@ -223,7 +145,9 @@ type WithHandles<C> = Omit<C, 'attachments'> & { readonly attachments?: readonly
 /** A send or steer as `dispatch` holds it: its images still handles, read only at the provider boundary. */
 type PromptWithHandles = WithHandles<Extract<AgentHostCommand, { type: 'send' }>> | WithHandles<Extract<AgentHostCommand, { type: 'steer' }>>
 /** What `dispatch` is handed: any host command, with a send's or steer's images as handles. */
-type DispatchCommand = Exclude<AgentHostCommand, { type: 'send' | 'steer' }> | PromptWithHandles
+/** An answer with the images dropped on its card (ADR-0176), which become words only once it is about to be sent. */
+type AnswerWithHandles = Extract<AgentHostCommand, { type: 'answer' }> & { readonly attachments?: readonly AgentAttachmentHandle[] }
+type DispatchCommand = Exclude<AgentHostCommand, { type: 'send' | 'steer' | 'answer' }> | PromptWithHandles | AnswerWithHandles
 /** An explicit composer packet owns this thread, question and revision before waiting for main's lane. */
 type ComposerContext = {
   composition: Extract<AgentCommand, { type: 'save-thread-draft' }>
@@ -249,19 +173,13 @@ function promptOf(command: DispatchCommand): PromptWithHandles | null {
   return command.type === 'send' || command.type === 'steer' ? command : null
 }
 /** A draft saved without an image its window still showed: the text is kept, the image is not. */
+/** A steer not taken whose message could not be saved back on the queue (#1408): kept, unsent, and tried again. */
+export const REQUEUE_NOT_SAVED = 'Could not save the follow-up queue. Your message is kept and was not sent. Sotto puts it back in the queue the next time this thread updates or Sotto restarts, once saving works again.'
 export const DRAFT_IMAGE_NOT_SAVED = 'An image in this draft is no longer kept, so the draft was saved without it. Your text was saved. Remove the image and attach it again.'
 const savedReceiptsSchema = z.array(agentDeliveryReceiptsSchema.element).max(MAX_DELIVERED_DRAFTS * 2)
 /** A dormant legacy singleton can be parked while stable uses its ordinary composer. */
 const dormantLegacyDraftSchema = z.object({ draft: z.string(), draftThreadId: z.string(), draftRequestId: z.string().nullable(),
   draftAttachments: savedAttachmentsSchema, manualDraftId: z.uuid().nullable(), composing: z.boolean() })
-/**
- * A held provider's choices, parked while stable uses an available provider; ordinary choices remain editable. Only
- * what was parked is read back: the configuration's defaults would otherwise fill in a provider and an effort it never had.
- */
-const dormantProviderConfigurationSchema = agentConfigurationSchema.pick({ defaultModelId: true, newThreadModelId: true }).partial().extend({
-  provider: providerIdSchema.optional(), newThreadReasoningEffort: agentConfigurationSchema.shape.newThreadReasoningEffort.unwrap().optional(),
-  enabled: z.boolean().optional(), newThreadRuntimeMode: agentConfigurationSchema.shape.newThreadRuntimeMode.nullable() })
-type DormantProviderConfiguration = z.infer<typeof dormantProviderConfigurationSchema>
 const savedSchema = z.object({
   watcher: z.preprocess(migrateWatcherRecord, watcherRecordSchema),
   providerUpgrade: providerUpgradeSchema.nullable().default(null),
@@ -283,6 +201,7 @@ const savedSchema = z.object({
   deliveries: z.array(agentDeliverySchema).default([]),
   /** The threads that finished while no client showed them, oldest first (ADR-0046). */
   finishedUnread: z.array(z.string()).default([]),
+  threadSnoozes: z.record(z.string(), z.string().datetime()).default({}),
   /** The prototypes the user opened a page of, or answered the question after, by thread and source, oldest first (ADR-0108). */
   prototypesCleared: z.array(z.object({ threadId: z.string(), source: z.string() })).default([]),
   /** When prototype-ready marks began on this computer, in milliseconds: older replies earn none (ADR-0108). */
@@ -291,6 +210,11 @@ const savedSchema = z.object({
   prototypesMarked: z.array(z.object({ threadId: z.string(), messageId: z.string(), createdAt: z.string() })).default([]),
   /** The failed threads a client has shown since they failed, or Dismiss all named, oldest first (ADR-0092). */
   failuresSeen: z.array(z.object({ threadId: z.string(), failure: z.string(), turn: z.string().optional(), since: z.number().optional() })).default([]),
+  /**
+   * The threads moving to another machine (#1178), with the sentence a send to one is refused with: the fence kept in the
+   * coordinator's own record, so it holds whatever the move's record says, even one that no longer reads.
+   */
+  moveFences: z.array(z.object({ threadId: z.string().min(1).max(512), words: z.string().min(1).max(600) }).strict()).max(10_000).optional(),
   composing: z.boolean(), outbox: z.array(z.object({
     id: z.string(), type: z.enum(['send', 'steer', 'create-project', 'create-thread', 'configure-thread', 'answer', 'interrupt', 'compact-thread']),
     provider: providerIdSchema.optional(),
@@ -306,17 +230,22 @@ const savedSchema = z.object({
   })),
 })
 type Saved = z.infer<typeof savedSchema>
+/** Reads `agents.json`. Exported for the cross-engine rollback test, which proves a Rust host's save of it reads here (ADR-0214). */
+export const parseSavedAgents = (input: unknown): Saved => savedSchema.parse(withoutLegacyManagement(input))
+/** What `agents.json` holds: the saved state but Watcher's record, which has a file of its own (`WATCHER_RECORD_FILE`). */
+type SavedRest = Omit<Saved, 'watcher'>
+/** Watcher's own file, `{ "watcher": record }`, its record checked once by `migrateWatcherRecord`. */
 /** A late echo can settle delivery without completing the user's choice to continue with a fresh message. */
 function setAsideUpdatesHeld(item: Pick<AgentDelivery, 'setAside' | 'updatesResumed'>): boolean {
   return item.setAside === true && item.updatesResumed !== true
 }
 /**
- * The sections of `agents.json` that are only ever replaced, never edited: the Watcher record (`mutateWatcher`) and the
- * receipt ledgers (`trimReceipts`). Together they are most of the file on a machine that has used Watcher, so each is
- * serialized once per object and its text kept with it (#1332). An object is frozen as its text is kept, so the text is
- * always what that object serializes to: a write into it throws rather than reaching the file late.
+ * The sections of `agents.json` that are only ever replaced, never edited: the receipt ledgers (`trimReceipts`). Each is
+ * serialized once per object and its text kept with it (#1332), as Watcher's record is in its own file. An object is
+ * frozen as its text is kept, so the text is always what that object serializes to: a write into it throws rather than
+ * reaching the file late.
  */
-const REPLACED_SECTIONS: ReadonlySet<string> = new Set<keyof Saved>(['watcher', 'deliveredDrafts', 'obsoleteDrafts', 'deliveredPromptDigests', 'answeredRequests'])
+const REPLACED_SECTIONS: ReadonlySet<string> = new Set<keyof SavedRest>(['deliveredDrafts', 'obsoleteDrafts', 'deliveredPromptDigests', 'answeredRequests'])
 /**
  * How a replaced section reads while the state is serialized around it. One already kept is replaced by a stand-in
  * string, read as `token` (`"key":` and the stand-in's own JSON); one not kept yet is serialized in place between two
@@ -353,18 +282,12 @@ function onlyPlace(whole: string, text: string): number | undefined {
 }
 /** A write handed to the store: the state it carries, as its text and by outbox, and its landing. */
 type QueuedWrite = { text: SavedText; outbox: Saved['outbox']; written: Promise<void> }
-const frozenSaved = new WeakSet<object>()
-/** Freezes saved data all the way down. Plain schema data, so every container is an array or a plain object. */
-function freezeSaved(value: unknown): void {
-  if (value === null || typeof value !== 'object' || frozenSaved.has(value)) return
-  frozenSaved.add(value)
-  for (const key of Object.keys(value)) freezeSaved((value as Record<string, unknown>)[key])
-  Object.freeze(value)
-}
+/** What a moving thread refuses (#1178): every command that would start, steer or answer a turn there. */
+const MOVE_FENCED_COMMANDS: ReadonlySet<AgentCommand['type']> = new Set(['send', 'manual-send', 'steer', 'steer-followup', 'queue-followup', 'answer', 'compact-thread', 'start-thread-session'])
 /** How long a delegation's hidden news waits after a send that surely did not go before it is tried again (ADR-0081). */
 const DELEGATION_NEWS_RETRY_MS = 10_000
-/** How long closing waits for a thread title still being written, so it is saved (#980). Quit never waits longer for one. */
-export const TITLE_WRITE_CLOSING_WAIT_MS = 2_000
+/** How long a thread made in this run stays unsent before the unsent sweep may remove it (ADR-0155). */
+const UNSENT_THREAD_GRACE_MS = 3_600_000
 /**
  * Babysitting's news of a pull request, told by what it holds rather than by what it is not, so news of a kind added
  * later is never taken for it when Restart stopped threads drops babysitting's from the queue (ADR-0144).
@@ -378,8 +301,6 @@ class WakeUpNoLongerDue extends Error {
  * What the coordinator asks of babysitting before a wake-up goes (ADR-0061 decision 9): whether each part may still go,
  * and whether the thread has Sotto's tool, which the wording names.
  */
-/** A copy of Watcher's record being changed (`watcherDraft`), and the record it was copied from. */
-export interface WatcherDraft { readonly from: Readonly<WatcherRecord>; readonly record: WatcherRecord }
 /** What the coordinator asks of resuming after a restart, and tells it (ADR-0076). */
 export interface RestartResumeHooks {
   /** Whether a resume note may still go: the feature and its setting are on. */
@@ -403,29 +324,6 @@ const PROMPT_NOT_SAVED = 'Could not save this prompt, so it was not sent. Check 
 const ATTACHMENT_UPKEEP_ERROR = 'Could not remove screenshots Sotto no longer needs. Nothing was lost. Check access to local storage.'
 /** Who a thread's log says answered when Sotto sent a prototype question back (ADR-0108): Sotto, on this host, and no user. */
 const PROTOTYPE_SEND_BACK_CLIENT: ClientIdentity = { clientId: 'sotto-prototype-send-back', user: '', transport: 'ipc' }
-/**
- * The first thing asked of a thread and the first answer it got, the only content a generated title is
- * written from. Automatic naming needs the thread to be at its first exchange and settled: a running turn
- * has no finished reply yet, and a thread that has moved on was named or left alone long ago. A requested
- * Regenerate still reads the same first exchange out of a longer history.
- */
-/** A thread still on the stand-in or a provider's name; absent on threads saved before Sotto recorded it. */
-function carriesDefaultTitle(thread: AgentThread): boolean {
-  return thread.titleSource === undefined || thread.titleSource === 'default'
-}
-function firstExchange(thread: AgentThread, trigger: 'automatic' | 'requested', messages: readonly AgentMessage[]): ThreadTitleExchange | null {
-  if (trigger === 'automatic' && thread.status === 'running') return null
-  // A first-message title says Sotto saw this thread begin, so a steer or a queued follow-up sent during the
-  // first turn does not stop it being named; any other thread is named only while it has said one thing.
-  if (trigger === 'automatic' && thread.titledFromFirstMessage !== true && messages.filter(message => message.role === 'user').length !== 1) return null
-  const prompt = messages.findIndex(message => message.role === 'user' && message.text.trim().length > 0)
-  if (prompt === -1) return null
-  // A visual's message is Sotto's words about a drawing, not the agent's reply, so a title is never written from it.
-  const reply = messages.slice(prompt + 1).find(message => message.role === 'assistant' && !isVisualMessage(message) && message.text.trim().length > 0)
-  if (!reply) return null
-  return { prompt: messages[prompt]!.text, reply: reply.text }
-}
-
 /**
  * The providers the user has turned off once `off` are turned off and `on` turned on, in the stable provider order.
  * What a headless host leaves alone when it starts (ADR-0036).
@@ -451,45 +349,11 @@ function connectionRefusal(snapshot: AgentHostSnapshot, provider: ProviderId | u
   if (!snapshot.connected) return snapshot.error || fallback
   return undefined
 }
-/** Where a client's last update left it, carried over a new reading: its state and what that run said. */
-function outcomeOf(before: ProviderClientUpdate): Partial<ProviderClientUpdate> {
-  const kept: Partial<ProviderClientUpdate> = { state: before.state }
-  for (const key of ['error', 'ranAt', 'step', 'failure', 'printed'] as const) if (before[key] !== undefined) Object.assign(kept, { [key]: before[key] })
-  return kept
-}
-/**
- * Whether a client's last update still describes a new reading of it: the same version installed, measured against the
- * same release. A newer release makes the client behind again, and "is now 2.1.287" would hide 2.1.288. A registry that
- * could not be read moves nothing.
- */
-const outcomeHolds = (before: ProviderClientUpdate, reading: ProviderClientUpdate): boolean =>
-  before.installed === reading.installed && (reading.published === undefined || reading.published === before.published)
-/**
- * Whether `release` is newer than the one the user put away with Not now, so the card comes back. A client that was not
- * behind then has no release put away, and any release it is behind now is new.
- */
-function newerThanDismissed(provider: ProviderId, release: string, dismissed: string | undefined): boolean {
-  if (dismissed === undefined) return true
-  if (provider === 'muse') return (compareMuseVersions(dismissed, release) ?? (release === dismissed ? 0 : -1)) < 0
-  return isComparableVersion(release) && isComparableVersion(dismissed) ? compareClientVersions(release, dismissed) > 0 : release !== dismissed
-}
-/** Whether two lists of client readings say the same thing, whenever each was checked. */
-function sameClientReadings(left: readonly ProviderClientUpdate[] | undefined, right: readonly ProviderClientUpdate[] | undefined): boolean {
-  if (left === right) return true
-  if (!left || !right || left.length !== right.length) return false
-  const said = (reading: ProviderClientUpdate): string =>
-    JSON.stringify(Object.entries(reading).filter(([key]) => key !== 'checkedAt').sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))
-  return left.every((reading, index) => said(reading) === said(right[index]!))
-}
-/** A new reading with a client's last update on it. A registry not read this time leaves the release that update was measured against. */
-const withOutcome = (reading: ProviderClientUpdate, before: ProviderClientUpdate): ProviderClientUpdate => ({
-  ...reading, ...reading.published === undefined && before.published !== undefined ? { published: before.published } : {}, ...outcomeOf(before),
-})
 
 /** Owns manual commands and durable dispatch intent across all host adapters. */
 import type { GitRefsPage, GitRefsRequest } from '../../shared/gitRefs'
 import type { GitChangedFiles, GitChangedFilesRequest } from '../../shared/gitChangedFiles'
-import type { GitPullRequestRead, GitPullRequestRequest } from '../../shared/gitPullRequests'
+import type { GitPullRequestListRead, GitPullRequestListRequest, GitPullRequestRead, GitPullRequestRequest } from '../../shared/gitPullRequests'
 
 const GIT_COMMAND_TYPES = ['git-action', 'git-pull', 'bring-changes-back', 'git-switch-branch', 'git-init', 'git-publish', 'git-pull-request-action', 'git-link-pull-request', 'git-unlink-pull-request', 'git-checkout-pull-request'] as const
 type GitCommand = Extract<AgentCommand, { type: (typeof GIT_COMMAND_TYPES)[number] }>
@@ -502,7 +366,7 @@ type BabysitCommand = Extract<AgentCommand, { type: 'babysit-pull-request' | 'st
 const readBeforeSend = (sendMessageId: string | undefined): ThreadReadPurpose => ({ beforeSend: true, ...(sendMessageId ? { sendMessageId } : {}) })
 
 /**
- * A settings change that sets only a model, an effort or fast mode holds nothing back while its result is unknown: at worst a
+ * A settings change that sets only a model, an effort or speed holds nothing back while its result is unknown: at worst a
  * turn runs on the model before, which the thread's chip shows, and the adapter asks for the wanted one again before its next
  * turn (#1192; Zach's rule that nothing blocks sending another message or changing the model). A change that sets a
  * permission mode or a provider mode still holds the thread, since a turn under a wider mode than the user chose could
@@ -511,7 +375,7 @@ const readBeforeSend = (sendMessageId: string | undefined): ThreadReadPurpose =>
 function holdsNothingBack(item: { readonly type: string; readonly options?: Readonly<Record<string, unknown>> | undefined }): boolean {
   if (item.type !== 'configure-thread' || !item.options) return false
   const keys = Object.keys(item.options).filter(key => item.options![key] !== undefined)
-  return keys.length > 0 && keys.every(key => key === 'modelId' || key === 'reasoningEffort' || key === 'fastMode')
+  return keys.length > 0 && keys.every(key => key === 'modelId' || key === 'reasoningEffort' || key === 'fastMode' || key === 'speed')
 }
 
 export class AgentControl {
@@ -534,52 +398,73 @@ export class AgentControl {
    * not a prompt never diverts a send into the queue or holds a queued follow-up back.
    */
   private readonly threadPrompts = new Map<string, number>()
+  /** Threads a Send of a saved draft (`sendDraft`) is on its way to, kept observed as `threadPrompts` are. */
+  private readonly draftSends = new Map<string, number>()
   private readonly pumping = new Set<string>()
   private state: AgentState
-  private outbox: Saved['outbox'] = []
-  private readonly pendingSetAsideDeliveries = new Map<string, AgentDelivery>()
-  private watcher: WatcherRecord = emptyWatcherRecord()
+  private outboxEntries: Saved['outbox'] = []
   /**
-   * Whether the record may hold prompt turns nothing reads, as one loaded from a file saved before they were let go of
-   * can. Every change lets go of them, so only loading sets this.
+   * The commands main holds for dispatch. An entry keeps its thread's provider session live (CONTEXT.md, live-session set),
+   * so the set is refreshed whenever the entries change, and a thread whose last entry went is let go to the reaper.
    */
-  private watcherUnpruned = false
-  private readonly watcherMessageDisplay: WatcherMessageDisplay | undefined
+  private get outbox(): Saved['outbox'] { return this.outboxEntries }
+  private set outbox(next: Saved['outbox']) { this.outboxEntries = next; this.refreshLiveSessions() }
+  /** The live-session set as last sent to the host, so an unchanged one is not sent again. */
+  private liveSessionsSent: string | undefined
+  private readonly pendingSetAsideDeliveries = new Map<string, AgentDelivery>()
   private watcherHooks: WatcherControlHooks | undefined
   /** Delegation between threads (ADR-0081), given only while the Owl feature is on. */
   private delegationHooks: DelegationControlHooks | undefined
+  /** Parent-to-parent thread coordination (ADR-0216), given only while its Owl feature is on. */
+  private coordinationHooks: CoordinationControlHooks | undefined
+  /** The Council (ADR-0177), given only while its Owl feature is on: the threads it follows, and its prompts' identities. */
+  private councilHooks: CouncilControlHooks | undefined
+  private automationHooks: AutomationControlHooks | undefined
+  private automationIds = ''
   private readonly watcherOrigins = new WeakMap<object, WatcherCommandOrigin>()
+  /** A `create-project` or `create-thread` that `create-owlet` runs (ADR-0213): the owlet a thread is made as, or true for its project. */
+  private readonly owletStarts = new WeakMap<object, AgentOwlet | true>()
+  private readonly owletsMaking = new Set<string>()
   /** Delegation's own commands, among the machine commands above: they never reach delegation as the user's or Watcher's. */
   private readonly delegationOrigins = new WeakSet<object>()
   /** Idle compaction's own commands (ADR-0127), among the machine commands above: Sotto's, never the user's or Watcher's. */
   private readonly idleCompactions = new WeakSet<object>()
+  /** Each thread's choice kept for its next turn (ADR-0192), present only while `next-turn-choice` is on. */
+  private readonly nextTurns = new NextTurnChoices()
+  /** Model routing's sends (ADR-0207): the classifier call and each thread's last pick live in `routedSend.ts`. */
+  private readonly routedSends = new RoutedSends({
+    thread: threadId => this.thread(threadId), models: () => this.state.host.models, settings: () => this.dependencies.modelRouter?.() ?? DEFAULT_MODEL_ROUTER,
+    classify: async (target, prompt, signal) => await this.dependencies.host.writeShortTextOn?.(target, prompt, signal) ?? null,
+    configure: (threadId, modelId, reasoningEffort) => this.configureRouted(threadId, modelId, reasoningEffort),
+    userChoiceWaits: threadId => { const choice = this.nextTurns.waiting(threadId)?.options ?? this.nextTurns.sent(threadId); return choice?.modelId !== undefined || choice?.reasoningEffort !== undefined },
+    publish: () => this.publish(), logEvent: name => this.dependencies.modelRouterLog?.(name),
+  })
+  /** The commands that send a kept choice, among the machine commands above: Sotto's, never the user's or Watcher's. */
+  private readonly nextTurnSends = new WeakSet<object>()
   watcherPhoneExclusions(): { threadIds: string[]; projectIds: string[] } {
     const identities = [...this.watcher.current ? [this.watcher.current] : [], ...this.watcher.history,
       ...this.watcher.creation ? [this.watcher.creation.identity] : []]
     return { threadIds: identities.map(row => row.target.threadId), projectIds: identities.map(row => row.projectId) }
   }
-  /** A copy of the Watcher record to change. It is plain schema data, so its containers are copied and its strings kept. */
-  watcherRecord(): WatcherRecord { return clonePlainData(this.watcher) }
-  /**
-   * The Watcher record itself, for a caller that only reads it. Every change replaces the record rather than editing it
-   * (mutateWatcher, start), so what this hands out never changes under its holder. Watcher's observe pass reads the
-   * record per thread on every update; copying it each time cost main more than the rest of the pass.
-   */
-  watcherRecordView(): Readonly<WatcherRecord> { return this.watcher }
-  /**
-   * A copy of the record to change over several steps before handing it to `mutateWatcher`, for a caller that must read
-   * its own earlier steps on the way, as Watcher's observe pass does after a takeover. One copy serves the whole change.
-   */
-  watcherDraft(): WatcherDraft { return { from: this.watcher, record: this.watcherRecord() } }
-  /** Whether a change with nothing new would still change the record, by letting go of prompt turns nothing reads. */
-  watcherNeedsPruning(): boolean { return this.watcherUnpruned }
+  /** Shows the host's threads again, so Watcher's conversations are shown through the requests they show now. */
+  private reshowWatcherConversations(): void {
+    if (this.disposed) return
+    const incoming = this.incoming
+    if (incoming?.rest) this.acceptSnapshot({ ...incoming.rest, threads: incoming.threads() } as AgentHostSnapshot, true)
+    else if (this.dependencies.host.workspaceSnapshot) this.acceptSnapshot(this.dependencies.host.workspaceSnapshot())
+  }
   /** The deliveries and follow-ups the shell names, read without copying every thread to reach them. */
   watcherSendRecords(): { readonly deliveries: readonly Readonly<AgentDelivery>[]; readonly followups: readonly Readonly<AgentFollowup>[] } {
     return { deliveries: (this.state.deliveries ?? []).filter(item => this.threadAvailable(item.threadId)),
       followups: (this.state.followups ?? []).filter(item => this.threadAvailable(item.threadId)) }
   }
-  /** Whether a message is a brief delegation sent, so Watcher never takes it for the user's own message. */
-  delegationMessage(messageId: string): boolean { return this.delegationHooks?.ownsMessage?.(messageId) === true }
+  /** Whether a message is a brief delegation, Council, peer coordination or a scheduled task sent, so Watcher never takes it for the user's own message. */
+  delegationMessage(messageId: string): boolean {
+    return this.delegationHooks?.ownsMessage?.(messageId) === true
+      || this.councilHooks?.ownsMessage(messageId) === true
+      || this.coordinationHooks?.ownsMessage(messageId) === true
+      || this.automationHooks?.ownsMessage(messageId) === true
+  }
   /**
    * What `delegationMessage` answers from, as a number that moves when a message stops being a brief, delegation is
    * turned on or off, or another delegation takes its place (#925 step 5).
@@ -587,30 +472,10 @@ export class AgentControl {
   delegationBriefsRevision(): number {
     const hooks = this.delegationHooks
     if (hooks !== this.briefsHooks) { this.briefsHooks = hooks; this.briefsHooksTurn++ }
-    return this.briefsHooksTurn * 1_000_000_000 + (hooks?.briefsRevision?.() ?? 0)
+    return this.briefsHooksTurn * 1_000_000_000 + (hooks?.briefsRevision?.() ?? 0) + (this.coordinationHooks?.messagesRevision() ?? 0)
   }
   private briefsHooks: DelegationControlHooks | undefined
   private briefsHooksTurn = 0
-  updateWatcher(update: (record: WatcherRecord) => void): Promise<void> {
-    if (this.dependencies.watcherEnabled !== true) throw new Error('Watcher is available in Sotto Owl.')
-    this.mutateWatcher(update)
-    return this.persist()
-  }
-  /** Changes the record. A draft (`watcherDraft`) is changed in place of a fresh copy, and only while it is of this record. */
-  mutateWatcher(update: (record: WatcherRecord) => void, draft?: WatcherDraft): void {
-    if (draft && draft.from !== this.watcher) throw new Error('The Watcher record changed while a change to it was being made.')
-    const next = (draft ?? this.watcherDraft()).record; update(next)
-    // Stable keeps Watcher's record whole (ADR-0072); only Owl, where Watcher runs, lets go of the turns nothing reads.
-    if (this.dependencies.watcherEnabled === true) prunePromptTurns(next)
-    // Watcher's observe pass offers an update on every streamed chunk, and most change nothing. Checking the record again
-    // costs more than copying it, and both grow with every prompt and wake-up Watcher has had, so an unchanged record stays.
-    if (isDeepStrictEqual(next, this.watcher)) { this.watcherUnpruned = false; return }
-    this.watcher = watcherRecordSchema.parse(next)
-    // The parse made every container afresh, so freezing it reaches nothing the caller still holds.
-    freezeSaved(this.watcher)
-    this.watcherUnpruned = false
-    this.watcherMessageDisplay?.update(this.watcher.requests)
-  }
   useWatcher(hooks: WatcherControlHooks): () => void {
     if (this.dependencies.watcherEnabled === true) this.watcherHooks = hooks
     return () => { if (this.watcherHooks === hooks) { this.watcherHooks = undefined; this.refreshWatcherObservation() } }
@@ -641,6 +506,106 @@ export class AgentControl {
     const parsed = agentCommandSchema.parse(command); guard(); this.watcherOrigins.set(parsed, { guard }); this.delegationOrigins.add(parsed)
     return this.admitCommandShell(parsed)
   }
+  /** Parent-to-parent coordination hooks (ADR-0216). Returns the unhook. */
+  useCoordination(hooks: CoordinationControlHooks): () => void {
+    this.coordinationHooks = hooks
+    this.refreshCoordinationObservation()
+    return () => { if (this.coordinationHooks === hooks) { this.coordinationHooks = undefined; this.refreshCoordinationObservation() } }
+  }
+  /** A guarded send or steer sent by parent-to-parent coordination (ADR-0216). Never answers requests or changes permissions. */
+  commandFromCoordination(command: CoordinationCommand, guard: () => void): Promise<AgentState> {
+    if (!this.coordinationHooks || !['manual-send', 'steer'].includes(command.type)) throw new Error('Parent-thread coordination cannot answer requests or change permissions.')
+    const parsed = agentCommandSchema.parse(command); guard(); this.watcherOrigins.set(parsed, { guard })
+    return this.admitCommandShell(parsed)
+  }
+  /** The Council's own hooks (ADR-0177): every snapshot, the threads it follows, and its prompts' identities. Returns the unhook. */
+  useCouncil(hooks: CouncilControlHooks): () => void {
+    this.councilHooks = hooks
+    this.refreshCouncilObservation()
+    return () => { if (this.councilHooks === hooks) { this.councilHooks = undefined; this.refreshCouncilObservation() } }
+  }
+  /**
+   * A command the Council sends on the user's behalf (ADR-0177): making a seat's thread, a stage's prompt, Stop, or
+   * settling it with its Council. It carries a main-owned guard, asked again as it dispatches, and is never taken for the
+   * user's own command, so it answers nothing and changes no permission.
+   */
+  commandFromCouncil(command: CouncilCoordinatorCommand, guard: () => void): Promise<AgentState> {
+    if (!this.councilHooks || !['create-thread', 'manual-send', 'interrupt', 'settle-thread', 'configure-thread'].includes(command.type)) throw new Error('The Council cannot answer requests or change permissions.')
+    // It changes a thread's effort for the fairness check and back, and nothing else of its settings: never its permission.
+    if (command.type === 'configure-thread' && (command.modelId !== undefined || command.runtimeMode !== undefined || command.providerMode !== undefined || command.speed !== undefined
+      || command.fastMode !== undefined || command.reasoningEffort === undefined)) throw new Error('The Council changes only a thread\'s effort.')
+    const parsed = agentCommandSchema.parse(command); guard(); this.watcherOrigins.set(parsed, { guard })
+    return this.admitCommandShell(parsed)
+  }
+  /** Scheduled tasks' own hooks (ADR-0218), shaped as the Council's. Returns the unhook. */
+  useAutomation(hooks: AutomationControlHooks): () => void {
+    this.automationHooks = hooks; this.refreshAutomationObservation()
+    return () => { if (this.automationHooks === hooks) { this.automationHooks = undefined; this.refreshAutomationObservation() } }
+  }
+  /** A scheduled task's own create, send or Stop (ADR-0218), guarded as the Council's are: never an answer or a permission. */
+  commandFromAutomation(command: AutomationCommand, guard: () => void): Promise<AgentState> {
+    if (!this.automationHooks || !['create-thread', 'manual-send', 'interrupt'].includes(command.type)) throw new Error('A scheduled task cannot answer requests or change permissions.')
+    const parsed = agentCommandSchema.parse(command); guard(); this.watcherOrigins.set(parsed, { guard })
+    return this.admitCommandShell(parsed)
+  }
+  refreshAutomationObservation(): void {
+    const ids = (this.automationHooks?.observedThreadIds() ?? []).join(',')
+    if (this.automationIds !== ids) { this.automationIds = ids; this.observe() }
+  }
+  private councilObservedIds = ''
+  /** The Council's threads to observe changed: they join the observed set, so their turns are read as they move on. */
+  refreshCouncilObservation(): void {
+    const ids = (this.councilHooks?.observedThreadIds() ?? []).join('\n')
+    if (this.councilObservedIds === ids) return
+    this.councilObservedIds = ids; this.observe()
+  }
+  /**
+   * A move's own command (#1178, ADR-0105 decision 7): creating the move's new thread from its incoming ref and sending its
+   * first prompt, on the machine it moves to, and settling the source on the machine it leaves. It carries a main-owned
+   * guard, asked again as it dispatches, and is never taken for the user's own command, so it answers nothing and changes
+   * no permission.
+   */
+  commandFromMove(command: Extract<AgentCommand, { type: 'create-thread' | 'manual-send' | 'interrupt' | 'settle-thread' }>, guard: () => void): Promise<AgentState> {
+    // A move called off with Keep it here (#1178 part 4) stops and settles the thread it made.
+    if (!['create-thread', 'manual-send', 'interrupt', 'settle-thread'].includes(command.type)) throw new Error('A move cannot answer requests or change permissions.')
+    const parsed = agentCommandSchema.parse(command); guard(); this.watcherOrigins.set(parsed, { guard })
+    return this.admitCommandShell(parsed)
+  }
+  /**
+   * Threads moving to another machine (#1178, ADR-0105 decision 7), with the sentence a send to one is refused with. The
+   * move's own record decides; this only refuses the user's, Watcher's and delegation's sends, wake-ups and the queue's
+   * pump for them while it holds. Read once per command and per pump, never copied.
+   */
+  private readonly moveFences = new Map<string, string>()
+  /** The record has been read at start, so a fence set or lifted from now on is saved; one set before joins what it kept. */
+  private moveFencesRead = false
+  /** Fences the thread at once, and resolves once the fence is in the coordinator's own record; rejects when that write fails. */
+  async fenceForMove(threadId: string, words: string): Promise<void> {
+    this.moveFences.set(threadId, words)
+    if (this.moveFencesRead && !this.disposed) await this.persist()
+  }
+  /** The move was given back or finished: the thread takes sends again, and its queue goes on. */
+  async liftMoveFence(threadId: string): Promise<void> {
+    if (!this.moveFences.delete(threadId)) return
+    this.pumpFollowups()
+    if (this.moveFencesRead && !this.disposed) await this.persist()
+  }
+  /** The threads fenced for a move, as the coordinator's own record keeps them. */
+  fencedForMove(): readonly string[] { return [...this.moveFences.keys()] }
+  /** The sentence a thread fenced for a move refuses sends with, or undefined while it is not fenced. */
+  moveFenceOf(threadId: string): string | undefined { return this.moveFences.get(threadId) }
+  /** The commands a moving thread refuses: everything that would start or steer a turn there. */
+  private moveFenceRefusal(command: AgentCommand, threadId: string | null | undefined): string | undefined {
+    if (!threadId || !this.moveFences.size) return undefined
+    return MOVE_FENCED_COMMANDS.has(command.type) ? this.moveFences.get(threadId) : undefined
+  }
+  /**
+   * Why a thread cannot move now for what its queue and deliveries hold: a send on its way or unconfirmed, or anything
+   * waiting in its queue, Sotto's own news included, which would otherwise go to it after it moved. Null when nothing does.
+   */
+  moveHoldReason(threadId: string): CheckoutPendingWork | null {
+    return this.pendingThreadWorkReason(threadId) ?? (this.followupStore.peek().items.some(item => item.threadId === threadId) ? 'pending-work' : null)
+  }
   /**
    * Idle compaction's own command (ADR-0127): native compaction of one quiet thread, on that thread's lane. It carries a
    * main-owned guard, asked again as it dispatches, is never taken for the user's own command, and neither raises nor
@@ -656,7 +621,7 @@ export class AgentControl {
   hostView(): Readonly<AgentHostSnapshot> { return this.state.host }
   /** Whether the user has words or images waiting in this thread's composer: typing there pauses delegated sends (ADR-0081). */
   hasUserDraft(threadId: string): boolean {
-    return (this.state.threadDrafts ?? []).some(draft => draft.threadId === threadId && (draft.text.trim() !== '' || (draft.attachments?.length ?? 0) > 0))
+    return (this.state.threadDrafts ?? []).some(draft => draft.threadId === threadId && (draft.text.trim() !== '' || (draft.attachments?.length ?? 0) > 0 || (draft.files?.length ?? 0) > 0 || (draft.skills?.length ?? 0) > 0))
       || this.state.draftThreadId === threadId && this.hasDraft()
   }
   private delegationObservedIds = ''
@@ -666,11 +631,19 @@ export class AgentControl {
     if (this.delegationObservedIds === ids) return
     this.delegationObservedIds = ids; this.observe()
   }
+  private coordinationObservedIds = ''
+  /** Peer coordination's target threads to observe changed: they join the observed set while exchanges are open. */
+  refreshCoordinationObservation(): void {
+    const ids = JSON.stringify(this.coordinationHooks?.observedThreadIds() ?? [])
+    if (this.coordinationObservedIds === ids) return
+    this.coordinationObservedIds = ids; this.observe()
+  }
   /**
    * Authenticated phone user input; its origin stays private to this command and the main-owned request. A steer, a
-   * follow-up and its removal reach only Watcher's own thread, which a phone's ordinary commands never reach (#1229).
+   * follow-up and its removal reach only Watcher's own thread, which a phone's ordinary commands never reach (#1229), and
+   * so does Stop on Watcher's own turn from its box (October 31, 2026).
    */
-  commandFromWatcherPhone(command: Extract<AgentCommand, { type: 'send' | 'steer' | 'queue-followup' | 'remove-followup' }>, origin: WatcherCommandOrigin, client: ClientIdentity): Promise<AgentState> {
+  commandFromWatcherPhone(command: Extract<AgentCommand, { type: 'send' | 'steer' | 'queue-followup' | 'remove-followup' | 'interrupt' }>, origin: WatcherCommandOrigin, client: ClientIdentity): Promise<AgentState> {
     if (!this.watcherHooks || !origin.phoneOrigin || client.transport !== 'socket'
       || client.clientId !== origin.phoneOrigin.clientId || this.hostId() !== origin.phoneOrigin.hostId) throw new Error('Watcher phone input is unavailable.')
     if (command.type !== 'send' && this.state.host.threads.find(thread => thread.id === command.threadId)?.kind !== 'watcher') throw new Error('Watcher phone input is unavailable.')
@@ -680,13 +653,25 @@ export class AgentControl {
   }
   /**
    * Whether a paired iPhone may still give Watcher instructions on this computer: still paired, and phones still admitted.
-   * The phone listener answers it while it runs; with none, a phone's queued follow-up waits rather than go (#1229).
+   * Each listener that serves Watcher's phone page answers it while it runs: the phone listener for every client, and the
+   * local apps' listener (ADR-0180) only for the client it paired, leaving any other unanswered. While none answers, a
+   * phone's queued follow-up waits rather than go (#1229).
    */
-  private phoneAdmission: ((clientId: string) => boolean) | undefined
-  useWatcherPhoneAdmission(admits: (clientId: string) => boolean): () => void {
-    this.phoneAdmission = admits
+  private readonly phoneAdmissions = new Set<(clientId: string) => boolean | undefined>()
+  useWatcherPhoneAdmission(admits: (clientId: string) => boolean | undefined): () => void {
+    this.phoneAdmissions.add(admits)
     this.pumpFollowups()
-    return () => { if (this.phoneAdmission === admits) this.phoneAdmission = undefined }
+    return () => { this.phoneAdmissions.delete(admits) }
+  }
+  /** Yes when a listener admits the client, no when one refuses it and none admits it, and unknown while none answers. */
+  private phoneAdmitted(clientId: string): boolean | undefined {
+    let answer: boolean | undefined
+    for (const admits of this.phoneAdmissions) {
+      const said = admits(clientId)
+      if (said === true) return true
+      if (said === false) answer = false
+    }
+    return answer
   }
   /**
    * The live guard of a phone's follow-up for Watcher, rebuilt from its saved origin wherever it is asked: the phone is
@@ -695,7 +680,7 @@ export class AgentControl {
    */
   private phoneFollowupGuard(origin: NonNullable<QueuedFollowup['phoneOrigin']>): () => void {
     return () => {
-      if (origin.hostId !== this.hostId() || this.phoneAdmission?.(origin.clientId) !== true) {
+      if (origin.hostId !== this.hostId() || this.phoneAdmitted(origin.clientId) !== true) {
         throw new Error('The iPhone that queued this message for Watcher is no longer paired with this computer. Nothing was sent.')
       }
     }
@@ -730,17 +715,127 @@ export class AgentControl {
     const parsed = agentCommandSchema.parse(command); guard(); this.watcherOrigins.set(parsed, { guard, userAnswer: true })
     return this.commandShell(parsed, client, decisionId)
   }
+  /**
+   * An answer on a card of Watcher's own question (#2228): Watcher's service takes it, as the user's own choice, and no
+   * provider hears it. A phone needs its answers grant, as for any card.
+   */
+  private async answerWatcherQuestion(command: Extract<AgentCommand, { type: 'answer' }>, client: ClientIdentity): Promise<AgentState> {
+    try { this.watcherOrigins.get(command)?.guard(); this.guardClientGrant(client) } catch (error) { return { ...this.reply(), error: error instanceof Error ? error.message : UNPAIRED_CLIENT_ERROR } }
+    const error = await this.watcherHooks!.answerOwnQuestion!(command.threadId, command).catch(() => 'Sotto could not take this answer. Nothing was sent. Answer it again.')
+    return { ...this.reply(), error }
+  }
   /** User-requested setup only, never exposed as a tool. */
-  commandForWatcherRoom(command: Extract<AgentCommand, { type: 'create-project' | 'create-thread' | 'configure-thread' }>, connectionGuard?: () => void): Promise<AgentState> {
+  commandForWatcherRoom(command: Extract<AgentCommand, { type: 'create-project' | 'create-thread' | 'configure-thread' }>, connectionGuard?: () => void, keptSpeed?: true): Promise<AgentState> {
     if (!this.watcherHooks) throw new Error('Watcher is unavailable.')
     // `userSetup` lets a command pass a prompt set aside, so only setup may carry it, whatever a caller's type allows.
     if (!['create-project', 'create-thread', 'configure-thread'].includes(command.type)) throw new Error('Watcher\'s room only sets up Watcher. Nothing was sent.')
     const parsed = agentCommandSchema.parse(command)
     const guard = () => { connectionGuard?.(); if (this.disposed) throw new Error('Sotto is stopping.') }
-    guard(); this.watcherOrigins.set(parsed, { guard, userSetup: true })
+    guard(); this.watcherOrigins.set(parsed, { guard, userSetup: true, ...(parsed.type === 'create-thread' && keptSpeed ? { keptSpeed: true as const } : {}) })
     return this.admitCommandShell(parsed)
   }
+  /**
+   * Adds a folder on this machine as a project for a worker Sotto placed here (#1690): a copy of the start's repository it
+   * found or cloned. A project that already has the folder is reused. It carries a guard as Sotto's own commands do, so it
+   * is never taken for the user's command, leaves the window's selection where it is and announces nothing. Resolves with
+   * the project's ID; a refusal rejects with its words.
+   */
+  async addProjectForPlacement(title: string, path: string): Promise<string> {
+    return (await this.addProjectForWatcher({ title, path, useExisting: true })).projectId
+  }
+  /**
+   * Watcher's add_project on this machine (ADR-0073, November 12, 2026), and Sotto's own setup above: the coordinator's own
+   * `create-project`, as Add project and New project run it, without moving the window's selection or announcing anything.
+   * A new folder with no path goes in the default projects directory under the title. Resolves with the project, and
+   * whether a project already had the folder; a refusal rejects with its words.
+   */
+  async addProjectForWatcher(input: ProjectAddition, allowed?: () => void): Promise<{ projectId: string; path: string; title: string; known: boolean }> {
+    const parsed = agentCommandSchema.parse({ type: 'create-project', ...input })
+    const provider = this.state.configuration.provider
+    const directory = this.state.configuration.projectsDirectory
+    const path = input.path || (directory ? join(directory, input.title) : '')
+    const find = () => path && isAbsolute(path) ? this.state.host.projects.find(item => projectFolderKey(item.path) === projectFolderKey(path) && (!item.providerId || item.providerId === provider)) : undefined
+    const before = find()
+    // A new folder a project already has is that project, so a retry after its first call made it answers as that one did.
+    if (before && !input.useExisting) return { projectId: before.id, path: before.path, title: before.title, known: true }
+    // `allowed` is Watcher's: checked again before the folder is made and before the provider hears of it.
+    const guard = () => { if (this.disposed) throw new Error('Sotto is stopping.'); allowed?.() }
+    guard(); this.watcherOrigins.set(parsed, { guard })
+    const answer = await this.admitCommandShell(parsed)
+    if (answer.error) throw new Error(answer.error)
+    const project = find()
+    if (!project) throw new Error('The project did not appear in the list. Try again.')
+    return { projectId: project.id, path: project.path, title: project.title, known: before?.id === project.id }
+  }
+  /** Where new projects go by default, as the user configured it; empty for none. Read without copying the state. */
+  projectsDirectory(): string { return this.state.configuration.projectsDirectory }
   hasWatcherQueue(operationIds: ReadonlySet<string>): boolean { return this.followupStore.peek().items.some(item => item.watcherOperationId && operationIds.has(item.watcherOperationId)) }
+  /**
+   * Holds the user's own messages waiting for a Watcher that is about to be replaced (#1735), so none goes to it once its
+   * turn ends; `moveWatcherQueue` then moves them to the new one. Should the replacement not happen, they say how to send them.
+   */
+  async holdWatcherQueue(threadId: string): Promise<void> {
+    await this.followupStore.pauseUserPrompts(threadId, 'Paused while a new Watcher started. If none started, resume the queue to send it.', () => true)
+    this.syncFollowups(); this.publish()
+  }
+  /**
+   * A new Watcher takes the user's messages to the one it replaced that have not gone (#1735): queued, paused, failed or
+   * not confirmed, each moved to its queue, paused, so the user sends or removes it there and nothing goes twice. Says
+   * which drafts moved, when each was queued and whether it may have arrived.
+   */
+  async moveWatcherQueue(from: string, to: string): Promise<MovedPrompt[]> {
+    const moved = await this.followupStore.moveUserPrompts(from, to,
+      'This was waiting for the last Watcher. Resume the queue to send it to this one, or remove it.',
+      'The last Watcher did not confirm this message, so it may have reached it. Check that conversation in Watcher history before you resume the queue.')
+    if (moved.length) { this.syncFollowups(); this.observe(); await this.persist(); this.publish() }
+    return moved
+  }
+  /**
+   * What the user left in a replaced Watcher's message box, a send the provider refused put back there included, goes to
+   * the new Watcher's box (#1735). When the user has already begun one there, it goes to the new Watcher's queue instead,
+   * paused, so nothing they wrote stays behind. Says where it went, or false when nothing moved.
+   */
+  async moveWatcherDraft(from: string, to: string): Promise<'box' | 'queue' | false> {
+    const draft = this.state.threadDrafts?.find(item => item.threadId === from)
+    if (!draft || !draft.text.trim() && !draft.attachments.length) return false
+    // A draft whose send has not failed may yet arrive: copied, it could go twice, so it stays with the last Watcher.
+    if ((this.state.deliveries ?? []).some(item => item.threadId === from && item.draftId === draft.draftId && item.status !== 'failed')
+      || this.outbox.some(item => item.threadId === from && item.draftId === draft.draftId)) return false
+    const begun = this.state.threadDrafts?.some(item => item.threadId === to && (item.text.trim() !== '' || item.attachments.length > 0)) === true
+    // Taken from the last Watcher's box before anything is awaited, so a second pass meanwhile finds nothing to move again.
+    // The single composer's fields hold the same words while it is that box, and a save would put them back there.
+    if (this.state.draftThreadId === from) this.clearDraft()
+    else this.discardThreadDraft(from)
+    if (begun) {
+      const draftId = randomUUID()
+      try {
+        await this.followupStore.enqueue({ threadId: to, draftId, text: draft.text, attachments: draft.attachments,
+          ...(draft.skills ? { skills: draft.skills } : {}), ...(draft.files ? { files: draft.files } : {}) }, true)
+        await this.followupStore.pauseUserPrompts(to, 'This was in the last Watcher’s message box. Resume the queue to send it to this one, or remove it.', item => item.draftId === draftId)
+      } catch (error) {
+        // Not queued: the words go back where they were, unless the user has begun another draft there since.
+        if (!this.state.threadDrafts?.some(item => item.threadId === from)) this.putThreadDraft(draft)
+        throw error
+      }
+      this.syncFollowups()
+    // putThreadDraft keeps its own copy, so none is made here.
+    } else this.putThreadDraft({ ...draft, threadId: to, draftId: randomUUID(), requestId: null, updatedAt: new Date().toISOString() })
+    await this.persist(); this.publish()
+    return begun ? 'queue' : 'box'
+  }
+  /**
+   * Whether the user's message to this thread sent straight to its provider, not through its queue, was never confirmed
+   * and not set aside: main keeps only its digest, so a new Watcher can say so but not carry it (#1735).
+   */
+  unconfirmedDirectSend(threadId: string): boolean {
+    const queued = new Set(this.followupStore.peek().items.filter(item => item.threadId === threadId).map(item => item.draftId))
+    return (this.state.deliveries ?? []).some(item => item.threadId === threadId && item.status === 'uncertain' && item.setAside !== true && !queued.has(item.draftId))
+  }
+  /** Whether a message of the user's to this thread is being written to its provider now, from its queue or sent at once. */
+  watcherFollowupSending(threadId: string): boolean {
+    return this.followupStore.peek().items.some(item => item.threadId === threadId && !item.wakeUp && !item.watcherOperationId && item.status === 'dispatching')
+      || (this.state.deliveries ?? []).some(item => item.threadId === threadId && (item.status === 'queued' || item.status === 'submitting'))
+  }
   async cancelWatcherQueue(operationIds: ReadonlySet<string>): Promise<void> {
     const failed = await this.followupStore.cancelWatcher(operationIds)
     // Watcher reads a queued send's failure from its item, which is gone now, so it hears the failure here instead.
@@ -749,6 +844,7 @@ export class AgentControl {
   }
   private readonly dormantThreadIds = new Set<string>()
   private readonly dormantWatcherIds = new Set<string>()
+  private readonly dormantOwletIds = new Set<string>()
   private readonly dormantThreadDrafts = new Map<string, Saved['threadDrafts'][number]>()
   private dormantLegacyDraft: Saved['dormantLegacyDraft']
   /** Each held provider's parked choices, by provider. */
@@ -759,14 +855,23 @@ export class AgentControl {
   private readonly dormantThreadProviders = new Map<string, ProviderId>()
   /** The providers held to Owl on this run, read once at start (ADR-0072). */
   private readonly held: HeldProviders
-  private threadAvailable(id: string | null | undefined): boolean { return !id || !this.dormantThreadIds.has(id) }
+  private threadAvailable(id: string | null | undefined): boolean { return !id || !this.dormantThreadIds.has(id) && !this.dormantOwletIds.has(id) }
   private dormantRefusal(id: string | null | undefined): string {
     if (id && this.dormantWatcherIds.has(id)) return 'Watcher is available in Sotto Owl. Open an Owl build to continue. Nothing was sent.'
-    return heldProviderRefusal((id ? this.dormantThreadProviders.get(id) : undefined) ?? firstHeldProvider(this.held))
+    if (id && this.dormantOwletIds.has(id)) return OWLETS_HELD
+    return heldProviderRefusal(id ? this.dormantThreadProviders.get(id) : undefined)
   }
   private providerAvailable(provider: string): boolean { return !this.held.has(provider as ProviderId) }
   private availableProviders(): ProviderId[] { return providerIdSchema.options.filter(provider => this.providerAvailable(provider)) }
   private readonly store: AtomicJsonStore<Saved>
+  readonly watcherRecords: WatcherRecords
+  private get watcher(): Readonly<WatcherRecord> { return this.watcherRecords.view() }
+  /**
+   * When the newest save's write of `agents.json` was handed to its store. Each is handed after the one before it, so the
+   * store, which writes in the order it is handed writes, lands them in the order the saves were made; none waits for an
+   * earlier one to land.
+   */
+  private agentsHanded: Promise<void> = Promise.resolve()
   private persistedDrafts = new Map<string, string>()
   /** Clients may retire their recovery copy only after this exact obsolete-ID snapshot reaches disk. */
   private persistedObsoleteDrafts: NonNullable<AgentState['obsoleteDrafts']> = []
@@ -784,6 +889,8 @@ export class AgentControl {
   private queuedWrite: QueuedWrite | undefined
   /** Thread settings changes being dispatched now: the outbox entries that were added inside this dispatch. */
   private readonly settingsDispatching = new Set<string>()
+  /** New projects the provider definitely refused, by project ID, so create-project takes back the folder it made (#704). */
+  private readonly refusedProjects = new Set<string>()
   /**
    * Settings entries the provider confirmed inside their own dispatch, whose removal is not on disk yet. Dropping
    * one is the only change such a write would carry, so it waits for the next write that carries anything else.
@@ -798,24 +905,10 @@ export class AgentControl {
   private readonly listeners = new Set<(state: AgentState) => void>()
   private readonly accountChecks = new Map<SubscriptionProvider, Promise<void>>()
   private readonly clients: ProviderClients
-  private updatingClient: ProviderId | null = null
-  /** The client updates waiting behind `updatingClient`, one at a time on this machine (#480). */
-  private readonly clientLine: ProviderId[] = []
-  /** Whoever waits for a client's update to end: an `update-client` command, which answers when it has run. */
-  private readonly clientWaiters = new Map<ProviderId, { resolve: () => void; reject: (error: unknown) => void }[]>()
-  private clientLineRunning = false
-  /** Where each waiting client stood before it joined the line, so Cancel update puts it back. */
-  private readonly clientLineBefore = new Map<ProviderId, ProviderClientUpdate>()
-  /** How many checks of the installed clients are waiting on the registry and the disk right now. */
-  private clientChecks = 0
-  /** How many times the update line has changed each client's record, so a check that ran meanwhile knows its reading is older. */
-  private readonly clientLineMoves = new Map<ProviderId, number>()
-  /** The release each behind client was at when the user pressed Not now: only a newer one brings the card back. */
-  /** A check afresh asked for while the update line ran, which runs once the line is empty. */
-  private clientCheckOwed = false
-  private dismissedReleases = new Map<ProviderId, string>()
-  /** The check every machine runs every five minutes while Sotto is open (ADR-0042). */
-  private clientCheckTimer: ReturnType<typeof setInterval> | null = null
+  private readonly clientUpdates: ClientUpdates
+  private readonly titles: ThreadTitles
+  /** Each shown thread's detail revision, and what it was read from. */
+  private readonly revisions: DetailRevisions
   private serial: Promise<unknown> = Promise.resolve()
   private unsubscribe: (() => void) | null = null
   private reconnect: ReturnType<typeof setTimeout> | null = null
@@ -868,12 +961,17 @@ export class AgentControl {
   private answeredRequests: Saved['answeredRequests'] = []
   /** Ephemeral view interest; never persisted, selected or granted assignment authority. */
   private viewedThreadIds: readonly string[] = []
+  /** When each thread made in this run was made, until it is sent to or goes, for the unsent sweep's hour (ADR-0155). */
+  private readonly madeThisRun = new Map<string, number>()
+  /** Shared snooze deadlines, gated by the host’s Owl answer (ADR-0175). */
+  private readonly threadSnoozes: ThreadSnoozes
   /** Threads that finished while no client showed them; what a client shows is what it observes (ADR-0046). */
   private readonly finishedUnread: FinishedUnread
   /** Failed threads a client has shown since they failed, or the user dismissed; their rows read Done (ADR-0092). */
   private readonly failuresSeen: FailuresSeen
   /** When each pending request started waiting, stamped as it is first shown (ADR-0135). */
   private readonly requestWaits: RequestWaits
+  private readonly commandSummaries: CommandSummaries | undefined
   /** The sends whose reply's first output the coordinator is watching for, to time it. */
   private readonly firstOutputs = new FirstOutputWatches()
   /**
@@ -894,7 +992,7 @@ export class AgentControl {
    */
   private readonly reshow = new Set<string>()
   /** The Watcher requests the shown records were made with: when they move, Watcher's conversations are shown again. */
-  private shownRequests: WatcherRecord['requests'] | undefined
+  private shownRequests: readonly WatcherRequest[] | undefined
   /** Set by a test before `start`: every publication is taken whole, as before #925, to hold the changes path to it. */
   private acceptsWhole = false
   private readonly verifyingChanges = verifyingThreadChanges()
@@ -919,71 +1017,43 @@ export class AgentControl {
    */
   private broadcastLast: { readonly from: readonly AgentThread[]; readonly shown: readonly AgentThread[]; readonly display: unknown; readonly revision: number; readonly hostId: string | undefined
     host?: AgentState['host'] } | undefined
-  /** The positions the last broadcast's list replaced in the one before it, or undefined when it listed every thread again. */
-  private broadcastReplaced: number[] | undefined
   private broadcastPatch: { readonly from: readonly AgentThread[]; to: readonly AgentThread[]; readonly ids: Set<string> } | null | undefined = null
   private readonly marksMoved = new Set<string>()
   private broadcastCancel: (() => void) | null = null
   private broadcastOpen = false
   private broadcastPending = false
-  private readonly detailListeners = new Set<(update: AgentThreadDetailUpdate) => void>()
-  /**
-   * Per thread: the version of the messages last handed out (see `detailMessageKeys`), the signature of the activity beside
-   * them, and the revision that stands for both.
-   */
-  private readonly activityDetailSignatures = new WeakMap<readonly AgentActivity[], string>()
-  private readonly detailRevisions = new Map<string, { messages: number; activities: string; revision: number }>()
-  private readonly certifiedDetailSignatures = new WeakMap<AgentActivity, string>()
-  private readonly certifiedDetailRevisions = new Map<string, { messages: number; activities: readonly AgentActivity[]; revision: number }>()
-  /**
-   * Per thread: each message's ID and its text, shown and attachment lengths as the last revision read them, and a version
-   * that moves whenever one of them did. A publish hands every message over as a new copy, so they are compared by value,
-   * in place, rather than written into a history-sized signature on every broadcast. Kept and dropped with the revisions.
-   */
-  private readonly detailMessageKeys = new Map<string, { epoch: string; ids: string[]; lengths: number[]; version: number }>()
-  private detailMessageVersions = 0
-  /** Clients may retain a closed pane's detail. Releasing its words never resets their revision. */
-  private readonly certifiedDetailCounters = new Map<string, number>()
-  /** The message count a thread's first exchange was last looked for at, so it is looked for once per arrival. */
-  private readonly titleChecked = new Map<string, number>()
-  private readonly publishedDetail = new Map<string, number>()
-  /**
-   * The history each detail target was last sent, undecorated, to diff the next one against. Bounded by
-   * the targets themselves: a thread that leaves the viewed set frees its snapshot on the next broadcast.
-   */
-  private readonly detailSnapshots = new Map<string, AgentThreadDetail>()
-  /** Threads already asked about this run, so a failure is not retried on every provider frame. */
-  private readonly titled = new Set<string>()
+  /** The details main sends each listener, and what each holds. */
+  private readonly sends: DetailSends
   /** Clearing commands and the automatic rule, one at a time (ADR-0140). */
   private clearing: Promise<unknown> = Promise.resolve()
   private readonly deletedListeners = new Set<(threadIds: readonly string[]) => void>()
-  private readonly titleWrites = new Set<Promise<void>>()
-  /** Set once closing has stopped waiting for title writes: a title that comes back after the final save is let go. */
-  private titleWritesLetGo = false
-  private letGoOfTitleWrites!: () => void
-  /** Settles when closing lets go of the title writes still running, so nothing that waits on one waits longer. */
-  private readonly titleWritesReleased = new Promise<null>(resolve => { this.letGoOfTitleWrites = () => resolve(null) })
-  /** Closing's one wait for title writes, so the runtime and `closed()` share the same two seconds. */
-  private closingTitleWait: Promise<void> | undefined
-  /** Threads seen this run with nothing said yet: their first message, when it comes, gives them a first-message title. */
-  private readonly awaitingFirstMessage = new Set<string>()
   /** The desktop window on this machine: the only client there is, and what an unattributed call means. */
   private readonly localClient: ClientIdentity = desktopWindowClient()
   constructor(private readonly dependencies: {
     directory: string; host: AgentHost; credentials: AgentCredentials; reasoner: AgentReasoner
+    reclaimAfterSettle?: (threadId: string) => Promise<AgentHostSnapshot>
     bindRequestDraftDecision?: BindRequestDraftDecision
     historyEnabled?: () => boolean
     /** Release gate only; the saved Watcher record is retained on either track. */
     watcherEnabled?: boolean
+    /** Dynamic threads' Owl answer (ADR-0191): where it is off, a saved mark stays whole and nothing sets one. */
+    dynamicThreadsEnabled?: boolean
+    /** Model routing's Owl answer (ADR-0207), and its settings as they stand: off, a saved mark stays whole and no send is routed. */
+    modelRouterEnabled?: boolean
+    /** Owlets' Owl answer (ADR-0213): off, a saved owlet stays whole and nothing makes or changes one. */
+    owletsEnabled?: boolean
+    modelRouter?: () => ModelRouterSettings
+    modelRouterLog?: (event: RouterEvent) => void
+    threadSnoozeEnabled?: boolean
     /** The providers held to Owl on this run (ADR-0072); absent holds every one while retaining Owl's saved choices. */
     heldProviders?: HeldProviders
-    /** Muse's answer alone, from before the held set; `heldProviders` wins. */
-    museEnabled?: boolean
     streamingPublishCost?: boolean
     /** Restart stopped threads (ADR-0144): the Owl answer, read once at start. With it, Watcher's sends count as Watcher's in Usage. */
     restartStoppedThreads?: boolean
     /** Numeric-only Owl history. It never gates or retries a provider send. */
     usage?: UsagePromptRecorder
+    /** Schedules a refused delegation-news retry, independently of broadcasts. */
+    delegationNewsLater?: (retry: () => void, delay: number) => void
     observeActiveThread?: boolean
     turns?: TurnRecorder
     authority?: Authority
@@ -994,6 +1064,8 @@ export class AgentControl {
      * that writes nothing and every failure resolve to. Absent here means no thread is ever named by Sotto.
      */
     writeThreadTitle?: (threadId: string, exchange: ThreadTitleExchange) => Promise<string | null>
+    /** Asks a thread's own provider for a command summary when the model sent none (ADR-0185). */
+    writeCommandSummary?: CommandSummaryWrite
     /**
      * The first-message title for a thread's first message: its opening words, given the moment it is sent so
      * the thread is not "New thread" while its first turn runs. `null` (generation off) leaves the stand-in;
@@ -1012,6 +1084,15 @@ export class AgentControl {
     missingAttachment?: string
     /** The Owl answer for attaching any file (ADR-0131), read once at start: the store keeps files that are not images. */
     attachAnyFile?: boolean
+    /** The Owl answer for images on question answers (ADR-0176), read once at start: an answer may carry images. */
+    answerImages?: boolean
+    /**
+     * The Owl answer for a choice for the next turn (ADR-0192), read once at start: a chip pressed while a thread works is
+     * kept for its next turn instead of refused.
+     */
+    nextTurnChoice?: boolean
+    /** The pictures this host's agents made or looked at (ADR-0170), present only while `inline-media` is on. */
+    threadMedia?: ThreadMediaStore
     /**
      * Which process this coordinator runs in. The headless host (`src/host/index.ts`) connects every provider
      * that is installed and signed in when it starts, except the ones the user turned off, and its refusals point
@@ -1032,15 +1113,20 @@ export class AgentControl {
      */
     babysittingRetired?: boolean
     /** What clearing did, as stable event names with a count or a reason's code; never a title, path or branch. */
-    logClear?: (event: 'threads-cleared' | 'thread-clear-kept', detail: string) => void
+    logClear?: (event: 'threads-cleared' | 'thread-clear-kept' | 'unsent-threads-removed', detail: string) => void
     /** Times a held prototype question and the minute after a send-back (ADR-0108); injectable so tests own the clock. */
     prototypeQuestionTimer?: (run: () => void, ms: number) => () => void
     /** The next prompt (ADR-0132): told when a thread starts or finishes, and when the user sends it something. Absent while its Owl feature is off. */
     nextPrompts?: NextPromptHooks
   }) {
     this.held = heldProvidersOption(dependencies)
-    this.watcherMessageDisplay = dependencies.watcherEnabled === true ? new WatcherMessageDisplay() : undefined
+    this.watcherRecords = new WatcherRecords({ directory: dependencies.directory, enabled: dependencies.watcherEnabled === true,
+      historyEnabled: () => dependencies.historyEnabled?.() !== false, disposed: () => this.disposed,
+      persist: () => this.persist(), reshow: () => this.reshowWatcherConversations() })
     this.followupStore = new FollowupStore(dependencies.directory, () => dependencies.historyEnabled?.() !== false, id => this.dependencies.watcherEnabled === true && [this.watcher.current, this.watcher.creation?.identity, ...this.watcher.history].some(item => item?.target.threadId === id), () => this.dependencies.watcherEnabled === true)
+    this.threadSnoozes = new ThreadSnoozes(dependencies.threadSnoozeEnabled === true, id => this.marksMoved.add(id), () => {
+      this.publish(); this.persistAfterSnapshots()
+    })
     this.finishedUnread = new FinishedUnread([], id => !this.threadAvailable(id), dependencies.nextPrompts)
     this.failuresSeen = new FailuresSeen([], id => !this.threadAvailable(id))
     this.requestWaits = new RequestWaits()
@@ -1050,7 +1136,28 @@ export class AgentControl {
     this.prototypeReady.onEvicted = id => { this.reshow.add(id); this.evictions?.push(id) }
     this.failuresSeen.onMoved = id => { this.marksMoved.add(id) }
     this.requestWaits.onMoved = id => { this.marksMoved.add(id) }
-    this.clients = dependencies.clients ?? new ProviderClients({ opencodeFolders: opencodeFolders(join(dependencies.directory, 'opencode')), cursorConfigDirectory: join(dependencies.directory, 'cursor', 'config') })
+    this.commandSummaries = dependencies.writeCommandSummary ? new CommandSummaries(dependencies.writeCommandSummary) : undefined
+    if (this.commandSummaries) {
+      this.commandSummaries.onMoved = id => { this.marksMoved.add(id) }
+      // Taken like a new snapshot, so the stored thread carries the outcome and every client is told.
+      this.commandSummaries.onChanged = () => { if (!this.disposed) this.acceptSnapshot(this.state.host) }
+    }
+    this.clients = dependencies.clients ?? new ProviderClients({ opencodeFolders: opencodeFolders(join(dependencies.directory, 'opencode')), cursorConfigDirectory: join(dependencies.directory, 'cursor', 'config'), antigravityDirectory: dependencies.directory })
+    this.clientUpdates = new ClientUpdates({
+      state: () => this.state, disposed: () => this.disposed, publish: () => this.publish(), say: text => this.say(text),
+      acceptSnapshot: snapshot => this.acceptSnapshot(snapshot), clients: this.clients, dependencies,
+      logHandoffFailure: provider => this.dependencies.logFailure?.('client-update-handoff-failed', provider),
+    })
+    this.titles = new ThreadTitles({
+      state: () => this.state, disposed: () => this.disposed, history: thread => this.threadHistory(thread),
+      acceptSnapshot: snapshot => this.acceptSnapshot(snapshot), persist: () => this.persist(), dependencies,
+    })
+    this.revisions = new DetailRevisions({ dependencies, shownLength: thread => this.detailShownLength(thread) })
+    this.sends = new DetailSends({
+      state: () => this.state, threadById: threadId => this.threadById(threadId), paneActivities: thread => this.paneActivities(thread),
+      presentedMessages: thread => this.presentedMessages(thread), revision: (thread, pane) => this.detailRevision(thread, pane),
+      certifiedActivitySignature: () => this.revisions.certifiedActivitySignature, decorate: host => this.attachmentPreviews.decorate(host), dependencies,
+    })
     this.state = {
       configuration: defaultAgentConfiguration(), connection: 'disconnected', host: structuredClone(EMPTY_AGENT_HOST),
       activeThreadId: null, activeProjectId: null, draft: '', draftThreadId: null, composing: false,
@@ -1082,7 +1189,7 @@ export class AgentControl {
       }
     }
 
-    if (this.dependencies.watcherEnabled !== true || this.held.size) {
+    if (this.dependencies.watcherEnabled !== true || this.held.size || this.dependencies.owletsEnabled !== true) {
       // The workspace retains special kinds that its public snapshots omit. They must be known before saved work is normalized.
       await this.dependencies.host.initialize?.()
       const dormant = this.dependencies.host.dormantThreadIds?.()
@@ -1091,9 +1198,13 @@ export class AgentControl {
       // The workspace's snapshot already omits these threads, so their providers come from the host that hid them.
       for (const [id, provider] of this.dependencies.host.dormantThreadProviders?.() ?? []) this.dormantThreadProviders.set(id, provider)
       if (this.dependencies.watcherEnabled !== true) for (const id of this.dependencies.host.watcherThreadIds?.() ?? []) this.dormantWatcherIds.add(id)
+      for (const id of this.dependencies.host.dormantOwletIds?.() ?? []) this.dormantOwletIds.add(id)
       const snapshot = this.dependencies.host.workspaceSnapshot?.()
       if (snapshot) this.shownSnapshot(snapshot)
     }
+    // Watcher's record is read from its own file; a store saved before it had one keeps it in `agents.json`, and the next
+    // save moves it across (ADR-0073, October 30, 2026 amendment).
+    await this.watcherRecords.readOwn()
     try {
       await retireLegacyProvider({ directory: this.dependencies.directory, parse: input => this.parseSaved(input),
         credentials: this.dependencies.credentials })
@@ -1104,12 +1215,9 @@ export class AgentControl {
       throw error
     }
     const saved = await this.store.read()
-    this.watcher = saved.watcher
-    freezeSaved(this.watcher)
-    this.watcherUnpruned = this.dependencies.watcherEnabled === true && (saved.watcher.promptTurns?.length ?? 0) > WATCHER_PROMPT_TURNS_KEPT
-    this.watcherMessageDisplay?.update(this.watcher.requests)
+    this.watcherRecords.restore(saved.watcher)
     if (this.dependencies.watcherEnabled !== true) {
-      const identities = [saved.watcher.current, saved.watcher.creation?.identity, ...saved.watcher.history]
+      const identities = [this.watcher.current, this.watcher.creation?.identity, ...this.watcher.history]
       for (const identity of identities) if (identity) { this.dormantThreadIds.add(identity.target.threadId); this.dormantWatcherIds.add(identity.target.threadId) }
     }
     // The store comes first: previews, drafts and the queue each name content it keeps, and older files carry
@@ -1119,8 +1227,12 @@ export class AgentControl {
     this.persistedDrafts = this.draftSignatures(images.threadDrafts)
     this.persistedObsoleteDrafts = saved.obsoleteDrafts
     await this.attachmentPreviews.load(this.stageInline)
-    const { outbox, manualDraftId, deliveredPromptDigests, answeredRequests, finishedUnread, failuresSeen, prototypesCleared, prototypesSince, prototypesMarked, watcher: _watcher, dormantLegacyDraft: _dormantLegacyDraft, dormantMuseConfiguration: _dormantMuseConfiguration, dormantProviderConfigurations: _dormantProviderConfigurations, ...restored } = saved
+    const { outbox, manualDraftId, deliveredPromptDigests, answeredRequests, finishedUnread, threadSnoozes, failuresSeen, prototypesCleared, prototypesSince, prototypesMarked, moveFences, watcher: _watcher, dormantLegacyDraft: _dormantLegacyDraft, dormantMuseConfiguration: _dormantMuseConfiguration, dormantProviderConfigurations: _dormantProviderConfigurations, ...restored } = saved
     void _watcher; void _dormantLegacyDraft; void _dormantMuseConfiguration; void _dormantProviderConfigurations
+    // Fences set before the record was read (the move's own record is read first) stand beside those it kept.
+    for (const fence of moveFences ?? []) if (!this.moveFences.has(fence.threadId)) this.moveFences.set(fence.threadId, fence.words)
+    this.moveFencesRead = true
+    this.threadSnoozes.restore(threadSnoozes)
     this.finishedUnread.restore(finishedUnread)
     this.prototypeReady.restore(prototypesCleared, prototypesSince, prototypesMarked)
     this.failuresSeen.restore(failuresSeen)
@@ -1143,7 +1255,7 @@ export class AgentControl {
     // A restart starts Watcher's news afresh (ADR-0073): what its hidden wake-up holds is untold again here, and the wake-up
     // leaves the queue only once that is saved, below, so a crash at any point leaves the news to be observed anew.
     const untold = new Set(this.followupStore.heldWatcherEvents().map(event => event.id))
-    if (untold.size && this.watcher.wakeEventIds?.some(id => untold.has(id))) this.mutateWatcher(record => { record.wakeEventIds = record.wakeEventIds!.filter(id => !untold.has(id)) })
+    if (untold.size && this.watcher.wakeEventIds?.some(id => untold.has(id))) this.watcherRecords.mutate(record => { record.wakeEventIds = record.wakeEventIds!.filter(id => !untold.has(id)) })
     this.syncFollowups()
     await this.dependencies.host.initialize?.()
     if (this.dependencies.host.workspaceSnapshot) this.state.host = this.shownSnapshot(this.dependencies.host.workspaceSnapshot())
@@ -1188,6 +1300,7 @@ export class AgentControl {
     // Watcher's news is untold on disk now, so its hidden wake-up may go. Unsaved, it stays, and is read as news waiting.
     if (written && untold.size) { await this.followupStore.dropWatcherNews(news => queuedWakeUpText(news, { tool: false })); this.syncFollowups() }
     await this.attachments.sweep(() => this.ownedAttachments())
+    await this.dependencies.threadMedia?.load().catch(() => undefined)
     this.maintenanceTimer = setInterval(() => {
       const pendingPrivacy = this.privacyCleanupPending
       void (pendingPrivacy ? this.privacyChanged() : this.maintainAttachments()).catch(() => {
@@ -1195,10 +1308,10 @@ export class AgentControl {
         this.publish()
       })
     }, 30_000)
-    // A client published while Sotto stays open is noticed within five minutes, on this computer and on every host,
+    // A client published while Sotto stays open is noticed within the hour, on this computer and on every host,
     // each running its own (ADR-0042). It never holds Sotto open.
-    this.clientCheckTimer = setInterval(() => { void this.backgroundClientCheck() }, CLIENT_CHECK_INTERVAL_MS)
-    this.clientCheckTimer.unref?.()
+    this.clientUpdates.startChecking()
+    this.titles.startRefreshing()
     this.updateCredentials()
     if (isSubscriptionReasoning(this.state.configuration.reasoning)) {
       // Native login/model discovery must not hold up dictation or the desktop window.
@@ -1224,7 +1337,7 @@ export class AgentControl {
   private subscribeHost(): void {
     const host = this.dependencies.host
     if (!host.subscribeActivityChanges || this.acceptsWhole) {
-      this.unsubscribe = subscribeActivitySnapshots(host, snapshot => this.acceptSnapshot(snapshot))
+      this.unsubscribe = subscribeActivitySnapshots(host, snapshot => { this.acceptSnapshot(snapshot) })
       return
     }
     const map = new ThreadMap({ verify: false })
@@ -1284,13 +1397,15 @@ export class AgentControl {
     // One display path for Watcher's own threads, in its pane, Copy and the phone alike: the user's messages without a line
     // Sotto put after them or a handover it put before them, and Watcher's replies without the reason line their
     // own-change line already shows.
-    snapshot = watcherRepliesAsShown(watcherMessagesAsTyped(watcherHandoversShown(snapshot, this.watcher.requests), watcherMessageRequests(this.watcher.requests)))
+    const requests = this.watcherRecords.requestsShown()
+    snapshot = watcherRepliesAsShown(watcherMessagesAsTyped(watcherHandoversShown(snapshot, requests), watcherMessageRequests(requests)), this.dependencies.dynamicThreadsEnabled === true)
     // A thread that began from another shows its first message as the user's words, with its handover beside them (#1028).
     if (this.dependencies.threadStartsEnabled === true) {
       const incoming = this.incoming
       snapshot = startHandoversShown(snapshot, gone && incoming ? id => this.threadAvailable(id) ? incoming.get(id) : undefined : undefined)
     }
     if (this.sottoRequests) snapshot = withSottoRequests(snapshot, this.sottoRequests.requests())
+    if (this.commandSummaries) snapshot = this.commandSummaries.decorate(snapshot, gone)
     // Each request is stamped with when its wait began as it is first shown (ADR-0135), Sotto's own included.
     return this.requestWaits.decorate(snapshot, gone)
   }
@@ -1383,7 +1498,7 @@ export class AgentControl {
     return task
   }
   /** A clearing command's answer: the shell as it is now, built only when a clearing command answers, with its outcome. */
-  private clearReply(outcome: Partial<AgentState>): AgentState { return { ...this.shell(), ...outcome } }
+  private clearReply(outcome: Partial<AgentState>): AgentState { return { ...this.reply(), ...outcome } }
   private clearCommand(command: Extract<AgentCommand, { type: 'preview-delete-thread' | 'delete-thread' | 'preview-clear-threads' | 'clear-threads' }>): Promise<AgentState> {
     if (this.dependencies.clearThreadsEnabled !== true) return Promise.resolve(this.clearReply({ error: 'Deleting threads is not available in this version of Sotto. Nothing was deleted.' }))
     const host = this.dependencies.host
@@ -1414,8 +1529,7 @@ export class AgentControl {
           const titles = this.clearTitles()
           const title = titles.get(command.threadId)?.title ?? ''
           const result = await host.deleteThreads!([command.threadId], { automatic: false, hold: id => this.clearHold(id),
-            worktree: { ...command.confirmedIgnored ? { confirmedIgnored: command.confirmedIgnored } : {}, ...command.confirmedItems ? { confirmedItems: command.confirmedItems } : {},
-              ...command.confirmedRepositories ? { confirmedRepositories: command.confirmedRepositories } : {} } })
+            worktree: confirmedWorktreeFiles(command) })
           if (!result.deleted.length) {
             const kept = result.kept[0]
             if (kept) this.logClear('thread-clear-kept', kept.reason)
@@ -1482,7 +1596,40 @@ export class AgentControl {
       if (ids.length) await this.clearThreads(ids, days, true)
     }).catch(() => { this.logClear('threads-cleared', 'failed') })
   }
-  private logClear(event: 'threads-cleared' | 'thread-clear-kept', detail: string): void {
+  /**
+   * Removes unsent threads no client holds (ADR-0155), through the deletion Clear settled threads uses (ADR-0140), so
+   * opening New thread anywhere and walking away leaves nothing behind. It rides the worktree sweep, at start and every
+   * hour, on every host, Owl or stable, and says nothing on screen. An unsent thread from before this run goes at its
+   * first sweep; one made in this run goes once it has stayed unsent for an hour.
+   */
+  removeUnsentThreads(): Promise<void> {
+    const host = this.dependencies.host
+    if (this.disposed || !host.deleteThreads) return Promise.resolve()
+    return this.clearSerially(async () => {
+      const projects = new Map(this.state.host.projects.map(project => [project.id, project]))
+      const unsent = new Set(this.state.host.threads.filter(thread => isUnsentThread(thread, projects.get(thread.projectId))).map(thread => thread.id))
+      // One sent to is no longer the sweep's; one still being made, not yet in the list, keeps its hour.
+      for (const [id, madeAt] of [...this.madeThisRun]) if (!unsent.has(id) && (this.threadById(id) || Date.now() - madeAt >= UNSENT_THREAD_GRACE_MS)) this.madeThisRun.delete(id)
+      const facts = this.unsentFacts()
+      const ids = [...unsent].filter(id => unsentThreadRemovable(this.threadById(id), facts))
+      if (!ids.length) return
+      // Asked again of each in its own lane, as it goes: a client that opened it or typed in it meanwhile keeps it.
+      const result = await host.deleteThreads!(ids, { automatic: true, hold: id => unsentThreadRemovable(this.threadById(id), this.unsentFacts()) ? null : 'working' })
+      if (!result.deleted.length) return
+      await this.forgetDeletedThreads(result.deleted)
+      this.logClear('unsent-threads-removed', String(result.deleted.length))
+      this.publish()
+    }).catch(() => { this.logClear('unsent-threads-removed', 'failed') })
+  }
+  private unsentFacts(): UnsentThreadFacts {
+    const now = Date.now()
+    const drafted = new Set((this.state.threadDrafts ?? []).filter(draft => draft.text.trim() !== '' || draft.attachments.length > 0 || (draft.files?.length ?? 0) > 0).map(draft => draft.threadId))
+    const delivered = new Set((this.state.deliveries ?? []).map(delivery => delivery.threadId))
+    return { ...this.clearFacts(),
+      held: id => this.viewedThreadIds.includes(id) || id === this.state.draftThreadId && this.hasDraft() || id === this.state.activeThreadId || drafted.has(id) || delivered.has(id),
+      old: id => now - (this.madeThisRun.get(id) ?? Number.NEGATIVE_INFINITY) >= UNSENT_THREAD_GRACE_MS }
+  }
+  private logClear(event: 'threads-cleared' | 'thread-clear-kept' | 'unsent-threads-removed', detail: string): void {
     try { this.dependencies.logClear?.(event, detail) } catch { /* Logging never stops a clear. */ }
   }
   /**
@@ -1499,7 +1646,8 @@ export class AgentControl {
     this.state.obsoleteDrafts = kept(this.state.obsoleteDrafts)
     if (this.state.followupReceipts) this.state.followupReceipts = kept(this.state.followupReceipts)
     this.deliveredPromptDigests = this.deliveredPromptDigests.filter(item => !gone.has(item.threadId))
-    for (const threadId of threadIds) { this.emptyDraftRevisions.delete(threadId); this.titled.delete(threadId) }
+    for (const threadId of threadIds) { this.emptyDraftRevisions.delete(threadId); this.titles.forget(threadId) }
+    this.routedSends.forget(...threadIds)
     if (this.state.draftThreadId && gone.has(this.state.draftThreadId)) this.clearDraft()
     if (this.state.activeThreadId && gone.has(this.state.activeThreadId)) this.state.activeThreadId = null
     this.viewedThreadIds = this.viewedThreadIds.filter(id => !gone.has(id))
@@ -1544,18 +1692,120 @@ export class AgentControl {
       && (this.state.deliveries ?? []).some(item => item.threadId === threadId && item.status === 'uncertain' && item.setAside !== true)
   }
   /** The existing pending-work guard's reason, so a refusal offers the recovery this work actually needs. */
-  pendingThreadWorkReason(threadId: string, { setAsideIgnored = false }: { readonly setAsideIgnored?: boolean } = {}): CheckoutPendingWork | null {
+  pendingThreadWorkReason(threadId: string, { setAsideIgnored = false, ignoreDraftId }: { readonly setAsideIgnored?: boolean; readonly ignoreDraftId?: string } = {}): CheckoutPendingWork | null {
     const released = (item: { readonly setAside?: boolean | undefined; readonly updatesResumed?: boolean | undefined }): boolean => item.setAside === true && (setAsideIgnored || item.updatesResumed === true)
     // A wake-up still waiting is Sotto's news, not the user's work: it holds nothing back until it starts to send.
     const items = this.followupStore.peek().items.filter(item => item.threadId === threadId && !isWaitingWakeUp(item))
-    const deliveries = (this.state.deliveries ?? []).filter(item => item.threadId === threadId && !released(item))
+    const deliveries = (this.state.deliveries ?? []).filter(item => item.threadId === threadId && item.draftId !== ignoreDraftId && !released(item))
     if (items.some(item => item.status === 'uncertain') || deliveries.some(item => item.status === 'uncertain')) return 'uncertain-send'
     if (items.some(item => item.status === 'failed')) return 'failed-followups'
     if (items.some(item => item.status === 'paused')) return 'paused-followups'
     // A model or effort change with no result holds nothing back, so another change the user asks for may follow it (#1192).
-    if (items.length || this.outbox.some(item => item.threadId === threadId && !released(item) && !holdsNothingBack(item))
+    if (items.length || this.outbox.some(item => item.threadId === threadId && item.draftId !== ignoreDraftId && !released(item) && !holdsNothingBack(item))
       || deliveries.some(item => ['queued', 'submitting'].includes(item.status) || setAsideUpdatesHeld(item))) return 'pending-work'
     return null
+  }
+  /**
+   * Whether a model, effort or speed change could go to this thread now with nothing of its own ahead of it: no turn, no
+   * request, a connected provider, and no send on its way or unconfirmed. Unlike `pendingThreadWorkReason`, what only
+   * waits in the queue does not count, so Watcher's choice kept for its next turn goes ahead of it (watcher.ts). A prompt
+   * the user set aside holds nothing, as for a model change from the room (#1325).
+   */
+  threadSettingsCanGo(threadId: string): boolean {
+    const thread = this.threadById(threadId)
+    if (!thread || isThreadTurnRunning(thread) || this.waitsOnRequest(thread) || !isThreadProviderConnected(this.state.host, thread) || isThreadClosed(thread)) return false
+    if (this.pumping.has(threadId) || this.threadPrompts.has(threadId)) return false
+    if (this.outbox.some(item => item.threadId === threadId && !holdsNothingBack(item))) return false
+    if (this.followupStore.peek().items.some(item => item.threadId === threadId && (item.status === 'dispatching' || item.status === 'uncertain'))) return false
+    return !(this.state.deliveries ?? []).some(item => item.threadId === threadId && item.setAside !== true && ['queued', 'submitting', 'uncertain'].includes(item.status))
+  }
+  /**
+   * Whether a model, effort or speed change to this thread has no result yet: main keeps it, and asks the provider for it
+   * again before the thread's next turn (#1192).
+   */
+  settingsUnconfirmed(threadId: string): boolean {
+    return this.outbox.some(item => item.threadId === threadId && item.type === 'configure-thread' && holdsNothingBack(item) && !this.settingsDispatching.has(item.id))
+  }
+  /** Lets Watcher's queue go on once the choice it waited for has gone (watcher.ts). */
+  resumeWatcherQueue(): void { this.pumpFollowups() }
+  /**
+   * Whether a thread rests as sending a kept choice needs (ADR-0192): no turn, no request, no compaction, a connected
+   * provider and nothing of its own on its way. What only waits in its queue does not count; the queue waits for the choice.
+   */
+  private restsForNextTurn(thread: AgentThread): boolean {
+    return thread.status !== 'running' && thread.requests.length === 0 && !compactionPending(thread.compaction) && this.threadSettingsCanGo(thread.id)
+  }
+  /**
+   * A chip pressed while its thread works, kept for the thread's next turn (ADR-0192) and sent nowhere now. A press names
+   * one setting, so it joins the choice that waits; what the thread already runs on goes from it, so pressing the value in
+   * force puts the choice away. While a choice is on its way, a press follows it whole. The choice is checked as a change
+   * would be, and a wider permission against the pressing client's grant, now and again when it is sent (ADR-0004). False
+   * when the change may go now: a thread at rest with nothing kept, Watcher's own, a closed one or one whose provider is gone.
+   */
+  private keepForNextTurn(command: Extract<AgentCommand, { type: 'configure-thread' }>, client: ClientIdentity): boolean {
+    const thread = this.thread(command.threadId)
+    if (thread.kind === 'watcher' || thread.kind === 'watcher-history' || isThreadClosed(thread) || !isThreadProviderConnected(this.state.host, thread)) return false
+    const waiting = this.nextTurns.waiting(thread.id), sending = this.nextTurns.sent(thread.id)
+    if (waiting === undefined && sending === undefined && this.restsForNextTurn(thread)) return false
+    if (thread.nativeSessionStarted !== false && command.modelId && thread.providerId && resolveModel(this.state.host.models, command.modelId)?.providerId !== thread.providerId) throw new Error('Choose a model from this thread provider. Existing sessions cannot move between providers.')
+    const press: NextTurnOptions = { ...command.modelId !== undefined ? { modelId: command.modelId } : {}, ...command.reasoningEffort !== undefined ? { reasoningEffort: command.reasoningEffort } : {},
+      ...command.runtimeMode !== undefined ? { runtimeMode: command.runtimeMode } : {}, ...command.providerMode !== undefined ? { providerMode: command.providerMode } : {},
+      ...command.speed !== undefined ? { speed: command.speed } : command.fastMode !== undefined ? { fastMode: command.fastMode } : {} }
+    const merged = pressedOnto(waiting?.options ?? sending ?? {}, press, thread, this.state.host.models)
+    const options = sending !== undefined ? merged : stillToChange(merged, thread, this.state.host.models)
+    if (options === null) { this.nextTurns.drop(thread.id); return true }
+    validateThreadOptions(this.state.host, options, thread.modelId)
+    const permission = press.runtimeMode !== undefined || press.providerMode !== undefined
+    if (permission) this.guardThreadPermission(client, press, resolveModel(this.state.host.models, options.modelId ?? thread.modelId))
+    this.nextTurns.keep(thread.id, { options, client: permission ? client : waiting?.client ?? client })
+    this.sendNextTurns()
+    return true
+  }
+  /**
+   * Sends each kept choice whose thread rests, as the configure-thread a press at rest makes, on the thread's own lane and
+   * before its queue. What the thread runs on by then goes from it, and a choice that has nothing left, or whose thread is
+   * gone, is put away. Asked on every pump, and costs nothing while no choice is kept.
+   */
+  private sendNextTurns(): void {
+    if (this.dependencies.nextTurnChoice !== true) return
+    let changed = false
+    for (const threadId of this.nextTurns.threadIds()) {
+      if (this.nextTurns.sent(threadId)) continue
+      const choice = this.nextTurns.waiting(threadId)!
+      const thread = this.threadById(threadId)
+      if (!thread || isThreadClosed(thread)) { this.nextTurns.drop(threadId); changed = true; continue }
+      if (choice.unconfirmed) {
+        if (!this.settingsUnconfirmed(threadId)) { this.nextTurns.drop(threadId); changed = true }
+        continue
+      }
+      if (!this.restsForNextTurn(thread)) continue
+      const options = stillToChange(choice.options, thread, this.state.host.models)
+      if (options === null) { this.nextTurns.drop(threadId); changed = true; continue }
+      this.sendNextTurn(thread, choice, options)
+    }
+    if (changed) this.publish()
+  }
+  /**
+   * One kept choice on its way. It goes with the client that chose its permission, so a wider one is asked of that grant
+   * again, and as Sotto's own command, so it neither sets nor clears the window's error itself. Refused, the choice goes,
+   * the chips show what the thread runs on, and the window says so; a turn that starts meanwhile runs on what the thread
+   * had. With no result, main keeps the change as it keeps any such change (#1192), and the choice stays shown, not sent
+   * again, until main lets that change go.
+   */
+  private sendNextTurn(thread: AgentThread, choice: NextTurnChoice, options: NextTurnOptions): void {
+    const { id: threadId, title } = thread
+    this.nextTurns.startSending(threadId, options)
+    const parsed = agentCommandSchema.parse({ type: 'configure-thread', threadId, ...options })
+    this.watcherOrigins.set(parsed, { guard: () => { if (this.disposed) throw new Error('Sotto is stopping.') } }); this.nextTurnSends.add(parsed)
+    void this.admitCommandShell(parsed, choice.client)
+      .then(result => result.error, (error: unknown) => error instanceof Error ? error.message : 'Sotto could not complete this action.')
+      .then(error => {
+        const unknown = Boolean(error) && this.settingsUnconfirmed(threadId)
+        if (unknown && this.nextTurns.waiting(threadId) === choice) this.nextTurns.keep(threadId, { ...choice, unconfirmed: true })
+        else this.nextTurns.drop(threadId, choice)
+        if (error && !unknown) this.state.error = `Sotto could not change ${title}’s settings for its next turn. ${error} Its chips show what it runs on now. If that is not your choice, choose again.`
+      })
+      .finally(() => { this.nextTurns.endSending(threadId); this.publish(); this.pumpFollowups() })
   }
   /**
    * Where one thread's files are, from the live state. Files, Git changes, the terminal and the browser
@@ -1610,6 +1860,8 @@ export class AgentControl {
     if (this.busyThreads.size) state.busyThreadIds = [...this.busyThreads.keys()]
     const unconfirmedSettings = this.unconfirmedSettings()
     if (unconfirmedSettings.length) state.unconfirmedSettings = unconfirmedSettings
+    if (this.nextTurns.size) state.nextTurnSettings = this.nextTurns.list() as NonNullable<AgentState['nextTurnSettings']>
+    if (this.routedSends.size) state.routerPicks = this.routedSends.list() as NonNullable<AgentState['routerPicks']>
     this.attachmentPreviews.decorate(state.host)
     this.hideWatcher(state)
     return state
@@ -1656,6 +1908,7 @@ export class AgentControl {
   watcherCommandOutstanding(commandId: string | undefined): boolean { return Boolean(commandId && this.outbox.some(item => item.id === commandId)) }
   /** Watcher's own workspace folder, and each project folder as `resolve` spells it, worked out once rather than on every shell. */
   private watcherFolder: string | undefined
+  private owletsFolder: string | undefined
   private readonly resolvedProjectPaths = new Map<string, string>()
   private hideWatcher(state: AgentState): void {
     const folder = this.watcherFolder ??= resolve(join(this.dependencies.directory, 'watcher', 'workspace'))
@@ -1669,12 +1922,13 @@ export class AgentControl {
     }
     // A list that loses nothing is kept as it is, so a broadcast shares the part of the last one that has not changed.
     const kept = <T>(list: readonly T[], keep: (item: T) => boolean): T[] => (list.every(keep) ? list : list.filter(keep)) as T[]
-    state.host.projects = kept(state.host.projects, project => resolved(project.path) !== folder)
+    const owlets = this.owletsFolder ??= owletsRoot(this.dependencies.directory), held = this.dependencies.host.owletProjectIds?.()
+    state.host.projects = kept(state.host.projects, project => resolved(project.path) !== folder && !strayOwletFolder(owlets, resolved(project.path), project.id, held))
     if (!this.threadAvailable(state.activeThreadId)) { state.activeThreadId = null; state.activeProjectId = null }
     if (!this.threadAvailable(state.draftThreadId)) {
       state.draft = ''; state.draftThreadId = null; state.draftRequestId = null; state.draftAttachments = []; state.composing = false
     }
-    for (const key of ['threadDrafts', 'deliveries', 'deliveredDrafts', 'obsoleteDrafts', 'followups', 'followupReceipts', 'threadDraftPersistence'] as const) {
+    for (const key of ['threadDrafts', 'deliveries', 'deliveredDrafts', 'obsoleteDrafts', 'followups', 'followupReceipts', 'threadDraftPersistence', 'nextTurnSettings', 'routerPicks'] as const) {
       const records = state[key]
       if (records) (state as Record<string, unknown>)[key] = kept<{ threadId: string }>(records, item => this.threadAvailable(item.threadId))
     }
@@ -1685,15 +1939,38 @@ export class AgentControl {
     }
     if (state.unconfirmedSettings) state.unconfirmedSettings = state.unconfirmedSettings.filter(item => this.threadAvailable(item.threadId))
   }
-  shell(): AgentState { return this.shellOf(false) }
+  shell(): AgentState { return this.shellOf('copy') }
   /**
    * The shell a broadcast carries, for readers that only read it. Its thread records are its own, but what they hold is
    * the host snapshot's: the workspace's publication, which this coordinator replaces on every accept and never writes
    * into. Copying that for every thread on every broadcast was most of what the shell cost (October 19, 2026). `shell()`
    * still copies all of it, for a caller that may change what it is handed.
    */
-  broadcastShell(): AgentState { return this.shellOf(true) }
-  private shellOf(shareThreads: boolean): AgentState {
+  broadcastShell(): AgentState { return this.shellOf('broadcast') }
+  /**
+   * A command's reply: the shell as a broadcast would carry it now, the command's own effect included. Its top level is
+   * the caller's to set (an `error`, a preview); everything under it is the broadcast's, read and never written into.
+   * Every client that sends a command reads only its outcome from the reply, and the desktop's router discards the rest,
+   * so a reply that copied every thread cost main a whole copy of the state on each draft save (#1760).
+   *
+   * It is read beside the broadcasts, never as one of them: what the next broadcast is worked out from (the last one's
+   * list and base, the change waiting to go and the marks that moved) is left as it was, so a reply made between a change
+   * and its broadcast leaves that broadcast to list the change itself, as made from the last broadcast.
+   */
+  replyShell(): AgentState { return this.shellOf('reply') }
+  private reply(): AgentState { return this.replyShell() }
+  /**
+   * The thread and project this coordinator has active, as its shell would give them, read without building one. The
+   * desktop's router reads these two around every command to follow a selection the command made (#1760).
+   */
+  activeSelection(): Pick<AgentState, 'activeThreadId' | 'activeProjectId'> {
+    const { activeThreadId, activeProjectId } = this.state
+    // As `hideWatcher` leaves them in the shell: a dormant thread is no one's selection.
+    return this.threadAvailable(activeThreadId) ? { activeThreadId, activeProjectId } : { activeThreadId: null, activeProjectId: null }
+  }
+  /** `copy` copies everything; `broadcast` shares and moves the broadcasts on; `reply` shares and leaves them as they are. */
+  private shellOf(mode: 'copy' | 'broadcast' | 'reply'): AgentState {
+    const shareThreads = mode !== 'copy'
     const { threads, models } = this.state.host
     // A certified catalog is frozen and shared by every layer from the adapter on, so the shell carries it as it is rather
     // than clone every model on each broadcast (#917). One that is not certified is copied, as everything else is.
@@ -1707,14 +1984,16 @@ export class AgentControl {
       // parts of its state in place, so what changed is found by reading it against the last copy rather than by identity;
       // that reads without making anything, where a copy on every broadcast made every object again. The copy is frozen,
       // so the broadcasts that share it are read and never written into, as their thread records already are.
+      const broadcast = mode === 'broadcast'
       const [base] = immutableUpdates([bare], [this.broadcastBase])
-      this.broadcastBase = base
+      if (broadcast) this.broadcastBase = base
       const previous = this.broadcastLast
-      state = { ...base!, host: { ...base!.host, ...(shared ? { models } : {}), threads: this.broadcastThreads(threads) } }
-      // A list made from the last broadcast's in place says so, for the router to remake only those threads (#925).
-      const replaced = this.broadcastReplaced
+      const { shown, replaced } = this.broadcastThreads(threads, broadcast)
+      state = { ...base!, host: { ...base!.host, ...(shared ? { models } : {}), threads: shown } }
+      // A list made from the last broadcast's in place says so, for the router to remake only those threads (#925). A reply
+      // says so too, but the next broadcast is still noted as made from the last broadcast, not from the reply.
       if (replaced && previous?.host) noteThreadsReplaced(state.host, previous.host, replaced)
-      this.broadcastLast!.host = state.host
+      if (broadcast) this.broadcastLast!.host = state.host
     } else {
       // Every other shell is its caller's to change: it copies containers and keeps strings, several times faster than structuredClone.
       state = clonePlainData(bare)
@@ -1726,12 +2005,22 @@ export class AgentControl {
     if (this.busyThreads.size) state.busyThreadIds = [...this.busyThreads.keys()]
     const unconfirmedSettings = this.unconfirmedSettings()
     if (unconfirmedSettings.length) state.unconfirmedSettings = unconfirmedSettings
+    // Shared, never copied: the list is frozen and made again only when a choice changes (nextTurnChoices.ts).
+    if (this.nextTurns.size) state.nextTurnSettings = this.nextTurns.list() as NonNullable<AgentState['nextTurnSettings']>
+    if (this.routedSends.size) state.routerPicks = this.routedSends.list() as NonNullable<AgentState['routerPicks']>
     this.hideWatcher(state)
     return state
   }
   /** A thread as the shell lists it: its summary in place of its history. */
+  private swarmView?: (threadId: string) => AgentThread['swarm']
+  useSwarms(read: (threadId: string) => AgentThread['swarm']): void { this.swarmView = read }
+  swarmsChanged(threadIds: readonly string[]): void {
+    for (const id of threadIds) { this.broadcastRecords.delete(id); this.marksMoved.add(id) }
+    this.publish()
+  }
   private shellThread(thread: AgentThread, messages: AgentMessage[], activities: AgentActivity[]): AgentThread {
-    return { ...thread, messages, ...(thread.activities === undefined ? {} : { activities }), summary: this.presentedSummary(thread) }
+    const swarm = this.swarmView?.(thread.id)
+    return { ...thread, ...swarm ? { swarm } : {}, messages, ...(thread.activities === undefined ? {} : { activities }), summary: this.presentedSummary(thread) }
   }
   /** The non-thread part of the last broadcast's shell, frozen, which the next one is read against. */
   private broadcastBase: AgentState | undefined
@@ -1746,9 +2035,12 @@ export class AgentControl {
    * and failure marks, is listed as the very record that broadcast carried: frozen, never written into, and made again only
    * when its thread, a mark or the display its summary came from moved (#1334). It was a new record for every thread on
    * every broadcast, and the router and the window's encoder then worked out again that most had not changed.
+   *
+   * Only a broadcast (`moveOn`) records what it listed and takes the waiting change and the moved marks as listed; a reply
+   * lists the same threads and leaves all of that for the broadcast that follows (#1760).
    */
-  private broadcastThreads(threads: readonly AgentThread[]): AgentThread[] {
-    const display = this.continuationDisplay, revision = this.watcherMessageDisplay?.revision ?? 0, hostId = this.state.host.hostId
+  private broadcastThreads(threads: readonly AgentThread[], moveOn: boolean): { shown: AgentThread[]; replaced: number[] | undefined } {
+    const display = this.continuationDisplay, revision = this.watcherRecords.display?.revision ?? 0, hostId = this.state.host.hostId
     const last = this.broadcastLast, patch = this.broadcastPatch
     // A list that is the last broadcast's, or that list with threads replaced in place, is made from the last list: only the
     // threads replaced and those whose marks moved are listed again, each as the whole walk below would list it (#925).
@@ -1770,16 +2062,16 @@ export class AgentControl {
     } else {
       shown = threads.map(thread => this.broadcastRecord(thread, display, revision, hostId))
       const records = this.broadcastRecords
-      if (records.size > threads.length) {
+      if (moveOn && records.size > threads.length) {
         const present = new Set(threads.map(thread => thread.id))
         for (const id of records.keys()) if (!present.has(id)) records.delete(id)
       }
     }
+    if (!moveOn) return { shown, replaced }
     this.broadcastLast = { from: threads, shown, display, revision, hostId }
-    this.broadcastReplaced = replaced
     this.broadcastPatch = undefined
     this.marksMoved.clear()
-    return shown
+    return { shown, replaced }
   }
   /** Verifying mode: a list made from the last broadcast's, against the whole walk's. A thread listed as an earlier record is found here. */
   private verifyBroadcast(threads: readonly AgentThread[], shown: readonly AgentThread[], display: unknown, revision: number, hostId: string | undefined): void {
@@ -1800,45 +2092,8 @@ export class AgentControl {
     if (marked !== held.record) held.record = Object.freeze(marked)
     return held.record
   }
-  /**
-   * One thread's history — its messages and the activity beside them — for a window looking at it.
-   * Handing out a whole detail also resets what the deltas that follow are measured from: a window that
-   * asked for this one holds exactly this revision, so the next delta is the one that follows it.
-   *
-   * Every other listener still holds the revision last broadcast. When the thread has moved on since, a
-   * change still waiting in the coalescing window is sent to them first, measured from what they hold,
-   * so the reset never leaves them a delta they cannot apply and a read by one client never sets off a
-   * whole read by another.
-   */
-  threadDetail(threadId: string): AgentThreadDetail | null {
-    const thread = this.state.host.threads.find(item => item.id === threadId)
-    if (!thread) return null
-    const pane = this.paneActivities(thread)
-    const revision = this.detailRevision(thread, pane)
-    if (this.detailListeners.size && this.detailSnapshots.has(threadId) && this.publishedDetail.get(threadId) !== revision) {
-      const update = this.detailUpdate(thread, revision, pane)
-      if (update) for (const listener of this.detailListeners) listener(update)
-    }
-    return this.wholeDetail(thread, revision, pane)
-  }
-  /** The whole of a thread's history at a revision, which becomes the base the next delta is measured from. */
-  private wholeDetail(thread: AgentThread, revision: number, pane = this.paneActivities(thread)): AgentThreadDetail {
-    const threadId = thread.id
-    const presented = this.presentedMessages(thread)
-    const messages = structuredClone([...presented])
-    // Nothing decorates or edits an activity record on either side of the bridge, so the snapshot and the
-    // detail share one copy of it. Messages cannot be shared: decoration rewrites their attachments.
-    const activities = pane === undefined ? undefined : structuredClone(pane) as AgentActivity[]
-    // The snapshot is the undecorated history: decoration is a fact about the preview store rather than
-    // about the thread, and diffing decorated against live would report every image message as changed.
-    this.detailSnapshots.set(threadId, { threadId, revision, messages: structuredClone([...presented]),
-      ...(activities === undefined ? {} : { activities: this.dependencies.streamingPublishCost === true
-        ? immutableActivities(pane!) : activities }) })
-    this.publishedDetail.set(threadId, revision)
-    this.attachmentPreviews.decorate({ ...this.state.host, threads: [{ ...thread, messages }] })
-    return { threadId, revision, messages, ...(activities === undefined ? {} : { activities }),
-      ...(thread.earlierAvailable ? { earlierAvailable: true } : {}) }
-  }
+  /** One thread's history for a window looking at it, which resets what the deltas after it are measured from (`DetailSends`). */
+  threadDetail(threadId: string): AgentThreadDetail | null { return this.sends.threadDetail(threadId) }
   /**
    * The activity a detail carries beside the thread's messages. The host keeps back the work of turns above
    * the loaded window, which waits there with their messages; everything else in main reads every record.
@@ -1859,16 +2114,18 @@ export class AgentControl {
       // A detached read, of a copy its caller may change, neither takes the kept projection nor keeps its own.
       return !thread.hiddenWakeUpMessageIds?.length ? shown : detached ? withoutHiddenWakeUps(shown) : this.hiddenWakeUpsLeftOut(thread, shown)
     }
+    // A conversation held further back than Watcher's live record reaches shows its archived work once it is read (#1759).
+    this.watcherRecords.recallDue(thread)
     // An unchanged history is shown as the same array, so a publish neither copies it again nor rebuilds what reads it. Only
     // a history a window holds is kept: an offscreen read keeps no text, as the display itself keeps none (ADR-0073).
-    const retained = this.watcherMessageDisplay?.isRetained(this.state.host.hostId, thread.id) ?? true
-    const revision = this.watcherMessageDisplay?.revision ?? 0, hostId = this.state.host.hostId
+    const retained = this.watcherRecords.display?.isRetained(this.state.host.hostId, thread.id) ?? true
+    const revision = this.watcherRecords.display?.revision ?? 0, hostId = this.state.host.hostId
     const held = retained ? this.presentedCache.get(thread.messages) : undefined
     // Unchanged means the same messages, each with the same text and mark, since a provider may edit one in place.
     if (held && held.revision === revision && held.hostId === hostId && held.from.length === thread.messages.length
       && thread.messages.every((message, index) => message === held.from[index]!.message && message.text === held.from[index]!.text
         && message.wakeUp === held.from[index]!.wakeUp)) return held.messages
-    const messages = watcherWakeUpsAsShown(this.watcherMessageDisplay?.project(hostId, thread.id, thread.messages) ?? thread.messages)
+    const messages = watcherWakeUpsAsShown(this.watcherRecords.display?.project(hostId, thread.id, thread.messages) ?? thread.messages)
     if (retained) this.presentedCache.set(thread.messages, { revision, hostId, messages,
       from: thread.messages.map(message => ({ message, text: message.text, wakeUp: message.wakeUp })) })
     return messages
@@ -1950,70 +2207,8 @@ export class AgentControl {
       ...this.outbox.flatMap(item => item.threadId ? [item.threadId] : []),
     ])].filter(id => this.threadById(id) !== undefined)
   }
-  /**
-   * A revision that changes exactly when a thread's messages do. Built from identity and length rather
-   * than the text itself: a streaming chunk must bump it without the cost of copying every message.
-   */
-  private detailRevision(thread: AgentThread, activities = this.paneActivities(thread)): number {
-    const messages = this.detailMessagesVersion(thread)
-    if (this.dependencies.streamingPublishCost === true && isImmutableActivities(activities)) {
-      const held = this.certifiedDetailRevisions.get(thread.id)
-      if (held && held.messages === messages && held.activities.length === activities!.length
-        && held.activities.every((record, index) => record === activities![index]
-          || (record.id === activities![index]!.id && this.certifiedActivitySignature(record) === this.certifiedActivitySignature(activities![index]!)))) return held.revision
-      // Retain the legacy signature only across a certified/mutable transition. Ordinary certified
-      // publishes compare the owned record identities, without building a signature at all.
-      const legacy = this.detailRevisions.get(thread.id)
-      const unchanged = !held && legacy?.messages === messages && legacy.activities === this.certifiedActivitiesSignature(activities!)
-      const revision = (held?.revision ?? legacy?.revision ?? this.certifiedDetailCounters.get(thread.id) ?? 0) + (unchanged ? 0 : 1)
-      this.certifiedDetailRevisions.set(thread.id, { messages, activities: activities!, revision })
-      this.certifiedDetailCounters.set(thread.id, revision)
-      return revision
-    }
-    const certified = this.certifiedDetailRevisions.get(thread.id)
-    if (certified) {
-      this.detailRevisions.set(thread.id, { revision: certified.revision, messages: certified.messages, activities: this.certifiedActivitiesSignature(certified.activities) })
-      this.certifiedDetailRevisions.delete(thread.id)
-    }
-    let activitySignature = activities && this.activityDetailSignatures.get(activities)
-    if (activitySignature === undefined) {
-      activitySignature = (activities ?? []).map(record => `${record.id}:${agentActivitySignature(record)}`).join(',')
-      if (activities && isImmutableActivities(activities)) this.activityDetailSignatures.set(activities, activitySignature)
-    }
-    const held = this.detailRevisions.get(thread.id)
-    if (held && held.messages === messages && held.activities === activitySignature) return held.revision
-    const revision = (held?.revision ?? (this.dependencies.streamingPublishCost === true ? this.certifiedDetailCounters.get(thread.id) : undefined) ?? 0) + 1
-    this.detailRevisions.set(thread.id, { messages, activities: activitySignature, revision })
-    if (this.dependencies.streamingPublishCost === true) this.certifiedDetailCounters.set(thread.id, revision)
-    return revision
-  }
-  private certifiedActivitiesSignature(activities: readonly AgentActivity[]): string {
-    return activities.map(record => `${record.id}:${this.certifiedActivitySignature(record)}`).join(',')
-  }
-  /**
-   * The version of a thread's messages as a detail shows them: it moves exactly when a message's ID, text length, shown
-   * length or attachment count moves, or the history epoch or message count does. The held key is brought up to date in
-   * place, so an unchanged history makes nothing and a streaming chunk rewrites one number.
-   */
-  private detailMessagesVersion(thread: AgentThread): number {
-    const shownLength = this.detailShownLength(thread)
-    const messages = thread.messages, epoch = thread.historyEpoch ?? ''
-    let key = this.detailMessageKeys.get(thread.id), changed = false
-    if (!key || key.epoch !== epoch) { key = { epoch, ids: [], lengths: [], version: 0 }; this.detailMessageKeys.set(thread.id, key); changed = true }
-    const { ids, lengths } = key
-    for (let index = 0; index < messages.length; index++) {
-      const message = messages[index]!, at = index * 3
-      const text = message.text.length, shown = shownLength ? shownLength(message) : text, attachments = message.attachments?.length ?? 0
-      if (index >= ids.length) { ids.push(message.id); lengths.push(text, shown, attachments); changed = true; continue }
-      if (ids[index] !== message.id) { ids[index] = message.id; changed = true }
-      if (lengths[at] !== text) { lengths[at] = text; changed = true }
-      if (lengths[at + 1] !== shown) { lengths[at + 1] = shown; changed = true }
-      if (lengths[at + 2] !== attachments) { lengths[at + 2] = attachments; changed = true }
-    }
-    if (ids.length !== messages.length) { ids.length = messages.length; lengths.length = messages.length * 3; changed = true }
-    if (changed) key.version = ++this.detailMessageVersions
-    return key.version
-  }
+  /** A revision that changes exactly when a thread's messages do (`DetailRevisions`). */
+  private detailRevision(thread: AgentThread, activities = this.paneActivities(thread)): number { return this.revisions.revision(thread, activities) }
   /**
    * How long a message is as a detail shows it, when that can differ from its text: shorter, or -1 when it is not shown.
    * A wake-up of delegation news alone is left out by its own mark, so that is read from the message rather than from a
@@ -2031,15 +2226,9 @@ export class AgentControl {
     }
     return thread.hiddenWakeUpMessageIds?.length ? hiddenWakeUpShownLength : undefined
   }
-  private certifiedActivitySignature = (record: AgentActivity): string => {
-    if (!isImmutableActivity(record)) return agentActivitySignature(record)
-    let signature = this.certifiedDetailSignatures.get(record)
-    if (signature === undefined) { signature = agentActivitySignature(record); this.certifiedDetailSignatures.set(record, signature) }
-    return signature
-  }
-  subscribeThreadDetail(listener: (update: AgentThreadDetailUpdate) => void): () => void {
-    this.detailListeners.add(listener)
-    return () => this.detailListeners.delete(listener)
+  /** Hears every viewed thread's detail as it changes (`DetailSends`). */
+  subscribeThreadDetail(listener: (update: AgentThreadDetailUpdate) => void, options: { readonly appends?: boolean } = {}): () => void {
+    return this.sends.subscribeThreadDetail(listener, options)
   }
   /** The branches a thread's folder offers, read on request rather than pushed with every state. */
   gitRefs(request: GitRefsRequest): Promise<GitRefsPage> {
@@ -2055,6 +2244,43 @@ export class AgentControl {
   gitPullRequest(request: GitPullRequestRequest): Promise<GitPullRequestRead> {
     if (!this.dependencies.host.readThreadPullRequest) throw new Error('Pull requests are unavailable on this host.')
     return this.dependencies.host.readThreadPullRequest(request)
+  }
+  /** The open pull requests of a thread's repository, read when the Pull request surface's list is opened or refreshed. */
+  gitPullRequestList(request: GitPullRequestListRequest): Promise<GitPullRequestListRead> {
+    if (!this.dependencies.host.listThreadRepositoryPullRequests) throw new Error('Pull requests are unavailable on this host.')
+    return this.dependencies.host.listThreadRepositoryPullRequests(request)
+  }
+  /**
+   * One picture a thread's record names (ADR-0170), fetched when its tile comes into view rather than pushed with any
+   * state. Read from the record this host holds, so only a picture its own capture kept for that record is answered.
+   */
+  async threadMedia(request: AgentThreadMediaRequest): Promise<AgentThreadMediaResult> {
+    const store = this.dependencies.threadMedia
+    if (!store) return null
+    const dataUrl = await store.read(this.threadActivity(request.threadId, request.activityId), request.mediaId)
+    return dataUrl === null ? null : { dataUrl }
+  }
+  /**
+   * One part of a video a thread's record names (ADR-0170, part 4), its bytes read from the file the handle names while
+   * that is still the file: for a client to put together, or the desktop's player to play from. Null otherwise.
+   */
+  async threadMediaVideo(request: AgentThreadMediaPartRequest): Promise<{ readonly handle: AgentActivityMedia; readonly parts: number; readonly bytes: Buffer } | null> {
+    const store = this.dependencies.threadMedia
+    if (!store) return null
+    const handle = this.threadActivity(request.threadId, request.activityId)?.media?.find(item => item.id === request.mediaId)
+    const file = handle?.kind === 'video' ? store.videoFile(handle.digest, handle.sizeBytes) : undefined
+    if (!handle || !file) return null
+    const parts = Math.ceil(handle.sizeBytes / AGENT_VIDEO_PART_BYTES)
+    if (request.part >= parts) return null
+    const bytes = await readVideo(file, request.part * AGENT_VIDEO_PART_BYTES, AGENT_VIDEO_PART_BYTES)
+    return bytes ? { handle, parts, bytes } : null
+  }
+  /** `threadMediaVideo` as a client reads it over a socket: the part in base64, with what the whole video is. */
+  async threadMediaPart(request: AgentThreadMediaPartRequest): Promise<AgentThreadMediaPart> {
+    const found = await this.threadMediaVideo(request)
+    if (!found) return null
+    const { handle, parts, bytes } = found
+    return { name: handle.name, mimeType: handle.mimeType as AgentVideoMimeType, sizeBytes: handle.sizeBytes, digest: handle.digest, part: request.part, parts, data: bytes.toString('base64') }
   }
   /** One submitted image, fetched by the window when it draws the tile rather than pushed with every state. */
   async attachmentPreview(request: AgentAttachmentPreviewRequest): Promise<AgentAttachmentPreviewResult> {
@@ -2076,6 +2302,15 @@ export class AgentControl {
   stageAttachment(image: AgentAttachmentUpload): Promise<AgentAttachmentHandle> {
     return this.attachments.stage(image)
   }
+  /**
+   * Keeps a file from where it already is, never read whole: a video staged by path on the desktop, or a host's finished
+   * upload, moved in (ADR-0131, November 9 amendment). Unowned until a draft or follow-up names it, as any staged content.
+   */
+  stageAttachmentFile(file: AgentAttachmentFileUpload): Promise<AgentAttachmentHandle> {
+    return this.attachments.stageFile(file, file.checkedDigest ? { move: { digest: file.checkedDigest } } : {})
+  }
+  /** Where a host writes a video's parts on their way to this store. */
+  get attachmentUploadFolder(): string { return this.attachments.uploadFolder }
   /**
    * A staged image's bytes, for a composer restoring a chip it holds no copy of; null once this host no longer keeps it.
    * A file draws no chip, so its bytes are never handed back (ADR-0131).
@@ -2155,15 +2390,21 @@ export class AgentControl {
     await this.attachmentPreviews.maintain()
     if (this.attachmentPreviews.contentCleanupBlocked()) return
     await this.attachments.sweep(() => this.ownedAttachments(), undefined, previewed)
+    // The pictures agents made go with history (ADR-0170): all at once when it is turned off, oldest first past their limit.
+    await (historyOff ? this.dependencies.threadMedia?.clear() : this.dependencies.threadMedia?.sweep())
   }
-  /** A staged image as the adapter receives it: the handle, and its bytes read from the store only when asked. */
+  /**
+   * A staged image as the adapter receives it: the handle, and its bytes read from the store only when asked. Point at
+   * something's feedback goes with it, since delivery writes it for the provider and marks the message's record
+   * (ADR-0154).
+   */
   private promptImage(handle: AgentAttachmentHandle): PromptImage {
-    const { id, name, mimeType, sizeBytes, digest } = handle
-    return { id, name, mimeType, sizeBytes, digest, read: async () => {
+    const { id, name, mimeType, sizeBytes, digest, browserFeedback } = handle
+    return { id, name, mimeType, sizeBytes, digest, ...(browserFeedback ? { browserFeedback } : {}), read: async () => {
       const bytes = await this.attachments.read(digest)
       if (!bytes) throw new Error(this.attachments.missing)
       return bytes
-    } }
+    }, path: () => this.attachments.contentPath(digest) }
   }
   /** Configuration alone. get() copies every thread's history, which is costly on every provider event. */
   configuration(): AgentConfiguration {
@@ -2206,7 +2447,7 @@ export class AgentControl {
     this.syncLegacyDraft()
     const { configuration, activeThreadId, activeProjectId, draft, draftThreadId, draftRequestId, composing } = this.state
     // At most eight reservations, so a build from before #1183 can still read the file (`watcherRecordForDisk`).
-    const saved = { configuration, watcher: this.watcherForDisk(), providerUpgrade: this.state.providerUpgrade ?? null,
+    const saved = { configuration, watcher: this.watcherRecords.forDisk(), providerUpgrade: this.state.providerUpgrade ?? null,
       ...this.savedDormant,
       activeThreadId, activeProjectId, draft, draftThreadId, draftRequestId,
       draftAttachments: this.dormantLegacyDraft?.draftThreadId === draftThreadId ? this.dormantLegacyDraft.draftAttachments : this.state.draftAttachments ?? [], composing,
@@ -2214,10 +2455,12 @@ export class AgentControl {
       outbox: this.outbox, manualDraftId: this.manualDraftId, deliveredDrafts: this.state.deliveredDrafts ?? [],
       obsoleteDrafts: this.state.obsoleteDrafts ?? [],
       finishedUnread: this.finishedUnread.saved(),
+      threadSnoozes: this.threadSnoozes.saved(),
       prototypesCleared: this.prototypeReady.saved(),
       prototypesSince: this.prototypeReady.since(),
       prototypesMarked: this.prototypeReady.marked(),
       failuresSeen: this.failuresSeen.saved(),
+      ...(this.moveFences.size ? { moveFences: [...this.moveFences].map(([threadId, words]) => ({ threadId, words })) } : {}),
       deliveredPromptDigests: this.deliveredPromptDigests,
       answeredRequests: this.answeredRequests,
       threadDrafts: (this.state.threadDrafts ?? []).map(item => this.dormantThreadDrafts.get(item.threadId) ?? item), deliveries: this.savedDeliveries() }
@@ -2248,7 +2491,7 @@ export class AgentControl {
     const configuration = this.state.configuration
     let parks = false
     for (const provider of this.held) {
-      const held = parked.get(provider), dormant = this.parkedChoices(configuration, provider, held)
+      const held = parked.get(provider), dormant = parkedChoices(configuration, provider, held)
       if (held || Object.keys(dormant).length) parks = true
       if (Object.keys(dormant).length) this.dormantProviderConfigurations.set(provider, dormant)
     }
@@ -2272,18 +2515,6 @@ export class AgentControl {
     }
     if (enabled) configuration.enabledProviders = [...new Set([...enabledThreadProviders(configuration), provider])]
   }
-  /** A held provider's choices in the saved configuration, over what it already had parked. */
-  private parkedChoices(configuration: AgentConfiguration, provider: ProviderId, held: DormantProviderConfiguration | undefined): DormantProviderConfiguration {
-    const dormant = { ...held }
-    if (configuration.provider === provider) dormant.provider = provider
-    if (enabledThreadProviders(configuration).includes(provider)) dormant.enabled = true
-    if (parsePublicProviderEntityId(configuration.defaultModelId)?.provider === provider) dormant.defaultModelId = configuration.defaultModelId
-    if (parsePublicProviderEntityId(configuration.newThreadModelId)?.provider === provider) {
-      dormant.newThreadModelId = configuration.newThreadModelId; dormant.newThreadReasoningEffort = configuration.newThreadReasoningEffort
-      dormant.newThreadRuntimeMode = configuration.newThreadRuntimeMode ?? null
-    }
-    return dormant
-  }
   /** Held providers' choices move aside, so stable uses an available provider and nothing of the held ones is lost. */
   private parkHeldChoices(configuration: AgentConfiguration): void {
     const held = (id: string): boolean => this.held.has(parsePublicProviderEntityId(id)?.provider as ProviderId)
@@ -2291,12 +2522,13 @@ export class AgentControl {
     configuration.enabledProviders = enabledThreadProviders(configuration).filter(item => this.providerAvailable(item))
     if (held(configuration.defaultModelId)) configuration.defaultModelId = ''
     if (held(configuration.newThreadModelId)) {
-      configuration.newThreadModelId = ''; configuration.newThreadReasoningEffort = ''; delete configuration.newThreadRuntimeMode
+      configuration.newThreadModelId = ''; configuration.newThreadReasoningEffort = ''; delete configuration.newThreadSpeed; delete configuration.newThreadRuntimeMode
     }
   }
   private parseSaved(input: unknown): Saved {
     const saved = savedSchema.parse(withoutLegacyManagement(input))
-    const identities = [saved.watcher.current, saved.watcher.creation?.identity, ...saved.watcher.history]
+    const watcher = this.watcherRecords.own ?? saved.watcher
+    const identities = [watcher.current, watcher.creation?.identity, ...watcher.history]
     if (saved.draftThreadId
       && (this.dormantThreadIds.has(saved.draftThreadId) || this.dependencies.watcherEnabled !== true && identities.some(identity => identity?.target.threadId === saved.draftThreadId))) {
       const original = input as { composing?: unknown }
@@ -2304,27 +2536,18 @@ export class AgentControl {
     }
     return saved
   }
-  /**
-   * `watcherRecordForDisk` of the live record, worked out once per record. The record is frozen and only ever replaced,
-   * so the same record always gives the same view, and the view's text is kept with it like any replaced section.
-   */
-  private watcherOnDisk: { from: WatcherRecord; record: WatcherRecord } | undefined
-  private watcherForDisk(): WatcherRecord {
-    if (this.watcherOnDisk?.from !== this.watcher) this.watcherOnDisk = { from: this.watcher, record: watcherRecordForDisk(this.watcher) }
-    return this.watcherOnDisk.record
-  }
-  /** Text of each replaced section, by the object it was serialized from (`REPLACED_SECTIONS`). */
+  /** Text of each replaced section, by the object it was serialized from. */
   private readonly replacedSectionText = new WeakMap<object, string>()
   /**
    * The saved state's text, joining to exactly `JSON.stringify(saved)`, from one serialization of the state as before:
    * the same keys in the same order, each replaced section already kept stood in for, and each not kept yet serialized
    * in place and kept as it is cut out (`SECTION_MARKS`).
    */
-  private savedText(saved: Saved): SavedText {
+  private savedText(saved: SavedRest): SavedText {
     const rest: Record<string, unknown> = {}
     const replaced: { mark: SectionMark; section: object; kept: string | undefined }[] = []
     for (const key of Object.keys(saved)) {
-      const value: unknown = saved[key as keyof Saved]
+      const value: unknown = saved[key as keyof SavedRest]
       const mark = SECTION_MARKS.get(key)
       if (!mark || value === null || typeof value !== 'object') { rest[key] = value; continue }
       const kept = this.replacedSectionText.get(value)
@@ -2360,12 +2583,12 @@ export class AgentControl {
     return { parts, sections: spans.map(span => span.text) }
   }
   /** The state serialized whole, for a state whose own words match a section's stand-in or markers. */
-  private savedWhole(saved: Saved): SavedText {
+  private savedWhole(saved: SavedRest): SavedText {
     return { parts: [JSON.stringify(saved)], sections: [] }
   }
   /** Keeps a replaced section's text with it, and freezes it, so the text stays what it serializes to. */
   private keepSectionText(section: object, text: string): void {
-    freezeSaved(section)
+    freezePlainData(section)
     this.replacedSectionText.set(section, text)
   }
   async privacyChanged(): Promise<void> {
@@ -2373,10 +2596,9 @@ export class AgentControl {
     this.privacyCleanupPending = true
     // Attachment previews are decoration, not history, so a thread's revision does not move when they go.
     // Forget what every window holds: the next broadcast sends whole details, without the markers.
-    this.publishedDetail.clear()
-    this.detailSnapshots.clear()
+    this.sends.privacyChanged()
     this.hiddenShown.clear()
-    if (this.dependencies.streamingPublishCost === true) { this.certifiedDetailRevisions.clear(); this.detailRevisions.clear(); this.detailMessageKeys.clear() }
+    this.revisions.privacyChanged()
     // A failed store must not prevent the remaining stores from honoring the
     // privacy change. Preserve the failure for the caller after every cleanup runs.
     const cleanup = [
@@ -2386,6 +2608,7 @@ export class AgentControl {
       () => this.dependencies.host.privacyChanged?.(),
       () => this.followupStore.privacyChanged(),
       () => this.watcherHooks?.privacyChanged?.(),
+      () => this.watcherRecords.archive?.privacyChanged(),
       () => this.persist(),
     ]
     const results = await Promise.allSettled(cleanup.map(operation => Promise.resolve().then(operation)))
@@ -2404,18 +2627,26 @@ export class AgentControl {
     // Most calls follow a provider snapshot that changed nothing saved, so the state is serialized to compare
     // and never copied: the store writes the text it is handed. Sections only ever replaced keep their text, so
     // such a call serializes only the sections that can change in place, and joins the file only to write it.
-    const saved = this.savedOverLiveState()
+    const { watcher, ...saved } = this.savedOverLiveState()
+    // Watcher's record goes to its own file, and only when it changed (ADR-0073, October 30, 2026 amendment).
+    const watcherWritten = this.watcherRecords.write(watcher)
     const text = this.savedText(saved)
     const queued = this.queuedWrite
     if (queued && (sameSavedText(text, queued.text) || (!closing && this.onlySettledSettings(saved, saved.outbox, queued)))) {
       // The newest queued write already carries this state, so it is durable when that write lands. A write
       // still in flight is waited for rather than repeated, and its failure is this call's failure.
-      await queued.written
+      await Promise.all([watcherWritten, queued.written])
     } else {
       const outbox = structuredClone(saved.outbox)
       const drafts = this.draftSignatures(saved.threadDrafts)
       this.pendingDraftWrites.add(drafts)
-      const written = this.store.write(saved, joinSavedText(text))
+      // `agents.json` is handed to its store in the order the saves were made, each once the write of Watcher's file it
+      // follows has landed, so a crash between the two leaves Watcher's record ahead of the rest and never behind it. A
+      // write of Watcher's file that fails leaves `agents.json` as it was.
+      const serialized = joinSavedText(text)
+      const turn = Promise.all([this.agentsHanded, watcherWritten])
+      const written = turn.then(() => this.store.write(saved as Saved, serialized))
+      this.agentsHanded = turn.then(() => undefined, () => undefined)
       const current: QueuedWrite = { text, outbox, written }
       this.queuedWrite = current
       try {
@@ -2445,7 +2676,7 @@ export class AgentControl {
    * True when the state differs from the newest queued write only by settings entries confirmed inside their own
    * dispatch. The entry's add was the write that mattered; its removal rides on the next write.
    */
-  private onlySettledSettings(saved: Saved, outbox: Saved['outbox'], queued: QueuedWrite): boolean {
+  private onlySettledSettings(saved: SavedRest, outbox: Saved['outbox'], queued: QueuedWrite): boolean {
     if (!this.settledSettings.size) return false
     const kept = queued.outbox.filter(item => !this.settledSettings.has(item.id))
     if (kept.length === queued.outbox.length || JSON.stringify(kept) !== JSON.stringify(outbox)) return false
@@ -2487,26 +2718,9 @@ export class AgentControl {
     // The first publish of a burst is never held back; anything during the window rides the trailing run.
     // So is a thread a window is looking at starting a message or an activity record: the first words of a
     // reply must not wait behind the echo of the prompt that asked for it.
-    if (this.broadcastOpen && !this.watchedThreadOpened()) { this.broadcastPending = true; return }
+    if (this.broadcastOpen && !this.sends.watchedThreadOpened()) { this.broadcastPending = true; return }
     if (this.broadcastOpen) { this.broadcastCancel?.(); this.broadcastCancel = null; this.broadcastOpen = false }
     this.broadcast()
-  }
-  /**
-   * Whether a thread whose detail a window holds has had an opening change: a newer message or activity
-   * record at its end than the one the window was sent. Only the ends are compared, so a chunk added to a
-   * message already sent is not one, and the check costs nothing like the diff the broadcast makes. The
-   * workspace ahead of this sends at most two publishes a window, so this cuts a window short no more often.
-   */
-  private watchedThreadOpened(): boolean {
-    if (!this.detailListeners.size) return false
-    for (const [threadId, held] of this.detailSnapshots) {
-      const thread = this.threadById(threadId)
-      if (!thread) continue
-      if (thread.messages.at(-1)?.id !== held.messages.at(-1)?.id) return true
-      const activities = this.paneActivities(thread)
-      if (activities !== undefined && activities.at(-1)?.id !== held.activities?.at(-1)?.id) return true
-    }
-    return false
   }
   private broadcast(): void {
     if (this.disposed) return
@@ -2537,61 +2751,37 @@ export class AgentControl {
   private broadcastDetail(): void {
     // Which threads' hidden-news projections may be kept follows what is shown, even when no window listens for detail.
     const shownHidden = this.indexed().hidden.size > 0
-    if (!this.detailListeners.size && !this.watcherMessageDisplay && this.dependencies.streamingPublishCost !== true) {
+    if (!this.sends.listening && !this.watcherRecords.display && this.dependencies.streamingPublishCost !== true) {
       if (shownHidden || this.hiddenShown.size) this.retainHiddenShown(this.detailTargets())
       return
     }
     const targets = this.detailTargets()
     if (shownHidden || this.hiddenShown.size) this.retainHiddenShown(targets)
-    if (this.watcherMessageDisplay?.retain(this.state.host.hostId, targets)) this.presentedCache = new WeakMap()
-    if (!this.detailListeners.size && this.dependencies.streamingPublishCost !== true) return
-    for (const threadId of this.publishedDetail.keys()) if (!targets.includes(threadId)) this.publishedDetail.delete(threadId)
-    for (const threadId of this.detailSnapshots.keys()) if (!targets.includes(threadId)) this.detailSnapshots.delete(threadId)
-    if (this.dependencies.streamingPublishCost === true) {
-      for (const threadId of this.certifiedDetailRevisions.keys()) if (!targets.includes(threadId)) this.certifiedDetailRevisions.delete(threadId)
-      for (const threadId of this.detailRevisions.keys()) if (!targets.includes(threadId)) this.detailRevisions.delete(threadId)
-      for (const threadId of this.detailMessageKeys.keys()) if (!targets.includes(threadId)) this.detailMessageKeys.delete(threadId)
-    }
-    if (!this.detailListeners.size) return
-    for (const threadId of targets) {
-      const thread = this.threadById(threadId)!
-      // The pane's activity is read once and handed on: the host decides it a turn at a time, against every thread.
-      const pane = this.paneActivities(thread)
-      const revision = this.detailRevision(thread, pane)
-      if (this.publishedDetail.get(threadId) === revision) continue
-      const update = this.detailUpdate(thread, revision, pane)
-      if (update) for (const listener of this.detailListeners) listener(update)
-    }
+    if (this.watcherRecords.display?.retain(this.state.host.hostId, targets)) this.presentedCache = new WeakMap()
+    if (!this.sends.listening && this.dependencies.streamingPublishCost !== true) return
+    this.sends.keepOnly(targets)
+    this.revisions.keepOnly(targets)
+    if (!this.sends.listening) return
+    this.sends.send(targets)
   }
-  /** The delta from what this thread's window already holds, or the whole detail when no delta can say it. */
-  private detailUpdate(thread: AgentThread, revision: number, pane = this.paneActivities(thread)): AgentThreadDetailUpdate | null {
-    const held = this.detailSnapshots.get(thread.id)
-    if (held !== undefined) {
-      const delta = diffAgentThreadDetail(held, { messages: this.presentedMessages(thread), activities: pane }, revision,
-        this.dependencies.streamingPublishCost === true ? this.certifiedActivitySignature : undefined)
-      const advanced = delta === null ? null : applyAgentThreadDetailDelta(held, delta)
-      if (delta !== null && advanced !== null) {
-        if (this.dependencies.streamingPublishCost === true && advanced.activities) advanced.activities = immutableActivities(advanced.activities)
-        this.detailSnapshots.set(thread.id, advanced)
-        this.publishedDetail.set(thread.id, revision)
-        return this.decorateDetailDelta(thread, delta)
-      }
-    }
-    return this.wholeDetail(thread, revision, pane)
-  }
-  /** A delta's whole messages carry the same preview markers a full detail's would; its appends carry text alone. */
-  private decorateDetailDelta(thread: AgentThread, delta: AgentThreadDetailDelta): AgentThreadDetailDelta {
-    const messageDeltas = delta.messageDeltas.map(item => 'appendText' in item ? item : { message: structuredClone(item.message) })
-    const messages = messageDeltas.flatMap(item => 'appendText' in item ? [] : [item.message])
-    if (messages.length > 0) this.attachmentPreviews.decorate({ ...this.state.host, threads: [{ ...thread, messages }] })
-    return { ...delta, messageDeltas }
+  /** Tests read a delta through this; it goes when they move to the module. */
+  detailUpdate(thread: AgentThread, revision: number, pane = this.paneActivities(thread)): AgentThreadDetailUpdate | null {
+    return this.sends.detailUpdate(thread, revision, pane)
   }
   private say(text: string): void {
     this.state.notice = text
   }
+  /** Main calls this when Sotto finds a new version of itself (ADR-0077). */
+  checkClientsAfresh(): Promise<void> { return this.clientUpdates.checkAfresh() }
+  /** The `agy` Sotto downloads and verifies itself (ADR-0212), for the Antigravity row's Install and Remove. */
+  antigravityRuntime(): AntigravityRuntime | undefined { return this.clients.antigravity }
+  /** Tests wait on this; it goes when they move to the module. */
+  get clientChecks(): number { return this.clientUpdates.checksWaiting }
+  /** A connected Antigravity starts again on a new sign-in (ADR-0212). */
+  private restartAntigravity(): void { restartAntigravity(this.state, this.dependencies.host, () => this.commandShell({ type: 'connect', provider: 'antigravity', notice: false })) }
   private updateCredentials(): void {
     const vault = this.dependencies.credentials
-    this.state.credentials = { reasoning: vault.has('reasoning'), secure: vault.available() }
+    this.state.credentials = { reasoning: vault.has('reasoning'), secure: vault.available(), antigravity: vault.has('antigravity') }
   }
   private async checkReasoning(provider: SubscriptionProvider): Promise<void> {
     const pending = this.accountChecks.get(provider)
@@ -2607,299 +2797,55 @@ export class AgentControl {
     try { await check } finally { this.accountChecks.delete(provider) }
   }
   /**
-   * What every connected client publishes, against what it is running. A provider that is not
-   * connected has no known installed version, so nothing is claimed about it. Findings from an
-   * update already run are kept, so "is now 2.1.278" survives the next check, until a newer
-   * release is published: then the client is behind again and the old finding would hide it.
-   *
-   * `fresh` is the user's own Check, and a host's `check-client-updates`: it shows the card again and asks the registry
-   * afresh. `afresh` alone asks afresh and leaves the card as it was. Neither sets aside a finding that still describes
-   * the client, which an Update all press may be reading (ADR-0077); only a newer release or another installed version
-   * does.
+   * Tell the host which threads keep a live provider session (CONTEXT.md, live-session set), then which it observes. A
+   * thread on screen is only observed: its transcript is read and its messages held, and its session starts when the user
+   * types, sends or acts on it (ADR-0016, November 1, 2026 amendment). Threads Sotto sends to unasked or waits on keep
+   * theirs: Watcher's, a delegation's, a queued follow-up's, an outbox entry's, a send's own (`threadIds`), and one with a
+   * prompt of the user's on its way (`threadPrompts`). The set goes first, so an adapter never takes an observation for a
+   * start before it has heard which threads are live.
    */
-  private async checkClientUpdates(fresh = false, afresh = fresh): Promise<void> {
-    if (!this.state.configuration.checkClientUpdates) { delete this.state.clientUpdates; return }
-    this.clientChecks += 1
-    try { await this.readClientUpdates(fresh, afresh) } finally { this.clientChecks -= 1 }
-  }
-  private async readClientUpdates(fresh: boolean, afresh: boolean): Promise<void> {
-    const previous = this.state.clientUpdates ?? []
-    const moves = new Map(this.clientLineMoves)
-    const readings: ProviderClientUpdate[] = []
-    for (const provider of this.state.host.providers ?? []) {
-      if (provider.connection !== 'connected') continue
-      const installed = clientVersionOf(provider.version)
-      if (!installed) continue
-      const executable = await this.clientPath(provider.id)
-      const before = previous.find(item => item.id === provider.id)
-      let reading = await this.clients.check(provider.id, installed, executable, process.env, { afresh })
-      // A registry that did not answer says nothing new: the release last read for the same install still stands, so a
-      // check that failed and one that came back with the same release do not read as a new release.
-      if (reading.published === undefined && before?.published !== undefined && before.installed === reading.installed) {
-        reading = { ...reading, published: before.published, behind: before.behind, canInstall: before.canInstall }
-      }
-      // A client in the update line keeps where it stands there, even through a fresh check.
-      const lined = this.inClientLine(provider.id)
-      readings.push(before && (lined || (before.state !== 'idle' && outcomeHolds(before, reading))) ? withOutcome(reading, before) : reading)
-    }
-    if (this.disposed) return
-    // The update line runs while this check waits on the registry and the disk: whatever it said about a client
-    // meanwhile (its step, how it ended) is newer than what the check started from, and wins. How it ended gives way to
-    // a newer release the check found, while waiting or running never does. A client the line installed meanwhile was
-    // read again after the install, so its record stands whole: this check's reading of it predates the install.
-    const latest = this.state.clientUpdates ?? []
-    for (const [index, reading] of readings.entries()) {
-      const now = latest.find(item => item.id === reading.id)
-      if (!now) continue
-      const moved = (this.clientLineMoves.get(reading.id) ?? 0) !== (moves.get(reading.id) ?? 0)
-      if (moved && now.installed !== reading.installed) { readings[index] = now; continue }
-      if (now !== previous.find(item => item.id === reading.id)
-        && (now.state === 'queued' || now.state === 'updating' || reading.published === undefined || reading.published === now.published)) readings[index] = withOutcome(reading, now)
-    }
-    // A client that updated, failed or did not change still has something to say after its provider
-    // drops: losing the record here would take the sentence about it off the card with it.
-    for (const before of latest) {
-      if (before.state !== 'idle' && !readings.some(item => item.id === before.id)) readings.push(before)
-    }
-    if (readings.length) this.state.clientUpdates = readings
-    else delete this.state.clientUpdates
-    if (fresh || this.state.clientUpdatesDismissedAt && readings.some(item => item.behind && item.published !== undefined
-      && newerThanDismissed(item.id, item.published, this.dismissedReleases.get(item.id)))) {
-      delete this.state.clientUpdatesDismissedAt
-      this.dismissedReleases.clear()
-    }
-  }
-  /**
-   * The check every machine runs every five minutes (ADR-0042). It installs nothing, and the user's setting turning
-   * checks off stops it. A tick is let go while an update runs, which reads the new version itself, and while the last
-   * check is still waiting on the registry: the next tick asks again.
-   */
-  private async backgroundClientCheck(): Promise<void> {
-    if (this.clientChecks > 0) return
-    await this.readClientsAfresh()
-  }
-  /**
-   * Asks the registry afresh what every connected client publishes, keeping what an update already run said, and
-   * publishes only when a reading moved. A newer release brings the card back by itself, as it always has. Main calls
-   * this when Sotto finds a new version of itself, so the clients' updates are listed beside it (ADR-0077). Asked while
-   * the update line runs, it is remembered and runs once, when the line is empty.
-   */
-  async checkClientsAfresh(): Promise<void> {
-    if (this.updatingClient || this.clientLineRunning) { if (!this.disposed) this.clientCheckOwed = true; return }
-    await this.readClientsAfresh()
-  }
-  private async readClientsAfresh(): Promise<void> {
-    if (this.disposed || !this.state.configuration.checkClientUpdates || this.updatingClient || this.clientLineRunning) return
-    const before = this.state.clientUpdates, dismissed = this.state.clientUpdatesDismissedAt
-    try { await this.checkClientUpdates(false, true) } catch { return }
-    // When it was checked is all that moved most times; the next publish carries that.
-    if (!this.disposed && (dismissed !== this.state.clientUpdatesDismissedAt || !sameClientReadings(before, this.state.clientUpdates))) this.publish()
-  }
-  private clientPath(provider: ProviderId): Promise<string | undefined> {
-    return (this.dependencies.locateClient ?? locateClientOnDisk)(provider)
-  }
-  /** Changes one client's reading. What the last run said (its step, failure and output) goes unless `patch` says it again. */
-  private setClientUpdate(provider: ProviderId, patch: Partial<ProviderClientUpdate>, keepOutcome = true): void {
-    // Only the update line changes a record in place.
-    this.clientLineMoves.set(provider, (this.clientLineMoves.get(provider) ?? 0) + 1)
-    this.state.clientUpdates = (this.state.clientUpdates ?? []).map(item => {
-      if (item.id !== provider) return item
-      const next = { ...item, ...patch }
-      if (!keepOutcome) for (const key of ['error', 'step', 'failure', 'printed'] as const) if (!(key in patch)) delete next[key]
-      return next
-    })
-  }
-  private inClientLine(provider: ProviderId): boolean { return this.updatingClient === provider || this.clientLine.includes(provider) }
-  /** Why a client cannot join the update line, or undefined when it can. */
-  private clientUpdateRefusal(provider: ProviderId): string | undefined {
-    const label = PROVIDER_LABELS[provider]
-    if (this.inClientLine(provider)) return `${label} is already updating. Wait for it to finish.`
-    const record = this.state.clientUpdates?.find(item => item.id === provider)
-    if (!record) return `Sotto has not checked ${label} yet. Check again, then update it.`
-    if (record.canInstall) return undefined
-    return record.channel === 'devin-app' ? 'Devin updates with the Devin app.'
-      : !record.behind ? `${label} is already at the published version.`
-      : record.channel === 'mise' && record.command ? `Sotto could not find mise, so it did not update ${label}. Run ${record.command} yourself.`
-      : record.command ? `Sotto did not install ${label}, so it will not replace it. Run ${record.command} yourself.`
-      : `Sotto does not know how ${label} was installed, so it will not replace it.`
-  }
-  /**
-   * Puts clients in this machine's update line, one at a time behind whatever is running, and answers at once. A client
-   * that cannot join is left out; when none can, the first reason is the refusal. Each reading says how its update went,
-   * and a failure does not stop the ones after it: Update all carries on with the rest (#480).
-   */
-  private queueClientUpdates(providers: readonly ProviderId[]): void {
-    const refusals: string[] = []
-    let added = 0
-    for (const provider of new Set(providers)) {
-      const refusal = this.clientUpdateRefusal(provider)
-      if (refusal) { refusals.push(refusal); continue }
-      this.clientLine.push(provider)
-      const record = this.state.clientUpdates?.find(item => item.id === provider)
-      if (record) this.clientLineBefore.set(provider, record)
-      this.setClientUpdate(provider, { state: 'queued' }, false)
-      added += 1
-    }
-    if (!added) throw new Error(refusals[0] ?? 'Nothing to update.')
-    const run = this.state.clientUpdateRun
-    this.setClientRun(Math.min(64, (run?.total ?? 0) + added), run?.done ?? 0)
-    this.publish()
-    if (!this.clientLineRunning) { this.clientLineRunning = true; void this.runClientLine() }
-  }
-  /** Takes clients still waiting out of the update line, as they were before. One already running is left to finish. */
-  private cancelClientUpdates(providers: readonly ProviderId[]): void {
-    let removed = 0
-    for (const provider of new Set(providers)) {
-      const at = this.clientLine.indexOf(provider)
-      if (at < 0) continue
-      this.clientLine.splice(at, 1)
-      // Back as it was before it joined the line: behind, or with the failure it had, unless a newer release came out meanwhile.
-      const before = this.clientLineBefore.get(provider)
-      const record = this.state.clientUpdates?.find(item => item.id === provider)
-      this.setClientUpdate(provider, before && record && outcomeHolds(before, record) ? outcomeOf(before) : { state: 'idle' }, false)
-      this.clientLineBefore.delete(provider)
-      const waiting = this.clientWaiters.get(provider) ?? []
-      this.clientWaiters.delete(provider)
-      for (const waiter of waiting) waiter.reject(new Error(`The ${PROVIDER_LABELS[provider]} update was cancelled before it started. Nothing was changed.`))
-      removed += 1
-    }
-    if (!removed) {
-      const running = providers.find(provider => provider === this.updatingClient)
-      throw new Error(running ? `${PROVIDER_LABELS[running]} is already updating, so it cannot be cancelled. Your threads keep working.` : 'That update is not waiting any more. Nothing was changed.')
-    }
-    const run = this.state.clientUpdateRun
-    if (run) this.setClientRun(Math.max(run.done + 1, run.total - removed), run.done)
-  }
-  /** The line's count, and the order its waiting clients will run in, which a waiting tile names. */
-  private setClientRun(total: number, done: number): void {
-    this.state.clientUpdateRun = { total, done: Math.min(total, done), ...(this.clientLine.length ? { line: [...this.clientLine] } : {}) }
-  }
-  /** The update line, one client at a time, until it is empty. Each ends by telling whoever waits for it. */
-  private async runClientLine(): Promise<void> {
-    while (!this.disposed) {
-      const provider = this.clientLine.shift()
-      if (!provider) break
-      this.clientLineBefore.delete(provider)
-      const started = this.state.clientUpdateRun
-      if (started) this.setClientRun(started.total, started.done)
-      let failure: unknown
-      try { await this.updateOneClient(provider) } catch (error) { failure = error }
-      const run = this.state.clientUpdateRun
-      if (run) this.setClientRun(run.total, run.done + 1)
-      const waiting = this.clientWaiters.get(provider) ?? []
-      this.clientWaiters.delete(provider)
-      for (const waiter of waiting) { if (failure === undefined) waiter.resolve(); else waiter.reject(failure) }
-      if (!this.disposed) this.publish()
-    }
-    // Cleared in the same turn as the last look at the line, so a client queued from now on starts a new run.
-    this.clientLineRunning = false
-    delete this.state.clientUpdateRun
-    if (!this.disposed) this.publish()
-    // A check afresh asked for while the line ran asks now, once.
-    if (this.clientCheckOwed && !this.disposed) { this.clientCheckOwed = false; void this.readClientsAfresh().catch(() => undefined) }
-  }
-  /** Update one client and wait for it, in the same line as every other update on this machine. */
-  private async updateClient(provider: ProviderId): Promise<void> {
-    const done = new Promise<void>((resolve, reject) => { this.clientWaiters.set(provider, [...this.clientWaiters.get(provider) ?? [], { resolve, reject }]) })
-    try { this.queueClientUpdates([provider]) } catch (error) {
-      const waiting = this.clientWaiters.get(provider)?.slice(0, -1) ?? []
-      if (waiting.length) this.clientWaiters.set(provider, waiting); else this.clientWaiters.delete(provider)
-      void done.catch(() => undefined)
-      throw error
-    }
-    await done
-  }
-  /**
-   * Replace one client while everything keeps running, the way T3 Code does (ADR-0042). The installer puts the
-   * new client beside the one in use: Windows lets a running executable's folder be renamed, and every channel
-   * Sotto drives does that or replaces the file for itself. Nothing disconnects and no turn is stopped. After a
-   * good install each host is told, and moves each thread to the new client as it goes idle; a failed install
-   * changes nothing, so there is nothing to put back.
-   */
-  private async updateOneClient(provider: ProviderId): Promise<void> {
-    const label = PROVIDER_LABELS[provider]
-    const record = this.state.clientUpdates?.find(item => item.id === provider)
-    if (!record) throw new Error(`Sotto has not checked ${label} yet. Check again, then update it.`)
-    this.updatingClient = provider
-    this.setClientUpdate(provider, { state: 'updating', ...(record.steps && record.steps > 1 ? { step: 1 } : {}) }, false)
-    this.publish()
-    try {
-      const result = await this.clients.install(provider, await this.clientPath(provider), process.env, step => {
-        if (step > 1 && !this.disposed) { this.setClientUpdate(provider, { step }); this.publish() }
-      }, record.behind ? record.published : undefined)
-      if (!result.ok) {
-        this.setClientUpdate(provider, { state: 'failed', ranAt: new Date().toISOString(), ...(result.detail ? { error: result.detail } : {}),
-          ...(result.step && record.steps && record.steps > 1 ? { step: result.step } : {}), ...(result.failure ? { failure: result.failure } : {}),
-          ...(result.printed ? { printed: result.printed } : {}) }, false)
-        throw new Error(result.failure === 'install-step'
-          ? `mise installed ${label}${record.published ? ` ${record.published}` : ''}, but its install step did not finish${result.detail ? ` (${result.detail})` : ''}. Sotto still starts ${record.installed}, and your threads kept working.`
-          : result.failure === 'not-listed'
-            ? `mise does not list ${label} ${record.published ?? 'the published version'} yet, so Sotto did not install it. ${record.installed} is still installed, and your threads kept working. Try again later.`
-          : `${label} did not update${result.detail ? `. ${result.detail}` : '.'} Your installed version is unchanged, and your threads kept working.`)
-      }
-      // Each host finds the new client and reads its version. One that cannot says why, stays on the client it
-      // has, and keeps its threads running; its sentence is the one the update reports.
-      const told = await Promise.allSettled([this.dependencies.host.clientUpdated?.(provider)])
-      const refused = told.find((outcome): outcome is PromiseRejectedResult => outcome.status === 'rejected')
-      if (refused) this.dependencies.logFailure?.('client-update-handoff-failed', provider)
-      const handoff = refused ? refused.reason instanceof Error && refused.reason.message ? refused.reason.message
-        : `${label} was updated, but Sotto could not move to the new version. Threads that are working carry on and nothing was lost. Connect ${label} again to try the new version.` : undefined
-      // The version the host now reads from disk, taken in before the check compares it.
-      const snapshot = await this.dependencies.host.snapshot(provider).catch(() => undefined)
-      if (snapshot && !this.disposed) this.acceptSnapshot(snapshot)
-      const connected = this.state.host.providers?.some(item => item.id === provider && item.connection === 'connected') ?? false
-      if (!connected) {
-        // Nothing of this provider is running to read the version from; the next connection reads it.
-        this.setClientUpdate(provider, { state: 'idle', ranAt: new Date().toISOString() }, false)
-        this.say(`The installer finished. Connect ${label} to see the version it runs now.`)
-        return
-      }
-      await this.checkClientUpdates()
-      // The installer can finish and the client on disk still answer with the version it did before: a second
-      // copy found first, or an install script npm did not run. Saying "updated" then would be a lie the user can
-      // check, so the reading says what the client actually reports.
-      const running = this.state.clientUpdates?.find(item => item.id === provider)?.installed
-      const moved = running !== undefined && running !== record.installed
-      this.setClientUpdate(provider, { state: moved ? 'updated' : 'unchanged', ranAt: new Date().toISOString(), ...(handoff ? { error: handoff } : {}) }, false)
-      if (handoff) throw new Error(handoff)
-      if (!moved) {
-        throw new Error(`The installer finished, but ${label} still reports ${record.installed}. Nothing was lost and your threads kept working. ${record.command ? `Run ${record.command} in a terminal to see what the installer says.` : `Check how ${label} was installed, then try again.`}`)
-      }
-      // Threads still working finish on the client they have and move over when idle; that is true without
-      // being said, so the notice says only what changed (the user's pick, ADR-0042).
-      this.say(`${label} updated.`)
-    } finally { this.updatingClient = null }
-  }
   private observe(...threadIds: string[]): void {
-    this.dependencies.host.observeThreads?.([...new Set([
+    const host = this.dependencies.host
+    const live = this.liveSessionIds(threadIds)
+    this.liveSessionsSent = live.join('\n')
+    host.keepSessionsLive?.(live)
+    host.observeThreads?.([...new Set([
       ...(this.dependencies.observeActiveThread !== false && this.state.activeThreadId ? [this.state.activeThreadId] : []),
       ...(this.state.draftThreadId && this.hasDraft() ? [this.state.draftThreadId] : []),
-      ...this.viewedThreadIds.filter(id => this.threadById(id) !== undefined),
-      ...this.watcherHooks?.watchedThreadIds?.() ?? [], ...this.delegationHooks?.observedThreadIds() ?? [], ...this.queuedThreadIds(), ...this.outbox.flatMap(item => item.threadId ? [item.threadId] : []), ...threadIds])].filter(id => this.threadAvailable(id)))
+      ...this.viewedThreadIds.filter(id => this.threadById(id) !== undefined), ...live])].filter(id => this.threadAvailable(id)))
+  }
+  /**
+   * The live-session set: the threads Sotto sends to unasked or waits on, and `extra` (a send's own thread). A thread
+   * with a prompt on its way stays in it from Send until the prompt settles, whichever thread the window shows meanwhile:
+   * its messages are held only while it is observed, and the send is confirmed by its echo among them. Without it, a send
+   * waiting on its lane to a thread the user moved away from read as unconfirmed although the provider took it.
+   */
+  private liveSessionIds(extra: readonly string[] = []): string[] {
+    return [...new Set([...this.watcherHooks?.watchedThreadIds?.() ?? [], ...this.delegationHooks?.observedThreadIds() ?? [], ...this.coordinationHooks?.observedThreadIds() ?? [], ...this.councilHooks?.observedThreadIds() ?? [], ...this.automationHooks?.observedThreadIds() ?? [], ...this.queuedThreadIds(),
+      ...this.outboxEntries.flatMap(item => item.threadId ? [item.threadId] : []), ...this.threadPrompts.keys(), ...this.draftSends.keys(), ...extra])].filter(id => this.threadAvailable(id))
+  }
+  /**
+   * Sends the host the live-session set again when what keeps a session live has changed without the window's view
+   * changing: a queued follow-up delivered, an outbox entry settled. Without it a thread whose work was done would stay in
+   * the set, and its CLI would never be stopped for idling (ADR-0038).
+   */
+  private refreshLiveSessions(): void {
+    if (this.liveSessionsSent === undefined) return
+    const live = this.liveSessionIds()
+    const sent = live.join('\n')
+    if (sent === this.liveSessionsSent) return
+    this.liveSessionsSent = sent
+    this.dependencies.host.keepSessionsLive?.(live)
   }
   /**
    * The threads whose follow-up queue holds something of the user's, or a wake-up already sending. A queue holding only
    * Sotto's waiting wake-up is the exception (ADR-0061 decision 14): babysitting is not background work, so it keeps
    * the thread out of the watched set and its session open to the reaper; the send starts the session again.
    */
+  /** Whether anything waits in a thread's follow-up queue: the user's prompts, Sotto's news or a restart note (#2234). */
+  hasQueuedFollowups(threadId: string): boolean { return this.followupStore.peek().items.some(item => item.threadId === threadId) }
   private queuedThreadIds(): string[] {
     return this.followupStore.peek().items.filter(item => !isWaitingWakeUp(item)).map(item => item.threadId)
-  }
-  /**
-   * The Watcher sends whose prompts still wait in their threads' queues for those threads' turns, which only the turn
-   * holds, by operation, in one pass over the queue. Not one that has left the queue or whose send is unconfirmed, nor one
-   * that waits instead on the user, its queue holding a paused or failed item, a wake-up included, nor one for a thread
-   * settled or archived. A provider change waits only for these (#1325).
-   */
-  watcherQueuedSendsWaiting(): ReadonlySet<string> {
-    const items = this.followupStore.peek().items, blocked = new Set<string>(), waiting = new Set<string>()
-    for (const item of items) if (item.status === 'paused' || item.status === 'failed') blocked.add(item.threadId)
-    for (const item of items) {
-      if (!item.watcherOperationId || (item.status !== 'queued' && item.status !== 'dispatching') || blocked.has(item.threadId)) continue
-      const thread = this.threadById(item.threadId)
-      if (thread && !isThreadClosed(thread) && !isWorkspaceThreadSettled(thread, this.state.host.projects.find(project => project.id === thread.projectId))) waiting.add(item.watcherOperationId)
-    }
-    return waiting
   }
   canDeliverWatcherNews(target: WatcherThreadTarget): boolean {
     if (this.disposed || this.dependencies.watcherEnabled !== true || !this.watcherHooks
@@ -2909,6 +2855,14 @@ export class AgentControl {
     return !!thread && this.state.host.connected && thread.clientConnected !== false && isThreadProviderConnected(this.state.host, thread)
       && !isThreadClosed(thread) && !isWorkspaceThreadSettled(thread, this.state.host.projects.find(project => project.id === thread.projectId))
   }
+  hasQueuedDelegationNews(threadId: string, delegationIds: ReadonlySet<string>): boolean {
+    return this.followupStore.peek().items.some(item => item.threadId === threadId
+      && item.news?.some(news => isDelegationNews(news) && (news.swarmId !== undefined && delegationIds.has(news.swarmId)
+        || news.items.some(part => delegationIds.has(part.delegationId)))))
+  }
+
+  resumeDelegationNews(): void { this.pumpFollowups() }
+
   /**
    * Hands a thread babysitting's news as a wake-up (ADR-0061 decision 8): Sotto's own item in the thread's follow-up
    * queue, which sends it at once when the thread is ready and otherwise when the queue would send the next one,
@@ -2920,6 +2874,9 @@ export class AgentControl {
     if (this.disposed) throw new Error('Sotto is closing.')
     if (this.dependencies.babysittingRetired === true && isPullRequestNews(news)) throw new Error(BABYSITTING_RETIRED)
     if (isWatcherNews(news) && (news.watcher.threadId !== threadId || !this.canDeliverWatcherNews(news.watcher))) throw new Error('Watcher is unavailable.')
+    // A moving thread takes no wake-up (#1178): the news stays untold, as for a settled thread.
+    const fence = this.moveFences.get(threadId)
+    if (fence !== undefined) throw new Error(fence)
     const available = (): AgentThread => {
       const thread = this.state.host.threads.find(item => item.id === threadId)
       if (!thread) throw new Error('This thread is not on this host.')
@@ -2934,8 +2891,11 @@ export class AgentControl {
     }
     // News arriving while the thread rests follows the turn it rests on; a request waiting on the user still holds it.
     const reviewed = !isThreadTurnRunning(thread) ? thread.lastTurn?.id ?? UNKNOWN_TURN : undefined
-    // While delegation is off, a delegation's waiting news is kept apart, so it holds back none of this (ADR-0081).
-    await this.followupStore.queueWakeUp(threadId, news, items => queuedWakeUpText(items, options), reviewed, this.delegationHooks ? undefined : isDelegationNews)
+    // While delegation or peer coordination is off, its waiting news is kept apart, so it holds back none of this (ADR-0081, ADR-0216).
+    const apart = !this.delegationHooks || !this.coordinationHooks
+      ? (part: WakeUpNews) => !this.delegationHooks && isDelegationNews(part) || !this.coordinationHooks && isCoordinationNews(part)
+      : undefined
+    await this.followupStore.queueWakeUp(threadId, news, items => queuedWakeUpText(items, options), reviewed, apart)
     if (this.syncFollowups()) this.publish()
     this.pumpFollowups()
   }
@@ -3000,7 +2960,7 @@ export class AgentControl {
       const ids = new Set(events.map(event => event.id))
       // Saved whatever memory says: an earlier settle that failed to save may have left them untold in memory alone. A
       // state the last write already holds writes nothing.
-      if (this.watcher.wakeEventIds?.some(id => ids.has(id))) await this.updateWatcher(record => { record.wakeEventIds = record.wakeEventIds!.filter(id => !ids.has(id)) })
+      if (this.watcher.wakeEventIds?.some(id => ids.has(id))) await this.watcherRecords.update(record => { record.wakeEventIds = record.wakeEventIds!.filter(id => !ids.has(id)) })
       else await this.persist()
     }
     await this.followupStore.removeWakeUp(...items.map(entry => entry.id))
@@ -3028,12 +2988,14 @@ export class AgentControl {
   private startThreadSession(threadId: string): Promise<AgentState> {
     const host = this.dependencies.host
     const thread = this.state.host.threads.find(item => item.id === threadId)
-    if (!host.startThreadSession || !thread || thread.providerSessionOpen || thread.archivedAt || !isThreadProviderConnected(this.state.host, thread)) return Promise.resolve(this.shell())
+    if (!host.startThreadSession || !thread || thread.providerSessionOpen || thread.archivedAt || !isThreadProviderConnected(this.state.host, thread)) return Promise.resolve(this.reply())
+    // A new routed thread starts only after its first message chooses a model, including where staying is on.
+    if (thread.nativeSessionStarted === false && this.dependencies.modelRouterEnabled === true && this.routedSends.routes(threadId)) return Promise.resolve(this.reply())
     const task = (this.threadActions.get(threadId) ?? Promise.resolve()).catch(() => undefined)
       .then(() => host.startThreadSession!(threadId)).catch(() => undefined)
     this.threadActions.set(threadId, task)
     void task.finally(() => { if (this.threadActions.get(threadId) === task) this.threadActions.delete(threadId) })
-    return task.then(() => this.shell())
+    return task.then(() => this.reply())
   }
   private thread(id: string | null): AgentThread {
     const thread = this.state.host.threads.find(t => t.id === id)
@@ -3115,26 +3077,26 @@ export class AgentControl {
     this.answeredRequests = this.trimReceipts([...this.answeredRequests.filter(previous => JSON.stringify(previous) !== JSON.stringify(receipt)), receipt])
   }
   /** `draftKept` is whether what the user was doing survives a refusal as a saved draft: true for a send, false for a create. */
-  private canAct(threadId?: string, draftKept = true): void {
+  private assertCanAct(threadId?: string, draftKept = true): void {
     if (this.disposed) throw new Error('Sotto is stopping. Your draft is saved.')
     // Nothing connected at all names the machine and the page that connects one (#459); one thread's provider
     // being down while others are connected is that thread's own refusal.
     if (!this.state.host.connected) throw new Error(noProviderRefusal(this.dependencies.runsAs === 'headless-host' ? 'host' : 'desktop', draftKept))
     if (threadId && !isThreadProviderConnected(this.state.host, this.thread(threadId))) throw new Error(`Reconnect this thread provider before sending.${draftKept ? ' Your draft is saved.' : ''}`)
   }
-  private canCreate(provider?: ProviderId): void {
-    this.canAct(undefined, false)
+  private assertCanCreate(provider?: ProviderId): void {
+    this.assertCanAct(undefined, false)
     if (this.outbox.some(item => (item.type === 'create-project' || item.type === 'create-thread') && (!provider || (item.provider ?? this.state.configuration.provider) === provider))) {
       throw new Error('An earlier creation has an unknown result. Reconnect and inspect the provider before creating anything else; select the existing project or thread if it appears.')
     }
   }
   /**
-   * The effort, runtime mode and provider mode a create-thread ends up on: the caller's own choice where it made
+   * The effort, speed, runtime mode and provider mode a create-thread ends up on: the caller's own choice where it made
    * one, Settings → Threads' new-thread defaults otherwise, each fit to what `model` actually offers (issue #347).
    * An install with no new-thread defaults saved leaves every option the caller left unset alone, which is
    * today's behaviour: the model's own default effort and the provider's own starting permission mode.
    */
-  private newThreadOptionDefaults(command: Extract<AgentCommand, { type: 'create-thread' }>, model: AgentModel | undefined): { reasoningEffort?: string; runtimeMode?: AgentRuntimeMode; providerMode?: string } {
+  private newThreadOptionDefaults(command: Extract<AgentCommand, { type: 'create-thread' }>, model: AgentModel | undefined, defaultSpeed?: AgentThread['speed']): Omit<AgentThreadOptions, 'modelId'> {
     const configuration = this.state.configuration
     let reasoningEffort = command.reasoningEffort
     if (reasoningEffort === undefined && configuration.newThreadReasoningEffort) {
@@ -3148,7 +3110,9 @@ export class AgentControl {
       runtimeMode = resolved.runtimeMode
       providerMode = resolved.providerMode
     }
-    return { ...(reasoningEffort !== undefined ? { reasoningEffort } : {}), ...(runtimeMode !== undefined ? { runtimeMode } : {}), ...(providerMode !== undefined ? { providerMode } : {}) }
+    const speed = command.speed !== undefined ? command.speed : command.fastMode === undefined ? fitSpeed(defaultSpeed, model) ?? undefined : undefined
+    return { ...(reasoningEffort !== undefined ? { reasoningEffort } : {}), ...(runtimeMode !== undefined ? { runtimeMode } : {}), ...(providerMode !== undefined ? { providerMode } : {}),
+      ...(speed !== undefined ? { speed } : command.fastMode !== undefined ? { fastMode: command.fastMode } : {}) }
   }
   private obsoleteDraft(threadId: string, draftId: string): void {
     if (this.state.deliveredDrafts?.some(item => item.threadId === threadId && item.draftId === draftId)) return
@@ -3205,7 +3169,7 @@ export class AgentControl {
     this.publish()
     // Saving text needs exact revision/durability evidence, not a copy of every loaded history.
     // The desktop router discards those histories anyway; copying them here blocks native input.
-    return privateReply ? { ...this.shell(), error: failure } : this.shell()
+    return privateReply ? { ...this.reply(), error: failure } : this.reply()
   }
   private validateDraftRevision(command: Extract<AgentCommand, { type: 'save-thread-draft' }>, immutableRevision = false, admittedSend = false): { previous?: AgentThreadDraft; sameRevision: boolean } {
     const previous = this.state.threadDrafts?.find(item => item.threadId === command.threadId)
@@ -3290,7 +3254,7 @@ export class AgentControl {
         { threadId, providerId: this.state.host.threads.find(thread => thread.id === threadId)?.providerId ?? 'codex', cwd: '', status: 'error', skills: [], errors: [], error: error instanceof Error ? error.message : 'Skills could not be listed.' },
       ]
     }
-    this.publish(); return this.shell()
+    this.publish(); return this.reply()
   }
   /**
    * The thread's new name. It is a state edit alone: no native work is started, interrupted or queued
@@ -3299,6 +3263,8 @@ export class AgentControl {
   /** T3's Git commands, answered in the host's words: a refusal is the notice, never a thrown error the window has to guess at. */
   private async gitCommand(command: GitCommand): Promise<AgentState> {
     const host = this.dependencies.host
+    // A refusal because another thread or Sotto holds the folder says so on this reply alone, with the thread (#1823).
+    let checkoutHold: AgentState['checkoutHold']
     try {
       this.thread(command.threadId)
       switch (command.type) {
@@ -3349,7 +3315,9 @@ export class AgentControl {
         }
         case 'git-pull-request-action': {
           if (!host.runPullRequestAction) throw new Error('Pull requests are unavailable.')
-          const { snapshot, notice } = await host.runPullRequestAction({ threadId: command.threadId, url: command.url, action: command.action, method: command.method })
+          // A receipt's head comes from the socket server only (#1691); the window's own presses carry none.
+          const { snapshot, notice } = await host.runPullRequestAction({ threadId: command.threadId, url: command.url, action: command.action, method: command.method,
+            ...(command.matchHeadCommit ? { matchHeadCommit: command.matchHeadCommit } : {}) })
           this.acceptSnapshot(snapshot)
           this.state.notice = notice
           this.state.error = null
@@ -3379,9 +3347,12 @@ export class AgentControl {
           break
         }
       }
-    } catch (error) { this.setCommandError(error, error instanceof Error ? error.message : 'The Git command failed.') }
+    } catch (error) {
+      this.setCommandError(error, error instanceof Error ? error.message : 'The Git command failed.')
+      if (error instanceof CheckoutHeldRefusal) checkoutHold = error.threadId === undefined ? {} : { threadId: error.threadId }
+    }
     this.publish()
-    return this.shell()
+    return checkoutHold === undefined ? this.reply() : { ...this.reply(), checkoutHold }
   }
   /**
    * The reader that babysits this host's threads' pull requests (ADR-0061), and what the queue asks it before each
@@ -3414,9 +3385,38 @@ export class AgentControl {
     restart.onMoved = id => { this.marksMoved.add(id) }
     restart.onChanged = () => { if (!this.disposed) this.publish() }
   }
-  /** The thread with its scheduled restart while one stands (ADR-0144); as it is while the feature is off. */
-  private restartMark<T extends AgentThread>(thread: T): T { return this.limitRestart ? this.limitRestart.publish(thread) : thread }
+  get supportsThreadSnooze(): boolean { return this.threadSnoozes.enabled }
+  /** The thread with its shared snooze and scheduled restart while their features are on. */
+  private restartMark<T extends AgentThread>(thread: T): T { return this.threadSnoozes.publish(this.limitRestart ? this.limitRestart.publish(thread) : thread) }
   /** The user's Don't restart (ADR-0144), from this computer's window or a paired client: the thread waits for them. */
+  /** A delegated piece has moved to another model, so its old thread does not restart at the reset (ADR-0191). */
+  cancelLimitRestart(threadId: string): boolean { return this.limitRestart?.cancel(threadId) ?? false }
+  /** The limit restart that stands for a thread, as clients read it, for Watcher's hold on its own thread (#2234). */
+  scheduledRestart(threadId: string): ScheduledRestart | undefined { return this.limitRestart?.scheduled(threadId) }
+  /**
+   * Why a thread's last turn failed (#2234): as the failure record kept it, or from the turn's stored record when the
+   * snapshot carries no activities, as for a thread no window shows. Read once a failure, not on every update.
+   */
+  failureReason(threadId: string): string | undefined {
+    const kept = this.failuresSeen.reasonOf(threadId)
+    if (kept !== undefined) return kept
+    const thread = this.threadById(threadId)
+    // The workspace host reads a thread's stored activities as its history source does; another host reads none here.
+    const stored = this.dependencies.host as AgentHost & Partial<Pick<ThreadHistorySource, 'activities'>>
+    const activities = thread && stored.activities?.(threadId, thread.historyEpoch)
+    return thread && activities ? failedTurnReason({ activities: activities as AgentThread['activities'], lastTurn: thread.lastTurn }) : undefined
+  }
+  private async stopDetachedRun(command: Extract<AgentCommand, { type: 'stop-detached-run' }>): Promise<AgentState> {
+    try {
+      this.thread(command.threadId)
+      const host = this.dependencies.host
+      if (!host.stopDetachedRun) throw new Error('This computer does not stop detached runs. Nothing was stopped. Update Sotto there and try again.')
+      await host.stopDetachedRun(command.threadId, command.runId)
+      this.state.error = null
+    } catch (error) { this.setCommandError(error, error instanceof Error ? error.message : 'The detached run could not be stopped.') }
+    this.publish()
+    return this.reply()
+  }
   private cancelRestart(command: Extract<AgentCommand, { type: 'cancel-restart' }>): AgentState {
     try {
       this.thread(command.threadId)
@@ -3425,7 +3425,7 @@ export class AgentControl {
       this.state.error = null
     } catch (error) { this.setCommandError(error, error instanceof Error ? error.message : 'The restart could not be changed.') }
     this.publish()
-    return this.shell()
+    return this.reply()
   }
   /**
    * Whether a wake-up holds news that may no longer go: the last line of defence behind withdrawal, so that whatever
@@ -3439,8 +3439,8 @@ export class AgentControl {
       : isRestartNews(news) ? this.restartHooks?.due() !== true
         // A limit restart's note goes only while the feature and its setting are on (ADR-0144).
         : isLimitRestartNews(news) ? this.limitRestart?.due() !== true
-        // A delegation's news is never outdated: while delegation is off the pump holds it, unsent and whole (ADR-0081).
-        : isDelegationNews(news) ? false
+        // A delegation's or peer coordination's news is never outdated: while off, the pump holds it unsent and whole (ADR-0081, ADR-0216).
+        : isDelegationNews(news) || isCoordinationNews(news) ? false
           : guard !== undefined && (!guard.due(threadId, news) || (guard.current !== undefined && JSON.stringify(guard.current(threadId, news)) !== JSON.stringify(news))))
   }
   /**
@@ -3463,11 +3463,11 @@ export class AgentControl {
         // A delegation's news asks nothing: it is never outdated, so it adds no ask to the batch (ADR-0081).
         due: news => isWatcherNews(news) ? news.events.length > 0 : isRestartNews(news) ? this.restartHooks?.due() === true
           : isLimitRestartNews(news) ? this.limitRestart?.due() === true
-          : isDelegationNews(news) ? true : !guard || guard.due(threadId, news),
+          : isDelegationNews(news) || isCoordinationNews(news) ? true : !guard || guard.due(threadId, news),
         word: kept => queuedWakeUpText(kept, { tool: guard?.tool(threadId) ?? false }),
         transform: news => {
-          // A resume note and a delegation's news are no pull request's: babysitting has nothing to say of them (ADR-0076, ADR-0081).
-          if (isAnyRestartNews(news) || isDelegationNews(news)) return news
+          // A resume note, delegation news, and coordination news are no pull request's: babysitting has nothing to say of them.
+          if (isAnyRestartNews(news) || isDelegationNews(news) || isCoordinationNews(news)) return news
           if (!isWatcherNews(news)) return guard?.current ? guard.current(threadId, news) : news
           const events = news.events.filter(due)
           return events.length ? { ...news, events } : undefined
@@ -3496,7 +3496,46 @@ export class AgentControl {
       this.state.error = null
     } catch (error) { this.setCommandError(error, error instanceof Error ? error.message : 'Babysitting could not be changed. Nothing was started.') }
     this.publish()
-    return this.shell()
+    return this.reply()
+  }
+  /** In the thread's own lane, so a change waits behind a send on its way and a send behind a change (ADR-0191). */
+  private async setThreadDynamic(command: Extract<AgentCommand, { type: 'set-thread-dynamic' }>): Promise<void> {
+    if (this.dependencies.dynamicThreadsEnabled !== true) throw new Error('Dynamic threads are available in Sotto Owl. Nothing changed.')
+    this.thread(command.threadId)
+    if (!this.dependencies.host.setThreadDynamic) throw new Error('Dynamic threads are unavailable. Nothing changed.')
+    this.acceptSnapshot(await this.dependencies.host.setThreadDynamic(command.threadId, command.dynamic))
+  }
+  /** A new owlet (ADR-0213), each step the user's own command, held to their permission rules, and quiet (`owletStarts`). */
+  private createOwlet(command: Extract<AgentCommand, { type: 'create-owlet' }>, client: ClientIdentity): Promise<AgentState> {
+    return makeOwlet({ enabled: this.dependencies.owletsEnabled === true, directory: this.dependencies.directory, host: () => this.state.host,
+      permit: model => this.guardThreadPermission(client, command, model),
+      admit: async (next, owlet) => {
+        if (this.disposed) throw new Error(OWLET_REFUSALS.stopping)
+        this.owletStarts.set(next, owlet ?? true)
+        return (await this.admitCommandShell(next, client)).error
+      }, making: this.owletsMaking }, command).then(error => ({ ...this.reply(), error }))
+  }
+  /** An owlet's name and role, in its thread's own lane (ADR-0213). */
+  private async setOwlet(command: Extract<AgentCommand, { type: 'set-owlet' }>): Promise<void> {
+    this.acceptSnapshot(await changeOwlet(this.dependencies.owletsEnabled === true, this.state.host, this.dependencies.host, command, this.owletsMaking))
+  }
+  /** In the thread's own lane, as Dynamic's mark is (ADR-0207). Turned off, the thread's last pick goes with it. */
+  private async setThreadRouted(command: Extract<AgentCommand, { type: 'set-thread-routed' }>): Promise<void> {
+    if (this.dependencies.modelRouterEnabled !== true) throw new Error('Model routing is available in Sotto Owl. Nothing changed.')
+    this.thread(command.threadId)
+    if (!this.dependencies.host.setThreadRouted) throw new Error('Model routing is unavailable. Nothing changed.')
+    this.acceptSnapshot(await this.dependencies.host.setThreadRouted(command.threadId, command.routed))
+    if (!command.routed) this.routedSends.forget(command.threadId)
+  }
+  /**
+   * The router's own `configure-thread`, dispatched as a chip press at rest is and never through the lane the send holds.
+   * It resolves only when the change came back accepted. Whatever it throws is the router's to report, on the chip's card,
+   * so the window's command error is left as it was.
+   */
+  private async configureRouted(threadId: string, modelId: string, reasoningEffort: string): Promise<void> {
+    const error = this.visibleCommandError, message = this.state.error
+    try { await this.dispatch({ type: 'configure-thread', commandId: randomUUID(), threadId, modelId, reasoningEffort }) }
+    catch (thrown) { this.setCommandError(error, message); throw thrown }
   }
   private async renameThread(command: Extract<AgentCommand, { type: 'rename-thread' }>): Promise<AgentState> {
     const title = command.title.trim()
@@ -3510,100 +3549,27 @@ export class AgentControl {
       await this.persist().catch(() => { throw new Error('Could not save the new name. Retry when storage is available.') })
     } catch (error) { this.setCommandError(error, error instanceof Error ? error.message : 'Could not rename this thread.') }
     this.publish()
-    return this.shell()
+    return this.reply()
   }
-  /**
-   * A thread names itself once, from its first exchange. Only a thread still carrying a stand-in or
-   * provider name is named, so a name typed in the New thread dialog or a later rename is left alone,
-   * and a thread is only ever asked about once per run: a failure leaves the stand-in name rather than
-   * asking again on the next provider frame.
-   */
-  private generateTitles(): void {
-    if (!this.dependencies.writeThreadTitle || !this.dependencies.host.renameThread) return
-    // Local history off means Sotto keeps no thread content; none of it is sent to name a thread either.
-    if (this.dependencies.historyEnabled?.() === false) return
-    for (const thread of this.state.host.threads) {
-      if (this.titled.has(thread.id) || thread.titleSource === 'user' || thread.titleSource === 'generated') continue
-      this.giveFirstMessageTitle(thread)
-      // A client shows the first reply while its turn is still running and ends the turn on a later frame
-      // that adds no message, so a running thread is not yet checked: checking it would record this count
-      // and skip the frame that finishes the turn.
-      if (thread.status === 'running') continue
-      // A thread's history lives in the store, so read it only when this thread has said something new:
-      // otherwise a thread that will never be named would be read on every provider frame.
-      const messageCount = threadSummaryOf(thread).messageCount
-      if (messageCount < 2 || this.titleChecked.get(thread.id) === messageCount) continue
-      this.titleChecked.set(thread.id, messageCount)
-      const exchange = firstExchange(thread, 'automatic', this.threadHistory(thread))
-      if (!exchange) continue
-      this.titled.add(thread.id)
-      this.trackTitleWrite(this.writeThreadTitle(thread.id, exchange))
-    }
+  /** Ask again for a thread's name, replacing a generated or stand-in one on explicit request. */
+  private async regenerateThreadTitle(threadId: string): Promise<AgentState> {
+    const writing = this.titles.regenerate(threadId)
+    if (writing) await writing
+    this.publish()
+    return this.reply()
   }
-  /**
-   * A thread Sotto saw begin, empty and still on a `default` name, takes the opening words of its first message as
-   * soon as that message is in, while the turn still runs. A thread that already had history when this run first
-   * saw it, an older or imported one, keeps the name it has.
-   */
-  private giveFirstMessageTitle(thread: AgentThread): void {
-    if (!this.dependencies.writeFirstMessageTitle || !carriesDefaultTitle(thread) || thread.titledFromFirstMessage) return
-    if (threadSummaryOf(thread).messageCount === 0) { this.awaitingFirstMessage.add(thread.id); return }
-    if (!this.awaitingFirstMessage.has(thread.id)) return
-    // The first message, even when a steer is already beside it on the frame that brings it.
-    const first = this.threadHistory(thread).find(message => message.role === 'user' && message.text.trim().length > 0)
-    if (!first) return
-    this.awaitingFirstMessage.delete(thread.id)
-    this.trackTitleWrite(this.offerTitle(thread.id, () => this.dependencies.writeFirstMessageTitle!(first.text), 'first-message'))
-  }
-  /** Keeps a title write where closing can wait for it (#980). */
-  private trackTitleWrite(pending: Promise<void>): Promise<void> {
-    this.titleWrites.add(pending)
-    void pending.finally(() => this.titleWrites.delete(pending)).catch(() => undefined)
-    return pending
-  }
-  /** The thread as this coordinator holds it now, read in place; for a side call's material, never per update. */
-  liveThread(threadId: string): AgentThread | undefined { return this.state.host.threads.find(thread => thread.id === threadId) }
+  /** Waits for the thread titles still being written; the runtime stops side calls only after this (#980). */
+  titleWritesSettled(): Promise<void> { return this.titles.settled() }
+  /** Tests run a sweep through this; it goes when they move to the module. */
+  refreshTitles(): void { this.titles.refresh() }
+  /** The threads and projects as this coordinator holds them now, read in place; for a side call's material, never per update. */
+  liveHost(): Pick<AgentHostSnapshot, 'threads' | 'projects'> { return this.state.host }
+  /** The thread as this coordinator holds it now, read in place through the thread index; for a side call's material, never per update. */
+  liveThread(threadId: string): AgentThread | undefined { return this.threadById(threadId) }
   /** A thread's whole history: what the pane holds when that is all of it, else the store's own copy. */
   threadHistory(thread: AgentThread): readonly AgentMessage[] {
     if (thread.messages.length > 0 && thread.earlierAvailable !== true) return thread.messages
     return this.dependencies.host.threadMessages?.(thread.id) ?? thread.messages
-  }
-  /** Asks for the name and applies it, unless the thread was renamed by hand while the answer was in flight. */
-  private writeThreadTitle(threadId: string, exchange: ThreadTitleExchange): Promise<void> {
-    return this.offerTitle(threadId, () => this.dependencies.writeThreadTitle!(threadId, exchange), 'generated')
-  }
-  /**
-   * Works out a name Sotto offers a thread and applies it, unless the thread was renamed by hand while it was
-   * worked out. A first-message title also yields to a generated one that landed first.
-   */
-  private async offerTitle(threadId: string, write: () => Promise<string | null>, source: 'generated' | 'first-message'): Promise<void> {
-    if (this.disposed) return
-    try {
-      const title = await Promise.race([write(), this.titleWritesReleased])
-      // A write started before Sotto began closing is still applied, and `closed()` saves it (#980).
-      if (this.titleWritesLetGo || title === null) return
-      const thread = this.state.host.threads.find(item => item.id === threadId)
-      if (!thread || thread.titleSource === 'user' || isThreadArchived(thread) || thread.title === title) return
-      if (source === 'first-message' && (!carriesDefaultTitle(thread) || thread.titledFromFirstMessage)) return
-      this.acceptSnapshot(await this.dependencies.host.renameThread!(threadId, title, source))
-      // Once closing, the final save in `closed()` writes it.
-      if (!this.disposed) await this.persist()
-    } catch {
-      // A name Sotto offered to write is never worth an error banner: the thread keeps the name it has.
-      this.dependencies.logFailure?.('thread-title-failed', 'failed')
-    }
-  }
-  /** Ask again for a thread's name, replacing a generated or stand-in one on explicit request. */
-  private async regenerateThreadTitle(threadId: string): Promise<AgentState> {
-    const thread = this.state.host.threads.find(item => item.id === threadId)
-    // The same rule as automatic naming: with local history off, no thread content is sent to name it.
-    const exchange = thread && this.dependencies.historyEnabled?.() !== false ? firstExchange(thread, 'requested', this.threadHistory(thread)) : null
-    if (thread && exchange) {
-      this.titled.add(thread.id)
-      await this.trackTitleWrite(this.writeThreadTitle(threadId, exchange))
-    }
-    this.publish()
-    return this.shell()
   }
   /**
    * One client's command, answered with the whole state: every loaded history copied in, as `get()`
@@ -3615,7 +3581,7 @@ export class AgentControl {
     let whole = this.sharedWholeStateReplies.get(reply)
     if (!whole) { whole = reply.then(shell => ({ ...this.get(), error: shell.error, ...(shell.worktreeReclaimPreview ? { worktreeReclaimPreview: shell.worktreeReclaimPreview } : {}),
       ...(shell.threadDeletePreview ? { threadDeletePreview: shell.threadDeletePreview } : {}), ...(shell.threadClearPreview ? { threadClearPreview: shell.threadClearPreview } : {}),
-      ...(shell.threadClearResult ? { threadClearResult: shell.threadClearResult } : {}) })); this.sharedWholeStateReplies.set(reply, whole) }
+      ...(shell.threadClearResult ? { threadClearResult: shell.threadClearResult } : {}), ...(shell.checkoutHold ? { checkoutHold: shell.checkoutHold } : {}) })); this.sharedWholeStateReplies.set(reply, whole) }
     return whole
   }
   /**
@@ -3625,21 +3591,18 @@ export class AgentControl {
    *
    * No history rides on the answer: a window reads a thread's history through `threadDetail`, and
    * copying every history into an answer the window strips again held up main on every command,
-   * a draft save included (issue #313).
+   * a draft save included (issue #313). Nor is any thread copied for it: the answer is the shell a broadcast would carry
+   * (`reply`), read and never written into below its top level (#1760).
    */
-  /** An explicit revision owns one immutable Send packet, including after a lost reply or restart. */
-  private atomicDraftDigest(draft: NonNullable<Extract<AgentCommand, { type: 'send' }>['draft']>): string {
-    return createHash('sha256').update(JSON.stringify([draft.threadId, draft.text, draft.attachments === undefined ? null : draft.attachments.map(image => [image.id, image.name, image.mimeType, image.sizeBytes, image.digest]),
-      draft.binding ? [draft.binding.requestId, draft.binding.questionsDigest] : null])).digest('hex')
-  }
   commandShell(command: AgentCommand, client: ClientIdentity = this.localClient, answerDecisionId?: string): Promise<AgentState> {
     // Admission refuses a dormant owner before the atomic wrapper can alter any delivery ledger.
-    if (command.type !== 'send' || !command.draft?.draftId || this.disposed || !this.threadAvailable(command.draft.threadId)) return this.admitCommandShell(command, client, answerDecisionId)
+    if (command.type !== 'send' || !command.draft?.draftId || this.disposed || !this.threadAvailable(command.draft.threadId)
+      || this.moveFences.has(command.draft.threadId)) return this.admitCommandShell(command, client, answerDecisionId)
     const packet = structuredClone(command)
     const watcherOrigin = this.watcherOrigins.get(command)
     if (watcherOrigin) this.watcherOrigins.set(packet, watcherOrigin)
     const threadId = packet.draft!.threadId, draftId = packet.draft!.draftId!
-    const digest = this.atomicDraftDigest(packet.draft!)
+    const digest = atomicDraftDigest(packet.draft!)
     const key = JSON.stringify([threadId, draftId])
     const pending = this.promptAdmissions.get(key)
     const outbox = this.outbox.find(item => item.draftId === draftId)
@@ -3652,19 +3615,19 @@ export class AgentControl {
     }) || this.state.threadDrafts?.some(item => item.draftId === draftId && item.threadId !== threadId)
       || outbox && outbox.threadId !== threadId || accepted && accepted.threadId !== threadId || delivered && delivered.threadId !== threadId
       || delivery && delivery.threadId !== threadId
-    if (this.state.obsoleteDrafts?.some(item => item.threadId === threadId && item.draftId === draftId) && !outbox && !accepted && !delivered) return Promise.resolve({ ...this.shell(), error: 'This draft revision was set aside or replaced. Use a new draft revision to send a new message.' })
+    if (this.state.obsoleteDrafts?.some(item => item.threadId === threadId && item.draftId === draftId) && !outbox && !accepted && !delivered) return Promise.resolve({ ...this.reply(), error: 'This draft revision was set aside or replaced. Use a new draft revision to send a new message.' })
     const ownedDigest = pending?.digest ?? accepted?.atomicDigest ?? outbox?.atomicDigest ?? delivery?.packetDigest
     if (differentOwner || (pending || accepted || outbox || delivered || delivery?.packetDigest) && ownedDigest !== digest) {
-      return Promise.resolve({ ...this.shell(), error: 'This revision already belongs to a submitted prompt. Use a new draft revision for different content.' })
+      return Promise.resolve({ ...this.reply(), error: 'This revision already belongs to a submitted prompt. Use a new draft revision for different content.' })
     }
     if (pending) return pending.task
     if (delivered || accepted) {
       this.setDelivery(threadId, draftId, 'accepted', { packetDigest: digest })
       this.state.deliveredDrafts = this.trimReceipts([...(this.state.deliveredDrafts ?? []).filter(item => item.threadId !== threadId || item.draftId !== draftId),
         { threadId, draftId: draftId }])
-      return this.persist().then(() => { this.publish(); return { ...this.shell(), error: null } })
+      return this.persist().then(() => { this.publish(); return { ...this.reply(), error: null } })
     }
-    if (outbox || delivery?.status === 'uncertain' || delivery?.status === 'submitting') return Promise.resolve({ ...this.shell(), error: 'This Send has an unknown result. Check the original delivery before sending again. Your draft is kept.' })
+    if (outbox || delivery?.status === 'uncertain' || delivery?.status === 'submitting') return Promise.resolve({ ...this.reply(), error: 'This Send has an unknown result. Check the original delivery before sending again. Your draft is kept.' })
     let resolve!: (state: AgentState) => void; let reject!: (error: unknown) => void
     const task = new Promise<AgentState>((done, fail) => { resolve = done; reject = fail })
     this.promptAdmissions.set(key, { digest, task })
@@ -3680,29 +3643,32 @@ export class AgentControl {
         this.setDelivery(threadId, draftId, 'failed')
         await this.persist(); this.publish()
       }
-      return { ...this.shell(), error: result.error }
+      return { ...this.reply(), error: result.error }
     }
     void run().then(resolve, reject)
     void task.finally(() => { this.promptAdmissions.delete(key); this.activeCommands.delete(task) }).catch(() => undefined)
     return task
   }
   private admitCommandShell(command: AgentCommand, client: ClientIdentity = this.localClient, answerDecisionId?: string): Promise<AgentState> {
-    if (this.disposed) return Promise.resolve({ ...this.shell(), error: 'Sotto is stopping. Restart it before sending another command.' })
+    if (this.disposed) return Promise.resolve({ ...this.reply(), error: 'Sotto is stopping. Restart it before sending another command.' })
+    if (command.type === 'answer' && this.watcherHooks?.ownQuestion?.(command.threadId, command.requestId)) return this.answerWatcherQuestion(command, client)
     const explicitThreadId = 'threadId' in command ? command.threadId : command.type === 'send' ? command.draft?.threadId : undefined
     const implicitThreadId = ['send', 'compose', 'cancel-draft'].includes(command.type)
       ? client.transport === 'socket' ? client.selectedThreadId : this.state.draftThreadId ?? this.state.activeThreadId : undefined
-    if (!this.threadAvailable(explicitThreadId ?? implicitThreadId)) return Promise.resolve({ ...this.shell(), error: this.dormantRefusal(explicitThreadId ?? implicitThreadId) })
+    if (!this.threadAvailable(explicitThreadId ?? implicitThreadId)) return Promise.resolve({ ...this.reply(), error: this.dormantRefusal(explicitThreadId ?? implicitThreadId) })
+    const fenced = this.moveFenceRefusal(command, explicitThreadId ?? implicitThreadId)
+    if (fenced) return Promise.resolve({ ...this.reply(), error: fenced })
     const privateDraftReply = client.transport === 'socket' && (command.type === 'save-thread-draft' || command.type === 'compose' && command.threadId !== undefined)
     // A handle is the window's claim; the store is what it is checked against, before the command does anything.
     // A draft save is the exception: it keeps the text and drops what is gone (saveThreadDraft), so typing is never lost.
     try { if (command.type !== 'save-thread-draft') this.attachments.verify(command.type === 'send' && command.draft
       ? command.draft.attachments : 'attachments' in command ? command.attachments : undefined) }
     catch (error) {
-      if (privateDraftReply) return Promise.resolve({ ...this.shell(), error: error instanceof Error ? error.message : this.attachments.missing })
+      if (privateDraftReply) return Promise.resolve({ ...this.reply(), error: error instanceof Error ? error.message : this.attachments.missing })
       this.setCommandError(error, error instanceof Error ? error.message : this.attachments.missing)
       if ((command.type === 'manual-send' || command.type === 'steer' || command.type === 'queue-followup') && command.draftId) this.setDelivery(command.threadId, command.draftId, 'failed')
       this.publish()
-      return Promise.resolve(this.shell())
+      return Promise.resolve(this.reply())
     }
     const sendsDraft = command.type === 'send'
     const draftOwner = () => command.type === 'send' && client.transport === 'socket'
@@ -3739,16 +3705,16 @@ export class AgentControl {
             : packet.attachments === undefined ? undefined : structuredClone(packet.attachments),
           skills: command.type === 'send' ? saved?.skills : undefined, files: command.type === 'send' ? saved?.files : undefined, requestId },
         ...(packet.draftId ? { immutableRevision: true } : {}),
-        ...(command.type === 'send' && command.draft?.draftId ? { atomicDigest: this.atomicDraftDigest(command.draft) } : {}),
+        ...(command.type === 'send' && command.draft?.draftId ? { atomicDigest: atomicDraftDigest(command.draft) } : {}),
         ...(saved ? { previousDraftId: saved.draftId } : {}),
         ...(ignoredEmptyDraftId !== undefined ? { ignoredEmptyDraftId } : {}),
         ...(requestId ? { questionsDigest: question ? requestQuestionsDigest(requestDraftQuestions(question)) : null } : {}),
         ...(this.outbox.find(item => item.threadId === thread.id && this.blocksExplicitPrompt(item, packet.draftId))?.id ? { retryId: this.outbox.find(item => item.threadId === thread.id && this.blocksExplicitPrompt(item, packet.draftId))!.id } : {}) }
       }
     } catch (error) {
-      if (privateDraftReply) return Promise.resolve({ ...this.shell(), error: error instanceof Error ? error.message : 'This draft could not be saved. Your draft is kept.' })
+      if (privateDraftReply) return Promise.resolve({ ...this.reply(), error: error instanceof Error ? error.message : 'This draft could not be saved. Your draft is kept.' })
       this.setCommandError(error, error instanceof Error ? error.message : 'This draft could not be saved. Your draft is kept.')
-      this.publish(); return Promise.resolve(this.shell())
+      this.publish(); return Promise.resolve(this.reply())
     }
     const validateDraftOwner = sendsDraft ? () => {
       if (draftOwner() !== answerThreadId) throw new Error('The draft now belongs to a different thread. Review it and send again. Your draft is kept.')
@@ -3757,12 +3723,15 @@ export class AgentControl {
       ?? (command.type === 'send' ? this.state.draftRequestId : null))
     try {
       if (!this.watcherOrigins.has(command)) this.watcherHooks?.userCommand(command, explicitThreadId ?? implicitThreadId ?? undefined, answersQuestion)
-    } catch (error) { return Promise.resolve({ ...this.shell(), error: error instanceof Error ? error.message : 'Watcher could not accept this instruction. Nothing was sent.' }) }
+    } catch (error) { return Promise.resolve({ ...this.reply(), error: error instanceof Error ? error.message : 'Watcher could not accept this instruction. Nothing was sent.' }) }
     // The user's own send pauses delegated sends to the thread, and their Stop stops the threads it delegated to (ADR-0081).
     // Watcher's Stop of a thread stops them too, as the user's does; its sends pause nothing. Delegation only takes note
     // here: it never refuses the command.
     if (!this.watcherOrigins.has(command) || command.type === 'interrupt' && !this.delegationOrigins.has(command)) {
       try { this.delegationHooks?.userCommand(command, explicitThreadId ?? implicitThreadId ?? undefined, answersQuestion) } catch { /* The next snapshot reconciles it. */ }
+    }
+    if (!this.watcherOrigins.has(command) || command.type === 'interrupt' || command.type === 'settle-thread') {
+      try { this.coordinationHooks?.userCommand(command, explicitThreadId ?? implicitThreadId ?? undefined) } catch { /* The next snapshot reconciles it. */ }
     }
     // Reserve before the command waits for its lane. This token is distinct from the native dispatch token.
     const releaseAnswer = answerThreadId ? this.holdAnswer(answerThreadId) : () => undefined
@@ -3797,7 +3766,7 @@ export class AgentControl {
     const receipt = queue.receipts.find(matches)
     const delivered = this.state.deliveredDrafts?.some(matches)
     const outbox = this.outbox.find(matches)
-    if ((this.state.obsoleteDrafts?.some(matches) || this.state.deliveries?.some(item => matches(item) && item.setAside)) && !outbox && !delivered && !receipt) return Promise.resolve({ ...this.shell(), error: 'This draft revision was set aside or replaced. Use a new draft revision to send a new message.' })
+    if ((this.state.obsoleteDrafts?.some(matches) || this.state.deliveries?.some(item => matches(item) && item.setAside)) && !outbox && !delivered && !receipt) return Promise.resolve({ ...this.reply(), error: 'This draft revision was set aside or replaced. Use a new draft revision to send a new message.' })
     const ownedDigest = pending?.digest ?? receipt?.digest ?? (queued ? followupDigest(queued) : undefined)
       ?? this.deliveredPromptDigests.find(matches)?.digest ?? outbox?.draftDigest
     // A phone's command hears its own outcome, whatever the desktop's banner says (#1229).
@@ -3806,12 +3775,12 @@ export class AgentControl {
       if (ownedDigest !== digest) {
         const refusal = 'This revision already belongs to a submitted prompt. Use a new draft revision for different content.'
         if (!phone) { this.state.error = refusal; this.publish() }
-        const state = this.shell()
+        const state = this.reply()
         return Promise.resolve(phone ? { ...state, error: refusal } : state)
       }
       if (pending) return pending.task
       if (queued || receipt || delivered || prompt.type === 'queue-followup') {
-        const state = this.shell()
+        const state = this.reply()
         return Promise.resolve(phone ? { ...state, error: null } : state)
       }
       // An explicit retry of an uncertain manual send/steer only reconciles the outbox.
@@ -3828,12 +3797,12 @@ export class AgentControl {
     const origin = this.watcherOrigins.get(command)
     if (command.type === 'set-aside-send') {
       try { this.assertCanSetAside(command.threadId, command.draftId) }
-      catch (error) { return Promise.resolve({ ...this.shell(), error: error instanceof Error ? error.message : 'This prompt could not be set aside.' }) }
+      catch (error) { return Promise.resolve({ ...this.reply(), error: error instanceof Error ? error.message : 'This prompt could not be set aside.' }) }
     }
     const privateDraftReply = client.transport === 'socket' && (command.type === 'save-thread-draft' || command.type === 'compose' && command.threadId !== undefined)
     if (this.retirementFailure) {
-      if (privateDraftReply) return Promise.resolve({ ...this.shell(), error: this.retirementFailure })
-      this.state.error = this.retirementFailure; return Promise.resolve(this.shell())
+      if (privateDraftReply) return Promise.resolve({ ...this.reply(), error: this.retirementFailure })
+      this.state.error = this.retirementFailure; return Promise.resolve(this.reply())
     }
     // Provider discovery has independent progress; a stalled account must not own the thread command lane.
     if ((command.type === 'connect' || command.type === 'disconnect' || command.type === 'refresh') && (command.provider || this.dependencies.host.concurrentProviders)) return this.providerCommand(command)
@@ -3842,12 +3811,14 @@ export class AgentControl {
     if (command.type === 'update-client' || command.type === 'queue-client-updates' || command.type === 'cancel-client-updates' || command.type === 'check-client-updates' || command.type === 'dismiss-client-updates') return this.providerCommand(command)
     if (command.type === 'refresh-thread-skills') return this.refreshThreadSkills(command.threadId, command.forceReload)
     if (command.type === 'start-thread-session') return this.startThreadSession(command.threadId)
+    // A new owlet runs its own create-project and create-thread, so it waits on no lane itself (ADR-0213).
+    if (command.type === 'create-owlet') return this.createOwlet(command, client)
     if (command.type === 'preview-delete-thread' || command.type === 'delete-thread' || command.type === 'preview-clear-threads' || command.type === 'clear-threads') return this.clearCommand(command)
     if (command.type === 'preview-reclaim-thread-worktree') {
       const preview = this.dependencies.host.previewThreadWorktreeReclaim
-      if (!preview) return Promise.resolve({ ...this.shell(), error: 'Checking this worktree is unavailable. Nothing was removed. Update this host and try again.' })
-      return preview.call(this.dependencies.host, command.threadId).then(worktreeReclaimPreview => ({ ...this.shell(), error: null, worktreeReclaimPreview }),
-        () => ({ ...this.shell(), error: 'The folder could not be checked. Nothing was removed. Check the host connection and try again.' }))
+      if (!preview) return Promise.resolve({ ...this.reply(), error: 'Checking this worktree is unavailable. Nothing was removed. Update this host and try again.' })
+      return preview.call(this.dependencies.host, command.threadId).then(worktreeReclaimPreview => ({ ...this.reply(), error: null, worktreeReclaimPreview }),
+        () => ({ ...this.reply(), error: 'The folder could not be checked. Nothing was removed. Check the host connection and try again.' }))
     }
     // Selection owns no action authority and must not wait for provider actions.
     if (command.type === 'select-thread') return this.navigate(command.threadId)
@@ -3860,7 +3831,16 @@ export class AgentControl {
         // A newly viewed thread needs its history now, not at the next provider frame.
         this.broadcastDetail()
       }
-      return Promise.resolve(this.shell())
+      return Promise.resolve(this.reply())
+    }
+    if (command.type === 'snooze-thread') {
+      if (!this.threadSnoozes.enabled) return Promise.resolve({ ...this.reply(), error: 'Snooze is available in Sotto Owl. Nothing changed.' })
+      const thread = this.threadById(command.threadId)
+      if (!thread || !this.threadAvailable(thread.id)) return Promise.resolve({ ...this.reply(), error: 'That thread is unavailable. Nothing changed.' })
+      this.threadSnoozes.set(thread.id, command.until)
+      this.threadSnoozes.track(this.state.host.threads, id => this.threadById(id), settledIn(this.state.host), value => this.failuresSeen.publish(value))
+      this.publish()
+      return this.persist().then(() => this.reply())
     }
     if (command.type === 'save-thread-draft') {
       try {
@@ -3873,7 +3853,7 @@ export class AgentControl {
           }
         }
       }
-      catch (error) { return Promise.resolve({ ...this.shell(), error: error instanceof Error ? error.message : REMOTE_PERMISSION_DENIED }) }
+      catch (error) { return Promise.resolve({ ...this.reply(), error: error instanceof Error ? error.message : REMOTE_PERMISSION_DENIED }) }
       return this.saveThreadDraft(command, composer?.order, client.transport === 'socket')
     }
     // A Git action runs as long as its hooks and its push take, on the thread's own lane in the host, never on the global one.
@@ -3882,6 +3862,8 @@ export class AgentControl {
     if (command.type === 'babysit-pull-request' || command.type === 'stop-babysitting') return this.babysitCommand(command)
     // Don't restart changes Sotto's own record of the thread alone, so it waits on no turn and no lane (ADR-0144).
     if (command.type === 'cancel-restart') return Promise.resolve(this.cancelRestart(command))
+    // A detached run is outside every provider, so stopping one waits on no turn and no lane (#2476).
+    if (command.type === 'stop-detached-run') return this.stopDetachedRun(command)
     // Renaming edits Sotto's own record of the thread, so it never waits on a running turn or any provider action.
     if (command.type === 'rename-thread') return this.renameThread(command)
     // Naming a thread is Sotto's own record too: the thread's provider is asked on the side, never inside the thread.
@@ -3890,10 +3872,21 @@ export class AgentControl {
     // A create-thread carries the ID the window minted, which no lane can be keyed on until the thread exists.
     const actionThreadId = 'threadId' in command && command.type !== 'create-thread' ? command.threadId ?? '' : ''
     const actionDraftId = 'draftId' in command ? command.draftId : undefined
-    const reconcilingDraft = command.type === 'manual-send' && this.outbox.some(item => item.threadId === actionThreadId && item.draftId === actionDraftId)
+    const reconcilingDraft = (command.type === 'manual-send' || command.type === 'steer') && this.outbox.some(item => item.threadId === actionThreadId && item.draftId === actionDraftId)
+    const promptThread = command.type === 'manual-send' || command.type === 'steer'
+      ? this.state.host.threads.find(thread => thread.id === actionThreadId) : undefined
+    const waitingOnCard = promptThread !== undefined && this.waitsOnRequest(promptThread)
     // A Send joins the follow-ups the user already queued; a waiting wake-up is not one of them, so it changes nothing here.
-    if (!origin && command.type === 'manual-send' && !reconcilingDraft && (this.threadPrompts.has(actionThreadId) || this.pumping.has(actionThreadId) || this.state.host.threads.find(t => t.id === actionThreadId)?.status === 'running' || this.followupStore.peek().items.some(item => item.threadId === actionThreadId && !isWaitingWakeUp(item)))) {
-      return this.followupCommand({ ...command, type: 'queue-followup', draftId: command.draftId ?? randomUUID() })
+    // A user's message may wait behind a card, but only the card can answer it. A phone carries its user origin with it.
+    if ((!origin || origin.phoneOrigin) && !reconcilingDraft
+      && (command.type === 'manual-send' && (waitingOnCard || this.threadPrompts.has(actionThreadId) || this.pumping.has(actionThreadId)
+        || promptThread?.status === 'running' || this.followupStore.peek().items.some(item => item.threadId === actionThreadId && !isWaitingWakeUp(item))
+        // While Watcher's provider is limited or failing, the user's message to Watcher waits in its queue and goes first (#2234).
+        || this.watcherHooks?.holdsWatcherQueue?.(actionThreadId) === true)
+        || command.type === 'steer' && waitingOnCard)) {
+      const queued = { ...command, type: 'queue-followup' as const, draftId: command.draftId ?? randomUUID() }
+      if (origin) this.watcherOrigins.set(queued, origin)
+      return this.followupCommand(queued)
     }
     if (command.type === 'interrupt') return this.interruptThread(command)
     const receivedAt = performance.now()
@@ -3934,7 +3927,7 @@ export class AgentControl {
       if (independent) releaseThread = this.mark(this.busyThreads, laneThreadId)
       else this.state.globalLaneBusy = true
       // Sotto's own idle compaction leaves the window's error as it found it.
-      if (!privateDraftReply && !this.idleCompactions.has(command)) this.state.error = null
+      if (!privateDraftReply && !this.idleCompactions.has(command) && !this.nextTurnSends.has(command)) this.state.error = null
       this.publish()
       const turn = RECORDED_COMMAND_TYPES.has(command.type)
         ? this.beginTurn({
@@ -3988,13 +3981,17 @@ export class AgentControl {
       // Socket replies and receipts keep the command's outcome, including Send answering a question draft.
       // Keep the published shell and desktop response as they are.
       return origin || privateDraftReply || answersInPlace || (command.type === 'answer' || command.type === 'send') && client.transport === 'socket'
-        ? { ...this.shell(), error: failure ?? null } : this.shell()
+        ? { ...this.reply(), error: failure ?? null } : this.reply()
     })
     if (independent) {
       this.threadActions.set(laneThreadId, task)
-      const releasePrompt = command.type === 'manual-send' || command.type === 'steer' || command.type === 'steer-followup' ? this.mark(this.threadPrompts, laneThreadId) : (): void => {}
+      const prompted = command.type === 'manual-send' || command.type === 'steer' || command.type === 'steer-followup'
+      const releasePrompt = prompted ? this.mark(this.threadPrompts, laneThreadId) : (): void => {}
       void task.finally(() => {
         releasePrompt(); releaseThread()
+        // The thread a send kept observed (`liveSessionIds`) goes back to being observed only if something else asks, as
+        // the send's own last look at the observed set left it before it kept the thread. A steer leaves the set as it was.
+        if (command.type === 'manual-send' && !this.disposed) this.observe()
         if (this.threadActions.get(laneThreadId) === task) this.threadActions.delete(laneThreadId)
         this.pumpFollowups()
       }).catch(() => undefined)
@@ -4003,6 +4000,7 @@ export class AgentControl {
   }
   /** Returns whether anything a client is shown changed: a change to a wake-up no one is shown alone changes nothing. */
   private syncFollowups(): boolean {
+    this.refreshLiveSessions()
     const shown = (): string => JSON.stringify([this.state.followups, this.state.followupReceipts, this.state.deliveries, this.state.threadDrafts, this.state.draftThreadId, this.state.draft])
     const before = shown()
     const { items, receipts } = this.followupStore.get()
@@ -4036,13 +4034,20 @@ export class AgentControl {
           if (this.state.threadDrafts?.find(d => d.threadId === thread.id)?.requestId) throw new Error('Send or clear the existing answer before queuing a prompt.')
           if (this.settledForWork(thread)) await this.reopenForWork(thread.id)
           const receivedAt = performance.now()
+          // Watcher's send while the turn its own stop interrupted is ending follows that turn, so the turn's interrupted
+          // end never holds it for the user's review (SBB-2950-L1). Anything else queued keeps its review.
+          const stopped = origin?.operationId ? this.watcherHooks?.stoppedTurn?.(thread.id) : undefined
           this.setDelivery(thread.id, command.draftId, 'queued')
           this.publish({ receivedAt, threadId: thread.id, draftId: command.draftId })
           await this.followupStore.enqueue({ threadId: thread.id, draftId: command.draftId, text: command.text,
             ...(origin?.operationId ? { watcherOperationId: origin.operationId, messageId: this.watcher.operations.find(item => item.id === origin.operationId)?.messageId } : {}),
             // A phone's follow-up keeps the phone it came from, so it goes under that phone's guard and origin (#1229).
             ...(origin?.phoneOrigin ? { phoneOrigin: origin.phoneOrigin } : {}),
-            attachments: command.attachments ?? [], skills: command.skills, files: command.files, ...(thread.status === 'idle' && !this.waitsOnRequest(thread) ? { resumeAfterTurnId: thread.lastTurn?.id ?? UNKNOWN_TURN } : {}) })
+            // A message to Watcher while its provider is limited or failing follows the failed turn the room's band told of,
+            // so it goes when the hold ends rather than waiting for a review (#2234).
+            attachments: command.attachments ?? [], skills: command.skills, files: command.files, ...((thread.status === 'idle'
+              || thread.status === 'error' && !isThreadTurnRunning(thread) && this.watcherHooks?.holdsWatcherQueue?.(thread.id) === true)
+              && !this.waitsOnRequest(thread) ? { resumeAfterTurnId: thread.lastTurn?.id ?? UNKNOWN_TURN } : stopped ? { resumeAfterTurnId: stopped } : {}) })
         } else {
           await this.followupStore.edit(thread.id, command.itemId, { text: command.text, attachments: command.attachments ?? existing?.attachments ?? [], skills: command.skills ?? existing?.skills, files: command.files ?? existing?.files })
         }
@@ -4052,7 +4057,7 @@ export class AgentControl {
         const resumable = (): AgentThread => {
           const current = this.state.host.threads.find(t => t.id === thread.id)
           if (!current || isThreadClosed(current) || isWorkspaceThreadSettled(current, this.state.host.projects.find(p => p.id === current.projectId))) throw new Error('Restore this thread and project before resuming queued follow-ups.')
-          this.canAct(current.id)
+          this.assertCanAct(current.id)
           return current
         }
         let current = resumable()
@@ -4070,7 +4075,7 @@ export class AgentControl {
       if (command.type === 'queue-followup' && !this.followupStore.get().receipts.some(r => r.threadId === command.threadId && r.draftId === command.draftId)) this.setDelivery(command.threadId, command.draftId, 'failed')
     }
     this.publish(); this.pumpFollowups()
-    const state = this.shell()
+    const state = this.reply()
     // A phone's follow-up hears its own outcome, never an older desktop error still on the banner (#1229).
     return origin?.phoneOrigin ? { ...state, error: phoneFailure ?? null } : state
   }
@@ -4087,7 +4092,8 @@ export class AgentControl {
     return this.watcherHooks?.lastSendWasWakeUp?.(threadId) ?? isWatcherWakeUpTurn(thread)
   }
   private isUserFollowup(item: Readonly<QueuedFollowup>): boolean {
-    return !item.wakeUp && !item.watcherOperationId && !item.news?.length && !this.delegationHooks?.guardFor(item.draftId)
+    return !item.wakeUp && !item.watcherOperationId && !item.news?.length
+      && !this.delegationHooks?.guardFor(item.draftId) && !this.coordinationHooks?.guardFor(item.draftId)
   }
   /**
    * Whether a thread waits on a request: one every client sees, or a question about a prototype Sotto holds (ADR-0108),
@@ -4104,8 +4110,8 @@ export class AgentControl {
       // A machine Stop holds saved user prompts and Sotto's news even when native completion arrives before its interrupt.
       // Watcher's own prompt answers to its request's guard instead: a later request's goes once the turn is free (#1203).
       && (followup.watcherOperationId !== undefined || !this.watcherHooks?.preserveUserQueue(threadId))
-      // A phone's follow-up waits until the phone listener can say whether that phone is still paired (#1229).
-      && (followup.phoneOrigin === undefined || this.phoneAdmission !== undefined)
+      // A phone's follow-up waits until a listener can say whether that phone is still paired (#1229).
+      && (followup.phoneOrigin === undefined || this.phoneAdmitted(followup.phoneOrigin.clientId) !== undefined)
       && (thread.nativeSessionStarted === false || thread.lastTurn?.status === 'completed' || reviewed) && !this.waitsOnRequest(thread)
       && (!thread.historyStatus || thread.historyStatus === 'ready') && !isThreadClosed(thread)
       && !isWorkspaceThreadSettled(thread, this.state.host.projects.find(p => p.id === thread.projectId))
@@ -4127,17 +4133,45 @@ export class AgentControl {
       // A prompt whose send is unresolved may have started a turn, as one a crash left between the queue's claim and its
       // outbox entry has, with nothing in the outbox to say so: the news waits until it is settled. A set-aside one does not hold it.
       && !this.followupStore.peek().items.some(item => item.threadId === threadId && item.id !== followup.id && (item.status === 'uncertain' || item.status === 'dispatching'))
-      && !(this.state.deliveries ?? []).some(item => item.threadId === threadId && item.setAside !== true && ['queued', 'submitting', 'uncertain'].includes(item.status)))
+      && !(this.state.deliveries ?? []).some(item => item.threadId === threadId && item.setAside !== true && ['queued', 'submitting', 'uncertain'].includes(item.status))
+      && this.delegationHooks?.newsReady?.(threadId, (followup.news ?? []).filter(isDelegationNews)) !== false)
   }
   /** When each thread's hidden delegation news may be tried again after a send that surely did not go. */
   private readonly delegationNewsRetryAt = new Map<string, number>()
   private retryDelegationNewsLater(threadId: string): void {
     this.delegationNewsRetryAt.set(threadId, Date.now() + DELEGATION_NEWS_RETRY_MS)
-    const timer = setTimeout(() => { if ((this.delegationNewsRetryAt.get(threadId) ?? 0) <= Date.now()) this.delegationNewsRetryAt.delete(threadId); this.pumpFollowups() }, DELEGATION_NEWS_RETRY_MS)
+    const retry = () => { if ((this.delegationNewsRetryAt.get(threadId) ?? 0) <= Date.now()) this.delegationNewsRetryAt.delete(threadId); this.pumpFollowups() }
+    if (this.dependencies.delegationNewsLater) { this.dependencies.delegationNewsLater(retry, DELEGATION_NEWS_RETRY_MS); return }
+    const timer = setTimeout(retry, DELEGATION_NEWS_RETRY_MS)
     timer.unref?.()
+  }
+  private readonly followupWork = new Map<string, Promise<void>>()
+  /** Waits for admitted queue work, including another pass admitted by its completion. Future retries stay scheduled. */
+  async followupsSettled(): Promise<void> {
+    while (this.followupWork.size) await Promise.all(this.followupWork.values())
+  }
+  private runFollowup(threadId: string, work: () => Promise<void>, options: {
+    failure: string; publish?: 'changed'; repump?: () => boolean
+  }): void {
+    this.pumping.add(threadId)
+    const pending = (async () => {
+      let succeeded = false
+      try { await work(); succeeded = true }
+      catch { this.state.error = options.failure; if (options.publish === 'changed') this.publish() }
+      finally {
+        const changed = this.syncFollowups()
+        if (options.publish !== 'changed' || changed) this.publish()
+        this.pumping.delete(threadId)
+        this.followupWork.delete(threadId)
+        if (options.repump ? options.repump() : succeeded) this.pumpFollowups()
+      }
+    })()
+    this.followupWork.set(threadId, pending)
   }
   private pumpFollowups(): void {
     if (this.disposed) return
+    // A choice kept for a thread's next turn goes once the thread rests, ahead of its queue (ADR-0192).
+    if (this.nextTurns.size) this.sendNextTurns()
     // Read, not copied: this runs for every host snapshot. `first` below may be held across the dispatch
     // awaits, which is safe because the store replaces its state rather than editing it.
     const items = this.followupStore.peek().items
@@ -4147,9 +4181,13 @@ export class AgentControl {
       if (setAsideUpdatesHeld(delivery)) recoveringThreads.add(delivery.threadId)
     }
     for (const threadId of new Set(items.map(item => item.threadId))) {
-      if (!this.threadAvailable(threadId)) continue
+      if (!this.threadAvailable(threadId) || this.moveFences.has(threadId)) continue
       // A queued follow-up waits on a prompt of its own thread, as before, not on the thread's other work.
       if (this.pumping.has(threadId) || this.threadPrompts.has(threadId)) continue
+      // Watcher's model, effort or speed kept for its next turn goes before anything queued for it (watcher.ts).
+      if (this.watcherHooks?.holdsQueue?.(threadId)) continue
+      // So does a choice kept for any thread's next turn while it is on its way (ADR-0192).
+      if (this.nextTurns.sent(threadId)) continue
       const thread = this.state.host.threads.find(t => t.id === threadId)
       // A delegation's news waits whole while delegation is off, as on a stable run after an Owl one (ADR-0072), and
       // holds nothing back: news folded with it is set apart from it first, and the queue goes on past it (ADR-0081).
@@ -4157,27 +4195,24 @@ export class AgentControl {
       // A set-aside prompt holds automatic news, including a leading resume note, without holding the user's new messages
       // or a delegation's hidden news (ADR-0081, October 19, 2026).
       const recovering = recoveringThreads.has(threadId)
-      const held = (item: Readonly<QueuedFollowup>): boolean => recovering && isWaitingWakeUp(item) && !isDelegationOnlyWakeUp(item)
+      const isAutoNewsOnly = (item: Readonly<QueuedFollowup>): boolean => isDelegationOnlyWakeUp(item) || isCoordinationOnlyWakeUp(item)
+      const held = (item: Readonly<QueuedFollowup>): boolean => recovering && isWaitingWakeUp(item) && !isAutoNewsOnly(item)
         || !this.delegationHooks && (item.news ?? []).some(isDelegationNews)
-      if (items.some(item => item.threadId === threadId && isWaitingWakeUp(item)
-        && item.news?.some(isDelegationNews) && item.news.some(news => !isDelegationNews(news)))) {
-        this.pumping.add(threadId)
-        let separated = false
+        || !this.coordinationHooks && (item.news ?? []).some(isCoordinationNews)
+      const mixedKind = [isDelegationNews, isCoordinationNews].find(kind =>
+        items.some(item => item.threadId === threadId && isWaitingWakeUp(item) && item.news?.some(kind) && item.news.some(news => !kind(news))))
+      if (mixedKind) {
         const word = (kept: readonly WakeUpNews[]) => queuedWakeUpText(kept, { tool: this.wakeUpGuard?.tool(threadId) ?? false })
-        void this.followupStore.separateWakeUps(threadId, isDelegationNews, word).then(() => { separated = true })
-          .catch(() => { this.state.error = 'Could not save the follow-up queue.' })
-          .finally(() => { this.syncFollowups(); this.publish(); this.pumping.delete(threadId); if (separated) this.pumpFollowups() })
+        this.runFollowup(threadId, () => this.followupStore.separateWakeUps(threadId, mixedKind, word),
+          { failure: 'Could not save the follow-up queue.' })
         continue
       }
       // A pause a Watcher stop made lasts as long as its hold: once the user's own command ended it, the queue goes on.
       // Only Watcher can say the hold ended, so without it the pause stays for Resume queue.
       if (items.some(item => item.threadId === threadId && item.status === 'paused' && item.pausedBy === 'watcher')
         && this.watcherHooks && !this.watcherHooks.preserveUserQueue(threadId)) {
-        this.pumping.add(threadId)
-        let released = false
-        void this.followupStore.releaseWatcherPause(threadId).then(() => { released = true })
-          .catch(() => { this.state.error = 'Could not save the follow-up queue.' })
-          .finally(() => { this.syncFollowups(); this.publish(); this.pumping.delete(threadId); if (released) this.pumpFollowups() })
+        this.runFollowup(threadId, () => this.followupStore.releaseWatcherPause(threadId),
+          { failure: 'Could not save the follow-up queue.' })
         continue
       }
       // A steer may have selected any queue item. Reconcile its late echo before the queue head.
@@ -4185,19 +4220,23 @@ export class AgentControl {
       const head = echoed ?? items.find(item => item.threadId === threadId && !held(item))
       if (!head) continue
       // Native idle status can precede turn/completed. A still-running outcome is
-      // neither permission to dispatch nor a terminal failure requiring review.
-      const unreviewed = (item: Readonly<QueuedFollowup>): boolean => !!thread && !isThreadTurnRunning(thread)
-        && (thread.lastTurn ? thread.lastTurn.status !== 'completed' && item.resumeAfterTurnId !== thread.lastTurn.id : item.resumeAfterTurnId !== UNKNOWN_TURN)
+      // neither permission to dispatch nor a terminal failure requiring review. A compaction that failed is one, though the
+      // thread still rests on the completed turn before it (ADR-0127).
+      const unreviewed = (item: Readonly<QueuedFollowup>): boolean => !!thread && !this.waitsOnRequest(thread) && !isThreadTurnRunning(thread)
+        && (thread.lastTurn ? (thread.lastTurn.status !== 'completed' || thread.status === 'error' && thread.compaction?.status === 'failed')
+          && item.resumeAfterTurnId !== thread.lastTurn.id : item.resumeAfterTurnId !== UNKNOWN_TURN)
       // A delegation's hidden news goes past whatever of the user's waits without going, leaving it in place and in order:
       // paused or failed follow-ups, ones a machine Stop holds, ones a set-aside prompt holds (ADR-0081, October 19, 2026).
       // A ready prompt at the head goes first, and a queue the last turn left unreviewed is paused first, as before.
-      const news = echoed || !this.delegationHooks ? undefined : items.find(item => item.threadId === threadId && isDelegationOnlyWakeUp(item) && !held(item))
+      const news = echoed || !this.delegationHooks && !this.coordinationHooks ? undefined : items.find(item => item.threadId === threadId && isAutoNewsOnly(item) && !held(item))
       const headActs = (): boolean => head.status === 'dispatching' || head.status === 'queued' && (unreviewed(head)
         ? head.watcherOperationId !== undefined || !this.watcherHooks?.preserveUserQueue(threadId) : this.followupReady(threadId, head))
       const first = news && news !== head && !headActs() ? news : head
       if (first.news?.some(isWatcherNews) && !this.watcherHooks?.wakeReady?.()) continue
-      // A delegation's hidden news follows only its own thread's turn, never the review a queue waits for.
-      const terminalBlocked = !isDelegationOnlyWakeUp(first) && unreviewed(first)
+      // While Watcher's provider is limited or failing, what is queued for Watcher waits; a restart note goes (#2234).
+      if (first !== echoed && first.status === 'queued' && !first.news?.some(isAnyRestartNews) && this.watcherHooks?.holdsWatcherQueue?.(threadId)) continue
+      // A delegation's or peer coordination's hidden news follows only its own thread's turn, never the review a queue waits for.
+      const terminalBlocked = !isAutoNewsOnly(first) && unreviewed(first)
       // Watcher's hidden wake-up is shown nowhere, so no one can resume, reorder or remove it. It never changes and never
       // pauses: it goes, waits, or leaves whole (hiddenWakeUp.ts). A turn of Watcher's that did not finish holds it as it
       // holds a user's queue, so it leaves as unsent and its news waits for the next.
@@ -4209,17 +4248,14 @@ export class AgentControl {
         const outcome = step === 'send' && terminalBlocked ? 'failed' : step
         if (outcome === 'wait') continue
         if (outcome !== 'send') {
-          this.pumping.add(threadId)
-          let settled = false
-          void this.settleWatcherWakeUp(first, outcome).then(() => { settled = true })
-            .catch(() => { this.state.error = 'Could not save the follow-up queue.'; this.publish() })
-            .finally(() => { if (this.syncFollowups()) this.publish(); this.pumping.delete(threadId); if (settled) this.pumpFollowups() })
+          this.runFollowup(threadId, () => this.settleWatcherWakeUp(first, outcome),
+            { failure: 'Could not save the follow-up queue.', publish: 'changed' })
           continue
         }
       }
       // A delegation's hidden news, like Watcher's, is shown nowhere, so no one can resume or remove it: it goes, waits, or
       // leaves whole. One whose send surely did not go waits again, and a thread's next free turn takes it.
-      if (isDelegationOnlyWakeUp(first) && thread && first !== echoed) {
+      if (isAutoNewsOnly(first) && thread && first !== echoed) {
         const step = hiddenWakeUpStep(first, { echoed: false, reconciling: this.outbox.some(item => item.id === first.commandId), outdated: false })
         if (step === 'wait' || step === 'withdrawn') continue
         if (step === 'send' && (!this.delegationNewsReady(threadId, first) || (this.delegationNewsRetryAt.get(threadId) ?? 0) > Date.now())) continue
@@ -4228,22 +4264,15 @@ export class AgentControl {
         const stopHeld = (item: Readonly<QueuedFollowup>): boolean => this.isUserFollowup(item) && item.id !== first.id
         if (step === 'send' && this.watcherHooks?.preserveUserQueue(threadId)
           && items.some(item => item.threadId === threadId && (item.status === 'queued' || item.pausedBy === 'watcher') && stopHeld(item))) {
-          this.pumping.add(threadId)
-          let paused = false
-          void this.followupStore.pauseUserPrompts(threadId, WATCHER_STOP_PAUSE, stopHeld)
-            .then(() => { paused = true })
-            .catch(() => { this.state.error = 'Could not pause the follow-up queue. The news was not sent.' })
-            .finally(() => { this.syncFollowups(); this.publish(); this.pumping.delete(threadId); if (paused) this.pumpFollowups() })
+          this.runFollowup(threadId, () => this.followupStore.pauseUserPrompts(threadId, WATCHER_STOP_PAUSE, stopHeld),
+            { failure: 'Could not pause the follow-up queue. The news was not sent.' })
           continue
         }
         if (step === 'failed' || step === 'unknown') {
           if (step === 'failed' && (this.delegationNewsRetryAt.get(threadId) ?? 0) > Date.now()) continue
           // A send that may have gone is never sent again (ADR-0081 decision 7): the news leaves, as told.
-          this.pumping.add(threadId)
-          let settled = false
-          void (step === 'failed' ? this.followupStore.requeueDelegationNews(first.id) : this.followupStore.settle(first.id, 'accepted')).then(() => { settled = true })
-            .catch(() => { this.state.error = 'Could not save the follow-up queue.'; this.publish() })
-            .finally(() => { if (this.syncFollowups()) this.publish(); this.pumping.delete(threadId); if (settled) this.pumpFollowups() })
+          this.runFollowup(threadId, () => step === 'failed' ? this.followupStore.requeueDelegationNews(first.id) : this.followupStore.settle(first.id, 'accepted'),
+            { failure: 'Could not save the follow-up queue.', publish: 'changed' })
           continue
         }
       }
@@ -4256,29 +4285,23 @@ export class AgentControl {
         && items.some(item => item.threadId === threadId && item.status === 'queued' && !item.watcherOperationId && !isHiddenWakeUp(item))
         && this.watcherHooks?.preserveUserQueue(threadId)
       if (stopHeld || first.status === 'queued' && terminalBlocked) {
-        this.pumping.add(threadId)
-        let paused = false
-        void (stopHeld ? this.followupStore.pause(threadId, WATCHER_STOP_PAUSE, 'watcher')
-          : this.followupStore.pause(threadId, 'The last turn did not confirm completion. Review the thread and resume its queue when ready.'))
-          .then(() => { paused = true })
-          .catch(() => { this.state.error = 'Could not pause the follow-up queue.' })
-          .finally(() => { this.syncFollowups(); this.publish(); this.pumping.delete(threadId); if (paused) this.pumpFollowups() })
+        // Watcher's own send queued to follow the turn the thread rests on, as one after its own stop, needs no review of
+        // that turn: it stays queued and goes next (SBB-2950-L1).
+        this.runFollowup(threadId, () => stopHeld ? this.followupStore.pause(threadId, WATCHER_STOP_PAUSE, 'watcher')
+          : this.followupStore.pause(threadId, 'The last turn did not confirm completion. Review the thread and resume its queue when ready.', undefined, thread?.lastTurn?.id),
+          { failure: 'Could not pause the follow-up queue.' })
         continue
       }
-      const ready = (item: Readonly<QueuedFollowup>): boolean => isDelegationOnlyWakeUp(item) ? this.delegationNewsReady(threadId, item) : this.followupReady(threadId, item)
+      const ready = (item: Readonly<QueuedFollowup>): boolean => isAutoNewsOnly(item) ? this.delegationNewsReady(threadId, item) : this.followupReady(threadId, item)
       if (!confirmed && (first.status !== 'queued' || !ready(first))) continue
       if (!confirmed && this.wakeUpOutdated(threadId, first)) {
         // What babysitting ended since it was told is taken out before the wake-up goes, and the rest goes after.
-        this.pumping.add(threadId)
-        let pruned = false
-        void this.pruneWakeUps([first.id]).then(() => { pruned = true })
-          .catch(() => { this.state.error = 'Could not save the follow-up queue. The wake-up was not sent.' })
-          .finally(() => { this.syncFollowups(); this.publish(); this.pumping.delete(threadId); if (pruned) this.pumpFollowups() })
+        this.runFollowup(threadId, () => this.pruneWakeUps([first.id]),
+          { failure: 'Could not save the follow-up queue. The wake-up was not sent.' })
         continue
       }
-      this.pumping.add(threadId)
       let requeued = false
-      void (async () => {
+      this.runFollowup(threadId, async () => {
         if (confirmed) { await this.followupStore.settle(first.id, 'accepted'); return }
         let claimed = false, sent = false, sentCommandId: string | undefined
         const turn = this.beginTurn(first.wakeUp ? { source: 'wake-up', commandType: 'wake-up', text: first.text } : { source: 'command', commandType: 'manual-send', text: first.text })
@@ -4286,10 +4309,10 @@ export class AgentControl {
         if (turn) turn.receivedAt = performance.now()
         let failure: string | undefined
         try {
-          this.canAct(threadId)
+          this.assertCanAct(threadId)
           if (first.watcherOperationId) this.watcherHooks?.guardOperation(first.watcherOperationId)
-          // A delegation's hidden news goes past what waits ahead of it, so it claims itself rather than the head.
-          await this.followupStore.claim(first.id, 'send', isDelegationOnlyWakeUp(first) ? candidate => candidate.id !== first.id : held); claimed = true
+          // A delegation's or peer coordination's hidden news goes past what waits ahead of it, so it claims itself rather than the head.
+          await this.followupStore.claim(first.id, 'send', isAutoNewsOnly(first) ? candidate => candidate.id !== first.id : held); claimed = true
           // A claimed item's thread is observed from here until the send settles, so its read and its echo carry its
           // messages even when no window shows it. Otherwise a wake-up to a thread the user moved away from could not be
           // confirmed, and held back what queued behind it until something else had the thread observed (#1263).
@@ -4314,12 +4337,12 @@ export class AgentControl {
             phoneGuard?.()
             if (this.disposed || !ready(item)) throw new Error('The thread is no longer ready. Review it and resume its queue when ready.')
             // A prompt queued under a machine Stop since its pause waits for that pause too: the news goes on a later pass.
-            if (isDelegationOnlyWakeUp(item) && this.watcherHooks?.preserveUserQueue(threadId) && this.followupStore.peek().items.some(queued => queued.threadId === threadId
+            if (isAutoNewsOnly(item) && this.watcherHooks?.preserveUserQueue(threadId) && this.followupStore.peek().items.some(queued => queued.threadId === threadId
               && queued.status === 'queued' && queued.id !== item.id && this.isUserFollowup(queued))) throw new Error('The thread\'s queue changed before the news went.')
             const latest = this.thread(threadId)
             if (latest.status === 'running' || this.waitsOnRequest(latest) || isThreadClosed(latest)
               || isWorkspaceThreadSettled(latest, this.state.host.projects.find(p => p.id === latest.projectId))) throw new Error('The thread changed before dispatch. Review it and resume the queue.')
-            this.canAct(threadId)
+            this.assertCanAct(threadId)
             validatePromptAttachments(this.state.host, latest.modelId, item.attachments, this.attachmentRules)
             // Asked again right before the provider hears it: a stop or the switch may have come while it was read.
             if (this.wakeUpOutdated(threadId, item)) throw new WakeUpNoLongerDue()
@@ -4329,7 +4352,7 @@ export class AgentControl {
           if (turn) { turn.threadId = threadId; turn.projectId = this.thread(threadId).projectId }
           // A saved user prompt keeps its user origin. Only its Watcher stop fence travels to the native writer.
           // A delegation's hidden news is not the user's queue: a machine Stop does not hold it (ADR-0081, October 19, 2026).
-          const hiddenNews = isDelegationOnlyWakeUp(item)
+          const hiddenNews = isAutoNewsOnly(item)
           const queueGuard = !item.watcherOperationId && !hiddenNews && this.watcherHooks ? () => {
             if (this.watcherHooks?.preserveUserQueue(threadId)) throw new Error('Watcher stopped this thread. Review it and resume its queue when ready.')
           } : undefined
@@ -4349,10 +4372,13 @@ export class AgentControl {
           // record, so Watcher's pane can show their cards under it (ADR-0073). They answer nothing. A delegated thread's
           // card, told as news of the watched thread above it (#1190), is the delegated thread's: it is recorded there.
           const watcherAsks = watcherNews && item.news ? watcherNewsAsks(item.news) : []
-          // A delegation's news is worded as it goes, from delegation's own record: an answered one carries its reply,
-          // labelled as the delegated thread's words, which the queue never holds (decision 3 of October 19, 2026).
+          // A delegation's or peer coordination's news is worded as it goes: an answered one carries its reply,
+          // labelled as that thread's own words, which the queue never holds (ADR-0081, ADR-0216).
           const delegationNews = hiddenNews ? item.news!.flatMap(news => isDelegationNews(news) ? [news] : []) : []
-          const text = (delegationNews.length && this.delegationHooks?.newsText?.(threadId, delegationNews)) || item.text
+          const coordinationNews = hiddenNews ? item.news!.flatMap(news => isCoordinationNews(news) ? [news] : []) : []
+          const text = (delegationNews.length && this.delegationHooks?.newsText?.(threadId, delegationNews))
+            || (coordinationNews.length && this.coordinationHooks?.newsText?.(threadId, coordinationNews))
+            || item.text
           await this.dispatch({ type: 'send', commandId: item.commandId!, threadId, messageId: item.messageId!, text: text.trim(), attachments: item.attachments, ...(item.skills ? { skills: item.skills } : {}), ...(item.files ? { files: item.files } : {}),
             expectedLastUserMessageId: lastUserMessageIdOf(this.thread(threadId)), ...(item.wakeUp ? { wakeUp: true as const } : {}), ...(hiddenNews ? { hiddenWakeUp: true as const } : {}), ...(watcherNews ? { watcherNews } : {}),
             ...(watcherAsks.length ? { watcherAsks } : {}) }, turn, validate, item.wakeUp ? undefined : item.draftId,
@@ -4370,7 +4396,7 @@ export class AgentControl {
               : this.outbox.some(o => o.id === item?.commandId) ? undefined : 'failed'
             await (outcome ? this.settleWatcherWakeUp(first, outcome) : this.followupStore.settle(first.id, 'uncertain', failure))
           } else if (claimed && error instanceof WakeUpNoLongerDue) { await this.pruneWakeUps([first.id]); requeued = true }
-          else if (claimed && isDelegationOnlyWakeUp(first)) {
+          else if (claimed && isAutoNewsOnly(first)) {
             // Hidden news leaves once its send is known to have gone. One that surely did not go waits again, a little
             // later, so a send the provider keeps refusing is not tried again at once; one that may have gone waits for
             // its outbox entry to settle it.
@@ -4401,8 +4427,8 @@ export class AgentControl {
           if (sentCommandId) this.wakeUpsOffered.delete(sentCommandId)
           await this.finishTurn(turn, failure)
         }
-      })().catch(() => { this.state.error = 'Could not save follow-up delivery state. Refresh before making changes.' })
-        .finally(() => { this.syncFollowups(); this.publish(); this.pumping.delete(threadId); if (requeued || this.followupStore.peek().items.find(i => i.threadId === threadId && !held(i))?.id !== first.id) this.pumpFollowups() })
+      }, { failure: 'Could not save follow-up delivery state. Refresh before making changes.',
+        repump: () => requeued || this.followupStore.peek().items.find(i => i.threadId === threadId && !held(i))?.id !== first.id })
     }
   }
   private async interruptThread(command: Extract<AgentCommand, { type: 'interrupt' }>): Promise<AgentState> {
@@ -4426,11 +4452,11 @@ export class AgentControl {
       this.setCommandError(error, failure)
     }
     release()
-    this.publish(); await this.finishTurn(turn, failure); return this.shell()
+    this.publish(); await this.finishTurn(turn, failure); return this.reply()
   }
   private validateInterrupt(threadId: string): void {
     try {
-      this.canAct(undefined, false)
+      this.assertCanAct(undefined, false)
       const thread = this.thread(threadId)
       if (!capabilitiesForThread(this.state.host, thread).interrupt) throw new Error('This connection cannot stop agent work.')
       if (isThreadClosed(thread)) throw new Error('This thread is settled or archived. There is no open work to stop.')
@@ -4442,7 +4468,7 @@ export class AgentControl {
     if (queued.wakeUp) throw new Error('A wake-up goes when the thread is ready for it, never into a running turn. It is still queued.')
     const validate = (): void => {
       this.watcherOrigins.get(command)?.guard()
-      this.canAct(command.threadId)
+      this.assertCanAct(command.threadId)
       const thread = this.thread(command.threadId)
       if (!capabilitiesForThread(this.state.host, thread).steer) throw new Error('This provider does not support native steering. Leave the message queued instead.')
       if (thread.status !== 'running') throw new Error('There is no running turn to steer. The message is still queued.')
@@ -4455,6 +4481,7 @@ export class AgentControl {
     await this.followupStore.claim(queued.id, 'steer')
     this.syncFollowups(); this.publish()
     const item = this.followupStore.get().items.find(item => item.id === queued.id)!
+    this.steeringFollowups.add(item.id)
     try {
       const validatePrompt = (): void => {
         validate()
@@ -4468,11 +4495,26 @@ export class AgentControl {
       await this.followupStore.settle(item.id, 'accepted')
     } catch (error) {
       const accepted = this.thread(item.threadId).messages.some(message => message.role === 'user' && message.id === item.messageId)
-      await this.followupStore.settle(item.id, accepted ? 'accepted' : this.outbox.some(entry => entry.id === item.commandId) ? 'uncertain' : 'failed',
-        error instanceof Error ? error.message : 'Could not steer this message.')
+      // Its turn ended before taking it (#1408): it was not sent, and goes as the next message instead. The provider's
+      // short list of steers not taken is read first, so the transcript is looked at only for a steer it names.
+      const notTaken = (): boolean => {
+        const thread = this.thread(item.threadId)
+        return thread.notTakenMessageIds?.includes(item.messageId!) === true
+          && !thread.messages.some(message => message.role === 'user' && message.id === item.messageId)
+      }
+      if (!accepted && (error instanceof Error && error.message === STEER_NOT_TAKEN || notTaken())) {
+        this.requeueNotTaken(item.id, item.commandId!)
+        return
+      }
+      const status = accepted ? 'accepted' : this.outbox.some(entry => entry.id === item.commandId) ? 'uncertain' : 'failed'
+      await this.followupStore.settle(item.id, status, error instanceof Error ? error.message : 'Could not steer this message.')
+      // Its turn may have ended while that was saved, when the queue still showed it dispatching: settled now, it goes next.
+      if (status === 'uncertain' && notTaken()) { this.requeueNotTaken(item.id, item.commandId!); return }
       throw error
-    } finally { this.syncFollowups(); this.publish() }
+    } finally { this.steeringFollowups.delete(item.id); this.syncFollowups(); this.publish() }
   }
+  /** Queued messages whose steer is still in flight (`steerFollowup`), which settles them; by follow-up ID. */
+  private readonly steeringFollowups = new Set<string>()
   private async steer(command: Extract<AgentCommand, { type: 'steer' }>, turn?: ActiveTurn): Promise<void> {
     const origin = this.watcherOrigins.get(command)
     if (this.state.deliveredDrafts?.some(r => r.threadId === command.threadId && r.draftId === command.draftId)) return
@@ -4483,7 +4525,8 @@ export class AgentControl {
       return
     }
     const validate = (): void => {
-      this.canAct(command.threadId)
+      this.assertCanAct(command.threadId)
+      origin?.guard()
       const thread = this.thread(command.threadId)
       if (!capabilitiesForThread(this.state.host, thread).steer) throw new Error('This provider does not support native steering. Queue a follow-up instead.')
       if (thread.status !== 'running') throw new Error('There is no running turn to steer. Send or queue this prompt instead.')
@@ -4496,10 +4539,10 @@ export class AgentControl {
     // A thread settled while its turn ran is restored by the steer, as by any new work.
     if (this.settledForWork(this.thread(command.threadId))) await this.reopenForWork(command.threadId)
     if (turn) { turn.threadId = command.threadId; turn.projectId = this.thread(command.threadId).projectId }
-    await this.dispatch({ type: 'steer', threadId: command.threadId, commandId: randomUUID(), messageId: this.watcher.operations.find(item => item.draftId === command.draftId)?.messageId ?? randomUUID(), text: command.text.trim(),
+    await this.dispatch({ type: 'steer', threadId: command.threadId, commandId: randomUUID(), messageId: this.watcher.operations.find(item => item.draftId === command.draftId)?.messageId ?? (command.draftId ? this.coordinationHooks?.messageIdFor(command.draftId) : undefined) ?? randomUUID(), text: command.text.trim(),
       ...(command.attachments ? { attachments: command.attachments } : {}), ...(command.skills ? { skills: command.skills } : {}), ...(command.files ? { files: command.files } : {}),
       expectedLastUserMessageId: lastUserMessageIdOf(this.thread(command.threadId)) }, turn, validate, command.draftId, this.localClient, undefined, origin)
-    this.say(`Steered ${this.thread(command.threadId).title}.`)
+    if (!origin || origin.phoneOrigin) this.say(`Steered ${this.thread(command.threadId).title}.`)
   }
   private async providerCommand(command: Extract<AgentCommand, { type: 'connect' | 'disconnect' | 'refresh' | 'update-client' | 'queue-client-updates' | 'cancel-client-updates' | 'check-client-updates' | 'dismiss-client-updates' }>): Promise<AgentState> {
     const turn = this.beginTurn({ source: 'command', commandType: command.type, text: '' })
@@ -4508,7 +4551,7 @@ export class AgentControl {
     catch (error) { failure = error instanceof Error ? error.message : 'Provider action failed.'; this.setCommandError(error, failure) }
     await this.finishTurn(turn, failure); this.publish()
     // Provider commands overlap, so each answers with its own outcome and not a refusal another one met meanwhile.
-    const state = this.shell()
+    const state = this.reply()
     return failure === undefined ? { ...state, error: null } : state
   }
   private beginTurn(input: Parameters<TurnRecorder['begin']>[0]): ActiveTurn | undefined {
@@ -4538,14 +4581,15 @@ export class AgentControl {
       this.selectThread(threadId, this.selectionRevision)
       this.state.error = null
       this.publish()
-      await this.persist()
+      // Active selection saves in the background so switching threads never waits behind in-flight disk writes (#2733); `closed()` drains it.
+      this.persistAfterSnapshots()
     } catch (error) {
       failure = error instanceof Error ? error.message : 'Could not select this thread.'
       this.setCommandError(error, failure)
       this.publish()
     }
     await this.finishTurn(turn, failure)
-    return this.shell()
+    return this.reply()
   }
   private selectThread(threadId: string, revision: number): void {
     if (revision !== this.selectionRevision) return
@@ -4555,6 +4599,9 @@ export class AgentControl {
   }
   private async execute(command: AgentCommand, turn?: ActiveTurn, manualRetryId?: string, selectionRevision = this.selectionRevision,
     client: ClientIdentity = this.localClient, answerDecisionId?: string, composer?: ComposerContext, sentDraft?: AgentThreadDraft): Promise<void> {
+    if (command.type === 'set-thread-dynamic') return this.setThreadDynamic(command)
+    if (command.type === 'set-thread-routed') return this.setThreadRouted(command)
+    if (command.type === 'set-owlet') return this.setOwlet(command)
     const origin = this.watcherOrigins.get(command); origin?.guard()
     if (this.disposed) throw new Error('Sotto is stopping. Your draft is saved.')
     const heldChoice = heldProviderChosenBy(command, this.held)
@@ -4637,6 +4684,8 @@ export class AgentControl {
         // Turning Muse's shell sandbox off on this machine is this machine's own Settings' to do. A paired client may turn it
         // back on, which grants nothing, and is refused turning it off whatever its answer policy (ADR-0079).
         if (command.patch.museDisableSandbox === true && client.transport === 'socket') throw new Error(REMOTE_PERMISSION_DENIED)
+        // Antigravity's binary path names a program this machine starts, so only this machine's own Settings set it (ADR-0212).
+        guardAntigravityPath(command.patch, this.state.configuration, client)
         const patch = newThreadRuntimeMode === null ? { ...rest, newThreadRuntimeMode: undefined } : command.patch
         let next = agentConfigurationSchema.parse({ ...this.state.configuration, ...patch })
         const before = this.state.configuration
@@ -4652,13 +4701,17 @@ export class AgentControl {
           if (command.patch.disconnectedProviders === undefined) next = withTurnedOff(next, turnedOff(before, removed, next.enabledProviders ?? []))
         }
         this.state.configuration = next
+        if (antigravitySignInChanged(before, next)) this.restartAntigravity()
         // The newly chosen account's models and efforts fill Settings; check it without holding up the save.
         if (next.reasoning !== before.reasoning && isSubscriptionReasoning(next.reasoning)) void this.checkReasoning(next.reasoning).then(() => this.publish())
         this.scheduleProviderReconnects()
         if (command.patch.enabled === false && !this.dependencies.host.concurrentProviders) this.disconnect()
         return
       }
-      case 'credential': await this.dependencies.credentials.set(command.slot, command.value.trim()); return
+      case 'credential':
+        await this.dependencies.credentials.set(command.slot, command.value.trim()); this.updateCredentials()
+        if (command.slot === 'antigravity') this.restartAntigravity()
+        return
       case 'connect': {
         if (command.provider) {
           this.state.configuration.enabledProviders = [...new Set([...enabledThreadProviders(this.state.configuration), command.provider])]
@@ -4679,7 +4732,7 @@ export class AgentControl {
           if (command.notice !== false && !this.automaticConnects.has(command)) this.say(providerConnectionNotice(this.state, command.provider))
           // Asking the registry must not hold up the connection the user is waiting on, and a check
           // during an install would race the reading the install is about to take.
-          if (!this.updatingClient) void this.checkClientUpdates().then(() => this.publish()).catch(() => undefined)
+          if (!this.clientUpdates.updating) void this.clientUpdates.check().then(() => this.publish()).catch(() => undefined)
         } catch (error) {
           if (!this.state.host.providers) this.disconnect()
           // Intermediate publishes keep `connecting` until this attempt finishes. A failure has to release it.
@@ -4712,15 +4765,12 @@ export class AgentControl {
         }
         this.acceptSnapshot(await this.dependencies.host.snapshot(command.provider)); return
       case 'check-reasoning': await this.checkReasoning(command.provider); return
-      case 'check-client-updates': await this.checkClientUpdates(true); return
+      case 'check-client-updates': await this.clientUpdates.check(true); return
       // `force` is still accepted and means nothing: an update no longer stops a working thread (ADR-0042).
-      case 'update-client': await this.updateClient(command.provider); return
-      case 'queue-client-updates': this.queueClientUpdates(command.providers); return
-      case 'cancel-client-updates': this.cancelClientUpdates(command.providers); return
-      case 'dismiss-client-updates':
-        this.state.clientUpdatesDismissedAt = new Date().toISOString()
-        this.dismissedReleases = new Map((this.state.clientUpdates ?? []).flatMap(item => item.behind && item.published !== undefined ? [[item.id, item.published] as const] : []))
-        return
+      case 'update-client': await this.clientUpdates.update(command.provider); return
+      case 'queue-client-updates': this.clientUpdates.queue(command.providers); return
+      case 'cancel-client-updates': this.clientUpdates.cancel(command.providers); return
+      case 'dismiss-client-updates': this.clientUpdates.dismiss(); return
       case 'compose': {
         const requestId = this.state.composing ? this.state.draftRequestId : this.draftRequestId(this.state.activeThreadId)
         if (requestId) this.guardClientGrant(client)
@@ -4735,7 +4785,7 @@ export class AgentControl {
       }
       case 'cancel-draft': this.clearDraft(); this.say('Draft cleared.'); return
       case 'recover-draft': {
-        this.canAct()
+        this.assertCanAct()
         if (!this.state.providerUpgrade || this.state.draftThreadId !== null || !this.hasDraft()) throw new Error('There is no unbound recovered draft to use.')
         const target = this.thread(command.threadId)
         if (target.archivedAt || target.requests.length) throw new Error('Choose an open thread without a pending question or permission before using the recovered draft.')
@@ -4750,7 +4800,7 @@ export class AgentControl {
       case 'steer': await this.steer(command, turn); return
       case 'create-project': {
         const provider = command.provider ?? this.state.configuration.provider
-        this.canCreate(provider)
+        this.assertCanCreate(provider)
         const targetProvider = this.state.host.providers?.find(status => status.id === provider)
         if (targetProvider && targetProvider.connection !== 'connected') throw new Error(`Connect ${PROVIDER_LABELS[provider]} before creating a project.`)
         if (!(targetProvider?.capabilities ?? this.state.host.capabilities).projects) throw new Error('This provider does not support creating projects.')
@@ -4759,6 +4809,9 @@ export class AgentControl {
           ? /[<>:"/\\|?*]/u.test(command.title) || /[. ]$/u.test(command.title) || /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]) *(\.|$)/iu.test(command.title)
           : command.title.includes('/') || /^\.\.?$/u.test(command.title)
         if (unusableName) throw new Error('Choose a project name that can be used as a folder name.')
+        if (command.gitInit && command.useExisting) throw new Error('Sotto sets up Git only in a folder it makes. Nothing was added. Add the folder as it is, and ask a thread to set up Git there.')
+        const initFolder = this.dependencies.host.initProjectFolder?.bind(this.dependencies.host)
+        if (command.gitInit && !initFolder) throw new Error('Setting up Git is unavailable here. Nothing was added. Make the project without Git, and ask a thread to set up Git there.')
         const target = command.path || (this.state.configuration.projectsDirectory ? join(this.state.configuration.projectsDirectory, command.title) : '')
         if (!target || !isAbsolute(target)) throw new Error('Choose an absolute project folder or configure a default projects directory.')
         const path = resolve(target)
@@ -4768,22 +4821,33 @@ export class AgentControl {
         if (command.useExisting && !existing) throw new Error(PROJECT_FOLDER_MISSING)
         const folderKey = (value: string): string => process.platform === 'win32' ? resolve(value).toLowerCase() : resolve(value)
         const known = command.useExisting ? this.state.host.projects.find(project => folderKey(project.path) === folderKey(path) && (!project.providerId || project.providerId === provider)) : undefined
+        // An owlet's own project (ADR-0213) is quiet, as Sotto's own setup is: no selection, no announcement.
+        const quiet = this.owletStarts.has(command)
         if (known) {
-          if (!origin && selectionRevision === this.selectionRevision) {
+          if (!origin && !quiet && selectionRevision === this.selectionRevision) {
             this.state.activeProjectId = known.id; this.state.activeThreadId = null
           }
-          this.observe(); this.say(`Opened ${known.title}.`)
+          // Sotto's own setup of a copy for a worker (#1690) announces nothing.
+          this.observe(); if (!quiet && (!origin || origin.userSetup)) this.say(`Opened ${known.title}.`)
           return
         }
-        if (!existing) await mkdir(path, { recursive: true })
+        // Sotto's own command checks its guard before it makes anything: Watcher's request may have ended while it waited.
+        origin?.guard()
+        const made = existing ? undefined : await makeProjectFolder(path, command.gitInit ? initFolder : undefined)
         const projectId = this.dependencies.host.createProjectId?.(provider) ?? randomUUID()
         if (turn) { turn.threadId = null; turn.projectId = projectId }
-        await this.dispatch({ type: 'create-project', commandId: randomUUID(), projectId, title: command.title, path, ...(this.state.host.providers ? { provider } : {}) }, turn)
-        if (!origin && selectionRevision === this.selectionRevision) {
+        try { await this.dispatch({ type: 'create-project', commandId: randomUUID(), projectId, title: command.title, path, ...(this.state.host.providers ? { provider } : {}) }, turn) }
+        catch (error) {
+          // A definite refusal leaves no folder Sotto made for it (#704). An unconfirmed creation, or one the provider took
+          // whose snapshot read failed after, keeps its folder.
+          if (this.refusedProjects.delete(projectId)) await made?.undo()
+          throw error
+        }
+        if (!origin && !quiet && selectionRevision === this.selectionRevision) {
           this.state.activeProjectId = projectId; this.state.activeThreadId = null
         }
         this.observe()
-        this.say(`Created ${command.title} in ${path}.`)
+        if (!quiet && (!origin || origin.userSetup)) this.say(`Created ${command.title} in ${path}.`)
         return
       }
       case 'settle-project':
@@ -4805,7 +4869,12 @@ export class AgentControl {
         this.observe(); return
       case 'load-earlier-messages': {
         if (!this.dependencies.host.loadEarlierMessages) throw new Error('Earlier messages could not be read. Nothing was lost; refresh and open the thread again.')
-        this.acceptSnapshot(await this.dependencies.host.loadEarlierMessages(command.threadId, command.throughMessageId))
+        const earlier = await this.dependencies.host.loadEarlierMessages(command.threadId, command.throughMessageId)
+        // Watcher's conversation shown further back shows the archived work its earlier messages carry (#1759), read
+        // before they are shown, so its cards, takeover lines and the user's own words show with them.
+        const watcherThread = earlier.threads.find(thread => thread.id === command.threadId && (thread.kind === 'watcher' || thread.kind === 'watcher-history'))
+        if (watcherThread) await this.watcherRecords.recall(watcherThread, false)
+        this.acceptSnapshot(earlier)
         return
       }
       case 'retry-thread-worktree':
@@ -4827,8 +4896,12 @@ export class AgentControl {
         return
       }
       case 'reclaim-thread-worktree': {
+        if (command.afterSettle) {
+          if (this.dependencies.reclaimAfterSettle) this.acceptSnapshot(await this.dependencies.reclaimAfterSettle(command.threadId))
+          return
+        }
         if (!this.dependencies.host.reclaimThreadWorktree) throw new Error('Removing this thread’s worktree is unavailable.')
-        this.acceptSnapshot(await this.dependencies.host.reclaimThreadWorktree(command.threadId, { withUncommittedChanges: command.withUncommittedChanges === true, ...(command.confirmedIgnored ? { confirmedIgnored: command.confirmedIgnored } : {}), ...(command.confirmedItems ? { confirmedItems: command.confirmedItems } : {}), ...(command.confirmedRepositories ? { confirmedRepositories: command.confirmedRepositories } : {}) }))
+        this.acceptSnapshot(await this.dependencies.host.reclaimThreadWorktree(command.threadId, { withUncommittedChanges: command.withUncommittedChanges === true, ...confirmedWorktreeFiles(command) }))
         this.state.notice = 'Worktree removed. The branch is kept.'
         return
       }
@@ -4839,14 +4912,15 @@ export class AgentControl {
       }
       case 'create-thread': {
         const model = resolveModel(this.state.host.models, command.modelId)
-        this.canCreate(model?.providerId)
+        this.assertCanCreate(model?.providerId)
         if (!this.state.host.capabilities.threads) throw new Error('This provider cannot create threads.')
         if (!this.state.host.projects.some(p => p.id === command.projectId)) throw new Error('Choose an available project.')
         if (!model?.ready) throw new Error('That model or account is unavailable. Choose a ready model; Sotto will not switch your account.')
         // A create-thread that leaves an option unset takes Settings → Threads' new-thread defaults instead,
         // a caller's explicit choice still wins.
-        const defaults = this.newThreadOptionDefaults(command, model)
-        validateThreadOptions(this.state.host, { modelId: command.modelId, ...defaults })
+        // Workers have their own speed choices. Only an ordinary creation inherits this host’s speed.
+        const defaults = this.newThreadOptionDefaults(command, model, origin ? undefined : this.state.configuration.newThreadSpeed)
+        validateThreadOptions(this.state.host, { modelId: command.modelId, ...defaults }, undefined, origin?.keptSpeed)
         const validatePermission = (): void => { origin?.guard(); if (!origin?.operationId) this.guardThreadPermission(client, defaults, model) }
         validatePermission()
         // The window may already be showing this thread under an ID it minted; main adopts it so nothing has to move.
@@ -4861,6 +4935,8 @@ export class AgentControl {
         // Only a check its machine's queue started takes the check worktree (#1312).
         if (command.check !== undefined && !origin) throw new Error('Only a check that Watcher or a delegation starts works in the check worktree. Nothing was made.')
         const threadId = command.threadId ?? randomUUID()
+        const owletStart = this.owletStarts.get(command)
+        this.madeThisRun.set(threadId, Date.now())
         if (turn) { turn.threadId = threadId; turn.projectId = command.projectId }
         await this.dispatch({ type: 'create-thread', commandId: randomUUID(), threadId, projectId: command.projectId, title: command.title, modelId: command.modelId,
           ...(command.titleSource ? { titleSource: command.titleSource } : {}),
@@ -4870,13 +4946,19 @@ export class AgentControl {
           ...(command.startFromOrigin !== undefined ? { startFromOrigin: command.startFromOrigin } : {}),
           ...(command.existingWorktreePath ? { existingWorktreePath: command.existingWorktreePath } : {}),
           ...(command.check ? { check: true as const } : {}),
+          ...(origin?.keptSpeed ? { keptSpeed: true as const } : {}),
+          ...(typeof owletStart === 'object' ? { owlet: owletStart } : {}),
+          ...(command.dynamic && !origin && this.dependencies.dynamicThreadsEnabled === true ? { dynamic: true as const } : {}),
+          ...(command.routed && !origin && this.dependencies.modelRouterEnabled === true ? { routed: true as const } : {}),
           ...defaults }, turn, validatePermission, undefined, client, undefined, origin)
-        if (!origin && selectionRevision === this.selectionRevision) {
+        // A thread the popup starts stays the popup's: the window keeps what it shows (ADR-0181).
+        const opens = !origin && owletStart === undefined && client.keepsSelection !== true
+        if (opens && selectionRevision === this.selectionRevision) {
           this.state.activeThreadId = threadId; this.state.activeProjectId = command.projectId
         }
         this.observe(); this.acceptSnapshot(await this.readThread(threadId))
-        if (!origin && selectionRevision === this.selectionRevision) this.state.activeProjectId = this.thread(threadId).projectId
-        this.say(`Opened ${command.title}.`)
+        if (opens && selectionRevision === this.selectionRevision) this.state.activeProjectId = this.thread(threadId).projectId
+        if (client.keepsSelection !== true && owletStart === undefined) this.say(`Opened ${command.title}.`)
         return
       }
       case 'continue-agent':
@@ -4892,7 +4974,7 @@ export class AgentControl {
         const fork = command.type === 'fork-thread'
         const chosen = fork && !(source.providerId !== undefined && NATIVE_FORKS.has(source.providerId)) ? undefined : command.modelId
         const model = resolveModel(this.state.host.models, chosen ?? source.modelId)
-        this.canCreate(model?.providerId)
+        this.assertCanCreate(model?.providerId)
         if (!model?.ready || fork && model.providerId !== source.providerId) throw new Error('That model or account is unavailable. Choose a ready model; Sotto will not switch your account. Nothing was made.')
         if (this.state.host.threads.some(thread => thread.id === command.newThreadId)) throw new Error('This thread already exists. Select it instead of creating it again.')
         // The new thread starts on the new-thread defaults, as any new thread does, so it is never wider than the user chose.
@@ -4915,9 +4997,12 @@ export class AgentControl {
         return
       }
       case 'configure-thread': {
-        this.canAct(undefined, false)
+        this.assertCanAct(undefined, false)
+        // Every model or effort set from outside the router comes through here, pressed at rest or kept for the next turn and
+        // sent when the thread rests: a routed thread's next message then runs on it (ADR-0207). The router's own goes by `dispatch`.
+        if (this.dependencies.modelRouterEnabled === true && (command.modelId !== undefined || command.reasoningEffort !== undefined)) this.routedSends.choseByHand(command.threadId)
         if (command.modelId === undefined && command.reasoningEffort === undefined && command.runtimeMode === undefined && command.providerMode === undefined
-          && command.fastMode === undefined) throw new Error('Choose a thread setting to change.')
+          && command.fastMode === undefined && command.speed === undefined) throw new Error('Choose a thread setting to change.')
         if (this.thread(command.threadId).nativeSessionStarted !== false && !capabilitiesForThread(this.state.host, this.thread(command.threadId)).configureThread) throw new Error('This provider does not support changing thread settings.')
         // Checked against the thread as Sotto holds it, without opening it: watching or reading a reaped Claude
         // thread starts its CLI only for the adapter to restart it with the new settings. Each adapter checks
@@ -4930,14 +5015,26 @@ export class AgentControl {
           validateThreadOptions(this.state.host, command, thread.modelId)
           this.guardThreadPermission(client, command, resolveModel(this.state.host.models, command.modelId ?? thread.modelId))
         }
+        // Watcher's model, effort or speed chosen from its chips while it works waits for its next turn instead of being
+        // refused (watcher.ts). Watcher's own setup, which takes that choice, has an origin and goes on as any change.
+        if (!origin && command.runtimeMode === undefined && command.providerMode === undefined && this.watcherHooks?.keepForNextTurnFromChip?.(command, wanted => {
+          const thread = this.thread(command.threadId)
+          if (thread.providerId && resolveModel(this.state.host.models, wanted.modelId)?.providerId !== thread.providerId) throw new Error('Choose a model from this thread provider. Existing sessions cannot move between providers.')
+          validateThreadOptions(this.state.host, { modelId: wanted.modelId, ...wanted.reasoningEffort ? { reasoningEffort: wanted.reasoningEffort } : {},
+            ...wanted.speed !== undefined ? { speed: wanted.speed } : {} }, thread.modelId)
+        })) return
+        // Any other thread's chip pressed while it works is kept for its next turn instead of refused (ADR-0192). Sotto's
+        // own send of that choice has an origin and goes on as any change.
+        if (!origin && this.dependencies.nextTurnChoice === true && this.keepForNextTurn(command, client)) return
         validate()
         // The thread interface exposes two distinct commands. Each has its own durable identity;
         // a partial or uncertain save cannot be mistaken for an atomic update.
-        if (command.modelId !== undefined || command.reasoningEffort !== undefined || command.fastMode !== undefined) {
+        if (command.modelId !== undefined || command.reasoningEffort !== undefined || command.fastMode !== undefined || command.speed !== undefined) {
           await this.dispatch({ type: 'configure-thread', commandId: randomUUID(), threadId: command.threadId,
             ...(command.modelId !== undefined ? { modelId: command.modelId } : {}),
             ...(command.reasoningEffort !== undefined ? { reasoningEffort: command.reasoningEffort } : {}),
-            ...(command.fastMode !== undefined ? { fastMode: command.fastMode } : {}) }, turn, validate, undefined, client, undefined, origin)
+            ...(command.speed === undefined && command.fastMode !== undefined ? { fastMode: command.fastMode } : {}),
+            ...(command.speed !== undefined ? { speed: command.speed } : {}) }, turn, validate, undefined, client, undefined, origin)
         }
         if (command.runtimeMode !== undefined) await this.dispatch({ type: 'configure-thread', commandId: randomUUID(), threadId: command.threadId, runtimeMode: command.runtimeMode }, turn, validate, undefined, client, undefined, origin)
         // A provider that names its own permission modes takes them on their own command, as runtimeMode does.
@@ -4954,7 +5051,7 @@ export class AgentControl {
       }
       case 'compact-thread': {
         const validate = (): void => {
-          this.canAct(command.threadId, false)
+          this.assertCanAct(command.threadId, false)
           const thread = this.thread(command.threadId)
           if (!capabilitiesForThread(this.state.host, thread).compact || thread.manualCompactionSupported === false) throw new Error('Native manual compaction is unavailable for this thread.')
           if (isThreadClosed(thread) || thread.nativeSessionStarted === false || thread.status === 'running' || thread.requests.length) throw new Error('Wait for this thread to finish and answer its requests before compacting.')
@@ -4969,7 +5066,7 @@ export class AgentControl {
         return
       }
       case 'answer': {
-        this.canAct()
+        this.assertCanAct()
         this.guardClientGrant(client)
         const thread = this.thread(command.threadId)
         if (isThreadClosed(thread)) throw new Error('This thread is settled or archived. Reopen it before answering an old request.')
@@ -4977,11 +5074,16 @@ export class AgentControl {
         if (!request) throw new Error('This request is no longer pending. Refresh the thread.')
         if (request.kind === 'permission' && command.approved === undefined) throw new Error('Choose Allow or Deny for this permission request.')
         if (command.skipped && !request.skippable) throw new Error('This question cannot be skipped. Answer it, or answer it in the provider’s app.')
+        // Each question the user skipped on its own must be one its adapter marked `skippable` (ADR-0135, November 6, 2026).
+        if (command.questionAnswers && Object.entries(command.questionAnswers).some(([questionId, given]) => given.skipped && request.questions?.find(question => question.id === questionId)?.skippable !== true)) {
+          throw new Error('This question cannot be skipped on its own. Answer it, or skip the whole form.')
+        }
         const legacyAnswerDraftId = sentDraft?.draftId ?? (this.state.draftThreadId === command.threadId && this.state.draftRequestId === command.requestId
           ? this.manualDraftId : undefined)
         const answerDraft = sentDraft ?? (!command.questionAnswers ? this.state.threadDrafts?.find(draft => draft.threadId === command.threadId && draft.requestId === command.requestId
           && draft.text.trim() === command.answer.trim() && !draft.attachments.length) : undefined)
         if (request.delivery === 'uncertain') throw new Error('This answer may already have arrived. Refresh the original request; it will not be resent.')
+        this.checkAnswerImages(command, request)
         // Watcher hears that the user answered a card it was told of, never what they answered (October 24, 2026).
         const unmark = this.watcherHooks?.requestAnswering?.(command.threadId, request.id, 'user')
         try {
@@ -5006,7 +5108,7 @@ export class AgentControl {
             this.say(`Answered ${thread.title}.`)
             return
           }
-          await this.dispatch({ type: 'answer', commandId: answerDecisionId ?? randomUUID(), threadId: command.threadId, requestId: command.requestId, answer: command.answer, ...(command.approved === undefined ? {} : { approved: command.approved }), ...(command.questionAnswers ? { questionAnswers: command.questionAnswers } : {}), ...(command.permissionChoice ? { permissionChoice: command.permissionChoice } : {}), ...(command.skipped ? { skipped: true as const } : {}) }, turn, composer ? () => this.validateComposerQuestion(composer) : undefined, composer?.atomicDigest ? answerDraft?.draftId : undefined, client, composer?.atomicDigest, origin)
+          await this.dispatch({ type: 'answer', commandId: answerDecisionId ?? randomUUID(), threadId: command.threadId, requestId: command.requestId, answer: command.answer, ...(command.approved === undefined ? {} : { approved: command.approved }), ...(command.questionAnswers ? { questionAnswers: command.questionAnswers } : {}), ...(command.attachments?.length ? { attachments: command.attachments } : {}), ...(command.permissionChoice ? { permissionChoice: command.permissionChoice } : {}), ...(command.skipped ? { skipped: true as const } : {}) }, turn, composer ? () => this.validateComposerQuestion(composer) : undefined, composer?.atomicDigest ? answerDraft?.draftId : undefined, client, composer?.atomicDigest, origin)
           if (answerDraft) {
             this.state.deliveredDrafts = this.trimReceipts([...(this.state.deliveredDrafts ?? []).filter(item => item.threadId !== command.threadId || item.draftId !== answerDraft.draftId),
               { threadId: command.threadId, draftId: answerDraft.draftId }])
@@ -5028,6 +5130,37 @@ export class AgentControl {
     }
   }
   /**
+   * Images may go with an answer whose form has a question that takes the user's own words, the last such question
+   * carrying them (ADR-0176); the check costs nothing, and the files are saved only as the answer is sent.
+   */
+  private checkAnswerImages(command: Extract<AgentCommand, { type: 'answer' }>, request: AgentRequest): void {
+    if (!command.attachments?.length) return
+    if (this.dependencies.answerImages !== true) throw new Error('Images can’t go with an answer in this version of Sotto. Nothing was sent. Remove the images and send again.')
+    if (command.attachments.some(image => !isImageAttachment(image.mimeType))) throw new Error(SCREENSHOT_WRONG_TYPE)
+    if (request.kind !== 'question' || command.skipped || !command.questionAnswers || !answerImageCarrier(request)) {
+      throw new Error('This question can’t take images with its answer. Nothing was sent. Remove the images and send again.')
+    }
+  }
+  /**
+   * The answer the provider hears: each image saved in the thread's folder as an attached file is (ADR-0131) and the note
+   * naming them after the carrying question's words, so every provider reads them as the answer, by path (ADR-0176).
+   */
+  private async answerWithImages(command: AnswerWithHandles): Promise<AgentHostCommand> {
+    const { attachments = [], ...answer } = command
+    if (!attachments.length) return answer
+    this.attachments.verify([...attachments])
+    const thread = this.thread(command.threadId)
+    const carrier = answerImageCarrier(thread.requests.find(request => request.id === command.requestId))
+    if (!carrier || !answer.questionAnswers) throw new Error('This question can’t take images with its answer. Nothing was sent. Remove the images and send again.')
+    const chosen = answer.questionAnswers[carrier.id]
+    const withNote = (note: string): string => chosen?.text?.trim() ? `${chosen.text}\n\n${note}` : note
+    // The note is known before anything is saved, so Muse's 500-character answer is refused with nothing written.
+    const planned = attachedFilesNote(attachments.map(({ digest, name, mimeType, sizeBytes }) => ({ relativePath: attachedFileRelativePath(digest, name), name, mimeType, sizeBytes })))
+    if (thread.providerId === 'muse' && withNote(planned).trim().length > 500) throw new Error('Muse takes up to 500 characters for an answer, and these images’ names take more. Nothing was sent. Send fewer images, or shorten your words.')
+    const note = attachedFilesNote(await saveAttachedFiles(thread.workingDirectory, attachments.map(image => this.promptImage(image))))
+    return { ...answer, questionAnswers: { ...answer.questionAnswers, [carrier.id]: { optionIds: chosen?.optionIds ?? [], text: withNote(note) } } }
+  }
+  /**
    * The user's answer to Sotto's copy of a question it sent back (ADR-0108), sent to the thread as the user's message
    * through the follow-up queue, so it goes at once to a thread at rest and after the turn of a busy one. The copy and
    * the drafts that answered it go; when the message cannot be queued, both come back and nothing was sent.
@@ -5043,7 +5176,8 @@ export class AgentControl {
     // The thread reads without the copy before the message is queued, as a thread at rest with nothing to answer.
     this.acceptSnapshot(this.state.host)
     const draftId = randomUUID()
-    await this.followupCommand({ type: 'queue-followup', threadId, draftId, text })
+    // Images dropped on the copy's card go with the message, as a prompt's do (ADR-0176).
+    await this.followupCommand({ type: 'queue-followup', threadId, draftId, text, ...(command.attachments?.length ? { attachments: command.attachments } : {}) })
     const { items, receipts } = this.followupStore.get()
     if (items.some(item => item.threadId === threadId && item.draftId === draftId) || receipts.some(item => item.threadId === threadId && item.draftId === draftId)) {
       // The draft that answered is delivered, as an answer to a provider's question is.
@@ -5246,23 +5380,30 @@ export class AgentControl {
     client: ClientIdentity = this.localClient, atomicDigest?: string, machineOrigin?: WatcherCommandOrigin, queueGuard?: () => void): Promise<void> {
     // A prompt or an answer stays as a draft when this refuses; a create, a setting or a stop has none.
     const draftKept = promptOf(command) !== null || command.type === 'answer'
-    this.canAct(undefined, draftKept)
+    // A new project counts as refused until its provider took it or may have (#704): any throw before then refused it.
+    if (command.type === 'create-project') this.refusedProjects.add(command.projectId)
+    this.assertCanAct(undefined, draftKept)
     // Refused here, before an outbox entry exists and long before the provider hears anything.
     if (command.type === 'answer') this.guardClientGrant(client)
     const threadId = 'threadId' in command ? command.threadId : undefined
     const prompt = promptOf(command)
     const operation = draftId ? this.watcher.operations.find(item => item.draftId === draftId) : undefined
     // A delegated brief carries delegation's own guard to the writer, as a Watcher operation carries Watcher's (ADR-0081).
-    const delegationGuard = !machineOrigin && !operation && draftId ? this.delegationHooks?.guardFor(draftId) : undefined
+    const delegationGuard = !machineOrigin && !operation && draftId ? this.delegationHooks?.guardFor(draftId) ?? this.coordinationHooks?.guardFor(draftId) ?? this.councilHooks?.guardFor(draftId) ?? this.automationHooks?.guardFor(draftId) : undefined
     const origin = machineOrigin ?? (operation ? { operationId: operation.id, guard: () => this.watcherHooks!.guardOperation(operation.id) }
       : delegationGuard ? { guard: delegationGuard } : undefined)
     origin?.guard()
-    const writeGuard = origin?.guard ?? queueGuard
+    // A stop the user asked for in Watcher's room, New Watcher's (#1735), is the user's own: it reaches the provider as one,
+    // which declines the cards still waiting there, granting nothing. Watcher's own stops leave them for the user.
+    const writeGuard = origin?.userSetup && command.type === 'interrupt' ? undefined : origin?.guard ?? queueGuard
     const provider = command.type === 'create-project' ? command.provider ?? this.state.configuration.provider
       : command.type === 'create-thread' || (command.type === 'configure-thread' && command.modelId && this.thread(command.threadId).nativeSessionStarted === false)
         ? resolveModel(this.state.host.models, command.modelId)?.providerId : command.type === 'answer'
           ? requestDraftProvider(this.state.host, this.thread(command.threadId), this.state.configuration.provider) : this.thread(command.threadId).providerId
-    if (threadId && command.type !== 'create-thread' && !(command.type === 'configure-thread' && this.thread(threadId).nativeSessionStarted === false)) this.canAct(threadId, draftKept)
+    if (threadId && command.type !== 'create-thread' && !(command.type === 'configure-thread' && this.thread(threadId).nativeSessionStarted === false)) this.assertCanAct(threadId, draftKept)
+    // A prompt or an answer admitted before its thread was fenced for a move goes no further once it is (#1178): refused
+    // here, at dispatch, before any outbox entry exists, with its draft kept.
+    if (threadId && draftKept) { const fence = this.moveFences.get(threadId); if (fence !== undefined) throw new Error(fence) }
     const toThread = prompt ?? (command.type === 'answer' ? command : null)
     if (toThread) {
       const thread = this.thread(toThread.threadId); const capabilities = capabilitiesForThread(this.state.host, thread)
@@ -5296,6 +5437,15 @@ export class AgentControl {
     // A model change that names no effort is saved with the new model's default, as the provider will start it on.
     const startingEffort = command.type === 'configure-thread' && command.modelId !== undefined && command.reasoningEffort === undefined
       ? resolveModel(this.state.host.models, command.modelId)?.defaultReasoningEffort : undefined
+    // A routed thread's own message is classified and the thread put on the pick before it goes (ADR-0207). Wake-ups and
+    // Watcher's, delegation's and the Council's sends are not the user's; a paired phone's are. The classifier takes
+    // seconds, and a prompt that goes at once is held in memory until the outbox write below, so it is saved first.
+    if (command.type === 'send' && this.dependencies.modelRouterEnabled === true && !wakeUp && (!origin || origin.phoneOrigin)
+      // A model or effort the user set by hand since the last message is theirs to run this one on, once (ADR-0192).
+      && !this.routedSends.takeChoiceByHand(command.threadId) && this.routedSends.routes(command.threadId)) {
+      try { await this.persist() } catch { throw new Error(PROMPT_NOT_SAVED) }
+      await this.routedSends.beforeSend(command.threadId, command.text)
+    }
     command = (this.watcherHooks?.beforeDispatch(command as AgentHostCommand, draftId, origin) ?? command) as DispatchCommand
     // A thread that began from another sends its first message with the handover ahead of the words (#1028).
     const startHandover = command.type === 'send' && this.startHandoverDue(command) ? await this.startHandoverFor(command) : undefined
@@ -5340,7 +5490,7 @@ export class AgentControl {
     let providerLatencyMs: number | undefined
     let previewAttachments: AgentAttachmentHandle[] = []
     try {
-      this.canAct(undefined, draftKept); this.guardAuthority(command, turn); validate?.()
+      this.assertCanAct(undefined, draftKept); this.guardAuthority(command, turn); validate?.()
       if (prompt?.attachments?.length) {
         // Checked again now the outbox entry owns the content: a sweep that runs from here on keeps it, and one
         // that ran while this waited behind a running lane is caught here rather than at the adapter.
@@ -5351,28 +5501,34 @@ export class AgentControl {
       if (command.type === 'answer' && answerRequest && answerQuestions.length && provider) {
         const draftAnswers = answerRequest.questions?.length ? command.questionAnswers : { [answerRequest.id]: { optionIds: [command.answer] } }
         await this.dependencies.bindRequestDraftDecision?.({ kind: 'thread', ownerId: command.threadId, providerId: provider, requestId: command.requestId, questions: answerQuestions }, command.commandId, draftAnswers)
-        this.canAct(undefined, draftKept); this.guardAuthority(command, turn); validate?.()
+        this.assertCanAct(undefined, draftKept); this.guardAuthority(command, turn); validate?.()
+      }
+      if (prompt && isUsageProviderId(provider)) {
+        // A send the guard already refuses writes nothing to Usage; the guard runs again just before the provider hears it.
+        writeGuard?.()
+        // Handed to Usage without waiting: the send never waits for Usage's store, and the selection is written right after
+        // it, always ahead of the echo that accepts it (ADR-0078 and ADR-0083, October 27 amendments).
+        try { this.dependencies.usage?.submitPrompt({ providerId: provider, threadId: prompt.threadId,
+          messageId: prompt.messageId, modelId: this.thread(prompt.threadId).modelId, at: new Date().toISOString(),
+          // With restarting stopped threads on, Watcher's news counts as Watcher's (ADR-0144): its sends before Sotto's notes.
+          kind: this.dependencies.restartStoppedThreads === true ? origin?.operationId ? 'watcher' : wakeUp ? 'wake-up' : 'user'
+            : wakeUp ? 'wake-up' : origin?.operationId ? 'watcher' : 'user', inputKind: command.type === 'steer' ? 'steer' : 'send' }) }
+        catch { /* A usage failure cannot refuse or resend the user's message. */ }
       }
       const providerStartedAt = Date.now()
       // The images become the adapter's to read here, at the provider boundary, and not before (ADR-0031).
-      const hostCommand = (prompt?.attachments?.length
+      // An answer's images become words here, after its draft was bound to what the user chose (ADR-0176).
+      const hostCommand = (command.type === 'answer' ? await this.answerWithImages(command) : prompt?.attachments?.length
         ? { ...command, attachments: prompt.attachments.map(image => this.promptImage(image)) } : command) as AgentHostCommand
       try {
-        this.canAct(undefined, draftKept)
+        this.assertCanAct(undefined, draftKept)
         if (stages && prompt && !stages.has('dispatched')) {
           stages.mark('dispatched')
           this.firstOutputs.watch(prompt.threadId, stages, this.state.host.threads.find(item => item.id === prompt.threadId))
           endLoan = lendSendStages(command.commandId, stages)
         }
         writeGuard?.()
-        if (prompt && isUsageProviderId(provider)) {
-          try { this.dependencies.usage?.submitPrompt({ providerId: provider, threadId: prompt.threadId,
-            messageId: prompt.messageId, modelId: this.thread(prompt.threadId).modelId, at: new Date().toISOString(),
-            // With restarting stopped threads on, Watcher's news counts as Watcher's (ADR-0144): its sends before Sotto's notes.
-            kind: this.dependencies.restartStoppedThreads === true ? origin?.operationId ? 'watcher' : wakeUp ? 'wake-up' : 'user'
-              : wakeUp ? 'wake-up' : origin?.operationId ? 'watcher' : 'user', inputKind: command.type === 'steer' ? 'steer' : 'send' }) }
-          catch { /* A usage failure cannot refuse or resend the user's message. */ }
-        }
+        if (command.type === 'answer') this.guardClientGrant(client)
         if (wakeUp) this.wakeUpsOffered.add(command.commandId)
         result = await (writeGuard && this.dependencies.host.executeFromWatcher
           ? this.dependencies.host.executeFromWatcher(hostCommand, writeGuard) : this.dependencies.host.execute(hostCommand)).catch(error => {
@@ -5388,11 +5544,15 @@ export class AgentControl {
       }
     } catch (error) {
       this.watcherHooks?.dispatchAborted?.(command as AgentHostCommand); startAborted()
-      if (prompt && (provider === undefined || isUsageProviderId(provider))) {
+      // A queued steer its turn ended without taking (#1408) keeps its entry until its message is saved back on the queue
+      // (`requeueNotTaken`), so a failed save leaves a record that a later snapshot or a restart retries.
+      const keptForRequeue = command.type === 'steer' && error instanceof Error && error.message === STEER_NOT_TAKEN
+        && this.followupStore.peek().items.some(item => item.commandId === command.commandId)
+      if (!keptForRequeue && prompt && (provider === undefined || isUsageProviderId(provider))) {
         try { this.dependencies.usage?.discardPrompt(prompt.threadId, prompt.messageId) }
         catch { /* Only usage metadata is affected. */ }
       }
-      this.outbox = this.outbox.filter(o => o.id !== command.commandId)
+      if (!keptForRequeue) this.outbox = this.outbox.filter(o => o.id !== command.commandId)
       if ((prompt || atomicDigest) && draftId && threadId) this.setDelivery(threadId, draftId, 'failed')
       await this.persist()
       throw error
@@ -5403,6 +5563,7 @@ export class AgentControl {
         this.setDelivery(prompt.threadId, draftId, delivery?.status ?? 'submitting', { providerLatencyMs })
       }
     }
+    if (command.type === 'create-project' && (result.accepted || result.uncertain)) this.refusedProjects.delete(command.projectId)
     if (result.accepted || result.uncertain) this.watcherHooks?.dispatched?.(command as AgentHostCommand)
     else { this.watcherHooks?.dispatchAborted?.(command as AgentHostCommand); startAborted() }
     // Previews are decoration, not history: the provider hears the prompt first, and a definitive refusal records nothing.
@@ -5447,6 +5608,7 @@ export class AgentControl {
       // thread shows, and an entry with nothing left goes.
       const chosen = command
       const covers = (key: string): boolean => chosen[key as keyof typeof chosen] !== undefined || (key === 'reasoningEffort' && chosen.modelId !== undefined)
+        || (key === 'fastMode' && chosen.speed !== undefined) || (key === 'speed' && chosen.fastMode !== undefined)
       this.outbox = this.outbox.flatMap(item => {
         if (item.id === chosen.commandId || item.threadId !== chosen.threadId || !holdsNothingBack(item)) return [item]
         const options = Object.fromEntries(Object.entries(item.options!).filter(([key, value]) => value !== undefined && !covers(key)))
@@ -5471,9 +5633,7 @@ export class AgentControl {
         if (!prompt || this.outbox.some(item => item.id === command.commandId)) throw error
       }
       await this.persist()
-      if (this.outbox.some(item => item.id === command.commandId)) throw new Error(prompt
-        ? 'The provider has not confirmed this user message in its state. Refresh to reconcile the existing send; it will not be replayed.'
-        : THREAD_SETTINGS_UNRECONCILED)
+      if (this.outbox.some(item => item.id === command.commandId)) throw prompt ? new SendUnconfirmed(command.commandId) : new Error(THREAD_SETTINGS_UNRECONCILED)
       return
     }
     if (command.type === 'answer' && result.accepted) {
@@ -5510,12 +5670,18 @@ export class AgentControl {
    * write leaves the preview unavailable, which is all a lost thumbnail costs; the message was already sent.
    */
   private rememberPreviews(threadId: string, messageId: string, commandId: string, attachments: readonly AgentAttachmentHandle[]): void {
+    const before = this.sends.markersOf(threadId, messageId), kept = this.attachmentPreviews.messages()
     void this.attachmentPreviews.remember(threadId, messageId, commandId, attachments).catch(() => undefined)
-    // The provider's echo of this message can land while it is still being sent, and a window that already
-    // holds it undecorated would never be sent it again: the thread goes out whole on the next publish.
-    if (this.state.host.threads.find(thread => thread.id === threadId)?.messages.some(message => message.id === messageId)) {
-      this.publishedDetail.delete(threadId); this.detailSnapshots.delete(threadId); this.publish()
-    }
+    // The provider's echo of this message can land while it is still being sent, and a listener that already holds it
+    // without its preview markers would never be sent them. They are a change like any other: the thread's revision
+    // moves and the message goes whole in the next delta (#2699). A send whose markers did not move, such as one with
+    // files alone, sends nothing again. An older message whose entry this one pushed out under the size limit loses its
+    // markers the same way.
+    const moved: { readonly threadId: string; readonly messageId: string }[] = before !== undefined && this.sends.markersOf(threadId, messageId) !== before ? [{ threadId, messageId }] : []
+    const still = this.attachmentPreviews.messages()
+    for (const [key, gone] of kept) if (!still.has(key)) moved.push(gone)
+    for (const message of moved) { this.revisions.moved(message.threadId); this.sends.redecorate(message.threadId, message.messageId) }
+    if (moved.length) this.publish()
   }
   private hasSetAsideUpdateHold(threadId: string): boolean {
     return this.pendingSetAsideDeliveries.has(threadId)
@@ -5597,8 +5763,8 @@ export class AgentControl {
   }
   /**
    * New work reopens a settled thread before it is sent or queued (October 23, 2026): a thread working while settled is
-   * taken for put aside, so its queue never sends and Settle finished threads, a request's end and the cleanup's on-settle
-   * rule act on work still under way. Sotto's own news is not new work and never reopens one.
+   * taken for put aside, so its queue never sends and a request's end and the cleanup's on-settle rule act on work still
+   * under way. Sotto's own news is not new work and never reopens one.
    */
   private settledForWork(thread: AgentThread): boolean {
     return isWorkspaceThreadSettled(thread, this.state.host.projects.find(project => project.id === thread.projectId))
@@ -5606,7 +5772,7 @@ export class AgentControl {
   /** Asked only of a settled thread, so a send to any other awaits nothing more than it did. */
   private async reopenForWork(threadId: string): Promise<void> {
     // Its own provider first: a send that thread's connection refuses restores nothing.
-    this.canAct(threadId)
+    this.assertCanAct(threadId)
     const host = this.dependencies.host
     if (!host.reopenThreadForWork) throw new Error('This thread is settled. Restore it before sending it a prompt.')
     this.acceptSnapshot(await host.reopenThreadForWork(threadId))
@@ -5622,11 +5788,11 @@ export class AgentControl {
     if (pendingId) {
       // A retry may discover that the earlier command already succeeded. It is
       // never a new dispatch and must not replace an edited or recovered draft.
-      this.canAct()
+      this.assertCanAct()
       this.observe(threadId)
       this.acceptSnapshot(await this.readThread(threadId))
       if (this.outbox.some(item => item.id === pendingId)) throw new Error('An earlier action has an unknown result. Reconnect and inspect the provider before retrying; Sotto will not send it twice.')
-      this.say(`Reconciled the earlier action on ${this.thread(threadId).title}. No new prompt was sent.`)
+      if (!origin) this.say(`Reconciled the earlier action on ${this.thread(threadId).title}. No new prompt was sent.`)
       this.observe()
       return
     }
@@ -5644,16 +5810,16 @@ export class AgentControl {
       // Admission put the complete per-thread draft in place before this lane, and saved it then if the lane was busy;
       // otherwise the write that makes the outbox entry durable saves it.
     }
-    this.canAct()
+    this.assertCanAct()
     this.observe(threadId)
     const messageId = this.watcher.operations.find(item => item.draftId === draftId)?.messageId
-      ?? (draftId ? this.delegationHooks?.messageIdFor(draftId) : undefined) ?? randomUUID()
+      ?? (draftId ? this.delegationHooks?.messageIdFor(draftId) ?? this.coordinationHooks?.messageIdFor(draftId) ?? this.councilHooks?.messageIdFor(draftId) ?? this.automationHooks?.messageIdFor(draftId) : undefined) ?? randomUUID()
     const readStartedAt = performance.now()
     const read = await this.readThread(threadId, undefined, readBeforeSend(messageId))
     this.sendStages(turn)?.addRead(performance.now() - readStartedAt)
     this.acceptSnapshot(read)
     const validate = (): void => {
-      this.canAct()
+      this.assertCanAct()
       origin?.guard()
       const latest = this.thread(threadId)
       if (!text.trim() && !attachments.length) throw new Error('There is no prompt to send.')
@@ -5668,7 +5834,7 @@ export class AgentControl {
     let thread = this.thread(threadId)
     if (this.settledForWork(thread)) { await this.reopenForWork(threadId); thread = this.thread(threadId) }
     await this.dispatch({ type: 'send', commandId: randomUUID(), threadId, messageId, text: text.trim(), ...(skills ? { skills } : {}), ...(files ? { files } : {}), ...(attachments.length ? { attachments } : {}), expectedLastUserMessageId: lastUserMessageIdOf(thread) }, turn, validate, draftId, this.localClient, undefined, origin)
-    this.say(`Sent to ${thread.title}.`)
+    if (!origin) this.say(`Sent to ${thread.title}.`)
     this.observe()
   }
   private async sendDraft(turn?: ActiveTurn, retryId?: string, selectionRevision = this.selectionRevision, client = this.localClient, selectedThreadId?: string,
@@ -5687,7 +5853,7 @@ export class AgentControl {
       || this.state.deliveries?.some(item => item.threadId === draftThreadId && item.draftId === pickedDraftId && item.setAside))) throw new Error('This draft revision was set aside or replaced. Use a new draft revision to send a new message.')
     const pendingId = retryId ?? this.outbox.find(item => item.threadId === draftThreadId && !holdsNothingBack(item) && (phoneOrigin || this.blocksExplicitPrompt(item, pickedDraftId)))?.id
     if (pendingId) {
-      this.canAct()
+      this.assertCanAct()
       this.observe(); this.acceptSnapshot(await this.readThread(draftThreadId ?? undefined))
       if (this.outbox.some(item => item.id === pendingId)) throw new Error('An earlier action has an unknown result. Reconnect and inspect the provider before retrying; Sotto will not send it twice.')
       this.say('Reconciled the earlier action. No new prompt was sent.')
@@ -5697,39 +5863,43 @@ export class AgentControl {
       turn.threadId = draftThreadId
       turn.projectId = this.state.host.threads.find(thread => thread.id === draftThreadId)?.projectId ?? null
     }
-    this.canAct()
-    this.observe(...(draftThreadId ? [draftThreadId] : []))
-    const messageId = randomUUID()
-    const readStartedAt = performance.now()
-    const read = await this.readThread(draftThreadId ?? undefined, undefined, readBeforeSend(draftRequestId ? undefined : messageId))
-    // The read alone, as a typed send times it; taking in its snapshot is not part of it.
-    const readMs = performance.now() - readStartedAt
-    this.acceptSnapshot(read)
-    if (composer) this.validateComposerQuestion(composer)
-    const thread = this.thread(draftThreadId)
-    if (!draftText.trim() && !draftAttachments?.length) throw new Error('There is no prompt to send.')
-    const attachments = validatePromptAttachments(this.state.host, thread.modelId, draftAttachments, this.attachmentRules)
-    const text = draftText.trim()
-    const draftId = pickedDraftId
-    const savedDraft = staged ?? this.state.threadDrafts?.find(item => item.threadId === thread.id && item.draftId === draftId)
-    const skills = savedDraft?.skills
-    const files = savedDraft?.files
-    if (draftRequestId) {
-      if (attachments.length) throw new Error('Images cannot answer a pending question. Remove the images and answer it explicitly.')
-      const requestId = draftRequestId
-      if (!thread.requests.some(request => request.id === requestId && request.kind === 'question')) throw new Error('This question is no longer pending. Your answer is saved; review it before starting a new prompt.')
-      await this.execute({ type: 'answer', threadId: thread.id, requestId, answer: text }, turn, undefined, selectionRevision, client, undefined, composer, staged)
-      return
-    }
-    if (thread.requests.length) throw new Error('Answer the pending question or permission explicitly before sending a new prompt.')
-    if (thread.status === 'running') throw new Error('This thread is still working. Your draft is saved; wait for it to finish or explicitly stop the agent.')
-    this.sendStages(turn)?.addRead(readMs)
-    if (this.settledForWork(thread)) await this.reopenForWork(thread.id)
-    await this.dispatch({ type: 'send', commandId: randomUUID(), threadId: thread.id, messageId, text, ...(skills ? { skills } : {}), ...(files ? { files } : {}), ...(attachments.length ? { attachments } : {}), expectedLastUserMessageId: lastUserMessageIdOf(thread) }, turn, undefined, draftId, client, composer?.atomicDigest, phoneOrigin)
-    this.clearEmptyDraftBinding(thread.id, draftId)
-    if (this.manualDraftId === draftId && this.state.draftThreadId === thread.id) this.clearDraft()
-    else this.state.threadDrafts = (this.state.threadDrafts ?? []).filter(draft => draft.threadId !== thread.id || draft.draftId !== draftId)
-    this.say(`Sent to ${thread.title}.`)
+    this.assertCanAct()
+    // Kept observed until this Send settles, as a prompt in its thread's lane is (`liveSessionIds`).
+    const releaseSend = draftThreadId ? this.mark(this.draftSends, draftThreadId) : (): void => {}
+    try {
+      this.observe(...(draftThreadId ? [draftThreadId] : []))
+      const messageId = randomUUID()
+      const readStartedAt = performance.now()
+      const read = await this.readThread(draftThreadId ?? undefined, undefined, readBeforeSend(draftRequestId ? undefined : messageId))
+      // The read alone, as a typed send times it; taking in its snapshot is not part of it.
+      const readMs = performance.now() - readStartedAt
+      this.acceptSnapshot(read)
+      if (composer) this.validateComposerQuestion(composer)
+      const thread = this.thread(draftThreadId)
+      if (!draftText.trim() && !draftAttachments?.length) throw new Error('There is no prompt to send.')
+      const attachments = validatePromptAttachments(this.state.host, thread.modelId, draftAttachments, this.attachmentRules)
+      const text = draftText.trim()
+      const draftId = pickedDraftId
+      const savedDraft = staged ?? this.state.threadDrafts?.find(item => item.threadId === thread.id && item.draftId === draftId)
+      const skills = savedDraft?.skills
+      const files = savedDraft?.files
+      if (draftRequestId) {
+        if (attachments.length) throw new Error('Images cannot answer a pending question. Remove the images and answer it explicitly.')
+        const requestId = draftRequestId
+        if (!thread.requests.some(request => request.id === requestId && request.kind === 'question')) throw new Error('This question is no longer pending. Your answer is saved; review it before starting a new prompt.')
+        await this.execute({ type: 'answer', threadId: thread.id, requestId, answer: text }, turn, undefined, selectionRevision, client, undefined, composer, staged)
+        return
+      }
+      if (thread.requests.length) throw new Error('Answer the pending question or permission explicitly before sending a new prompt.')
+      if (thread.status === 'running') throw new Error('This thread is still working. Your draft is saved; wait for it to finish or explicitly stop the agent.')
+      this.sendStages(turn)?.addRead(readMs)
+      if (this.settledForWork(thread)) await this.reopenForWork(thread.id)
+      await this.dispatch({ type: 'send', commandId: randomUUID(), threadId: thread.id, messageId, text, ...(skills ? { skills } : {}), ...(files ? { files } : {}), ...(attachments.length ? { attachments } : {}), expectedLastUserMessageId: lastUserMessageIdOf(thread) }, turn, undefined, draftId, client, composer?.atomicDigest, phoneOrigin)
+      this.clearEmptyDraftBinding(thread.id, draftId)
+      if (this.manualDraftId === draftId && this.state.draftThreadId === thread.id) this.clearDraft()
+      else this.state.threadDrafts = (this.state.threadDrafts ?? []).filter(draft => draft.threadId !== thread.id || draft.draftId !== draftId)
+      this.say(`Sent to ${thread.title}.`)
+    } finally { releaseSend(); if (!this.disposed) this.observe() }
   }
   private draftRequestId(threadId: string | null): string | null {
     const thread = this.thread(threadId)
@@ -5764,11 +5934,17 @@ export class AgentControl {
    */
   private observeWatcher(snapshot: AgentHostSnapshot, changed?: HostThreadsChange): void {
     if (this.disposed) return
-    // Watcher's pass runs for every update, and asks which messages Sotto sent only of a head that may be a takeover, so the
-    // set is gathered from the outbox and every delivery only when it is first asked.
+    this.watcherHooks?.observe(snapshot, this.knownUserMessages(), changed)
+  }
+  /**
+   * The messages Sotto sent for the user, by native message ID, for a Watcher pass. The pass runs for every update and
+   * asks only of a head that may be a takeover, so the set is gathered from the outbox and every delivery only when it is
+   * first asked.
+   */
+  knownUserMessages(): Pick<ReadonlySet<string>, 'has'> {
     let known: Set<string> | undefined
-    this.watcherHooks?.observe(snapshot, { has: id => (known ??= new Set([...this.outbox.flatMap(item => item.messageId ? [item.messageId] : []),
-      ...(this.state.deliveries ?? []).flatMap(item => item.messageId ? [item.messageId] : [])])).has(id) }, changed)
+    return { has: id => (known ??= new Set([...this.outbox.flatMap(item => item.messageId ? [item.messageId] : []),
+      ...(this.state.deliveries ?? []).flatMap(item => item.messageId ? [item.messageId] : [])])).has(id) }
   }
   /**
    * The host snapshot's threads by look-up (`HostThreadsView`), for Watcher and delegation, when `snapshot` is the one the
@@ -5785,7 +5961,7 @@ export class AgentControl {
     if (this.disposed) return
     this.firstOutputs.observe(incoming.threads)
     const connecting = this.state.connection === 'connecting'
-    this.shownRequests = this.watcher.requests
+    this.shownRequests = this.watcherRecords.requestsShown()
     this.reshow.clear()
     // Sotto's own requests join the provider's before anything below reads the threads (ADR-0035).
     const snapshot = this.shownSnapshot(incoming)
@@ -5826,7 +6002,7 @@ export class AgentControl {
     this.firstOutputs.observe(id => map.get(id))
     const connecting = this.state.connection === 'connecting'
     // Watcher's conversations are shown through Watcher's requests, and a question whose search found none looks again.
-    if (this.shownRequests !== this.watcher.requests) { for (const id of index.watcherKinds) this.reshow.add(id); this.shownRequests = this.watcher.requests }
+    if (this.shownRequests !== this.watcherRecords.requestsShown()) { for (const id of index.watcherKinds) this.reshow.add(id); this.shownRequests = this.watcherRecords.requestsShown() }
     for (const id of this.questionPages.retriesDue()) this.reshow.add(id)
     const named = new Set<string>()
     for (const record of changes.upserts) named.add(record.id)
@@ -5877,6 +6053,7 @@ export class AgentControl {
     const queue = new PositionQueue(position)
     for (const id of paged.keys()) queue.push(id)
     const marked = new Map<string, AgentThread>()
+    const examineNext = new Set<string>()
     this.evictions = []
     for (let id = queue.pop(); id !== undefined; id = queue.pop()) {
       const reached = position(id)
@@ -5885,8 +6062,11 @@ export class AgentControl {
       named.add(id)
       const thread = paged.get(id) ?? this.questionPages.view(this.shownBeforePages({ ...this.state.host, threads: [map.get(id)!] }, new Set())).threads[0]
       if (thread) marked.set(id, this.prototypeReady.mark(thread, settled))
-      for (const evicted of this.evictions.splice(0)) if (position(evicted) > reached && map.has(evicted)) queue.push(evicted)
+      for (const evicted of this.evictions.splice(0)) if (position(evicted) > reached && map.has(evicted)) { queue.push(evicted); examineNext.add(evicted) }
     }
+    // A thread whose kept reply a mark let go was marked here, but (a) read its pages with that reply still kept; the next
+    // change names it again, so its pages are examined without it, as the whole path examines every thread (#1535).
+    for (const id of examineNext) this.reshow.add(id)
     // (c) Once: prototype questions over the threads marked, in display order, letting go of the records of threads that
     // went, and the prototype-ready mark's questions of threads that went. Run whatever the change names, so a change that
     // only removes threads lets go of what was kept for them too.
@@ -5996,6 +6176,9 @@ export class AgentControl {
   private accepted(snapshot: AgentHostSnapshot, connecting: boolean, changed?: HostThreadsChange & { readonly gone: ReadonlySet<string> }): void {
     this.observeWatcher(snapshot, changed)
     if (!this.disposed) this.delegationHooks?.observe(snapshot, this.hostThreadsOf(snapshot))
+    if (!this.disposed) this.coordinationHooks?.observe(snapshot, this.hostThreadsOf(snapshot))
+    if (!this.disposed) this.councilHooks?.observe(snapshot, this.hostThreadsOf(snapshot))
+    if (!this.disposed) this.automationHooks?.observe(snapshot, this.hostThreadsOf(snapshot))
     const shownThread = (id: string): AgentThread | undefined => snapshot === this.state.host ? this.threadById(id) : snapshot.threads.find(thread => thread.id === id)
     if (snapshot.connected && this.state.activeThreadId && this.threadAvailable(this.state.activeThreadId) && !shownThread(this.state.activeThreadId)) {
       const selected = snapshot.threads.find(thread => thread.id === this.state.draftThreadId) ?? snapshot.threads.find(thread => !isThreadClosed(thread))
@@ -6013,6 +6196,7 @@ export class AgentControl {
     // shown as it fails, or a failure that moves to a later turn, so its early return saves the failures it changed.
     if (changed) this.finishedUnread.trackChanged(snapshot, changed.threads, changed.gone); else this.finishedUnread.track(snapshot)
     const failuresChanged = changed ? this.failuresSeen.trackChanged(snapshot, changed.threads, changed.gone) : this.failuresSeen.track(snapshot)
+    const snoozesChanged = this.threadSnoozes.track(changed?.threads ?? snapshot.threads, id => this.threadById(id), settledIn(snapshot), thread => this.failuresSeen.publish(thread))
     // A turn stopped at a usage limit is recorded for its restart, from the threads the change named (ADR-0144).
     if (this.limitRestart) { if (changed) this.limitRestart.track(snapshot, changed.threads, changed.gone); else this.limitRestart.trackAll(snapshot) }
     this.scheduleProviderReconnects()
@@ -6026,7 +6210,7 @@ export class AgentControl {
         // the live host instead, so a failed reconnect never empties the histories it holds.
         void this.commandShell(this.automaticConnect()).then(s => { if (s.connection !== 'connected') this.acceptSnapshot({ ...this.state.host, connected: false }) })
       }, 5000)
-      if (failuresChanged) this.persistAfterSnapshots()
+      if (failuresChanged || snoozesChanged) this.persistAfterSnapshots()
       this.publish(); return
     }
     if (this.reconnect) clearTimeout(this.reconnect)
@@ -6037,11 +6221,14 @@ export class AgentControl {
       if (item.provider && snapshot.providers && snapshot.providers.find(provider => provider.id === item.provider)?.connection !== 'connected') continue
       if (thread && !isThreadProviderConnected(snapshot, thread)) continue
       const message = thread?.messages.find(m => m.role === 'user' && m.id === item.messageId)
+      // A steer the provider admitted but whose turn ended first was not sent (#1408): settled as not sent, never resent.
+      if (item.type === 'steer' && !message && item.messageId && thread?.notTakenMessageIds?.includes(item.messageId)) { this.settleSteerNotTaken(item); continue }
       const confirmed = (item.type === 'send' || item.type === 'steer') ? Boolean(message) : item.type === 'create-project'
         ? snapshot.projects.some(p => p.id === (this.dependencies.host.resolveProjectId?.(item.entityId ?? '') ?? item.entityId)) : item.type === 'create-thread'
           ? item.entityId !== undefined && shownThread(item.entityId) !== undefined : item.type === 'compact-thread'
             ? thread?.compaction?.commandId === item.id && ['completed', 'failed'].includes(thread.compaction.status) : item.type === 'configure-thread'
-            ? thread !== undefined && item.options !== undefined && Object.entries(item.options).every(([key, value]) => key === 'fastMode' ? (thread.fastMode === true) === value
+            ? thread !== undefined && item.options !== undefined && Object.entries(item.options).every(([key, value]) => key === 'fastMode' ? (thread.speed !== undefined ? thread.speed : thread.fastMode ? 'fast' : null) === (value ? 'fast' : null)
+              : key === 'speed' ? (thread.speed !== undefined ? thread.speed : thread.fastMode ? 'fast' : null) === value
               : thread[key as keyof AgentThread] === (key === 'modelId' && typeof value === 'string' ? this.dependencies.host.resolveModelId?.(value) ?? value : value)) : item.type === 'answer'
             ? thread !== undefined && isThreadProviderConnected(snapshot, thread) && thread.historyStatus !== 'loading' && thread.historyStatus !== 'error'
               && !thread.requests.some(r => r.id === item.requestId) : thread?.status === 'idle'
@@ -6060,6 +6247,9 @@ export class AgentControl {
         ? item.draftDigest === followupDigest({ text: this.state.draft, attachments: this.state.draftAttachments, skills: savedDraft?.skills, files: savedDraft?.files })
         : !this.state.draftAttachments?.length && this.state.draft.trim() === message.text)
       this.outbox = this.outbox.filter(o => o.id !== item.id)
+      // The banner said this send was unconfirmed; its echo has arrived, so it says nothing true any more.
+      const shown = this.visibleCommandError
+      if (shown instanceof SendUnconfirmed && shown.commandId === item.id && this.state.error === shown.message) this.setCommandError(undefined, null)
       if (message && item.draftId && item.threadId) {
         if (item.resumesSetAside) this.resumeSetAsideUpdates(item.threadId, item.resumesSetAside)
         this.setDelivery(item.threadId, item.draftId, 'accepted', { commandId: item.id, messageId: item.messageId })
@@ -6075,9 +6265,47 @@ export class AgentControl {
       }
     }
     this.pumpFollowups()
-    this.generateTitles()
+    this.titles.generate()
     this.persistAfterSnapshots()
     this.publish()
+  }
+  /**
+   * Settles an outbox steer its provider says it never took (#1408): the entry goes, the composer's draft reads as not
+   * sent and is kept, and a queued message goes back to the head of its queue, to go as the next message as the queue
+   * would have sent it when the turn ended. Nothing is sent from here.
+   */
+  private settleSteerNotTaken(item: Saved['outbox'][number]): void {
+    // One whose steer is still in flight is that steer's to settle, once the queue has saved what it last heard
+    // (`steerFollowup`). Any other, including one whose earlier requeue could not be saved, goes back on the queue, and
+    // its entry goes only once that is saved.
+    const queued = this.followupStore.peek().items.find(followup => followup.commandId === item.id)
+    if (queued) { if (!this.steeringFollowups.has(queued.id)) this.requeueNotTaken(queued.id, item.id); return }
+    this.settleNotTakenEntry(item.id)
+    if (item.draftId && item.threadId) this.setDelivery(item.threadId, item.draftId, 'failed')
+  }
+  /** The outbox entry of a steer not taken goes, and the usage it recorded with it. */
+  private settleNotTakenEntry(commandId: string): void {
+    const item = this.outbox.find(o => o.id === commandId); if (!item) return
+    this.outbox = this.outbox.filter(o => o !== item)
+    if (item.threadId && item.messageId && (item.provider === undefined || isUsageProviderId(item.provider))) {
+      try { this.dependencies.usage?.discardPrompt(item.threadId, item.messageId) }
+      catch { /* Only usage metadata is affected. */ }
+    }
+  }
+  /** Steers not taken whose queued message is going back on the queue (`requeueNotTaken`), by command. */
+  private readonly requeueing = new Set<string>()
+  /**
+   * A queued message whose steer `commandId` was not taken goes back to the head of its queue (#1408), once. Its outbox
+   * entry goes only after the queue is saved: if that save fails, the entry stays, so a later snapshot or a restart
+   * finds the steer not taken again and tries once more, and nothing is sent until the message is back on the queue.
+   */
+  private requeueNotTaken(id: string, commandId: string): void {
+    if (this.requeueing.has(commandId)) return
+    this.requeueing.add(commandId)
+    void this.followupStore.requeueAtHead(id, commandId)
+      .then(() => { this.settleNotTakenEntry(commandId); this.persistAfterSnapshots() })
+      .catch(() => { this.state.error = REQUEUE_NOT_SAVED })
+      .finally(() => { this.requeueing.delete(commandId); this.syncFollowups(); this.publish(); this.pumpFollowups() })
   }
   private afterSnapshotsPersistQueued = false
   /**
@@ -6091,6 +6319,7 @@ export class AgentControl {
     this.afterSnapshotsPersistQueued = true
     queueMicrotask(() => {
       this.afterSnapshotsPersistQueued = false
+      if (this.disposed) return
       void this.persist().catch(() => {
         if (this.disposed) return
         this.state.error = 'Agent state could not be saved. Your drafts are kept in this session. Restore access to local storage and retry.'; this.publish()
@@ -6155,23 +6384,10 @@ export class AgentControl {
     this.firstOutputs.closeAll()
     await this.dependencies.turns?.drain()
   }
-  /**
-   * Waits for the thread titles still being written, at most `TITLE_WRITE_CLOSING_WAIT_MS` (#980). Once disposed, the
-   * wait is made once, and a title that takes longer is let go: the thread keeps the name it had, nothing is written
-   * after the final save, and a regeneration waiting for it returns. The runtime stops side calls only after this.
-   */
-  titleWritesSettled(): Promise<void> {
-    if (!this.disposed) return this.waitForTitleWrites()
-    return this.closingTitleWait ??= this.waitForTitleWrites().then(() => { this.titleWritesLetGo = true; this.letGoOfTitleWrites() })
-  }
-  private async waitForTitleWrites(): Promise<void> {
-    if (this.titleWrites.size === 0) return
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const cap = new Promise<void>(resolve => { timer = setTimeout(resolve, TITLE_WRITE_CLOSING_WAIT_MS) })
-    try { await Promise.race([Promise.allSettled([...this.titleWrites]), cap]) } finally { clearTimeout(timer) }
-  }
   dispose(): void {
+    this.threadSnoozes.dispose()
     this.disposed = true
+    this.commandSummaries?.close()
     // No snapshot is accepted from here on, so no first output can be seen: the records waiting for one are written now.
     this.firstOutputs.closeAll()
     // A held broadcast dies with the control: its listeners are going away, and a run that
@@ -6181,214 +6397,19 @@ export class AgentControl {
     this.broadcastOpen = false
     this.broadcastPending = false
     if (this.maintenanceTimer) clearInterval(this.maintenanceTimer)
-    if (this.clientCheckTimer) clearInterval(this.clientCheckTimer)
-    this.clientCheckTimer = null
+    this.clientUpdates.stopChecking()
+    this.titles.stopRefreshing()
     this.unsubscribe?.()
     this.unsubscribeSottoRequests?.()
-    // Updates still waiting in the line never start; whoever waits for one is told rather than left waiting.
-    this.clientLine.length = 0
-    for (const [provider, waiting] of this.clientWaiters) {
-      const said = provider === this.updatingClient ? 'Sotto stopped while the update ran. Check the client\'s version when Sotto is back.' : 'Sotto is stopping. The update did not start.'
-      for (const waiter of waiting) waiter.reject(new Error(said))
-    }
-    this.clientWaiters.clear()
+    this.clientUpdates.letGoOfLine()
     this.disconnect()
     this.listeners.clear()
-    this.detailListeners.clear()
-    this.detailSnapshots.clear()
+    this.sends.close()
     this.hiddenShown.clear(); this.hiddenShownTargets = new Set()
-    if (this.watcherMessageDisplay?.retain(undefined, [])) this.presentedCache = new WeakMap()
-    this.certifiedDetailRevisions.clear()
-    this.certifiedDetailCounters.clear()
+    if (this.watcherRecords.display?.retain(undefined, [])) this.presentedCache = new WeakMap()
+    this.revisions.close()
   }
 }
-
-/**
- * One broadcast per animation frame. Below what a person can see, so no state looks late, and
- * far fewer full copies of every thread's history than a streaming provider would otherwise force.
- */
-export const AGENT_STATE_BROADCAST_INTERVAL_MS = 16
 
 /** A message's shown length in a history that leaves out wake-ups of delegation news alone, as `withoutHiddenWakeUps` does. */
 const hiddenWakeUpShownLength = (message: AgentMessage): number => message.hiddenWakeUp === true ? -1 : message.text.length
-
-/**
- * A provider frame publishes the whole agent state, and Claude emits dozens of frames a
- * second, so the renderer and the widget each revalidate every thread's history that often.
- * 50ms caps that at 20 sends a second, plus one just ahead of each detail that brings a message's first
- * words (`beforeOpening` on the detail coalescer): still faster than the ~100ms a person reads as instant, and
- * the first state of a burst is never held back at all.
- */
-export const AGENT_STATE_PUBLISH_INTERVAL_MS = 50
-/** Schedules a deferred run and returns its cancel; injectable so tests own the clock. */
-export type PublishScheduler = (run: () => void, ms: number) => () => void
-export interface CoalescedAgentStatePublisher<State extends object = AgentState> {
-  publish(state: State): void
-  /** Deliver a held state now, for a caller that must not wait out the interval. */
-  flush(): void
-  dispose(): void
-}
-const realPublishScheduler: PublishScheduler = (run, ms) => {
-  const timer = setTimeout(run, ms)
-  return () => clearTimeout(timer)
-}
-/**
- * Coalesces agent-state sends at the IPC boundary rather than inside AgentControl, so
- * in-process listeners (the checkpoint observer) still see every intermediate state and
- * command responses still carry the exact state their command produced.
- */
-export function coalesceAgentStatePublishes<State extends object = AgentState>(send: (state: State) => void,
-  options: { intervalMs?: number; schedule?: PublishScheduler } = {}): CoalescedAgentStatePublisher<State> {
-  const intervalMs = options.intervalMs ?? AGENT_STATE_PUBLISH_INTERVAL_MS
-  const schedule = options.schedule ?? realPublishScheduler
-  let cancel: (() => void) | null = null
-  let pending: State | null = null
-  let disposed = false
-  const sendNow = (state: State): void => {
-    cancel?.()
-    pending = null
-    send(state)
-    // Keep the window open after every send: a burst that continues must coalesce, and the
-    // last state of one always reaches the renderer on this trailing run.
-    cancel = schedule(() => { cancel = null; if (pending) sendNow(pending) }, intervalMs)
-  }
-  return {
-    publish: state => {
-      if (disposed) return
-      // Only the newest state survives an open window, so no stale state follows a newer one.
-      if (cancel) pending = state
-      else sendNow(state)
-    },
-    flush: () => { if (!disposed && pending) sendNow(pending) },
-    dispose: () => { disposed = true; cancel?.(); cancel = null; pending = null },
-  }
-}
-
-export interface CoalescedThreadDetailPublisher {
-  publish(update: AgentThreadDetailUpdate): void
-  dispose(): void
-}
-/**
- * The same coalescing at the IPC boundary as the shell, but per thread: two threads streaming at once
- * must not hold each other's history back, and only the newest revision of each one reaches the window.
- *
- * A delta cannot simply be dropped the way a whole detail can — the window applies it to the revision it
- * holds — so a lane folds what is waiting into one update where it can (two appends to one message become
- * one) and keeps them in order where it cannot. Whole details still supersede everything before them.
- * A lane that goes quiet is dropped; the next update opens a fresh one.
- *
- * An opening change, an update that brings a message or an activity record this thread's lanes have not sent
- * yet, is not held either: it goes at once, with whatever was waiting ahead of it, and starts a fresh window. The
- * echo of a prompt often starts a window just before the reply's first words, and those words are what the person
- * is waiting to see. Later chunks of a message already sent coalesce as before. As in the workspace and the
- * adapters ahead of it, only one opening change may cut a lane's window short, and the window after a trailing
- * send that carried one held back lets none through, so a steady run of new messages costs one send a window.
- * What a thread's lanes have sent outlives a lane that went quiet, so a record from an earlier turn that changes
- * after a pause is not taken for a new one.
- * `beforeOpening` runs just before a send that carries an opening change: the desktop delivers the shell held in
- * its own window there, so the window receives the two together and paints them in one commit rather than two.
- */
-export function coalesceAgentThreadDetailPublishes(send: (update: AgentThreadDetailUpdate) => void,
-  options: { intervalMs?: number; schedule?: PublishScheduler; beforeOpening?: () => void } = {}): CoalescedThreadDetailPublisher {
-  const intervalMs = options.intervalMs ?? AGENT_STATE_PUBLISH_INTERVAL_MS
-  const schedule = options.schedule ?? realPublishScheduler
-  // `sending` holds back an update published while the lane is sending, such as the change a whole read
-  // made inside `send` flushes first: sent at once it would reach later listeners ahead of the one being sent.
-  // `closed` is a window no opening change may cut short; `held` says an opening change waits for its end.
-  type Lane = { cancel: (() => void) | null; pending: AgentThreadDetailUpdate[]; sending?: boolean; opening?: boolean
-    closed?: boolean; held?: boolean; sent: SentDetail }
-  // What each thread's lanes have sent, kept for the threads most recently sent to.
-  const sentByThread = new Map<string, SentDetail>()
-  const sentFor = (threadId: string): SentDetail => {
-    const sent = sentByThread.get(threadId) ?? new SentDetail()
-    sentByThread.delete(threadId); sentByThread.set(threadId, sent)
-    if (sentByThread.size > SENT_DETAIL_THREADS) sentByThread.delete(sentByThread.keys().next().value!)
-    return sent
-  }
-  const freshLane = (threadId: string): Lane => ({ cancel: null, pending: [], sent: sentFor(threadId) })
-  const lanes = new Map<string, Lane>()
-  let disposed = false
-  const flushLane = (threadId: string, closed: boolean): void => {
-    const lane = lanes.get(threadId) ?? freshLane(threadId)
-    lanes.set(threadId, lane)
-    lane.cancel?.()
-    lane.closed = closed
-    lane.held = false
-    lane.sending = true
-    try {
-      // An opening change that arrives while this lane is sending goes out in the same flush, after what was ahead of it.
-      do {
-        if (lane.opening) options.beforeOpening?.()
-        lane.opening = false
-        const queued = lane.pending
-        lane.pending = []
-        for (const update of queued) { lane.sent.note(update); send(update) }
-      } while (lane.opening && !disposed)
-    } finally { lane.sending = false }
-    if (disposed) return
-    lane.cancel = schedule(() => {
-      lane.cancel = null
-      if (lane.pending.length === 0) { lanes.delete(threadId); return }
-      // An opening change held to the end still brings the shell ahead of it, and makes the next window a flood's.
-      const held = lane.held === true
-      lane.opening = held
-      flushLane(threadId, held)
-    }, intervalMs)
-  }
-  return {
-    publish: update => {
-      if (disposed) return
-      const lane = lanes.get(update.threadId)
-      if (lane?.cancel || lane?.sending) {
-        const held = lane.pending.at(-1)
-        const merged = held === undefined ? null : mergeAgentThreadDetailUpdates(held, update)
-        if (merged === null) lane.pending.push(update)
-        else lane.pending[lane.pending.length - 1] = merged
-        if (lane.sent.opens(update)) {
-          if (lane.sending) lane.opening = true
-          else if (lane.closed) lane.held = true
-          else { lane.opening = true; flushLane(update.threadId, true) }
-        }
-        return
-      }
-      const open = lane ?? freshLane(update.threadId)
-      lanes.set(update.threadId, open)
-      open.pending.push(update)
-      open.opening = open.sent.opens(update)
-      flushLane(update.threadId, false)
-    },
-    dispose: () => { disposed = true; for (const lane of lanes.values()) lane.cancel?.(); lanes.clear(); sentByThread.clear() },
-  }
-}
-/** How many threads a detail coalescer remembers what it sent for. One past it may take a changed record for a new one. */
-const SENT_DETAIL_THREADS = 64
-/** The messages and activity records a thread's detail lanes have sent, by ID, which is what makes a later one new. */
-class SentDetail {
-  private readonly messages = new Set<string>()
-  private readonly records = new Set<string>()
-  /**
-   * Whether an update is an opening change: a delta with a message or record this thread's lanes have not sent.
-   * A whole detail never is. It supersedes what waits ahead of it and rides the window like any other, which
-   * leaves the first record of a thread whose detail had no activity yet to wait for the window's end.
-   */
-  opens(update: AgentThreadDetailUpdate): boolean {
-    if (!isAgentThreadDetailDelta(update)) return false
-    return update.messageDeltas.some(item => 'message' in item && !this.messages.has(item.message.id))
-      || update.activityDeltas.some(item => 'record' in item && !this.records.has(item.record.id))
-  }
-  note(update: AgentThreadDetailUpdate): void {
-    if (isAgentThreadDetailDelta(update)) {
-      for (const item of update.messageDeltas) this.messages.add('message' in item ? item.message.id : item.id)
-      // A record removed and later brought back under its ID is new to the window again.
-      for (const item of update.activityDeltas) {
-        if ('removed' in item) this.records.delete(item.id)
-        else this.records.add(item.record.id)
-      }
-      return
-    }
-    // A whole detail is everything the window now holds.
-    this.messages.clear(); this.records.clear()
-    for (const message of update.messages) this.messages.add(message.id)
-    for (const record of update.activities ?? []) this.records.add(record.id)
-  }
-}

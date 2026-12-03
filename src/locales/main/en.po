@@ -7,6 +7,10 @@ msgstr ""
 "X-Generator: @lingui/cli\n"
 "Language: en\n"
 
+#: src/main/automation/scheduledTasks.ts
+msgid "(What started this run was longer than 16 KB, so it was left out.)"
+msgstr "(What started this run was longer than 16 KB, so it was left out.)"
+
 #: src/main/notifications/desktopNotifier.ts
 msgid "{agent} finished on {computer}."
 msgstr "{agent} finished on {computer}."
@@ -39,9 +43,29 @@ msgstr "{count, plural, one {{list} does nothing now.} other {{list} do nothing 
 msgid "{count, plural, one {{list} is Voxtype’s again.} other {{list} are Voxtype’s again.}}"
 msgstr "{count, plural, one {{list} is Voxtype’s again.} other {{list} are Voxtype’s again.}}"
 
+#: src/main/hosts/crossMachineCascade.ts
+msgid "{count, plural, one {Sotto couldn't confirm that # delegated thread on {name} stopped.} other {Sotto couldn't confirm that # delegated threads on {name} stopped.}}"
+msgstr "{count, plural, one {Sotto couldn't confirm that # delegated thread on {name} stopped.} other {Sotto couldn't confirm that # delegated threads on {name} stopped.}}"
+
+#: src/main/hosts/crossMachineCascade.ts
+msgid "{count, plural, one {Sotto couldn't restore # delegated thread on {name}.} other {Sotto couldn't restore # delegated threads on {name}.}}"
+msgstr "{count, plural, one {Sotto couldn't restore # delegated thread on {name}.} other {Sotto couldn't restore # delegated threads on {name}.}}"
+
+#: src/main/hosts/crossMachineCascade.ts
+msgid "{count, plural, one {Sotto couldn't settle # delegated thread on {name}.} other {Sotto couldn't settle # delegated threads on {name}.}}"
+msgstr "{count, plural, one {Sotto couldn't settle # delegated thread on {name}.} other {Sotto couldn't settle # delegated threads on {name}.}}"
+
+#: src/main/hosts/crossMachineCascade.ts
+msgid "{count, plural, one {Sotto couldn't stop # delegated thread on {name}, because {name} isn't connected.} other {Sotto couldn't stop # delegated threads on {name}, because {name} isn't connected.}}"
+msgstr "{count, plural, one {Sotto couldn't stop # delegated thread on {name}, because {name} isn't connected.} other {Sotto couldn't stop # delegated threads on {name}, because {name} isn't connected.}}"
+
 #: src/main/hosts/hostUpdate.ts
 msgid "{count, plural, one {Sotto did not restart while it was updating # host. Nothing was lost. Restart again once that update has finished.} other {Sotto did not restart while it was updating # hosts. Nothing was lost. Restart again once those updates have finished.}}"
 msgstr "{count, plural, one {Sotto did not restart while it was updating # host. Nothing was lost. Restart again once that update has finished.} other {Sotto did not restart while it was updating # hosts. Nothing was lost. Restart again once those updates have finished.}}"
+
+#: src/main/automation/scheduledTasks.ts
+msgid "{count, plural, one {Sotto wasn't running scheduled tasks at one of this task's times.} other {Sotto wasn't running scheduled tasks at # of this task's times.}}"
+msgstr "{count, plural, one {Sotto wasn't running scheduled tasks at one of this task's times.} other {Sotto wasn't running scheduled tasks at # of this task's times.}}"
 
 #: src/main/themes/openVsx.ts
 msgid "{file} includes a file outside the extension."
@@ -58,6 +82,10 @@ msgstr "{file} is not valid JSON."
 #: src/main/themes/openVsx.ts
 msgid "{file} is too large to be a theme file."
 msgstr "{file} is too large to be a theme file."
+
+#: src/main/plugins/changeWords.ts
+msgid "{first} and {more} more"
+msgstr "{first} and {more} more"
 
 #. {happened} is a system’s own error, shown as it came, such as “fetch failed”.
 #: src/main/hosts/hostFailureWords.ts
@@ -82,12 +110,24 @@ msgid "{host} could not read this thread's files. Nothing was changed. Try again
 msgstr "{host} could not read this thread's files. Nothing was changed. Try again."
 
 #: src/main/hosts/desktopHostRouter.ts
+msgid "{host} could not read this thread's swarm board. Nothing was changed. Try again."
+msgstr "{host} could not read this thread's swarm board. Nothing was changed. Try again."
+
+#: src/main/hosts/desktopHostRouter.ts
 msgid "{host} did not answer, so its threads still say Needs attention. Nothing was changed there. Connect to it again, then press Dismiss all again."
 msgstr "{host} did not answer, so its threads still say Needs attention. Nothing was changed there. Connect to it again, then press Dismiss all again."
+
+#: src/main/hosts/desktopHostRouter.ts
+msgid "{host} didn't answer the browser. Nothing was changed. Try again."
+msgstr "{host} didn't answer the browser. Nothing was changed. Try again."
 
 #: src/main/hosts/hostUpdate.ts
 msgid "{host} is already installing {to}, which cannot be stopped partway. Nothing was changed."
 msgstr "{host} is already installing {to}, which cannot be stopped partway. Nothing was changed."
+
+#: src/main/hosts/desktopHostRouter.ts
+msgid "{host} is disconnected. Nothing was changed. Connect again to use its browser."
+msgstr "{host} is disconnected. Nothing was changed. Connect again to use its browser."
 
 #: src/main/hosts/desktopHostRouter.ts
 msgid "{host} is disconnected. Nothing was sent. Try again once it reconnects."
@@ -166,6 +206,18 @@ msgstr "{name} could not reach GitHub, so this computer downloaded {to}, but cop
 msgid "{name} did not answer about phone access in time. Nothing was changed. Try again."
 msgstr "{name} did not answer about phone access in time. Nothing was changed. Try again."
 
+#: src/main/teams/teams.ts
+msgid "{name} has removed this link, so nothing was read. Make a new code to link again."
+msgstr "{name} has removed this link, so nothing was read. Make a new code to link again."
+
+#: src/main/teams/teams.ts
+msgid "{name} has removed this link. Make a new code to link again."
+msgstr "{name} has removed this link. Make a new code to link again."
+
+#: src/main/teams/teams.ts
+msgid "{name} has removed this link. Make a new code to link again. Nothing changed here."
+msgstr "{name} has removed this link. Make a new code to link again. Nothing changed here."
+
 #: src/main/agents/socketHostService.ts
 msgid "{name} is available in Sotto Owl. Nothing was sent."
 msgstr "{name} is available in Sotto Owl. Nothing was sent."
@@ -178,6 +230,18 @@ msgstr "{name} is licensed as {license}, which Sotto does not import."
 msgid "{name} is licensed as unknown, which Sotto does not import."
 msgstr "{name} is licensed as unknown, which Sotto does not import."
 
+#: src/main/automation/scheduledTasks.ts
+msgid "{name} is paused. Runs already going carry on."
+msgstr "{name} is paused. Runs already going carry on."
+
+#: src/main/automation/scheduledTasks.ts
+msgid "{name} is running on its schedule again."
+msgstr "{name} is running on its schedule again."
+
+#: src/main/automation/scheduledTasks.ts
+msgid "{name} is saved."
+msgstr "{name} is saved."
+
 #: src/main/hosts/hostUpdate.ts
 msgid "{name} restarted, but its host says it runs {version}."
 msgstr "{name} restarted, but its host says it runs {version}."
@@ -186,13 +250,37 @@ msgstr "{name} restarted, but its host says it runs {version}."
 msgid "{name} still runs {from}. Nothing was lost."
 msgstr "{name} still runs {from}. Nothing was lost."
 
+#: src/main/automation/scheduledTasks.ts
+msgid "{name} was removed with its history. The threads its runs made are kept."
+msgstr "{name} was removed with its history. The threads its runs made are kept."
+
+#: src/main/automation/scheduledTasks.ts
+msgid "{name} will run as soon as a slot is free."
+msgstr "{name} will run as soon as a slot is free."
+
 #: src/main/hosts/hostBootStart.ts
 msgid "{name} would not turn on linger without an administrator. Without it, a unit would stop {name}’s host whenever its account signs out, so Sotto installed nothing."
 msgstr "{name} would not turn on linger without an administrator. Without it, a unit would stop {name}’s host whenever its account signs out, so Sotto installed nothing."
 
+#: src/main/teams/teams.ts
+msgid "{name}'s computer did not answer. Nothing is waiting to send. Try again when it is on."
+msgstr "{name}'s computer did not answer. Nothing is waiting to send. Try again when it is on."
+
+#: src/main/teams/teams.ts
+msgid "{name}'s computer has answered a lot of checks just now. Try again in a few minutes."
+msgstr "{name}'s computer has answered a lot of checks just now. Try again in a few minutes."
+
+#: src/main/teams/teams.ts
+msgid "{name}'s computer has answered a lot of reads just now, so it turned this one down. Try again in a few minutes."
+msgstr "{name}'s computer has answered a lot of reads just now, so it turned this one down. Try again in a few minutes."
+
 #: src/main/hosts/hostUpdate.ts
 msgid "{name}'s host did not stop, so Sotto left {from} running."
 msgstr "{name}'s host did not stop, so Sotto left {from} running."
+
+#: src/main/teams/teams.ts
+msgid "{name}'s Sotto is too old to check a link. Ask them to update it, then check again. Asks and desks still work."
+msgstr "{name}'s Sotto is too old to check a link. Ask them to update it, then check again. Asks and desks still work."
 
 #: src/main/hosts/hostBootStart.ts
 msgid "{name}’s systemd would not take the unit, so Sotto took it away again. Nothing was changed, and the host keeps running as before. Check systemd for {name}’s account, then try again."
@@ -209,6 +297,14 @@ msgstr "{problem} Sotto could not restore the keys. Check that ~/.config/hypr is
 #: src/main/omarchy/setup.ts
 msgid "{problem} Sotto restored your files. Fix the error, then try again."
 msgstr "{problem} Sotto restored your files. Fix the error, then try again."
+
+#: src/main/automation/taskRuns.ts
+msgid "{provider} is not connected on this computer, so nothing was sent."
+msgstr "{provider} is not connected on this computer, so nothing was sent."
+
+#: src/main/agents/delegationIpc.ts
+msgid "{provider} is off the list Dynamic threads may use. Tick it in Settings, under Threads, to give it work. Nothing was started."
+msgstr "{provider} is off the list Dynamic threads may use. Tick it in Settings, under Threads, to give it work. Nothing was started."
 
 #: src/main/hosts/hostBootStart.ts
 msgid "{sentence} Nothing was changed on {name}."
@@ -230,9 +326,29 @@ msgstr "{to} installed on {name}, but its host did not start, and {from} did not
 msgid "{to} installed on {name}, but its host did not start, so Sotto started {from} again."
 msgstr "{to} installed on {name}, but its host did not start, so Sotto started {from} again."
 
+#: src/main/hosts/crossMachineCascade.ts
+msgid "{total, plural, one {It may still be working there. Open it from Tools › Agents and stop it once its machine is back.} other {They may still be working there. Open them from Tools › Agents and stop them once their machine is back.}}"
+msgstr "{total, plural, one {It may still be working there. Open it from Tools › Agents and stop it once its machine is back.} other {They may still be working there. Open them from Tools › Agents and stop them once their machine is back.}}"
+
+#: src/main/hosts/crossMachineCascade.ts
+msgid "{total, plural, one {It may still be working there. Open it from Tools › Agents to see where it stands.} other {They may still be working there. Open them from Tools › Agents to see where they stand.}}"
+msgstr "{total, plural, one {It may still be working there. Open it from Tools › Agents to see where it stands.} other {They may still be working there. Open them from Tools › Agents to see where they stand.}}"
+
+#: src/main/hosts/crossMachineCascade.ts
+msgid "{total, plural, one {Open it from Tools › Agents to restore it yourself.} other {Open them from Tools › Agents to restore them yourself.}}"
+msgstr "{total, plural, one {Open it from Tools › Agents to restore it yourself.} other {Open them from Tools › Agents to restore them yourself.}}"
+
+#: src/main/hosts/crossMachineCascade.ts
+msgid "{total, plural, one {Open it from Tools › Agents to settle it yourself.} other {Open them from Tools › Agents to settle them yourself.}}"
+msgstr "{total, plural, one {Open it from Tools › Agents to settle it yourself.} other {Open them from Tools › Agents to settle them yourself.}}"
+
 #: src/main/tools/browser.ts
 msgid "A browser action is still running."
 msgstr "A browser action is still running."
+
+#: src/main/plugins/changeWords.ts
+msgid "A cancelled build cannot be picked up again. It has to be deployed again."
+msgstr "A cancelled build cannot be picked up again. It has to be deployed again."
 
 #: src/main/tools/checkpoints.ts
 msgid "A checkpoint file backup failed its integrity check."
@@ -241,6 +357,22 @@ msgstr "A checkpoint file backup failed its integrity check."
 #: src/main/tools/checkpoints.ts
 msgid "A checkpoint path is outside the working folder."
 msgstr "A checkpoint path is outside the working folder."
+
+#: src/main/council/climbService.ts
+msgid "A Climb thread is unavailable. Review this round before continuing."
+msgstr "A Climb thread is unavailable. Review this round before continuing."
+
+#: src/main/council/climbService.ts
+msgid "A Climb thread is waiting for you. Answer it before continuing."
+msgstr "A Climb thread is waiting for you. Answer it before continuing."
+
+#: src/main/council/climbService.ts
+msgid "A Climb turn reached the Council deadline. Its result is still held; review before continuing."
+msgstr "A Climb turn reached the Council deadline. Its result is still held; review before continuing."
+
+#: src/main/council/climbService.ts
+msgid "A Climb turn stopped or failed. No attempt was counted as improvement."
+msgstr "A Climb turn stopped or failed. No attempt was counted as improvement."
 
 #: src/main/themes/openVsx.ts
 msgid "A color theme contribution has a missing or unsafe path; nothing was imported."
@@ -258,6 +390,27 @@ msgstr "A color theme could not be imported; nothing was imported. {detail}"
 msgid "A contributed color theme is missing or outside the extension; nothing was imported."
 msgstr "A contributed color theme is missing or outside the extension; nothing was imported."
 
+#: src/main/council/councilService.ts
+msgid "A Council or a Climb starts from a thread on this computer. Nothing was started."
+msgstr "A Council or a Climb starts from a thread on this computer. Nothing was started."
+
+#: src/main/council/councilIpc.ts
+msgid "A Council starts from a thread on this computer."
+msgstr "A Council starts from a thread on this computer."
+
+#: src/main/council/councilIpc.ts
+#: src/main/council/councilService.ts
+msgid "A Council starts from a thread on this computer. Choose one of this computer's threads. Nothing was started."
+msgstr "A Council starts from a thread on this computer. Choose one of this computer's threads. Nothing was started."
+
+#: src/main/council/councilService.ts
+msgid "A Council starts from an ordinary thread, not Watcher. Nothing was started."
+msgstr "A Council starts from an ordinary thread, not Watcher. Nothing was started."
+
+#: src/main/agents/delegationIpc.ts
+msgid "A Dynamic thread runs on this computer only, so nothing was started."
+msgstr "A Dynamic thread runs on this computer only, so nothing was started."
+
 #: src/main/hosts/hostFailureWords.ts
 msgid "A host process already holds that data folder but is not answering. Check it on the SSH host, then reconnect."
 msgstr "A host process already holds that data folder but is not answering. Check it on the SSH host, then reconnect."
@@ -270,9 +423,33 @@ msgstr "A host process already holds that data folder but is not answering. Noth
 msgid "A key snippet was installed by hand, but Hyprland is not using it. Sotto leaves it alone."
 msgstr "A key snippet was installed by hand, but Hyprland is not using it. Sotto leaves it alone."
 
+#: src/main/automation/scheduledTasks.ts
+msgid "A new secret is on the clipboard. Any older one no longer works."
+msgstr "A new secret is on the clipboard. Any older one no longer works."
+
 #: src/main/tools/browser.ts
 msgid "A new-window request was blocked. Use a link destination action or open this page externally."
 msgstr "A new-window request was blocked. Use a link destination action or open this page externally."
+
+#: src/main/tools/ipc.ts
+msgid "A page on the host machine does not download here yet. Nothing was changed."
+msgstr "A page on the host machine does not download here yet. Nothing was changed."
+
+#: src/main/tools/ipc.ts
+msgid "A page on the host machine does not record. Nothing was changed."
+msgstr "A page on the host machine does not record. Nothing was changed."
+
+#: src/main/tools/ipc.ts
+msgid "A page on the host machine is drawn at the pane's size, so it does not zoom yet. Nothing was changed."
+msgstr "A page on the host machine is drawn at the pane's size, so it does not zoom yet. Nothing was changed."
+
+#: src/main/tools/ipc.ts
+msgid "A page on the host machine keeps the size of the pane that shows it. Nothing was changed."
+msgstr "A page on the host machine keeps the size of the pane that shows it. Nothing was changed."
+
+#: src/main/automation/scheduledTasks.ts
+msgid "A playbook makes its own threads. Choose a project and a model for it."
+msgstr "A playbook makes its own threads. Choose a project and a model for it."
 
 #: src/main/omarchy/setup.ts
 msgid "A plugin was installed by hand, but it is not on the bar. Sotto leaves it alone."
@@ -285,6 +462,34 @@ msgstr "A remote host address must use HTTPS."
 #: src/main/hosts/hostFailureWords.ts
 msgid "A remote host address must use HTTPS. Nothing was saved."
 msgstr "A remote host address must use HTTPS. Nothing was saved."
+
+#: src/main/council/climbService.ts
+msgid "A required criterion is unmeasurable. No attempt was counted. Review the rubric and evidence in a new Climb."
+msgstr "A required criterion is unmeasurable. No attempt was counted. Review the rubric and evidence in a new Climb."
+
+#: src/main/automation/scheduledTasks.ts
+msgid "A scheduled task runs on the computer that keeps it. Choose a project on this computer."
+msgstr "A scheduled task runs on the computer that keeps it. Choose a project on this computer."
+
+#: src/main/automation/scheduledTasksIpc.ts
+msgid "A scheduled task runs on the computer that keeps it. Choose a project or thread on this computer. Nothing was saved."
+msgstr "A scheduled task runs on the computer that keeps it. Choose a project or thread on this computer. Nothing was saved."
+
+#: src/main/automation/scheduledTasks.ts
+msgid "A scheduled task runs on the computer that keeps it. Choose a thread on this computer."
+msgstr "A scheduled task runs on the computer that keeps it. Choose a thread on this computer."
+
+#: src/main/council/councilService.ts
+msgid "A seat in Settings → Council has no connected model. Tell the user to choose another model for it there. Nothing was started."
+msgstr "A seat in Settings → Council has no connected model. Tell the user to choose another model for it there. Nothing was started."
+
+#: src/main/council/councilService.ts
+msgid "A seat's model is not ready: its provider is not connected. Choose another model for it, then ask again. Nothing was started."
+msgstr "A seat's model is not ready: its provider is not connected. Choose another model for it, then ask again. Nothing was started."
+
+#: src/main/council/councilSnapshot.ts
+msgid "A submodule in the thread's folder has uncommitted changes, and a snapshot can't carry them. Commit them inside the submodule, then ask again. Nothing was started."
+msgstr "A submodule in the thread's folder has uncommitted changes, and a snapshot can't carry them. Commit them inside the submodule, then ask again. Nothing was started."
 
 #: src/main/omarchy/setup.ts
 msgid "A template was installed by hand, but its colours have not been rendered. Sotto leaves it alone."
@@ -307,6 +512,14 @@ msgstr "A theme include must be a relative file path."
 msgid "A thread"
 msgstr "A thread"
 
+#: src/main/plugins/changeWords.ts
+msgid "About {cost} on the ElevenLabs account {named}; {spent} of its {limit} used this month."
+msgstr "About {cost} on the ElevenLabs account {named}; {spent} of its {limit} used this month."
+
+#: src/main/plugins/changeWords.ts
+msgid "About {credits} credits on the Meshy account {named}; {month} of its {limit} credits used this month."
+msgstr "About {credits} credits on the Meshy account {named}; {month} of its {limit} credits used this month."
+
 #: src/main/hosts/hostSetup.ts
 msgid "Add {host}"
 msgstr "Add {host}"
@@ -321,6 +534,15 @@ msgstr "Add {host} as a host?\n"
 msgid "Add host is connecting to {host} right now. Nothing was saved. Wait for it to finish, then try again."
 msgstr "Add host is connecting to {host} right now. Nothing was saved. Wait for it to finish, then try again."
 
+#. placeholder {0}: change.url
+#: src/main/plugins/changeWords.ts
+msgid "Address: {0}"
+msgstr "Address: {0}"
+
+#: src/main/plugins/changeWords.ts
+msgid "After a rollback, Vercel keeps new pushes to the production branch out of production until a deployment is promoted."
+msgstr "After a rollback, Vercel keeps new pushes to the production branch out of production until a deployment is promoted."
+
 #: src/main/agents/subagentIpc.ts
 msgid "Agents cannot reach the host machine from this window. Nothing was changed. Restart Sotto and try again."
 msgstr "Agents cannot reach the host machine from this window. Nothing was changed. Restart Sotto and try again."
@@ -328,6 +550,10 @@ msgstr "Agents cannot reach the host machine from this window. Nothing was chang
 #: src/main/hosts/desktopHostRouter.ts
 msgid "Agents is unavailable on this host. Nothing was changed. Check the host in Settings > Hosts & phones."
 msgstr "Agents is unavailable on this host. Nothing was changed. Check the host in Settings > Hosts & phones."
+
+#: src/main/council/climbService.ts
+msgid "All required targets met."
+msgstr "All required targets met."
 
 #: src/main/hosts/desktopHosts.ts
 msgid "An agent cannot set up a host from this window. Nothing was started."
@@ -357,7 +583,7 @@ msgstr "An agent is installing {provider} on {host} now. Stop it first. Nothing 
 msgid "An agent is installing {provider} on {host} now. Stop it on its tile in Settings > Hosts & phones first. Nothing was started."
 msgstr "An agent is installing {provider} on {host} now. Stop it on its tile in Settings > Hosts & phones first. Nothing was started."
 
-#: src/main/index.ts
+#: src/main/engine/createDesktopEngine.ts
 msgid "An agent is setting up {host} now. Stop that setup first. Nothing was started."
 msgstr "An agent is setting up {host} now. Stop that setup first. Nothing was started."
 
@@ -377,9 +603,17 @@ msgstr "An agent sets a host up from a thread on this computer, which needs the 
 msgid "An earlier owl setup is still waiting. Your files were left alone. Restore or remove its temporary folder, then try again."
 msgstr "An earlier owl setup is still waiting. Your files were left alone. Restore or remove its temporary folder, then try again."
 
+#: src/main/tools/terminal.ts
+msgid "An image can’t be pasted into a terminal on another machine. Nothing was pasted."
+msgstr "An image can’t be pasted into a terminal on another machine. Nothing was pasted."
+
 #: src/main/omarchy/setup.ts
 msgid "An Omarchy palette was installed by hand. Sotto leaves it alone."
 msgstr "An Omarchy palette was installed by hand. Sotto leaves it alone."
+
+#: src/main/agents/delegationIpc.ts
+msgid "another model"
+msgstr "another model"
 
 #: src/main/hosts/hostFailureWords.ts
 msgid "Another program is using the port the host last listened on. Nothing was saved. Stop it on the SSH host, then add the host again."
@@ -388,6 +622,10 @@ msgstr "Another program is using the port the host last listened on. Nothing was
 #: src/main/hosts/hostFailureWords.ts
 msgid "Another program is using the port the host last listened on. Stop it on the SSH host, then reconnect."
 msgstr "Another program is using the port the host last listened on. Stop it on the SSH host, then reconnect."
+
+#: src/main/automation/scheduledTasks.ts
+msgid "Another run was already waiting to start."
+msgstr "Another run was already waiting to start."
 
 #: src/main/hosts/hostBootStart.ts
 msgid "Another Sotto installation on {name} already has a unit named sotto-host. Nothing was changed, and the host keeps running as before. Remove that unit on {name}, then try again."
@@ -406,27 +644,67 @@ msgstr "another version"
 msgid "Answer the request to open this page first."
 msgstr "Answer the request to open this page first."
 
+#: src/main/hosts/desktopHostRouter.ts
+msgid "Antigravity’s key is kept on this computer, which is not running its own threads. Nothing was saved."
+msgstr "Antigravity’s key is kept on this computer, which is not running its own threads. Nothing was saved."
+
+#: src/main/agents/nextPromptIpc.ts
+msgid "Ask for Watcher's first message from the main Sotto window."
+msgstr "Ask for Watcher's first message from the main Sotto window."
+
+#: src/main/council/climbService.ts
+msgid "Attempt limit reached."
+msgstr "Attempt limit reached."
+
 #: src/main/tray/trayController.ts
 msgid "Auto-paste"
 msgstr "Auto-paste"
+
+#: src/main/plugins/changeWords.ts
+msgid "Bcc: {bcc}"
+msgstr "Bcc: {bcc}"
 
 #: src/main/hosts/desktopHostRouter.ts
 msgid "Branches are unavailable on this host."
 msgstr "Branches are unavailable on this host."
 
-#: src/main/agents/ipc.ts
+#: src/main/agents/ipcCore.ts
 msgid "Branches are unavailable."
 msgstr "Branches are unavailable."
+
+#: src/main/tools/browser.ts
+msgid "Browser profiles are not on in this version of Sotto."
+msgstr "Browser profiles are not on in this version of Sotto."
+
+#: src/main/plugins/changeWords.ts
+msgid "Cancel a deployment on Vercel"
+msgstr "Cancel a deployment on Vercel"
+
+#: src/main/plugins/changeWords.ts
+msgid "Cancel the build"
+msgstr "Cancel the build"
+
+#: src/main/plugins/changeWords.ts
+msgid "Cancel the build of {named} on Vercel?"
+msgstr "Cancel the build of {named} on Vercel?"
+
+#: src/main/automation/taskRuns.ts
+msgid "Cancelled by you."
+msgstr "Cancelled by you."
 
 #: src/main/tools/browser.ts
 msgid "Capture the page again before selecting feedback."
 msgstr "Capture the page again before selecting feedback."
 
+#: src/main/plugins/changeWords.ts
+msgid "Cc: {cc}"
+msgstr "Cc: {cc}"
+
 #: src/main/hosts/desktopHostRouter.ts
 msgid "Changed files are unavailable on this host."
 msgstr "Changed files are unavailable on this host."
 
-#: src/main/agents/ipc.ts
+#: src/main/agents/ipcCore.ts
 msgid "Changed files are unavailable."
 msgstr "Changed files are unavailable."
 
@@ -468,6 +746,10 @@ msgstr "Checkpoint capture was interrupted before its completed file snapshot wa
 msgid "Checkpoint paths cannot follow symbolic links or directory junctions."
 msgstr "Checkpoint paths cannot follow symbolic links or directory junctions."
 
+#: src/main/council/councilIpc.ts
+msgid "Choose a builder on this computer."
+msgstr "Choose a builder on this computer."
+
 #: src/main/hosts/sshHostValidation.ts
 msgid "Choose a host port between 1 and 65535."
 msgstr "Choose a host port between 1 and 65535."
@@ -475,6 +757,10 @@ msgstr "Choose a host port between 1 and 65535."
 #: src/main/hosts/sshHostValidation.ts
 msgid "Choose a SSH port between 1 and 65535."
 msgstr "Choose a SSH port between 1 and 65535."
+
+#: src/main/council/climbService.ts
+msgid "Choose a standard effort for Climb judges. Ultracode starts extra agents."
+msgstr "Choose a standard effort for Climb judges. Ultracode starts extra agents."
 
 #: src/main/hosts/sshLauncher.ts
 msgid "Choose a valid paired client."
@@ -491,6 +777,14 @@ msgstr "Choose an absolute host installation path, or a path starting with ~/."
 #: src/main/hosts/sshHostValidation.ts
 msgid "Choose an absolute path for the SSH identity file."
 msgstr "Choose an absolute path for the SSH identity file."
+
+#: src/main/council/climbService.ts
+msgid "Choose an open local project thread as the builder."
+msgstr "Choose an open local project thread as the builder."
+
+#: src/main/council/climbService.ts
+msgid "Choose connected Claude or Codex models for all three judges and the chair. Other providers do not yet enforce Climb's read-only boundary."
+msgstr "Choose connected Claude or Codex models for all three judges and the chair. Other providers do not yet enforce Climb's read-only boundary."
 
 #: src/main/hosts/desktopHostRouter.ts
 msgid "Choose each computer once before clearing usage."
@@ -511,6 +805,50 @@ msgstr "Client access could not be revoked. Check the host connection and try Fo
 #: src/main/hosts/hostFailureWords.ts
 msgid "Client access could not be revoked. Nothing was saved. Check the host connection and try Forget again."
 msgstr "Client access could not be revoked. Nothing was saved. Check the host connection and try Forget again."
+
+#: src/main/council/climbService.ts
+msgid "Climb needs connected Claude or Codex models for its judges, and none is ready. Tell the user to connect one. Nothing was started."
+msgstr "Climb needs connected Claude or Codex models for its judges, and none is ready. Tell the user to connect one. Nothing was started."
+
+#: src/main/plugins/changeWords.ts
+msgid "Close an issue on GitHub"
+msgstr "Close an issue on GitHub"
+
+#: src/main/plugins/changeWords.ts
+msgid "Close an issue on GitHub as {login}"
+msgstr "Close an issue on GitHub as {login}"
+
+#: src/main/plugins/changeWords.ts
+msgid "Close issue {where} on GitHub, as {login}?"
+msgstr "Close issue {where} on GitHub, as {login}?"
+
+#: src/main/plugins/changeWords.ts
+msgid "Close issue {where} on GitHub, as the account gh is signed in to?"
+msgstr "Close issue {where} on GitHub, as the account gh is signed in to?"
+
+#: src/main/plugins/changeWords.ts
+msgid "Close the issue"
+msgstr "Close the issue"
+
+#: src/main/plugins/changeWords.ts
+msgid "Closed as: completed"
+msgstr "Closed as: completed"
+
+#: src/main/plugins/changeWords.ts
+msgid "Closed as: not planned"
+msgstr "Closed as: not planned"
+
+#: src/main/council/climbService.ts
+msgid "Codex cannot judge Climbs on Windows yet. Choose Claude or run the Climb on a Mac or Linux computer."
+msgstr "Codex cannot judge Climbs on Windows yet. Choose Claude or run the Climb on a Mac or Linux computer."
+
+#: src/main/plugins/changeWords.ts
+msgid "Comment on GitHub"
+msgstr "Comment on GitHub"
+
+#: src/main/plugins/changeWords.ts
+msgid "Comment on GitHub as {login}"
+msgstr "Comment on GitHub as {login}"
 
 #: src/main/tools/checkpoints.ts
 msgid "Completed file snapshot was unavailable."
@@ -596,9 +934,29 @@ msgstr "Continue a thread from the main Sotto window."
 msgid "Continue with a new message on the desktop that owns this thread. Nothing was changed."
 msgstr "Continue with a new message on the desktop that owns this thread. Nothing was changed."
 
-#: src/main/agents/ipc.ts
+#: src/main/agents/ipcCore.ts
 msgid "Continuing an agent as a thread is unavailable in this window."
 msgstr "Continuing an agent as a thread is unavailable in this window."
+
+#: src/main/council/councilService.ts
+msgid "Council history could not be read. Its file was kept unchanged. Update Sotto or restore councils.json before starting another Council."
+msgstr "Council history could not be read. Its file was kept unchanged. Update Sotto or restore councils.json before starting another Council."
+
+#: src/main/automation/taskRuns.ts
+msgid "Declined at {title}."
+msgstr "Declined at {title}."
+
+#: src/main/automation/taskRuns.ts
+msgid "delete or overwrite work"
+msgstr "delete or overwrite work"
+
+#: src/main/plugins/changeWords.ts
+msgid "Deny"
+msgstr "Deny"
+
+#: src/main/plugins/changeWords.ts
+msgid "Deployment: {id}"
+msgstr "Deployment: {id}"
 
 #: src/main/hosts/hostFailureWords.ts
 msgid "Desktop permissions could not be set up on the host. Nothing was replaced. Check its data folder, then reconnect."
@@ -608,17 +966,45 @@ msgstr "Desktop permissions could not be set up on the host. Nothing was replace
 msgid "Desktop permissions could not be set up on the host. Nothing was saved. Nothing was replaced. Check its data folder, then add the host again."
 msgstr "Desktop permissions could not be set up on the host. Nothing was saved. Nothing was replaced. Check its data folder, then add the host again."
 
+#: src/main/tools/ipc.ts
+msgid "Developer tools open only for a page on this computer. Nothing was opened."
+msgstr "Developer tools open only for a page on this computer. Nothing was opened."
+
 #: src/main/hosts/hostSetup.ts
 msgid "Don’t add"
 msgstr "Don’t add"
+
+#: src/main/plugins/changeWords.ts
+msgid "Don’t allow"
+msgstr "Don’t allow"
+
+#: src/main/plugins/changeWords.ts
+msgid "Don’t open it"
+msgstr "Don’t open it"
+
+#: src/main/plugins/changeWords.ts
+msgid "Don’t post it"
+msgstr "Don’t post it"
+
+#: src/main/plugins/changeWords.ts
+msgid "Don’t send it"
+msgstr "Don’t send it"
 
 #: src/main/hosts/hostFailureWords.ts
 msgid "Download {archive} from the Sotto releases page to the SSH host, then unpack it into the host installation folder there:"
 msgstr "Download {archive} from the Sotto releases page to the SSH host, then unpack it into the host installation folder there:"
 
+#: src/main/files/downloads.ts
+msgid "Download stopped. Nothing was saved."
+msgstr "Download stopped. Nothing was saved."
+
 #: src/main/tools/browser.ts
 msgid "Downloads are blocked here. Open this page externally to download."
 msgstr "Downloads are blocked here. Open this page externally to download."
+
+#: src/main/tools/browser.ts
+msgid "Downloads are not on in this version of Sotto."
+msgstr "Downloads are not on in this version of Sotto."
 
 #: src/main/omarchy/setup.ts
 msgid "Each shortcut can be in only one row, once. Pick other keys."
@@ -627,6 +1013,10 @@ msgstr "Each shortcut can be in only one row, once. Pick other keys."
 #: src/main/app/applicationMenu.ts
 msgid "Edit"
 msgstr "Edit"
+
+#: src/main/plugins/changeWords.ts
+msgid "ElevenLabs may use what it is sent to train its own models, unless that is turned off in the ElevenLabs account."
+msgstr "ElevenLabs may use what it is sent to train its own models, unless that is turned off in the ElevenLabs account."
 
 #: src/main/hosts/sshHostValidation.ts
 msgid "Enter an SSH host such as forge or user@forge. Put SSH options in your SSH configuration."
@@ -640,6 +1030,10 @@ msgstr "Enter one SSH answer without a line break."
 msgid "File checkpoint capture was unavailable."
 msgstr "File checkpoint capture was unavailable."
 
+#: src/main/agents/ipcCore.ts
+msgid "Files cannot be attached in this window. Nothing was attached."
+msgstr "Files cannot be attached in this window. Nothing was attached."
+
 #: src/main/files/ipc.ts
 msgid "Files cannot reach the host machine from this window. Nothing was changed. Restart Sotto and try again."
 msgstr "Files cannot reach the host machine from this window. Nothing was changed. Restart Sotto and try again."
@@ -652,13 +1046,29 @@ msgstr "Files is unavailable on this host. Nothing was changed. Check the host i
 msgid "Finish or resolve active and pending work before reverting."
 msgstr "Finish or resolve active and pending work before reverting."
 
+#: src/main/council/climbService.ts
+msgid "Finish the builder's current work and clear its draft before starting a Climb."
+msgstr "Finish the builder's current work and clear its draft before starting a Climb."
+
 #: src/main/tools/checkpointCapture.ts
 msgid "Git cannot list the files in this working copy, so no checkpoint was taken. Checkpoints need a folder inside a Git repository that Git trusts."
 msgstr "Git cannot list the files in this working copy, so no checkpoint was taken. Checkpoints need a folder inside a Git repository that Git trusts."
 
+#: src/main/council/councilSnapshot.ts
+msgid "Git could not take a snapshot of the thread's folder. Nothing was started. Ask the Council again."
+msgstr "Git could not take a snapshot of the thread's folder. Nothing was started. Ask the Council again."
+
 #: src/main/tools/checkpoints.ts
 msgid "Git history or staging changed after this checkpoint. Preserve those changes before reverting."
 msgstr "Git history or staging changed after this checkpoint. Preserve those changes before reverting."
+
+#: src/main/automation/scheduledTasks.ts
+msgid "GitHub could not be read. Sotto will ask again in a couple of minutes."
+msgstr "GitHub could not be read. Sotto will ask again in a couple of minutes."
+
+#: src/main/automation/taskRuns.ts
+msgid "Gone on as though it had finished, as you chose."
+msgstr "Gone on as though it had finished, as you chose."
 
 #: src/main/hosts/desktopHosts.ts
 msgid "Hosts cannot be updated from this window. Nothing was changed."
@@ -700,13 +1110,102 @@ msgstr "Hyprland reloaded with no new errors. Voxtype keeps running without thes
 msgid "Hyprland reported an error after Sotto’s change. Hyprland said: “{said}”."
 msgstr "Hyprland reported an error after Sotto’s change. Hyprland said: “{said}”."
 
+#: src/main/agents/antigravityAccountIpc.ts
+msgid "Install Antigravity from the main Sotto window."
+msgstr "Install Antigravity from the main Sotto window."
+
 #: src/main/hosts/hostUpdate.ts
 msgid "Install that Node for the SSH account on {name}, then try again."
 msgstr "Install that Node for the SSH account on {name}, then try again."
 
+#: src/main/plugins/changeWords.ts
+msgid "Issue: {title}"
+msgstr "Issue: {title}"
+
+#: src/main/plugins/changeWords.ts
+msgid "It can also save the files that came with them in this thread’s folder, up to 25 MB each."
+msgstr "It can also save the files that came with them in this thread’s folder, up to 25 MB each."
+
+#: src/main/plugins/changeWords.ts
+msgid "It cannot send, move or delete mail. Every thread asks for itself."
+msgstr "It cannot send, move or delete mail. Every thread asks for itself."
+
+#: src/main/automation/taskRuns.ts
+msgid "It ended without an exit code."
+msgstr "It ended without an exit code."
+
+#: src/main/automation/taskRuns.ts
+msgid "It exited with code {code}."
+msgstr "It exited with code {code}."
+
+#: src/main/automation/taskRuns.ts
+msgid "It ran longer than {minutes} minutes and was stopped."
+msgstr "It ran longer than {minutes} minutes and was stopped."
+
+#. placeholder {0}: change.state
+#: src/main/plugins/changeWords.ts
+msgid "Its build now: {0}"
+msgstr "Its build now: {0}"
+
+#: src/main/automation/taskRuns.ts
+msgid "Its folder is no longer on this computer."
+msgstr "Its folder is no longer on this computer."
+
+#: src/main/automation/scheduledTasks.ts
+msgid "Its inputs can't be filled: {problems}"
+msgstr "Its inputs can't be filled: {problems}"
+
+#: src/main/automation/taskRuns.ts
+msgid "Its model is no longer offered on this computer. Choose another in the task."
+msgstr "Its model is no longer offered on this computer. Choose another in the task."
+
+#: src/main/automation/taskRuns.ts
+msgid "Its output could not be read: {reason}."
+msgstr "Its output could not be read: {reason}."
+
+#: src/main/automation/scheduledTasks.ts
+msgid "Its playbook {id} is not in the playbooks folder."
+msgstr "Its playbook {id} is not in the playbooks folder."
+
+#: src/main/automation/scheduledTasks.ts
+msgid "Its playbook can't be read: {problem}"
+msgstr "Its playbook can't be read: {problem}"
+
+#: src/main/automation/scheduledTasks.ts
+msgid "Its project is no longer on this computer, so GitHub was not asked."
+msgstr "Its project is no longer on this computer, so GitHub was not asked."
+
+#: src/main/automation/taskRuns.ts
+msgid "Its project is no longer on this computer."
+msgstr "Its project is no longer on this computer."
+
+#: src/main/automation/taskRuns.ts
+msgid "Its provider refused the prompt."
+msgstr "Its provider refused the prompt."
+
+#: src/main/automation/taskRuns.ts
+msgid "its reply could not be read"
+msgstr "its reply could not be read"
+
 #: src/main/hosts/hostSetup.ts
 msgid "Its row in Settings > Hosts & phones says what to do."
 msgstr "Its row in Settings > Hosts & phones says what to do."
+
+#: src/main/automation/taskRuns.ts
+msgid "Its thread could not be made."
+msgstr "Its thread could not be made."
+
+#: src/main/automation/taskRuns.ts
+msgid "Its thread is no longer on this computer."
+msgstr "Its thread is no longer on this computer."
+
+#: src/main/automation/taskRuns.ts
+msgid "Its thread is settled. Restore it, or choose another thread for the task."
+msgstr "Its thread is settled. Restore it, or choose another thread for the task."
+
+#: src/main/automation/taskRuns.ts
+msgid "Its turn failed in the thread."
+msgstr "Its turn failed in the thread."
 
 #: src/main/hosts/hostUpdate.ts
 msgid "Keep using {from}, and tell whoever publishes Sotto's releases."
@@ -716,6 +1215,11 @@ msgstr "Keep using {from}, and tell whoever publishes Sotto's releases."
 msgid "Keep using {from}, or update it by hand on {name} once one is published."
 msgstr "Keep using {from}, or update it by hand on {name} once one is published."
 
+#. placeholder {0}: change.target
+#: src/main/plugins/changeWords.ts
+msgid "Kind: {0}"
+msgstr "Kind: {0}"
+
 #: src/main/tools/checkpoints.ts
 msgid "Later edits in {path} would be overwritten."
 msgstr "Later edits in {path} would be overwritten."
@@ -724,9 +1228,49 @@ msgstr "Later edits in {path} would be overwritten."
 msgid "Later edits in {path} would be overwritten. Preserve them before reverting."
 msgstr "Later edits in {path} would be overwritten. Preserve them before reverting."
 
+#: src/main/plugins/changeWords.ts
+msgid "Leave it closed"
+msgstr "Leave it closed"
+
+#: src/main/plugins/changeWords.ts
+msgid "Leave it open"
+msgstr "Leave it open"
+
+#: src/main/plugins/changeWords.ts
+msgid "Leave it running"
+msgstr "Leave it running"
+
+#: src/main/plugins/changeWords.ts
+msgid "Leave production as it is"
+msgstr "Leave production as it is"
+
 #: src/main/omarchy/setup.ts
 msgid "Left alone. Your keys still run what they did before."
 msgstr "Left alone. Your keys still run what they did before."
+
+#: src/main/plugins/changeWords.ts
+msgid "Let this thread read it"
+msgstr "Let this thread read it"
+
+#: src/main/plugins/changeWords.ts
+msgid "Let this thread read the {plugin} account {named}? What it reads goes to {provider}."
+msgstr "Let this thread read the {plugin} account {named}? What it reads goes to {provider}."
+
+#: src/main/plugins/changeWords.ts
+msgid "Let this thread read the {plugin} account {named}? What it reads goes to this thread’s provider."
+msgstr "Let this thread read the {plugin} account {named}? What it reads goes to this thread’s provider."
+
+#: src/main/plugins/changeWords.ts
+msgid "Let Watcher read it"
+msgstr "Let Watcher read it"
+
+#: src/main/plugins/changeWords.ts
+msgid "Let Watcher read the {plugin} account {named}? What it reads goes to {provider}."
+msgstr "Let Watcher read the {plugin} account {named}? What it reads goes to {provider}."
+
+#: src/main/plugins/changeWords.ts
+msgid "Let Watcher read the {plugin} account {named}? What it reads goes to Watcher’s provider."
+msgstr "Let Watcher read the {plugin} account {named}? What it reads goes to Watcher’s provider."
 
 #: src/main/settings/retiredChats.ts
 msgid "Local history is off, but saved Chats could not be cleared. Restore access to personal-chat/chats.json and save Settings again."
@@ -735,6 +1279,58 @@ msgstr "Local history is off, but saved Chats could not be cleared. Restore acce
 #: src/main/settings/retiredChats.ts
 msgid "Local history is off, but saved Chats could not be read safely. The original personal-chat/chats.json is unchanged. Repair that file and save Settings again."
 msgstr "Local history is off, but saved Chats could not be read safely. The original personal-chat/chats.json is unchanged. Repair that file and save Settings again."
+
+#: src/main/council/climbService.ts
+msgid "Local history was off. This Climb's words and temporary evidence were removed. Start a new Climb."
+msgstr "Local history was off. This Climb's words and temporary evidence were removed. Start a new Climb."
+
+#: src/main/plugins/changeWords.ts
+msgid "Make a 3D model with Meshy"
+msgstr "Make a 3D model with Meshy"
+
+#: src/main/plugins/changeWords.ts
+msgid "Make a sound with ElevenLabs"
+msgstr "Make a sound with ElevenLabs"
+
+#: src/main/plugins/changeWords.ts
+msgid "Make the 3D model {name} with the Meshy account {named}? About {credits} credits."
+msgstr "Make the 3D model {name} with the Meshy account {named}? About {credits} credits."
+
+#: src/main/plugins/changeWords.ts
+msgid "Make the model"
+msgstr "Make the model"
+
+#: src/main/plugins/changeWords.ts
+msgid "Make the sound"
+msgstr "Make the sound"
+
+#: src/main/plugins/changeWords.ts
+msgid "Make the sound {name} with the ElevenLabs account {named}? About {cost}."
+msgstr "Make the sound {name} with the ElevenLabs account {named}? About {cost}."
+
+#: src/main/plugins/changeWords.ts
+msgid "Make the sound {name} with the ElevenLabs account {named}? Under $0.01."
+msgstr "Make the sound {name} with the ElevenLabs account {named}? Under $0.01."
+
+#: src/main/plugins/changeWords.ts
+msgid "Makes a sound effect, {seconds} seconds long, from these words:"
+msgstr "Makes a sound effect, {seconds} seconds long, from these words:"
+
+#: src/main/plugins/changeWords.ts
+msgid "Makes a sound effect, 1 second long, from these words:"
+msgstr "Makes a sound effect, 1 second long, from these words:"
+
+#: src/main/plugins/changeWords.ts
+msgid "Makes a sound effect, as long as ElevenLabs judges, up to 30 seconds, from these words:"
+msgstr "Makes a sound effect, as long as ElevenLabs judges, up to 30 seconds, from these words:"
+
+#: src/main/plugins/changeWords.ts
+msgid "Makes music, {seconds} seconds long, from these words:"
+msgstr "Makes music, {seconds} seconds long, from these words:"
+
+#: src/main/plugins/changeWords.ts
+msgid "Makes music, {seconds} seconds long, with no singing, from these words:"
+msgstr "Makes music, {seconds} seconds long, with no singing, from these words:"
 
 #: src/main/ownModelServers/ipc.ts
 msgid "Manage your own model servers from the main Sotto window."
@@ -752,6 +1348,26 @@ msgstr "Measure your own server from the main Sotto window."
 msgid "Memory is unavailable. Restart Sotto and try again."
 msgstr "Memory is unavailable. Restart Sotto and try again."
 
+#: src/main/plugins/changeWords.ts
+msgid "Meshy may use what it is sent, and the 3D models it makes, to train its own models."
+msgstr "Meshy may use what it is sent, and the 3D models it makes, to train its own models."
+
+#: src/main/council/climbService.ts
+msgid "Model turn limit reached."
+msgstr "Model turn limit reached."
+
+#: src/main/agents/threadMovesIpc.ts
+msgid "Move threads from the main Sotto window."
+msgstr "Move threads from the main Sotto window."
+
+#: src/main/plugins/changeWords.ts
+msgid "Music · {name}"
+msgstr "Music · {name}"
+
+#: src/main/council/climbService.ts
+msgid "Name the evidence as paths inside this thread's folder, such as src/settings, with no .. or drive letters. Nothing was started."
+msgstr "Name the evidence as paths inside this thread's folder, such as src/settings, with no .. or drive letters. Nothing was started."
+
 #: src/main/tools/checkpoints.ts
 msgid "Native conversation rollback is unavailable for this provider."
 msgstr "Native conversation rollback is unavailable for this provider."
@@ -768,9 +1384,21 @@ msgstr "Native rollback is still unconfirmed. No files were changed and rollback
 msgid "No element is available there. Use Region to comment on the saved screenshot."
 msgstr "No element is available there. Use Region to comment on the saved screenshot."
 
+#: src/main/council/climbService.ts
+msgid "No meaningful improvement in two completed attempts."
+msgstr "No meaningful improvement in two completed attempts."
+
 #: src/main/hosts/hostSetupThreads.ts
 msgid "No model is ready on this computer yet. Connect Claude Code, Codex or Grok Build in Settings > Providers first."
 msgstr "No model is ready on this computer yet. Connect Claude Code, Codex or Grok Build in Settings > Providers first."
+
+#: src/main/mods/mods.ts
+msgid "No model is ready to make a mod. Connect a provider in Settings › Providers first."
+msgstr "No model is ready to make a mod. Connect a provider in Settings › Providers first."
+
+#: src/main/hosts/desktopHosts.ts
+msgid "Node is saved for {host}, but its host could not be restarted. It runs Node from its next start."
+msgstr "Node is saved for {host}, but its host could not be restarted. It runs Node from its next start."
 
 #: src/main/hosts/hostFailureWords.ts
 msgid "Node was not found on the SSH host. Install Node {minimum} or a later Node {major} for that SSH account, then reconnect."
@@ -817,21 +1445,49 @@ msgstr "On Linux a hold shortcut is one F key on its own, such as F9. With a mod
 msgid "Once you know the new key is the host's own, remove the old one from your known hosts on this computer:"
 msgstr "Once you know the new key is the host's own, remove the old one from your known hosts on this computer:"
 
+#: src/main/tools/ipc.ts
+msgid "Only a page on a paired host takes this. Nothing was changed."
+msgstr "Only a page on a paired host takes this. Nothing was changed."
+
 #: src/main/terminals/clipboard.ts
 msgid "Only a PNG image up to 10 MiB can be pasted into a terminal."
 msgstr "Only a PNG image up to 10 MiB can be pasted into a terminal."
+
+#: src/main/automation/taskRuns.ts
+msgid "Only a run that failed or was stopped can go on."
+msgstr "Only a run that failed or was stopped can go on."
 
 #: src/main/tools/browser.ts
 msgid "Only an allowed action can be granted for the whole thread. Answer this one once."
 msgstr "Only an allowed action can be granted for the whole thread. Answer this one once."
 
+#: src/main/hosts/desktopHosts.ts
+msgid "Only Sotto Owl offers a choice of host program, and this Sotto leaves each host running what it runs. Nothing was changed."
+msgstr "Only Sotto Owl offers a choice of host program, and this Sotto leaves each host running what it runs. Nothing was changed."
+
 #: src/main/tools/checkpoints.ts
 msgid "Only the latest completed checkpoint with unchanged native history can be reverted."
 msgstr "Only the latest completed checkpoint with unchanged native history can be reverted."
 
+#: src/main/plugins/ipc.ts
+msgid "Open 3D models in the main Sotto window."
+msgstr "Open 3D models in the main Sotto window."
+
 #: src/main/agents/subagentIpc.ts
 msgid "Open Agents in the main Sotto window."
 msgstr "Open Agents in the main Sotto window."
+
+#: src/main/plugins/changeWords.ts
+msgid "Open an issue on GitHub"
+msgstr "Open an issue on GitHub"
+
+#: src/main/plugins/changeWords.ts
+msgid "Open an issue on GitHub as {login}"
+msgstr "Open an issue on GitHub as {login}"
+
+#: src/main/agents/checkQueueIpc.ts
+msgid "Open checks in the main Sotto window."
+msgstr "Open checks in the main Sotto window."
 
 #: src/main/agents/delegationIpc.ts
 msgid "Open delegations in the main Sotto window."
@@ -841,14 +1497,57 @@ msgstr "Open delegations in the main Sotto window."
 msgid "Open Hosts in the main Sotto window."
 msgstr "Open Hosts in the main Sotto window."
 
+#: src/main/agents/threadCoordinationIpc.ts
+msgid "Open parent-thread coordination in the main Sotto window."
+msgstr "Open parent-thread coordination in the main Sotto window."
+
 #: src/main/phones/ipc.ts
 msgid "Open Phones in the main Sotto window."
 msgstr "Open Phones in the main Sotto window."
 
+#: src/main/automation/scheduledTasksIpc.ts
+msgid "Open scheduled tasks in the main Sotto window."
+msgstr "Open scheduled tasks in the main Sotto window."
+
+#: src/main/mods/modsIpc.ts
+msgid "Open Settings › Mods in the main Sotto window."
+msgstr "Open Settings › Mods in the main Sotto window."
+
+#: src/main/agents/dynamicRecordIpc.ts
 #: src/main/notifications/notificationIpc.ts
 #: src/main/performance/mainActivityIpc.ts
+#: src/main/phones/ipc.ts
+#: src/main/plugins/ipc.ts
 msgid "Open Settings in the main Sotto window."
 msgstr "Open Settings in the main Sotto window."
+
+#: src/main/agents/antigravitySwarmIpc.ts
+msgid "Open Swarm board in the main Sotto window."
+msgstr "Open Swarm board in the main Sotto window."
+
+#: src/main/teams/ipc.ts
+msgid "Open Teams in the main Sotto window."
+msgstr "Open Teams in the main Sotto window."
+
+#: src/main/council/councilIpc.ts
+msgid "Open the Council in the main Sotto window."
+msgstr "Open the Council in the main Sotto window."
+
+#: src/main/plugins/changeWords.ts
+msgid "Open the issue"
+msgstr "Open the issue"
+
+#: src/main/plugins/ipc.ts
+msgid "Open the thread in the main Sotto window."
+msgstr "Open the thread in the main Sotto window."
+
+#: src/main/plugins/changeWords.ts
+msgid "Open this issue in {repository} on GitHub, as {login}?"
+msgstr "Open this issue in {repository} on GitHub, as {login}?"
+
+#: src/main/plugins/changeWords.ts
+msgid "Open this issue in {repository} on GitHub, as the account gh is signed in to?"
+msgstr "Open this issue in {repository} on GitHub, as the account gh is signed in to?"
 
 #: src/main/agents/usageIpc.ts
 msgid "Open Usage in the main Sotto window."
@@ -894,6 +1593,14 @@ msgstr "Open VSX sent a search response Sotto could not read."
 msgid "Open VSX sent more data than a theme needs, so the download was stopped."
 msgstr "Open VSX sent more data than a theme needs, so the download was stopped."
 
+#: src/main/files/ipc.ts
+msgid "Opening Markdown files in the side panel is not part of this version of Sotto. Nothing was opened."
+msgstr "Opening Markdown files in the side panel is not part of this version of Sotto. Nothing was opened."
+
+#: src/main/teams/teams.ts
+msgid "Other apps hold the tailnet ports a team link uses (8445 to 8447). Free one, then try again. Nothing was linked."
+msgstr "Other apps hold the tailnet ports a team link uses (8445 to 8447). Free one, then try again. Nothing was linked."
+
 #: src/main/tools/checkpoints.ts
 msgid "Other thread work overlapped in this shared working copy. Its files cannot be safely attributed to this turn."
 msgstr "Other thread work overlapped in this shared working copy. Its files cannot be safely attributed to this turn."
@@ -914,17 +1621,81 @@ msgstr "Phone access on the host could not be reached. Nothing was changed. Chec
 msgid "Phone access on the host could not be reached. Nothing was saved. Nothing was changed. Check that the host is running, then try again."
 msgstr "Phone access on the host could not be reached. Nothing was saved. Nothing was changed. Check that the host is running, then try again."
 
+#: src/main/tools/browser.ts
+msgid "Point at something is not available in this version of Sotto."
+msgstr "Point at something is not available in this version of Sotto."
+
+#: src/main/tools/ipc.ts
+msgid "Point at something isn't available for a page on the host machine yet. Nothing was changed."
+msgstr "Point at something isn't available for a page on the host machine yet. Nothing was changed."
+
+#: src/main/tools/browser.ts
+msgid "Point at something needs the theme's accent colour from the window."
+msgstr "Point at something needs the theme's accent colour from the window."
+
+#: src/main/plugins/changeWords.ts
+msgid "Post the comment"
+msgstr "Post the comment"
+
+#: src/main/plugins/changeWords.ts
+msgid "Post this comment on {where} on GitHub, as {login}?"
+msgstr "Post this comment on {where} on GitHub, as {login}?"
+
+#: src/main/plugins/changeWords.ts
+msgid "Post this comment on {where} on GitHub, as the account gh is signed in to?"
+msgstr "Post this comment on {where} on GitHub, as the account gh is signed in to?"
+
+#: src/main/council/climbService.ts
+msgid "Preview the fixed reference before approving."
+msgstr "Preview the fixed reference before approving."
+
+#: src/main/council/climbService.ts
+msgid "Preview the fixed reference before starting."
+msgstr "Preview the fixed reference before starting."
+
+#: src/main/plugins/changeWords.ts
+msgid "Project: {project}"
+msgstr "Project: {project}"
+
+#: src/main/plugins/changeWords.ts
+msgid "Project: {project} ({projectId})"
+msgstr "Project: {project} ({projectId})"
+
+#: src/main/plugins/changeWords.ts
+msgid "Project: {projectId}"
+msgstr "Project: {projectId}"
+
+#: src/main/plugins/changeWords.ts
+msgid "Promote a deployment to production on Vercel"
+msgstr "Promote a deployment to production on Vercel"
+
+#: src/main/plugins/changeWords.ts
+msgid "Promote this deployment of {named} to production on Vercel?"
+msgstr "Promote this deployment of {named} to production on Vercel?"
+
+#: src/main/plugins/changeWords.ts
+msgid "Promote to production"
+msgstr "Promote to production"
+
+#: src/main/automation/taskRuns.ts
+msgid "publish something"
+msgstr "publish something"
+
 #: src/main/hosts/desktopHostRouter.ts
 msgid "Pull requests are unavailable on this host."
 msgstr "Pull requests are unavailable on this host."
 
-#: src/main/agents/ipc.ts
+#: src/main/agents/ipcCore.ts
 msgid "Pull requests are unavailable."
 msgstr "Pull requests are unavailable."
 
 #: src/main/tray/trayController.ts
 msgid "Quit"
 msgstr "Quit"
+
+#: src/main/plugins/changeWords.ts
+msgid "Read {plugin} mail"
+msgstr "Read {plugin} mail"
 
 #: src/main/agents/nextPromptIpc.ts
 msgid "Read next prompts from the main Sotto window."
@@ -942,6 +1713,10 @@ msgstr "Refresh the workspace and select a path."
 msgid "Refresh the workspace and use a relative directory path."
 msgstr "Refresh the workspace and use a relative directory path."
 
+#: src/main/hosts/desktopHostRouter.ts
+msgid "Remote host"
+msgstr "Remote host"
+
 #: src/main/omarchy/setup.ts
 msgid "Removal stopped before it finished. Try again to finish removing this piece."
 msgstr "Removal stopped before it finished. Try again to finish removing this piece."
@@ -951,9 +1726,45 @@ msgstr "Removal stopped before it finished. Try again to finish removing this pi
 msgid "Removing"
 msgstr "Removing"
 
+#: src/main/plugins/changeWords.ts
+msgid "Reopen an issue on GitHub"
+msgstr "Reopen an issue on GitHub"
+
+#: src/main/plugins/changeWords.ts
+msgid "Reopen an issue on GitHub as {login}"
+msgstr "Reopen an issue on GitHub as {login}"
+
+#: src/main/plugins/changeWords.ts
+msgid "Reopen issue {where} on GitHub, as {login}?"
+msgstr "Reopen issue {where} on GitHub, as {login}?"
+
+#: src/main/plugins/changeWords.ts
+msgid "Reopen issue {where} on GitHub, as the account gh is signed in to?"
+msgstr "Reopen issue {where} on GitHub, as the account gh is signed in to?"
+
+#: src/main/plugins/changeWords.ts
+msgid "Reopen the issue"
+msgstr "Reopen the issue"
+
+#: src/main/automation/scheduledTasks.ts
+msgid "Resume the task first. Nothing was started."
+msgstr "Resume the task first. Nothing was started."
+
 #: src/main/tools/checkpoints.ts
 msgid "Revert was interrupted. Check recovery to reconcile native history and finish restoring files."
 msgstr "Revert was interrupted. Check recovery to reconcile native history and finish restoring files."
+
+#: src/main/plugins/changeWords.ts
+msgid "Roll production back"
+msgstr "Roll production back"
+
+#: src/main/plugins/changeWords.ts
+msgid "Roll production back on Vercel"
+msgstr "Roll production back on Vercel"
+
+#: src/main/plugins/changeWords.ts
+msgid "Roll production of {named} back to this deployment on Vercel?"
+msgstr "Roll production of {named} back to this deployment on Vercel?"
 
 #: src/main/hosts/hostUpdate.ts
 msgid "Run the commands below on {name} to see what the host says, then connect to it again from Settings > Hosts & phones."
@@ -963,6 +1774,10 @@ msgstr "Run the commands below on {name} to see what the host says, then connect
 msgid "Run this on {name}, then press Start at boot again. Sotto never runs sudo."
 msgstr "Run this on {name}, then press Start at boot again. Sotto never runs sudo."
 
+#: src/main/hosts/desktopHosts.ts
+msgid "Rust is saved for {host}, but its host could not be restarted. It runs Rust from its next start."
+msgstr "Rust is saved for {host}, but its host could not be restarted. It runs Rust from its next start."
+
 #: src/main/agents/retainedDraftStore.ts
 msgid "Saved remote drafts could not be read. The original file was preserved. Repair local storage before saving draft text."
 msgstr "Saved remote drafts could not be read. The original file was preserved. Repair local storage before saving draft text."
@@ -971,7 +1786,15 @@ msgstr "Saved remote drafts could not be read. The original file was preserved. 
 msgid "Saved thread ownership could not be read. Your saved answers have not changed."
 msgstr "Saved thread ownership could not be read. Your saved answers have not changed."
 
-#: src/main/agents/ipc.ts
+#: src/main/automation/scheduledTasks.ts
+msgid "Scheduled tasks were saved by a newer Sotto. Their file was kept unchanged. Update Sotto to see and change them."
+msgstr "Scheduled tasks were saved by a newer Sotto. Their file was kept unchanged. Update Sotto to see and change them."
+
+#: src/main/tools/ipc.ts
+msgid "Screenshot to message isn't available for a page on the host machine yet. Nothing was captured."
+msgstr "Screenshot to message isn't available for a page on the host machine yet. Nothing was captured."
+
+#: src/main/agents/ipcCore.ts
 msgid "Screenshots cannot be attached in this window. Nothing was attached."
 msgstr "Screenshots cannot be attached in this window. Nothing was attached."
 
@@ -991,6 +1814,30 @@ msgstr "Select a region inside the captured page."
 msgid "Select a thread before opening an embedded page."
 msgstr "Select a thread before opening an embedded page."
 
+#: src/main/plugins/changeWords.ts
+msgid "Send an email as {named}"
+msgstr "Send an email as {named}"
+
+#: src/main/plugins/changeWords.ts
+msgid "Send the email"
+msgstr "Send the email"
+
+#: src/main/plugins/changeWords.ts
+msgid "Send this email from the {plugin} account {named} to {who}?"
+msgstr "Send this email from the {plugin} account {named} to {who}?"
+
+#: src/main/plugins/changeWords.ts
+msgid "Sends Meshy the photo {photo} from this thread’s folder, redrawn without its location and camera details."
+msgstr "Sends Meshy the photo {photo} from this thread’s folder, redrawn without its location and camera details."
+
+#: src/main/plugins/changeWords.ts
+msgid "Sends Meshy these words: “{words}”"
+msgstr "Sends Meshy these words: “{words}”"
+
+#: src/main/tools/ipc.ts
+msgid "Servers on the host machine are not listed here yet. Ask the agent for the address."
+msgstr "Servers on the host machine are not listed here yet. Ask the agent for the address."
+
 #: src/main/omarchy/setup.ts
 msgid "Set up by hand. Sotto leaves these files alone."
 msgstr "Set up by hand. Sotto leaves these files alone."
@@ -1008,6 +1855,10 @@ msgstr "Settings…"
 msgid "Setup stopped before it finished. Try again, or remove it in Settings › Dictation."
 msgstr "Setup stopped before it finished. Try again, or remove it in Settings › Dictation."
 
+#: src/main/tray/trayController.ts
+msgid "Show popup"
+msgstr "Show popup"
+
 #: src/main/app/applicationMenu.ts
 #: src/main/tray/trayController.ts
 msgid "Show recent turn records"
@@ -1021,6 +1872,14 @@ msgstr "Show Sotto"
 msgid "Showing linked files is not part of this version of Sotto. Nothing was opened."
 msgstr "Showing linked files is not part of this version of Sotto. Nothing was opened."
 
+#: src/main/agents/localProviderSignInIpc.ts
+msgid "Sign a provider in from the main Sotto window."
+msgstr "Sign a provider in from the main Sotto window."
+
+#: src/main/agents/antigravityAccountIpc.ts
+msgid "Sign Antigravity in from the main Sotto window."
+msgstr "Sign Antigravity in from the main Sotto window."
+
 #: src/main/agents/cursorSignInIpc.ts
 msgid "Sign Cursor in from the main Sotto window."
 msgstr "Sign Cursor in from the main Sotto window."
@@ -1028,6 +1887,10 @@ msgstr "Sign Cursor in from the main Sotto window."
 #: src/main/agents/opencodeSignInIpc.ts
 msgid "Sign in to model sources from the main Sotto window."
 msgstr "Sign in to model sources from the main Sotto window."
+
+#: src/main/automation/taskRuns.ts
+msgid "skip a check"
+msgstr "skip a check"
 
 #: src/main/themes/ipc.ts
 msgid "Something went wrong. Try again."
@@ -1044,6 +1907,18 @@ msgstr "Sotto {to}'s host needs Node {range}, and {name} runs Node {node}, so no
 #: src/main/omarchy/setup.ts
 msgid "Sotto {version} has a newer owl. Updating restarts the bar for a moment."
 msgstr "Sotto {version} has a newer owl. Updating restarts the bar for a moment."
+
+#: src/main/automation/taskRuns.ts
+msgid "Sotto can't tell how its turn ended."
+msgstr "Sotto can't tell how its turn ended."
+
+#: src/main/automation/taskRuns.ts
+msgid "Sotto can't tell how this command ended."
+msgstr "Sotto can't tell how this command ended."
+
+#: src/main/automation/taskRuns.ts
+msgid "Sotto can't tell whether its prompt reached the thread."
+msgstr "Sotto can't tell whether its prompt reached the thread."
 
 #: src/main/hosts/adminConnection.ts
 msgid "Sotto closed the connection to the host. Nothing was changed. Try again."
@@ -1069,13 +1944,37 @@ msgstr "Sotto could not check the download on {name}."
 msgid "Sotto could not check the reloaded keys. Try again in your desktop session."
 msgstr "Sotto could not check the reloaded keys. Try again in your desktop session."
 
+#: src/main/teams/teams.ts
+msgid "Sotto could not confirm the link. Your teammate may have a partial link. Check both Teams tabs before trying again."
+msgstr "Sotto could not confirm the link. Your teammate may have a partial link. Check both Teams tabs before trying again."
+
+#: src/main/teams/teams.ts
+msgid "Sotto could not confirm the renewal with {name}'s computer. Check the link before trying again."
+msgstr "Sotto could not confirm the renewal with {name}'s computer. Check the link before trying again."
+
 #: src/main/hosts/hostUpdate.ts
 msgid "Sotto could not download {to} on {name}."
 msgstr "Sotto could not download {to} on {name}."
 
+#: src/main/teams/teams.ts
+msgid "Sotto could not finish that change. It may have partly taken effect. Check Teams before trying again."
+msgstr "Sotto could not finish that change. It may have partly taken effect. Check Teams before trying again."
+
 #: src/main/hosts/hostUpdate.ts
 msgid "Sotto could not install {to} on {name}."
 msgstr "Sotto could not install {to} on {name}."
+
+#: src/main/popup/popup.ts
+msgid "Sotto could not open the popup's thread. Check its host's connection in Settings, then choose the thread again."
+msgstr "Sotto could not open the popup's thread. Check its host's connection in Settings, then choose the thread again."
+
+#: src/main/notifications/openNotificationThread.ts
+msgid "Sotto could not open this thread. Check its host's connection in Settings, then choose the thread again."
+msgstr "Sotto could not open this thread. Check its host's connection in Settings, then choose the thread again."
+
+#: src/main/hosts/desktopHostRouter.ts
+msgid "Sotto could not reach the computer that runs this detached run. It may still be running. Try Stop again once that computer is connected."
+msgstr "Sotto could not reach the computer that runs this detached run. It may still be running. Try Stop again once that computer is connected."
 
 #: src/main/omarchy/setup.ts
 msgid "Sotto could not read Hyprland’s keys. Nothing was changed. Open Sotto in your Omarchy desktop session, then try again."
@@ -1093,6 +1992,10 @@ msgstr "Sotto could not read its Omarchy setup record. Your files were left alon
 msgid "Sotto could not read or change these files. Check that your configuration is readable and writable, then try again."
 msgstr "Sotto could not read or change these files. Check that your configuration is readable and writable, then try again."
 
+#: src/main/council/climbService.ts
+msgid "Sotto could not read that evidence: a path is missing or cannot be read. Name files or folders that exist inside this thread's folder. Nothing was started."
+msgstr "Sotto could not read that evidence: a path is missing or cannot be read. Name files or folders that exist inside this thread's folder. Nothing was started."
+
 #: src/main/hosts/ipc.ts
 msgid "Sotto could not read that request, so nothing was sent to the host. Close this and try again."
 msgstr "Sotto could not read that request, so nothing was sent to the host. Close this and try again."
@@ -1100,6 +2003,11 @@ msgstr "Sotto could not read that request, so nothing was sent to the host. Clos
 #: src/main/hosts/sshLauncher.ts
 msgid "Sotto could not read the key fingerprint. Check the key on the host before you trust it."
 msgstr "Sotto could not read the key fingerprint. Check the key on the host before you trust it."
+
+#. {browser} is Firefox or Zen.
+#: src/main/tools/browser.ts
+msgid "Sotto could not read the sign-ins from {browser}. Close {browser}, then try again. Nothing was added."
+msgstr "Sotto could not read the sign-ins from {browser}. Close {browser}, then try again. Nothing was added."
 
 #: src/main/ownModelServers/ipc.ts
 msgid "Sotto could not read your own model servers."
@@ -1141,6 +2049,10 @@ msgstr "Sotto could not save the shortcut or put your previous keys back. {probl
 msgid "Sotto could not save the shortcut. Your previous keys are back in Hyprland."
 msgstr "Sotto could not save the shortcut. Your previous keys are back in Hyprland."
 
+#: src/main/teams/teams.ts
+msgid "Sotto could not save the Teams changes. They are still active here, but may be lost when Sotto closes. Try again."
+msgstr "Sotto could not save the Teams changes. They are still active here, but may be lost when Sotto closes. Try again."
+
 #: src/main/agents/visualSandbox.ts
 msgid "Sotto could not seal this page from the network, so it is not shown."
 msgstr "Sotto could not seal this page from the network, so it is not shown."
@@ -1156,6 +2068,18 @@ msgstr "Sotto could not start its SSH helper. Nothing was saved. Check Windows .
 #: src/main/performance/mainActivityService.ts
 msgid "Sotto could not start recording. Nothing was kept. Try Record a minute again."
 msgstr "Sotto could not start recording. Nothing was kept. Try Record a minute again."
+
+#: src/main/automation/taskRuns.ts
+msgid "Sotto could not tell whether the last try took effect, and you chose to try again."
+msgstr "Sotto could not tell whether the last try took effect, and you chose to try again."
+
+#: src/main/files/downloads.ts
+msgid "Sotto could not write to the Downloads folder. Nothing was saved."
+msgstr "Sotto could not write to the Downloads folder. Nothing was saved."
+
+#: src/main/agents/delegationIpc.ts
+msgid "Sotto couldn't start a worker on {model}. Nothing was started. Try again, or ask the overseer in a message to give it the piece."
+msgstr "Sotto couldn't start a worker on {model}. Nothing was started. Try again, or ask the overseer in a message to give it the piece."
 
 #: src/main/hosts/hostUpdate.ts
 msgid "Sotto did not restart while it was updating a host. Nothing was lost. Restart again once that update has finished."
@@ -1189,6 +2113,10 @@ msgstr "Sotto follows the Omarchy theme."
 msgid "Sotto found a linked or special configuration file. It was left alone. Use a regular file, then try again."
 msgstr "Sotto found a linked or special configuration file. It was left alone. Use a regular file, then try again."
 
+#: src/main/hosts/hostedTerminals.ts
+msgid "Sotto has no SSH connection saved for this host, so nothing was started. Add the host in Settings > Hosts & phones, then try again."
+msgstr "Sotto has no SSH connection saved for this host, so nothing was started. Add the host in Settings > Hosts & phones, then try again."
+
 #: src/main/hosts/hostBootStart.ts
 msgid "Sotto is already changing whether the host on {host} starts at boot. Wait for it to finish."
 msgstr "Sotto is already changing whether the host on {host} starts at boot. Wait for it to finish."
@@ -1205,9 +2133,19 @@ msgstr "Sotto is already updating or changing the host on {name}. Nothing was ch
 msgid "Sotto is changing whether the host on {host} starts at boot. Nothing was changed. Wait for it to finish, then try again."
 msgstr "Sotto is changing whether the host on {host} starts at boot. Nothing was changed. Wait for it to finish, then try again."
 
+#: src/main/automation/scheduledTasks.ts
+#: src/main/council/climbService.ts
+#: src/main/council/councilService.ts
+msgid "Sotto is closing. Nothing was changed."
+msgstr "Sotto is closing. Nothing was changed."
+
 #: src/main/hosts/desktopHosts.ts
 msgid "Sotto is closing. Nothing was checked."
 msgstr "Sotto is closing. Nothing was checked."
+
+#: src/main/council/councilService.ts
+msgid "Sotto is closing. Nothing was started."
+msgstr "Sotto is closing. Nothing was started."
 
 #: src/main/hosts/desktopHosts.ts
 msgid "Sotto is still connecting to {host}. Wait for it, or cancel it first."
@@ -1216,6 +2154,14 @@ msgstr "Sotto is still connecting to {host}. Wait for it, or cancel it first."
 #: src/main/hosts/hostUpdate.ts
 msgid "Sotto is updating the host on {host}. Nothing was changed. Wait for the update to finish, then try again."
 msgstr "Sotto is updating the host on {host}. Nothing was changed. Wait for the update to finish, then try again."
+
+#: src/main/council/councilService.ts
+msgid "Sotto keeps {RECORDS_MAX} Councils, and one makes room only once it is settled and its snapshot is removed. Settle a Council, then ask again. Nothing was started."
+msgstr "Sotto keeps {RECORDS_MAX} Councils, and one makes room only once it is settled and its snapshot is removed. Settle a Council, then ask again. Nothing was started."
+
+#: src/main/automation/scheduledTasks.ts
+msgid "Sotto keeps {TASKS_MAX} scheduled tasks. Remove one first."
+msgstr "Sotto keeps {TASKS_MAX} scheduled tasks. Remove one first."
 
 #: src/main/hosts/hostUpdate.ts
 msgid "Sotto keeps connecting to {name}. If it still runs {from}, it shows here again."
@@ -1229,6 +2175,18 @@ msgstr "Sotto kept the copy of bindings.lua it made at setup, in ~/.config/hypr.
 msgid "Sotto no longer has this page, so it is not shown."
 msgstr "Sotto no longer has this page, so it is not shown."
 
+#: src/main/agents/delegationIpc.ts
+msgid "Sotto no longer holds what this worker was asked, so it can't hand it on. Ask the overseer in a message to give the piece to {model}. Nothing was started."
+msgstr "Sotto no longer holds what this worker was asked, so it can't hand it on. Ask the overseer in a message to give the piece to {model}. Nothing was started."
+
+#: src/main/files/ipc.ts
+msgid "Sotto no longer knows where this download is. Look in the Downloads folder."
+msgstr "Sotto no longer knows where this download is. Look in the Downloads folder."
+
+#: src/main/council/climbService.ts
+msgid "Sotto restarted. Review the held round before continuing. Unconfirmed builder turns are never sent again."
+msgstr "Sotto restarted. Review the held round before continuing. Unconfirmed builder turns are never sent again."
+
 #: src/main/tools/checkpoints.ts
 msgid "Sotto set aside a checkpoint file it could not read as {file} and kept the rest."
 msgstr "Sotto set aside a checkpoint file it could not read as {file} and kept the rest."
@@ -1237,13 +2195,25 @@ msgstr "Sotto set aside a checkpoint file it could not read as {file} and kept t
 msgid "Sotto stopped signing in to the host. Nothing was changed."
 msgstr "Sotto stopped signing in to the host. Nothing was changed."
 
+#: src/main/automation/taskRuns.ts
+msgid "Sotto stopped while this command ran, so whether it finished is unknown."
+msgstr "Sotto stopped while this command ran, so whether it finished is unknown."
+
 #: src/main/hosts/hostBootStart.ts
 msgid "Sotto turned off start at boot on {name} but could not remove the unit’s files there. Nothing was lost, and this computer starts the host again when it connects."
 msgstr "Sotto turned off start at boot on {name} but could not remove the unit’s files there. Nothing was lost, and this computer starts the host again when it connects."
 
+#: src/main/automation/scheduledTasks.ts
+msgid "Sotto wasn't running scheduled tasks at {OCCURRENCE_COUNT_MAX} or more of this task's times."
+msgstr "Sotto wasn't running scheduled tasks at {OCCURRENCE_COUNT_MAX} or more of this task's times."
+
 #: src/main/omarchy/setup.ts
 msgid "Sotto wears the theme it had before."
 msgstr "Sotto wears the theme it had before."
+
+#: src/main/hosts/desktopHostRouter.ts
+msgid "Sotto's browser isn't available on {host}. Nothing was changed. Update Sotto on {host}, then try again."
+msgstr "Sotto's browser isn't available on {host}. Nothing was changed. Update Sotto on {host}, then try again."
 
 #: src/main/omarchy/setup.ts
 msgid "Sotto’s keys could not be checked with luac. Your file is as it was. Install Sotto again, then try again."
@@ -1252,6 +2222,22 @@ msgstr "Sotto’s keys could not be checked with luac. Your file is as it was. I
 #: src/main/omarchy/setup.ts
 msgid "Sotto’s owl did not pass Omarchy’s plugin check. Install Sotto again, then try again."
 msgstr "Sotto’s owl did not pass Omarchy’s plugin check. Install Sotto again, then try again."
+
+#: src/main/plugins/changeWords.ts
+msgid "Sound effect · {name}"
+msgstr "Sound effect · {name}"
+
+#: src/main/plugins/changeWords.ts
+msgid "Speaks these words in the voice {voice} ({characters} characters):"
+msgstr "Speaks these words in the voice {voice} ({characters} characters):"
+
+#: src/main/plugins/changeWords.ts
+msgid "Speech · {name}"
+msgstr "Speech · {name}"
+
+#: src/main/automation/taskRuns.ts
+msgid "spend money"
+msgstr "spend money"
 
 #: src/main/hosts/hostFailureWords.ts
 msgid "SSH could not connect to the host. Check the host name and SSH access, then reconnect."
@@ -1293,7 +2279,7 @@ msgstr "SSH waited too long for your answer, so Sotto stopped connecting. Connec
 msgid "SSH waited too long for your answer, so Sotto stopped connecting. Nothing was saved. Add the host again when you are ready to answer."
 msgstr "SSH waited too long for your answer, so Sotto stopped connecting. Nothing was saved. Add the host again when you are ready to answer."
 
-#: src/main/index.ts
+#: src/main/engine/createDesktopEngine.ts
 msgid "Standalone chats are no longer available."
 msgstr "Standalone chats are no longer available."
 
@@ -1321,6 +2307,30 @@ msgstr "Stop Dictation"
 msgid "Stop the host on {name}, then connect to it again from Settings > Hosts & phones, and Sotto starts {to}."
 msgstr "Stop the host on {name}, then connect to it again from Settings > Hosts & phones, and Sotto starts {to}."
 
+#: src/main/council/climbService.ts
+msgid "Stopped by you."
+msgstr "Stopped by you."
+
+#: src/main/automation/taskRuns.ts
+msgid "Stopped in its thread."
+msgstr "Stopped in its thread."
+
+#: src/main/plugins/changeWords.ts
+msgid "Subject: {subject}"
+msgstr "Subject: {subject}"
+
+#: src/main/agents/antigravitySwarmIpc.ts
+msgid "Swarm board cannot reach the host machine from this window. Nothing was changed. Restart Sotto and try again."
+msgstr "Swarm board cannot reach the host machine from this window. Nothing was changed. Restart Sotto and try again."
+
+#: src/main/hosts/desktopHostRouter.ts
+msgid "Swarm board is unavailable on this host. Update Sotto on the host in Settings > Hosts & phones."
+msgstr "Swarm board is unavailable on this host. Update Sotto on the host in Settings > Hosts & phones."
+
+#: src/main/teams/teams.ts
+msgid "Tailscale could not set up the link's address. Nothing was linked. Try again."
+msgstr "Tailscale could not set up the link's address. Nothing was linked. Try again."
+
 #: src/main/hosts/hostPhones.ts
 msgid "Tailscale did not give a page to open. Open the Tailscale admin console to turn on Serve."
 msgstr "Tailscale did not give a page to open. Open the Tailscale admin console to turn on Serve."
@@ -1328,6 +2338,14 @@ msgstr "Tailscale did not give a page to open. Open the Tailscale admin console 
 #: src/main/hosts/desktopHosts.ts
 msgid "Tailscale is no longer waiting for this approval. Nothing was opened."
 msgstr "Tailscale is no longer waiting for this approval. Nothing was opened."
+
+#: src/main/teams/teams.ts
+msgid "Tailscale is not running on this computer, and a team link needs it. Connect it in Settings > Hosts & phones, then try again. Nothing was linked."
+msgstr "Tailscale is not running on this computer, and a team link needs it. Connect it in Settings > Hosts & phones, then try again. Nothing was linked."
+
+#: src/main/teams/teams.ts
+msgid "Tailscale Serve is not turned on for your tailnet. Press Turn on Serve, then try again. Nothing was linked."
+msgstr "Tailscale Serve is not turned on for your tailnet. Press Turn on Serve, then try again. Nothing was linked."
 
 #: src/main/hosts/hostFailureWords.ts
 msgid "Tailscale SSH asked you to approve the port forward as well, and closed it after 30 seconds without an approval. Nothing was saved. Try again, and approve it in your browser when Sotto asks."
@@ -1353,6 +2371,18 @@ msgstr "Tailscale SSH asked you to approve this request, and Sotto shows an appr
 msgid "Tailscale SSH asked you to approve this request, and Sotto shows an approval only while it connects. Nothing was saved. Nothing was changed. Switch the host off and on, approve the connection in your browser when Sotto asks, then try again."
 msgstr "Tailscale SSH asked you to approve this request, and Sotto shows an approval only while it connects. Nothing was saved. Nothing was changed. Switch the host off and on, approve the connection in your browser when Sotto asks, then try again."
 
+#: src/main/teams/teams.ts
+msgid "Tailscale would not let this account change Serve. Run tailscale set --operator=$USER on this computer, then try again. Nothing was linked."
+msgstr "Tailscale would not let this account change Serve. Run tailscale set --operator=$USER on this computer, then try again. Nothing was linked."
+
+#: src/main/plugins/changeWords.ts
+msgid "Team: {team}"
+msgstr "Team: {team}"
+
+#: src/main/teams/teams.ts
+msgid "Teams is still starting. Try again in a moment."
+msgstr "Teams is still starting. Try again in a moment."
+
 #: src/main/tools/terminal.ts
 msgid "Terminal is shutting down."
 msgstr "Terminal is shutting down."
@@ -1361,9 +2391,34 @@ msgstr "Terminal is shutting down."
 msgid "That address is not an Open VSX address."
 msgstr "That address is not an Open VSX address."
 
+#: src/main/tools/browser.ts
+msgid "That browser profile was removed. Choose another, or open the page without one."
+msgstr "That browser profile was removed. Choose another, or open the page without one."
+
+#: src/main/tools/browser.ts
+msgid "That browser's profile is no longer on this computer. Nothing was added."
+msgstr "That browser's profile is no longer on this computer. Nothing was added."
+
+#: src/main/council/climbService.ts
+msgid "That Climb is no longer here."
+msgstr "That Climb is no longer here."
+
+#: src/main/teams/teams.ts
+msgid "That code came from this computer. Send it to your teammate instead. Nothing was linked."
+msgstr "That code came from this computer. Send it to your teammate instead. Nothing was linked."
+
 #: src/main/hosts/desktopHostRouter.ts
 msgid "That computer is not connected. Nothing was changed. Connect it in Settings > Hosts & phones, then try again."
 msgstr "That computer is not connected. Nothing was changed. Connect it in Settings > Hosts & phones, then try again."
+
+#: src/main/automation/scheduledTasks.ts
+#: src/main/plugins/ipc.ts
+msgid "That could not be done. Nothing was changed."
+msgstr "That could not be done. Nothing was changed."
+
+#: src/main/council/councilService.ts
+msgid "That Council is no longer here."
+msgstr "That Council is no longer here."
 
 #: src/main/tools/browser.ts
 msgid "That element changed. Use Region to comment on the saved screenshot, or capture it again."
@@ -1377,9 +2432,17 @@ msgstr "That element is outside the captured page."
 msgid "That extension is no longer on Open VSX."
 msgstr "That extension is no longer on Open VSX."
 
+#: src/main/teams/teams.ts
+msgid "That is not a Teams code. Ask your teammate to make a new one and paste all of it. Nothing was linked."
+msgstr "That is not a Teams code. Ask your teammate to make a new one and paste all of it. Nothing was linked."
+
 #: src/main/themes/openVsx.ts
 msgid "That is not an Open VSX extension name."
 msgstr "That is not an Open VSX extension name."
+
+#: src/main/teams/teams.ts
+msgid "That link is gone."
+msgstr "That link is gone."
 
 #: src/main/hosts/hostSetupThreads.ts
 msgid "That model cannot set up a host. Choose a ready Claude Code, Codex or Grok Build model."
@@ -1390,9 +2453,77 @@ msgstr "That model cannot set up a host. Choose a ready Claude Code, Codex or Gr
 msgid "That model is not ready on this computer. Choose another one. Nothing was started."
 msgstr "That model is not ready on this computer. Choose another one. Nothing was started."
 
+#: src/main/council/councilService.ts
+msgid "That model is not ready: its provider is not connected. Choose another. Nothing was changed."
+msgstr "That model is not ready: its provider is not connected. Choose another. Nothing was changed."
+
+#: src/main/agents/delegationIpc.ts
+msgid "That model isn't ready now. Choose another, or check its provider in Settings, under Providers. Nothing was started."
+msgstr "That model isn't ready now. Choose another, or check its provider in Settings, under Providers. Nothing was started."
+
+#: src/main/council/climbService.ts
+msgid "That round has no kept evidence to export."
+msgstr "That round has no kept evidence to export."
+
+#: src/main/council/councilService.ts
+msgid "That row has nothing to do now. Nothing was changed."
+msgstr "That row has nothing to do now. Nothing was changed."
+
+#: src/main/automation/taskRuns.ts
+msgid "That run has already ended."
+msgstr "That run has already ended."
+
+#: src/main/automation/scheduledTasks.ts
+msgid "That run is no longer here."
+msgstr "That run is no longer here."
+
+#: src/main/agents/localProviderSignInIpc.ts
+msgid "That sign-in is not available right now. Nothing was changed."
+msgstr "That sign-in is not available right now. Nothing was changed."
+
+#: src/main/automation/taskRuns.ts
+msgid "That step is not uncertain any more."
+msgstr "That step is not uncertain any more."
+
+#: src/main/automation/taskRuns.ts
+msgid "That step is not waiting for you any more."
+msgstr "That step is not waiting for you any more."
+
+#: src/main/automation/scheduledTasks.ts
+msgid "That task is no longer here."
+msgstr "That task is no longer here."
+
 #: src/main/themes/ipc.ts
 msgid "That theme could not be exported."
 msgstr "That theme could not be exported."
+
+#: src/main/council/councilService.ts
+msgid "That thread has no folder for the Council to work in. Nothing was started."
+msgstr "That thread has no folder for the Council to work in. Nothing was started."
+
+#: src/main/council/councilService.ts
+msgid "That thread is not on this computer."
+msgstr "That thread is not on this computer."
+
+#: src/main/agents/delegationIpc.ts
+msgid "That thread isn't Dynamic now, so its workers aren't moved from here. Turn Dynamic on at the foot of its model menu to move them. Nothing was started."
+msgstr "That thread isn't Dynamic now, so its workers aren't moved from here. Turn Dynamic on at the foot of its model menu to move them. Nothing was started."
+
+#: src/main/council/councilService.ts
+msgid "That thread's folder is not a Git repository and is not its project's folder, so the Council cannot work in it. Nothing was started."
+msgstr "That thread's folder is not a Git repository and is not its project's folder, so the Council cannot work in it. Nothing was started."
+
+#: src/main/automation/scheduledTasks.ts
+msgid "That time has passed. Choose a time to come."
+msgstr "That time has passed. Choose a time to come."
+
+#: src/main/agents/delegationIpc.ts
+msgid "That worker is already on {model}. Nothing was started."
+msgstr "That worker is already on {model}. Nothing was started."
+
+#: src/main/agents/delegationIpc.ts
+msgid "That worker isn't one an overseer chose a model for, so it can't be given to another. Nothing was started."
+msgstr "That worker isn't one an overseer chose a model for, so it can't be given to another. Nothing was started."
 
 #: src/main/notifications/desktopNotifier.ts
 msgid "The agent finished on {computer}."
@@ -1434,13 +2565,57 @@ msgstr "The archive on the releases page is not the Sotto {to} host, so nothing 
 msgid "The bar could not restart with the newer owl. Your previous owl was restored. Try again."
 msgstr "The bar could not restart with the newer owl. Your previous owl was restored. Try again."
 
+#: src/main/council/climbService.ts
+msgid "The builder answered but its candidate was not captured. Start a new Climb from the work you want to keep."
+msgstr "The builder answered but its candidate was not captured. Start a new Climb from the work you want to keep."
+
+#: src/main/council/climbService.ts
+msgid "The builder did not confirm its turn. Review its delivery before continuing."
+msgstr "The builder did not confirm its turn. Review its delivery before continuing."
+
+#: src/main/council/climbService.ts
+msgid "The builder did not return the selected text artifacts. Review its reply before continuing."
+msgstr "The builder did not return the selected text artifacts. Review its reply before continuing."
+
+#: src/main/council/climbService.ts
+msgid "The builder is busy. Review its work before continuing."
+msgstr "The builder is busy. Review its work before continuing."
+
+#: src/main/council/climbService.ts
+msgid "The builder needs your attention. Clear its draft or request, then continue the Climb."
+msgstr "The builder needs your attention. Clear its draft or request, then continue the Climb."
+
+#: src/main/council/climbService.ts
+msgid "The builder's last send is unconfirmed. It will not be sent twice. Review that thread and start a new Climb."
+msgstr "The builder's last send is unconfirmed. It will not be sent twice. Review that thread and start a new Climb."
+
+#: src/main/council/climbService.ts
+msgid "The builder's text artifacts do not match the approved selection."
+msgstr "The builder's text artifacts do not match the approved selection."
+
 #: src/main/themes/openVsx.ts
 msgid "The checksum from Open VSX could not be read."
 msgstr "The checksum from Open VSX could not be read."
 
+#: src/main/council/climbService.ts
+msgid "The Climb could not continue. Your kept rounds are unchanged."
+msgstr "The Climb could not continue. Your kept rounds are unchanged."
+
+#: src/main/council/climbService.ts
+msgid "The Climb could not start."
+msgstr "The Climb could not start."
+
+#: src/main/council/climbService.ts
+msgid "The Climb reply is unavailable. The held round was kept."
+msgstr "The Climb reply is unavailable. The held round was kept."
+
 #: src/main/tools/cloudIphone/service.ts
 msgid "The cloud iPhone’s viewer address is not secure enough to show."
 msgstr "The cloud iPhone’s viewer address is not secure enough to show."
+
+#: src/main/council/climbService.ts
+msgid "The complete evidence exceeds this judge's context limit. Narrow it in a new Climb; nothing was truncated."
+msgstr "The complete evidence exceeds this judge's context limit. Narrow it in a new Climb; nothing was truncated."
 
 #: src/main/hosts/hostFailureWords.ts
 msgid "The connection closed before the host confirmed this command. Nothing was saved. Refresh before deciding what to do next."
@@ -1506,6 +2681,10 @@ msgstr "The connection was closed while this computer paired."
 msgid "The connection was closed while this computer paired. Nothing was saved."
 msgstr "The connection was closed while this computer paired. Nothing was saved."
 
+#: src/main/files/downloads.ts
+msgid "The download did not finish. Nothing was saved. Try again."
+msgstr "The download did not finish. Nothing was saved. Try again."
+
 #: src/main/themes/openVsx.ts
 msgid "The download did not match the checksum Open VSX publishes, so it was discarded."
 msgstr "The download did not match the checksum Open VSX publishes, so it was discarded."
@@ -1517,6 +2696,18 @@ msgstr "The download on {name} did not match the release's checksum, so Sotto de
 #: src/main/hosts/hostUpdate.ts
 msgid "The download on this computer did not match the release's checksum, so Sotto installed nothing on {name}."
 msgstr "The download on this computer did not match the release's checksum, so Sotto installed nothing on {name}."
+
+#: src/main/council/climbService.ts
+msgid "The evidence is larger than a Climb takes: at most 10,000 files and 100 MiB. Name fewer paths, or exclude some. Nothing was started."
+msgstr "The evidence is larger than a Climb takes: at most 10,000 files and 100 MiB. Name fewer paths, or exclude some. Nothing was started."
+
+#: src/main/council/climbService.ts
+msgid "The evidence selection changed. Preview it in a new Climb before approving."
+msgstr "The evidence selection changed. Preview it in a new Climb before approving."
+
+#: src/main/automation/scheduledTasks.ts
+msgid "The example playbook is in the playbooks folder as {id}.json."
+msgstr "The example playbook is in the playbooks folder as {id}.json."
 
 #: src/main/hosts/hostUpdate.ts
 msgid "The existing versions/{to} folder on {name} differs from the release. Sotto kept it unchanged."
@@ -1577,6 +2768,18 @@ msgstr "The extension uses a compression method Sotto does not read."
 #: src/main/themes/openVsx.ts
 msgid "The extension uses a ZIP format Sotto does not read."
 msgstr "The extension uses a ZIP format Sotto does not read."
+
+#: src/main/plugins/changeWords.ts
+msgid "The file goes to {folder} in this thread’s folder. Nothing plays on its own."
+msgstr "The file goes to {folder} in this thread’s folder. Nothing plays on its own."
+
+#: src/main/plugins/changeWords.ts
+msgid "The files go to {folder} in this thread’s folder."
+msgstr "The files go to {folder} in this thread’s folder."
+
+#: src/main/council/councilService.ts
+msgid "The framing can change only after it is in and before the verdict, and only to something new. Nothing was changed."
+msgstr "The framing can change only after it is in and before the verdict, and only to something new. Nothing was changed."
 
 #. Stands in for a saved host’s name at the start of a sentence: “The host did not answer…”.
 #: src/main/hosts/desktopHosts.ts
@@ -1859,6 +3062,14 @@ msgstr "The image was saved, but this terminal has exited. Reopen it before past
 msgid "The installer could not be started."
 msgstr "The installer could not be started."
 
+#: src/main/council/climbService.ts
+msgid "The judge's turn was not confirmed. Review this round before continuing."
+msgstr "The judge's turn was not confirmed. Review this round before continuing."
+
+#: src/main/automation/scheduledTasks.ts
+msgid "The last run was still going."
+msgstr "The last run was still going."
+
 #: src/main/omarchy/setup.ts
 msgid "The line Sotto added changed. Your keys were left alone."
 msgstr "The line Sotto added changed. Your keys were left alone."
@@ -1879,6 +3090,14 @@ msgstr "The machine it began on"
 #: src/main/tools/cloudIphone/service.ts
 msgid "The main window is unavailable."
 msgstr "The main window is unavailable."
+
+#: src/main/mods/modsIpc.ts
+msgid "The mods folder could not be opened."
+msgstr "The mods folder could not be opened."
+
+#: src/main/mods/mods.ts
+msgid "The Mods project could not be made. Nothing was started. Try again."
+msgstr "The Mods project could not be made. Nothing was started. Try again."
 
 #: src/main/tools/checkpoints.ts
 msgid "The native conversation binding changed during this turn."
@@ -1928,17 +3147,41 @@ msgstr "The pairing code could not be read from the host. Check that the host is
 msgid "The pairing code could not be read from the host. Nothing was saved. Check that the host is running and try again."
 msgstr "The pairing code could not be read from the host. Nothing was saved. Check that the host is running and try again."
 
+#: src/main/automation/scheduledTasks.ts
+msgid "The playbooks folder could not be opened."
+msgstr "The playbooks folder could not be opened."
+
 #: src/main/omarchy/files.ts
 msgid "The plugin folder is not a folder. Sotto left it alone."
 msgstr "The plugin folder is not a folder. Sotto left it alone."
+
+#: src/main/popup/popup.ts
+msgid "The popup's thread is no longer available. Choose another thread or start a new one."
+msgstr "The popup's thread is no longer available. Choose another thread or start a new one."
 
 #: src/main/omarchy/setup.ts
 msgid "The previous owl folder changed. Sotto left it alone. Restore it before trying again."
 msgstr "The previous owl folder changed. Sotto left it alone. Restore it before trying again."
 
+#: src/main/plugins/changeWords.ts
+msgid "The project’s production addresses will serve this deployment again, at once."
+msgstr "The project’s production addresses will serve this deployment again, at once."
+
+#: src/main/plugins/changeWords.ts
+msgid "The project’s production addresses will serve this deployment. It is not built again."
+msgstr "The project’s production addresses will serve this deployment. It is not built again."
+
+#: src/main/automation/taskRuns.ts
+msgid "The prompt could not be sent."
+msgstr "The prompt could not be sent."
+
 #: src/main/tools/checkpoints.ts
 msgid "The provider rejected rollback. Files are unchanged; review the native thread before retrying."
 msgstr "The provider rejected rollback. Files are unchanged; review the native thread before retrying."
+
+#: src/main/council/climbService.ts
+msgid "The read-only judge could not start. No replacement provider was chosen."
+msgstr "The read-only judge could not start. No replacement provider was chosen."
 
 #: src/main/hosts/hostUpdate.ts
 msgid "The releases page has no Sotto {to} host for {name}."
@@ -1951,6 +3194,26 @@ msgstr "The releases page has no Sotto {to} host for {name}'s system ({platform}
 #: src/main/hosts/desktopHosts.ts
 msgid "The revoke failed."
 msgstr "The revoke failed."
+
+#: src/main/automation/scheduledTasks.ts
+msgid "The run could not start."
+msgstr "The run could not start."
+
+#: src/main/automation/scheduledTasks.ts
+msgid "The run was cancelled."
+msgstr "The run was cancelled."
+
+#: src/main/automation/scheduledTasks.ts
+msgid "The run will go on as soon as a slot is free."
+msgstr "The run will go on as soon as a slot is free."
+
+#: src/main/automation/scheduledTasks.ts
+msgid "The scheduled tasks file could not be read. It was kept unchanged, and nothing can be saved until it is fixed or moved away."
+msgstr "The scheduled tasks file could not be read. It was kept unchanged, and nothing can be saved until it is fixed or moved away."
+
+#: src/main/council/climbService.ts
+msgid "The selected evidence contains a file this judge cannot read. Select text or PNG, JPEG, GIF or WebP images in a new Climb."
+msgstr "The selected evidence contains a file this judge cannot read. Select text or PNG, JPEG, GIF or WebP images in a new Climb."
 
 #: src/main/hosts/hostSetup.ts
 msgid "The setup thread could not start."
@@ -1996,6 +3259,7 @@ msgstr "The shell did not save the owl’s place on the bar. Sotto restored the 
 msgid "The sign-in page could not be opened from this window. Nothing was changed."
 msgstr "The sign-in page could not be opened from this window. Nothing was changed."
 
+#: src/main/agents/localProviderSignInIpc.ts
 #: src/main/hosts/desktopHosts.ts
 msgid "The sign-in page could not open in your browser. Nothing was changed. Try Open sign-in page again."
 msgstr "The sign-in page could not open in your browser. Nothing was changed. Try Open sign-in page again."
@@ -2092,6 +3356,10 @@ msgstr "The SSH port forward could not open. Reconnect, and if it fails again, c
 msgid "The SSH settings for {host} are saved, but how Sotto connects did not change. Check that {host} is reachable with them, then choose again in Edit connection."
 msgstr "The SSH settings for {host} are saved, but how Sotto connects did not change. Check that {host} is reachable with them, then choose again in Edit connection."
 
+#: src/main/index.ts
+msgid "The system browser didn't open. Nothing was changed. Try again."
+msgstr "The system browser didn't open. Nothing was changed. Try again."
+
 #: src/main/tools/terminal.ts
 msgid "The terminal could not start or save its session. Check that the shell is available and app storage is writable."
 msgstr "The terminal could not start or save its session. Check that the shell is available and app storage is writable."
@@ -2099,6 +3367,10 @@ msgstr "The terminal could not start or save its session. Check that the shell i
 #: src/main/tools/browser.ts
 msgid "The test iPhone keeps its own size."
 msgstr "The test iPhone keeps its own size."
+
+#: src/main/tools/browser.ts
+msgid "The test iPhone keeps its own storage, so it opens without a profile."
+msgstr "The test iPhone keeps its own storage, so it opens without a profile."
 
 #: src/main/themes/ipc.ts
 msgid "The theme file could not be written there. Choose another folder."
@@ -2115,6 +3387,22 @@ msgstr "The thread {title} did not start working. {message} Nothing was changed 
 #: src/main/hosts/hostProviderJob.ts
 msgid "The thread could not start."
 msgstr "The thread could not start."
+
+#: src/main/mods/modsIpc.ts
+msgid "The thread could not start. Nothing was started. Try again."
+msgstr "The thread could not start. Nothing was started. Try again."
+
+#: src/main/notifications/openNotificationThread.ts
+msgid "The thread for this notification is no longer available. Choose another thread or start a new one."
+msgstr "The thread for this notification is no longer available. Choose another thread or start a new one."
+
+#: src/main/council/councilSnapshot.ts
+msgid "The thread's branch has characters in its name a snapshot cannot carry. Rename the branch, then ask again. Nothing was started."
+msgstr "The thread's branch has characters in its name a snapshot cannot carry. Rename the branch, then ask again. Nothing was started."
+
+#: src/main/council/councilSnapshot.ts
+msgid "The thread's folder is not on a branch. Check out a branch, then ask the Council again. Nothing was started."
+msgstr "The thread's folder is not on a branch. Check out a branch, then ask the Council again. Nothing was started."
 
 #: src/main/hosts/desktopHostRouter.ts
 msgid "The threads to dismiss could not be read."
@@ -2140,6 +3428,10 @@ msgstr "The update of {host} is under way and cannot be hidden. Nothing was chan
 msgid "The viewed threads could not be read."
 msgstr "The viewed threads could not be read."
 
+#: src/main/automation/scheduledTasks.ts
+msgid "The webhook listener could not start on this computer. Webhooks start nothing until it does."
+msgstr "The webhook listener could not start on this computer. Webhooks start nothing until it does."
+
 #. The file type a theme is exported as, in the save dialog
 #: src/main/index.ts
 msgid "Theme"
@@ -2153,6 +3445,10 @@ msgstr "These files changed outside Sotto. Sotto leaves them alone."
 msgid "These keys were changed by hand. Sotto left them alone."
 msgstr "These keys were changed by hand. Sotto left them alone."
 
+#: src/main/tools/browser.ts
+msgid "This action didn't finish, and the secret it was given can't be used again. If the agent still needs it, it will ask you for it again."
+msgstr "This action didn't finish, and the secret it was given can't be used again. If the agent still needs it, it will ask you for it again."
+
 #: src/main/hosts/desktopHostRouter.ts
 msgid "This action includes items from different hosts. Select items from one host."
 msgstr "This action includes items from different hosts. Select items from one host."
@@ -2164,6 +3460,10 @@ msgstr "This address belongs to a different host. Check the connection before co
 #: src/main/hosts/hostFailureWords.ts
 msgid "This address belongs to a different host. Nothing was saved. Check the connection before continuing."
 msgstr "This address belongs to a different host. Nothing was saved. Check the connection before continuing."
+
+#: src/main/council/climbService.ts
+msgid "This assessment exceeds the judge's eight-image or 10 MiB image limit. Narrow the evidence in a new Climb."
+msgstr "This assessment exceeds the judge's eight-image or 10 MiB image limit. Narrow the evidence in a new Climb."
 
 #. Stands in for a branch name at the start of a sentence, when the branch is unknown.
 #: src/main/hosts/desktopHostRouter.ts
@@ -2177,6 +3477,10 @@ msgstr "This browser request changed or expired. Ask the agent to try again."
 #: src/main/tools/browser.ts
 msgid "This browser task has finished."
 msgstr "This browser task has finished."
+
+#: src/main/council/climbService.ts
+msgid "This builder cannot receive the frozen images. Nothing was sent."
+msgstr "This builder cannot receive the frozen images. Nothing was sent."
 
 #: src/main/tools/checkpoints.ts
 msgid "This checkpoint expired or local history changed. No rollback was sent. Review the working copy."
@@ -2194,6 +3498,26 @@ msgstr "This checkpoint no longer matches the selected native thread and working
 msgid "This clear could not be read. Nothing was deleted."
 msgstr "This clear could not be read. Nothing was deleted."
 
+#: src/main/council/climbService.ts
+msgid "This Climb cannot continue. Start a new Climb with the kept evidence."
+msgstr "This Climb cannot continue. Start a new Climb with the kept evidence."
+
+#: src/main/council/climbService.ts
+msgid "This Climb is held. Nothing was sent."
+msgstr "This Climb is held. Nothing was sent."
+
+#: src/main/council/climbService.ts
+msgid "This Climb needs your attention."
+msgstr "This Climb needs your attention."
+
+#: src/main/council/climbService.ts
+msgid "This Climb was held while capturing. Nothing was sent."
+msgstr "This Climb was held while capturing. Nothing was sent."
+
+#: src/main/council/climbService.ts
+msgid "This Climb was stopped while capturing. Nothing was sent."
+msgstr "This Climb was stopped while capturing. Nothing was sent."
+
 #: src/main/tools/cloudIphone/service.ts
 msgid "This cloud iPhone request already changed or expired. Ask again."
 msgstr "This cloud iPhone request already changed or expired. Ask again."
@@ -2210,9 +3534,21 @@ msgstr "This cloud iPhone session has already finished."
 msgid "This cloud iPhone session is not running."
 msgstr "This cloud iPhone session is not running."
 
+#: src/main/automation/taskRuns.ts
+msgid "This command looks like it would {words}. It runs only if you allow it."
+msgstr "This command looks like it would {words}. It runs only if you allow it."
+
 #: src/main/agents/socketHostService.ts
 msgid "This computer could not save your draft. Keep your text and images and try saving again."
 msgstr "This computer could not save your draft. Keep your text and images and try saving again."
+
+#: src/main/automation/scheduledTasksIpc.ts
+msgid "This computer doesn't host agents, so it runs no scheduled tasks. Turn on Run the local host in Settings › Hosts, then restart Sotto."
+msgstr "This computer doesn't host agents, so it runs no scheduled tasks. Turn on Run the local host in Settings › Hosts, then restart Sotto."
+
+#: src/main/automation/scheduledTasks.ts
+msgid "This computer doesn't know the time zone {zone}."
+msgstr "This computer doesn't know the time zone {zone}."
 
 #: src/main/agents/retainedDraftStore.ts
 msgid "This computer has too many unsent remote drafts. Save or clear a draft before starting another."
@@ -2229,6 +3565,10 @@ msgstr "This computer pairs with a host only through its SSH connection. Nothing
 #: src/main/hosts/desktopHostRouter.ts
 msgid "This computer runs no threads of its own here, so there is nothing to clear. Nothing was deleted."
 msgstr "This computer runs no threads of its own here, so there is nothing to clear. Nothing was deleted."
+
+#: src/main/automation/scheduledTasks.ts
+msgid "This computer's credential store is locked or missing, so no secret was made."
+msgstr "This computer's credential store is locked or missing, so no secret was made."
 
 #: src/main/hosts/hostFailureWords.ts
 msgid "This computer's OpenSSH is too old. Nothing was saved. Sotto needs OpenSSH 8.4 or later. Update OpenSSH on this computer, then add the host again."
@@ -2254,6 +3594,10 @@ msgstr "This computer's OpenSSH is version {version}, which is too old. Sotto ne
 msgid "This computer's OpenSSH is version {version}, which is too old. Sotto needs OpenSSH 8.4 or later. Update OpenSSH on this computer, then reconnect."
 msgstr "This computer's OpenSSH is version {version}, which is too old. Sotto needs OpenSSH 8.4 or later. Update OpenSSH on this computer, then reconnect."
 
+#: src/main/council/councilService.ts
+msgid "This Council has stopped, so it takes no follow-up. Ask a new Council instead."
+msgstr "This Council has stopped, so it takes no follow-up. Ask a new Council instead."
+
 #: src/main/hosts/hostFailureWords.ts
 msgid "This device is no longer paired and could not pair again. Check the host, then connect again."
 msgstr "This device is no longer paired and could not pair again. Check the host, then connect again."
@@ -2270,6 +3614,10 @@ msgstr "This device needs to connect again or be paired on the host."
 msgid "This device needs to connect again or be paired on the host. Nothing was saved."
 msgstr "This device needs to connect again or be paired on the host. Nothing was saved."
 
+#: src/main/plugins/changeWords.ts
+msgid "This does not let it send: each email it wants to send asks you first. It cannot move or delete mail. Every other thread asks for itself."
+msgstr "This does not let it send: each email it wants to send asks you first. It cannot move or delete mail. Every other thread asks for itself."
+
 #: src/main/agents/socketHostService.ts
 msgid "This draft could not be saved on the host. Reconnect and try again."
 msgstr "This draft could not be saved on the host. Reconnect and try again."
@@ -2278,10 +3626,26 @@ msgstr "This draft could not be saved on the host. Reconnect and try again."
 msgid "This draft may already have been sent. Your copy is kept on this computer. Check the original thread before sending again."
 msgstr "This draft may already have been sent. Your copy is kept on this computer. Check the original thread before sending again."
 
+#: src/main/files/downloads.ts
+msgid "This file is already downloading."
+msgstr "This file is already downloading."
+
+#: src/main/files/ipc.ts
+msgid "This file is already on this computer. Nothing was saved."
+msgstr "This file is already on this computer. Nothing was saved."
+
+#: src/main/files/ipc.ts
+msgid "This file is on the host machine, so it cannot be opened here. Nothing was opened."
+msgstr "This file is on the host machine, so it cannot be opened here. Nothing was opened."
+
 #: src/main/files/ipc.ts
 #: src/main/tools/ipc.ts
 msgid "This file is on the host machine, so it cannot be shown in a folder here. Nothing was opened."
 msgstr "This file is on the host machine, so it cannot be shown in a folder here. Nothing was opened."
+
+#: src/main/files/ipc.ts
+msgid "This file is on this computer, so its link opens it. Nothing was read."
+msgstr "This file is on this computer, so its link opens it. Nothing was read."
 
 #: src/main/hosts/desktopHostRouter.ts
 msgid "This folder is on the host machine. Open it there."
@@ -2295,10 +3659,14 @@ msgstr "This host already runs Sotto {version}, which this computer installs whe
 msgid "This host already runs Sotto {version}, which this computer installs when Sotto restarts. Nothing was saved. Nothing on the host was lost. Restart Sotto to finish its update, then try again."
 msgstr "This host already runs Sotto {version}, which this computer installs when Sotto restarts. Nothing was saved. Nothing on the host was lost. Restart Sotto to finish its update, then try again."
 
-#: src/main/agents/ipc.ts
+#: src/main/agents/ipcCore.ts
 #: src/main/hosts/desktopHostRouter.ts
 msgid "This host cannot list its folders yet. Update Sotto on it, then try again."
 msgstr "This host cannot list its folders yet. Update Sotto on it, then try again."
+
+#: src/main/council/climbService.ts
+msgid "This host cannot run read-only Climb judges."
+msgstr "This host cannot run read-only Climb judges."
 
 #: src/main/hosts/hostFailureWords.ts
 msgid "This host connection was closed."
@@ -2367,6 +3735,10 @@ msgstr "This host is disconnected. Nothing was changed. Connect again to read it
 #: src/main/hosts/desktopHostRouter.ts
 msgid "This host is disconnected. Nothing was changed. Connect again to read its files."
 msgstr "This host is disconnected. Nothing was changed. Connect again to read its files."
+
+#: src/main/hosts/desktopHostRouter.ts
+msgid "This host is disconnected. Nothing was changed. Connect again to read its swarm board."
+msgstr "This host is disconnected. Nothing was changed. Connect again to read its swarm board."
 
 #: src/main/hosts/desktopHostRouter.ts
 msgid "This host is disconnected. Nothing was changed. Connect again to see its folders."
@@ -2472,6 +3844,18 @@ msgstr "This is the same host as {host}, which is already saved. Nothing was sav
 msgid "This is the same host as {host}, which is already saved. Switch {host} on in the list instead."
 msgstr "This is the same host as {host}, which is already saved. Switch {host} on in the list instead."
 
+#: src/main/teams/teams.ts
+msgid "This link has run out, so nothing was checked. Both of you can press Link again to keep it."
+msgstr "This link has run out, so nothing was checked. Both of you can press Link again to keep it."
+
+#: src/main/teams/teams.ts
+msgid "This link has run out, so nothing was read. Both of you can press Link again to keep it."
+msgstr "This link has run out, so nothing was read. Both of you can press Link again to keep it."
+
+#: src/main/files/ipc.ts
+msgid "This link is not a file path. Nothing was opened."
+msgstr "This link is not a file path. Nothing was opened."
+
 #: src/main/memory/profile.ts
 msgid "This memory has been superseded. Edit its current replacement."
 msgstr "This memory has been superseded. Edit its current replacement."
@@ -2484,6 +3868,14 @@ msgstr "This memory no longer exists. Refresh the inspector."
 msgid "This navigation is blocked. Only HTTP and HTTPS pages can open here."
 msgstr "This navigation is blocked. Only HTTP and HTTPS pages can open here."
 
+#: src/main/notifications/openNotificationThread.ts
+msgid "This notification is for another Watcher room. Open Sotto on its computer to read it."
+msgstr "This notification is for another Watcher room. Open Sotto on its computer to read it."
+
+#: src/main/notifications/openNotificationThread.ts
+msgid "This notification is for Watcher. Its conversation is in this room."
+msgstr "This notification is for Watcher. Its conversation is in this room."
+
 #: src/main/omarchy/setup.ts
 msgid "This Omarchy theme left Sotto’s colours unreadable. Choose another theme, then try again."
 msgstr "This Omarchy theme left Sotto’s colours unreadable. Choose another theme, then try again."
@@ -2495,6 +3887,14 @@ msgstr "This page belongs to a thread on another computer, so it is not shown he
 #: src/main/tools/browser.ts
 msgid "This page closed."
 msgstr "This page closed."
+
+#: src/main/tools/browser.ts
+msgid "This page has closed."
+msgstr "This page has closed."
+
+#: src/main/tools/ipc.ts
+msgid "This page is on the host machine, so it is drawn from its pictures. Nothing was changed."
+msgstr "This page is on the host machine, so it is drawn from its pictures. Nothing was changed."
 
 #: src/main/tools/browser.ts
 msgid "This page is unavailable. Check the address or start its local server, then reload."
@@ -2516,6 +3916,14 @@ msgstr "This pairing code could not be used. Nothing was saved. Make a new code 
 msgid "This path is unavailable or changed. Refresh Files and try again."
 msgstr "This path is unavailable or changed. Refresh Files and try again."
 
+#: src/main/agents/delegationIpc.ts
+msgid "This piece was already given to another model. Move it from the newer worker's row instead. Nothing was started."
+msgstr "This piece was already given to another model. Move it from the newer worker's row instead. Nothing was started."
+
+#: src/main/automation/taskRuns.ts
+msgid "This playbook runs commands. Allow this version of it in the task to go on."
+msgstr "This playbook runs commands. Allow this version of it in the task to go on."
+
 #: src/main/tools/checkpoints.ts
 msgid "This provider does not expose matching native conversation rollback."
 msgstr "This provider does not expose matching native conversation rollback."
@@ -2536,6 +3944,11 @@ msgstr "This result belongs to an earlier connection. Nothing was saved. Refresh
 msgid "This result belongs to an earlier connection. Refresh the host."
 msgstr "This result belongs to an earlier connection. Refresh the host."
 
+#: src/main/automation/taskRuns.ts
+msgid "This run has nothing to go on with."
+msgstr "This run has nothing to go on with."
+
+#: src/main/agents/localProviderSignInIpc.ts
 #: src/main/hosts/desktopHosts.ts
 msgid "This sign-in is no longer waiting for you. Nothing was opened. Start it again."
 msgstr "This sign-in is no longer waiting for you. Nothing was opened. Start it again."
@@ -2584,6 +3997,38 @@ msgstr "This terminal is already reopening."
 msgid "This terminal is still running; select it instead."
 msgstr "This terminal is still running; select it instead."
 
+#: src/main/tools/terminal.ts
+msgid "This terminal was closed while it was starting."
+msgstr "This terminal was closed while it was starting."
+
+#: src/main/council/climbService.ts
+msgid "This thread already has a Climb. Stop or settle it first."
+msgstr "This thread already has a Climb. Stop or settle it first."
+
+#: src/main/council/councilService.ts
+msgid "This thread already started a Council or a Climb for the user's message. One message asks for one. Nothing was started."
+msgstr "This thread already started a Council or a Climb for the user's message. One message asks for one. Nothing was started."
+
+#: src/main/plugins/changeWords.ts
+msgid "This thread can search this account’s mail and read its messages, until you stop it or the thread is settled."
+msgstr "This thread can search this account’s mail and read its messages, until you stop it or the thread is settled."
+
+#: src/main/council/climbService.ts
+msgid "This thread has no folder for the Climb's evidence. Nothing was started."
+msgstr "This thread has no folder for the Climb's evidence. Nothing was started."
+
+#: src/main/hosts/hostedTerminals.ts
+msgid "This thread moved to another project. Open its terminal again."
+msgstr "This thread moved to another project. Open its terminal again."
+
+#: src/main/hosts/hostedTerminals.ts
+msgid "This thread’s host is not connected, so Sotto cannot tell where its terminal starts. Connect it in Settings > Hosts & phones, then try again."
+msgstr "This thread’s host is not connected, so Sotto cannot tell where its terminal starts. Connect it in Settings > Hosts & phones, then try again."
+
+#: src/main/tools/terminal.ts
+msgid "This thread’s terminal is on its host machine. Open it there."
+msgstr "This thread’s terminal is on its host machine. Open it there."
+
 #: src/main/tools/checkpointCapture.ts
 msgid "This tool request is invalid. Refresh the tools panel."
 msgstr "This tool request is invalid. Refresh the tools panel."
@@ -2591,6 +4036,18 @@ msgstr "This tool request is invalid. Refresh the tools panel."
 #: src/main/tools/checkpoints.ts
 msgid "This turn changed Git history or staging. Review and restore it with Git."
 msgstr "This turn changed Git history or staging. Review and restore it with Git."
+
+#: src/main/tools/ipc.ts
+msgid "This version of Sotto doesn't show a host's browser. Nothing was changed."
+msgstr "This version of Sotto doesn't show a host's browser. Nothing was changed."
+
+#: src/main/automation/scheduledTasks.ts
+msgid "This version of the playbook may run its commands."
+msgstr "This version of the playbook may run its commands."
+
+#: src/main/agents/delegationIpc.ts
+msgid "This worker's brief is too long to hand on with a note about the move. Ask the overseer in a message to give the piece to {model}. Nothing was started."
+msgstr "This worker's brief is too long to hand on with a note about the move. Ask the overseer in a message to give the piece to {model}. Nothing was started."
 
 #: src/main/tools/checkpointCapture.ts
 msgid "This working copy contains a file name that checkpoint storage cannot safely represent."
@@ -2613,6 +4070,10 @@ msgstr "This worktree isn’t on a branch, so nothing was brought to {target}. S
 msgid "Thread work changed while checking the checkpoint. Review it again before reverting."
 msgstr "Thread work changed while checking the checkpoint. Review it again before reverting."
 
+#: src/main/plugins/changeWords.ts
+msgid "Title: {title}"
+msgstr "Title: {title}"
+
 #: src/main/hosts/hostBootStart.ts
 msgid "To remove them, run this on {name}:"
 msgstr "To remove them, run this on {name}:"
@@ -2628,6 +4089,10 @@ msgstr "To see why the unit failed, run this on {name}:"
 #: src/main/hosts/hostFailureWords.ts
 msgid "To see why, run this on the SSH host:"
 msgstr "To see why, run this on the SSH host:"
+
+#: src/main/plugins/changeWords.ts
+msgid "To: {to}"
+msgstr "To: {to}"
 
 #: src/main/hosts/hostUpdate.ts
 msgid "Try again to download it fresh, or update it by hand on {name}."
@@ -2653,6 +4118,14 @@ msgstr "Try again, or update it by hand on {name} with the commands below."
 msgid "Turn checkpoints are kept only for threads on this computer. Nothing was changed."
 msgstr "Turn checkpoints are kept only for threads on this computer. Nothing was changed."
 
+#: src/main/app/applicationMenu.ts
+msgid "Turn off every mod"
+msgstr "Turn off every mod"
+
+#: src/main/automation/scheduledTasks.ts
+msgid "Turn on Run scheduled tasks first. Nothing was started."
+msgstr "Turn on Run scheduled tasks first. Nothing was started."
+
 #: src/main/agents/watcherRoomDesktop.ts
 msgid "Turn on Run the local host in Settings and restart Sotto to use Watcher."
 msgstr "Turn on Run the local host in Settings and restart Sotto to use Watcher."
@@ -2661,9 +4134,21 @@ msgstr "Turn on Run the local host in Settings and restart Sotto to use Watcher.
 msgid "Turn on the local host in Settings > Hosts & phones and restart Sotto before turning off local history. Your saved history has not changed."
 msgstr "Turn on the local host in Settings > Hosts & phones and restart Sotto before turning off local history. Your saved history has not changed."
 
+#: src/main/automation/scheduledTasks.ts
+msgid "Turn on the task's webhook first."
+msgstr "Turn on the task's webhook first."
+
 #: src/main/themes/openVsx.ts
 msgid "Type up to 100 characters to search."
 msgstr "Type up to 100 characters to search."
+
+#: src/main/plugins/changeWords.ts
+msgid "under $0.01"
+msgstr "under $0.01"
+
+#: src/main/plugins/changeWords.ts
+msgid "Under $0.01 on the ElevenLabs account {named}; {spent} of its {limit} used this month."
+msgstr "Under $0.01 on the ElevenLabs account {named}; {spent} of its {limit} used this month."
 
 #: src/main/hosts/desktopHostRouter.ts
 msgid "Update {host} to delete its threads. Nothing was deleted."
@@ -2681,6 +4166,10 @@ msgstr "Update the host before saving or sending this draft. Your draft is kept 
 #: src/main/agents/socketHostService.ts
 msgid "Update the host before sending this draft. Your draft is kept on this computer."
 msgstr "Update the host before sending this draft. Your draft is kept on this computer."
+
+#: src/main/agents/socketHostService.ts
+msgid "Update this host before a new Watcher takes over its threads. Nothing was changed."
+msgstr "Update this host before a new Watcher takes over its threads. Nothing was changed."
 
 #: src/main/agents/socketHostService.ts
 msgid "Update this host before Watcher directs its threads. Nothing was sent."
@@ -2718,6 +4207,10 @@ msgstr "Use a host HTTP or HTTPS address without credentials in its URL. Nothing
 msgid "Use a newer Sotto build, or stop the host on {name}, keep that folder as a backup and move it aside before trying again."
 msgstr "Use a newer Sotto build, or stop the host on {name}, keep that folder as a backup and move it aside before trying again."
 
+#: src/main/plugins/changeWords.ts
+msgid "Vercel account: {account}"
+msgstr "Vercel account: {account}"
+
 #: src/main/app/applicationMenu.ts
 msgid "View"
 msgstr "View"
@@ -2746,22 +4239,74 @@ msgstr "Wait for the pending host request to finish."
 msgid "Wait for the pending host request to finish. Nothing was saved."
 msgstr "Wait for the pending host request to finish. Nothing was saved."
 
+#: src/main/council/climbService.ts
+msgid "Wait for the setup proposal before approving."
+msgstr "Wait for the setup proposal before approving."
+
+#: src/main/council/councilService.ts
+msgid "Wait for the verdict and its fairness check before asking a follow-up."
+msgstr "Wait for the verdict and its fairness check before asking a follow-up."
+
 #: src/main/hosts/desktopHostRouter.ts
 msgid "Wait for this thread to finish its turn, then bring its changes back. Nothing changed."
 msgstr "Wait for this thread to finish its turn, then bring its changes back. Nothing changed."
+
+#: src/main/automation/taskRuns.ts
+msgid "Waiting for its thread to be free."
+msgstr "Waiting for its thread to be free."
+
+#: src/main/plugins/changeWords.ts
+msgid "Watcher can search this account’s mail and read its messages, until you stop it."
+msgstr "Watcher can search this account’s mail and read its messages, until you stop it."
+
+#: src/main/automation/taskRuns.ts
+msgid "What it printed is not one JSON object of at most 16 KB."
+msgstr "What it printed is not one JSON object of at most 16 KB."
+
+#: src/main/plugins/changeWords.ts
+msgid "What it reads goes to {provider}, as everything a thread reads does."
+msgstr "What it reads goes to {provider}, as everything a thread reads does."
+
+#: src/main/plugins/changeWords.ts
+msgid "What it reads goes to {provider}, as everything Watcher reads does."
+msgstr "What it reads goes to {provider}, as everything Watcher reads does."
+
+#: src/main/plugins/changeWords.ts
+msgid "What it reads goes to this thread’s provider, as everything a thread reads does."
+msgstr "What it reads goes to this thread’s provider, as everything a thread reads does."
+
+#: src/main/plugins/changeWords.ts
+msgid "What it reads goes to Watcher’s provider, as everything Watcher reads does."
+msgstr "What it reads goes to Watcher’s provider, as everything Watcher reads does."
 
 #: src/main/app/applicationMenu.ts
 msgid "Window"
 msgstr "Window"
 
-#: src/main/agents/ipc.ts
+#: src/main/agents/ipcCore.ts
 msgid "Working-copy choices are unavailable. Reopen the project and try again."
 msgstr "Working-copy choices are unavailable. Reopen the project and try again."
+
+#: src/main/automation/taskRuns.ts
+msgid "Write {label} first."
+msgstr "Write {label} first."
+
+#: src/main/council/climbService.ts
+msgid "You used the builder thread. Review the held round before continuing."
+msgstr "You used the builder thread. Review the held round before continuing."
 
 #: src/main/omarchy/setup.ts
 msgid "Your bindings.lua already gives {keys} to Sotto. Leaving those lines alone."
 msgstr "Your bindings.lua already gives {keys} to Sotto. Leaving those lines alone."
 
+#: src/main/teams/teams.ts
+msgid "Your computer's credential store is locked, so Sotto cannot keep the link's token. Unlock it, then try again. Nothing was linked."
+msgstr "Your computer's credential store is locked, so Sotto cannot keep the link's token. Unlock it, then try again. Nothing was linked."
+
 #: src/main/omarchy/setup.ts
 msgid "Your keys run what they did before."
 msgstr "Your keys run what they did before."
+
+#: src/main/teams/teams.ts
+msgid "Your teammate's computer turned that code down. It may be used or too old. Ask them to make a new one. Nothing was linked."
+msgstr "Your teammate's computer turned that code down. It may be used or too old. Ask them to make a new one. Nothing was linked."

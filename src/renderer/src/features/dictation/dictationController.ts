@@ -1,3 +1,4 @@
+import { markDictationTiming } from '../../../../shared/dictationTiming'
 import { i18n, type MessageDescriptor } from '@lingui/core'
 import { msg } from '@lingui/core/macro'
 
@@ -6,6 +7,7 @@ import {
   isTranscriptionErrorCode,
   MICROPHONE_NOT_SET_UP_DETAIL,
   SPEECH_MODEL_NOT_READY_DETAIL,
+  OPENROUTER_KEY_MISSING_DETAIL,
   reduceDictation,
   TRANSCRIPTION_ERROR_DETAIL,
   TRANSCRIPTION_KEPT_DETAIL,
@@ -19,9 +21,11 @@ import {
 import type { FinishedDictation, HistoryEntry } from '../../../../shared/history'
 import type {
   OutputDeliveryRequest,
+  TranscriptionFailureReason,
   TranscriptPolishAsrContext,
   TranscriptPolishResult,
 } from '../../../../shared/contracts'
+import { startShortcut } from '../../../../shared/dictationShortcuts'
 import { defaultHotkey, type SottoPlatform } from '../../../../shared/platform'
 import { defaultSettings, type AppSettings } from '../../../../shared/settings'
 import { widgetPresentationFor } from '../../../../shared/themeBranding'
@@ -34,6 +38,7 @@ import {
   type AudioRecordingResult,
 } from '../../audio/audioRecorder'
 import { calculateRms } from '../../audio/audioMath'
+import { safeLevel, SpeakingGate } from '../../audio/speakingGate'
 import { isSilentTail } from '../../audio/silentTail'
 import type {
   LoadOptions,
@@ -44,7 +49,8 @@ import type {
 import { TranscriptionError } from '../../transcription/localTranscriber'
 
 export interface DictationRecorder {
-  start(): Promise<void>
+  /** onReady runs once capture is connected, resumed and ready to stop. */
+  start(onReady: () => void): Promise<void>
   stop(): Promise<AudioRecordingResult | null>
   cancel(): Promise<void>
 }
@@ -57,8 +63,10 @@ export interface DictationTranscriber {
 }
 
 export interface DictationCuePlayer {
+  prepare?(): void | Promise<void>
   playStart(): void | Promise<void>
   playStop(): void | Promise<void>
+  dispose?(): void | Promise<void>
 }
 
 export type DictationOutputResult =
@@ -70,12 +78,24 @@ export type DictationOutputResult =
 
 export interface DictationControllerDependencies {
   readonly createRecorder: (options: AudioRecorderOptions) => DictationRecorder
+  readonly audioCapture?: {
+    setEnabled(enabled: boolean): void
+    prewarm(): Promise<void>
+    dispose(): void
+  }
   readonly transcriber: DictationTranscriber
   /**
    * Whether the speech model on this computer can transcribe now (ADR-0071). Until it can, a
    * dictation records nothing and says so; unset in tests that do not exercise the model.
    */
   readonly speechModelReady?: () => boolean
+  /**
+   * Whether an OpenRouter speech model transcribes dictation with no key saved (ADR-0160). While it does, a dictation
+   * records nothing and says where the key goes; unset where cloud dictation is off.
+   */
+  readonly openRouterKeyMissing?: () => boolean
+  /** Which kind of model transcribes dictation now, for the history entry; Parakeet when unset. */
+  readonly transcribedWith?: () => 'parakeet' | 'openrouter'
   readonly getSettings: () => AppSettings
   readonly deliverOutput: (
     request: OutputDeliveryRequest,
@@ -85,6 +105,11 @@ export interface DictationControllerDependencies {
   /** Completed words that output could not deliver. Kept by the app in memory until dismissed. */
   readonly retainOutput?: (entry: HistoryEntry) => void
   readonly publishWidgetState: (snapshot: WidgetSnapshot) => unknown | Promise<unknown>
+  /**
+   * The microphone's level while listening, about every 33 ms, and 0 once listening ends: for the meter that shows it
+   * (`LiveLevel`). Nothing else is published per level; the widget and the window hear when `speaking` changes (#993).
+   */
+  readonly publishLevel?: (level: number) => void
   /** Optional LLM cleanup pass; any failure falls back to the raw transcript. */
   readonly polishTranscript?: (
     text: string,
@@ -116,6 +141,8 @@ interface ActiveSession {
   startedAt: number
   /** Whether the recorder reached listening, independent of its start timestamp. */
   captureStarted: boolean
+  /** Whether a voice is heard, from the levels while listening; made with the first level. */
+  gate?: SpeakingGate
   /** The recording's parts in order: segments emitted while listening, then the tail. */
   readonly parts: RecordingPart[]
   /** The whole recording's length, once it has stopped. */
@@ -124,6 +151,8 @@ interface ActiveSession {
   kept: boolean
   /** Try again has been pressed for this recording. */
   retried: boolean
+  /** `local` once Transcribe on this computer sent a kept recording to the speech model here (ADR-0160). */
+  route?: 'local'
   /** Why the recording was kept, so a cancelled Try again can return to it. */
   keptCode?: TranscriptionErrorCode
   /** Whether the kept error being shown came from a Try again, so a cancelled one says the same. */
@@ -161,6 +190,7 @@ const ERROR_MESSAGES = Object.freeze({
   MIC_START_FAILED: msg`The microphone could not be started.`,
   MIC_NOT_SET_UP: MICROPHONE_NOT_SET_UP_DETAIL,
   SPEECH_MODEL_NOT_READY: SPEECH_MODEL_NOT_READY_DETAIL,
+  OPENROUTER_KEY_MISSING: OPENROUTER_KEY_MISSING_DETAIL,
   RECORDING_FAILED: msg`The recording could not be completed.`,
   NO_SPEECH: msg`No speech was detected.`,
   ...TRANSCRIPTION_ERROR_DETAIL,
@@ -217,9 +247,18 @@ function isTerminal(state: DictationState): boolean {
   return state.status === 'success' || state.status === 'cancelled' || state.status === 'error'
 }
 
+const TRANSCRIPTION_FAILURE_CODES: Partial<Record<TranscriptionFailureReason, WidgetErrorCode>> = {
+  'model-not-ready': 'TRANSCRIPTION_MODEL_NOT_READY',
+  'no-key': 'TRANSCRIPTION_NO_KEY',
+  unauthorized: 'TRANSCRIPTION_KEY_REJECTED',
+  billing: 'TRANSCRIPTION_NO_CREDIT',
+  'rate-limited': 'TRANSCRIPTION_RATE_LIMITED',
+  network: 'TRANSCRIPTION_OFFLINE',
+  'model-unavailable': 'TRANSCRIPTION_MODEL_GONE',
+}
+
 function transcriptionFailureCode(error: unknown): WidgetErrorCode {
-  if (error instanceof TranscriptionError && error.reason === 'model-not-ready') return 'TRANSCRIPTION_MODEL_NOT_READY'
-  return 'TRANSCRIPTION_FAILED'
+  return (error instanceof TranscriptionError ? TRANSCRIPTION_FAILURE_CODES[error.reason] : undefined) ?? 'TRANSCRIPTION_FAILED'
 }
 
 function classifyStartFailure(error: unknown): ControllerErrorCode {
@@ -241,6 +280,8 @@ export class DictationController {
   private lifecycleToken = 0
   private resetTimer: unknown
   private disposed = false
+  /** The level the meter was last given. */
+  private level = 0
 
   private readonly platform: SottoPlatform
   private readonly now: () => number
@@ -280,7 +321,7 @@ export class DictationController {
       const publication = this.dependencies.publishWidgetState({
         status: 'idle',
         ...cachedWidgetPresentation(settings),
-        shortcut: settings.hotkey,
+        shortcut: startShortcut(settings),
         cancellable: false,
       })
       void Promise.resolve(publication).catch(() => undefined)
@@ -289,21 +330,22 @@ export class DictationController {
     }
   }
 
-  prewarm(): Promise<void> {
-    if (this.disposed || this.isActive()) return Promise.resolve()
-    const load = this.dependencies.transcriber.load
-    if (load === undefined) return Promise.resolve()
+  prewarm(enabled = true): Promise<void> {
+    if (this.disposed) return Promise.resolve()
+    this.dependencies.audioCapture?.setEnabled(enabled)
+    if (!enabled || this.isActive()) return Promise.resolve()
 
-    try {
-      return Promise.resolve(
-        this.dependencies.transcriber.load?.({}),
-      ).then(
-        () => undefined,
-        () => undefined,
-      )
-    } catch {
-      return Promise.resolve()
-    }
+    // Each preparation is independent: a failed audio graph or cue must not
+    // prevent loading the transcriber, or make a background warm-up report an error.
+    return Promise.allSettled([
+      Promise.resolve().then(() => this.disposed ? undefined : this.dependencies.audioCapture?.prewarm()),
+      Promise.resolve().then(() => this.disposed ? undefined : this.dependencies.transcriber.load?.({})),
+      Promise.resolve().then(() => {
+        if (!this.disposed && this.dependencies.getSettings().soundCues) {
+          return this.dependencies.cuePlayer?.prepare?.()
+        }
+      }),
+    ]).then(() => undefined)
   }
 
   start(): Promise<void> {
@@ -353,6 +395,11 @@ export class DictationController {
       this.fail(session, 'MIC_NOT_SET_UP')
       return Promise.resolve()
     }
+    // OpenRouter transcribes and has no key to do it with: record nothing, and say where the key goes (ADR-0160).
+    if (this.dependencies.openRouterKeyMissing?.() === true) {
+      this.fail(session, 'OPENROUTER_KEY_MISSING')
+      return Promise.resolve()
+    }
     // The speech model is still downloading or did not start: record nothing rather than keep
     // audio for a model that may be minutes away (ADR-0071).
     if (this.dependencies.speechModelReady?.() === false) {
@@ -363,7 +410,12 @@ export class DictationController {
     try {
       session.recorder = this.dependencies.createRecorder({
         ...(settings.microphoneId === null ? {} : { selectedDeviceId: settings.microphoneId }),
-        maxRecordingSeconds: settings.maxRecordingSeconds,
+        ...(settings.maxRecordingSeconds === null ? {} : { maxRecordingSeconds: settings.maxRecordingSeconds }),
+        onPermissionWaiting: (waiting) => {
+          if (this.isCurrent(session) && !session.stopClaimed) {
+            this.dispatch({ type: 'PERMISSION_WAIT_CHANGED', sessionId: session.id, waiting }, session)
+          }
+        },
         onLevel: (level) => this.handleLevel(session, level),
         onDurationLimit: (result) => this.handleDurationLimit(session, result),
         onDeviceUnavailable: () => this.handleDeviceUnavailable(session),
@@ -379,11 +431,11 @@ export class DictationController {
   }
 
   stop(): Promise<void> {
+    markDictationTiming('controller-stop-received')
     const session = this.session
     if (session !== null && this.state.status === 'requesting-permission') {
-      // Remember Stop without finalizing audio or starting transcription.
       session.stopClaimed = true
-      return Promise.resolve()
+      return this.cancel()
     }
     if (session === null || this.state.status !== 'listening') {
       return session?.processing ?? Promise.resolve()
@@ -396,7 +448,9 @@ export class DictationController {
       this.playCue(session, 'stop')
       let result: AudioRecordingResult | null
       try {
+        markDictationTiming('recorder-stop-started')
         result = await recorder.stop()
+        markDictationTiming('recorder-stop-resolved')
       } catch {
         if (this.isCurrent(session)) this.fail(session, 'RECORDING_FAILED')
         return
@@ -423,8 +477,11 @@ export class DictationController {
     return this.start()
   }
 
-  /** Sends the parts of a kept recording that have no text yet, then finishes the dictation. */
-  retry(): Promise<void> {
+  /**
+   * Sends the parts of a kept recording that have no text yet, then finishes the dictation. `local` sends them to the
+   * speech model on this computer while OpenRouter transcribes dictation: Transcribe on this computer (ADR-0160).
+   */
+  retry(route?: 'local'): Promise<void> {
     const session = this.session
     if (session === null || !session.kept || this.state.status !== 'error' || !this.isCurrent(session)) {
       return Promise.resolve()
@@ -437,10 +494,13 @@ export class DictationController {
     session.acceptProgress = true
     session.processingStage = 'transcribing'
     session.progress = 0
+    // The route of the latest attempt: a plain Try again after Transcribe on this computer goes back to OpenRouter.
+    if (route === undefined) delete session.route
+    else session.route = route
     this.dispatch({ type: 'RETRIED', sessionId: session.id, startedAt: session.startedAt }, session)
     const waiting = session.parts.filter((part) => part.transcript === undefined && part.audio !== null)
     waiting.forEach((part, index) => {
-      part.result = this.sendPart(session, part.audio!, index === waiting.length - 1)
+      part.result = this.sendPart(session, part.audio!, index === waiting.length - 1, route)
     })
     const processing = this.finishRecording(session)
     // Each answer is kept as it arrives, so a part that came back before a
@@ -518,6 +578,7 @@ export class DictationController {
     ++this.lifecycleToken
     this.session = null
     this.clearResetTimer()
+    this.stopLevels(session)
     if (session?.recorder !== undefined) {
       try {
         void session.recorder.cancel().catch(() => undefined)
@@ -537,27 +598,34 @@ export class DictationController {
     } catch {
       // Dispose remains synchronous and best effort.
     }
+    try {
+      void Promise.resolve(this.dependencies.cuePlayer?.dispose?.()).catch(() => undefined)
+    } catch {
+      // Optional cue cleanup cannot prevent capture disposal.
+    }
+    this.dependencies.audioCapture?.dispose()
   }
 
   private async startRecorder(session: ActiveSession): Promise<void> {
     try {
-      await session.recorder?.start()
+      const starting = session.recorder?.start(() => this.recorderReady(session))
+      if (this.isCurrent(session) && !session.stopClaimed) this.playCue(session, 'start')
+      await starting
     } catch (error: unknown) {
       if (this.isCurrent(session)) this.fail(session, classifyStartFailure(error))
       return
     }
-    if (!this.isCurrent(session) || this.state.status !== 'requesting-permission') return
-    if (session.stopClaimed) {
-      await this.cancel()
-      return
-    }
+  }
+
+  private recorderReady(session: ActiveSession): void {
+    if (!this.isCurrent(session) || session.stopClaimed || this.state.status !== 'requesting-permission') return
     session.startedAt = finiteTimestamp(this.now())
     session.captureStarted = true
     this.dispatch(
       { type: 'STARTED', sessionId: session.id, startedAt: session.startedAt },
       session,
     )
-    this.playCue(session, 'start')
+    markDictationTiming('started-dispatched')
   }
 
   private claimStop(session: ActiveSession): boolean {
@@ -595,14 +663,21 @@ export class DictationController {
   private handleSegment(session: ActiveSession, segment: AudioRecordingResult): void {
     if (!this.isCurrent(session) || session.stopClaimed || segment.samples.length === 0) return
     const result = this.sendPart(session, segment.samples, false)
-    session.parts.push({ audio: segment.samples, rms: roundRms(calculateRms(segment.samples)), result })
+    const part: RecordingPart = { audio: segment.samples, rms: roundRms(calculateRms(segment.samples)), result }
+    session.parts.push(part)
+    // Its audio goes as soon as its text is back, so a dictation with no limit holds only the parts still on their way.
+    void result.then((transcript) => {
+      part.transcript ??= transcript
+      part.audio = null
+    }, () => undefined)
   }
 
   /** Sends one part for transcription; the last part sent reports progress. */
-  private sendPart(session: ActiveSession, audio: Float32Array, reportsProgress: boolean): Promise<TranscriptionResult> {
+  private sendPart(session: ActiveSession, audio: Float32Array, reportsProgress: boolean, route?: 'local'): Promise<TranscriptionResult> {
     const result = this.dependencies.transcriber.transcribe({
       sessionId: session.id,
       audio,
+      ...(route === undefined ? {} : { route }),
       ...(reportsProgress
         ? { onProgress: (progress: TranscriptionProgress) => this.handleProgress(session, progress) }
         : {}),
@@ -662,6 +737,7 @@ export class DictationController {
       return
     }
 
+    markDictationTiming('last-segment-transcribed')
     const results = parts.map((part) => part.transcript!)
     const segmentWords = results.map((partial) => countWords(partial.text))
     const segmentRms = parts.map((part) => part.rms)
@@ -692,6 +768,7 @@ export class DictationController {
     if (session.settings.llmFormatting && this.dependencies.polishTranscript !== undefined) {
       // A cleanup call cannot be stopped, so one left running by a cancelled
       // Try again is reused by the next rather than paid for twice.
+      markDictationTiming('cleanup-started')
       if (session.cleanup?.text !== rawText) {
         const pending = this.dependencies.polishTranscript(rawText, {
           segmentWords,
@@ -724,6 +801,7 @@ export class DictationController {
         // The raw transcript is always deliverable without the cleanup pass.
         delete session.abandonWait
       }
+      markDictationTiming('cleanup-returned')
       // A Try again cancelled during cleanup has already returned to its kept recording.
       if (!this.isCurrent(session) || session.attempt !== attempt) return
     }
@@ -743,17 +821,19 @@ export class DictationController {
       createdAt: Math.round(finiteTimestamp(this.now())),
       durationMs: historyDuration(session.durationMs),
       language: result.language,
-      modelPreset: 'parakeet',
+      modelPreset: session.route === 'local' ? 'parakeet' : this.dependencies.transcribedWith?.() ?? 'parakeet',
     }
     let output: DictationOutputResult = 'empty'
     let outputFailure: 'OUTPUT_FAILED' | 'OUTPUT_UNAVAILABLE' | 'DESKTOP_CLIPBOARD_UNAVAILABLE' | undefined
     try {
+      markDictationTiming('delivery-started')
       output = await session.deliverOutput({
         text,
         autoPaste: session.settings.autoPaste,
         pasteDelayMs: session.settings.pasteDelayMs,
         dictationId: session.id,
       })
+      markDictationTiming('delivery-returned')
     } catch {
       outputFailure = 'OUTPUT_FAILED'
     }
@@ -766,7 +846,9 @@ export class DictationController {
     // Every finished dictation is reported: main keeps its numbers always and its text only while history is on.
     // With history off there is no transcript to lose, so a record that could not be kept does not fail the dictation.
     try {
+      markDictationTiming('history-started')
       await this.dependencies.addHistory(entry)
+      markDictationTiming('history-returned')
     } catch {
       if (session.settings.historyEnabled) {
         if (this.isCurrent(session)) this.fail(session, outputFailure ?? 'HISTORY_FAILED')
@@ -782,12 +864,32 @@ export class DictationController {
       { type: 'TRANSCRIBED', sessionId: session.id, text, output },
       session,
     )
-    this.scheduleReset(session)
+    if (output === 'pasted') this.reset(session)
+    else this.scheduleReset(session)
   }
 
+  /**
+   * A level goes to the meter alone, and through the speaking gate, which publishes only when it opens or closes: a
+   * publication redraws the window and crosses to main and the widget, and the level comes about every 33 ms (#993).
+   */
   private handleLevel(session: ActiveSession, level: number): void {
     if (!this.isCurrent(session) || this.state.status !== 'listening') return
-    this.dispatch({ type: 'LEVEL_CHANGED', sessionId: session.id, level }, session)
+    const bounded = safeLevel(level)
+    this.publishLevel(bounded)
+    session.gate ??= new SpeakingGate(speaking => {
+      if (this.isCurrent(session)) this.dispatch({ type: 'SPEAKING_CHANGED', sessionId: session.id, speaking }, session)
+    }, false, { set: this.setTimer, clear: this.clearTimer })
+    session.gate.feed(bounded)
+  }
+
+  private publishLevel(level: number): void {
+    if (level === this.level) return
+    this.level = level
+    try {
+      this.dependencies.publishLevel?.(level)
+    } catch {
+      // The meter is observational and cannot break dictation.
+    }
   }
 
   private handleProgress(session: ActiveSession, progress: TranscriptionProgress): void {
@@ -808,7 +910,14 @@ export class DictationController {
     const next = reduceDictation(this.state, event)
     if (next === this.state) return
     this.state = next
+    if (next.status !== 'listening') this.stopLevels(session)
     this.publish(session)
+  }
+
+  /** Listening is over: the gate's pending close goes, and the meter rests. */
+  private stopLevels(session: ActiveSession | null): void {
+    session?.gate?.dispose()
+    this.publishLevel(0)
   }
 
   /** An error stays until it is dismissed, tried again, or a new dictation starts. */
@@ -872,7 +981,7 @@ export class DictationController {
     }
     const metadata = {
       ...cachedWidgetPresentation(presented),
-      shortcut: session.settings.hotkey,
+      shortcut: startShortcut(session.settings),
       cancellable: session.cancellable && this.isCancellableState(),
     } as const
     const state = this.state
@@ -880,13 +989,14 @@ export class DictationController {
       case 'idle':
         return { status: 'idle', ...metadata, cancellable: false }
       case 'requesting-permission':
-        return { status: state.status, sessionId: state.sessionId, ...metadata }
+        return { status: state.status, sessionId: state.sessionId,
+          ...(state.permissionPending ? { permissionPending: true as const } : {}), ...metadata }
       case 'listening':
         return {
           status: state.status,
           sessionId: state.sessionId,
           startedAt: state.startedAt,
-          level: state.level,
+          speaking: state.speaking,
           ...metadata,
         }
       case 'processing':
@@ -896,6 +1006,7 @@ export class DictationController {
           startedAt: state.startedAt,
           stage: session.processingStage,
           progress: boundedProgress(session.progress),
+          ...(session.route !== 'local' && this.dependencies.transcribedWith?.() === 'openrouter' ? { cloud: true as const } : {}),
           ...metadata,
         }
       case 'success':
@@ -930,20 +1041,23 @@ export class DictationController {
 
   private scheduleReset(session: ActiveSession, token = session.token): void {
     this.clearResetTimer()
-    this.resetTimer = this.setTimer(() => {
-      if (
-        this.disposed ||
-        this.session !== session ||
-        this.lifecycleToken !== token ||
-        !isTerminal(this.state)
-      ) {
-        return
-      }
-      this.resetTimer = undefined
-      this.state = reduceDictation(this.state, { type: 'RESET' })
-      this.publish(session)
-      this.session = null
-    }, session.settings.successDisplayMs)
+    this.resetTimer = this.setTimer(() => this.reset(session, token), session.settings.successDisplayMs)
+  }
+
+  private reset(session: ActiveSession, token = session.token): void {
+    if (
+      this.disposed ||
+      this.session !== session ||
+      this.lifecycleToken !== token ||
+      !isTerminal(this.state)
+    ) {
+      return
+    }
+    this.resetTimer = undefined
+    this.state = reduceDictation(this.state, { type: 'RESET' })
+    markDictationTiming('ready-dispatched')
+    this.publish(session)
+    this.session = null
   }
 
   private clearResetTimer(): void {
@@ -959,11 +1073,14 @@ export class DictationController {
   private playCue(session: ActiveSession, kind: 'start' | 'stop'): void {
     if (!session.settings.soundCues || this.dependencies.cuePlayer === undefined) return
     try {
+      if (kind === 'start') markDictationTiming('start-cue-started')
       const playback =
         kind === 'start'
           ? this.dependencies.cuePlayer.playStart()
           : this.dependencies.cuePlayer.playStop()
-      void Promise.resolve(playback).catch(() => undefined)
+      void Promise.resolve(playback).then(() => {
+        if (kind === 'start') markDictationTiming('start-cue-returned')
+      }, () => undefined)
     } catch {
       // Optional cue failures never change dictation state.
     }

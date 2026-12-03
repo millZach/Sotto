@@ -2,7 +2,13 @@
 
 Accepted by Zach on October 21, 2026 (#1200). An Owl feature (ADR-0072), `iphone-agents-view` in `src/shared/owlFeatures.ts`: a stable host offers none of it, and the phone shows none of it.
 
+Amended November 20, 2026 (#2750): the sheet lists delegated threads on any of the phone's computers, as Tools › Agents does across machines (#1310, #1316). A `delegatedBy` link names its thread by a bare ID on the same computer, by `host:<hostId>:<id>` (a desktop naming a paired host's thread) or by `relay:<client>:<caller>` (a host naming a desktop's thread, either by persistent `host:<hostId>:<id>` or found by its ID on another of the phone's computers). A row on another computer names that computer among its facts and opens there. Delegation's record on the sheet's own computer knows only its own threads, so such a row shows what the thread list says, Working while its turn runs and the Needs you light, and no outcome otherwise, never Unknown by guess; the top bar's count includes it. While the phone cannot reach that computer, its row says **Can’t reach it**, claims no work, request or failure it may no longer have, and adds nothing to what needs the user. Found while fixing Zach's report that agents on other machines did not show (November 20, 2026).
+
+Amended November 24, 2026 (#2582): the phone's Threads list folds delegated threads across computers as well as on the same computer, and never leaks a delegated thread into Working now, Recent, Snoozed or Settled when its delegating parent is settled, held back, on another computer or missing. A delegated thread rolls Working and Needs you ("Waiting in …") up to its top's row across computers; only a reachable delegated thread waiting on the user whose parent is not visible falls back into Needs you so its request remains answerable (ADR-0081).
+
 A thread on the desktop lists its delegated threads (ADR-0081) and its provider's own sub-agents in Tools › Agents. Once #1279 took delegated threads off the phone's thread list, the phone had no way to reach them, or to see what a thread's sub-agents were doing.
+
+Amended October 30, 2026 (#1861): a delegated thread's row says where it runs in the order every thread row and card on the iPhone now uses, provider · project · computer, before its kind of work and model, then its start time. The iPhone UI review found that order mixed from page to page, and Zach chose one order for all of them (`docs/prototypes/iphone-ui-fixes-prototype.html`, section 5, variant A). A sub-agent's row still names only its model. The mark for an agent, on the Agents button, a sub-agent's row and a sub-agent step, is the desktop's Bot rather than two people or a person in a square.
 
 ## What the phone shows
 

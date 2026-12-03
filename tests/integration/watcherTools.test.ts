@@ -1,41 +1,52 @@
 // @vitest-environment node
+import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { readdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { promisify } from 'node:util'
 import { afterEach, expect, it, vi } from 'vitest'
-import { WatcherService } from '../../src/main/agents/watcher'
-import { WATCHER_STOP_PAUSE } from '../../src/main/agents/followups'
+import { createAgentRuntime } from '../../src/main/agents/runtime'
+import { selectWatcherWorkerModels, WatcherService } from '../../src/main/agents/watcher'
+import { antigravityFixture } from '../fixtures/fakeAntigravityFixture'
+import { FakeProviderHost } from '../fixtures/fakeProviderHost'
+import { testCredentials } from '../fixtures/testCredentials'
+import { DEFAULT_SETTINGS } from '../../src/shared/settings'
 import { queueHold } from '../../src/main/agents/watcherSendHolds'
 import { watcherMessageRequests, watcherRequestLine, watcherRequestNote, watcherTextAsTyped } from '../../src/main/agents/watcherRequestNote'
 import { watcherDisplayPrompt } from '../../src/main/agents/watcherMessageDisplay'
 import { WATCHER_WAKE_UP_PROMPT, watcherNewsText } from '../../src/main/agents/watcherNews'
-import { watcherWakeUpNote } from '../../src/main/agents/wakeUp'
+import { isWatcherNews, watcherWakeUpNote } from '../../src/main/agents/wakeUp'
 import { WatcherPhoneService } from '../../src/main/agents/watcherPhone'
 import { RESUME_NOTE } from '../../src/shared/restartResume'
 import type { AgentHostSnapshot, AgentThread, ProviderId } from '../../src/shared/agents'
 import { WatcherToolServer } from '../../src/main/agents/watcherTools'
-import { watcherRecordSchema, watcherToolSchemas } from '../../src/shared/watcher'
+import type { BaseBranchChecks } from '../../src/main/agents/watcherComputedState'
+import { WATCHER_KEPT_ITEMS_MAX, WATCHER_KEPT_RULES_MAX, WATCHER_NOT_GIT_REASON, WATCHER_PARK_TOOL, watcherParkThreadOutputSchema, watcherRecordSchema, watcherToolSchemas, type WatcherThreadTarget } from '../../src/shared/watcher'
 import { countWorkingThreads } from '../../src/shared/workingThreads'
 import { workspaceFixture } from '../fixtures/workspaceFixture'
 import { agentControlFixture } from '../fixtures/agentControlFixture'
 import { deferred } from '../fixtures/deferred'
+import { savedWatcherRecord } from '../fixtures/savedWatcher'
 import { PIXEL_PNG } from '../fixtures/stagedImages'
 import { initializeGitRepository } from '../fixtures/gitRepository'
 import { followupStoreOf, storedFollowups } from '../fixtures/followupQueue'
 import { FollowupStore } from '../../src/main/agents/followups'
 import { watchRoomFixedPoint } from '../fixtures/watcherRoomFixedPoint'
+import { ManualScheduler } from '../fixtures/manualScheduler'
 
-/** These tests run on the real clock: ordinary news waits as long as a question does (#1190's timing has unit tests). */
+/** Ordinary news waits as long as a question does here; #1190's production timing has unit tests. */
 const SHORT_BATCH = { quietMs: 2_000, maxMs: 5_000 }
 
 const cleanups: (() => Promise<void>)[] = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
-async function fixture(history = true, options: { compactAt?: () => number } = {}) {
+async function fixture(history = true, { clock, ...options }: { clock?: ManualScheduler; compactAt?: () => number; settledLookAfterMs?: number; baseBranchChecks?: (url: string) => Promise<BaseBranchChecks>; projectOrigins?: () => Promise<{ projects: { projectId: string; repository: { host: string; owner: string; name: string } | null }[] }> } = {}) {
   const workspace = await workspaceFixture(undefined, { history })
   cleanups.push(workspace.remove)
   const f = await agentControlFixture({ directory: workspace.root, host: workspace.host,
     credentialOptions: { mode: 'unavailable' }, control: { historyEnabled: () => history, watcherEnabled: true } })
   const service = new WatcherService({ ordinaryBatch: SHORT_BATCH, directory: f.root, host: workspace.host, control: f.control,
+    ...clock ? { now: clock.now, schedule: clock.schedule } : {},
     historyEnabled: () => history, ...options })
   const tools = new WatcherToolServer(service)
   workspace.host.useWatcherTools(tools)
@@ -113,7 +124,8 @@ it('creates one current master, attaches exact tools only there, starts and read
   expect(f.control.shell().activeThreadId).toBe(selected)
   expect(await f.tools.mcpServer(result.target.threadId)).toBeUndefined()
   expect(await f.tools.mcpServer(f.id)).toMatchObject({ name: 'sotto_threads' })
-  expect(f.tools.definitions.map(item => item.name).sort()).toEqual(Object.keys(watcherToolSchemas).sort())
+  // Sotto's own question card (#2228) and park_thread join the shared tools; neither asks a paired host anything, so neither is in watcherToolSchemas.
+  expect(f.tools.definitions.map(item => item.name).sort()).toEqual([...Object.keys(watcherToolSchemas), 'ask_user', 'park_thread'].sort())
   expect((await f.tools.call(f.id, 'answer', { approved: true })).structuredContent).toMatchObject({ status: 'refused' })
 })
 
@@ -131,7 +143,7 @@ it('lists host-setup jobs as protected and readable while refusing their mutatio
   expect(await f.call('list_threads', {})).toMatchObject({ status: 'ok', rows: expect.arrayContaining([expect.objectContaining({ target, protected: true })]) })
   expect(await f.call('list_threads', { detail: 'full' })).toMatchObject({ status: 'ok', rows: expect.arrayContaining([expect.objectContaining({ target, protected: true })]) })
   expect(await f.call('read_thread', { target })).toMatchObject({ status: 'ok', messages: [{ text: 'Synthetic host setup progress' }] })
-  const record = f.control.watcherRecord(), commands = f.workspace.adapters.codex.commands.length
+  const record = f.control.watcherRecords.copy(), commands = f.workspace.adapters.codex.commands.length
   for (const name of ['send_to_thread', 'stop_thread', 'settle_thread'] as const) {
     expect(await f.call(name, { requestId: f.requestId, retryKey: randomUUID(), target,
       ...(name === 'send_to_thread' ? { delivery: 'now', text: 'Synthetic forbidden setup instruction' } : {}) }))
@@ -140,7 +152,7 @@ it('lists host-setup jobs as protected and readable while refusing their mutatio
   expect(await f.call('start_thread', { ...f.start(), project: { hostId: target.hostId, projectId: project.id } }))
     .toMatchObject({ status: 'refused', code: 'RESERVED_THREAD' })
   expect(await f.call('read_thread', { target: f.service.state().current!.target })).toMatchObject({ status: 'refused', code: 'RESERVED_THREAD' })
-  expect(f.control.watcherRecord()).toEqual(record)
+  expect(f.control.watcherRecords.copy()).toEqual(record)
   expect(f.workspace.adapters.codex.commands).toHaveLength(commands)
   expect([f.control.shell().activeProjectId, f.control.shell().activeThreadId]).toEqual(selection)
   expect(f.control.watcherSnapshot().threads.find(item => item.id === target.threadId)!.finishedUnread).toBe(unread)
@@ -195,13 +207,12 @@ it('saves at most eight reservations, so a build from before #1183 still reads t
   const f = await fixture()
   for (let started = 1; started <= 11; started++) expect(await f.call('start_thread', f.start())).toMatchObject({ status: 'ok' })
   expect(f.service.startsInFlight()).toBe(11)
-  expect(f.control.watcherRecordView().reservations).toHaveLength(11)
+  expect(f.control.watcherRecords.view().reservations).toHaveLength(11)
   f.service.close(); f.control.dispose(); await f.control.closed()
   // The Watcher record schema before #1183 is this one with at most eight reservations. A record it could not read would
-  // cost that build all of agents.json.
+  // cost that build all of agents.json, and the saved record is the same in Watcher's own file.
   const older = watcherRecordSchema.refine(record => record.reservations.length <= 8)
-  const saved = JSON.parse(await readFile(join(f.root, 'agents.json'), 'utf8')) as { watcher: unknown }
-  expect(older.safeParse(saved.watcher).success).toBe(true)
+  expect(older.safeParse(await savedWatcherRecord(f.root)).success).toBe(true)
   // This build puts back what the file left off, for the threads still working.
   const restored = f.create(), service = new WatcherService({ directory: f.root, control: restored, host: f.workspace.host, historyEnabled: () => true })
   cleanups.push(async () => { service.close(); restored.dispose(); await restored.closed() })
@@ -213,7 +224,7 @@ it('rebuilds the reservations the file left off even when a saved one is pruned 
   const f = await fixture()
   for (let started = 1; started <= 11; started++) expect(await f.call('start_thread', f.start())).toMatchObject({ status: 'ok' })
   f.service.close(); f.control.dispose(); await f.control.closed()
-  const saved = JSON.parse(await readFile(join(f.root, 'agents.json'), 'utf8')) as { watcher: { reservations: { target: { threadId: string } }[] } }
+  const saved = { watcher: (await savedWatcherRecord<{ reservations: { target: { threadId: string } }[] }>(f.root))! }
   expect(saved.watcher.reservations).toHaveLength(8)
   // While Sotto is closed, one thread the file kept finishes: the threads observed at start prune its reservation before
   // Watcher recovers, leaving seven in the record.
@@ -249,10 +260,10 @@ it('refuses pending requests for all delivery modes, refuses wider permissions a
   const native = f.workspace.adapters.codex.state.threads.find(item => item.id === binding.sessionId)!
   native.requests = [{ id: 'synthetic-permission', kind: 'permission', text: 'Synthetic permission', options: [] }]; f.workspace.adapters.codex.emit()
   await f.control.commandShell({ type: 'refresh', provider: 'codex' })
-  const operations = f.control.watcherRecord().operations.length
+  const operations = f.control.watcherRecords.copy().operations.length
   for (const delivery of ['now', 'queue', 'steer']) expect(await f.call('send_to_thread', { requestId: f.requestId, retryKey: randomUUID(), target: first.target, delivery, text: 'Synthetic blocked' }))
     .toMatchObject({ status: 'refused', code: 'PENDING_USER_REQUEST' })
-  expect(f.control.watcherRecord().operations).toHaveLength(operations)
+  expect(f.control.watcherRecords.copy().operations).toHaveLength(operations)
   expect(await f.call('start_thread', { ...f.start(), permission: { kind: 'runtime', mode: 'full-access' } })).toMatchObject({ status: 'refused' })
   expect(f.workspace.adapters.codex.commands.some(item => item.type === 'answer')).toBe(false)
 })
@@ -308,7 +319,7 @@ it('writes no Watcher drafts, machine queues or worker message words with histor
     }
   }
   await inspect(f.root)
-  expect(JSON.parse(await readFile(join(f.root, 'agents.json'), 'utf8')).watcher.operations.length).toBe(2)
+  expect((await savedWatcherRecord<{ operations: unknown[] }>(f.root))!.operations.length).toBe(2)
 })
 
 it('requires a main preview for Stop all, stops only started participants and refuses stale confirmations', async () => {
@@ -330,13 +341,13 @@ it('refuses Stop all preview and confirmation after closing without coordinator 
   const preview = f.service.prepareStopAll()
   if (preview.status !== 'ok') throw new Error('preview refused')
   f.service.close()
-  const record = f.control.watcherRecord(), commands = f.workspace.adapters.codex.commands.length
-  const update = vi.spyOn(f.control, 'updateWatcher'), cancel = vi.spyOn(f.control, 'cancelWatcherQueue'), command = vi.spyOn(f.control, 'commandFromWatcher')
+  const record = f.control.watcherRecords.copy(), commands = f.workspace.adapters.codex.commands.length
+  const update = vi.spyOn(f.control.watcherRecords, 'update'), cancel = vi.spyOn(f.control, 'cancelWatcherQueue'), command = vi.spyOn(f.control, 'commandFromWatcher')
   const latePreview = f.service.prepareStopAll()
   const result = await f.service.stopAll(latePreview.status === 'ok' ? latePreview.confirmationId : preview.confirmationId)
   expect(result).toMatchObject({ status: 'refused', code: 'NOT_CURRENT_WATCHER' })
   expect(latePreview).toMatchObject({ status: 'refused', code: 'NOT_CURRENT_WATCHER' })
-  expect(f.control.watcherRecord()).toEqual(record)
+  expect(f.control.watcherRecords.copy()).toEqual(record)
   expect(f.workspace.adapters.codex.commands).toHaveLength(commands)
   expect(update).not.toHaveBeenCalled()
   expect(cancel).not.toHaveBeenCalled()
@@ -361,9 +372,9 @@ it.each(['expiry', 'capacity'])('prunes unsubmitted Stop all previews by %s and 
     }
     expect(retained.has(oldest.confirmationId)).toBe(false)
     expect(retained.size).toBe(reason === 'expiry' ? 1 : 16)
-    const record = f.control.watcherRecord()
+    const record = f.control.watcherRecords.copy()
     expect(await f.service.stopAll(oldest.confirmationId)).toMatchObject({ status: 'refused', code: 'TARGET_CHANGED' })
-    expect(f.control.watcherRecord()).toEqual(record)
+    expect(f.control.watcherRecords.copy()).toEqual(record)
     expect(f.workspace.adapters.codex.commands.filter(item => item.type === 'interrupt')).toHaveLength(0)
     expect(await f.service.stopAll(latest.confirmationId)).toMatchObject({ status: 'ok', results: [{ target: first.target, status: 'stopped' }] })
     expect(f.workspace.adapters.codex.commands.filter(item => item.type === 'interrupt')).toHaveLength(1)
@@ -391,9 +402,9 @@ it('refuses a Stop all preview when its eligible ownership changes without stopp
   if (preview.status !== 'ok') throw new Error('preview refused')
   expect(preview.targets).toEqual([first.target])
   expect(await f.call('start_thread', f.start())).toMatchObject({ status: 'ok' })
-  const record = f.control.watcherRecord()
+  const record = f.control.watcherRecords.copy()
   expect(await f.service.stopAll(preview.confirmationId)).toMatchObject({ status: 'refused', code: 'TARGET_CHANGED' })
-  expect(f.control.watcherRecord()).toEqual(record)
+  expect(f.control.watcherRecords.copy()).toEqual(record)
   expect(f.workspace.adapters.codex.commands.filter(item => item.type === 'interrupt')).toHaveLength(0)
 })
 
@@ -403,9 +414,9 @@ it('refuses Stop all after the user sends to a previewed worker without changing
   const preview = f.service.prepareStopAll()
   if (preview.status !== 'ok') throw new Error('preview refused')
   await f.control.commandShell({ type: 'manual-send', threadId: first.target.threadId, draftId: randomUUID(), text: 'Synthetic user takeover' })
-  const record = f.control.watcherRecord()
+  const record = f.control.watcherRecords.copy()
   expect(await f.service.stopAll(preview.confirmationId)).toMatchObject({ status: 'refused', code: 'TARGET_CHANGED' })
-  expect(f.control.watcherRecord()).toEqual(record)
+  expect(f.control.watcherRecords.copy()).toEqual(record)
   expect(f.workspace.adapters.codex.commands.filter(item => item.type === 'interrupt')).toHaveLength(0)
 })
 
@@ -423,7 +434,7 @@ it('keeps an existing-thread acknowledgement uncertain without consuming start c
   const result = await f.call('send_to_thread', input)
   expect(result).toMatchObject({ status: 'ok', receipt: { deliveryState: 'uncertain' } })
   expect(f.service.startsInFlight()).toBe(0)
-  expect(JSON.parse(await readFile(join(f.root, 'agents.json'), 'utf8')).watcher.operations.at(-1).deliveryState).toBe('uncertain')
+  expect((await savedWatcherRecord<{ operations: { deliveryState: string }[] }>(f.root))!.operations.at(-1)!.deliveryState).toBe('uncertain')
   const count = spy.mock.calls.length
   expect(await f.call('send_to_thread', input)).toEqual(result)
   expect(spy.mock.calls).toHaveLength(count)
@@ -455,7 +466,7 @@ it('refuses a request appearing during the read without consuming new-thread sta
   expect(f.service.startsInFlight()).toBe(0)
 })
 
-it('fences an admitted send still waiting on a read before targeted Stop', async () => {
+it('fences an admitted send still waiting on a read before targeted Stop, and admits the next one at once', async () => {
   const f = await fixture(), first = await f.call('start_thread', f.start())
   if (first.status !== 'ok' || !('target' in first)) throw new Error('start refused')
   await f.finish(first.target.threadId)
@@ -471,14 +482,15 @@ it('fences an admitted send still waiting on a read before targeted Stop', async
     released.resolve()
     expect(await machine).toMatchObject({ status: 'refused', code: 'REQUEST_NOT_ACTIVE' })
     expect(f.workspace.adapters.codex.commands.some(item => item.type === 'send' && item.text === 'Synthetic stopped preparation')).toBe(false)
+    // Watcher's own Stop voids what it prepared before, not what it sends after (November 29, 2026).
     expect(await f.call('send_to_thread', { requestId: f.requestId, retryKey: randomUUID(), target: first.target, delivery: 'queue', text: 'Synthetic stopped replenishment' }))
-      .toMatchObject({ status: 'refused', code: 'REQUEST_NOT_ACTIVE' })
+      .toMatchObject({ status: 'ok' })
   } finally { released.resolve(); await machine }
 })
 
 it('reports the original reserved creation receipt after process loss before the target exists', async () => {
   const f = await fixture(), input = f.start(), target = { hostId: f.control.hostId()!, threadId: randomUUID() }, operationId = randomUUID(), time = new Date().toISOString()
-  await f.control.updateWatcher(record => {
+  await f.control.watcherRecords.update(record => {
     record.requests.find(item => item.id === f.requestId)!.participants.push({ requestId: f.requestId, target, startedBy: 'watcher', generation: 0, state: 'participating', promptCount: 1 })
     record.operations.push({ id: operationId, requestId: f.requestId, retryKey: input.retryKey,
       digest: createHash('sha256').update(JSON.stringify(['start_thread', watcherToolSchemas.start_thread.input.parse(input)])).digest('hex'), target, action: 'start', generation: 0,
@@ -492,15 +504,27 @@ it('reports the original reserved creation receipt after process loss before the
   expect(f.service.startsInFlight()).toBe(1)
 })
 
-it('serves structured MCP results through a thread-bound loopback token and revokes it', async () => {
+it('serves structured MCP results and object-typed outputSchemas through a thread-bound loopback token and revokes it', async () => {
   const f = await fixture(), server = await f.tools.mcpServer(f.id)
   const headers = { 'Content-Type': 'application/json', Authorization: server!.headers[0]!.value }
+  const listedResponse = await fetch(server!.url, { method: 'POST', headers, body: JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'tools/list' }) })
+  const listed = await listedResponse.json() as { result: { tools: { name: string; inputSchema: { type?: string }; outputSchema?: { type?: string } }[] } }
+  expect(listed.result.tools.length).toBeGreaterThan(0)
+  for (const tool of listed.result.tools) {
+    expect(tool.inputSchema.type, `${tool.name}.inputSchema`).toBe('object')
+    expect(tool.outputSchema?.type, `${tool.name}.outputSchema`).toBe('object')
+  }
   const response = await fetch(server!.url, { method: 'POST', headers,
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_projects', arguments: {} } }) })
   const frame = await response.json() as { result: { structuredContent: unknown } }
   expect(watcherToolSchemas.list_projects.output.parse(frame.result.structuredContent).status).toBe('ok')
+  const refusedResponse = await fetch(server!.url, { method: 'POST', headers,
+    body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'read_thread', arguments: { target: { hostId: f.control.hostId()!, threadId: randomUUID() } } } }) })
+  const refusedFrame = await refusedResponse.json() as { result: { isError?: boolean; structuredContent: unknown } }
+  expect(refusedFrame.result.isError).toBe(true)
+  expect(watcherToolSchemas.read_thread.output.parse(refusedFrame.result.structuredContent).status).toBe('refused')
   f.tools.revoke(f.id)
-  expect((await fetch(server!.url, { method: 'POST', headers, body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }) })).status).toBe(401)
+  expect((await fetch(server!.url, { method: 'POST', headers, body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/list' }) })).status).toBe(401)
 })
 
 
@@ -530,7 +554,7 @@ it('delivers a continuation queued before a stop under a request of its own, whi
 it('delivers a continuation under its own request when the request it was queued for closed while it waited (#1184)', async () => {
   const f = await fixture()
   expect((await f.control.commandShell({ type: 'queue-followup', threadId: f.id, draftId: randomUUID(), text: 'Synthetic continuation of a closed request' })).error).toBeNull()
-  await f.control.updateWatcher(record => { const request = record.requests.find(item => item.id === f.requestId)!; request.state = 'closed'; request.closedAt = new Date().toISOString() })
+  await f.control.watcherRecords.update(record => { const request = record.requests.find(item => item.id === f.requestId)!; request.state = 'closed'; request.closedAt = new Date().toISOString() })
   await f.finish(f.id)
   await vi.waitFor(() => expect(f.workspace.adapters.codex.commands.some(item => item.type === 'send' && item.text.startsWith('Synthetic continuation of a closed request'))).toBe(true))
   const fresh = f.service.state().requests.find(item => item.id !== f.requestId)!
@@ -605,7 +629,7 @@ it('gives a continuation an older build left holding its refused message a reque
   await vi.waitFor(() => expect(f.control.shell().followups!.find(item => item.text === text)?.status).toBe('failed'), { timeout: 30_000 })
   // A build from before #1184 kept the refused message on the continuation; this one clears it, so it is put back.
   const refused = randomUUID()
-  await f.control.updateWatcher(record => { record.requests.find(item => item.id === f.requestId)!.userFollowups!.find(item => item.draftId === draftId)!.messageId = refused })
+  await f.control.watcherRecords.update(record => { record.requests.find(item => item.id === f.requestId)!.userFollowups!.find(item => item.draftId === draftId)!.messageId = refused })
   expect((await f.control.commandShell({ type: 'interrupt', threadId: f.id })).error).toBeNull()
   expect(f.service.state().requests.find(item => item.id === f.requestId)?.state).toBe('stopped')
   expect((await f.control.commandShell({ type: 'resume-followups', threadId: f.id })).error).toBeNull()
@@ -626,17 +650,17 @@ it('keeps a refused delivery’s request that a takeover took as its boundary me
   vi.spyOn(codex, 'execute').mockImplementation(async command => {
     if (command.type !== 'send' || !command.text.startsWith(text)) return execute(command)
     // While the send is on its way, a takeover of a watched thread records the newest request as its boundary.
-    const newest = f.control.watcherRecord().requests.find(item => item.rootUserMessageId === command.messageId)!.id
-    await f.control.updateWatcher(record => { record.localTakeovers = [...record.localTakeovers ?? [], { target: { hostId: f.control.hostId()!, threadId: randomUUID() }, at: new Date().toISOString(), lastRequestId: newest }] })
+    const newest = f.control.watcherRecords.copy().requests.find(item => item.rootUserMessageId === command.messageId)!.id
+    await f.control.watcherRecords.update(record => { record.localTakeovers = [...record.localTakeovers ?? [], { target: { hostId: f.control.hostId()!, threadId: randomUUID() }, at: new Date().toISOString(), lastRequestId: newest }] })
     return { accepted: false, error: 'Synthetic definite refusal.' }
   })
-  await f.control.updateWatcher(record => { const request = record.requests.find(item => item.id === f.requestId)!; request.state = 'stopped'; request.closedAt = new Date().toISOString() })
+  await f.control.watcherRecords.update(record => { const request = record.requests.find(item => item.id === f.requestId)!; request.state = 'stopped'; request.closedAt = new Date().toISOString() })
   expect((await f.control.commandShell({ type: 'queue-followup', threadId: f.id, draftId: randomUUID(), text })).error).toBeNull()
   await f.finish(f.id)
   await vi.waitFor(() => expect(f.control.shell().followups!.find(item => item.text === text)?.status).toBe('failed'), { timeout: 30_000 })
-  const anchored = f.control.watcherRecord().localTakeovers!.at(-1)!.lastRequestId
+  const anchored = f.control.watcherRecords.copy().localTakeovers!.at(-1)!.lastRequestId
   expect(anchored).not.toBe(f.requestId)
-  expect(f.control.watcherRecord().requests.some(item => item.id === anchored)).toBe(true)
+  expect(f.control.watcherRecords.copy().requests.some(item => item.id === anchored)).toBe(true)
 })
 
 it('keeps a continuation delivered while its request is active on that request', async () => {
@@ -683,8 +707,8 @@ it('detects a Sotto user instruction sent while the Watcher service was dormant'
   const f = await fixture(), first = await f.call('start_thread', f.start())
   if (first.status !== 'ok' || !('target' in first)) throw new Error('start refused')
   await f.finish(first.target.threadId)
-  expect(f.control.watcherRecord().requests[0]!.participants[0]!.lastUserMessageId).toBeDefined()
-  const baseline = f.control.watcherRecord().requests[0]!.participants[0]!.lastUserMessageId
+  expect(f.control.watcherRecords.copy().requests[0]!.participants[0]!.lastUserMessageId).toBeDefined()
+  const baseline = f.control.watcherRecords.copy().requests[0]!.participants[0]!.lastUserMessageId
   f.service.close()
   expect((await f.control.commandShell({ type: 'manual-send', threadId: first.target.threadId, draftId: randomUUID(), text: 'Synthetic stable-session user instruction' })).error).toBeNull()
   const binding = f.workspace.registry.byThread(first.target.threadId)!
@@ -698,7 +722,7 @@ it('detects a Sotto user instruction sent while the Watcher service was dormant'
   await recovered.recover()
   expect(recovered.state().recoveryNotice).toBeNull()
   // The instruction fences what Watcher had prepared, and the thread stays watched.
-  expect(f.control.watcherRecord().watches![0]!.generation).toBeGreaterThan(0)
+  expect(f.control.watcherRecords.copy().watches![0]!.generation).toBeGreaterThan(0)
   expect(recovered.state().watchedThreads[0]).toMatchObject({ watched: true, participation: [{ state: 'participating' }] })
 })
 
@@ -725,7 +749,7 @@ it('refuses reads and new instructions during provider replacement before changi
 it('fences remove-followup and branch controls as user reconfiguration', async () => {
   const f = await fixture(), first = await f.call('start_thread', f.start())
   if (first.status !== 'ok' || !('target' in first)) throw new Error('start refused')
-  const generation = (threadId: string) => f.control.watcherRecord().watches!.find(watch => watch.target.threadId === threadId)!.generation
+  const generation = (threadId: string) => f.control.watcherRecords.copy().watches!.find(watch => watch.target.threadId === threadId)!.generation
   const before = generation(first.target.threadId)
   f.service.userCommand({ type: 'remove-followup', threadId: first.target.threadId, itemId: randomUUID() }, first.target.threadId, false)
   expect(generation(first.target.threadId)).toBeGreaterThan(before)
@@ -737,72 +761,26 @@ it('fences remove-followup and branch controls as user reconfiguration', async (
   expect(generation(other.target.threadId)).toBeGreaterThan(otherBefore)
 })
 
-// A machine Stop keeps the user's queue whole for their review, paused by Watcher so Resume queue is there to give it.
-const pausedByWatcher = <T extends object>(items: T[]): T[] => items.map(item => ({ ...item, status: 'paused', pausedBy: 'watcher', error: WATCHER_STOP_PAUSE }))
-
-it('keeps preexisting user queues intact when machine Stop interrupts their thread', async () => {
+// Watcher's own Stop is a plain interrupt (Zach, November 29, 2026): it no longer holds the thread's queue for the user's
+// review as Watcher's. What the user had queued waits only as after any interrupted turn, and Resume queue sends it.
+it('pauses the user\'s queue after Watcher\'s own Stop only as any interrupted turn does, not as Watcher\'s hold', async () => {
   const f = await fixture()
   await f.control.commandShell({ type: 'create-thread', projectId: f.project.id, title: 'Synthetic user worker', modelId: f.model.id })
   const threadId = f.control.shell().activeThreadId!
   await f.control.commandShell({ type: 'manual-send', threadId, draftId: randomUUID(), text: 'Synthetic user work' })
   await f.control.commandShell({ type: 'queue-followup', threadId, draftId: randomUUID(), text: 'Synthetic preexisting user queue' })
-  const queued = f.control.shell().followups!.filter(item => item.threadId === threadId)
-  expect(queued).toHaveLength(1)
+  expect(f.control.shell().followups!.filter(item => item.threadId === threadId)).toHaveLength(1)
   expect(await f.call('stop_thread', { requestId: f.requestId, retryKey: randomUUID(), target: { hostId: f.control.hostId()!, threadId } })).toMatchObject({ status: 'ok' })
-  await vi.waitFor(() => expect(f.control.shell().followups!.filter(item => item.threadId === threadId)).toEqual(pausedByWatcher(queued)))
-  expect(f.workspace.adapters.codex.commands.some(item => item.type === 'send' && item.text === 'Synthetic preexisting user queue')).toBe(false)
-})
-
-
-it('pauses news that joins a queue the Watcher stop paused, so the whole queue says why it waits', async () => {
-  const f = await fixture()
-  await f.control.commandShell({ type: 'create-thread', projectId: f.project.id, title: 'Synthetic user worker', modelId: f.model.id })
-  const threadId = f.control.shell().activeThreadId!
-  await f.control.commandShell({ type: 'manual-send', threadId, draftId: randomUUID(), text: 'Synthetic user work' })
-  await f.control.commandShell({ type: 'queue-followup', threadId, draftId: randomUUID(), text: 'Synthetic preexisting user queue' })
-  expect(await f.call('stop_thread', { requestId: f.requestId, retryKey: randomUUID(), target: { hostId: f.control.hostId()!, threadId } })).toMatchObject({ status: 'ok' })
-  await vi.waitFor(() => expect(f.control.shell().followups!.find(item => item.threadId === threadId)?.pausedBy).toBe('watcher'))
-  await f.control.deliverWakeUp(threadId, { pullRequest: { url: 'https://github.com/synthetic/project/pull/6', number: 6, title: 'Synthetic pull request' },
-    startedBy: 'agent', startedAt: new Date().toISOString(), head: null, ended: null, changes: [{ kind: 'checks-passed', count: 1, required: true }] }, { tool: false })
-  await vi.waitFor(() => expect(f.control.shell().followups!.filter(item => item.threadId === threadId).map(item => [item.wakeUp ? 'wake-up' : item.text, item.status, item.pausedBy]))
-    .toEqual([['Synthetic preexisting user queue', 'paused', 'watcher'], ['wake-up', 'paused', 'watcher']]))
-  expect(f.workspace.adapters.codex.commands.some(item => item.type === 'send' && item.text.includes('pull/6'))).toBe(false)
-})
-
-it.each(['persistence', 'queue cleanup'])('keeps saved user prompts waiting when a worker completes during machine Stop %s', async delay => {
-  const f = await fixture()
-  await f.control.commandShell({ type: 'create-thread', projectId: f.project.id, title: 'Synthetic user worker', modelId: f.model.id })
-  const threadId = f.control.shell().activeThreadId!
-  await f.control.commandShell({ type: 'manual-send', threadId, draftId: randomUUID(), text: 'Synthetic user work' })
-  await f.control.commandShell({ type: 'queue-followup', threadId, draftId: randomUUID(), text: 'Synthetic saved user prompt' })
-  const queued = f.control.shell().followups!.filter(item => item.threadId === threadId)
-  const entered = deferred<void>(), release = deferred<void>()
-  let held = false
-  const update = f.control.updateWatcher.bind(f.control), cancel = f.control.cancelWatcherQueue.bind(f.control)
-  const saving = vi.spyOn(f.control, 'updateWatcher').mockImplementation(async change => {
-    const pending = update(change)
-    if (delay === 'persistence' && !held && f.service.preserveUserQueue(threadId)) { held = true; entered.resolve(); await release.promise }
-    await pending
-  })
-  const cancelling = vi.spyOn(f.control, 'cancelWatcherQueue').mockImplementation(async ids => {
-    if (delay === 'queue cleanup' && !held && f.service.preserveUserQueue(threadId)) { held = true; entered.resolve(); await release.promise }
-    await cancel(ids)
-  })
-  const stop = f.call('stop_thread', { requestId: f.requestId, retryKey: randomUUID(), target: { hostId: f.control.hostId()!, threadId } })
-  try {
-    await entered.promise
-    expect(f.service.preserveUserQueue(threadId)).toBe(true)
-    await f.finish(threadId)
-  } finally { release.resolve() }
-  const result = await stop
-  saving.mockRestore(); cancelling.mockRestore()
-  expect(f.workspace.adapters.codex.commands.filter(item => item.type === 'send' && item.text === 'Synthetic saved user prompt')).toHaveLength(0)
-  await vi.waitFor(() => expect(f.control.shell().followups!.filter(item => item.threadId === threadId)).toEqual(pausedByWatcher(queued)))
-  expect(result).toMatchObject({ status: 'ok' })
+  expect(f.service.preserveUserQueue(threadId)).toBe(false)
+  await f.finish(threadId)
+  const queued = () => f.control.shell().followups!.filter(item => item.threadId === threadId)
+  await vi.waitFor(() => expect(queued()).toEqual([expect.objectContaining({ status: 'paused', text: 'Synthetic preexisting user queue' })]))
+  expect(queued()[0]).not.toHaveProperty('pausedBy')
+  expect(queued()[0]!.error).not.toContain('Watcher stopped this thread')
   expect((await f.control.commandShell({ type: 'resume-followups', threadId })).error).toBeNull()
-  await vi.waitFor(() => expect(f.workspace.adapters.codex.commands.filter(item => item.type === 'send' && item.text === 'Synthetic saved user prompt')).toHaveLength(1))
-  expect(f.service.state().watchedThreads.find(item => item.target.threadId === threadId)!.participation[0]!.state).toBe('taken-over')
+  await vi.waitFor(() => expect(f.workspace.adapters.codex.commands.some(item => item.type === 'send' && item.text === 'Synthetic preexisting user queue')).toBe(true))
 })
+
 
 it('automatically sends an ordinary user queue on completion while Watcher has never participated', async () => {
   const f = await fixture()
@@ -817,7 +795,7 @@ it('automatically sends an ordinary user queue on completion while Watcher has n
 
 it('refuses an explicit user Queue before the first actual Watcher Send', async () => {
   const f = await fixture(); await f.finish(f.id)
-  await f.control.updateWatcher(record => { record.requests = [] })
+  await f.control.watcherRecords.update(record => { record.requests = [] })
   expect((await f.control.commandShell({ type: 'queue-followup', threadId: f.id, draftId: randomUUID(), text: 'Synthetic unscoped continuation' })).error).toContain('Send an instruction')
   expect(f.service.state().requests).toEqual([])
   expect(f.control.shell().followups).toEqual([])
@@ -856,7 +834,7 @@ it('replaces the master provider while a worker it started still works, and keep
   expect(f.service.startsInFlight()).toBe(0)
 })
 
-it('changes Watcher’s model with its send queued for a working thread, while a provider change waits for that send (#1325)', async () => {
+it('changes Watcher’s model with its send queued for a working thread, and a provider change hands that send to the new Watcher (#1325, #1735)', async () => {
   const f = await fixture()
   f.workspace.adapters.codex.state.models.push({ ...f.workspace.adapters.codex.state.models[0]!, id: 'fake:other', name: 'Other model' })
   f.workspace.adapters.codex.emit(); await f.control.commandShell({ type: 'refresh', provider: 'codex' })
@@ -865,9 +843,6 @@ it('changes Watcher’s model with its send queued for a working thread, while a
   if (first.status !== 'ok' || !('target' in first)) throw new Error('start refused')
   const queued = await f.call('send_to_thread', { requestId: f.requestId, retryKey: randomUUID(), target: first.target, delivery: 'queue', text: 'Synthetic queued brief' })
   expect(queued).toMatchObject({ status: 'ok', receipt: { deliveryState: 'queued' } })
-  // Watcher's own turn holds the change, and the refusal says so.
-  expect(await f.service.open({ provider: 'codex', modelId: other.id })).toMatchObject({ status: 'refused', code: 'THREAD_BUSY',
-    message: 'Watcher is working. Wait for this turn to finish, or stop it, then change its model or effort. Nothing was changed.' })
   await f.finish(f.id)
   // The fake provider takes the new model as a real one does, so main sees it confirmed.
   const execute = f.workspace.adapters.codex.execute.bind(f.workspace.adapters.codex)
@@ -879,25 +854,122 @@ it('changes Watcher’s model with its send queued for a working thread, while a
   // Resting, Watcher takes the new model while its send waits queued and the thread it started still works.
   expect(await f.service.open({ provider: 'codex', modelId: other.id, reasoningEffort: 'low' })).toMatchObject({ status: 'ok', state: { current: { target: { threadId: f.id } } } })
   expect(f.control.watcherSnapshot().threads.find(thread => thread.id === f.id)!.modelId).toBe(other.id)
-  expect(f.control.watcherRecord().operations.find(item => item.id === (queued as { receipt: { operationId: string } }).receipt.operationId)!.deliveryState).toBe('queued')
-  // A new Watcher could not send that queued brief, so a provider change waits for it and says what to do.
+  expect(f.control.watcherRecords.copy().operations.find(item => item.id === (queued as { receipt: { operationId: string } }).receipt.operationId)!.deliveryState).toBe('queued')
+  // A provider change no longer waits for that queued brief: the new Watcher takes it over, and it goes when its thread's
+  // turn ends, once, under the receipt it was queued with.
   await f.control.commandShell({ type: 'connect', provider: 'claude' })
   const claude = f.control.watcherSnapshot().models.find(item => item.providerId === 'claude' && item.ready)!
-  expect(await f.service.open({ provider: 'claude', modelId: claude.id })).toMatchObject({ status: 'refused', code: 'THREAD_BUSY',
-    message: 'Watcher has a message queued for a thread that is still working, which a new Watcher could not send. Wait until it has gone, or stop it with Stop all, then change its provider. Nothing was changed.' })
-  expect(f.service.state()).toMatchObject({ current: { target: { threadId: f.id } }, history: [] })
+  expect(await f.service.open({ provider: 'claude', modelId: claude.id })).toMatchObject({ status: 'ok', state: { current: { provider: 'claude' } } })
+  expect(f.service.state().history.at(-1)!.target.threadId).toBe(f.id)
+  const operationId = (queued as { receipt: { operationId: string } }).receipt.operationId
+  expect(f.control.watcherRecords.copy().operations.find(item => item.id === operationId)!.deliveryState).toBe('queued')
+  const worker = f.native(first.target.threadId)
+  worker.status = 'idle'; worker.lastTurn = { id: randomUUID(), status: 'completed' }
+  f.workspace.adapters.codex.emit(); await f.control.commandShell({ type: 'refresh', provider: 'codex' })
+  await vi.waitFor(() => expect(f.control.watcherRecords.copy().operations.find(item => item.id === operationId)!.deliveryState).toBe('accepted'))
+  expect(f.native(first.target.threadId).messages.filter(message => message.role === 'user' && message.text.includes('Synthetic queued brief'))).toHaveLength(1)
+})
+
+it('keeps Watcher’s model and effort chosen while it works, from the phone’s open and the desktop’s chip, and takes them before its next turn', async () => {
+  const f = await fixture()
+  f.workspace.adapters.codex.state.models.push({ ...f.workspace.adapters.codex.state.models[0]!, id: 'fake:other', name: 'Other model' })
+  f.workspace.adapters.codex.emit(); await f.control.commandShell({ type: 'refresh', provider: 'codex' })
+  const other = f.control.shell().host.models.find(item => item.providerId === 'codex' && item.id !== f.model.id)!
+  // The fake provider takes a model change as a real one does, so main sees it confirmed.
+  const execute = f.workspace.adapters.codex.execute.bind(f.workspace.adapters.codex)
+  vi.spyOn(f.workspace.adapters.codex, 'execute').mockImplementation(async command => {
+    const thread = f.workspace.adapters.codex.state.threads.find(item => 'threadId' in command && item.id === command.threadId)
+    if (thread && command.type === 'configure-thread') Object.assign(thread, command.modelId ? { modelId: command.modelId } : {}, command.reasoningEffort ? { reasoningEffort: command.reasoningEffort } : {})
+    return execute(command)
+  })
+  const started = await f.call('start_thread', f.start())
+  if (started.status !== 'ok' || !('target' in started)) throw new Error('start refused')
+  // Watcher works, and the worker's finish waits for it as news, as it does every minute or two in use.
+  expect(f.native(f.id).status).toBe('running')
+  await f.finish(started.target.threadId)
+  await vi.waitFor(() => expect(waitingNews(f)).toBeDefined(), { timeout: 15_000 })
+  const session = f.native(f.id).id, before = f.workspace.adapters.codex.commands.length
+  // The phone's change and Settings' go through open: kept for Watcher's next turn, not refused.
+  expect(await f.service.open({ provider: 'codex', modelId: other.id, reasoningEffort: 'low' }))
+    .toMatchObject({ status: 'ok', state: { nextTurnOptions: { modelId: other.id, reasoningEffort: 'low' } } })
+  // A desktop chip names one setting; it joins what waits.
+  expect((await f.control.commandShell({ type: 'configure-thread', threadId: f.id, reasoningEffort: 'high' })).error).toBeNull()
+  expect(f.service.state().nextTurnOptions).toEqual({ modelId: other.id, reasoningEffort: 'high' })
+  expect(new WatcherPhoneService(f.control, f.service).state(false).nextTurnOptions).toEqual({ modelId: other.id, reasoningEffort: 'high' })
+  // Nothing reaches the provider while Watcher works.
+  expect(f.workspace.adapters.codex.commands.slice(before).filter(item => item.type === 'configure-thread')).toEqual([])
+  const watcherThread = () => f.control.watcherSnapshot().threads.find(thread => thread.id === f.id)!
+  expect(watcherThread().modelId).toBe(f.model.id)
+  // Watcher rests: the choice goes first, then the news, so the news turn runs on the new model.
+  await f.finish(f.id)
+  const toWatcher = () => f.workspace.adapters.codex.commands.slice(before).filter(item => 'threadId' in item && item.threadId === session)
+  await vi.waitFor(() => expect(toWatcher().some(item => item.type === 'send')).toBe(true), { timeout: 15_000 })
+  expect(toWatcher().map(item => item.type).filter(type => type === 'configure-thread' || type === 'send').slice(0, 2)).toEqual(['configure-thread', 'send'])
+  expect(toWatcher().find(item => item.type === 'configure-thread')).toMatchObject({ reasoningEffort: 'high' })
+  await vi.waitFor(() => expect(watcherThread()).toMatchObject({ modelId: other.id, reasoningEffort: 'high' }))
+  expect(f.service.state().nextTurnOptions).toBeUndefined()
+})
+
+it('follows a kept change on its way to Watcher’s provider with the choice made meanwhile, even back to the model Watcher ran on', async () => {
+  const f = await fixture()
+  f.workspace.adapters.codex.state.models.push({ ...f.workspace.adapters.codex.state.models[0]!, id: 'fake:other', name: 'Other model' })
+  f.workspace.adapters.codex.emit(); await f.control.commandShell({ type: 'refresh', provider: 'codex' })
+  const other = f.control.shell().host.models.find(item => item.providerId === 'codex' && item.id !== f.model.id)!
+  // The first change waits at the provider until released; each one is taken as a real provider takes it.
+  const held = deferred<void>()
+  let configures = 0
+  const execute = f.workspace.adapters.codex.execute.bind(f.workspace.adapters.codex)
+  vi.spyOn(f.workspace.adapters.codex, 'execute').mockImplementation(async command => {
+    const thread = f.workspace.adapters.codex.state.threads.find(item => 'threadId' in command && item.id === command.threadId)
+    if (thread && command.type === 'configure-thread') {
+      if (++configures === 1) await held.promise
+      Object.assign(thread, command.modelId ? { modelId: command.modelId } : {}, command.reasoningEffort ? { reasoningEffort: command.reasoningEffort } : {})
+    }
+    return execute(command)
+  })
+  const watcherThread = () => f.control.watcherSnapshot().threads.find(thread => thread.id === f.id)!
+  expect(await f.service.open({ provider: 'codex', modelId: other.id })).toMatchObject({ status: 'ok', state: { nextTurnOptions: { modelId: other.id } } })
+  await f.finish(f.id)
+  await vi.waitFor(() => expect(configures).toBe(1))
+  // Back to what Watcher still reports, while the first change is on its way: kept, so it follows rather than being lost.
+  expect(await f.service.open({ provider: 'codex', modelId: f.model.id })).toMatchObject({ status: 'ok', state: { nextTurnOptions: { modelId: f.model.id } } })
+  held.resolve()
+  await vi.waitFor(() => expect(configures).toBe(2))
+  await vi.waitFor(() => expect(watcherThread().modelId).toBe(f.model.id))
+  await vi.waitFor(() => expect(f.service.state().nextTurnOptions).toBeUndefined())
+})
+
+it('keeps showing a kept change whose result the provider never gave, and sends it once', async () => {
+  const f = await fixture()
+  f.workspace.adapters.codex.state.models.push({ ...f.workspace.adapters.codex.state.models[0]!, id: 'fake:other', name: 'Other model' })
+  f.workspace.adapters.codex.emit(); await f.control.commandShell({ type: 'refresh', provider: 'codex' })
+  const other = f.control.shell().host.models.find(item => item.providerId === 'codex' && item.id !== f.model.id)!
+  let configures = 0
+  const execute = f.workspace.adapters.codex.execute.bind(f.workspace.adapters.codex)
+  vi.spyOn(f.workspace.adapters.codex, 'execute').mockImplementation(async command => {
+    if (command.type === 'configure-thread') { configures++; return { accepted: false, uncertain: true } }
+    return execute(command)
+  })
+  expect(await f.service.open({ provider: 'codex', modelId: other.id })).toMatchObject({ status: 'ok' })
+  await f.finish(f.id)
+  await vi.waitFor(() => expect(configures).toBe(1))
+  // Main keeps it and asks again before Watcher's next turn: the chips keep the choice, and nothing says it failed.
+  await vi.waitFor(() => expect(f.control.settingsUnconfirmed(f.id)).toBe(true))
+  await f.control.commandShell({ type: 'refresh', provider: 'codex' })
+  expect(f.service.state()).toMatchObject({ nextTurnOptions: { modelId: other.id }, recoveryNotice: null })
+  expect(configures).toBe(1)
 })
 
 it('changes Watcher’s provider at rest when its only queued send waits for the user’s review, not a working thread', async () => {
   const f = await fixture(), first = await f.call('start_thread', f.start())
   if (first.status !== 'ok' || !('target' in first)) throw new Error('start refused')
-  const queued = await f.call('send_to_thread', { requestId: f.requestId, retryKey: randomUUID(), target: first.target, delivery: 'queue', text: 'Synthetic GO MERGE' })
+  const queued = await f.call('send_to_thread', { requestId: f.requestId, retryKey: randomUUID(), target: first.target, delivery: 'queue', text: 'Synthetic queued follow-up' })
   expect(queued).toMatchObject({ status: 'ok', receipt: { deliveryState: 'queued' } })
   // The worker's turn ends without confirming it finished: its queue waits for the user, and the send with it, for good.
   const worker = f.native(first.target.threadId)
   worker.status = 'idle'; worker.lastTurn = { id: randomUUID(), status: 'interrupted' }
   f.workspace.adapters.codex.emit(); await f.control.commandShell({ type: 'refresh', provider: 'codex' })
-  await vi.waitFor(() => expect(f.control.shell().followups?.find(item => item.text === 'Synthetic GO MERGE')?.status).toBe('paused'))
+  await vi.waitFor(() => expect(f.control.shell().followups?.find(item => item.text === 'Synthetic queued follow-up')?.status).toBe('paused'))
   await f.finish(f.id)
   await f.control.commandShell({ type: 'connect', provider: 'claude' })
   const claude = f.control.watcherSnapshot().models.find(item => item.providerId === 'claude' && item.ready)!
@@ -905,25 +977,6 @@ it('changes Watcher’s provider at rest when its only queued send waits for the
   expect(await f.service.open({ provider: 'claude', modelId: claude.id })).toMatchObject({ status: 'ok' })
   expect(f.service.state().current!.provider).toBe('claude')
   expect(f.service.state().history.at(-1)!.target.threadId).toBe(f.id)
-})
-
-it('counts a queued send toward a provider change only while its prompt can still go: not unconfirmed, nor behind a failed wake-up', async () => {
-  const f = await fixture(), first = await f.call('start_thread', f.start())
-  if (first.status !== 'ok' || !('target' in first)) throw new Error('start refused')
-  const queued = await f.call('send_to_thread', { requestId: f.requestId, retryKey: randomUUID(), target: first.target, delivery: 'queue', text: 'Synthetic GO MERGE' })
-  if (queued.status !== 'ok' || !('receipt' in queued)) throw new Error('queue refused')
-  const operationId = queued.receipt.operationId
-  // Behind a working thread's turn, it waits, and holds a replacement.
-  expect(f.control.watcherQueuedSendsWaiting().has(operationId)).toBe(true)
-  type Items = { items: { id: string; threadId: string; status: string; wakeUp?: boolean; watcherOperationId?: string | undefined }[] }
-  const change = (update: (state: Items) => void) => (followupStoreOf(f.control) as unknown as { change(update: (state: Items) => void): Promise<void> }).change(update)
-  const own = (state: Items) => state.items.find(item => item.watcherOperationId === operationId)!
-  // A restart between the queue's claim and the outbox leaves it unconfirmed: it cannot go as it is, and holds nothing.
-  await change(state => { own(state).status = 'uncertain' })
-  expect(f.control.watcherQueuedSendsWaiting().has(operationId)).toBe(false)
-  // Queued again, but behind a wake-up that failed and waits for the user's review, it cannot go either.
-  await change(state => { own(state).status = 'queued'; state.items.unshift({ ...own(state), id: randomUUID(), wakeUp: true, status: 'failed', watcherOperationId: undefined }) })
-  expect(f.control.watcherQueuedSendsWaiting().has(operationId)).toBe(false)
 })
 
 it('changes Watcher’s model or effort while a send to another thread has been unconfirmed for days, set aside and through a restart, as Settings asks (#1325)', async () => {
@@ -944,15 +997,15 @@ it('changes Watcher’s model or effort while a send to another thread has been 
   const sent = await f.call('send_to_thread', { requestId: f.requestId, retryKey: randomUUID(), target: first.target, delivery: 'now', text: 'Synthetic lost brief' })
   expect(sent).toMatchObject({ receipt: { deliveryState: 'uncertain' } })
   const operationId = (sent as { receipt: { operationId: string } }).receipt.operationId
-  await f.control.updateWatcher(record => { Object.assign(record.operations.find(item => item.id === operationId)!, { createdAt: '2026-10-20T19:32:52.723Z', updatedAt: '2026-10-20T19:33:12.949Z' }) })
+  await f.control.watcherRecords.update(record => { Object.assign(record.operations.find(item => item.id === operationId)!, { createdAt: '2026-10-20T19:32:52.723Z', updatedAt: '2026-10-20T19:33:12.949Z' }) })
   await f.finish(f.id)
   // Watcher rests. A send to another thread that nothing can settle never holds its own model or effort.
   expect(await f.service.open({ provider: 'codex', modelId: other.id, reasoningEffort: 'low' })).toMatchObject({ status: 'ok', state: { current: { target: { threadId: f.id } } } })
   expect(f.control.watcherSnapshot().threads.find(thread => thread.id === f.id)!.modelId).toBe(other.id)
-  expect(f.control.watcherRecord().operations.find(item => item.id === operationId)!.deliveryState).toBe('uncertain')
+  expect(f.control.watcherRecords.copy().operations.find(item => item.id === operationId)!.deliveryState).toBe('uncertain')
   // Set aside in its own thread, as the owner's were, then Sotto restarts: loading reads the delivery as unconfirmed again
   // and marks the send so once more, and the change still goes through.
-  const draftId = f.control.watcherRecord().operations.find(item => item.id === operationId)!.draftId!
+  const draftId = f.control.watcherRecords.copy().operations.find(item => item.id === operationId)!.draftId!
   expect((await f.control.commandShell({ type: 'set-aside-send', threadId: first.target.threadId, draftId })).error).toBeNull()
   f.service.close(); await f.tools.close(); f.control.dispose(); await f.control.closed()
   const control = f.create(), service = new WatcherService({ directory: f.root, host: f.workspace.host, control, historyEnabled: () => true })
@@ -960,7 +1013,7 @@ it('changes Watcher’s model or effort while a send to another thread has been 
   cleanups.push(async () => { service.close(); await tools.close(); control.dispose(); await control.closed() })
   await control.start(); await control.commandShell({ type: 'connect', provider: 'codex' }); await service.recover()
   expect(control.watcherSendRecords().deliveries.find(item => item.draftId === draftId)).toMatchObject({ status: 'uncertain', setAside: true })
-  expect(control.watcherRecord().operations.find(item => item.id === operationId)!.deliveryState).toBe('uncertain')
+  expect(control.watcherRecords.copy().operations.find(item => item.id === operationId)!.deliveryState).toBe('uncertain')
   expect(await service.open({ provider: 'codex', modelId: f.model.id, reasoningEffort: 'low' })).toMatchObject({ status: 'ok', state: { current: { target: { threadId: f.id } } } })
   expect(control.watcherSnapshot().threads.find(thread => thread.id === f.id)!.modelId).toBe(f.model.id)
 })
@@ -974,7 +1027,7 @@ it('lets a Watcher send whose prompt the user set aside hold nothing open, while
     command.type === 'send' && command.text === 'Synthetic unconfirmed brief' ? { accepted: false, uncertain: true } : native(command))
   const sent = await f.call('send_to_thread', { requestId: f.requestId, retryKey: randomUUID(), target: first.target, delivery: 'now', text: 'Synthetic unconfirmed brief' })
   expect(sent).toMatchObject({ receipt: { deliveryState: 'uncertain' } })
-  const operation = f.control.watcherRecord().operations.find(item => item.id === (sent as { receipt: { operationId: string } }).receipt.operationId)!
+  const operation = f.control.watcherRecords.copy().operations.find(item => item.id === (sent as { receipt: { operationId: string } }).receipt.operationId)!
   const settle = () => f.call('settle_thread', { requestId: f.requestId, retryKey: randomUUID(), target: first.target })
   expect(await settle()).toMatchObject({ status: 'refused', code: 'DELIVERY_UNCERTAIN' })
   // Continue with a new message, in the worker's own thread: Sotto will never send that prompt again.
@@ -984,11 +1037,11 @@ it('lets a Watcher send whose prompt the user set aside hold nothing open, while
   await f.finish(first.target.threadId)
   expect(await settle()).not.toMatchObject({ code: 'DELIVERY_UNCERTAIN' })
   // Nothing proves it arrived, so its receipt still says so.
-  expect(f.control.watcherRecord().operations.find(item => item.id === operation.id)!.deliveryState).toBe('uncertain')
+  expect(f.control.watcherRecords.copy().operations.find(item => item.id === operation.id)!.deliveryState).toBe('uncertain')
 })
 
 
-it('refuses settle_thread while sub-agents still work or are not known to have ended, as Settle finished threads counts them', async () => {
+it('refuses settle_thread while sub-agents still work or are not known to have ended', async () => {
   const f = await fixture(), first = await f.call('start_thread', f.start())
   if (first.status !== 'ok' || !('target' in first)) throw new Error('start refused')
   await f.finish(first.target.threadId)
@@ -1031,6 +1084,82 @@ it('refuses settle_thread while its last turn still reads running, or while a th
   expect(await settle()).toMatchObject({ status: 'ok' })
 })
 
+it.each([false, true])('leaves Watcher read markers untouched when a descendant refuses settlement (already read: %s)', async alreadyRead => {
+  const f = await fixture(), first = await f.call('start_thread', f.start())
+  if (first.status !== 'ok' || !('target' in first)) throw new Error('start refused')
+  await f.finish(first.target.threadId)
+  const child = randomUUID(), target = { hostId: first.target.hostId, threadId: child }
+  expect((await f.control.commandShell({ type: 'create-thread', threadId: child, projectId: f.project.id, modelId: f.model.id,
+    title: 'Synthetic busy child', workingCopy: 'shared' })).error).toBeNull()
+  await f.workspace.host.setDelegatedBy(child, first.target.threadId)
+  expect((await f.control.commandShell({ type: 'manual-send', threadId: child, draftId: randomUUID(), text: 'Synthetic unseen work' })).error).toBeNull()
+  if (alreadyRead) {
+    expect(await f.call('read_thread', { target })).toMatchObject({ status: 'ok' })
+    await f.control.watcherRecords.update(record => { record.reads.find(item => item.target.threadId === child)!.readAt = '2026-01-01T00:00:00.000Z' })
+  }
+  const reads = structuredClone(f.control.watcherRecords.copy().reads)
+  expect(reads.some(item => item.target.threadId === child)).toBe(alreadyRead)
+  expect(await f.call('settle_thread', { requestId: f.requestId, retryKey: randomUUID(), target: first.target }))
+    .toMatchObject({ status: 'refused', code: 'BACKGROUND_WORK_RUNNING' })
+  expect(f.control.watcherRecords.copy().reads).toEqual(reads)
+})
+
+it.each(['completed', 'busy', 'cached', 'disconnected', 'new-turn', 'writer-turn'] as const)('refreshes only blocking descendants before settlement: %s', async outcome => {
+  const f = await fixture(), first = await f.call('start_thread', f.start())
+  if (first.status !== 'ok' || !('target' in first)) throw new Error('start refused')
+  await f.finish(first.target.threadId)
+  const child = randomUUID(), idle = randomUUID()
+  for (const [id, title] of [[child, 'Synthetic blocking child'], [idle, 'Synthetic idle child']] as const) {
+    expect((await f.control.commandShell({ type: 'create-thread', threadId: id, projectId: f.project.id, modelId: f.model.id, title, workingCopy: 'shared' })).error).toBeNull()
+    await f.workspace.host.setDelegatedBy(id, first.target.threadId)
+  }
+  expect((await f.control.commandShell({ type: 'manual-send', threadId: child, draftId: randomUUID(), text: 'Synthetic delegated brief' })).error).toBeNull()
+  // Only the provider has the completion: the coordinator's child still says running at the settle preflight.
+  const native = f.native(child)
+  native.status = 'idle'; native.lastTurn = { id: randomUUID(), status: outcome === 'busy' ? 'running' : 'completed' }
+  if (outcome === 'disconnected') native.clientConnected = false
+  expect(f.control.watcherSnapshot().threads.find(thread => thread.id === child)!.status).toBe('running')
+  const read = f.workspace.host.watcherRead.bind(f.workspace.host), entered = deferred<void>(), release = deferred<void>()
+  const refresh = vi.spyOn(f.workspace.host, 'watcherRead').mockImplementation(async (id, after, limit) => {
+    entered.resolve()
+    if (outcome === 'new-turn') await release.promise
+    const result = await read(id, after, limit)
+    return outcome === 'cached' && result ? { ...result, availability: 'unavailable' } : result
+  })
+  if (outcome === 'writer-turn') {
+    const commandFromWatcher = f.control.commandFromWatcher.bind(f.control)
+    vi.spyOn(f.control, 'commandFromWatcher').mockImplementation(async (command, origin) => {
+      if (command.type === 'settle-thread') {
+        native.messages.push({ id: randomUUID(), role: 'user', text: 'Synthetic instruction before the write', createdAt: new Date().toISOString() })
+        f.workspace.adapters.codex.emit()
+        await f.control.commandShell({ type: 'refresh', provider: 'codex' })
+      }
+      return commandFromWatcher(command, origin)
+    })
+  }
+  const reads = structuredClone(f.control.watcherRecords.copy().reads)
+  const pending = f.call('settle_thread', { requestId: f.requestId, retryKey: randomUUID(), target: first.target })
+  if (outcome === 'new-turn') {
+    await entered.promise
+    native.messages.push({ id: randomUUID(), role: 'user', text: 'Synthetic newer instruction', createdAt: new Date().toISOString() })
+    // Even a newer turn that has already finished cannot be put aside by the older settle.
+    native.lastTurn = { id: native.messages.at(-1)!.id, status: 'completed' }
+    release.resolve()
+  }
+  const result = await pending
+  expect(f.control.watcherRecords.copy().reads).toEqual(reads)
+  expect(refresh.mock.calls.map(([id]) => id)).toEqual([child])
+  expect(result).toMatchObject(outcome === 'completed' ? { status: 'ok' } : { status: 'refused', code: outcome === 'busy' ? 'BACKGROUND_WORK_RUNNING'
+    : outcome === 'new-turn' || outcome === 'writer-turn' ? 'TARGET_CHANGED' : 'HISTORY_UNAVAILABLE' })
+  if (result.status === 'refused') {
+    expect(result.message).toContain(child)
+    expect(result.message).toContain('Synthetic blocking child')
+    if (outcome === 'busy') expect(result.message).toContain('lastTurn.status=running')
+    if (outcome === 'cached' || outcome === 'disconnected') expect(result.message).toContain('unavailable')
+  }
+  expect(Boolean(f.control.watcherSnapshot().threads.find(thread => thread.id === first.target.threadId)!.workspaceSettledAt)).toBe(outcome === 'completed')
+})
+
 it('refunds a coordinator preparation refusal returned as a failed result', async () => {
   const f = await fixture(), first = await f.call('start_thread', f.start())
   if (first.status !== 'ok' || !('target' in first)) throw new Error('start refused')
@@ -1040,6 +1169,17 @@ it('refunds a coordinator preparation refusal returned as a failed result', asyn
   expect(await f.call('send_to_thread', { requestId: f.requestId, retryKey: randomUUID(), target: first.target, delivery: 'now', text: 'Synthetic preparation refused' }))
     .toMatchObject({ status: 'refused', code: 'PROVIDER_UNAVAILABLE', receipt: { deliveryState: 'failed' } })
   expect(f.service.state().requests[0]!.participants[0]!.promptCount).toBe(1)
+})
+
+it('answers a start whose first prompt the provider refused with the provider\'s own words (#2778)', async () => {
+  const f = await fixture()
+  const native = f.workspace.adapters.codex.execute.bind(f.workspace.adapters.codex)
+  const refusal = 'Synthetic refusal: start the prompt with a listed skill. Nothing was sent.'
+  vi.spyOn(f.workspace.adapters.codex, 'execute').mockImplementation(async command => { if (command.type === 'send') throw new Error(refusal); return native(command) })
+  const input = f.start()
+  expect(await f.call('start_thread', input)).toMatchObject({ status: 'refused', code: 'PROVIDER_UNAVAILABLE', message: refusal, receipt: { deliveryState: 'failed' } })
+  // The record keeps only the code, so a retry of the same call reads it back without the words.
+  expect(await f.call('start_thread', input)).toMatchObject({ status: 'refused', code: 'PROVIDER_UNAVAILABLE', message: 'The operation could not be completed. Read its receipt before trying again.' })
 })
 
 it('keeps an unacknowledged native Stop uncertain in its original receipt', async () => {
@@ -1062,20 +1202,24 @@ const waitingNews = (f: Awaited<ReturnType<typeof fixture>>): string | undefined
   const item = queued(f).find(candidate => candidate.threadId === f.id && candidate.wakeUp)
   return item && (watcherWakeUpNote(item.news ?? []) ?? '')
 }
+/** Whether Watcher's waiting wake-up holds evidence news: its line is only what changed, which the note works out as it goes (#2232). */
+const waitingEvidence = (f: Awaited<ReturnType<typeof fixture>>): boolean => queued(f).some(candidate => candidate.threadId === f.id && candidate.wakeUp
+  && (candidate.news ?? []).some(item => isWatcherNews(item) && item.events.some(event => event.kind === 'evidence-changed')))
 
-it.each(['finish', 'question', 'failure'] as const)('wakes the master from fake-provider %s through the existing queue without answering', async kind => {
+it.each(['finish', 'question', 'permission', 'failure'] as const)('wakes the master from fake-provider %s through the existing queue without answering', async kind => {
   const f = await fixture(false), started = await f.call('start_thread', f.start())
   if (started.status !== 'ok' || !('target' in started)) throw new Error('start refused')
   const binding = f.workspace.registry.byThread(started.target.threadId)!
   const native = f.workspace.adapters.codex.state.threads.find(thread => thread.id === binding.sessionId)!
   // Keep the master busy while news folds, then release its real follow-up pump.
   if (kind === 'question') native.requests = [{ id: 'private-card', kind: 'question', text: 'private_worker_question_82ac', options: [] }]
+  else if (kind === 'permission') native.requests = [{ id: 'private-permission', kind: 'permission', text: 'private_worker_command_91cd', options: [], context: { toolName: 'Bash', command: 'private_worker_command_91cd', summary: 'Runs the build' } }]
   else { native.status = kind === 'failure' ? 'error' : 'idle'; native.lastTurn = { id: 'wake-proof-turn', status: kind === 'failure' ? 'failed' : 'completed' }; if (kind === 'failure') native.activities = [{ id: 'native-error', turnId: 'wake-proof-turn', sequence: 0, kind: 'turn', status: 'failed', title: 'private_worker_error_73ff' }] }
   f.workspace.adapters.codex.emit()
   await vi.waitFor(() => expect(waitingNews(f)).toBeDefined(), { timeout: 15_000 })
   const expected = kind === 'finish' ? 'foreground turn finished' : kind === 'failure' ? 'turn failed' : 'waits on the user to answer'
   expect(waitingNews(f)).toContain(expected)
-  expect(waitingNews(f)).not.toMatch(/private_worker_(question|error)/)
+  expect(waitingNews(f)).not.toMatch(/private_worker_(question|error|command)/)
   // Waiting, it is in no queue panel or transcript.
   expect(f.control.shell().followups?.filter(item => item.threadId === f.id)).toEqual([])
   if (kind === 'failure') expect(f.service.state().watchedThreads.find(thread => thread.target.threadId === started.target.threadId)!.evidence)
@@ -1086,6 +1230,11 @@ it.each(['finish', 'question', 'failure'] as const)('wakes the master from fake-
   await vi.waitFor(() => expect(master().some(command => command.type === 'send' && command.watcherNews?.includes(expected))).toBe(true))
   const sent = master().find(command => command.type === 'send' && command.watcherNews?.includes(expected))!
   expect(sent).toMatchObject({ text: WATCHER_WAKE_UP_PROMPT })
+  // A question's news says what it asks, in the worker's words, worked out as it goes and saved nowhere (#2230).
+  if (kind === 'question') expect(sent.type === 'send' && sent.watcherNews).toContain('Its question, in the worker\'s words: "private_worker_question_82ac".')
+  // A permission card's news says its tool and summary, never its command (#2433).
+  if (kind === 'permission') expect(sent.type === 'send' && sent.watcherNews).toContain('It asks to use "Bash". Its summary, in the worker\'s words: "Runs the build".')
+  expect(sent.type === 'send' && sent.watcherNews).not.toContain('private_worker_command')
   // Sent, Watcher's conversation shows neither the message nor the news.
   await f.control.commandShell({ type: 'observe-threads', threadIds: [f.id] }); await f.control.commandShell({ type: 'refresh', provider: 'codex' })
   await vi.waitFor(() => expect(f.control.get().host.threads.find(thread => thread.id === f.id)!.messages.map(message => message.text)).toContain('Synthetic Watcher user request'))
@@ -1139,17 +1288,22 @@ it('hides Sotto’s wake-ups in Watcher’s conversation and on the phone, an ea
 })
 
 /** Watcher's wake-up queued behind its own running turn, holding a worker's question. */
-async function heldQuestion(f: Awaited<ReturnType<typeof fixture>>) {
+async function heldQuestion(f: Awaited<ReturnType<typeof fixture>>, clock?: ManualScheduler) {
   const started = await f.call('start_thread', f.start())
   if (started.status !== 'ok' || !('target' in started)) throw new Error('start refused')
   const worker = f.native(started.target.threadId)
   worker.requests = [{ id: 'held-card', kind: 'question', text: 'Synthetic question', options: [] }]
   f.workspace.adapters.codex.emit(); await f.control.commandShell({ type: 'refresh', provider: 'codex' })
+  if (clock) await advanceNews(f, clock, SHORT_BATCH.maxMs)
   await vi.waitFor(() => expect(waitingNews(f)).toContain('waits on the user to answer'), { timeout: 15_000 })
   const master = f.workspace.registry.byThread(f.id)!.sessionId
   const sends = (words?: string) => f.workspace.adapters.codex.commands.filter(command => command.type === 'send' && command.threadId === master
     && command.watcherNews !== undefined && (words === undefined || command.watcherNews.includes(words)))
   return { started, worker, master, sends, hidden: () => queued(f).filter(item => item.threadId === f.id && item.wakeUp) }
+}
+/** Finish each batch and the queue work it admitted before advancing to the next deadline. */
+async function advanceNews(f: Awaited<ReturnType<typeof fixture>>, clock: ManualScheduler, ms: number): Promise<void> {
+  await clock.advance(ms, async () => { await f.service.wakes.drained(); await f.control.followupsSettled() })
 }
 /** The provider refuses Watcher's wake-ups, every one or the first `times`. */
 function refuseWakeUps(f: Awaited<ReturnType<typeof fixture>>, master: string, times = Infinity) {
@@ -1162,17 +1316,19 @@ function refuseWakeUps(f: Awaited<ReturnType<typeof fixture>>, master: string, t
 }
 
 it('lets a Stop of Watcher hold its wake-up no one is shown without pausing it, and sends the news once Watcher next comes to rest', async () => {
-  const f = await fixture(), { sends, hidden } = await heldQuestion(f)
+  const clock = new ManualScheduler(), f = await fixture(true, { clock }), { sends, hidden } = await heldQuestion(f, clock)
   // The user stops Watcher. The wake-up is never paused, since no one is shown it to resume: it leaves unsent, its news kept.
   expect((await f.control.commandShell({ type: 'interrupt', threadId: f.id })).error).toBeNull()
-  await vi.waitFor(() => expect(hidden()).toEqual([]), { timeout: 15_000 })
+  await f.control.followupsSettled()
+  expect(hidden()).toEqual([])
   expect(f.control.shell().followups?.filter(item => item.threadId === f.id)).toEqual([])
-  await new Promise(resolve => setTimeout(resolve, 3_000))
+  await advanceNews(f, clock, 3_000)
   expect(sends()).toHaveLength(0)
   // The user asks Watcher something; when that turn ends, Watcher rests, and the news goes.
   expect((await f.control.commandShell({ type: 'manual-send', threadId: f.id, draftId: randomUUID(), text: 'Synthetic second request' })).error).toBeNull()
   await f.control.commandShell({ type: 'refresh', provider: 'codex' })
   await f.finish(f.id)
+  await advanceNews(f, clock, SHORT_BATCH.maxMs)
   await vi.waitFor(() => expect(sends('waits on the user to answer')).toHaveLength(1), { timeout: 15_000 })
 }, 40_000)
 
@@ -1200,8 +1356,7 @@ it('records the request its news says waits on the user with the wake-up, and pl
 
 /** The wake-up IDs the coordinator's saved state remembers as told, read from disk as a restart would read them. */
 async function savedTold(root: string): Promise<string[]> {
-  const saved = JSON.parse(await readFile(join(root, 'agents.json'), 'utf8')) as { watcher?: { wakeEventIds?: string[] } }
-  return saved.watcher?.wakeEventIds ?? []
+  return (await savedWatcherRecord<{ wakeEventIds?: string[] }>(root))?.wakeEventIds ?? []
 }
 
 it('saves a refused wake-up’s news as untold before the wake-up leaves the queue, so a crash between loses nothing (review P1)', async () => {
@@ -1223,10 +1378,10 @@ it('settles a hidden wake-up once when two settles overlap, so a crash while the
   const f = await fixture(), { hidden } = await heldQuestion(f)
   const item = hidden()[0]!, events = item.news!.flatMap(news => 'events' in news ? news.events.map(event => event.id) : [])
   await vi.waitFor(async () => expect(await savedTold(f.root)).toEqual(expect.arrayContaining(events)))
-  // The save of agents.json that forgets the wake-up's news is held open, as a slow disk holds it.
-  const inner = (f.control as unknown as { store: { write: (...args: unknown[]) => Promise<void> } }).store, write = inner.write.bind(inner)
+  // The save of Watcher's record that forgets the wake-up's news is held open, as a slow disk holds it.
+  const inner = (f.control as unknown as { watcherRecords: { store: { writeSerialized: (...args: unknown[]) => Promise<void> } } }).watcherRecords.store, write = inner.writeSerialized.bind(inner)
   const entered = deferred<void>(), release = deferred<void>()
-  vi.spyOn(inner, 'write').mockImplementation(async (...args) => { entered.resolve(); await release.promise; return write(...args) })
+  vi.spyOn(inner, 'writeSerialized').mockImplementation(async (...args) => { entered.resolve(); await release.promise; return write(...args) })
   const settle = (f.control as unknown as { settleWatcherWakeUp: (item: unknown, outcome: string) => Promise<void> }).settleWatcherWakeUp.bind(f.control)
   try {
     // The pump withdraws the wake-up, and advisory pruning settles it again while the first save is on its way.
@@ -1248,10 +1403,10 @@ it('saves the news of a hidden wake-up as untold again on the next settle when t
   const f = await fixture(), { hidden } = await heldQuestion(f)
   const item = hidden()[0]!, events = item.news!.flatMap(news => 'events' in news ? news.events.map(event => event.id) : [])
   await vi.waitFor(async () => expect(await savedTold(f.root)).toEqual(expect.arrayContaining(events)))
-  // The save of agents.json that forgets the wake-up's news fails once; memory has forgotten it, the disk has not.
-  const inner = (f.control as unknown as { store: { write: (...args: unknown[]) => Promise<void> } }).store, write = inner.write.bind(inner)
+  // The save of Watcher's record that forgets the wake-up's news fails once; memory has forgotten it, the disk has not.
+  const inner = (f.control as unknown as { watcherRecords: { store: { writeSerialized: (...args: unknown[]) => Promise<void> } } }).watcherRecords.store, write = inner.writeSerialized.bind(inner)
   let failNext = true
-  vi.spyOn(inner, 'write').mockImplementation(async (...args) => { if (failNext) { failNext = false; throw new Error('Synthetic disk failure') } return write(...args) })
+  vi.spyOn(inner, 'writeSerialized').mockImplementation(async (...args) => { if (failNext) { failNext = false; throw new Error('Synthetic disk failure') } return write(...args) })
   const settle = (f.control as unknown as { settleWatcherWakeUp: (item: unknown, outcome: string) => Promise<void> }).settleWatcherWakeUp.bind(f.control)
   await expect(settle(item, 'withdrawn')).rejects.toThrow('Synthetic disk failure')
   expect(hidden().map(entry => entry.id)).toEqual([item.id])
@@ -1263,24 +1418,26 @@ it('saves the news of a hidden wake-up as untold again on the next settle when t
 }, 40_000)
 
 it('asks a provider that refused a wake-up no one is shown again only with news that needs Watcher, and sends both then', async () => {
-  const f = await fixture(), { worker, master, sends, hidden } = await heldQuestion(f)
+  const clock = new ManualScheduler(), f = await fixture(true, { clock }), { worker, master, sends, hidden } = await heldQuestion(f, clock)
   const refused = refuseWakeUps(f, master, 1)
   await f.finish(f.id)
-  await vi.waitFor(() => expect(refused.count).toBe(1), { timeout: 15_000 })
-  await vi.waitFor(() => expect(hidden()).toEqual([]))
+  await advanceNews(f, clock, 0)
+  expect(refused.count).toBe(1)
+  expect(hidden()).toEqual([])
   // Nothing new: the provider is not asked again, and nothing is written for it.
-  await new Promise(resolve => setTimeout(resolve, 4_000))
+  await advanceNews(f, clock, 4_000)
   expect(refused.count).toBe(1); expect(hidden()).toEqual([])
   // The worker's turn fails, its question still open: news that needs Watcher, and the question goes with it.
   worker.status = 'error'; worker.lastTurn = { id: 'stranded-turn', status: 'failed' }
   f.workspace.adapters.codex.emit(); await f.control.commandShell({ type: 'refresh', provider: 'codex' })
+  await advanceNews(f, clock, SHORT_BATCH.maxMs)
   await vi.waitFor(() => expect(sends().some(command => command.type === 'send' && command.watcherNews!.includes('turn failed')
     && command.watcherNews!.includes('waits on the user to answer'))).toBe(true), { timeout: 15_000 })
   expect(refused.count).toBe(1)
 }, 40_000)
 
 it('never changes a wake-up no one is shown while it is sent: news that comes then is the next one, and a refusing provider is asked a bounded number of times', async () => {
-  const f = await fixture(), { worker, master, hidden } = await heldQuestion(f)
+  const clock = new ManualScheduler(), f = await fixture(true, { clock }), { worker, master, hidden } = await heldQuestion(f, clock)
   const refused = refuseWakeUps(f, master)
   const entered = deferred<void>(), release = deferred<void>()
   f.workspace.host.setCheckpointHooks({ isBlocked: async () => false, beforeTurn: async id => { if (id === f.id) { entered.resolve(); await release.promise } } })
@@ -1292,34 +1449,37 @@ it('never changes a wake-up no one is shown while it is sent: news that comes th
     // News that needs Watcher arrives while the wake-up is being sent: it waits for the next one and changes nothing.
     worker.status = 'error'; worker.lastTurn = { id: 'later-turn', status: 'failed' }
     f.workspace.adapters.codex.emit(); await f.control.commandShell({ type: 'refresh', provider: 'codex' })
-    await f.service.wakes.drained(); await new Promise(resolve => setTimeout(resolve, 3_000))
+    // The batch must finish while dispatch is held. Draining the pump here would wait for release below.
+    await clock.advance(3_000, () => f.service.wakes.drained())
     expect(hidden()).toEqual(sending)
     release.resolve(); await finishing
   } finally { release.resolve() }
   // Refused: the news that came is news the send did not carry, so the next goes with it. Refused again, nothing new: it waits.
-  await vi.waitFor(() => expect(refused.count).toBe(2), { timeout: 15_000 })
+  await advanceNews(f, clock, SHORT_BATCH.maxMs)
+  expect(refused.count).toBe(2)
   const asked = f.workspace.adapters.codex.execute as unknown as { mock: { calls: [{ type: string; watcherNews?: string }][] } }
   expect(asked.mock.calls.map(([command]) => command).filter(command => command.watcherNews).at(-1)!.watcherNews).toContain('turn failed')
-  await new Promise(resolve => setTimeout(resolve, 7_000))
+  await advanceNews(f, clock, 7_000)
   expect(refused.count).toBe(2)
   expect(hidden()).toEqual([])
 }, 60_000)
 
 it('never makes a wake-up no one is shown of a thread’s own facts, and sends them with news that needs Watcher', async () => {
-  const f = await fixture(), started = await f.call('start_thread', f.start())
+  const clock = new ManualScheduler(), f = await fixture(true, { clock }), started = await f.call('start_thread', f.start())
   if (started.status !== 'ok' || !('target' in started)) throw new Error('start refused')
   await f.finish(f.id)
   const master = f.workspace.registry.byThread(f.id)!.sessionId
   const sends = () => f.workspace.adapters.codex.commands.filter(command => command.type === 'send' && command.threadId === master && command.watcherNews)
   // The worker's working copy moves again and again while its turn runs: no wake-up is made, and nothing is saved for it.
   for (let n = 1; n <= 3; n++) {
-    f.service.checkpointObserved({ threadId: started.target.threadId, checkpointId: randomUUID(), observedAt: new Date().toISOString(), availability: 'available', changedFiles: n })
-    await f.service.wakes.drained(); await new Promise(resolve => setTimeout(resolve, 1_500))
+    f.service.checkpointObserved({ threadId: started.target.threadId, checkpointId: randomUUID(), observedAt: new Date(clock.now()).toISOString(), availability: 'available', changedFiles: n })
+    await advanceNews(f, clock, 1_500)
   }
   expect(queued(f).filter(item => item.threadId === f.id)).toEqual([])
   expect(sends()).toHaveLength(0)
   f.native(started.target.threadId).requests = [{ id: 'card', kind: 'question', text: 'Synthetic question', options: [] }]
   f.workspace.adapters.codex.emit(); await f.control.commandShell({ type: 'refresh', provider: 'codex' })
+  await advanceNews(f, clock, SHORT_BATCH.maxMs)
   await vi.waitFor(() => expect(sends()).toHaveLength(1), { timeout: 15_000 })
 }, 40_000)
 
@@ -1373,16 +1533,17 @@ function heardWakeUp(f: Awaited<ReturnType<typeof fixture>>, master: string): Pr
   return heard.promise
 }
 it('never sends a thread’s own facts alone after a pull request’s wake-up they changed under was acknowledged (finding 1)', async () => {
-  const f = await fixture(), started = await f.call('start_thread', f.start())
+  const clock = new ManualScheduler(), f = await fixture(true, { clock }), started = await f.call('start_thread', f.start())
   if (started.status !== 'ok' || !('target' in started)) throw new Error('start refused')
-  f.service.pullRequestObserved(pullRequestNews(f, started.target.threadId).read)
-  await vi.waitFor(() => expect(waitingNews(f)).toContain('Sotto observed changed evidence'), { timeout: 15_000 })
+  f.service.pullRequestObserved({ ...pullRequestNews(f, started.target.threadId).read, observedAt: new Date(clock.now()).toISOString() })
+  await advanceNews(f, clock, SHORT_BATCH.maxMs)
+  await vi.waitFor(() => expect(waitingEvidence(f)).toBe(true), { timeout: 15_000 })
   const master = f.workspace.registry.byThread(f.id)!.sessionId
   const told = () => f.workspace.adapters.codex.commands.filter(command => command.type === 'send' && command.threadId === master && command.watcherNews)
   const moves = async (count: number) => {
     for (let n = 0; n < count; n++) {
-      f.service.checkpointObserved({ threadId: started.target.threadId, checkpointId: randomUUID(), observedAt: new Date().toISOString(), availability: 'available', changedFiles: n + 2 })
-      await f.service.wakes.drained(); await new Promise(resolve => setTimeout(resolve, 500))
+      f.service.checkpointObserved({ threadId: started.target.threadId, checkpointId: randomUUID(), observedAt: new Date(clock.now()).toISOString(), availability: 'available', changedFiles: n + 2 })
+      await advanceNews(f, clock, 500)
     }
   }
   await f.control.commandShell({ type: 'observe-threads', threadIds: [f.id] })
@@ -1394,16 +1555,17 @@ it('never sends a thread’s own facts alone after a pull request’s wake-up th
   await f.finish(f.id)
   // It keeps moving while the worker works. None of it wakes Watcher by itself.
   await moves(4)
-  await new Promise(resolve => setTimeout(resolve, 5_000))
+  await advanceNews(f, clock, 5_000)
   expect(told()).toHaveLength(1)
 }, 40_000)
 
 it('loses no news that came while a wake-up was sent when saving its acknowledgement fails (finding 3)', async () => {
-  const f = await fixture(), started = await f.call('start_thread', f.start())
+  const clock = new ManualScheduler(), f = await fixture(true, { clock }), started = await f.call('start_thread', f.start())
   if (started.status !== 'ok' || !('target' in started)) throw new Error('start refused')
   const worker = f.native(started.target.threadId)
   worker.status = 'idle'; worker.lastTurn = { id: 'first-turn', status: 'completed' }
   f.workspace.adapters.codex.emit(); await f.control.commandShell({ type: 'refresh', provider: 'codex' })
+  await advanceNews(f, clock, SHORT_BATCH.maxMs)
   await vi.waitFor(() => expect(waitingNews(f)).toContain('foreground turn finished'), { timeout: 15_000 })
   const master = f.workspace.registry.byThread(f.id)!.sessionId
   const inner = (followupStoreOf(f.control) as unknown as { store: { write: (value: unknown) => Promise<void> } }).store
@@ -1418,16 +1580,20 @@ it('loses no news that came while a wake-up was sent when saving its acknowledge
     const finishing = f.finish(f.id)
     await entered.promise
     // GitHub reads the worker's pull request while the wake-up is being sent, and the save that records the send then fails once.
-    f.service.pullRequestObserved(pullRequestNews(f, started.target.threadId).read)
-    await f.service.wakes.drained(); await new Promise(resolve => setTimeout(resolve, 3_000))
+    f.service.pullRequestObserved({ ...pullRequestNews(f, started.target.threadId).read, observedAt: new Date(clock.now()).toISOString() })
+    // Finish the news batch without awaiting the dispatch that this checkpoint still holds.
+    await clock.advance(3_000, () => f.service.wakes.drained())
+    expect(storedFollowups(f.control).some(item => item.threadId === f.id && item.wakeUp && item.status === 'dispatching')).toBe(true)
     failNext = true
     release.resolve(); await finishing
   } finally { release.resolve() }
   // Watcher's turn on that wake-up ends; the pull request's news, which it did not carry, goes next.
+  await advanceNews(f, clock, 0)
   await vi.waitFor(() => expect(storedFollowups(f.control).some(item => item.threadId === f.id && item.wakeUp && item.status === 'dispatching')).toBe(false))
   await f.finish(f.id)
+  await advanceNews(f, clock, SHORT_BATCH.maxMs)
   await vi.waitFor(() => expect(f.workspace.adapters.codex.commands.some(command => command.type === 'send' && command.threadId === master
-    && command.watcherNews?.includes('Sotto observed changed evidence'))).toBe(true), { timeout: 20_000 })
+    && command.watcherNews?.includes('Pull request #5: checks failed on its newest commit.'))).toBe(true), { timeout: 20_000 })
 }, 40_000)
 
 it('withdraws answered worker news while retaining the user queue before a busy master wake-up', async () => {
@@ -1450,7 +1616,7 @@ it('starts Watcher’s news afresh after a restart: wake-ups an earlier build sa
   const f = await fixture(), { started } = await heldQuestion(f)
   const saved = queued(f).find(item => item.threadId === f.id && item.wakeUp)!
   const question = saved.news!.flatMap(news => 'events' in news ? news.events : [])
-  expect(f.control.watcherRecord().wakeEventIds).toEqual(expect.arrayContaining(question.map(event => event.id)))
+  expect(f.control.watcherRecords.copy().wakeEventIds).toEqual(expect.arrayContaining(question.map(event => event.id)))
   f.service.close(); f.control.dispose(); await f.control.closed()
   // An earlier build saved two for this Watcher, without what this one keeps beside them: one whose send was unknown, with
   // the news in its words, and one waiting behind it.
@@ -1471,8 +1637,8 @@ it('starts Watcher’s news afresh after a restart: wake-ups an earlier build sa
   expect(beforeDrop[0]).not.toContain(question[0]!.id)
   // Both are gone, and so is the record that their news was told.
   expect(storedFollowups(restored).filter(item => item.threadId === f.id)).toEqual([])
-  expect(restored.watcherRecord().wakeEventIds ?? []).not.toEqual(expect.arrayContaining([question[0]!.id]))
-  expect(restored.watcherRecord().wakeEventIds ?? []).not.toContain(finish.id)
+  expect(restored.watcherRecords.copy().wakeEventIds ?? []).not.toEqual(expect.arrayContaining([question[0]!.id]))
+  expect(restored.watcherRecords.copy().wakeEventIds ?? []).not.toContain(finish.id)
   // The question is still open, so it is observed afresh and reaches Watcher once it rests.
   await restored.commandShell({ type: 'refresh', provider: 'codex' })
   const native = f.native(f.id); native.status = 'idle'; native.lastTurn = { id: randomUUID(), status: 'completed' }
@@ -1485,24 +1651,24 @@ it('starts Watcher’s news afresh after a restart: wake-ups an earlier build sa
 
 it('reads Watcher’s turn from one copy of its thread, and records it once that copy holds it (#1249)', async () => {
   const f = await fixture()
-  const live = f.control.watcherSnapshot(), latest = f.control.watcherRecord().promptTurns!.at(-1)!
+  const live = f.control.watcherSnapshot(), latest = f.control.watcherRecords.copy().promptTurns!.at(-1)!
   // A turn of Watcher's the record has not named yet, in the snapshot the pass is handed.
   const turnId = randomUUID()
   const turned = { ...live, threads: live.threads.map(thread => thread.id === f.id ? { ...thread, status: 'running' as const, lastTurn: { id: turnId, status: 'running' as const } } : thread) }
   // The coordinator's own copy does not hold Watcher's thread for the moment: the pass refuses nothing and records nothing.
   const elsewhere = vi.spyOn(f.control, 'watcherSnapshot').mockReturnValue({ ...live, threads: live.threads.filter(thread => thread.id !== f.id) })
   try { expect(() => f.service.observe(turned, new Set())).not.toThrow() } finally { elsewhere.mockRestore() }
-  expect(f.control.watcherRecord().promptTurns!.find(turn => turn.id === latest.id)!.nativeTurnId).not.toBe(turnId)
+  expect(f.control.watcherRecords.copy().promptTurns!.find(turn => turn.id === latest.id)!.nativeTurnId).not.toBe(turnId)
   // Once it holds the thread again, the next pass records the turn.
   const held = vi.spyOn(f.control, 'watcherSnapshot').mockReturnValue(turned)
   try { f.service.observe(turned, new Set()) } finally { held.mockRestore() }
-  expect(f.control.watcherRecord().promptTurns!.find(turn => turn.id === latest.id)!.nativeTurnId).toBe(turnId)
+  expect(f.control.watcherRecords.copy().promptTurns!.find(turn => turn.id === latest.id)!.nativeTurnId).toBe(turnId)
 })
 
 it('waits while this computer has no host ID, refusing nothing, and does what it waited on once the ID is back (#1129)', async () => {
   const f = await fixture(), started = await f.call('start_thread', f.start())
   if (started.status !== 'ok' || !('target' in started)) throw new Error('start refused')
-  const worker = started.target.threadId, watch = () => f.control.watcherRecord().watches!.find(item => item.target.threadId === worker)!
+  const worker = started.target.threadId, watch = () => f.control.watcherRecords.copy().watches!.find(item => item.target.threadId === worker)!
   expect(f.service.watchedThreadIds()).toContain(worker)
   const rooms: unknown[] = [], unsubscribe = f.service.subscribe(() => { rooms.push(f.service.state()) })
   const observed = vi.spyOn(f.workspace.host, 'observeThreads')
@@ -1561,8 +1727,8 @@ it('keeps Watcher’s waiting news queued and a stopped thread’s queue held wh
     await expect(f.control.pruneWatcherWakeUps()).resolves.toBeUndefined()
     expect(hidden().map(item => item.id)).toEqual(waiting)
   } finally { restore() }
-  // The queue asks whether Watcher's Stop holds the thread: it still does.
-  expect(await f.call('stop_thread', { requestId: f.requestId, retryKey: randomUUID(), target: started.target })).toMatchObject({ status: 'ok' })
+  // The queue asks whether the user's Stop on Watcher holds the thread Watcher started: it still does.
+  expect((await f.control.commandShell({ type: 'interrupt', threadId: f.id })).error).toBeNull()
   await vi.waitFor(() => expect(f.service.preserveUserQueue(worker)).toBe(true))
   restore = hostless()
   try { expect(f.service.preserveUserQueue(worker)).toBe(true) } finally { restore() }
@@ -1616,7 +1782,7 @@ it.each(['preparation', 'native', 'reconciled'])('refunds a queued prompt after 
   await f.finish(first.target.threadId)
   await vi.waitFor(() => expect(f.control.shell().followups?.find(item => item.text === input.text)?.status).toBe('failed'))
   if (failure === 'reconciled') expect(f.service.state().requests[0]!.participants[0]!.promptCount).toBe(2)
-  if (failure === 'reconciled') await f.control.updateWatcher(record => {
+  if (failure === 'reconciled') await f.control.watcherRecords.update(record => {
     // Recovery can fence a stale dispatch receipt as uncertain before observing the durable failed queue item.
     record.operations.at(-1)!.deliveryState = 'uncertain'
   })
@@ -1627,9 +1793,9 @@ it.each(['preparation', 'native', 'reconciled'])('refunds a queued prompt after 
   expect(f.workspace.adapters.codex.commands.some(command => command.type === 'send' && command.text === input.text)).toBe(false)
   // The failed item still waits in the queue, and every snapshot reads it again: that changes nothing, so the record stays
   // the same object and Watcher's pass is not run again for it.
-  const kept = f.control.watcherRecordView()
+  const kept = f.control.watcherRecords.view()
   await f.control.commandShell({ type: 'refresh', provider: 'codex' })
-  expect(f.control.watcherRecordView()).toBe(kept)
+  expect(f.control.watcherRecords.view()).toBe(kept)
   spy.mockRestore()
   await f.control.commandShell({ type: 'refresh', provider: 'codex' })
   expect(await f.call('send_to_thread', input)).toMatchObject({ status: 'refused', code: 'PROVIDER_UNAVAILABLE' })
@@ -1661,7 +1827,7 @@ it('keeps the roster readable after more than one hundred requests address a wor
   const f = await fixture(), first = await f.call('start_thread', f.start())
   if (first.status !== 'ok' || !('target' in first)) throw new Error('start refused')
   const latestRequestId = randomUUID()
-  await f.control.updateWatcher(record => {
+  await f.control.watcherRecords.update(record => {
     const original = record.requests[0]!
     for (let index = 0; index < 100; index++) {
       const id = index === 99 ? latestRequestId : randomUUID()
@@ -1676,7 +1842,7 @@ it('keeps the roster readable after more than one hundred requests address a wor
   const row = result.rows.find(item => item.target.threadId === first.target.threadId)! as Extract<(typeof result.rows)[number], { participation: unknown }>
   expect(row.participation).toHaveLength(100)
   expect(row.participation.at(-1)).toMatchObject({ requestId: latestRequestId, state: 'taken-over', takeover: { reason: 'user-send' } })
-  expect(f.control.watcherRecord().requests).toHaveLength(101)
+  expect(f.control.watcherRecords.copy().requests).toHaveLength(101)
 })
 
 
@@ -1690,11 +1856,11 @@ it.each([
   expect(f.service.state().requests[0]).toMatchObject({ state: 'active', participants: [
     { target: first.target, state: 'relinquished', promptCount: 1 }, { state: 'participating', promptCount: 1 },
   ] })
-  const record = f.control.watcherRecord(), commands = f.workspace.adapters.codex.commands.length
+  const record = f.control.watcherRecords.copy(), commands = f.workspace.adapters.codex.commands.length
   expect(await f.call('send_to_thread', { requestId: f.requestId, retryKey: randomUUID(), target: first.target,
     delivery, text: 'Synthetic send after settle' })).toMatchObject({ status: 'refused', code: 'REQUEST_NOT_ACTIVE',
     message: 'Watcher settled this participation. It will not send another prompt for this request.' })
-  expect(f.control.watcherRecord()).toEqual(record)
+  expect(f.control.watcherRecords.copy()).toEqual(record)
   expect(f.workspace.adapters.codex.commands).toHaveLength(commands)
 })
 
@@ -1708,12 +1874,12 @@ it('returns a settle receipt on retry after its request closes without reviving 
   expect(result).toMatchObject({ status: 'ok', receipt: { deliveryState: 'accepted' } })
   expect(f.service.state().requests[0]!.state).toBe('closed')
   const commands = f.workspace.adapters.codex.commands.length
-  const record = f.control.watcherRecord()
+  const record = f.control.watcherRecords.copy()
   expect(await f.call('settle_thread', input)).toMatchObject({ status: 'ok', receipt: 'receipt' in result ? result.receipt : undefined, state: { settled: true } })
   expect(await f.call('stop_thread', input)).toMatchObject({ status: 'refused', code: 'RETRY_KEY_CONFLICT' })
   expect(await f.call('settle_thread', { ...input, retryKey: randomUUID() })).toMatchObject({ status: 'refused', code: 'REQUEST_NOT_ACTIVE' })
   expect(f.workspace.adapters.codex.commands).toHaveLength(commands)
-  expect(f.control.watcherRecord()).toEqual(record)
+  expect(f.control.watcherRecords.copy()).toEqual(record)
 })
 
 it.each(['sequential', 'parallel'])('settles many user threads in one Watcher turn, %s, and closes the request when the turn ends (#1254)', async order => {
@@ -1777,12 +1943,12 @@ it.each(['working-copy-as-base', 'base-as-working-copy'])('refuses a %s choice b
   const choices = await f.call('list_working_copies', { project: f.start().project })
   if (choices.status !== 'ok' || !('choices' in choices)) throw new Error('copy read refused')
   const copy = choices.choices.find(item => item.kind === 'existing-worktree')!, base = choices.baseRefs[0]!
-  const record = f.control.watcherRecord(), commands = f.workspace.adapters.codex.commands.length
+  const record = f.control.watcherRecords.copy(), commands = f.workspace.adapters.codex.commands.length
   const selection = [f.control.shell().activeProjectId, f.control.shell().activeThreadId]
-  const input = role === 'working-copy-as-base' ? { ...f.start(), baseRefChoiceId: copy.choiceId }
+  const input = role === 'working-copy-as-base' ? { ...f.start(), sharedReason: 'Synthetic reason the user gave.', baseRefChoiceId: copy.choiceId }
     : { ...f.start(), workingCopy: { kind: 'existing-worktree', choiceId: base.choiceId } }
   expect(await f.call('start_thread', input)).toMatchObject({ status: 'refused', code: 'WORKING_COPY_CHANGED' })
-  expect(f.control.watcherRecord()).toEqual(record)
+  expect(f.control.watcherRecords.copy()).toEqual(record)
   expect(f.workspace.adapters.codex.commands).toHaveLength(commands)
   expect([f.control.shell().activeProjectId, f.control.shell().activeThreadId]).toEqual(selection)
 })
@@ -1794,10 +1960,75 @@ it('passes a valid branch choice to creation and retains it in the receipt', asy
   if (choices.status !== 'ok' || !('baseRefs' in choices)) throw new Error('copy read refused')
   const base = choices.baseRefs.find(item => item.name === 'main')!
   const create = vi.spyOn(f.control, 'commandFromWatcher')
-  expect(await f.call('start_thread', { ...f.start(), baseRefChoiceId: base.choiceId }))
-    .toMatchObject({ status: 'ok', effectiveChoices: { baseRefChoiceId: base.choiceId } })
+  expect(await f.call('start_thread', { ...f.start(), sharedReason: 'Synthetic reason the user gave.', baseRefChoiceId: base.choiceId }))
+    .toMatchObject({ status: 'ok', effectiveChoices: { baseRefChoiceId: base.choiceId }, sharedReason: 'Synthetic reason the user gave.' })
   expect(create).toHaveBeenCalledWith(expect.objectContaining({ type: 'create-thread', baseBranch: 'main' }), expect.anything())
   create.mockRestore()
+})
+
+// #2235: Watcher's threads start in their own new worktree in a Git project, and the shared checkout needs a reason.
+it('starts a thread in a new worktree in a Git project unless Watcher gives a reason to share the checkout', async () => {
+  const f = await fixture()
+  await initializeGitRepository(f.project.path)
+  const create = vi.spyOn(f.control, 'commandFromWatcher')
+  const { workingCopy: _named, ...unnamed } = f.start(); void _named
+  const started = await f.call('start_thread', unnamed)
+  expect(started).toMatchObject({ status: 'ok', effectiveChoices: { workingCopy: { kind: 'new-worktree' } } })
+  expect(started).not.toHaveProperty('sharedReason')
+  expect(create).toHaveBeenCalledWith(expect.objectContaining({ type: 'create-thread', workingCopy: 'independent' }), expect.anything())
+  // Shared without a reason is refused before anything is admitted.
+  const record = f.control.watcherRecords.copy()
+  expect(await f.call('start_thread', f.start())).toMatchObject({ status: 'refused', code: 'INVALID_INPUT', message: expect.stringContaining('give sharedReason') })
+  expect(f.control.watcherRecords.copy()).toEqual(record)
+  // A reason alone starts it on the shared checkout, and the result gives the reason back for Watcher's reply.
+  const reason = 'The user asked for this research thread on the shared checkout.'
+  expect(await f.call('start_thread', { ...unnamed, retryKey: randomUUID(), sharedReason: reason }))
+    .toMatchObject({ status: 'ok', effectiveChoices: { workingCopy: { kind: 'shared' } }, sharedReason: reason })
+  expect(create.mock.calls.filter(([command]) => command.type === 'create-thread').at(-1)?.[0]).toMatchObject({ workingCopy: 'shared' })
+  // A reason beside another working copy explains nothing, so the result leaves it out.
+  const named = await f.call('start_thread', { ...f.start(), workingCopy: { kind: 'new-worktree' }, sharedReason: reason })
+  expect(named).toMatchObject({ status: 'ok', effectiveChoices: { workingCopy: { kind: 'new-worktree' } } })
+  expect(named).not.toHaveProperty('sharedReason')
+  create.mockRestore()
+})
+
+it('treats the project’s own checkout as the shared checkout, and starts nothing shared it cannot tell is safe', async () => {
+  const f = await fixture()
+  await initializeGitRepository(f.project.path)
+  const choices = await f.call('list_working_copies', { project: f.start().project })
+  if (choices.status !== 'ok' || !('choices' in choices)) throw new Error('copy read refused')
+  const own = choices.choices.find(item => item.kind === 'existing-worktree')!
+  const { workingCopy: _named, ...unnamed } = f.start(); void _named
+  expect(await f.call('start_thread', { ...unnamed, workingCopy: { kind: 'existing-worktree', choiceId: own.choiceId } }))
+    .toMatchObject({ status: 'refused', code: 'INVALID_INPUT', message: expect.stringContaining('give sharedReason') })
+  const reason = 'The user asked for this one on the checkout itself.'
+  const started = await f.call('start_thread', { ...unnamed, workingCopy: { kind: 'existing-worktree', choiceId: own.choiceId }, sharedReason: reason })
+  expect(started).toMatchObject({ status: 'ok', sharedReason: reason })
+  // read_operation gives the reason back too, as for a start whose answer came too late for its client.
+  if (started.status !== 'ok' || !('receipt' in started)) throw new Error('start refused')
+  expect(await f.call('read_operation', { operationId: started.receipt.operationId })).toMatchObject({ status: 'ok', sharedReason: reason })
+  // When Sotto cannot tell whether the project is Git, the shared checkout is refused without a reason.
+  vi.spyOn(f.workspace.host, 'workingCopyOptions').mockRejectedValue(new Error('synthetic-git-unreadable'))
+  expect(await f.call('start_thread', f.start())).toMatchObject({ status: 'refused', code: 'PROVIDER_UNAVAILABLE', retryable: true })
+})
+
+it('answers a retry of a start that named no working copy as it was first answered, even once the project has Git', async () => {
+  const f = await fixture()
+  const { workingCopy: _named, ...unnamed } = f.start(); void _named
+  const first = await f.call('start_thread', unnamed)
+  expect(first).toMatchObject({ status: 'ok', sharedReason: WATCHER_NOT_GIT_REASON })
+  await initializeGitRepository(f.project.path)
+  const again = await f.call('start_thread', unnamed)
+  expect(again).toMatchObject({ status: 'ok', sharedReason: WATCHER_NOT_GIT_REASON })
+  if (first.status !== 'ok' || again.status !== 'ok' || !('receipt' in first) || !('receipt' in again)) throw new Error('start refused')
+  expect(again.receipt.operationId).toBe(first.receipt.operationId)
+})
+
+it('starts a thread in the folder of a project that is not a Git repository, and says why', async () => {
+  const f = await fixture()
+  const { workingCopy: _named, ...unnamed } = f.start(); void _named
+  expect(await f.call('start_thread', unnamed)).toMatchObject({ status: 'ok', effectiveChoices: { workingCopy: { kind: 'shared' } }, sharedReason: WATCHER_NOT_GIT_REASON })
+  expect(await f.call('start_thread', f.start())).toMatchObject({ status: 'ok', sharedReason: WATCHER_NOT_GIT_REASON })
 })
 
 it.each(['expiry', 'eviction'])('refuses obsolete working-copy choices after snapshot %s before admission', async expiry => {
@@ -1810,12 +2041,12 @@ it.each(['expiry', 'eviction'])('refuses obsolete working-copy choices after sna
   const clock = expiry === 'expiry' ? vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 60_001) : undefined
   try {
     if (expiry === 'eviction') for (let index = 0; index < 16; index++) await f.call('list_working_copies', { project: f.start().project })
-    const record = f.control.watcherRecord(), selected = f.control.shell().activeThreadId
+    const record = f.control.watcherRecords.copy(), selected = f.control.shell().activeThreadId
     expect(await f.call('start_thread', { ...f.start(), workingCopy: { kind: 'existing-worktree', choiceId: choice.choiceId } }))
       .toMatchObject({ status: 'refused', code: 'WORKING_COPY_CHANGED' })
-    expect(await f.call('start_thread', { ...f.start(), baseRefChoiceId: first.baseRefs[0]!.choiceId }))
+    expect(await f.call('start_thread', { ...f.start(), sharedReason: 'Synthetic reason the user gave.', baseRefChoiceId: first.baseRefs[0]!.choiceId }))
       .toMatchObject({ status: 'refused', code: 'WORKING_COPY_CHANGED' })
-    expect(f.control.watcherRecord()).toEqual(record)
+    expect(f.control.watcherRecords.copy()).toEqual(record)
     expect(f.control.shell().activeThreadId).toBe(selected)
   } finally { clock?.mockRestore() }
 })
@@ -1845,15 +2076,39 @@ it.each(['manual-send', 'queue-followup'] as const)('keeps the Watcher request c
   expect(f.service.state().requests).toHaveLength(type === 'manual-send' ? 2 : 1)
 })
 
+it('carries the news that rides in the note with the user’s next message to Watcher, and tells it once (#2226)', async () => {
+  const f = await fixture(), started = await f.call('start_thread', f.start())
+  if (started.status !== 'ok' || !('target' in started)) throw new Error('start refused')
+  const { read } = pullRequestNews(f, started.target.threadId)
+  // Comments moving wake no one: they wait for the next real wake, which the user's own message is.
+  f.service.pullRequestObserved({ ...read, checks: 'pending', remarks: 'comments:1' })
+  f.service.pullRequestObserved({ ...read, checks: 'pending', remarks: 'comments:2', observedAt: new Date(Date.now() + 1).toISOString() })
+  await f.service.wakes.drained()
+  expect(f.service.wakes.untoldAttention(started.target).size).toBe(1)
+  await f.finish(f.id)
+  const result = await f.control.commandShell({ type: 'manual-send', threadId: f.id, draftId: randomUUID(), text: 'Synthetic instruction' })
+  expect(result.error).toBeNull()
+  const master = f.workspace.registry.byThread(f.id)!.sessionId
+  const mine = () => f.workspace.adapters.codex.commands.findLast(command => command.type === 'send' && command.threadId === master && command.text === 'Synthetic instruction')
+  await vi.waitFor(() => expect(mine()).toBeDefined())
+  const sent = mine()
+  if (!sent || sent.type !== 'send') throw new Error('not sent')
+  expect(sent.watcherRequestNote).toContain(`Sotto Watcher request: ${f.service.state().requests.at(-1)!.id}`)
+  expect(sent.watcherRequestNote).toContain('Pull request #5: its comments or reviews changed; read them on GitHub.')
+  expect(sent.watcherNews).toBeUndefined()
+  // Told with the message: no wake-up carries it again.
+  await vi.waitFor(() => expect(f.service.wakes.untoldAttention(started.target).size).toBe(0))
+})
+
 it.each(['grok', 'codex'] as const)('moves a follow-up’s display proof to the message a %s retry is sent as', async provider => {
   const f = await fixture(), draftId = randomUUID(), stale = { originalLength: 3, wireDigest: 'a'.repeat(64) }
-  await f.control.updateWatcher(record => {
+  await f.control.watcherRecords.update(record => {
     record.current!.provider = provider
     record.requests.find(item => item.id === f.requestId)!.userFollowups = [{ draftId, messageId: 'first-message', displayPrompt: stale }]
   })
   const sent = f.service.beforeDispatch({ type: 'send', commandId: randomUUID(), threadId: f.id, messageId: 'retried-message', text: 'Synthetic retry' }, draftId)
   expect(sent).toMatchObject({ text: 'Synthetic retry', watcherRequestNote: watcherRequestNote(f.requestId, f.control.hostId()!) })
-  const request = f.control.watcherRecord().requests.find(item => item.id === f.requestId)!
+  const request = f.control.watcherRecords.copy().requests.find(item => item.id === f.requestId)!
   const followup = request.userFollowups!.find(item => item.draftId === draftId)!
   expect(followup.messageId).toBe('retried-message')
   // Grok records no proof, so its retried message is found by provenance and its request line comes off;
@@ -1919,7 +2174,7 @@ it('shows Watcher’s request messages without the line Sotto added, and leaves 
   const lookalike = 'Synthetic [Sotto Watcher request: typed by the user.]'
   const lookalikeRequest = await send(lookalike)
   // Messages saved before display proofs, and Grok Build's (whose sends record none), carry no proof.
-  await f.control.updateWatcher(record => { for (const request of record.requests) if (request.id === first.id || request.id === grok.id) delete request.displayPrompt })
+  await f.control.watcherRecords.update(record => { for (const request of record.requests) if (request.id === first.id || request.id === grok.id) delete request.displayPrompt })
   native.messages.push({ id: 'older-reply', role: 'assistant', text: `Synthetic reply quoting${footer}`, createdAt: new Date().toISOString() })
   native.status = 'idle'
   f.workspace.adapters.codex.emit(); await f.control.commandShell({ type: 'refresh', provider: 'codex' })
@@ -1939,7 +2194,7 @@ it('keeps the newest messages in an oversized initial read and the oldest prefix
   const f = await fixture(), first = await f.call('start_thread', f.start())
   if (first.status !== 'ok' || !('target' in first)) throw new Error('start refused')
   const historyEpoch = randomUUID(), createdAt = new Date().toISOString()
-  vi.spyOn(f.workspace.host, 'watcherRead').mockResolvedValue({ historyEpoch, hasMore: false, earlierAvailable: false, activities: [],
+  vi.spyOn(f.workspace.host, 'watcherRead').mockResolvedValue({ availability: 'available', historyEpoch, hasMore: false, earlierAvailable: false, activities: [],
     messages: Array.from({ length: 50 }, (_, position) => ({ position,
       message: { id: randomUUID(), role: 'assistant', text: 'x'.repeat(2_000), createdAt } })) })
   const initial = await f.call('read_thread', { target: first.target })
@@ -1963,7 +2218,7 @@ it('marks a read of a working watched thread that gives nothing its last read di
   const f = await fixture(), first = await f.call('start_thread', f.start())
   if (first.status !== 'ok' || !('target' in first)) throw new Error('start refused')
   const historyEpoch = randomUUID(), createdAt = new Date().toISOString()
-  const history = (texts: string[]) => ({ historyEpoch, hasMore: false, earlierAvailable: false, activities: [],
+  const history = (texts: string[]) => ({ availability: 'available' as const, historyEpoch, hasMore: false, earlierAvailable: false, activities: [],
     messages: texts.map((text, position) => ({ position, message: { id: `${historyEpoch}-${position}`, role: 'assistant' as const, text, createdAt } })) })
   const read = vi.spyOn(f.workspace.host, 'watcherRead').mockResolvedValue(history(['Synthetic progress']))
   // The thread's turn runs, or it rests with background work, as the snapshot says.
@@ -2007,7 +2262,7 @@ it('sums up in each read only the pull requests merged since the last, and lists
   const f = await fixture(), first = await f.call('start_thread', f.start())
   if (first.status !== 'ok' || !('target' in first)) throw new Error('start refused')
   const historyEpoch = randomUUID(), createdAt = new Date().toISOString()
-  vi.spyOn(f.workspace.host, 'watcherRead').mockResolvedValue({ historyEpoch, hasMore: false, earlierAvailable: false, activities: [],
+  vi.spyOn(f.workspace.host, 'watcherRead').mockResolvedValue({ availability: 'available', historyEpoch, hasMore: false, earlierAvailable: false, activities: [],
     messages: [{ position: 0, message: { id: `${historyEpoch}-0`, role: 'assistant' as const, text: 'Synthetic progress', createdAt } }] })
   const url = (n: number) => `https://github.com/synthetic/project/pull/${n}`
   // Each link still says open, as it was made; GitHub's reads say otherwise.
@@ -2053,7 +2308,7 @@ it.each(['list_threads', 'list_projects', 'list_working_copies'] as const)('rest
 })
 
 
-it('keeps news and checkpoint evidence from restarting a worker stopped by Watcher until user review', async () => {
+it('keeps news and checkpoint evidence of a worker Watcher stopped, and lets its wake-up go once the stopped turn ends', async () => {
   const f = await fixture(), first = await f.call('start_thread', f.start())
   if (first.status !== 'ok' || !('target' in first)) throw new Error('start refused')
   expect(await f.call('stop_thread', { requestId: f.requestId, retryKey: randomUUID(), target: first.target })).toMatchObject({ status: 'ok' })
@@ -2063,18 +2318,15 @@ it('keeps news and checkpoint evidence from restarting a worker stopped by Watch
     availability: 'available', changedFiles: 1 })
   await f.service.wakes.drained()
   const watched = f.service.state().watchedThreads.find(item => item.target.threadId === first.target.threadId)!
-  expect(watched.participation[0]).toMatchObject({ automationStopped: true, promptCount: 1 })
+  expect(watched.participation[0]).toMatchObject({ state: 'participating', promptCount: 1 })
+  expect(watched.participation[0]).not.toHaveProperty('automationStopped')
   expect(watched.evidence).toEqual(expect.arrayContaining([expect.objectContaining({ source: 'checkpoint', checkpointId, changedFiles: 1 })]))
   expect(f.service.watchedThreadIds()).toContain(first.target.threadId)
   expect(f.service.state().news?.some(item => item.target.threadId === first.target.threadId)).toBe(true)
   await f.control.deliverWakeUp(first.target.threadId, { pullRequest: { url: 'https://github.com/synthetic/project/pull/4', number: 4, title: 'Synthetic pull request' },
     startedBy: 'user', head: null, ended: null, changes: [{ kind: 'checks-passed', count: 1, required: true }] }, { tool: false })
   await f.control.commandShell({ type: 'refresh', provider: 'codex' })
-  expect(f.control.shell().followups!.find(item => item.threadId === first.target.threadId && item.wakeUp)).toMatchObject({ status: 'queued' })
-  expect(f.workspace.adapters.codex.commands.filter(item => item.type === 'send' && item.text.includes('pull/4'))).toHaveLength(0)
-  expect((await f.control.commandShell({ type: 'resume-followups', threadId: first.target.threadId })).error).toBeNull()
   await vi.waitFor(() => expect(f.workspace.adapters.codex.commands.filter(item => item.type === 'send' && item.text.includes('pull/4'))).toHaveLength(1))
-  expect(f.service.state().watchedThreads.find(item => item.target.threadId === first.target.threadId)!.participation[0]).toMatchObject({ state: 'taken-over', promptCount: 1 })
   expect(f.workspace.adapters.codex.commands.filter(item => item.type === 'answer')).toHaveLength(0)
 })
 
@@ -2130,7 +2382,7 @@ it.each(['workspace-settled', 'archived', 'missing-hooks', 'disconnected'] as co
   const saved = deliver.mock.calls[0]![1]
   if (!('source' in saved) || saved.source !== 'watcher') throw new Error('Expected Watcher news')
   expect(saved.events.some(event => event.kind === 'evidence-changed')).toBe(true)
-  expect(f.control.watcherRecord().wakeEventIds).toEqual(saved.events.map(event => event.id))
+  expect(f.control.watcherRecords.copy().wakeEventIds).toEqual(saved.events.map(event => event.id))
   expect(f.workspace.adapters.codex.commands.filter(command => command.type === 'answer')).toHaveLength(0)
 })
 
@@ -2138,13 +2390,13 @@ it('tells pull request news again when the thread’s own facts change while its
   const f = await fixture(), started = await f.call('start_thread', f.start())
   if (started.status !== 'ok' || !('target' in started)) throw new Error('start refused')
   f.service.pullRequestObserved(pullRequestNews(f, started.target.threadId).read)
-  await vi.waitFor(() => expect(waitingNews(f)).toContain('Sotto observed changed evidence'), { timeout: 15_000 })
+  await vi.waitFor(() => expect(waitingEvidence(f)).toBe(true), { timeout: 15_000 })
   await f.service.wakes.drained()
   const entered = deferred<void>(), release = deferred<void>()
   f.workspace.host.setCheckpointHooks({ isBlocked: async () => false, beforeTurn: async id => { if (id === f.id) { entered.resolve(); await release.promise } } })
   const master = f.workspace.registry.byThread(f.id)!.sessionId
   const told = () => f.workspace.adapters.codex.commands.filter(command => command.type === 'send' && command.threadId === master
-    && command.watcherNews?.includes('Sotto observed changed evidence'))
+    && command.watcherNews?.includes('Pull request #5: checks failed on its newest commit.'))
   try {
     const finishing = f.finish(f.id)
     await entered.promise
@@ -2164,10 +2416,10 @@ it('keeps durably waiting pull request news through Watcher recovery and same-fa
   if (started.status !== 'ok' || !('target' in started)) throw new Error('start refused')
   const { read } = pullRequestNews(f, started.target.threadId)
   f.service.pullRequestObserved(read)
-  await vi.waitFor(() => expect(waitingNews(f)).toContain('Sotto observed changed evidence'), { timeout: 15_000 })
+  await vi.waitFor(() => expect(waitingEvidence(f)).toBe(true), { timeout: 15_000 })
   await f.service.wakes.drained()
   const waiting = queued(f).find(item => item.threadId === f.id && item.wakeUp)!, news = waitingNews(f)
-  const ids = f.control.watcherRecord().wakeEventIds
+  const ids = f.control.watcherRecords.copy().wakeEventIds
   f.service.close()
   const restarted = new WatcherService({ ordinaryBatch: SHORT_BATCH, directory: f.root, control: f.control, host: f.workspace.host,
     historyEnabled: () => true })
@@ -2176,7 +2428,7 @@ it('keeps durably waiting pull request news through Watcher recovery and same-fa
   expect(queued(f).find(item => item.id === waiting.id) && waitingNews(f)).toBe(news)
   restarted.pullRequestObserved({ ...read, observedAt: new Date().toISOString() }); await restarted.wakes.drained()
   expect(queued(f).find(item => item.id === waiting.id) && waitingNews(f)).toBe(news)
-  expect(f.control.watcherRecord().wakeEventIds).toEqual(ids)
+  expect(f.control.watcherRecords.copy().wakeEventIds).toEqual(ids)
   expect(f.workspace.adapters.codex.commands.filter(command => command.type === 'answer')).toHaveLength(0)
 })
 
@@ -2190,12 +2442,15 @@ it('keeps the decisions, rules and issues Watcher gives, list by list, and reads
   if (started.status !== 'ok' || !('target' in started)) throw new Error('start refused')
   const kept = watcherToolSchemas.keep_state.output.parse(await f.call('keep_state', { decisions: ['Merge #1186 once CI is green?'], rules: ['Full test suites run in CI, not on the laptop.'] }))
   if (kept.status !== 'ok') throw new Error('keep refused')
-  expect([texts(kept.kept.decisions), texts(kept.kept.rules), texts(kept.kept.issues)]).toEqual([['Merge #1186 once CI is green?'], ['Full test suites run in CI, not on the laptop.'], []])
+  // keep_state gives back only what it changed (#2231); read_state gives the whole state.
+  expect(kept).toEqual({ status: 'ok', changed: [{ list: 'decisions', id: 'd1', change: 'added', text: 'Merge #1186 once CI is green?' },
+    { list: 'rules', id: 'r2', change: 'added', text: 'Full test suites run in CI, not on the laptop.' }],
+  counts: { decisions: { open: 1, closed: 0 }, rules: { open: 1, closed: 0 }, issues: { open: 0, closed: 0 } } })
   // A list left out stays as it was.
   await f.call('keep_state', { issues: ['#1189 Watcher: auto-compact its conversation'] })
   const read = watcherToolSchemas.read_state.output.parse(await f.call('read_state', {}))
   if (read.status !== 'ok') throw new Error('read refused')
-  expect(read.compactAtTokens).toBe(400_000)
+  expect(read.compactAtTokens).toBe(250_000)
   expect([texts(read.kept.decisions), texts(read.kept.rules), texts(read.kept.issues)]).toEqual([['Merge #1186 once CI is green?'],
     ['Full test suites run in CI, not on the laptop.'], ['#1189 Watcher: auto-compact its conversation']])
   expect(read.watching).toContainEqual(expect.objectContaining({ target: started.target, waitsOn: expect.any(String) }))
@@ -2237,31 +2492,124 @@ it('gives the merge queue and each watched thread’s open pull requests from li
     host.touch(threadId)
     showLinks(f, threadId, links)
   }
-  link(first.target.threadId, [pr(5, 'open'), pr(6, 'open', true)])
+  link(first.target.threadId, [pr(5, 'open'), pr(6, 'open', true), pr(8, 'open')])
   link(second.target.threadId, [pr(7, 'open')])
   link(aside, [pr(4, 'merged')])
   const passed = (number: number, observedAt: string) => f.service.pullRequestObserved({ url: `https://github.com/synthetic/project/pull/${number}`,
     head: `synthetic-head-${number}`, observedAt, availability: 'available', checks: 'passed', checkCount: 1, state: 'open' })
-  passed(7, '2026-10-21T10:00:00.000Z'); passed(5, '2026-10-21T10:05:00.000Z'); passed(6, '2026-10-21T09:00:00.000Z')
+  const ready = (threadId: string, number: number, observedAt: string) =>
+    (f.service as unknown as { wakes: { evidence: { noteReady(t: WatcherThreadTarget, url: string, head: string, at: string): void } } })
+      .wakes.evidence.noteReady({ hostId: f.control.hostId()!, threadId }, `https://github.com/synthetic/project/pull/${number}`, `synthetic-head-${number}`, observedAt)
+  const observed = Date.now()
+  passed(7, new Date(observed - 2_000).toISOString()); passed(5, new Date(observed - 1_000).toISOString()); passed(6, new Date(observed - 3_000).toISOString())
+  passed(8, new Date(observed - 5 * 60_000 - 1_000).toISOString())
+  const beforeReady = watcherToolSchemas.read_state.output.parse(await f.call('read_state', {}))
+  if (beforeReady.status !== 'ok') throw new Error('read refused')
+  expect(beforeReady.mergeQueue).toEqual([])
+  expect(beforeReady.watching.find(row => row.target.threadId === first.target.threadId)?.pullRequests).toEqual(
+    expect.arrayContaining([expect.objectContaining({ number: 5, checks: 'passed' })]))
+  ready(second.target.threadId, 7, new Date(observed - 2_000).toISOString())
+  ready(first.target.threadId, 5, new Date(observed - 1_000).toISOString())
+  ready(first.target.threadId, 6, new Date(observed - 3_000).toISOString())
+  ready(first.target.threadId, 8, new Date(observed - 5 * 60_000 - 1_000).toISOString())
   await f.call('keep_state', { decisions: ['Merge #4 once CI is green?', 'Merge #5 after #7?'], rules: ['Leave Synthetic release notes to the user.'] })
   const read = watcherToolSchemas.read_state.output.parse(await f.call('read_state', {}))
   if (read.status !== 'ok') throw new Error('read refused')
-  // The draft passed first but is not queued; the rest go in the order their checks passed.
+  // The stale pass and draft are not queued; the ready passes go in the order they joined.
   expect(read.mergeQueue.map(item => [item.target.threadId, item.pullRequest.number])).toEqual([[second.target.threadId, 7], [first.target.threadId, 5]])
   expect(read.watching.find(row => row.target.threadId === first.target.threadId)?.pullRequests).toEqual([
-    expect.objectContaining({ number: 5, state: 'open', checks: 'passed' }), expect.objectContaining({ number: 6, state: 'open', checks: 'passed' })])
+    expect.objectContaining({ number: 5, state: 'open', checks: 'passed' }), expect.objectContaining({ number: 6, state: 'open', checks: 'passed' }),
+    expect.objectContaining({ number: 8, state: 'open', checks: 'passed', stale: true })])
   expect(read.staleNotes).toEqual([
-    { list: 'decisions', id: 'd1', reasons: ['Names pull request #4, which is merged.'] },
-    { list: 'rules', id: 'r3', reasons: ['Names the thread “Synthetic release notes”, which Watcher does not watch.'] },
+    { list: 'decisions', id: 'd1', reasons: ['pr-merged: #4'] },
+    { list: 'rules', id: 'r3', reasons: ['unwatched-thread: Synthetic release notes'] },
   ])
-  // This fixture has no Settle finished threads, so nothing is pending and read_state says why.
-  expect(read).toMatchObject({ settlesFinishedThreads: false, pendingSettles: [] })
+  // This fixture leaves Settle without asking at its default, on, and read_state says so.
+  expect(read).toMatchObject({ settleWithoutAsking: true })
+  expect(read).not.toHaveProperty('pendingSettles')
   // The kept words are as Watcher gave them: the flags sit beside them and change nothing kept.
   expect(texts(read.kept.decisions)).toEqual(['Merge #4 once CI is green?', 'Merge #5 after #7?'])
 })
 
+// #2229: a GO MERGE is checked against the merge train and the base branch before it goes, and goes past them only with
+// Watcher's reason, which its receipt carries for the user.
+it('refuses a GO MERGE while another train pull request runs its checks or main is red, and sends it with a reason the receipt shows', async () => {
+  let base: BaseBranchChecks = { branch: 'main', head: 'd'.repeat(40), state: 'passed' }
+  const asked: string[] = []
+  const f = await fixture(true, { baseBranchChecks: async url => { asked.push(url); return base } })
+  const first = await f.call('start_thread', f.start()), second = await f.call('start_thread', f.start())
+  if (first.status !== 'ok' || !('target' in first) || second.status !== 'ok' || !('target' in second)) throw new Error('start refused')
+  const url = (number: number) => `https://github.com/synthetic/project/pull/${number}`
+  const link = (threadId: string, number: number) => {
+    const links = [{ url: url(number), number, title: 'Synthetic pull request', state: 'open' as const, draft: false, source: 'linked' as const, linkedAt: new Date().toISOString() }]
+    const host = f.workspace.host as unknown as { state: { snapshot: { threads: { id: string; pullRequests?: typeof links }[] } }; touch(id: string): void }
+    host.state.snapshot.threads.find(thread => thread.id === threadId)!.pullRequests = structuredClone(links)
+    host.touch(threadId)
+    showLinks(f, threadId, links)
+  }
+  await f.finish(first.target.threadId); await f.finish(second.target.threadId)
+  link(first.target.threadId, 5); link(second.target.threadId, 7)
+  const observed = Date.now(), at = (ago: number) => new Date(observed - ago).toISOString()
+  const ready = (target: WatcherThreadTarget, number: number, head: string, observedAt: string) =>
+    (f.service as unknown as { wakes: { evidence: { noteReady(t: WatcherThreadTarget, url: string, head: string, at: string): void } } })
+      .wakes.evidence.noteReady(target, url(number), head, observedAt)
+  f.service.pullRequestObserved({ url: url(5), head: '5'.repeat(40), observedAt: at(3_000), availability: 'available', checks: 'passed', checkCount: 3, state: 'open', requiredPassed: true, pendingChecks: { required: 0, optional: 0 } })
+  ready(first.target, 5, '5'.repeat(40), at(3_000))
+  // #7 passed and joined the train, then took a push: its required checks run again on the new head.
+  f.service.pullRequestObserved({ url: url(7), head: '6'.repeat(40), observedAt: at(2_000), availability: 'available', checks: 'passed', checkCount: 3, state: 'open', requiredPassed: true, pendingChecks: { required: 0, optional: 0 } })
+  // A non-READY green PR never holds itself out by checks alone, and GO MERGE on a PR outside the train is refused unless overridden.
+  expect(await f.call('send_to_thread', { requestId: f.requestId, retryKey: randomUUID(), target: second.target, delivery: 'now', text: 'GO MERGE #7', goMerge: { pullRequest: url(7) } }))
+    .toMatchObject({ status: 'refused', code: 'MERGE_TURN_HELD', message: expect.stringContaining('not in the merge train yet') })
+  ready(second.target, 7, '6'.repeat(40), at(2_000))
+  f.service.pullRequestObserved({ url: url(7), head: '7'.repeat(40), observedAt: at(1_000), availability: 'available', checks: 'pending', checkCount: 3, state: 'open', requiredPassed: false, pendingChecks: { required: 2, optional: 1 } })
+  const read = watcherToolSchemas.read_state.output.parse(await f.call('read_state', {}))
+  if (read.status !== 'ok') throw new Error('read refused')
+  expect(read.mergeQueue.map(item => [item.pullRequest.number, item.requiredChecks, item.head])).toEqual([[5, 'passed', '5'.repeat(40)], [7, 'running', '7'.repeat(40)]])
+  const send = (goMerge?: object, text = 'GO MERGE #5') => f.call('send_to_thread', { requestId: f.requestId, retryKey: randomUUID(), target: first.target, delivery: 'now', text, ...goMerge ? { goMerge } : {} })
+  // Said without its mark, it never goes unchecked.
+  expect(await send()).toMatchObject({ status: 'refused', code: 'INVALID_INPUT', message: expect.stringContaining('Mark it with goMerge') })
+  expect(await send(undefined, 'Synthetic note.\nGO MERGE #5 once you are green.')).toMatchObject({ status: 'refused', code: 'INVALID_INPUT' })
+  asked.length = 0
+  const held = await send({ pullRequest: url(5) })
+  expect(held).toMatchObject({ status: 'refused', code: 'MERGE_TURN_HELD' })
+  if (held.status !== 'refused') throw new Error('sent')
+  expect(held.message).toContain('#7 in “Synthetic worker” has checks running.')
+  expect(held.message).toContain('goMerge.overrideReason')
+  expect(asked).toEqual([url(5)])
+  // Main red holds every merge turn, its own pull request's too.
+  base = { ...base, state: 'failed' }
+  expect(await f.call('send_to_thread', { requestId: f.requestId, retryKey: randomUUID(), target: second.target, delivery: 'now', text: 'GO MERGE #7', goMerge: { pullRequest: url(7) } }))
+    .toMatchObject({ status: 'refused', code: 'MERGE_TURN_HELD', message: expect.stringContaining('main is red: checks failed on its newest commit, dddddddddddd.') })
+  // Main's newest commit has no finished checks yet, and the one before it failed (#2431).
+  base = { ...base, newest: 'e'.repeat(40) }
+  expect(await f.call('send_to_thread', { requestId: f.requestId, retryKey: randomUUID(), target: second.target, delivery: 'now', text: 'GO MERGE #7', goMerge: { pullRequest: url(7) } }))
+    .toMatchObject({ status: 'refused', code: 'MERGE_TURN_HELD', message: expect.stringContaining('main is red: checks failed on dddddddddddd, its newest commit whose checks have finished; eeeeeeeeeeee, after it, has none finished yet.') })
+  base = { branch: base.branch, head: base.head, state: 'passed' }
+  // Stale READY TO MERGE (new head pushed after READY) holds #7 until refreshed or overridden.
+  expect(await f.call('send_to_thread', { requestId: f.requestId, retryKey: randomUUID(), target: second.target, delivery: 'now', text: 'GO MERGE #7', goMerge: { pullRequest: url(7) } }))
+    .toMatchObject({ status: 'refused', code: 'MERGE_TURN_HELD', message: expect.stringContaining('READY TO MERGE was for 666666666666') })
+  // The receipt names the commit it read (#2431): here #5's overridden send below says main passed on its newest commit.
+  const reason = 'Zach asked for #5 before the release, and #7 merges main in after it anyway.'
+  const retryKey = randomUUID(), call = { requestId: f.requestId, retryKey, target: first.target, delivery: 'now', text: 'GO MERGE #5', goMerge: { pullRequest: url(5), overrideReason: reason } }
+  const sent = await f.call('send_to_thread', call)
+  expect(sent).toMatchObject({ status: 'ok', goMerge: { held: ['#7 in “Synthetic worker” has checks running.'], overrideReason: reason, note: 'main’s checks passed on its newest commit, dddddddddddd.' } })
+  if (sent.status !== 'ok' || !('receipt' in sent)) throw new Error('refused')
+  // A retry answers as the send did, and the room carries the reason for its receipt card.
+  expect(await f.call('send_to_thread', call)).toEqual(sent)
+  expect(f.service.state().receiptOverrides).toEqual([{ operationId: sent.receipt.operationId, running: [{ number: 7, title: 'Synthetic worker' }], reason }])
+  // The worker is sent the words alone: the mark is Sotto's.
+  await vi.waitFor(() => expect(f.workspace.adapters.codex.commands.some(command => command.type === 'send' && command.text === 'GO MERGE #5')).toBe(true))
+  // Once #7 sends READY TO MERGE on its current head and main is green, nothing holds #7's own turn: its running checks are its own.
+  ready(second.target, 7, '7'.repeat(40), at(500))
+  expect(await f.call('send_to_thread', { requestId: f.requestId, retryKey: randomUUID(), target: second.target, delivery: 'now', text: 'GO MERGE #7', goMerge: { pullRequest: url(7) } }))
+    .toMatchObject({ status: 'ok', goMerge: { held: [] } })
+  // A send that only mentions GO MERGE is no GO MERGE, and goes as it is.
+  expect(await f.call('send_to_thread', { requestId: f.requestId, retryKey: randomUUID(), target: first.target, delivery: 'queue', text: 'Do not merge yet. Wait for GO MERGE.' }))
+    .toMatchObject({ status: 'ok' })
+})
+
 // October 24, 2026: Watcher kept "waiting on you" in its notes and went on saying it after the user answered.
-it('works out what waits on the user from live data at each read: open cards, a delegated thread’s card and a prototype to review', async () => {
+it('works out what waits on the user from live data at each read: open cards and a delegated thread’s card, never a prototype on its own', async () => {
   const f = await fixture()
   const started = await f.call('start_thread', f.start()), other = await f.call('start_thread', f.start())
   if (started.status !== 'ok' || !('target' in started) || other.status !== 'ok' || !('target' in other)) throw new Error('start refused')
@@ -2283,16 +2631,19 @@ it('works out what waits on the user from live data at each read: open cards, a 
   })
   const read = watcherToolSchemas.read_state.output.parse(await f.call('read_state', {}))
   if (read.status !== 'ok') throw new Error('read refused')
-  expect(read.waitingOnUser).toEqual([
+  const listed = [
     { target: started.target, title: expect.any(String), waitsFor: 'question', requestCardId: 'question-card' },
     { target: started.target, title: expect.any(String), waitsFor: 'permission', requestCardId: 'permission-card', delegatedThreadId: 'synthetic-delegated' },
     { target: started.target, title: expect.any(String), waitsFor: 'question', requestCardId: 'question-below', delegatedThreadId: 'synthetic-delegated-below' },
-    { target: other.target, title: expect.any(String), waitsFor: 'prototype-review' },
-  ])
-  expect(JSON.stringify(read)).not.toContain('synthetic private')
-  // The owl panel reads the same live list (Zach's pick A).
-  expect(f.service.state().state?.waitingOnUser).toEqual(read.waitingOnUser)
-  // The user answers and opens the prototype: the next read says nothing waits on them, whatever the notes say.
+  ]
+  // A question card's own words come with its row, read only (#2230); a permission request's never do.
+  expect(read.waitingOnUser).toEqual([{ ...listed[0], asks: { question: 'synthetic private question', choices: [] } }, listed[1],
+    { ...listed[2], asks: { question: 'synthetic private question below', choices: [] } }])
+  expect(JSON.stringify(read)).not.toContain('synthetic private command')
+  // The owl panel reads the same live list (Zach's pick A), which carries no card's words.
+  expect(f.service.state().state?.waitingOnUser).toEqual(listed)
+  // A prototype is not on the list (ADR-0108, November 6, 2026): the question card that links it asks the user.
+  // The user answers: the next read says nothing waits on them, whatever the notes say.
   open = false
   const after = watcherToolSchemas.read_state.output.parse(await f.call('read_state', {}))
   if (after.status !== 'ok') throw new Error('read refused')
@@ -2320,11 +2671,11 @@ it('lists a card once when the thread holding it is watched and a watched thread
   ]
   const read = watcherToolSchemas.read_state.output.parse(await f.call('read_state', {}))
   if (read.status !== 'ok') throw new Error('read refused')
-  expect(read.waitingOnUser).toEqual(expected)
+  expect(read.waitingOnUser).toEqual([expected[0], { ...expected[1], asks: { question: 'synthetic', choices: [] } }])
   expect(f.service.state().state?.waitingOnUser).toEqual(expected)
 })
 
-it('pages what waits on the user with the watched threads, a hundred to a page, leaving none out', async () => {
+it('pages all 130 cards and keeps the recovery reminder through partial and expired reads until the final page', async () => {
   const f = await fixture()
   const started = await f.call('start_thread', f.start())
   if (started.status !== 'ok' || !('target' in started)) throw new Error('start refused')
@@ -2334,11 +2685,26 @@ it('pages what waits on the user with the watched threads, a hundred to a page, 
     return { ...snapshot, threads: snapshot.threads.map(thread => thread.id === started.target.threadId
       ? { ...thread, requests: Array.from({ length: 130 }, (_, at) => ({ id: `card-${at}`, kind: 'question' as const, text: 'synthetic', options: [] })) } : thread) }
   })
+  f.service.beforeDispatch({ type: 'compact-thread', commandId: randomUUID(), threadId: f.id }, undefined)
   const first = watcherToolSchemas.read_state.output.parse(await f.call('read_state', {}))
   if (first.status !== 'ok' || first.nextCursor === null) throw new Error('expected a second page')
-  const second = watcherToolSchemas.read_state.output.parse(await f.call('read_state', { cursor: first.nextCursor }))
+  expect(first.waitingOnUser).toHaveLength(100)
+  expect(f.service.stateNote()).toContain('call read_state')
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 60_001)
+  try {
+    expect(await f.call('read_state', { cursor: first.nextCursor })).toMatchObject({ status: 'refused', code: 'CURSOR_EXPIRED', restartCursor: 'restart' })
+    expect(f.service.stateNote()).toContain('call read_state')
+  } finally { clock.mockRestore() }
+  const restarted = watcherToolSchemas.read_state.output.parse(await f.call('read_state', { cursor: 'restart' }))
+  if (restarted.status !== 'ok' || restarted.nextCursor === null) throw new Error('expected a second page')
+  expect(restarted.waitingOnUser).toEqual(first.waitingOnUser)
+  expect(f.service.stateNote()).toContain('call read_state')
+  const second = watcherToolSchemas.read_state.output.parse(await f.call('read_state', { cursor: restarted.nextCursor }))
   if (second.status !== 'ok') throw new Error('read refused')
-  expect([...first.waitingOnUser, ...second.waitingOnUser].map(item => item.requestCardId)).toEqual(Array.from({ length: 130 }, (_, at) => `card-${at}`))
+  expect(second.nextCursor).toBeNull()
+  expect(second.waitingOnUser).toHaveLength(30)
+  expect(f.service.stateNote()).toBeUndefined()
+  expect([...restarted.waitingOnUser, ...second.waitingOnUser].map(item => item.requestCardId)).toEqual(Array.from({ length: 130 }, (_, at) => `card-${at}`))
 })
 
 it('changes kept lines one at a time through keep_state, and refuses plainly when a list is full', async () => {
@@ -2346,18 +2712,94 @@ it('changes kept lines one at a time through keep_state, and refuses plainly whe
   const first = watcherToolSchemas.keep_state.output.parse(await f.call('keep_state', { add: [{ list: 'issues', text: '#1490 composer drops pasted images' },
     { list: 'issues', text: '#1501 widget flicker' }] }))
   if (first.status !== 'ok') throw new Error('keep refused')
-  expect(first.kept.issues.map(line => [line.id, line.text])).toEqual([['i1', '#1490 composer drops pasted images'], ['i2', '#1501 widget flicker']])
+  expect(first.changed.map(line => [line.id, line.change, line.text])).toEqual([['i1', 'added', '#1490 composer drops pasted images'], ['i2', 'added', '#1501 widget flicker']])
   const closed = watcherToolSchemas.keep_state.output.parse(await f.call('keep_state', { close: [{ id: 'i1', note: 'done: #1490 fixed by #1509' }] }))
   if (closed.status !== 'ok') throw new Error('keep refused')
-  expect(closed.kept.issues[0]).toMatchObject({ id: 'i1', closedNote: 'done: #1490 fixed by #1509', closedAt: expect.any(String) })
+  expect(closed).toMatchObject({ changed: [{ list: 'issues', id: 'i1', change: 'closed' }], counts: { issues: { open: 1, closed: 1 } } })
   // read_state gives the closed line until it clears, and flags no closed line.
   const read = watcherToolSchemas.read_state.output.parse(await f.call('read_state', {}))
   if (read.status !== 'ok') throw new Error('read refused')
   expect(read.kept.issues.map(line => line.id)).toEqual(['i1', 'i2'])
+  expect(read.kept.issues[0]).toMatchObject({ closedNote: 'done: #1490 fixed by #1509', closedAt: expect.any(String) })
+  // openOnly leaves the closed line out.
+  const open = watcherToolSchemas.read_state.output.parse(await f.call('read_state', { openOnly: true }))
+  if (open.status !== 'ok') throw new Error('read refused')
+  expect(open.kept.issues.map(line => line.id)).toEqual(['i2'])
   await f.call('keep_state', { decisions: Array.from({ length: 30 }, (_, at) => `Open question ${at + 1}`) })
   expect(await f.call('keep_state', { add: [{ list: 'decisions', text: 'One more question' }] })).toMatchObject({ status: 'refused', code: 'STATE_FULL',
     message: expect.stringContaining('Close the lines that are done or drop ones no longer needed') })
   expect(await f.call('keep_state', { edit: [{ id: 'r7', text: 'Nothing' }] })).toMatchObject({ status: 'refused', code: 'INVALID_INPUT' })
+})
+
+// #2231: every result stays in Watcher's conversation, so keep_state gives only its change and a repeat read_state only what changed.
+it('gives a keep_state change in under 1 KB, and a repeat read_state with nothing changed in under 2 KB', async () => {
+  const f = await fixture(), threads: WatcherThreadTarget[] = []
+  for (let at = 0; at < 4; at++) {
+    const started = await f.call('start_thread', f.start())
+    if (started.status !== 'ok' || !('target' in started)) throw new Error('start refused')
+    threads.push(started.target)
+  }
+  // A state as full as the audit found it: every rule the list holds, near the longest a line may be, decisions and issues.
+  const long = (kind: string, at: number) => `${kind} ${at + 1}: ${'synthetic words the user said about how threads start, merge and get checked, '.repeat(4)}`.slice(0, 280).trim()
+  await f.call('keep_state', { rules: Array.from({ length: WATCHER_KEPT_ITEMS_MAX }, (_, at) => long('Rule', at)),
+    decisions: Array.from({ length: 12 }, (_, at) => long('Decision', at)), issues: Array.from({ length: 25 }, (_, at) => long('Issue', at)) })
+  await f.call('keep_state', { close: Array.from({ length: 10 }, (_, at) => ({ id: `i${WATCHER_KEPT_ITEMS_MAX + 12 + at + 1}`, note: `done: #${2_000 + at} merged` })) })
+  const size = (result: unknown) => Buffer.byteLength(JSON.stringify(result))
+  const added = watcherToolSchemas.keep_state.output.parse(await f.call('keep_state', { add: [{ list: 'decisions', text: long('Decision', 12) }] }))
+  expect(added).toMatchObject({ status: 'ok', changed: [{ list: 'decisions', id: 'd68', change: 'added' }], counts: { rules: { open: WATCHER_KEPT_ITEMS_MAX, closed: 0 }, issues: { open: 15, closed: 10 } } })
+  expect(size(added)).toBeLessThan(1_024)
+  const closed = await f.call('keep_state', { close: [{ id: 'd68', note: 'done: the user chose the first' }] })
+  expect(size(closed)).toBeLessThan(1_024)
+
+  const whole = watcherToolSchemas.read_state.output.parse(await f.call('read_state', {}))
+  if (whole.status !== 'ok' || !whole.changeCursor) throw new Error('read refused')
+  expect(size(whole)).toBeGreaterThan(15_000)
+  const open = watcherToolSchemas.read_state.output.parse(await f.call('read_state', { openOnly: true, changedSince: whole.changeCursor }))
+  if (open.status !== 'ok' || !open.changeCursor) throw new Error('read refused')
+  // Only the closed lines left: openOnly names them gone, and gives nothing else again.
+  expect(open).toMatchObject({ watching: [], mergeQueue: [], waitingOnUser: [], staleNotes: [], kept: { decisions: [], rules: [], issues: [] },
+    gone: { kept: [...Array.from({ length: 10 }, (_, at) => `i${WATCHER_KEPT_ITEMS_MAX + 12 + at + 1}`), 'd68'].sort() } })
+  expect(open.unchanged).toMatchObject({ watching: threads.length, kept: WATCHER_KEPT_ITEMS_MAX + 12 + 15 })
+  const again = watcherToolSchemas.read_state.output.parse(await f.call('read_state', { openOnly: true, changedSince: open.changeCursor }))
+  if (again.status !== 'ok' || !again.changeCursor) throw new Error('read refused')
+  expect(again).toMatchObject({ watching: [], kept: { decisions: [], rules: [], issues: [] } })
+  expect(again.gone).toEqual({})
+  expect(size(again)).toBeLessThan(2_048)
+
+  // One line edited: the next read gives that line and nothing else of the kept state.
+  await f.call('keep_state', { edit: [{ id: 'r13', text: 'Rule 1, as the user changed it.' }] })
+  const edited = watcherToolSchemas.read_state.output.parse(await f.call('read_state', { openOnly: true, changedSince: again.changeCursor }))
+  if (edited.status !== 'ok') throw new Error('read refused')
+  expect(edited.kept).toEqual({ decisions: [], rules: [expect.objectContaining({ id: 'r13', text: 'Rule 1, as the user changed it.' })], issues: [], updatedAt: expect.any(String) })
+
+  // A cursor Sotto does not hold gives the whole state, and so does any cursor once Watcher's conversation was compacted.
+  const unknown = watcherToolSchemas.read_state.output.parse(await f.call('read_state', { openOnly: true, changedSince: randomUUID() }))
+  if (unknown.status !== 'ok' || !unknown.changeCursor) throw new Error('read refused')
+  expect(unknown).toMatchObject({ sinceUnknown: true })
+  expect(unknown.kept.rules).toHaveLength(WATCHER_KEPT_ITEMS_MAX)
+  expect(unknown.watching).toHaveLength(threads.length)
+  f.service.beforeDispatch({ type: 'compact-thread', commandId: randomUUID(), threadId: f.id }, undefined)
+  const compacted = watcherToolSchemas.read_state.output.parse(await f.call('read_state', { openOnly: true, changedSince: unknown.changeCursor }))
+  if (compacted.status !== 'ok') throw new Error('read refused')
+  expect(compacted).toMatchObject({ sinceUnknown: true })
+  expect(compacted.kept.rules).toHaveLength(WATCHER_KEPT_ITEMS_MAX)
+  expect(f.service.stateNote()).toBeUndefined()
+})
+
+
+// #2236: the rules list holds WATCHER_KEPT_RULES_MAX, and a whole read with every rule at its longest stays readable.
+it('keeps every rule the rules list holds, and reads them all back in one result well under what providers save to files', async () => {
+  const f = await fixture()
+  for (let at = 0; at < 4; at++) await f.call('start_thread', f.start())
+  const long = (kind: string, at: number) => `${kind} ${at + 1}: ${'synthetic words the user said about how threads start, merge and get checked, '.repeat(4)}`.slice(0, 280).trim()
+  expect(await f.call('keep_state', { rules: Array.from({ length: WATCHER_KEPT_RULES_MAX }, (_, at) => long('Rule', at)),
+    decisions: Array.from({ length: 12 }, (_, at) => long('Decision', at)), issues: Array.from({ length: 25 }, (_, at) => long('Issue', at)) })).toMatchObject({ status: 'ok' })
+  expect(await f.call('keep_state', { add: [{ list: 'rules', text: 'One rule past the list.' }] })).toMatchObject({ status: 'refused', code: 'STATE_FULL',
+    message: expect.stringContaining('do not drop, merge or close one to make room') })
+  const read = watcherToolSchemas.read_state.output.parse(await f.call('read_state', {}))
+  if (read.status !== 'ok') throw new Error('read refused')
+  expect(read.kept.rules).toHaveLength(WATCHER_KEPT_RULES_MAX)
+  expect(Buffer.byteLength(JSON.stringify(read))).toBeLessThan(40_000)
 })
 
 it('pages the merge queue with the watched threads, a hundred to a page, leaving none out', async () => {
@@ -2376,8 +2818,13 @@ it('pages the merge queue with the watched threads, a hundred to a page, leaving
     host.touch(threadId)
     showLinks(f, threadId, links)
   })
-  for (let number = 1; number <= 120; number++) f.service.pullRequestObserved({ url: `https://github.com/synthetic/project/pull/${number}`, head: `synthetic-head-${number}`,
-    observedAt: new Date(Date.now() + number * 1_000).toISOString(), availability: 'available', checks: 'passed', checkCount: 1, state: 'open' })
+  const hostId = f.control.hostId()!
+  for (let number = 1; number <= 120; number++) {
+    const prUrl = `https://github.com/synthetic/project/pull/${number}`, prAt = new Date(Date.now() + number * 1_000).toISOString()
+    f.service.pullRequestObserved({ url: prUrl, head: `synthetic-head-${number}`, observedAt: prAt, availability: 'available', checks: 'passed', checkCount: 1, state: 'open' })
+    ;(f.service as unknown as { wakes: { evidence: { noteReady(t: WatcherThreadTarget, url: string, head: string, at: string): void } } })
+      .wakes.evidence.noteReady({ hostId, threadId: targets[Math.floor((number - 1) / 20)]! }, prUrl, `synthetic-head-${number}`, prAt)
+  }
   const first = watcherToolSchemas.read_state.output.parse(await f.call('read_state', {}))
   if (first.status !== 'ok' || first.nextCursor === null) throw new Error('expected a second page')
   const second = watcherToolSchemas.read_state.output.parse(await f.call('read_state', { cursor: first.nextCursor }))
@@ -2385,6 +2832,22 @@ it('pages the merge queue with the watched threads, a hundred to a page, leaving
   expect(second.nextCursor).toBeNull()
   expect([...first.mergeQueue, ...second.mergeQueue].map(item => item.pullRequest.number)).toEqual(Array.from({ length: 120 }, (_, index) => index + 1))
   expect(first.mergeQueue).toHaveLength(100)
+  // A later page reads with its first page's openOnly, and a compaction between pages starts the read again (#2231).
+  await f.call('keep_state', { add: [{ list: 'issues', text: '#1490 composer drops pasted images' }, { list: 'issues', text: '#1501 widget flicker' }] })
+  await f.call('keep_state', { close: [{ id: 'i1', note: 'done: #1490 fixed by #1509' }] })
+  const open = watcherToolSchemas.read_state.output.parse(await f.call('read_state', { openOnly: true }))
+  if (open.status !== 'ok' || open.nextCursor === null) throw new Error('expected a second page')
+  const openSecond = watcherToolSchemas.read_state.output.parse(await f.call('read_state', { cursor: open.nextCursor }))
+  if (openSecond.status !== 'ok') throw new Error('read refused')
+  expect(openSecond.kept.issues.map(line => line.id)).toEqual(['i2'])
+  const delta = watcherToolSchemas.read_state.output.parse(await f.call('read_state', { openOnly: true, changedSince: openSecond.changeCursor! }))
+  if (delta.status !== 'ok') throw new Error('read refused')
+  expect(delta).toMatchObject({ mergeQueue: [], kept: { issues: [] }, nextCursor: null })
+  const whole = watcherToolSchemas.read_state.output.parse(await f.call('read_state', {}))
+  if (whole.status !== 'ok' || whole.nextCursor === null) throw new Error('expected a second page')
+  f.service.beforeDispatch({ type: 'compact-thread', commandId: randomUUID(), threadId: f.id }, undefined)
+  expect(await f.call('read_state', { cursor: whole.nextCursor })).toMatchObject({ status: 'refused', code: 'CURSOR_EXPIRED', restartCursor: 'restart' })
+  expect(f.service.stateNote()).toContain('call read_state')
 })
 
 it('saves none of Watcher’s kept words with Keep local history off', async () => {
@@ -2395,11 +2858,11 @@ it('saves none of Watcher’s kept words with Keep local history off', async () 
   expect(saved).not.toContain('synthetic_private_rule_51c2')
 })
 
-it('compacts Watcher once its conversation passes 400K tokens while it rests, and tells it to read its state after', async () => {
+it('compacts Watcher once its conversation passes 250K tokens while it rests, and tells it to read its state after', async () => {
   const f = await fixture()
   const real = f.control.watcherSnapshot.bind(f.control)
   let watcher: Partial<AgentThread> = { status: 'idle', requests: [], lastTurn: { id: 'synthetic-turn-1', status: 'completed' },
-    usage: { contextUsed: 400_000, contextUpdatedAt: '2026-10-19T10:00:00.000Z', rateVersions: [], partial: false, updatedAt: '2026-10-19T10:00:00.000Z' } }
+    usage: { contextUsed: 250_000, contextUpdatedAt: '2026-10-19T10:00:00.000Z', rateVersions: [], partial: false, updatedAt: '2026-10-19T10:00:00.000Z' } }
   vi.spyOn(f.control, 'watcherSnapshot').mockImplementation(() => {
     const snapshot = real()
     return { ...snapshot, capabilities: { ...snapshot.capabilities, compact: true },
@@ -2415,9 +2878,9 @@ it('compacts Watcher once its conversation passes 400K tokens while it rests, an
   await nudge()
   // At the point, not past it.
   expect(command).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'compact-thread' }))
-  expect(f.service.state().context).toMatchObject({ tokens: 400_000, compactAt: 400_000, canCompact: true, compacting: false })
+  expect(f.service.state().context).toMatchObject({ tokens: 250_000, compactAt: 250_000, canCompact: true, compacting: false })
   // Past the point, but Watcher's turn is running: it waits for Watcher to rest.
-  watcher = { ...watcher, status: 'running', usage: { ...watcher.usage!, contextUsed: 412_000, contextUpdatedAt: '2026-10-19T10:01:00.000Z' } }
+  watcher = { ...watcher, status: 'running', usage: { ...watcher.usage!, contextUsed: 262_000, contextUpdatedAt: '2026-10-19T10:01:00.000Z' } }
   await nudge()
   expect(command).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'compact-thread' }))
   watcher = { ...watcher, status: 'idle' }
@@ -2571,5 +3034,233 @@ it('asks Watcher to read its state after any Compact context for its conversatio
   expect(f.service.stateNote()).toContain('call read_state')
   await f.call('read_state', {})
   expect(f.service.stateNote()).toBeUndefined()
+})
+
+it('keeps trailing Antigravity Neon discoverable in list_projects past 100 earlier ready models and supports provider narrowing', async () => {
+  const smallCatalog = [
+    ...Array.from({ length: 40 }, (_, index) => ({ id: `codex-${index}`, name: `Codex ${index}`, provider: 'Codex', providerId: 'codex' as const, ready: true })),
+    { id: 'antigravity-neon', name: 'Gemini 4 Neon', provider: 'Antigravity', providerId: 'antigravity' as const, ready: true },
+  ]
+  expect(selectWatcherWorkerModels(smallCatalog, 100).map(item => item.id)).toEqual(smallCatalog.map(item => item.id))
+
+  const antigravity = await antigravityFixture(undefined, 10_000)
+  cleanups.push(antigravity.cleanup)
+  await antigravity.script({ newModels: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon', thinking: ['low', 'high'] }] })
+  const codex = new FakeProviderHost()
+  codex.state.models = Array.from({ length: 105 }, (_, index) => ({
+    id: `codex-model-${index}`, name: `Codex Model ${index}`, provider: 'Codex', providerId: 'codex', ready: true,
+    reasoningEfforts: ['low', 'high'], defaultReasoningEffort: 'low', runtimeModes: ['approval-required', 'full-access'],
+  }))
+  const directory = join(antigravity.root, 'sotto'), projectPath = join(antigravity.root, 'project')
+  await mkdir(projectPath, { recursive: true })
+  codex.state.projects = [{ id: 'project', title: 'Project', path: projectPath }]
+  const credentials = await testCredentials(join(directory, 'vault'), { mode: 'unavailable' })
+  const settings = { ...DEFAULT_SETTINGS, threadTitles: false }
+  const runtime = await createAgentRuntime({
+    directory, credentials, watcherEnabled: true, settings: () => settings, writingSettings: async () => settings,
+    historyEnabled: () => true, openExternal: async () => undefined, reasoner: {},
+    providers: { antigravity: antigravity.adapter, codex, claude: new FakeProviderHost(), grok: new FakeProviderHost(), devin: new FakeProviderHost() },
+  })
+  cleanups.push(runtime.close)
+  await runtime.agentControl.commandShell({ type: 'connect', provider: 'codex' })
+  await runtime.agentControl.commandShell({ type: 'connect', provider: 'antigravity' })
+  const model = runtime.agentControl.shell().host.models.find(item => item.providerId === 'codex' && item.ready)!
+  expect(await runtime.watcher!.open({ provider: 'codex', modelId: model.id })).toMatchObject({ status: 'ok' })
+  const watcherId = runtime.watcher!.state().current!.target.threadId
+
+  const all = watcherToolSchemas.list_projects.output.parse((await runtime.watcherTools!.call(watcherId, 'list_projects', { includeModels: true })).structuredContent)
+  if (all.status !== 'ok') throw new Error('list_projects refused')
+  expect('workers' in all.projects[0]!).toBe(false)
+  const workers = all.workersByHost![0]!.workers
+  expect(workers).toHaveLength(100)
+  expect(workers.some(item => item.provider === 'antigravity' && item.modelId === 'native:antigravity:model:gemini-4-neon')).toBe(true)
+  // Original relative order (Codex before Antigravity) is preserved.
+  const firstAntigravity = workers.findIndex(item => item.provider === 'antigravity')
+  expect(firstAntigravity).toBeGreaterThan(0)
+  expect(workers.slice(0, firstAntigravity).every(item => item.provider === 'codex')).toBe(true)
+  expect(workers.slice(firstAntigravity).every(item => item.provider === 'antigravity')).toBe(true)
+
+  const filtered = watcherToolSchemas.list_projects.output.parse((await runtime.watcherTools!.call(watcherId, 'list_projects', { includeModels: true, provider: 'antigravity' })).structuredContent)
+  if (filtered.status !== 'ok') throw new Error('filtered list_projects refused')
+  expect(filtered.workersByHost![0]!.workers.every(item => item.provider === 'antigravity')).toBe(true)
+  expect(filtered.workersByHost![0]!.workers.map(item => item.modelId)).toContain('native:antigravity:model:gemini-4-neon')
+}, 90_000)
+
+it('parks and unparks watched threads without unparking on PR events, and auto-unparks on a new turn', async () => {
+  const f = await fixture()
+  const started = await f.call('start_thread', f.start())
+  if (started.status !== 'ok' || !('target' in started)) throw new Error('start refused')
+  await f.finish(started.target.threadId)
+  const parked = watcherParkThreadOutputSchema.parse((await f.tools.call(f.id, WATCHER_PARK_TOOL, { target: started.target })).structuredContent)
+  expect(parked).toEqual({ status: 'ok', target: started.target, parked: true })
+  const readParked = watcherToolSchemas.read_state.output.parse(await f.call('read_state', {}))
+  if (readParked.status !== 'ok') throw new Error('read refused')
+  expect(readParked.watching.find(row => row.target.threadId === started.target.threadId))
+    .toMatchObject({ parked: true, waitsOn: 'Nothing. It is parked.' })
+  // Pull request observation alone never unparks a parked watch.
+  const prUrl = 'https://github.com/synthetic/project/pull/901'
+  const host = f.workspace.host as unknown as { state: { snapshot: { threads: { id: string; pullRequests?: unknown[] }[] } }; touch(id: string): void }
+  host.state.snapshot.threads.find(thread => thread.id === started.target.threadId)!.pullRequests = [
+    { url: prUrl, number: 901, title: 'Synthetic PR', state: 'open', draft: false, source: 'linked', linkedAt: new Date().toISOString() }]
+  host.touch(started.target.threadId)
+  f.service.pullRequestObserved({ url: prUrl, head: 'a'.repeat(40), observedAt: new Date().toISOString(), availability: 'available', checks: 'failed', checkCount: 1, state: 'open' })
+  const afterPr = watcherToolSchemas.read_state.output.parse(await f.call('read_state', {}))
+  if (afterPr.status !== 'ok') throw new Error('read refused')
+  expect(afterPr.watching.find(row => row.target.threadId === started.target.threadId)?.parked).toBe(true)
+  // Watcher sending a follow-up automatically unparks the watch.
+  await f.call('send_to_thread', { requestId: f.requestId, retryKey: randomUUID(), target: started.target, text: 'Continue with review.' })
+  const afterSend = watcherToolSchemas.read_state.output.parse(await f.call('read_state', {}))
+  if (afterSend.status !== 'ok') throw new Error('read refused')
+  expect(afterSend.watching.find(row => row.target.threadId === started.target.threadId)?.parked).toBeUndefined()
+  // Re-parking and sending directly as the user also auto-unparks.
+  await f.finish(started.target.threadId)
+  expect(watcherParkThreadOutputSchema.parse((await f.tools.call(f.id, WATCHER_PARK_TOOL, { target: started.target, parked: true })).structuredContent)).toMatchObject({ parked: true })
+  expect((await f.control.commandShell({ type: 'manual-send', threadId: started.target.threadId, draftId: randomUUID(), text: 'User follow-up' })).error).toBeNull()
+  const afterUser = watcherToolSchemas.read_state.output.parse(await f.call('read_state', {}))
+  if (afterUser.status !== 'ok') throw new Error('read refused')
+  expect(afterUser.watching.find(row => row.target.threadId === started.target.threadId)?.parked).toBeUndefined()
+})
+
+it('matches origin repo slugs in list_projects query and deduplicates workersByHost across projects', async () => {
+  const f = await fixture()
+  const dir = await mkdtemp(join(tmpdir(), 'talk-to-text-'))
+  cleanups.push(() => rm(dir, { recursive: true, force: true }))
+  const git = promisify(execFile)
+  await git('git', ['init', '-q', dir])
+  await git('git', ['-C', dir, 'remote', 'add', 'origin', 'https://github.com/millZach/SottoApp.git'])
+  const added = await f.call('add_project', { requestId: f.requestId, retryKey: randomUUID(), path: dir, title: 'Talk to Text Application' })
+  if (added.status !== 'ok' || !('project' in added)) throw new Error('add_project refused')
+  const matched = await f.call('list_projects', { query: 'SottoApp', includeModels: true })
+  if (matched.status !== 'ok' || !('projects' in matched)) throw new Error('list_projects refused')
+  expect(matched.projects.map(project => ({ title: project.title, repository: project.repository }))).toEqual([
+    { title: 'Talk to Text Application', repository: 'millZach/SottoApp' }])
+  expect(matched.projects.every(project => !('workers' in project))).toBe(true)
+  expect(matched.workersByHost).toHaveLength(1)
+  const all = await f.call('list_projects', { includeModels: true })
+  if (all.status !== 'ok' || !('projects' in all)) throw new Error('list_projects all refused')
+  expect(all.projects.length).toBeGreaterThanOrEqual(2)
+  expect(all.workersByHost).toHaveLength(1)
+  expect(all.projects.every(project => !('workers' in project))).toBe(true)
+})
+
+it('auto-prunes permanently missing local watched threads from watching while keeping dormant or remote ones', async () => {
+  const f = await fixture(true, { settledLookAfterMs: 0 })
+  const localHostId = f.control.hostId()!
+  const missingWatchTarget = { hostId: localHostId, threadId: randomUUID() }
+  const missingParticipantTarget = { hostId: localHostId, threadId: randomUUID() }
+  const dormantTarget = { hostId: localHostId, threadId: randomUUID() }
+  const remoteWatchTarget = { hostId: '99999999-9999-4999-8999-999999999999', threadId: 'remote-missing' }
+  // Mark one thread dormant (hidden behind an Owl feature gate) and seed missing local + remote watches/participants.
+  ;(f.workspace.host as { dormantThreadIds?: () => readonly string[] }).dormantThreadIds = () => [dormantTarget.threadId]
+  await f.control.watcherRecords.update(record => {
+    const at = new Date().toISOString()
+    ;(record.watches ??= []).push(
+      { id: randomUUID(), target: missingWatchTarget, createdAt: at, generation: 0 },
+      { id: randomUUID(), target: dormantTarget, createdAt: at, generation: 0 },
+      { id: randomUUID(), target: remoteWatchTarget, createdAt: at, generation: 0 },
+    )
+    record.requests.find(item => item.id === f.requestId)!.participants.push({
+      target: missingParticipantTarget, requestId: f.requestId, startedBy: 'watcher', generation: 0, state: 'participating', promptCount: 1,
+    })
+  })
+  // Trigger a host publish so WatcherService.lookForSettled() runs with settledLookAfterMs: 0.
+  f.workspace.adapters.codex.emit()
+  await f.control.commandShell({ type: 'refresh', provider: 'codex' })
+  await expect.poll(async () => {
+    const read = watcherToolSchemas.read_state.output.parse(await f.call('read_state', {}))
+    return read.status === 'ok'
+      && !read.watching.some(row => row.target.threadId === missingWatchTarget.threadId || row.target.threadId === missingParticipantTarget.threadId)
+  }, { timeout: 5_000 }).toBe(true)
+  const read = watcherToolSchemas.read_state.output.parse(await f.call('read_state', {}))
+  if (read.status !== 'ok') throw new Error('read refused')
+  expect(read.watching.some(row => row.target.threadId === dormantTarget.threadId)).toBe(true)
+  expect(read.watching.some(row => row.target.hostId === remoteWatchTarget.hostId && row.target.threadId === remoteWatchTarget.threadId)).toBe(true)
+  expect(f.control.watcherRecords.copy().requests.find(item => item.id === f.requestId)?.participants
+    .find(item => item.target.threadId === missingParticipantTarget.threadId)?.automationStopped).toBe(true)
+})
+
+it('persists delivered READY TO MERGE in readyPullRequests across Watcher restarts', async () => {
+  const f = await fixture()
+  const started = await f.call('start_thread', f.start())
+  if (started.status !== 'ok' || !('target' in started)) throw new Error('start refused')
+  await f.finish(started.target.threadId)
+  const prUrl = 'https://github.com/synthetic/project/pull/812', head = '8'.repeat(40)
+  const links = [{ url: prUrl, number: 812, title: 'Persisted train PR', state: 'open' as const, draft: false, source: 'linked' as const, linkedAt: new Date().toISOString() }]
+  const host = f.workspace.host as unknown as { state: { snapshot: { threads: { id: string; pullRequests?: unknown[] }[] } }; touch(id: string): void }
+  host.state.snapshot.threads.find(thread => thread.id === started.target.threadId)!.pullRequests = structuredClone(links)
+  host.touch(started.target.threadId)
+  showLinks(f, started.target.threadId, links)
+  f.service.pullRequestObserved({ url: prUrl, head, observedAt: new Date().toISOString(), availability: 'available', checks: 'passed', checkCount: 1, state: 'open' })
+  await f.service.threadReady(started.target, { pullRequest: prUrl, head })
+  // Simulate the READY wake event already having been delivered and recorded in wakeEventIds before restart.
+  await f.control.watcherRecords.update(record => {
+    expect(record.readyPullRequests).toHaveLength(1)
+    record.wakeEventIds = [...record.wakeEventIds ?? []]
+  })
+  f.service.close()
+  const restarted = new WatcherService({ ordinaryBatch: SHORT_BATCH, directory: f.root, host: f.workspace.host, control: f.control, historyEnabled: () => true })
+  const restartedTools = new WatcherToolServer(restarted)
+  cleanups.push(async () => { restarted.close(); await restartedTools.close() })
+  await restarted.recover()
+  // Fresh GitHub observation clears staleness after restart without re-sending ready_to_merge.
+  restarted.pullRequestObserved({ url: prUrl, head, observedAt: new Date().toISOString(), availability: 'available', checks: 'passed', checkCount: 1, state: 'open' })
+  const read = watcherToolSchemas.read_state.output.parse((await restartedTools.call(f.id, 'read_state', {})).structuredContent)
+  if (read.status !== 'ok') throw new Error('read refused')
+  expect(read.mergeQueue.map(item => item.pullRequest.number)).toContain(812)
+})
+
+it('unparks on user re-watch, ignores Watcher’s own in-flight send when parking, and supports parking request-only watches', async () => {
+  const f = await fixture()
+  const started = await f.call('start_thread', f.start())
+  if (started.status !== 'ok' || !('target' in started)) throw new Error('start refused')
+  await f.finish(started.target.threadId)
+  // Watcher’s own send lands while parked: its recorded messageId must not auto-unpark on the next observe.
+  const sent = await f.call('send_to_thread', { requestId: f.requestId, retryKey: randomUUID(), target: started.target, text: 'Run check' })
+  if (sent.status !== 'ok' || !('receipt' in sent)) throw new Error('send refused')
+  expect(watcherParkThreadOutputSchema.parse((await f.tools.call(f.id, WATCHER_PARK_TOOL, { target: started.target, parked: true })).structuredContent)).toMatchObject({ parked: true })
+  const session = f.workspace.adapters.codex.state.threads.find(item => item.id === f.workspace.registry.byThread(started.target.threadId)!.sessionId)!
+  const watcherMessageId = f.control.watcherRecords.copy().operations.find(item => item.id === sent.receipt.operationId)?.messageId ?? sent.receipt.messageId!
+  await f.control.watcherRecords.update(record => {
+    const watch = record.watches?.find(item => item.target.threadId === started.target.threadId)
+    if (watch) watch.lastUserMessageId = 'prior-user-head'
+  })
+  session.messages.push({ id: watcherMessageId, role: 'user', text: 'Run check', createdAt: new Date().toISOString() })
+  f.workspace.adapters.codex.emit()
+  await f.control.commandShell({ type: 'refresh', provider: 'codex' })
+  expect(f.service.state().watchedThreads.find(row => row.target.threadId === started.target.threadId)?.parked).toBe(true)
+  // User explicitly re-watching clears live.parked.
+  expect((await f.service.watchThread({ target: started.target })).status).toBe('ok')
+  expect(f.service.state().watchedThreads.find(row => row.target.threadId === started.target.threadId)?.parked).toBeUndefined()
+  // A thread watched only through an active participating request (no standing watch) can also be parked and unparked.
+  await f.finish(started.target.threadId)
+  await f.control.watcherRecords.update(record => { record.watches = [] })
+  expect(watcherParkThreadOutputSchema.parse((await f.tools.call(f.id, WATCHER_PARK_TOOL, { target: started.target, parked: true })).structuredContent)).toMatchObject({ parked: true })
+  expect(f.service.state().watchedThreads.find(row => row.target.threadId === started.target.threadId)?.parked).toBe(true)
+  expect(watcherParkThreadOutputSchema.parse((await f.tools.call(f.id, WATCHER_PARK_TOOL, { target: started.target, parked: false })).structuredContent)).toMatchObject({ parked: false })
+  expect(f.service.state().watchedThreads.find(row => row.target.threadId === started.target.threadId)?.parked).toBeUndefined()
+})
+
+it('does not negative-cache project repo slugs when projectOrigins throws transiently', async () => {
+  let fail = true
+  let projectId = ''
+  const f = await fixture(true, {
+    projectOrigins: async () => {
+      if (fail) throw new Error('temporary origin lookup error')
+      return { projects: [{ projectId, repository: { host: 'github.com', owner: 'millZach', name: 'TransientRecoveredRepo' } }] }
+    },
+  })
+  const dir = await mkdtemp(join(tmpdir(), 'transient-origin-'))
+  cleanups.push(() => rm(dir, { recursive: true, force: true }))
+  const added = await f.call('add_project', { requestId: f.requestId, retryKey: randomUUID(), path: dir, title: 'Local Folder Only' })
+  if (added.status !== 'ok' || !('project' in added) || !('target' in added.project)) throw new Error('add_project refused')
+  projectId = added.project.target.projectId
+  // Transient read failure on a plain folder must not poison the slug cache for 60s.
+  const first = await f.call('list_projects', { query: 'TransientRecoveredRepo' })
+  if (first.status !== 'ok' || !('projects' in first)) throw new Error('list_projects first refused')
+  expect(first.projects).toHaveLength(0)
+  fail = false
+  const recovered = await f.call('list_projects', { query: 'TransientRecoveredRepo' })
+  if (recovered.status !== 'ok' || !('projects' in recovered)) throw new Error('list_projects second refused')
+  expect(recovered.projects.map(item => item.repository)).toEqual(['millZach/TransientRecoveredRepo'])
 })
 

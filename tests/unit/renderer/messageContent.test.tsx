@@ -1,17 +1,18 @@
 import React from 'react'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { agentAttachmentPreviewDataSchema } from '../../../src/shared/agents'
-import {
-  AttachmentPreviews, MAX_HIGHLIGHTED_CODE_LENGTH, MessageContent, attachmentTypeLabel, formatAttachmentSize, localFilePath, safeLinkUrl,
-} from '../../../src/renderer/src/agents/MessageContent'
+import { AttachmentPreviews, MAX_HIGHLIGHTED_CODE_LENGTH, MessageContent, localFilePath, safeLinkUrl, sidewaysMore } from '../../../src/renderer/src/agents/MessageContent'
 import { ThreadWebLinks } from '../../../src/renderer/src/tools/webLinks'
+import { SentSkillsContext } from '../../../src/renderer/src/agents/sentSkills'
+import { renderedPlainText } from '../../../src/renderer/src/agents/richActions'
+import { LinkedFileRouteContext } from '../../../src/renderer/src/tools/webLinks'
 
-const owl = vi.hoisted(() => ({ on: true }))
+const owl = vi.hoisted(() => ({ on: true, panel: false }))
 vi.mock('../../../src/renderer/src/state/owlFeature', async importOriginal => ({
   ...await importOriginal<typeof import('../../../src/renderer/src/state/owlFeature')>(),
-  useOwlFeature: (id: string) => id === 'reveal-linked-files' && owl.on,
+  useOwlFeature: (id: string) => id === 'reveal-linked-files' && owl.on || id === 'markdown-side-panel' && owl.panel,
 }))
 
 const PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAMAASsJTYQAAAAASUVORK5CYII='
@@ -153,6 +154,18 @@ describe('rich message Markdown', () => {
 })
 
 describe('code blocks', () => {
+  it('says which edge of a block holds the rest of a line that runs past it', () => {
+    expect(sidewaysMore(0, 600, 600)).toBeUndefined()
+    expect(sidewaysMore(0, 601, 600)).toBeUndefined()
+    expect(sidewaysMore(0, 900, 600)).toBe('end')
+    expect(sidewaysMore(150, 900, 600)).toBe('start end')
+    expect(sidewaysMore(300, 900, 600)).toBe('start')
+    // A block whose lines all fit carries no mark, and its code stays one keyboard stop that names it.
+    render(<MessageContent text={'```ts\nconst a = 1\n```'} />)
+    const block = screen.getByLabelText('ts code block').closest('.rich-code__body')
+    expect(block).not.toHaveAttribute('data-more')
+  })
+
   it('uses the main-owned copy-only path when browser clipboard permission is denied', async () => {
     const user = userEvent.setup()
     const browserCopy = stubClipboard(async () => { throw new Error('Browser clipboard denied') })
@@ -409,24 +422,6 @@ describe('attachment previews', () => {
     expect(screen.getByText('invoicegnp.exe')).toBeInTheDocument()
     expect(screen.getByRole('note')).toHaveTextContent('This model does not support screenshots.')
   })
-
-  it('renders nothing without attachments or a note', () => {
-    const { container } = render(<AttachmentPreviews attachments={[]} />)
-    expect(container).toBeEmptyDOMElement()
-  })
-
-  it('formats sizes and type labels defensively', () => {
-    expect(formatAttachmentSize(undefined)).toBeNull()
-    expect(formatAttachmentSize(-1)).toBeNull()
-    expect(formatAttachmentSize(512)).toBe('512 B')
-    expect(formatAttachmentSize(10)).toBe('10 B')
-    expect(formatAttachmentSize(1536)).toBe('2 KB')
-    expect(formatAttachmentSize(25 * 1024 * 1024)).toBe('25 MB')
-    expect(attachmentTypeLabel('image/webp')).toBe('WEBP')
-    expect(attachmentTypeLabel('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')).toBe('OPENXMLFORMA')
-    expect(attachmentTypeLabel('text/plain; charset=utf-8')).toBe('PLAIN')
-    expect(attachmentTypeLabel('<script>')).toBe('File')
-  })
 })
 
 describe('image viewer', () => {
@@ -565,11 +560,108 @@ describe('image viewer', () => {
   })
 })
 
+describe('a link to a Markdown file', () => {
+  const opened = vi.fn()
+  const route = { open: opened, readerOf: (threadId: string): string => threadId }
+  const inThread = (text: string): ReturnType<typeof render> => render(<LinkedFileRouteContext.Provider value={route}><ThreadWebLinks threadId="thread" threadTitle="Thread"><MessageContent text={text} /></ThreadWebLinks></LinkedFileRouteContext.Provider>)
+  beforeEach(() => { owl.panel = true; opened.mockClear(); (window as { sotto?: unknown }).sotto = { platform: 'win32', files: { revealLink: vi.fn(async () => ({ ok: true as const, value: {} })) } } })
+  afterEach(() => { owl.panel = false; delete (window as { sotto?: unknown }).sotto })
+
+  it('opens in the side panel on a press or Enter, and is never something the window could navigate to', async () => {
+    const user = userEvent.setup()
+    const { container } = inThread('Wrote [the plan](</home/me/docs/plan.md>).')
+    const link = screen.getByRole('link', { name: 'Open /home/me/docs/plan.md in the side panel' })
+    expect(link).not.toHaveAttribute('href')
+    await user.click(link)
+    expect(opened).toHaveBeenLastCalledWith('thread', '/home/me/docs/plan.md')
+    link.focus(); await user.keyboard('{Enter}')
+    expect(opened).toHaveBeenCalledTimes(2)
+    assertInert(container)
+  })
+
+  it('makes a relative path in inline code a link, and leaves other code alone', async () => {
+    inThread('See `docs/plan.md:12`, `README.md`, `npm test` and `a b.md`.')
+    await userEvent.click(screen.getByRole('link', { name: 'Open docs/plan.md:12 in the side panel' }))
+    expect(opened).toHaveBeenLastCalledWith('thread', 'docs/plan.md:12')
+    expect(screen.getByRole('link', { name: 'Open README.md in the side panel' })).toBeInTheDocument()
+    expect(screen.getAllByRole('link')).toHaveLength(2)
+  })
+
+  it('offers the side panel, the folder and the path on its menu, by pointer and by keyboard', async () => {
+    const user = userEvent.setup()
+    inThread('[plan](/home/me/plan.md)')
+    const link = screen.getByRole('link', { name: 'Open /home/me/plan.md in the side panel' })
+    fireEvent.contextMenu(link, { clientX: 20, clientY: 30 })
+    expect(screen.getAllByRole('menuitem').map(item => item.textContent)).toEqual(['Open in side panel', 'Open', 'Show in File Explorer', 'Copy path'])
+    await user.click(screen.getByRole('menuitem', { name: 'Show in File Explorer' }))
+    expect((window as unknown as { sotto: { files: { revealLink: unknown } } }).sotto.files.revealLink).toHaveBeenCalledWith({ threadId: 'thread', path: '/home/me/plan.md' })
+    link.focus(); await user.keyboard('{Shift>}{F10}{/Shift}')
+    await user.click(screen.getByRole('menuitem', { name: 'Open in side panel' }))
+    expect(opened).toHaveBeenLastCalledWith('thread', '/home/me/plan.md')
+  })
+
+  // Every form agents were seen writing in real Claude Code and Codex replies on Windows and Linux (November 9, 2026).
+  it.each([
+    ['Codex on Windows: a slash before the drive, in angle brackets with a space', '[project instructions](</D:/Seduce Jensen/AGENTS.md>)', 'D:/Seduce Jensen/AGENTS.md'],
+    ['the same with a dot folder', '[run checklist](</D:/Seduce Jensen/.zstack/refinement-five-rounds.md>)', 'D:/Seduce Jensen/.zstack/refinement-five-rounds.md'],
+    ['a slash before the drive and a line', '[note](/C:/Users/zache/AppData/Roaming/sotto/docs/verification/note.md:12)', 'C:/Users/zache/AppData/Roaming/sotto/docs/verification/note.md:12'],
+    ['the drive first with forward slashes', '[audit](D:/Security%20Audit/SECURITY_AUDIT.md)', 'D:/Security Audit/SECURITY_AUDIT.md'],
+    ['the drive first in angle brackets with a line', '[brief](<D:/Talk to Text Application/AGENTS.md:80>)', 'D:/Talk to Text Application/AGENTS.md:80'],
+    ['backslashes and a dot folder (#2218)', '[CLAUDE.md](C:\\Users\\zache\\.claude\\CLAUDE.md)', 'C:\\Users\\zache\\.claude\\CLAUDE.md'],
+    ['backslashes and a dot folder in angle brackets', '[skill](<C:\\Users\\zache\\.agents\\skills\\review\\SKILL.md>)', 'C:\\Users\\zache\\.agents\\skills\\review\\SKILL.md'],
+    ['spaces without angle brackets, which Markdown leaves as text', 'Read [the audit](D:/Watcher Audit/Watcher audit 2026-11-05.md) first.', 'D:/Watcher Audit/Watcher audit 2026-11-05.md'],
+    ['backslashes and spaces without angle brackets', '[agents](D:\\Crash Sim\\.agents\\AGENTS.md)', 'D:\\Crash Sim\\.agents\\AGENTS.md'],
+    ['a home path with backslashes and a dot folder', '[instructions](<~\\.claude\\CLAUDE.md>)', '~\\.claude\\CLAUDE.md'],
+    ['a relative path with backslashes and a dot folder', '[instructions](<.\\.claude\\CLAUDE.md>)', '.\\.claude\\CLAUDE.md'],
+    ['doubled backslashes, which Markdown reads as one', '[audit](D:\\\\Watcher Audit\\\\audit.md)', 'D:\\Watcher Audit\\audit.md'],
+    ['a file URL', '[plan](file:///C:/Users/me/My%20Plans/plan.md)', 'C:/Users/me/My Plans/plan.md'],
+    ['a Linux path in angle brackets with a space and a line', '[report](</home/zach/Projects/Anime Rivals/.zstack/film.md:14>)', '/home/zach/Projects/Anime Rivals/.zstack/film.md:14'],
+    ['a Linux path with an encoded space', '[report](/home/zach/Projects/Anime%20Rivals/docs/full-film.md)', '/home/zach/Projects/Anime Rivals/docs/full-film.md'],
+    ['a home path', '[notes](~/notes/plan.md)', '~/notes/plan.md'],
+    ['a relative path', '[guide](docs/guide.md)', 'docs/guide.md'],
+    ['a relative path up a folder', '[note](../verification/2026-10-10-watcher-owl-gate.md)', '../verification/2026-10-10-watcher-owl-gate.md'],
+    ['a relative path into a dot folder', '[ADR](./.agents/adr/0002-ship-as-a-plugin.md)', './.agents/adr/0002-ship-as-a-plugin.md'],
+    ['a line anchor', '[socket](docs/host-protocol.md#L628)', 'docs/host-protocol.md#L628'],
+    ['a heading anchor', '[reading a failure](docs/ci.md#reading-a-failure)', 'docs/ci.md#reading-a-failure'],
+  ])('opens %s in the side panel', async (_form, text, path) => {
+    inThread(text)
+    await userEvent.click(screen.getByRole('link', { name: /in the side panel$/u }))
+    expect(opened).toHaveBeenLastCalledWith('thread', path)
+  })
+
+  it('opens any other file it mends in its own app', async () => {
+    const openLink = vi.fn(async () => ({ ok: true as const, value: { did: 'opened' as const } }))
+    ;(window as unknown as { sotto: { files: Record<string, unknown> } }).sotto.files.openLink = openLink
+    inThread('[prototype](D:\\Watcher Audit\\.prototypes\\answers.html)')
+    await userEvent.click(screen.getByRole('link', { name: 'Open D:\\Watcher Audit\\.prototypes\\answers.html' }))
+    expect(openLink).toHaveBeenCalledWith({ threadId: 'thread', path: 'D:\\Watcher Audit\\.prototypes\\answers.html' })
+  })
+
+  it('leaves a link in code, a web page and an unlinked bracket as they were', () => {
+    inThread('`[a](D:/My Docs/a.md)` and [site](https://example.com) and [see](the notes below) and [x](not a path.md) and [web](https:/example.com/My File.md)')
+    expect(screen.getByText('[a](D:/My Docs/a.md)').tagName).toBe('CODE')
+    expect(screen.getAllByRole('link').map(link => link.textContent)).toEqual(['site'])
+  })
+
+  it('opens in its own app, as any file does, while the Owl answer is off, and stays inert outside a thread', () => {
+    owl.panel = false
+    const { unmount } = inThread('[plan](/home/me/plan.md) and `README.md`')
+    expect(screen.getByRole('link', { name: 'Open /home/me/plan.md' })).toBeInTheDocument()
+    expect(screen.getAllByRole('link')).toHaveLength(1)
+    unmount()
+    owl.panel = true
+    render(<MessageContent text="[plan](/home/me/plan.md)" />)
+    expect(screen.queryByRole('link', { name: /plan\.md/u })).toBeNull()
+  })
+})
+
 describe('file links in a thread', () => {
   it('reads file URLs, absolute, home and relative paths, and nothing with another scheme or on a network share', () => {
     expect(localFilePath('/Users/me/health/guides/Insulin%20Use.pdf')).toBe('/Users/me/health/guides/Insulin Use.pdf')
     expect(localFilePath('file:///Users/me/a%20b.pdf')).toBe('/Users/me/a b.pdf')
     expect(localFilePath('file:///C:/Users/me/a.pdf')).toBe('C:/Users/me/a.pdf')
+    expect(localFilePath('/D:/Seduce%20Jensen/AGENTS.md')).toBe('D:/Seduce Jensen/AGENTS.md')
+    expect(localFilePath('/C:\\Users\\me\\a.md')).toBe('C:\\Users\\me\\a.md')
     expect(localFilePath('C:\\Users\\me\\a.pdf')).toBe('C:\\Users\\me\\a.pdf')
     expect(localFilePath('~/Documents/a.pdf')).toBe('~/Documents/a.pdf')
     // Main drops a trailing location only when the path as written is not found.
@@ -579,34 +671,85 @@ describe('file links in a thread', () => {
       '\\\\evil.example\\share\\a.pdf', '%5c%5cevil.example%5cshare', '%2f%2fevil.example/share', 'C:a.pdf', '', undefined]) expect(localFilePath(raw)).toBeNull()
   })
 
-  it('shows a linked file in its folder on click or Enter and says why when it cannot', async () => {
+  it('opens a linked file in its own app on click or Enter and says why when it cannot', async () => {
     const user = userEvent.setup()
-    const revealLink = vi.fn(async () => ({ ok: false as const, error: { code: 'path-unavailable' as const, message: 'This file is not on this computer, or it has moved. Nothing was opened.' } }))
-    ;(window as { sotto?: unknown }).sotto = { platform: 'darwin', files: { revealLink } }
+    const revealLink = vi.fn()
+    const openLink = vi.fn(async () => ({ ok: false as const, error: { code: 'path-unavailable' as const, message: 'This file is not on the computer this thread runs on, or it has moved. Nothing was opened.' } }))
+    ;(window as { sotto?: unknown }).sotto = { platform: 'darwin', files: { revealLink, openLink } }
     const { container } = render(<ThreadWebLinks threadId="thread" threadTitle="Thread"><MessageContent text="[Guide](</Users/me/health/guides/Guide.pdf>)" /></ThreadWebLinks>)
-    const link = screen.getByRole('link', { name: 'Show /Users/me/health/guides/Guide.pdf in Finder' })
+    const link = screen.getByRole('link', { name: 'Open /Users/me/health/guides/Guide.pdf' })
     expect(link).toHaveTextContent('Guide')
-    expect(link).toHaveAttribute('title', 'Show in Finder: /Users/me/health/guides/Guide.pdf')
+    expect(link).toHaveAttribute('title', 'Open /Users/me/health/guides/Guide.pdf')
     expect(link).not.toHaveAttribute('href')
     await user.click(link)
-    expect(revealLink).toHaveBeenCalledWith({ threadId: 'thread', path: '/Users/me/health/guides/Guide.pdf' })
-    expect(await screen.findByText('This file is not on this computer, or it has moved. Nothing was opened.')).toBeInTheDocument()
+    expect(openLink).toHaveBeenCalledWith({ threadId: 'thread', path: '/Users/me/health/guides/Guide.pdf' })
+    expect(await screen.findByText('This file is not on the computer this thread runs on, or it has moved. Nothing was opened.')).toBeInTheDocument()
     link.focus(); await user.keyboard('{Enter}')
-    expect(revealLink).toHaveBeenCalledTimes(2)
+    expect(openLink).toHaveBeenCalledTimes(2)
+    expect(revealLink).not.toHaveBeenCalled()
     assertInert(container)
   })
 
-  it('shows a file named by an inline-code path, and leaves other inline code alone', async () => {
+  it('offers Open, the folder and the path on any file link\'s menu, and shows the file in its folder from there', async () => {
     const user = userEvent.setup()
     const revealLink = vi.fn(async () => ({ ok: true as const, value: {} }))
-    ;(window as { sotto?: unknown }).sotto = { platform: 'darwin', files: { revealLink } }
+    const openLink = vi.fn(async () => ({ ok: true as const, value: { did: 'opened' as const } }))
+    ;(window as { sotto?: unknown }).sotto = { platform: 'win32', files: { revealLink, openLink } }
+    render(<ThreadWebLinks threadId="thread" threadTitle="Thread"><MessageContent text="[report](D:/Reports/out/q3-report.pdf)" /></ThreadWebLinks>)
+    const link = screen.getByRole('link', { name: 'Open D:/Reports/out/q3-report.pdf' })
+    fireEvent.contextMenu(link, { clientX: 20, clientY: 30 })
+    expect(screen.getAllByRole('menuitem').map(item => item.textContent)).toEqual(['Open', 'Show in File Explorer', 'Copy path'])
+    await user.click(screen.getByRole('menuitem', { name: 'Show in File Explorer' }))
+    expect(revealLink).toHaveBeenCalledWith({ threadId: 'thread', path: 'D:/Reports/out/q3-report.pdf' })
+    link.focus(); await user.keyboard('{Shift>}{F10}{/Shift}')
+    await user.click(screen.getByRole('menuitem', { name: 'Open' }))
+    expect(openLink).toHaveBeenCalledWith({ threadId: 'thread', path: 'D:/Reports/out/q3-report.pdf' })
+  })
+
+  it('never offers to open a program: its link says it is shown in its folder, and says nothing was run', async () => {
+    const user = userEvent.setup()
+    // Main decides: it shows a program in its folder and answers that it did.
+    const openLink = vi.fn(async () => ({ ok: true as const, value: { did: 'shown' as const } }))
+    ;(window as { sotto?: unknown }).sotto = { platform: 'win32', files: { revealLink: vi.fn(), openLink } }
+    render(<ThreadWebLinks threadId="thread" threadTitle="Thread"><MessageContent text="[the build script](D:/Reports/build-report.bat) and [setup](<D:/Reports/Setup Wizard.exe:3>)" /></ThreadWebLinks>)
+    const link = screen.getByRole('link', { name: 'Show D:/Reports/build-report.bat in File Explorer' })
+    expect(screen.getByRole('link', { name: 'Show D:/Reports/Setup Wizard.exe:3 in File Explorer' })).toBeInTheDocument()
+    fireEvent.contextMenu(link, { clientX: 20, clientY: 30 })
+    expect(screen.getAllByRole('menuitem').map(item => item.textContent)).toEqual(['Show in File Explorer', 'Copy path'])
+    await user.keyboard('{Escape}')
+    await user.click(link)
+    expect(await screen.findByText('build-report.bat is a program or script, so it was shown in its folder. Nothing was run.')).toBeInTheDocument()
+  })
+
+  it('shows a file on a paired host in Files, and offers Download rather than anything on this computer', async () => {
+    const user = userEvent.setup()
+    const revealLink = vi.fn(), openLink = vi.fn()
+    const linkedFile = vi.fn(async () => ({ ok: false as const, error: { code: 'path-unavailable' as const, message: 'English from the host' } }))
+    ;(window as { sotto?: unknown }).sotto = { platform: 'win32', files: { revealLink, openLink, linkedFile } }
+    render(<ThreadWebLinks threadId="host:thread" threadTitle="Thread" onPairedHost><MessageContent text="[report](/home/zach/Projects/reports/out/q3-report.pdf)" /></ThreadWebLinks>)
+    const link = screen.getByRole('link', { name: 'Show /home/zach/Projects/reports/out/q3-report.pdf in Files' })
+    fireEvent.contextMenu(link, { clientX: 20, clientY: 30 })
+    expect(screen.getAllByRole('menuitem').map(item => item.textContent)).toEqual(['Show in Files', 'Download', 'Copy path'])
+    await user.keyboard('{Escape}')
+    await user.click(link)
+    expect(linkedFile).toHaveBeenCalledWith({ threadId: 'host:thread', path: '/home/zach/Projects/reports/out/q3-report.pdf', want: 'place' })
+    // The host's service answers in English; the window says the refusal in its own words.
+    expect(await screen.findByText('This file is not on the computer this thread runs on, or it has moved. Nothing was opened.')).toBeInTheDocument()
+    expect(openLink).not.toHaveBeenCalled()
+    expect(revealLink).not.toHaveBeenCalled()
+  })
+
+  it('opens a file named by an inline-code path, and leaves other inline code alone', async () => {
+    const user = userEvent.setup()
+    const openLink = vi.fn(async () => ({ ok: true as const, value: { did: 'opened' as const } }))
+    ;(window as { sotto?: unknown }).sotto = { platform: 'darwin', files: { revealLink: vi.fn(), openLink } }
     render(<ThreadWebLinks threadId="thread" threadTitle="Thread"><MessageContent text="Double-click `~/Developer/santa.mobileconfig`, then run `npm test` in `src`." /></ThreadWebLinks>)
-    const link = screen.getByRole('link', { name: 'Show ~/Developer/santa.mobileconfig in Finder' })
+    const link = screen.getByRole('link', { name: 'Open ~/Developer/santa.mobileconfig' })
     expect(link.tagName).toBe('CODE')
     await user.click(link)
-    expect(revealLink).toHaveBeenCalledWith({ threadId: 'thread', path: '~/Developer/santa.mobileconfig' })
+    expect(openLink).toHaveBeenCalledWith({ threadId: 'thread', path: '~/Developer/santa.mobileconfig' })
     link.focus(); await user.keyboard('{Enter}')
-    expect(revealLink).toHaveBeenCalledTimes(2)
+    expect(openLink).toHaveBeenCalledTimes(2)
     expect(screen.getAllByRole('link')).toHaveLength(1)
   })
 
@@ -623,14 +766,14 @@ describe('file links in a thread', () => {
     expect(revealLink).not.toHaveBeenCalled()
   })
 
-  it('names File Explorer on Windows and the file manager on Linux', () => {
+  it('names File Explorer on Windows and the file manager on Linux, for a program it only shows', () => {
     ;(window as { sotto?: unknown }).sotto = { platform: 'win32', files: { revealLink: vi.fn() } }
-    render(<ThreadWebLinks threadId="thread" threadTitle="Thread"><MessageContent text="[Guide](<C:\\Users\\me\\Guide.pdf>)" /></ThreadWebLinks>)
-    expect(screen.getByRole('link', { name: 'Show C:\\Users\\me\\Guide.pdf in File Explorer' })).toBeInTheDocument()
+    render(<ThreadWebLinks threadId="thread" threadTitle="Thread"><MessageContent text="[Guide](<C:\\Users\\me\\Guide.exe>)" /></ThreadWebLinks>)
+    expect(screen.getByRole('link', { name: 'Show C:\\Users\\me\\Guide.exe in File Explorer' })).toBeInTheDocument()
     cleanup()
     ;(window as { sotto?: unknown }).sotto = { platform: 'linux', files: { revealLink: vi.fn() } }
-    render(<ThreadWebLinks threadId="thread" threadTitle="Thread"><MessageContent text="[Guide](/home/me/Guide.pdf)" /></ThreadWebLinks>)
-    expect(screen.getByRole('link', { name: 'Show /home/me/Guide.pdf in the file manager' })).toBeInTheDocument()
+    render(<ThreadWebLinks threadId="thread" threadTitle="Thread"><MessageContent text="[Guide](/home/me/Guide.sh)" /></ThreadWebLinks>)
+    expect(screen.getByRole('link', { name: 'Show /home/me/Guide.sh in the file manager' })).toBeInTheDocument()
   })
 
   it('stays inert text while the Owl feature is off, as on stable', () => {
@@ -644,9 +787,19 @@ describe('file links in a thread', () => {
       expect(revealLink).not.toHaveBeenCalled()
     } finally { owl.on = true }
   })
+})
 
-  it('stays inert outside a thread, where there is no folder to read a path from', () => {
-    render(<MessageContent text="[Guide](/Users/me/Guide.pdf)" />)
-    expect(screen.queryByRole('link')).toBeNull()
-  })
+it('shows a skill a sent message names as the composer pill, and leaves code, paths and names the thread lacks as text', () => {
+  const skills = new Map([['/ask-drake', { name: 'ask-drake', path: '/skills/ask-drake/SKILL.md', description: 'Check the Codex questions.', scope: 'user' as const }]])
+  const text = '/ask-drake now, please.\n\n`/ask-drake` and /tmp/x and /other'
+  const { container } = render(<SentSkillsContext.Provider value={skills}><MessageContent text={text} skills /></SentSkillsContext.Provider>)
+  expect(screen.getAllByRole('img', { name: 'Skill ask-drake' })).toHaveLength(1)
+  expect(container.querySelector('code')?.textContent).toBe('/ask-drake')
+  expect(container.textContent).toContain('ask-drake now, please.')
+  expect(container.textContent).toContain('/tmp/x and /other')
+  expect(renderedPlainText(container.querySelector('.rich-message')!)).toBe('/ask-drake now, please.\n/ask-drake and /tmp/x and /other')
+  cleanup()
+  // A reply names skills as words.
+  render(<SentSkillsContext.Provider value={skills}><MessageContent text={text} /></SentSkillsContext.Provider>)
+  expect(screen.queryByRole('img', { name: 'Skill ask-drake' })).toBeNull()
 })

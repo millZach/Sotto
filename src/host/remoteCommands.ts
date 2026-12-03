@@ -12,10 +12,10 @@ type Fields<T extends CommandType> = readonly Exclude<keyof Extract<AgentCommand
  * absent is host-local: credentials, the voice commands and voice engine, reasoning checks,
  * opening a folder on the host machine, and `update-client`, which holds the request open for as long as the installer
  * runs. A headless host that lists the `client-updates` feature takes `queue-client-updates` instead: it puts clients in
- * Machine origin is never a command field. `watcher-control` is a separate closed host feature, checked against the
- * SSH-recorded desktop and admitted by the owning host's Watcher service before this coordinator path.
  * the host's own one-at-a-time update line and answers at once (#480). Updating a client answers no permission request
  * and replaces nothing the user made, so pairing is enough, as it is for `connect`.
+ * Machine origin is never a command field. `watcher-control` is a separate closed host feature, checked against the
+ * SSH-recorded desktop and admitted by the owning host's Watcher service before this coordinator path.
  */
 export const REMOTE_COMMANDS: { readonly [T in CommandType]?: Fields<T> } = {
   configure: ['patch'],
@@ -34,12 +34,15 @@ export const REMOTE_COMMANDS: { readonly [T in CommandType]?: Fields<T> } = {
   'steer-followup': ['threadId', 'itemId'], 'remove-followup': ['threadId', 'itemId'],
   'reorder-followups': ['threadId', 'itemIds'], 'resume-followups': ['threadId'],
   steer: ['threadId', 'draftId', 'text', 'attachments', 'skills', 'files'],
-  'create-project': ['provider', 'title', 'path', 'useExisting'],
+  // `gitInit` came with `project-git-init`: a desktop sends it only to a host that lists that feature.
+  'create-project': ['provider', 'title', 'path', 'useExisting', 'gitInit'],
   'select-project': ['projectId'], 'settle-project': ['projectId'], 'restore-project': ['projectId'],
   'settle-thread': ['threadId'], 'restore-thread': ['threadId'],
   'rename-thread': ['threadId', 'title'], 'regenerate-thread-title': ['threadId'],
+  // An owlet (ADR-0213) is the user's own setup, as a new thread is: its mode is held to the same remote permission rules.
+  'create-owlet': ['threadId', 'name', 'role', 'modelId', 'reasoningEffort', 'runtimeMode', 'providerMode'], 'set-owlet': ['threadId', 'name', 'role'],
   'create-thread': ['projectId', 'title', 'modelId', 'titleSource', 'threadId', 'workingCopy', 'baseBranch', 'startFromOrigin',
-    'existingWorktreePath', 'reasoningEffort', 'runtimeMode', 'providerMode'],
+    'existingWorktreePath', 'reasoningEffort', 'runtimeMode', 'providerMode', 'speed', 'fastMode'],
   // Continuing an agent as its own thread makes a new thread on the new-thread defaults, as create-thread does, and asks
   // the model nothing (#1028). Only on a listener that offers `thread-starts`: see remoteCommandRefusal.
   'continue-agent': ['threadId', 'agentId', 'newThreadId', 'modelId', 'handover', 'workingCopy', 'baseBranch', 'startFromOrigin'],
@@ -53,7 +56,7 @@ export const REMOTE_COMMANDS: { readonly [T in CommandType]?: Fields<T> } = {
   // on the computer whose Settings set them, so neither is a remote command.
   'preview-delete-thread': ['threadId'],
   'delete-thread': ['threadId', 'confirmedIgnored', 'confirmedItems', 'confirmedRepositories'],
-  'reclaim-thread-worktree': ['threadId', 'withUncommittedChanges', 'confirmedIgnored', 'confirmedItems', 'confirmedRepositories'],
+  'reclaim-thread-worktree': ['threadId', 'afterSettle', 'withUncommittedChanges', 'confirmedIgnored', 'confirmedItems', 'confirmedRepositories'],
   'configure-thread-working-copy': ['threadId', 'workingCopy', 'baseBranch', 'startFromOrigin', 'existingWorktreePath'],
   // The Git actions run on the host's own folder and discard nothing: Git refuses a switch that would lose work,
   // a push is never forced, and a pull is fast-forward only (ADR-0027).
@@ -64,9 +67,12 @@ export const REMOTE_COMMANDS: { readonly [T in CommandType]?: Fields<T> } = {
   // `away`, the second half for a child on another machine whose branch a desktop moved here, only from a recorded desktop.
   'bring-changes-back': ['threadId', 'actionId', 'mergeCommit', 'away'],
   'git-publish': ['threadId', 'repository', 'visibility'],
-  // The pull request presses are the user's own, through gh on the host's sign-in, and none answers a permission: merging,
-  // closing and turning on auto-merge each take the surface's confirmation first, and a checkout never forces (ADR-0027).
-  'git-pull-request-action': ['threadId', 'url', 'action', 'method'],
+  // The pull request presses are the user's own, through gh on the host's sign-in, and none answers a permission, and a
+  // checkout never forces (ADR-0027). The surface's confirmation is in the desktop's window, which the host cannot see, so
+  // the host holds merging, closing and turning on auto-merge to a confirmation receipt of its own, which `confirmation`
+  // carries and the socket server spends before the command runs (#1691, ADR-0027 October 28 amendment). `matchHeadCommit`
+  // is the socket server's to set from that receipt, never the client's.
+  'git-pull-request-action': ['threadId', 'url', 'action', 'method', 'confirmation'],
   'git-link-pull-request': ['threadId', 'reference'], 'git-unlink-pull-request': ['threadId', 'url'],
   'git-checkout-pull-request': ['threadId', 'reference', 'mode'],
   // Babysitting is the user's own request too, and grants nothing: a wake-up approves, merges and answers nothing
@@ -74,8 +80,9 @@ export const REMOTE_COMMANDS: { readonly [T in CommandType]?: Fields<T> } = {
   'babysit-pull-request': ['threadId', 'url'], 'stop-babysitting': ['threadId', 'url'],
   // Don't restart takes back a restart Sotto scheduled (ADR-0144): it sends and grants nothing, so pairing is enough.
   'cancel-restart': ['threadId'],
-  // Fast mode changes a thread's speed and price, as a model does, and answers no permission (ADR-0143).
-  'configure-thread': ['threadId', 'modelId', 'reasoningEffort', 'runtimeMode', 'providerMode', 'fastMode'],
+  'snooze-thread': ['threadId', 'until'],
+  // Speed changes a thread's speed and price, as a model does, and answers no permission (ADR-0143).
+  'configure-thread': ['threadId', 'modelId', 'reasoningEffort', 'runtimeMode', 'providerMode', 'fastMode', 'speed'],
   'select-thread': ['threadId'], 'observe-threads': ['threadIds'], 'load-earlier-messages': ['threadId', 'throughMessageId'],
   // Dismiss all marks failed threads seen, as opening each would (ADR-0092). It answers no request: a thread waiting on a
   // permission or a question is never marked, so pairing is enough.
@@ -83,7 +90,11 @@ export const REMOTE_COMMANDS: { readonly [T in CommandType]?: Fields<T> } = {
   // Early start: typing in a thread's composer starts its provider session. It grants and sends nothing.
   'start-thread-session': ['threadId'],
   interrupt: ['threadId'], 'compact-thread': ['threadId'],
-  answer: ['threadId', 'requestId', 'answer', 'approved', 'questionAnswers', 'permissionChoice', 'skipped'],
+  // Stopping a run the thread detached is the user's own press, like Stop on the thread; it answers no request (#2476).
+  // Stop on a thread's detached run (ADR-0204). On a desktop that a phone reaches, the thread's run may be one a paired
+  // host reported (#2749): the desktop then asks that host, which ends it only after it looks again.
+  'stop-detached-run': ['threadId', 'runId'],
+  answer: ['threadId', 'requestId', 'answer', 'approved', 'questionAnswers', 'permissionChoice', 'skipped', 'attachments'],
 }
 /**
  * The requests besides commands that change something on the host and that a paired client may send: a provider's own
@@ -92,7 +103,7 @@ export const REMOTE_COMMANDS: { readonly [T in CommandType]?: Fields<T> } = {
  * does not. Signing a provider in on the host answers no permission request, so it needs no `remote-answer` policy; it is
  * the same trust as `connect`, which pairing already gives, and the iPhone client does not send them.
  */
-export const REMOTE_SIGN_IN_OPERATIONS = ['sign-in-start', 'sign-in-read', 'sign-in-code', 'sign-in-cancel'] as const
+export const REMOTE_SIGN_IN_OPERATIONS = ['sign-in-start', 'sign-in-read', 'sign-in-code', 'sign-in-cancel', 'hermes-sign-out'] as const
 /**
  * The host's own OpenCode signed in to a model source, or out of one, for the desktop that asks (#1107): the same trust as a
  * provider's sign-in above. It answers no permission request and signs in the user's own account, finished in the user's
@@ -125,7 +136,7 @@ export function remoteHostUpdateRefusal(client: { readonly desktop: boolean; rea
  * Settings' to do, whatever the client's answer policy (ADR-0079, `remoteCommandRefusal`).
  */
 export const REMOTE_CONFIGURATION_FIELDS: readonly (keyof AgentConfiguration)[] = ['provider', 'enabledProviders', 'enabled', 'defaultModelId',
-  'reasoning', 'reasoningModel', 'reasoningEffort', 'projectsDirectory', 'newThreadModelId', 'newThreadReasoningEffort', 'newThreadRuntimeMode', 'museDisableSandbox']
+  'reasoning', 'reasoningModel', 'reasoningEffort', 'projectsDirectory', 'newThreadModelId', 'newThreadReasoningEffort', 'newThreadSpeed', 'newThreadRuntimeMode', 'museDisableSandbox']
 
 /**
  * Whether a remote command changes what a thread may do without asking, or discards work the user has
@@ -146,7 +157,10 @@ export function remoteCommandNeedsAnswerPolicy(command: AgentCommand, askingProv
     // Every new thread would start on it, so it is at least the grant one thread's own would be.
     case 'configure': return command.patch.newThreadRuntimeMode != null && command.patch.newThreadRuntimeMode !== 'approval-required'
     case 'restore-thread-branch': return command.withUncommittedChanges === true
+    // Ignored items, their files and nested repositories are each the user's confirmation that work goes with the folder
+    // (ADR-0041). Each is gated on its own, rather than through the workspace's rule that nested work is also ignored.
     case 'reclaim-thread-worktree': return command.withUncommittedChanges === true || Boolean(command.confirmedIgnored?.length)
+      || Boolean(command.confirmedItems?.length) || Boolean(command.confirmedRepositories?.length)
     case 'delete-thread': return true
     default: return false
   }

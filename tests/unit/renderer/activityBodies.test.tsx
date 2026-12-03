@@ -6,7 +6,6 @@ import type { AgentActivity } from '../../../src/shared/agentActivity'
 import { cutActivityBodies } from '../../../src/shared/activityBodies'
 import { ActivityGroupView, TurnChangedFiles } from '../../../src/renderer/src/agents/ThreadActivity'
 import { ActivityBodyCache, ActivityBodyContext, activityBodies, type ActivityBodyHost } from '../../../src/renderer/src/agents/activityBodies'
-import { CUT_BODY_WAIT_MS } from '../../../src/renderer/src/agents/ActivityBody'
 import { turnChanges, type ActivityGroup } from '../../../src/renderer/src/agents/threadActivityView'
 
 const lines = (count: number, word: string): string => Array.from({ length: count }, (_, index) => `${word} ${index}`.padEnd(40, '.')).join('\n')
@@ -17,7 +16,7 @@ const wholeEdit: AgentActivity = { id: 'edit', turnId: 't1', sequence: 2, kind: 
 const sentEdit = cutActivityBodies(wholeEdit)
 
 const fetchBody = vi.fn<(request: { threadId: string; activityId: string }) => Promise<AgentActivity | null>>()
-const host = (connected = true): ActivityBodyHost => ({ threadId: 'remote:thread', hostName: 'forge', connected })
+const host = (connected = true): ActivityBodyHost => ({ threadId: 'remote:thread', hostName: 'forge', connected, remote: true })
 const group = (records: AgentActivity[]): ActivityGroup => ({ key: 'g', turnId: 't1', anchorMessageId: 'm1', records })
 function rows(records: AgentActivity[], connected = true) {
   const draw = (items: AgentActivity[], online: boolean) => <ActivityBodyContext.Provider value={host(online)}>
@@ -47,7 +46,7 @@ describe('cut activity bodies on a remote thread (ADR-0025, October 18 amendment
     expect(fetchBody).toHaveBeenCalledExactlyOnceWith({ threadId: 'remote:thread', activityId: 'test' })
     expect(screen.getByText('Getting earlier lines from forge…')).toBeInTheDocument()
     expect(screen.getByText('⋯ earlier lines are on forge')).toBeInTheDocument()
-    const copy = screen.getByRole('button', { name: 'Copy output code, once the rest arrives' })
+    const copy = screen.getByRole('button', { name: 'Copy the output, once the rest arrives' })
     expect(copy).toHaveAttribute('aria-disabled', 'true')
     expect(screen.getByText(/passed 299/u)).toBeInTheDocument()
     expect(screen.queryByText(/passed 0\./u)).toBeNull()
@@ -56,7 +55,7 @@ describe('cut activity bodies on a remote thread (ADR-0025, October 18 amendment
     expect(screen.getByText(/passed 0\./u)).toBeInTheDocument()
     expect(screen.queryByText('Getting earlier lines from forge…')).toBeNull()
     expect(screen.queryByText('⋯ earlier lines are on forge')).toBeNull()
-    expect(screen.getByRole('button', { name: 'Copy output code' })).not.toHaveAttribute('aria-disabled')
+    expect(screen.getByRole('button', { name: 'Copy the output' })).not.toHaveAttribute('aria-disabled')
   })
 
   it('opens held output at its end, before and after the rest arrives', async () => {
@@ -172,27 +171,12 @@ describe('cut activity bodies on a remote thread (ADR-0025, October 18 amendment
     expect(screen.getByText('Getting the rest from forge…')).toBeInTheDocument()
     expect(screen.getByText('⋯ the rest is on forge')).toBeInTheDocument()
     await act(async () => { release(wholeEdit) })
-    await screen.findAllByText(/\+ const 199/u)
-    await user.click(screen.getByRole('button', { name: 'Changed 1 file' }))
-    const list = screen.getByRole('list', { name: 'Changed 1 file' })
-    expect(within(list).getByText(/\+ const 199/u)).toBeInTheDocument()
+    await screen.findAllByText('Showing 24 of 200 lines.')
+    await user.click(screen.getByRole('button', { name: 'Edited hostRouter.ts' }))
+    const list = screen.getByRole('list', { name: 'Edited hostRouter.ts' })
+    expect(within(list).getByText('Showing 24 of 200 lines.')).toBeInTheDocument()
     expect(within(list).queryByText('⋯ the rest is on forge')).toBeNull()
     expect(fetchBody).toHaveBeenCalledTimes(1)
-  })
-
-  it('says in one line, after a moment, that a body cut to nothing is on its way', async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true })
-    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
-    fetchBody.mockImplementation(() => new Promise(() => undefined))
-    const oneLine: AgentActivity = { ...wholeTest, output: 'x'.repeat(5_000) }
-    const sent = cutActivityBodies(oneLine)
-    expect(sent.output).toBe('')
-    rows([sent])
-    await user.click(screen.getByRole('button', { name: /npm test|Bash/u }))
-    const wait = screen.getByText('Getting output from forge…').closest('p')!
-    expect(wait).not.toHaveAttribute('data-shown')
-    await act(async () => { vi.advanceTimersByTime(CUT_BODY_WAIT_MS) })
-    expect(wait).toHaveAttribute('data-shown')
   })
 
   it('does not say an agent left no result when its output is on the host', async () => {
@@ -205,11 +189,23 @@ describe('cut activity bodies on a remote thread (ADR-0025, October 18 amendment
     expect(screen.getByText('Getting output from forge…')).toBeInTheDocument()
   })
 
-  it('leaves this computer’s rows as they always were', async () => {
+  it('reads a cut row of this computer’s thread whole from main, named as this computer (#2737)', async () => {
+    const user = userEvent.setup()
+    answers({ test: wholeTest })
+    render(<ActivityBodyContext.Provider value={{ threadId: 'thread', hostName: 'this computer', connected: true, remote: false }}>
+      <ActivityGroupView group={group([sentTest])} live threadRunning={false} connected provider="Claude Code" />
+    </ActivityBodyContext.Provider>)
+    await user.click(screen.getByRole('button', { name: /npm test|Bash/u }))
+    expect(fetchBody).toHaveBeenCalledExactlyOnceWith({ threadId: 'thread', activityId: 'test' })
+    expect(await screen.findByText(/passed 0./u)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Copy the output' })).not.toHaveAttribute('aria-disabled')
+  })
+
+  it('draws a record sent whole as it always was', async () => {
     const user = userEvent.setup()
     render(<ActivityGroupView group={group([wholeTest])} live threadRunning={false} connected provider="Claude Code" />)
     await user.click(screen.getByRole('button', { name: /npm test|Bash/u }))
-    expect(screen.getByRole('button', { name: 'Copy output code' })).not.toHaveAttribute('aria-disabled')
+    expect(screen.getByRole('button', { name: 'Copy the output' })).not.toHaveAttribute('aria-disabled')
     expect(document.querySelector('[data-cut]')).toBeNull()
     expect(fetchBody).not.toHaveBeenCalled()
   })
@@ -236,7 +232,7 @@ describe('cut activity bodies on a remote thread (ADR-0025, October 18 amendment
     expect(sent.cut?.text).toBeDefined()
     rows([sent])
     await user.click(screen.getByRole('button', { name: /Edited src\/main\/hosts\/hostRouter.ts/u }))
-    expect(screen.getByText(/\+ new/u)).toBeInTheDocument()
+    expect(screen.getByRole('group', { name: 'Diff' })).toHaveTextContent('Added: new')
     expect(screen.queryByText(/from forge/u)).toBeNull()
     expect(fetchBody).not.toHaveBeenCalled()
   })

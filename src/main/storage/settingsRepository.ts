@@ -3,6 +3,7 @@ import type { OmarchyTheme } from '../../shared/themes/omarchy'
 import type { RecoveryNotice } from '../../shared/recoveryNotice'
 import { AtomicJsonStore } from './atomicJsonStore'
 import { parseHostEntityKey } from '../../shared/clientIdentity'
+import { WORKER_KINDS } from '../../shared/workerRoles'
 
 export interface SettingsRepositoryOptions {
   /**
@@ -10,6 +11,12 @@ export interface SettingsRepositoryOptions {
    * reset keeps them, and a patch that would change them is refused. Absent keeps today's behaviour, as in tests.
    */
   workerRolesEnabled?: boolean
+  /** The Owl list's answer for Dynamic threads (ADR-0191), read once at start. Off, its limits stay as saved, as worker roles do. */
+  dynamicThreadsEnabled?: boolean
+  /** The Owl list's answer for model routing (ADR-0207), read once at start. Off, its settings stay as saved. */
+  modelRouterEnabled?: boolean
+  /** Worker counts and this machine's ceiling survive saves and resets while the swarm switch is off. */
+  workerSwarmsEnabled?: boolean
   /** The Owl list's answer for extra and hold dictation shortcuts, read once at start. Off, a save or a reset keeps the saved lists. */
   dictationHoldShortcutsEnabled?: boolean
   /** The Owl list's answer for the interface language (ADR-0123), read once at start. Off, a save, a patch or a reset keeps the saved choice. */
@@ -31,12 +38,18 @@ export class SettingsRepository {
   private readonly omarchyTheme: (() => OmarchyTheme | null) | undefined
   private readonly shellPillInUse: (() => boolean) | undefined
   private readonly workerRolesEnabled: boolean
+  private readonly dynamicThreadsEnabled: boolean
+  private readonly modelRouterEnabled: boolean
+  private readonly workerSwarmsEnabled: boolean
   private readonly dictationHoldShortcutsEnabled: boolean
   private readonly interfaceLanguageEnabled: boolean
   private mutationTail: Promise<void> = Promise.resolve()
 
   constructor(filePath: string, options: SettingsRepositoryOptions = {}) {
     this.workerRolesEnabled = options.workerRolesEnabled ?? true
+    this.dynamicThreadsEnabled = options.dynamicThreadsEnabled ?? true
+    this.modelRouterEnabled = options.modelRouterEnabled ?? true
+    this.workerSwarmsEnabled = options.workerSwarmsEnabled ?? true
     this.dictationHoldShortcutsEnabled = options.dictationHoldShortcutsEnabled ?? true
     this.interfaceLanguageEnabled = options.interfaceLanguageEnabled ?? true
     this.omarchyTheme = options.omarchyTheme
@@ -56,7 +69,7 @@ export class SettingsRepository {
 
   async get(): Promise<AppSettings> {
     await this.mutationTail
-    return this.readSettings()
+    return this.present(await this.readSettings())
   }
 
   async save(input: unknown): Promise<AppSettings> {
@@ -64,7 +77,7 @@ export class SettingsRepository {
     return this.enqueueMutation(async () => {
       const settings = await this.keepHeld(parsed)
       await this.writeSettings(settings)
-      return this.project(settings)
+      return this.present(settings)
     })
   }
 
@@ -76,10 +89,26 @@ export class SettingsRepository {
         throw new Error('Worker roles are available in Sotto Owl. Nothing was changed.')
       }
       if (!this.workerRolesEnabled) delete patchSnapshot.workerRoles
+      if (!this.dynamicThreadsEnabled && patchSnapshot.dynamicThreads !== undefined && JSON.stringify(patchSnapshot.dynamicThreads) !== JSON.stringify(current.dynamicThreads)) {
+        throw new Error('Dynamic threads are available in Sotto Owl. Nothing was changed.')
+      }
+      if (!this.dynamicThreadsEnabled) delete patchSnapshot.dynamicThreads
+      if (!this.modelRouterEnabled && patchSnapshot.modelRouter !== undefined && JSON.stringify(patchSnapshot.modelRouter) !== JSON.stringify(current.modelRouter)) {
+        throw new Error('Model routing is available in Sotto Owl. Nothing was changed.')
+      }
+      if (!this.modelRouterEnabled) delete patchSnapshot.modelRouter
+      if (!this.workerSwarmsEnabled) {
+        if (patchSnapshot.workerCeiling !== undefined && patchSnapshot.workerCeiling !== current.workerCeiling
+          || patchSnapshot.workerMachineCeilings !== undefined && JSON.stringify(patchSnapshot.workerMachineCeilings) !== JSON.stringify(current.workerMachineCeilings)
+          || WORKER_KINDS.some(role => patchSnapshot.workerRoles?.[role]?.workers !== undefined
+            && JSON.stringify(patchSnapshot.workerRoles[role]!.workers) !== JSON.stringify(current.workerRoles[role]?.workers))) {
+          throw new Error('Worker swarms are available in Sotto Owl. Nothing was changed.')
+        }
+      }
       if (!this.interfaceLanguageEnabled) delete patchSnapshot.interfaceLanguage
-      const settings = this.parse({ ...current, ...patchSnapshot })
+      const settings = this.keepSwarms(this.parse({ ...current, ...patchSnapshot }), current)
       await this.writeSettings(settings)
-      return this.project(settings)
+      return this.present(settings)
     })
   }
 
@@ -89,17 +118,32 @@ export class SettingsRepository {
       // The speech model stays chosen, as Settings promises: it is what is on this computer, not a preference.
       const settings = { ...(await this.keepHeld(parsed)), speechModel: (await this.readSettings()).speechModel }
       await this.writeSettings(settings)
-      return this.project(settings)
+      return this.present(settings)
     })
   }
 
   /** What a build without an Owl feature keeps as it was saved, whatever a whole save or a reset brings. */
   private async keepHeld(settings: AppSettings): Promise<AppSettings> {
-    if (this.workerRolesEnabled && this.dictationHoldShortcutsEnabled && this.interfaceLanguageEnabled) return settings
+    if (this.workerRolesEnabled && this.dynamicThreadsEnabled && this.modelRouterEnabled && this.workerSwarmsEnabled && this.dictationHoldShortcutsEnabled && this.interfaceLanguageEnabled) return settings
     const saved = await this.readSettings()
-    return { ...settings, ...(this.workerRolesEnabled ? {} : { workerRoles: saved.workerRoles }),
-      ...(this.dictationHoldShortcutsEnabled ? {} : { pressShortcuts: saved.pressShortcuts, holdShortcuts: saved.holdShortcuts }),
-      ...(this.interfaceLanguageEnabled ? {} : { interfaceLanguage: saved.interfaceLanguage }) }
+    return this.keepSwarms({ ...settings, ...(this.workerRolesEnabled ? {} : { workerRoles: saved.workerRoles }), ...(this.dynamicThreadsEnabled ? {} : { dynamicThreads: saved.dynamicThreads }), ...(this.modelRouterEnabled ? {} : { modelRouter: saved.modelRouter }),
+      ...(this.dictationHoldShortcutsEnabled ? {} : { hotkeyStandby: saved.hotkeyStandby, pressShortcuts: saved.pressShortcuts, holdShortcuts: saved.holdShortcuts }),
+      ...(this.interfaceLanguageEnabled ? {} : { interfaceLanguage: saved.interfaceLanguage }) }, saved)
+  }
+
+  private keepSwarms(settings: AppSettings, saved: AppSettings): AppSettings {
+    if (this.workerSwarmsEnabled) return settings
+    const workerRoles = { ...settings.workerRoles }
+    for (const role of WORKER_KINDS) {
+      const kept = saved.workerRoles[role], next = workerRoles[role]
+      if (kept?.workers) workerRoles[role] = { ...(next ?? kept), workers: kept.workers }
+      else if (next?.workers) {
+        const { workers: _workers, ...row } = next
+        void _workers
+        workerRoles[role] = row
+      }
+    }
+    return { ...settings, workerRoles, workerCeiling: saved.workerCeiling, workerMachineCeilings: saved.workerMachineCeilings }
   }
 
   async exists(): Promise<boolean> {
@@ -124,11 +168,17 @@ export class SettingsRepository {
     })
   }
 
-  private async readSettings(): Promise<AppSettings> {
-    return this.project(this.parse(await this.store.read()))
+  private readSettings(): Promise<AppSettings> {
+    return this.store.read()
   }
 
   private parse(input: unknown): AppSettings { return parseSettings(input, this.defaults, this.omarchyTheme !== undefined) }
+
+  /** What callers see. Without the Owl feature only `hotkey` is registered, so it is never on standby; the saved value stays for Owl. */
+  private present(settings: AppSettings): AppSettings {
+    const projected = this.project(settings)
+    return !this.dictationHoldShortcutsEnabled && projected.hotkeyStandby ? { ...projected, hotkeyStandby: false } : projected
+  }
 
   private project(settings: AppSettings): AppSettings {
     if (!this.omarchyTheme && !this.shellPillInUse) return settings

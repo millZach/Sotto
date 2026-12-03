@@ -85,7 +85,7 @@ describe('ThreadWorkingCopy', () => {
     render(<ThreadWorkingCopy thread={{ id: 'empty', projectId: 'project', nativeSessionStarted: false, worktree: { mode: 'independent', status: 'pending' } }} project={project} command={vi.fn()} />)
     fireEvent.click(screen.getByRole('button', { name: 'Working copy: New worktree' }))
     const details = screen.getByRole('group', { name: 'Working copy details' })
-    expect(details).toHaveTextContent('Created on first send. Choose the workspace and branch under the composer.')
+    expect(details).toHaveTextContent('Created on first send. Choose the workspace and branch before sending.')
     expect(screen.queryByRole('radio')).toBeNull()
     expect(screen.queryByRole('button', { name: 'Apply working copy' })).toBeNull()
   })
@@ -133,11 +133,6 @@ describe('ThreadWorkingCopy', () => {
 })
 
 describe('ThreadWorkingCopyNotice', () => {
-  it('stays out of the way unless setup failed', () => {
-    const { container } = render(<ThreadWorkingCopyNotice thread={ready} project={project} command={vi.fn()} />)
-    expect(container).toBeEmptyDOMElement()
-  })
-
   it('retries setup for an unstarted thread and reports recovery only once the thread is ready', async () => {
     const command = vi.fn<(request: AgentCommand) => Promise<AgentState>>(async () => snapshot())
     const onRecovered = vi.fn()

@@ -20,16 +20,20 @@ import type { AgentRuntimeMode } from '../../src/shared/agents'
 import { rawPeer } from '../fixtures/rawHostPeer'
 import { hostEntityKey } from '../../src/shared/clientIdentity'
 import { DesktopDelegationRelay, type RelayHostConnection } from '../../src/main/agents/delegationRelayDesktop'
+import { isReadyToMergeAsk, type TellWatcherAsk } from '../../src/shared/tellWatcher'
+import { holding } from '../fixtures/heldOwlFeatures'
 
 const OWL = '0.1.38-owl.20261013.1'
 const STABLE = '0.1.38'
+/** A host whose version holds Work across machines, as stable did until November 17, 2026 (ADR-0072). */
+const HOLDS_CROSS_MACHINE = holding('cross-machine-work')
 /** The window on the host machine itself, which may give any permission, as the user at that machine may. */
 const LOCAL = { clientId: 'host-window', user: 'Synthetic user at the host', transport: 'ipc' } as const
 
 const cleanups: (() => Promise<void>)[] = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
 
-async function hostFixture(version = OWL) {
+async function hostFixture(version = OWL, owlFeatures?: ReturnType<typeof holding>) {
   const root = await mkdtemp(join(tmpdir(), 'sotto-host-delegation-'))
   // Codex's own app server, faked as a child process, which takes Sotto's tool servers at each launch as the real one does.
   const provider = { tools: [] as readonly ScopedThreadTools[] }
@@ -37,7 +41,7 @@ async function hostFixture(version = OWL) {
     const native = await codexFixture(undefined, false, 10_000); cleanups.push(native.cleanup)
     const useThreadTools = native.adapter.useThreadTools.bind(native.adapter)
     native.adapter.useThreadTools = tools => { provider.tools = tools; useThreadTools(tools) }
-    return { native, host: await startFixtureHeadlessHost({ dataDirectory: root, port: 0, sottoVersion: version, providers: { codex: native.adapter } }) }
+    return { native, host: await startFixtureHeadlessHost({ dataDirectory: root, port: 0, sottoVersion: version, ...owlFeatures ? { owlFeatures } : {}, providers: { codex: native.adapter } }) }
   }
   let { native, host } = await launch()
   let url = 'http://127.0.0.1:' + host.descriptor!.port
@@ -58,10 +62,10 @@ async function hostFixture(version = OWL) {
   const model = host.service.shell().host.models.find(item => item.providerId === 'codex' && item.ready)!
   /** A desktop the launch script recorded, paired and connected over the host's socket. */
   const recorded: string[] = []
-  const desktop = async (record = true, crossMachineEnabled = false, relaysDelegation = false) => {
+  const desktop = async (record = true, crossMachineEnabled = false, relaysDelegation = false, watcherEnabled = false) => {
     const pairing = await SocketHostService.pair(url, host.pairing.issuePairingCode().code, 'Synthetic desktop')
     if (record) { recorded.push(pairing.clientId); await writeFile(join(root, DESKTOP_CLIENTS_FILE), JSON.stringify(recorded)) }
-    const socket = new SocketHostService({ url, token: pairing.token, expectedHostId: pairing.hostId, crossMachineEnabled, relaysDelegation })
+    const socket = new SocketHostService({ url, token: pairing.token, expectedHostId: pairing.hostId, crossMachineEnabled, relaysDelegation, watcherEnabled })
     clients.push(socket)
     const hello = await socket.connect()
     return { socket, pairing, hello }
@@ -87,7 +91,7 @@ async function hostFixture(version = OWL) {
   const parentThread = async (permission: AgentRuntimeMode = 'full-access') => {
     const threadId = randomUUID(), title = `Synthetic parent ${threadId.slice(0, 8)}`
     await command({ type: 'create-thread', threadId, projectId: project.id, title, modelId: model.id, runtimeMode: permission, workingCopy: 'shared' })
-    await command({ type: 'manual-send', threadId, draftId: randomUUID(), text: 'Synthetic user request' })
+    await command({ type: 'manual-send', threadId, draftId: randomUUID(), text: 'Have Codex do this synthetic user request' })
     return { threadId, title }
   }
   /** A tool call as the provider makes it: through the thread's own loopback server, with its own token. */
@@ -98,6 +102,15 @@ async function hostFixture(version = OWL) {
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) })
     expect(response.status).toBe(200)
     return ((await response.json()) as { result: { structuredContent: Record<string, unknown> } }).result.structuredContent
+  }
+  /** `tell_watcher` as the provider calls it: through the thread's own loopback server, with its own token. */
+  const tellWatcher = async (threadId: string, message: string) => {
+    const server = await provider.tools.find(tools => tools.name === 'sotto_watcher')?.mcpServer(await session(threadId))
+    if (!server) return undefined
+    const response = await fetch(server.url, { method: 'POST', headers: { 'Content-Type': 'application/json', [server.headers[0]!.name]: server.headers[0]!.value },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'tell_watcher', arguments: { message } } }) })
+    expect(response.status).toBe(200)
+    return ((await response.json()) as { result: { content: { text: string }[]; isError?: boolean } }).result
   }
   const start = (threadId: string, permission: AgentRuntimeMode, extra: Record<string, unknown> = {}) =>
     call(threadId, 'delegate', { work: 'code-review', brief: 'Synthetic brief', provider: 'codex', model: model.id, effort: 'low', permission, wait_seconds: 0, ...extra })
@@ -134,7 +147,7 @@ async function hostFixture(version = OWL) {
     url = 'http://127.0.0.1:' + host.descriptor!.port
     await command({ type: 'connect', provider: 'codex' })
   }
-  return { root, get host() { return host }, get url() { return url }, provider, get native() { return native }, command, desktop, answers, revoke, restart,
+  return { tellWatcher, root, get host() { return host }, get url() { return url }, provider, get native() { return native }, command, desktop, answers, revoke, restart,
     session, parentThread, call, start, reply, thread, model, project, descriptor, raw, rawCall }
 }
 
@@ -174,6 +187,26 @@ it('lets a thread on a host start a child on its own machine under the desktop d
     && JSON.stringify(request.params).includes('Synthetic child finding')), { timeout: 30_000 }).toBe(true)
   await expect.poll(() => f.thread(parent.threadId)?.wakeUpMessageIds?.length ?? 0).toBeGreaterThan(0)
   expect(await f.call(parent.threadId, 'read_delegation', { delegation: started.delegation.id })).toMatchObject({ delegation: { outcome: 'answered' } })
+}, 60_000)
+
+it('carries a host thread\'s message for Watcher to a recorded desktop, with the user\'s own words from the host\'s record (ADR-0073)', async () => {
+  const f = await hostFixture(), parent = await f.parentThread()
+  // Nothing is connected, so nothing got through, and the thread is told so.
+  const away = await f.tellWatcher(parent.threadId, 'Anyone there?')
+  expect(away?.isError).toBe(true)
+  expect(away?.content[0]?.text).toContain('not connected')
+  // A desktop the launch script did not record is never offered it.
+  expect((await f.desktop(false, false, false, true)).hello.features).not.toContain('watcher-tell')
+  const { socket, hello } = await f.desktop(true, false, false, true)
+  expect(hello.features).toContain('watcher-tell')
+  const asks: TellWatcherAsk[] = []
+  socket.subscribeWatcherTell((askId, ask) => { if (isReadyToMergeAsk(ask)) return; asks.push(ask); void socket.answerWatcherTell(askId, { status: 'told', requestOpened: ask.userMessage?.named === true }) })
+  await f.reply(parent.threadId, 'Synthetic reply')
+  await f.command({ type: 'manual-send', threadId: parent.threadId, draftId: randomUUID(), text: 'Tell watcher to look at this' })
+  const told = await f.tellWatcher(parent.threadId, 'Zach asks you to look.')
+  expect(told?.isError).not.toBe(true)
+  expect(told?.content[0]?.text).toContain('can act on it')
+  expect(asks).toEqual([{ threadId: parent.threadId, words: 'Zach asks you to look.', userMessage: { id: expect.any(String), words: 'Tell watcher to look at this', named: true, cut: false } }])
 }, 60_000)
 
 it('relays a host thread\'s start to This computer over the socket, and reads it again exactly after a reconnect (#1316)', async () => {
@@ -220,6 +253,66 @@ it('relays a host thread\'s start to This computer over the socket, and reads it
   expect(await f.call(parent.threadId, 'read_delegation', { delegation: DELEGATION })).toMatchObject({ delegation: { id: DELEGATION, outcome: 'answered' } })
   expect(asked).toHaveLength(1)
 }, 60_000)
+
+it('starts a desktop\'s remote delegation over the real socket for an Owl desktop only, tells it the outcome, and follows its standing (#1316 part 2)', async () => {
+  const f = await hostFixture()
+  const a = await f.desktop(true, true, true)
+  expect(a.hello.features).toEqual(expect.arrayContaining(['delegation-remote', 'delegation-relay-send', 'delegation-branch-starts']))
+  expect(a.socket.supportsDelegationRemote).toBe(true)
+  // Starts from a branch, and checks, either way (#1316 part 2).
+  expect(a.socket.supportsDelegationBranchStarts).toBe(true)
+  await f.answers(a.pairing.clientId, true)
+  await a.socket.desktopDefaults({ newThreadRuntimeMode: 'auto' })
+  const news: { caller: string; outcome: string; reply?: string }[] = []
+  a.socket.subscribeDelegationRemoteNews!((caller, given, replies) => { for (const item of given.items) news.push({ caller, outcome: item.outcome, ...replies[0] ? { reply: replies[0].text } : {} }) })
+  const ask = (permission: AgentRuntimeMode, caller = 'desktop-parent') => ({ type: 'delegate' as const, caller, levels: 0, rootUserMessageId: 'root-1', runtimeMode: 'auto' as const,
+    projectId: f.project.id, input: { work: 'code-review', brief: 'Synthetic brief', provider: 'codex', model: f.model.id, effort: 'low', permission, retry_key: randomUUID(), wait_seconds: 0 }, waitMs: 0 })
+  const started = await a.socket.delegationRemoteAsk!(ask('auto'), 30_000) as { status: string; delegation: { id: string; thread: string } }
+  expect(started).toMatchObject({ status: 'ok', delegation: { outcome: 'working' } })
+  await expect.poll(() => f.thread(started.delegation.thread)?.runtimeMode).toBe('auto')
+  await f.reply(started.delegation.thread, 'Synthetic finding on the host')
+  await expect.poll(() => news).toEqual([{ caller: 'desktop-parent', outcome: 'answered', reply: 'Synthetic finding on the host' }])
+  expect(await a.socket.delegationRemoteAsk!({ type: 'read', caller: 'desktop-parent', delegation: started.delegation.id }, 10_000)).toMatchObject({ delegation: { outcome: 'answered' } })
+  // Another desktop's caller of the same name is not this one's.
+  const stable = await f.desktop(true, false, false)
+  expect(stable.hello.features).toContain('delegation-remote')
+  expect(stable.socket.supportsDelegationRemote).toBe(false)
+  expect(stable.socket.supportsDelegationBranchStarts).toBe(false)
+  await expect(stable.socket.delegationRemoteAsk!(ask('auto'), 10_000)).rejects.toMatchObject({ code: 'version_mismatch' })
+  expect(await f.rawCall(stable.pairing.clientId, { op: 'delegation-remote-ask', ask: ask('auto') })).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+  // A client the launch script never recorded is offered nothing, and its ask is refused.
+  const unrecorded = await f.desktop(false, true, true)
+  expect(unrecorded.hello.features).not.toContain('delegation-remote')
+  expect(unrecorded.hello.features).not.toContain('delegation-branch-starts')
+  expect(await f.rawCall(unrecorded.pairing.clientId, { op: 'delegation-remote-ask', ask: ask('auto') })).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+  // Its answers grant taken away after hello, the same desktop is held to Ask for approval, whatever another desktop's
+  // defaults allow: here desktop B, which may answer, sent Full access.
+  const b = await f.desktop(true, true, true)
+  await f.answers(b.pairing.clientId, true)
+  await b.socket.desktopDefaults({ newThreadRuntimeMode: 'full-access' })
+  await f.answers(a.pairing.clientId, false)
+  expect(await a.socket.delegationRemoteAsk!(ask('auto'), 30_000)).toMatchObject({ status: 'refused', code: 'PERMISSION_TOO_WIDE' })
+  // No longer recorded as a desktop after hello, it is refused outright.
+  expect(await b.socket.delegationRemoteAsk!(ask('auto', 'desktop-b-parent'), 30_000)).toMatchObject({ status: 'ok' })
+  await writeFile(join(f.root, DESKTOP_CLIENTS_FILE), JSON.stringify([stable.pairing.clientId, b.pairing.clientId]))
+  await expect(a.socket.delegationRemoteAsk!(ask('approval-required'), 30_000)).rejects.toMatchObject({ code: 'forbidden' })
+}, 60_000)
+
+it('starts nothing for a desktop on a host that holds Work across machines: no feature, and the ask is refused', async () => {
+  const f = await hostFixture(STABLE, HOLDS_CROSS_MACHINE)
+  const { hello, pairing, socket } = await f.desktop(true, true, true)
+  expect(hello.features).not.toContain('delegation-remote')
+  expect(hello.features).not.toContain('delegation-relay-send')
+  expect(hello.features).not.toContain('delegation-branch-starts')
+  expect(socket.supportsDelegationRemote).toBe(false)
+  expect(socket.supportsDelegationBranchStarts).toBe(false)
+  expect(await f.rawCall(pairing.clientId, { op: 'delegation-remote-ask', ask: { type: 'read', caller: 'desktop-parent', delegation: randomUUID() } }))
+    .toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+  // A start from a landed branch is refused as the rest are, and nothing is made (#1316 part 2).
+  expect(await f.rawCall(pairing.clientId, { op: 'delegation-remote-ask', ask: { type: 'delegate', caller: 'desktop-parent', levels: 0, rootUserMessageId: 'root-1',
+    runtimeMode: 'auto', projectId: 'project', input: { work: 'code-review', brief: 'Synthetic brief', test_run: true }, waitMs: 0,
+    branch: { moveId: randomUUID(), branch: 'feat/x', madeFrom: { thread: 'desktop-parent' } } } })).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+})
 
 it('holds every delegated start to Ask for approval on a host no desktop has told, and says why', async () => {
   const f = await hostFixture()
@@ -360,10 +453,23 @@ it('gives each child four briefs per turn of its parent on the parent\'s own mac
   expect(await f.call(parent.threadId, 'delegate', { work: 'code-review', thread: child, brief: 'Synthetic brief 5', wait_seconds: 0 })).toMatchObject({ status: 'refused', code: 'PROMPT_LIMIT' })
 })
 
-it('starts nothing on a stable host: no tool, no feature, and desktop defaults are refused', async () => {
-  const f = await hostFixture(STABLE)
+it('keeps what a recorded desktop says of the picture switch across a restart (ADR-0170, part 7)', async () => {
+  const f = await hostFixture()
+  const { socket, hello } = await f.desktop()
+  expect(hello.features).toContain('every-agent-picture')
+  expect(socket.supportsEveryAgentPicture).toBe(true)
+  await socket.desktopDefaults({ newThreadRuntimeMode: 'auto', showEveryAgentPicture: false })
+  const kept = () => readFile(join(f.root, 'desktop-defaults.json'), 'utf8').then(text => (JSON.parse(text) as { desktops: { showEveryAgentPicture?: boolean }[] }).desktops[0]?.showEveryAgentPicture)
+  expect(await kept()).toBe(false)
+  await f.restart()
+  expect(await kept()).toBe(false)
+})
+
+it('starts nothing on a host that holds Work across machines: no tool, no feature, and desktop defaults are refused', async () => {
+  const f = await hostFixture(STABLE, HOLDS_CROSS_MACHINE)
   const { socket, hello, pairing } = await f.desktop()
   expect(hello.features).not.toContain('host-delegation')
+  expect(hello.features).not.toContain('every-agent-picture')
   expect(socket.supportsHostDelegation).toBe(false)
   await expect(socket.desktopDefaults({ newThreadRuntimeMode: 'auto' })).rejects.toMatchObject({ code: 'version_mismatch' })
   // The request itself, sent anyway, is refused, and nothing is kept.

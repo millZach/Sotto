@@ -64,7 +64,7 @@ async function createInstant(page: Page, project: string, title: string): Promis
   await expect(page.getByRole('heading', { name: 'New thread', exact: true })).toBeVisible()
   const projects = page.getByRole('region', { name: 'Projects' })
   await projects.getByRole('button', { name: 'New thread', exact: true }).hover()
-  await projects.getByRole('button', { name: 'Rename New thread', exact: true }).click()
+  await projects.getByRole('button', { name: 'New thread', exact: true }).locator('.thread-nav__title').dblclick()
   await page.getByLabel('Rename New thread').fill(title)
   await page.keyboard.press('Enter')
   await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible()
@@ -113,7 +113,7 @@ async function send(page: Page, text: string): Promise<void> {
 async function launch(folders: readonly (readonly [string, string])[]): Promise<LaunchedSotto> {
   const launched = await launchSotto()
   await launched.page.evaluate(async folders => {
-    await window.sotto!.updateSettings({ onboardingComplete: true, appearance: 'dark' })
+    await window.sotto!.updateSettings({ onboardingComplete: true, appearance: 'dark', threadListGrouping: 'project' })
     const agents = window.sotto!.agents!
     await agents.command({ type: 'configure', patch: { enabled: true, } })
     await agents.command({ type: 'connect' })
@@ -636,9 +636,11 @@ test('a worktree the cleanup rules could only half remove on Windows comes back 
     await expect(page.getByRole('alert').filter({ hasText: 'Working folder unavailable.' })).toHaveCount(0)
     await page.screenshot({ path: `${RECLAIM_SHOTS}/half-removed-restored.png`, animations: 'disabled' })
   } finally {
-    await holder?.release()
-    if (launched) await closeSotto(launched)
-    await removeOwnedE2EProfile(root)
+    // A holder that ended by itself fails the test here, and the app and its profile still go.
+    try { await holder?.release() } finally {
+      if (launched) await closeSotto(launched)
+      await removeOwnedE2EProfile(root)
+    }
   }
 })
 

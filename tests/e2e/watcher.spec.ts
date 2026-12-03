@@ -14,6 +14,7 @@ import type { AgentMessage } from '../../src/shared/agents'
 import type { AgentActivity } from '../../src/shared/agentActivity'
 import { withSotto } from '../fixtures/designCaptureProfile'
 import { evidenceDirectory } from '../fixtures/evidence'
+import { agentState } from './support/agentAccess'
 import { pageBoundProblems } from './support/designCapture'
 import { onReleaseTrack } from './support/releaseTrack'
 import { captureWindow } from './support/sottoCapture'
@@ -49,8 +50,19 @@ const macEvidence = evidenceDirectory('artifacts/macos-traffic-light-room')
 const newWatcherEvidence = evidenceDirectory('artifacts/new-watcher-button')
 /** The machines line, a machine's panel and Where new workers start (#1032, pick D): captures for their note. */
 const machinesEvidence = evidenceDirectory('artifacts/watcher-machines')
+/** A machine's checks, one at a time, on the line, in its panel and in Tools › Agents (#1312, pick C): captures for their note. */
+const checksEvidence = evidenceDirectory('artifacts/check-queue-view')
 /** The message scrubber in Watcher's conversation (ADR-0109), beside the thread captures in message-scrubber.spec.ts. */
 const scrubberEvidence = evidenceDirectory('artifacts/message-scrubber')
+/** Moving threads, part 2 (#1178): Move threads, its sheet and each move's card. */
+const movesEvidence = evidenceDirectory('artifacts/move-threads-window')
+/** The band while Watcher's own provider is limited or failing (#2234, pick A): captures for its note. */
+const holdEvidence = evidenceDirectory('artifacts/watcher-hold')
+const dismissEvidence = evidenceDirectory('artifacts/watcher-failed-dismiss')
+/** A reader's place as news moves main's history window on (November 13, 2026): captures for its note. */
+const readerPlaceEvidence = evidenceDirectory('artifacts/watcher-reader-place-window')
+/** Watcher's own question (#2228, Zach's pick A): its card where it asked, its row in Needs you and its answered line. */
+const questionEvidence = evidenceDirectory('artifacts/watcher-own-question')
 const FOOT = 'When Watcher asks, you can allow it once, not for good. Its instructions still tell it to hand changes to a thread.'
 const SIZES = [[1600, 1000], [1280, 800], [820, 560]] as const
 const THEMES = [['t3-code', 'sotto'], ['fern', 'fern']] as const
@@ -83,7 +95,11 @@ async function seedRoom(page: Page, options: { readonly current: boolean; readon
   /** The thread New Watcher makes the new Watcher, emptied first; without it, New Watcher refuses. */
   readonly startNew?: string
   /** What the machines read answers (#1032), from the host's ID. */
-  readonly machines?: (hostId: string) => NonNullable<WatcherStandInSeed['machines']> }): Promise<void> {
+  readonly machines?: (hostId: string) => NonNullable<WatcherStandInSeed['machines']>
+  /** Every machine's check queue (#1312), from the host's ID. */
+  readonly checks?: (hostId: string) => NonNullable<WatcherStandInSeed['checks']>
+  /** Moving threads (#1178), from the host's ID. */
+  readonly moves?: (hostId: string) => NonNullable<WatcherStandInSeed['moves']> }): Promise<void> {
   const hostId = await page.evaluate(async () => (await window.sotto!.agents!.get()).hostId)
   expect(hostId, 'the window names its host').toBeTruthy()
   const target = (threadId: string) => ({ hostId: hostId!, threadId })
@@ -107,6 +123,8 @@ async function seedRoom(page: Page, options: { readonly current: boolean; readon
     ...options.stopResults ? { stopResults: options.stopResults } : {},
     ...options.stopDelayMs ? { stopDelayMs: options.stopDelayMs } : {},
     ...options.machines ? { machines: options.machines(hostId!) } : {},
+    ...options.checks ? { checks: options.checks(hostId!) } : {},
+    ...options.moves ? { moves: options.moves(hostId!) } : {},
     ...options.startNew ? { startNew: { created: { ...identity, target: target(options.startNew), creationOperationId: randomUUID(), createdAt: at(0) },
       counts: { total: 2, carried: 2, tooLong: 0, notCarried: 0, images: 0, files: 0, visuals: 0, toolRecords: 0, historyKept: true, answered: true },
       text: 'This is a handover from another Sotto thread. The history below is context, not a new request.\n\nThe user:\nFind why the visual gate flakes and fix the footer links. Keep an eye on both.' } } : {},
@@ -136,9 +154,18 @@ const beside = (page: Page) => page.locator('#watcher-beside-pane')
 const allThreads = (page: Page) => page.getByRole('button', { name: /^All threads, \d+\. Show the list$/ })
 const threadsList = (page: Page) => page.getByRole('dialog', { name: 'All threads' })
 
+async function openNeedsYou(page: Page): Promise<Locator> {
+  await watcherPane(page).getByRole('button', { name: /^Show \d+ threads? that needs? you$/ }).click()
+  return watcherPane(page).getByRole('dialog', { name: 'Threads that need you' })
+}
+
 async function openRoom(page: Page): Promise<void> {
-  await switchTab(page, 'Watcher').click()
-  await expect(page.locator('.watcher-head__rooms')).toBeVisible()
+  // Under a 1000 pixel window Threads stands as the rail, whose foot has no room switch (ADR-0110, November 5, 2026), so
+  // the room's keys open it there.
+  const tab = switchTab(page, 'Watcher')
+  if (await tab.isVisible()) await tab.click()
+  else await page.keyboard.press('ControlOrMeta+2')
+  await expect(page.locator('.watcher-foot .thread-nav__seg')).toBeVisible()
   await expect(page.getByRole('heading', { level: 1, name: 'Watcher' })).toBeVisible()
 }
 
@@ -232,15 +259,19 @@ async function box(locator: Locator): Promise<{ x: number; y: number; width: num
 const overlaps = (a: { x: number; y: number; width: number; height: number }, b: { x: number; y: number; width: number; height: number }): boolean =>
   a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
 
-/** The header's way off the page stays inside the window, every composer reaches no lower than the window's floor,
-    and the window controls never cover a pane header's controls. */
+/** The footer stays inside the window, every composer stays above it, and the window controls never cover a pane
+    header's controls. */
 async function roomEdges(page: Page, width: number, height: number): Promise<void> {
-  const way = await box(page.locator('.watcher-head__way'))
+  const way = await box(page.locator('.watcher-foot .thread-nav__foot'))
   expect(way.x + way.width, `the way off the page at ${width}x${height}`).toBeLessThanOrEqual(width)
+  expect(way.y + way.height, `the footer at ${width}x${height}`).toBe(height)
+  for (const pane of await page.locator('.watcher-pane, .watcher-beside').all()) {
+    expect(overlaps(way, await box(pane)), `footer clear of a pane at ${width}x${height}`).toBe(false)
+  }
   const controls = await box(page.locator('.threads-view__winctl'))
   for (const composer of await page.locator('.thread-workspace__compose .thread-prompt').all()) {
     const card = await box(composer)
-    expect(card.y + card.height, `a composer at ${width}x${height}`).toBeLessThanOrEqual(height)
+    expect(card.y + card.height, `a composer at ${width}x${height}`).toBeLessThanOrEqual(way.y)
   }
   for (const control of await page.locator('.thread-workspace__head :is(button, [role="meter"])').all()) {
     if (!await control.isVisible()) continue
@@ -292,10 +323,10 @@ async function roomContrast(page: Page): Promise<Array<{ name: string; ratio: nu
       const onSky = !ownFill && sky !== undefined && element.closest('.watcher-pane') !== null && bounds.top < sky.bottom && bounds.left < sky.right
       return onSky ? [under, token(element.closest('.watcher-room')!, '--tt-owl-room-night')] : [under]
     }
-    const selectors = ['.watcher-head h1', '.watcher-head__list', '.watcher-head__count', '.watcher-glance__lead', '.watcher-glance__name', '.watcher-glance__why',
+    const selectors = ['.watcher-head h1', '.watcher-head__list', '.watcher-head__count', '.watcher-glance__lead', '.watcher-glance__title', '.watcher-glance__why', '.watcher-glance__more',
       '.watcher-pane .thread-chip', '.thread-options__caption', '.thread-chip-menu__options small', '.thread-chip-menu__foot', '.watched-note', '.watch-toggle', '.watch-toast > span',
-      '.watcher-head__rooms button', '.watcher-group__label', '.watcher-group__count', '.watcher-row__title', '.watcher-row__status',
-      '.watcher-row__where', '.watcher-row__asks > span', '.watcher-answer', '.watcher-list__foot', '.watcher-list .thread-nav__time', '.watcher-first__intro h2', '.watcher-first__intro p',
+      '.watcher-foot .thread-nav__seg button', '.watcher-group__label', '.watcher-group__count', '.watcher-row__title', '.watcher-row__status',
+      '.watcher-row__where', '.watcher-row__asks > span', '.watcher-answer', '.watcher-list__foot', '.watcher-list .thread-nav__time', '.watcher-first__intro p', '.watcher-first__how',
       '.watcher-beside .thread-workspace__head h2', '.watcher-own__words > strong', '.watcher-own__said', '.watcher-own__none', '.watcher-own__toggle', '.watcher-own__files code',
       '.watcher-handover__lead > p', '.watcher-handover__ledger', '.watcher-handover__read', '.watcher-handover__text', '.thread-prompt__send[data-wide]',
       '.watcher-handover-message__lead', '.watcher-handover-message__ledger', '.watcher-handover__disclose',
@@ -304,9 +335,10 @@ async function roomContrast(page: Page): Promise<Array<{ name: string; ratio: nu
       '.watcher-stop-all__button', '.watcher-stop h2', '.watcher-stop__name', '.watcher-stop__where', '.watcher-stop__state', '.watcher-stop__note', '.watcher-stop__said',
       '.watcher-stop .tt-button',
       '.thread-message__status', '.thread-message__delivery > span', '.thread-message__delivery-actions .tt-button',
-      '.watcher-machines__name', '.watcher-machines__count', '.watcher-machines__words', '.watcher-machines__sep', '.watcher-machines__more', '.receipt-card__placement',
+      '.watcher-machines__name', '.watcher-machines__count', '.watcher-machines__words', '.watcher-machines__more', '.receipt-card__placement',
       '.watcher-machine-panel h2', '.watcher-machine-panel dt', '.watcher-machine-panel dd', '.watcher-machine-panel p', '.watcher-machine-panel__title',
-      '.watcher-machine-panel__who', '.watcher-machine-panel__link']
+      '.watcher-machine-panel__who', '.watcher-machine-panel__link', '.watcher-question-mark__chip',
+      '.watcher-hold__words', '.watcher-hold__words strong', '.watcher-hold__link', '.watcher-hold__meta', '.watcher-hold__held', '.watcher-hold__details > summary', '.watcher-hold__details > pre']
     return selectors.flatMap(selector => [...document.querySelectorAll(selector)].filter(element => element.getClientRects().length > 0).slice(0, 6)
       .flatMap((element, index) => surfaces(element).map(on => ({ name: `${selector} ${index}${element.getAttribute('data-tone') ? ` (${element.getAttribute('data-tone')})` : ''}`, ink: hex(getComputedStyle(element).color), on }))))
   })
@@ -382,8 +414,9 @@ async function createWorker(page: Page, folder: string, title: string): Promise<
     if (opened.error || !opened.activeProjectId) throw new Error('Could not create the test worker project.')
     const room = await window.sotto!.watcher!.get()
     if (room.status !== 'ok' || !room.state.currentOptions) throw new Error('Watcher is unavailable.')
+    // Named as the New thread dialog names one: a thread on its stand-in title that was never sent to is not listed (ADR-0155).
     const created = await agents.command({ type: 'create-thread', projectId: opened.activeProjectId, modelId: room.state.currentOptions.modelId,
-      title, workingCopy: 'shared', runtimeMode: 'approval-required' })
+      title, titleSource: 'user', workingCopy: 'shared', runtimeMode: 'approval-required' })
     if (created.error || !created.activeThreadId) throw new Error('Could not create the test worker.')
     return created.activeThreadId
   }, { path: folder, title })
@@ -401,7 +434,7 @@ async function contrastHolds(page: Page, key: string): Promise<void> {
 test.describe("Watcher's room on the built app", () => {
   test.describe.configure({ mode: 'serial', timeout: 5 * 60_000 })
   test.beforeAll(async () => {
-    for (const folder of [evidenceRoot, permissionEvidence, handoverEvidence, polishEvidence, newsEvidence, answerEvidence, macEvidence, newWatcherEvidence, machinesEvidence, scrubberEvidence]) await mkdir(folder, { recursive: true })
+    for (const folder of [evidenceRoot, permissionEvidence, handoverEvidence, polishEvidence, newsEvidence, answerEvidence, macEvidence, newWatcherEvidence, machinesEvidence, checksEvidence, scrubberEvidence, movesEvidence, questionEvidence, holdEvidence, readerPlaceEvidence, dismissEvidence]) await mkdir(folder, { recursive: true })
   })
   test.afterAll(async () => {
     // Each folder gets its own readings, and a run that took none for a folder leaves that folder's file as it was.
@@ -413,11 +446,16 @@ test.describe("Watcher's room on the built app", () => {
     const mac = /^mac-/u
     const fresh = /^new-watcher-/u
     const machines = /^machines-/u
-    const folders = [[evidenceRoot, [...recorded].filter(([key]) => !note.test(key) && !handover.test(key) && !polish.test(key) && !news.test(key) && !answer.test(key) && !mac.test(key) && !fresh.test(key) && !machines.test(key))],
+    const moves = /^moves-/u
+    const hold = /^hold-/u
+    const question = /^own-question-/u
+    const folders = [[evidenceRoot, [...recorded].filter(([key]) => !note.test(key) && !handover.test(key) && !polish.test(key) && !news.test(key) && !answer.test(key) && !mac.test(key) && !fresh.test(key) && !machines.test(key) && !moves.test(key) && !question.test(key) && !hold.test(key))],
       [permissionEvidence, [...recorded].filter(([key]) => note.test(key))], [handoverEvidence, [...recorded].filter(([key]) => handover.test(key))],
       [polishEvidence, [...recorded].filter(([key]) => polish.test(key))], [newsEvidence, [...recorded].filter(([key]) => news.test(key))],
       [answerEvidence, [...recorded].filter(([key]) => answer.test(key))], [macEvidence, [...recorded].filter(([key]) => mac.test(key))],
-      [newWatcherEvidence, [...recorded].filter(([key]) => fresh.test(key))], [machinesEvidence, [...recorded].filter(([key]) => machines.test(key))]] as const
+      [newWatcherEvidence, [...recorded].filter(([key]) => fresh.test(key))], [machinesEvidence, [...recorded].filter(([key]) => machines.test(key))],
+      [movesEvidence, [...recorded].filter(([key]) => moves.test(key))], [questionEvidence, [...recorded].filter(([key]) => question.test(key))],
+      [holdEvidence, [...recorded].filter(([key]) => hold.test(key))]] as const
     for (const [folder, entries] of folders) {
       if (entries.length > 0) await writeFile(resolve(folder, 'readings.json'), `${JSON.stringify(Object.fromEntries(entries), null, 2)}\n`, 'utf8')
     }
@@ -436,14 +474,15 @@ test.describe("Watcher's room on the built app", () => {
       await expect(page.locator('.watcher-glance')).toContainText('2 need you')
       const choice = page.getByRole('group', { name: 'Watcher’s model' })
       await expect(choice.getByRole('combobox', { name: 'Thread model' })).toHaveText(/Sonnet 4\.5/)
-      await expect(choice.getByRole('combobox', { name: 'Watcher’s permissions' })).toHaveText('Ask for approval')
+      // On Owl the quiet composer draws the shield at the pill's start, outside the model's group (ADR-0161).
+      await expect(page.locator('.thread-prompt').getByRole('combobox', { name: 'Watcher’s permissions' })).toHaveText('Ask for approval')
       // Devin is not offered for Watcher.
       await choice.getByRole('combobox', { name: 'Thread model' }).click()
       await expect(page.getByRole('dialog', { name: 'Choose model' }).getByRole('option', { name: /Devin/ })).toHaveCount(0)
       await page.keyboard.press('Escape')
       const send = page.getByRole('button', { name: 'Start Watcher and send' })
       await expect(send).toBeDisabled()
-      await expect(page.getByText('Your first message starts Watcher on Sonnet 4.5, with your own Claude Code account.')).toBeVisible()
+      await expect(page.getByText('On Sonnet 4.5, with your own Claude Code account.')).toBeVisible()
       for (const [width, height] of SIZES) {
         await resizeContentWindow(launched, width, height)
         await settle(page)
@@ -543,11 +582,14 @@ test.describe("Watcher's room on the built app", () => {
       await openRoom(page)
       const pane = watcherPane(page)
       await expect(page.locator('.watcher-glance')).toContainText('2 need you')
+      const needsYou = page.locator('.watcher-glance__lead')
+      await needsYou.click()
       await expect(page.locator('.watcher-glance')).toContainText('permission')
       await expect(page.locator('.watcher-glance')).toContainText('last turn failed')
       // Watcher's draft stays while a thread opens beside it.
       await pane.getByRole('textbox', { name: 'Watcher message' }).click()
       await page.keyboard.type('Draft for Watcher')
+      await needsYou.click()
       const glanceName = page.getByRole('button', { name: 'Open Visual gate flake to answer its permission' })
       await glanceName.click()
       await expect(beside(page)).toBeVisible()
@@ -579,13 +621,14 @@ test.describe("Watcher's room on the built app", () => {
       await expect(divider).toHaveAttribute('aria-valuenow', String(before + 5))
       await page.keyboard.press('Enter')
       await expect(divider).toHaveAttribute('aria-valuenow', '50')
-      // Escape inside the pane closes it, and focus goes back to the name that opened it.
+      // The request list closed when the thread opened, so Escape returns to its count.
       await beside(page).locator('.agent-request[data-kind="permission"]').focus()
       await page.keyboard.press('Escape')
       await expect(beside(page)).toHaveCount(0)
-      await expect(glanceName).toBeFocused()
+      await expect(needsYou).toBeFocused()
       // A thread waiting after a failed turn opens at that turn: with no turn record to point at, the end of its
       // transcript, where the failed turn ended, with the transcript focused.
+      await needsYou.click()
       const failedName = page.getByRole('button', { name: 'Open Streaming WAV stall at its failed turn' })
       await failedName.click()
       await expect(beside(page)).toHaveAttribute('aria-label', 'Streaming WAV stall')
@@ -594,7 +637,7 @@ test.describe("Watcher's room on the built app", () => {
       expect(await failedLog.evaluate(element => element.scrollHeight - element.scrollTop - element.clientHeight)).toBeLessThanOrEqual(1)
       await page.keyboard.press('Escape')
       await expect(beside(page)).toHaveCount(0)
-      await expect(failedName).toBeFocused()
+      await expect(needsYou).toBeFocused()
 
       // From the list: the thread opens at its title; its draft is its own and survives closing.
       await allThreads(page).click()
@@ -658,6 +701,57 @@ test.describe("Watcher's room on the built app", () => {
     }))
   })
 
+  test('a failed turn is dismissed from the needs-you list without opening it, and its host marks it seen (ADR-0092, December 1, 2026)', async () => {
+    await onReleaseTrack('owl', () => withSotto(launchOptions('t3-code', 'dark'), async (launched) => {
+      const { page } = launched
+      await openThreads(page)
+      await seedRoom(page, { current: true })
+      await resizeContentWindow(launched, 1280, 800)
+      await openRoom(page)
+      const line = await openNeedsYou(page)
+      // A permission is answered, never dismissed: only the failed turn has Dismiss.
+      await expect(line.getByRole('button', { name: /^Dismiss/ })).toHaveCount(1)
+      const dismiss = line.getByRole('button', { name: 'Dismiss the failed turn in Streaming WAV stall' })
+      await expect(dismiss).toHaveText('Dismiss')
+      await line.evaluate(element => Promise.all(element.getAnimations({ subtree: true }).map(animation => animation.finished)))
+      await page.screenshot({ path: join(dismissEvidence, 'needs-you-dismiss.png') })
+      await page.evaluate(async () => { await window.sotto!.updateSettings({ appearance: 'light' }) })
+      await expect(page.locator('html')).toHaveAttribute('data-theme', 'light')
+      await page.screenshot({ path: join(dismissEvidence, 'needs-you-dismiss-light.png') })
+      await page.evaluate(async () => { await window.sotto!.updateSettings({ appearance: 'dark' }) })
+      await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
+      // At the smallest window the row's name gives way and Dismiss stays whole inside the list.
+      await resizeContentWindow(launched, 820, 560)
+      const [panel, press] = await Promise.all([box(line), box(dismiss)])
+      expect(press.x + press.width).toBeLessThanOrEqual(panel.x + panel.width)
+      expect(press.x).toBeGreaterThanOrEqual(panel.x)
+      await page.screenshot({ path: join(dismissEvidence, 'needs-you-dismiss-820x560.png') })
+      await resizeContentWindow(launched, 1280, 800)
+      await line.getByRole('button', { name: 'Open Visual gate flake to answer its permission' }).focus()
+      // Focus opens on the first row; the failed row's name comes next and its Dismiss after it, as the eye reads them.
+      await expect(line.getByRole('button', { name: 'Open Visual gate flake to answer its permission' })).toBeFocused()
+      await page.keyboard.press('Tab')
+      await expect(line.getByRole('button', { name: 'Open Streaming WAV stall at its failed turn' })).toBeFocused()
+      await page.keyboard.press('Tab')
+      await expect(dismiss).toBeFocused()
+      await page.keyboard.press('Enter')
+      // The coordinator marks it seen: the count drops, the list keeps the permission and the focus stays in the list.
+      await expect(page.locator('.watcher-glance__lead')).toHaveText('1 needs you')
+      await expect(line.getByRole('button', { name: 'Open Visual gate flake to answer its permission' })).toBeFocused()
+      await page.screenshot({ path: join(dismissEvidence, 'needs-you-after-dismiss.png') })
+      // It is not retried or settled: All threads lists it outside Needs you, still with its failed ring.
+      await page.keyboard.press('Escape')
+      await allThreads(page).click()
+      const row = threadsList(page).getByRole('button', { name: 'Open Streaming WAV stall beside Watcher' }).locator('xpath=ancestor::li[1]')
+      await expect(row.locator('xpath=ancestor::section[1]')).not.toHaveAccessibleName(/^Needs you/)
+      await expect(row.locator('.watcher-row__ring')).toHaveAttribute('data-tone', 'failed')
+      await page.screenshot({ path: join(dismissEvidence, 'all-threads-after-dismiss.png') })
+      const thread = (await agentState(page)).host.threads.find(item => item.title === 'Streaming WAV stall')
+      expect(thread).toMatchObject({ status: 'error', failureSeen: true })
+      expect(thread?.settledAt ?? thread?.workspaceSettledAt ?? null).toBeNull()
+    }))
+  })
+
   test('a fork made beside Watcher opens there in place of its source, with the cursor in its composer (#1136)', async () => {
     // The workspace scenario's threads name their providers, which Fork from here needs.
     await onReleaseTrack('owl', () => withSotto({ ...launchOptions('t3-code', 'dark'), scenario: 'phase3-workspace' }, async (launched) => {
@@ -686,17 +780,17 @@ test.describe("Watcher's room on the built app", () => {
     const read = (page: Page) => page.locator('.watcher-pane .watcher-head').evaluate(head => {
       const rect = (node: Element) => { const box = node.getBoundingClientRect(); return { left: box.left, right: box.right, top: box.top, bottom: box.bottom } }
       const named = (node: Element) => node.getAttribute('aria-label') ?? node.textContent?.trim() ?? node.className
-      // Shown, and not only to assistive technology (the name, below 450 pixels off macOS).
+      // Shown, and not only to assistive technology (the name, when the Watcher tab carries it).
       const shown = (node: Element) => node.getBoundingClientRect().width > 1 && getComputedStyle(node).display !== 'none' && getComputedStyle(node).clipPath === 'none'
-      const parts = [head.querySelector('.watcher-head__tile'), head.querySelector('h1'), head.querySelector('.watcher-head__list'),
-        ...head.querySelectorAll('.watcher-head__way :is([role="tab"], a, button)'), ...head.querySelectorAll('.thread-workspace__actions > * > button')].filter((node): node is Element => node !== null && shown(node))
+      const parts = [head.querySelector('.watcher-head__tile'), head.querySelector('h1'), ...head.querySelectorAll('.watcher-head__tabs button'), head.querySelector('.watcher-head__list'),
+        ...head.querySelectorAll('.thread-workspace__actions > * > button')].filter((node): node is Element => node !== null && shown(node))
       const style = getComputedStyle(head)
       return {
         pane: head.closest('.thread-pane')!.getBoundingClientRect().width,
         head: { ...rect(head), right: head.getBoundingClientRect().right - parseFloat(style.paddingRight), height: head.getBoundingClientRect().height },
         parts: parts.map(node => ({ name: named(node), ...rect(node) })),
         // A label or count cut off by its own control.
-        clipped: [...head.querySelectorAll('.watcher-head__list, .thread-workspace__actions button, h1')].filter(shown)
+        clipped: [...head.querySelectorAll('.watcher-head__list, .thread-workspace__actions button, h1, .watcher-head__tab')].filter(shown)
           .filter(node => node.scrollWidth > node.clientWidth + 0.5).map(named),
       }
     })
@@ -712,7 +806,7 @@ test.describe("Watcher's room on the built app", () => {
         await seedRoom(page, { current: true })
         await resizeContentWindow(launched, 1280, 800)
         await openRoom(page)
-        await page.getByRole('button', { name: 'Open Visual gate flake to answer its permission' }).click()
+        await (await openNeedsYou(page)).getByRole('button', { name: 'Open Visual gate flake to answer its permission' }).click()
         await expect(beside(page)).toBeVisible()
         for (const platform of ['win32', 'darwin'] as const) {
           await page.locator('.watcher-room').evaluate((room, mac) => {
@@ -720,7 +814,7 @@ test.describe("Watcher's room on the built app", () => {
             // macOS draws its own traffic lights and has none of Sotto's window controls.
             room.querySelector<HTMLElement>('.threads-view__winctl')?.style.setProperty('display', mac ? 'none' : '')
           }, platform === 'darwin')
-          // Off macOS this checks the two narrowest panes, which this change leaves as they were.
+          // Off macOS this also checks the two narrowest panes with the same one-row header.
           for (const [width, height, steps] of platform === 'darwin' ? SPOTS : SPOTS.slice(0, 2)) {
             await resizeContentWindow(launched, width, height)
             await settle(page)
@@ -741,7 +835,8 @@ test.describe("Watcher's room on the built app", () => {
             if (platform === 'darwin') {
               // Nothing of the header's in the traffic lights' row where they are drawn, 16 to about 76 pixels in.
               for (const part of reading.parts.filter(candidate => candidate.top < 38)) expect.soft(part.left, `${part.name} clear of the traffic lights, ${where}`).toBeGreaterThanOrEqual(84)
-            } else expect.soft(reading.head.height, `one row, ${where}`).toBe(44)
+            }
+            expect.soft(reading.head.height, `one row, ${where}`).toBe(44)
             result[`mac-header-${platform}-${appearance}-${Math.round(reading.pane)}px-${width}x${height}`] = reading
             if (platform === 'darwin') {
               // The capture draws the traffic lights in where macOS 26 puts them (16 pixels in and down, about 60 across),
@@ -763,7 +858,7 @@ test.describe("Watcher's room on the built app", () => {
     recorded.set('mac-header', result)
   })
 
-  test('the header switch answers the keyboard, and Tab follows the eye through the room', async () => {
+  test('the footer matches Threads, answers the keyboard, and Tab follows the eye through the room', async () => {
     await onReleaseTrack('owl', () => withSotto(launchOptions('t3-code', 'dark'), async (launched) => {
       const { page } = launched
       await openThreads(page)
@@ -772,46 +867,66 @@ test.describe("Watcher's room on the built app", () => {
       const tabs = page.getByRole('tablist', { name: 'Page' }).getByRole('tab')
       await expect(tabs).toHaveCount(3)
       expect(await tabs.evaluateAll(nodes => nodes.map(node => node.getAttribute('aria-label') ?? node.textContent))).toEqual(['Dictate', 'Watcher', 'Threads'])
-      await expect(switchTab(page, 'Watcher')).toHaveAttribute('title', 'Watcher')
+      // Each tile names its page and its keys (ADR-0158), the lit one too, since the foot shows no names.
+      await expect(switchTab(page, 'Watcher')).toHaveAttribute('title', /^Watcher \((Ctrl|Cmd)\+2\)$/u)
       const press = async (key: string, room: 'Dictate' | 'Watcher' | 'Threads'): Promise<void> => {
         await page.keyboard.press(key)
         await expect(switchTab(page, room)).toHaveAttribute('aria-selected', 'true')
         await expect(switchTab(page, room)).toBeFocused()
       }
+      const footBoxes = () => page.locator('.thread-nav__foot :is([role="tab"], a, button)').evaluateAll(nodes => nodes.map(node => {
+        const box = node.getBoundingClientRect()
+        return { x: box.x, y: box.y, width: box.width, height: box.height }
+      }))
+      const threadsFoot = await footBoxes()
       await switchTab(page, 'Threads').focus()
       await press('ArrowLeft', 'Watcher')
-      // In Watcher's room the switch sits right after All threads, where the tabs were (Zach, October 27, 2026), and
-      // focus is on its lit owl.
-      await expect(page.locator('.watcher-head').getByRole('tab', { name: 'Watcher' })).toBeFocused()
-      const rooms = await box(page.locator('.watcher-head__rooms'))
-      const list = await box(allThreads(page))
-      expect(rooms.y + rooms.height).toBeLessThanOrEqual(44)
-      expect(rooms.x).toBeGreaterThanOrEqual(list.x + list.width)
-      expect(rooms.x).toBeLessThan(list.x + list.width + 16)
+      // The same controls keep the Threads footer's exact boxes; switching hands focus to the lit owl.
+      await expect(page.locator('.watcher-foot').getByRole('tab', { name: 'Watcher' })).toBeFocused()
+      expect(await footBoxes()).toEqual(threadsFoot)
+      await expect(page.locator('.watcher-head').getByRole('tablist', { name: 'Page' })).toHaveCount(0)
       await press('ArrowLeft', 'Dictate')
       await press('End', 'Threads')
       await press('Home', 'Dictate')
       await press('ArrowRight', 'Watcher')
       await press('ArrowRight', 'Threads')
       await press('ArrowLeft', 'Watcher')
-      // Tab from All threads: the header (the room switch's one stop on the lit owl, the pages, the update control, then
-      // Stop all while threads Watcher started run), the needs-you line, the conversation, then the composer.
+      // All threads, Stop all, the needs-you line, conversation and composer precede the footer in Tab order.
       await allThreads(page).focus()
       const order: string[] = []
-      for (let step = 0; step < 50 && !order.includes('Watcher message'); step++) {
+      for (let step = 0; step < 70 && !order.includes('Help'); step++) {
         await page.keyboard.press('Tab')
         order.push(await focusedName(page))
       }
       recorded.set('tab-order', order)
       const indexOf = (name: string | RegExp): number => order.findIndex(entry => typeof name === 'string' ? entry === name : name.test(entry))
-      expect(order.slice(0, 4)).toEqual(['Watcher', 'Usage', 'Settings', 'Help'])
-      const stopAll = indexOf('Stop all threads Watcher started, 2 threads')
-      // The update control, where the app updates itself, sits between Help and Stop all.
-      expect(stopAll).toBeGreaterThanOrEqual(4)
-      expect(stopAll).toBeLessThanOrEqual(5)
+      expect(order[0]).toBe('Stop all threads Watcher started, 2 threads')
       expect(order.some(entry => /^More/.test(entry))).toBe(false)
-      expect(indexOf(/^Open Visual gate flake to answer/)).toBeGreaterThan(stopAll)
-      expect(indexOf('Watcher message')).toBeGreaterThan(indexOf(/^Open Streaming WAV stall/))
+      const needsYou = indexOf('Show 2 threads that need you')
+      expect(needsYou).toBeGreaterThan(0)
+      const composer = indexOf('Watcher message')
+      expect(composer).toBeGreaterThan(needsYou)
+      expect(indexOf('Watcher')).toBeGreaterThan(composer)
+      // A page link with keys of its own names them after its name (ADR-0158): "Usage (Ctrl+4)".
+      expect(order.slice(indexOf('Watcher'), indexOf('Watcher') + 4).map(name => name.replace(/ \((Ctrl|Cmd)\+\d\)$/u, ''))).toEqual(['Watcher', 'Usage', 'Settings', 'Help'])
+      // The update follows Help where the app updates itself, retaining its own focus stop.
+      if (await page.locator('.watcher-foot .update-control').count()) {
+        await page.keyboard.press('Tab')
+        await expect(page.locator('.watcher-foot .update-control')).toBeFocused()
+      }
+      expect(indexOf(/^Open Visual gate flake to answer/)).toBe(-1)
+      expect(indexOf(/^Open Streaming WAV stall/)).toBe(-1)
+      const count = watcherPane(page).getByRole('button', { name: 'Show 2 threads that need you' })
+      await count.focus()
+      await page.keyboard.press('Enter')
+      const requests = watcherPane(page).getByRole('dialog', { name: 'Threads that need you' })
+      await expect(requests.getByRole('button', { name: 'Open Visual gate flake to answer its permission' })).toBeFocused()
+      await page.keyboard.press('Tab')
+      await expect(requests.getByRole('button', { name: 'Open Streaming WAV stall at its failed turn' })).toBeFocused()
+      await page.keyboard.press('Escape')
+      await expect(requests).toHaveCount(0)
+      await expect(count).toBeFocused()
+      await expect(count).toHaveAttribute('aria-expanded', 'false')
       for (const name of ['Settings', 'Help'] as const) {
         await openPage(page, name)
         await expect(switchTab(page, 'Dictate')).toHaveAttribute('tabindex', '0')
@@ -819,6 +934,30 @@ test.describe("Watcher's room on the built app", () => {
         await press('ArrowRight', 'Watcher')
         await press('End', 'Threads')
       }
+    }))
+  })
+
+  test('a collapsed Threads sidebar leaves Watcher its footer row and no rail', async () => {
+    await onReleaseTrack('owl', () => withSotto(launchOptions('t3-code', 'dark'), async launched => {
+      const { page } = launched
+      await openThreads(page)
+      await seedRoom(page, { current: true })
+      await resizeContentWindow(launched, 1600, 1000)
+      await page.getByRole('button', { name: 'Collapse sidebar', exact: true }).click()
+      await page.keyboard.press('ControlOrMeta+2')
+      await expect(watcherPane(page)).toBeVisible()
+      for (const [width, height] of [[1600, 1000], [1280, 800], [820, 560]] as const) {
+        await resizeContentWindow(launched, width, height)
+        // The room has no thread list, so a rail there would stand empty (Drake, November 8, 2026).
+        await expect(page.locator('.thread-nav__rail')).toHaveCount(0)
+        await expect(page.locator('.watcher-foot .thread-nav__foot')).toBeVisible()
+        await roomEdges(page, width, height)
+      }
+      await allThreads(page).click()
+      await page.getByRole('button', { name: 'Open Footer links beside Watcher', exact: true }).click()
+      await expect(beside(page)).toBeVisible()
+      await expect(page.locator('.thread-nav__rail')).toHaveCount(0)
+      await roomEdges(page, 820, 560)
     }))
   })
 
@@ -888,12 +1027,17 @@ test.describe("Watcher's room on the built app", () => {
         }
         // With the list open and with a thread beside, at the size Zach's mock-up was mostly reviewed at.
         await resizeContentWindow(launched, 1280, 800)
+        await openNeedsYou(page)
+        await settle(page)
+        await measure('1280x800 requests', 1280, 800)
+        await capture(launched, `requests-${label}-${appearance}-1280x800.png`)
+        await page.keyboard.press('Escape')
         await allThreads(page).click()
         await settle(page)
         await measure('1280x800 list', 1280, 800)
         await capture(launched, `list-${label}-${appearance}-1280x800.png`)
         await page.keyboard.press('Escape')
-        await page.getByRole('button', { name: 'Open Visual gate flake to answer its permission' }).click()
+        await (await openNeedsYou(page)).getByRole('button', { name: 'Open Visual gate flake to answer its permission' }).click()
         await expect(beside(page)).toBeVisible()
         for (const [width, height] of [[1280, 800], [820, 560]] as const) {
           await resizeContentWindow(launched, width, height)
@@ -982,10 +1126,11 @@ test.describe("Watcher's room on the built app", () => {
         await openRoom(page)
         await resizeContentWindow(launched, 820, 560)
         await settle(page)
-        // In the needs-you line and the list, a long title gives way with an ellipsis and keeps its whole text as a tooltip.
-        const name = page.locator('.watcher-glance__name').filter({ hasText: long })
+        // In the opened requests and All threads, a long title keeps its whole text as a tooltip.
+        const requests = await openNeedsYou(page)
+        const name = requests.getByRole('button', { name: `Open ${long} to answer its permission`, exact: true })
         await expect(name).toHaveAttribute('title', long)
-        expect(await name.locator('span').evaluate(node => node.scrollWidth > node.clientWidth)).toBe(true)
+        expect(await name.locator('.watcher-glance__title').evaluate(node => node.scrollWidth > node.clientWidth)).toBe(true)
         await allThreads(page).click()
         const title = threadsList(page).locator('.watcher-row__title').filter({ hasText: long })
         expect(await title.evaluate(node => node.scrollWidth > node.clientWidth)).toBe(true)
@@ -1240,9 +1385,11 @@ test.describe("Watcher's room on the built app", () => {
       })
       const fromEnd = () => log.evaluate(element => element.scrollHeight - element.scrollTop - element.clientHeight)
       const newsTurn = (id: string) => pane.locator(`.thread-activity[data-turn-id="${id}"]`)
+      // A running turn's steps fold under the working line until it is opened (ADR-0134), so the line is what it draws.
+      const working = pane.getByTestId('thread-activity-live')
       const reply = (id: string) => pane.locator(`[data-message-id="${id}"]`)
       // The control that takes the reader to the newest message, named for what it brings.
-      const toLatest = pane.getByRole('button', { name: /^(Jump to latest|New messages)$/u })
+      const toLatest = pane.getByRole('button', { name: /^(Jump to latest|New messages|Jump to \d+ new messages?)$/u })
       // Inside your last turn's answer, and higher up in the conversation.
       for (const [answer, paragraph] of [['final-3', 'Answer 3, paragraph 4.'], ['final-1', 'Answer 1, paragraph 4.']] as const) {
         // Each reading has news of its own, since a turn that ended is never reopened.
@@ -1259,15 +1406,15 @@ test.describe("Watcher's room on the built app", () => {
         expect(await fromEnd(), `${answer} is away from the end`).toBeGreaterThan(400)
         const steps = [
           ['news starts', { messages, activities: [...activities, ...work(news, 40, 40, ['Thinking'], 'running')], status: 'running' },
-            () => expect(newsTurn(news)).toHaveCount(1)],
+            () => expect(working).toBeVisible()],
           ['its reply arrives', { messages: [...messages, newsReply], activities: [...activities, ...work(news, 40, 40, ['Thinking'], 'running')], status: 'running' },
             () => expect(reply(newsReply.id)).toBeVisible()],
           ['it ends', { messages: [...messages, newsReply], activities: [...activities, ...work(news, 40, 41, ['Thinking'])], status: 'idle' },
             () => expect(reply(newsReply.id).getByRole('button', { name: /^After news/u })).toBeVisible()],
           ['silent news starts', { messages: [...messages, newsReply], activities: [...activities, ...work(news, 40, 41, ['Thinking']), ...work(silent, 42, 42, ['list_threads'], 'running')], status: 'running' },
-            () => expect(newsTurn(silent)).toHaveCount(1)],
+            () => expect(working).toBeVisible()],
           ['it ends with no reply', { messages: [...messages, newsReply], activities: [...activities, ...work(news, 40, 41, ['Thinking']), ...work(silent, 42, 43, ['list_threads'])], status: 'idle' },
-            () => expect(newsTurn(silent)).toHaveCount(0)],
+            async () => { await expect(working).toHaveCount(0); await expect(newsTurn(silent)).toHaveCount(0) }],
         ] as const
         for (const [what, next, drawn] of steps) {
           await history(next)
@@ -1366,6 +1513,69 @@ test.describe("Watcher's room on the built app", () => {
     })
   })
 
+  test('while Watcher’s provider is limited or failing, one band under the strip is the one notice, at every size (#2234)', async () => {
+    // Watcher hit Claude Code's weekly limit; it resets in four days. Then, apart, Claude Code stops answering.
+    const reset = new Date(E2E_THREADS_NOW + 4 * 24 * 60 * 60_000 + 20 * 60_000).toISOString()
+    const limited = { kind: 'limited' as const, provider: 'claude', since: at(90), resetsAt: reset, tries: 0, held: 37, pullRequests: 6 }
+    const failing = { kind: 'failing' as const, provider: 'claude', since: at(79), nextTryAt: at(-3), lastTryAt: at(3), tries: 16, held: 12, pullRequests: 2,
+      detail: 'request to api.anthropic.com failed, reason: write EPROTO 28940000:error:0A00010B:SSL routines:ssl3_get_record:wrong version number' }
+    // The turn that met the failure posts no reply: its error is only under the band's Details.
+    const failedTurn: AgentActivity = { id: 'watcher-failed-turn', kind: 'turn', title: 'Turn', turnId: 'watcher-reply', afterMessageId: 'watcher-reply', sequence: 1, status: 'failed', startedAt: at(80), completedAt: at(79),
+      error: 'request to api.anthropic.com failed, reason: write EPROTO' } as AgentActivity
+    // The reply Claude Code made of its own error, which Watcher's room leaves out.
+    const errorReply: AgentMessage = { id: 'watcher-limit-reply', role: 'assistant', text: 'You’ve hit your weekly limit · resets Thursday 1pm', providerError: true,
+      createdAt: new Date(Date.UTC(2026, 6, 12, 19, 34)).toISOString() }
+    await onReleaseTrack('owl', async () => {
+      for (const appearance of ['dark', 'light'] as const) await withSotto(launchOptions('t3-code', appearance, 'reduced'), async (launched) => {
+        const { page } = launched
+        await openThreads(page)
+        await seedRoom(page, { current: true, activities: [failedTurn], messages: [errorReply], more: () => ({ hold: limited }) })
+        await resizeContentWindow(launched, 1280, 800)
+        await openRoom(page)
+        const band = watcherPane(page).getByRole('group', { name: /^Watcher’s Claude Code limit resets /u })
+        await expect(band).toContainText('Sotto is holding 37 news until then.')
+        await expect(band.getByRole('button', { name: 'Try now' })).toHaveCount(0)
+        await expect(watcherPane(page).getByText('write EPROTO')).toHaveCount(0)
+        await expect(watcherPane(page).getByText('You’ve hit your weekly limit')).toHaveCount(0)
+        // From the keyboard: What's held opens and says where the news came from, and that a message goes first.
+        const what = band.getByRole('button', { name: 'What’s held' })
+        await what.focus()
+        await page.keyboard.press('Enter')
+        await expect(what).toHaveAttribute('aria-expanded', 'true')
+        await expect(band).toContainText('6 from pull requests, 31 from threads. Watcher gets it in one message at the reset. A message you send goes first.')
+        for (const [width, height] of SIZES) {
+          await resizeContentWindow(launched, width, height)
+          await settle(page)
+          await expect.poll(() => pageBoundProblems(page), { message: `the limited band at ${width}x${height}` }).toEqual([])
+          await captureInto(holdEvidence, launched, `hold-limited-${appearance}-${width}x${height}.png`)
+          await contrastHolds(page, `hold-limited-${appearance}-${width}x${height}`)
+        }
+        // The composer still takes a message.
+        await expect(page.locator('#watcher-prompt')).toBeVisible()
+        await seedRoom(page, { current: true, activities: [failedTurn], messages: [errorReply], more: () => ({ hold: failing }) })
+        await openRoom(page)
+        await resizeContentWindow(launched, 1280, 800)
+        const down = watcherPane(page).getByRole('group', { name: 'Claude Code isn’t answering.' })
+        await expect(down).toContainText('Sotto holds news and tries again every few minutes. Holding 12 so far.')
+        await expect(down).toContainText('Failing since')
+        await expect(down.locator('details')).not.toHaveAttribute('open', '')
+        await down.getByText('Details', { exact: true }).click()
+        await expect(down.locator('pre')).toHaveText(failing.detail)
+        await expect(watcherPane(page).locator('.thread-activity__error--turn')).toHaveCount(0)
+        for (const [width, height] of SIZES) {
+          await resizeContentWindow(launched, width, height)
+          await settle(page)
+          await expect.poll(() => pageBoundProblems(page), { message: `the failing band at ${width}x${height}` }).toEqual([])
+          await captureInto(holdEvidence, launched, `hold-failing-${appearance}-${width}x${height}.png`)
+          await contrastHolds(page, `hold-failing-${appearance}-${width}x${height}`)
+        }
+        await resizeContentWindow(launched, 1280, 800)
+        await down.getByRole('button', { name: 'Try now' }).click()
+        await expect(down).toContainText('Last try')
+      })
+    })
+  })
+
   test('the machines line names each machine, its panel opens and closes from the keyboard, and Settings chooses where new workers start (#1032)', async () => {
     const FORGE = '0b7f4c1e-2a9d-4f61-8c3e-5d2b9a7e4f10', STUDIO = 'c5e2a1f8-9b3d-4e72-a6c1-3f8d2b5e9a07', LAB = '4e8a2c6f-1b7d-4a93-9e05-7c3f1d8b2a64'
     const GIB = 1024 ** 3
@@ -1402,7 +1612,7 @@ test.describe("Watcher's room on the built app", () => {
         // The night scene lays its owls out again a moment after the window resizes, so bounds are read once it has.
         const line = page.getByRole('group', { name: 'Machines and what works on each' })
         const wide = line.locator('.watcher-machines__wide')
-        await expect(wide).toHaveText(/^This computer \d+ working·forge 0 working, 1 starting, busy·studio 0 working, load unknown·lab not connected$/u)
+        await expect(wide).toHaveText(/^This computer \d+ workingforge 0 working, 1 starting, busystudio 0 working, load unknownlab not connected$/u)
         await expect(page.locator('.receipt-card__placement')).toHaveText(['Forge, where new workers start, is not connected, so this one started on This computer.'])
         for (const [width, height] of SIZES) {
           await resizeContentWindow(launched, width, height)
@@ -1459,7 +1669,7 @@ test.describe("Watcher's room on the built app", () => {
         await expect(beside(page)).toBeVisible()
         const narrow = line.locator('.watcher-machines__narrow')
         await expect(narrow).toBeVisible()
-        await expect(narrow).toHaveText('forge 0 working, busy·studio 0 working, load unknown·lab not connected·1 more')
+        await expect(narrow).toHaveText('forge 0 working, busystudio 0 working, load unknownlab not connected1 more')
         await settle(page)
         await expect.poll(() => pageBoundProblems(page), { message: 'the short line at 820x560' }).toEqual([])
         await captureInto(machinesEvidence, launched, `machines-narrow-${appearance}-820x560.png`)
@@ -1529,6 +1739,362 @@ test.describe("Watcher's room on the built app", () => {
     })
   })
 
+  test('a machine’s checks show one at a time on the machines line and in its panel (#1312)', async () => {
+    const FORGE = '0b7f4c1e-2a9d-4f61-8c3e-5d2b9a7e4f10'
+    const GIB = 1024 ** 3
+    const now = new Date().toISOString()
+    const load = (cpu: number, available: number) => ({ observedAt: now, windowMs: 2_000, cpuBusyPercent: cpu, loadAverage: null, availableMemoryBytes: available * GIB,
+      windowStartAvailableMemoryBytes: available * GIB, memoryPressurePercent: null })
+    const facts = (name: string, family: 'windows' | 'linux', cpus: number, total: number) => ({ observedAt: now, os: { family, name, version: null }, architecture: 'x64',
+      totalMemoryBytes: total * GIB, freeMemoryBytes: null, logicalCpuCount: cpus })
+    const machines = (hostId: string): NonNullable<WatcherStandInSeed['machines']> => ({ status: 'ok', observedAt: now, newWorkersStart: { choice: 'this-computer' }, machines: [
+      { hostId, name: 'This computer', thisComputer: true, connected: true, factsState: 'reported', facts: facts('Windows 11', 'windows', 16, 32), runningThreads: 2, load: load(34, 14),
+        placedNotStarted: 0, memoryState: 'enough', cpuState: 'not-busy' },
+      { hostId: FORGE, name: 'forge', thisComputer: false, connected: true, factsState: 'reported', facts: facts('Omarchy', 'linux', 24, 64), runningThreads: 1, load: load(41, 38),
+        placedNotStarted: 0, memoryState: 'enough', cpuState: 'not-busy' }] })
+    // Watcher's capture check runs on forge; Footer links' journeys and Watcher's unit suite wait behind it, in the order asked.
+    const checks = (hostId: string): NonNullable<WatcherStandInSeed['checks']> => ({ machines: [{ hostId, thisComputer: true, checks: [] }, { hostId: FORGE, thisComputer: false, checks: [
+      { id: randomUUID(), whose: 'watcher', thread: hostEntityKey(FORGE, 'capture'), title: 'Omarchy capture check' },
+      { id: randomUUID(), whose: 'thread', by: hostEntityKey(hostId, 'footer-links'), thread: hostEntityKey(FORGE, 'journeys'), title: 'Linux journeys for the footer fix', work: 'building', provider: 'codex' },
+      { id: randomUUID(), whose: 'watcher', title: 'Linux unit suite for the footer fix' }] }] })
+    // Watcher placed Footer links here, so the line reads the machines once, as it does for every placement.
+    const more = (hostId: string, requestId: string): Partial<WatcherRoomState> => {
+      const operation = { id: randomUUID(), requestId, retryKey: randomUUID(), digest: '0'.repeat(64), action: 'start' as const, target: { hostId, threadId: 'footer-links' },
+        generation: 0, deliveryState: 'accepted' as const, createdAt: at(8), updatedAt: at(8), receiptId: randomUUID(), cardId: randomUUID() }
+      return { receipts: [operation], receiptReplies: [{ operationId: operation.id, messageId: 'watcher-reply' }],
+        receiptPlacements: [{ operationId: operation.id, placement: { hostId, name: 'This computer', awayFromDefault: false } }] }
+    }
+    await onReleaseTrack('owl', async () => {
+      for (const appearance of ['dark', 'light'] as const) await withSotto(launchOptions('t3-code', appearance, 'reduced'), async (launched) => {
+        const { page } = launched
+        await openThreads(page)
+        await seedRoom(page, { current: true, more, machines, checks })
+        await resizeContentWindow(launched, 1280, 800)
+        await openRoom(page)
+        const wide = page.getByRole('group', { name: 'Machines and what works on each' }).locator('.watcher-machines__wide')
+        await expect(wide).toHaveText(/^This computer \d+ workingforge 0 working, 2 checks waiting$/u)
+        for (const [width, height] of [[1280, 800], [820, 560]] as const) {
+          await resizeContentWindow(launched, width, height)
+          await settle(page)
+          await expect.poll(() => pageBoundProblems(page), { message: `the machines line at ${width}x${height}` }).toEqual([])
+          await captureInto(checksEvidence, launched, `checks-line-${appearance}-${width}x${height}.png`)
+        }
+        await resizeContentWindow(launched, 1280, 800)
+        const forge = wide.getByRole('button', { name: 'forge, 0 working, 2 checks waiting. Show forge’s load and what runs there.' })
+        await forge.focus()
+        await page.keyboard.press('Enter')
+        const panel = page.getByRole('dialog', { name: 'forge' })
+        await expect(panel).toBeFocused()
+        const list = panel.getByRole('region', { name: 'Checks, one at a time' })
+        await expect(list.locator('li')).toHaveText(['Omarchy capture checkWatcher’s · running', '1Linux journeys for the footer fixDelegated by Footer links · 1 ahead',
+          '2Linux unit suite for the footer fixWatcher’s · 2 ahead'])
+        await expect(panel).toContainText('forge runs one check at a time. The rest wait here in the order they were asked for, whoever asked.')
+        for (const [width, height] of [[1280, 800], [820, 560]] as const) {
+          await resizeContentWindow(launched, width, height)
+          await settle(page)
+          await expect.poll(() => pageBoundProblems(page), { message: `forge's panel at ${width}x${height}` }).toEqual([])
+          await captureInto(checksEvidence, launched, `checks-panel-${appearance}-${width}x${height}.png`)
+          await contrastHolds(page, `checks-panel-${appearance}-${width}x${height}`)
+        }
+        await page.keyboard.press('Escape')
+        await expect(panel).toHaveCount(0)
+        await expect(forge).toBeFocused()
+        // A waiting check's row in Tools › Agents needs the window's delegation bridge, which this scenario has none of; its
+        // row, details and Escape are checked in tests/unit/renderer/checkQueueView.test.tsx.
+      })
+    })
+  })
+
+  test('Move threads asks once in a sheet, nothing ticked, and each move is a card in Watcher’s conversation (#1178 parts 2 and 3)', async () => {
+    const FORGE = '0b7f4c1e-2a9d-4f61-8c3e-5d2b9a7e4f10', STUDIO = 'c5e2a1f8-9b3d-4e72-a6c1-3f8d2b5e9a07', LAB = '4e8a2c6f-1b7d-4a93-9e05-7c3f1d8b2a64'
+    const now = new Date().toISOString()
+    const moves = (hostId: string): NonNullable<WatcherStandInSeed['moves']> => {
+      const card = (id: string, threadId: string, over: Partial<NonNullable<WatcherStandInSeed['moves']>['cards'][number]>) => ({ id, state: 'thread-started' as const,
+        source: { hostId, threadId }, hostId: FORGE, machine: 'forge', model: { name: 'GPT-5.5' }, at: now, updatedAt: now, ...over })
+      return {
+        machines: [{ hostId: FORGE, name: 'forge', connected: true }, { hostId: STUDIO, name: 'studio', connected: true }, { hostId: LAB, name: 'lab', connected: false }],
+        preview: { status: 'ok', confirmationId: randomUUID(), expiresAt: now, machine: 'forge', threads: [
+          { threadId: hostEntityKey(hostId, 'grok-previews'), outcome: 'moves', model: { name: 'Claude Sonnet 4.6' } },
+          { threadId: hostEntityKey(hostId, 'thread-routing'), outcome: 'moves', model: { name: 'Claude Sonnet 4.6', instead: 'Claude Opus 4.7' } },
+          { threadId: hostEntityKey(hostId, 'benchmark'), outcome: 'asks', model: { name: 'Grok 4' }, startsOn: 'Allow edits',
+            words: 'It would start on Allow edits on forge, not this thread’s Full access, since your new-thread default allows no more.' },
+          { threadId: hostEntityKey(hostId, 'visual-gate'), outcome: 'stays', words: 'This thread is waiting for your answer. Answer it, then move it.' },
+          { threadId: hostEntityKey(hostId, 'footer-links'), outcome: 'stays', words: 'A turn is running. Move it once the turn ends, or stop it.' },
+          { threadId: hostEntityKey(hostId, 'notes-cleanup'), outcome: 'stays', words: 'This thread has uncommitted changes. Commit them first, then move it.' }] },
+        cards: [],
+        started: [
+          card(randomUUID(), 'grok-previews', { model: { name: 'Claude Sonnet 4.6' }, watched: true }),
+          card(randomUUID(), 'thread-routing', { state: 'source-settled', moved: { hostId: FORGE, threadId: 'routing-there' }, model: { name: 'Claude Sonnet 4.6', instead: 'Claude Opus 4.7' } }),
+          card(randomUUID(), 'benchmark', { state: 'asks', model: { name: 'Grok 4' }, startsOn: 'Allow edits',
+            words: 'It would start on Allow edits on forge, not this thread’s Full access, since your new-thread default allows no more.' })],
+      }
+    }
+    await onReleaseTrack('owl', async () => {
+      for (const appearance of ['dark', 'light'] as const) await withSotto(launchOptions('t3-code', appearance, 'reduced'), async (launched) => {
+        const { page } = launched
+        await openThreads(page)
+        await seedRoom(page, { current: true, moves })
+        await resizeContentWindow(launched, 1280, 800)
+        await openRoom(page)
+        // Beside Stop all while another machine is connected.
+        const button = page.getByRole('button', { name: 'Move threads to another machine' })
+        await expect(button).toBeVisible()
+        await expect(button).toHaveText('Move threads')
+        for (const [width, height] of SIZES) {
+          await resizeContentWindow(launched, width, height)
+          await settle(page)
+          await expect.poll(() => pageBoundProblems(page), { message: `Watcher's header with Move threads at ${width}x${height}` }).toEqual([])
+          if (width === 1280) await captureInto(movesEvidence, launched, `moves-header-${appearance}-${width}x${height}.png`)
+        }
+        // From the keyboard: two machines connected, so the sheet asks which, and lab is listed but cannot be picked.
+        await resizeContentWindow(launched, 1280, 800)
+        await button.focus()
+        await page.keyboard.press('Enter')
+        const choose = page.getByRole('dialog', { name: 'Move threads to which machine?' })
+        await expect(choose).toBeVisible()
+        await expect(choose.getByRole('button', { name: /^lab/u })).toBeDisabled()
+        await expect(choose).toContainText('Not connected')
+        await settle(page)
+        await captureInto(movesEvidence, launched, `moves-choose-${appearance}-1280x800.png`)
+        await choose.getByRole('button', { name: 'forge', exact: true }).click()
+        // Nothing starts ticked (Zach's pick, October 29): the sheet asks which threads, and Move waits for one.
+        await expect(page.getByRole('dialog', { name: 'Choose threads to move to forge' })).toBeVisible()
+        // Its title follows the ticks, so the sheet is found by its role from here on.
+        const sheet = page.getByRole('dialog')
+        await expect(sheet.getByRole('button', { name: 'Cancel' })).toBeFocused()
+        await expect(sheet.getByRole('button', { name: 'Move threads' })).toBeDisabled()
+        await expect(sheet).toContainText('Moves now 2')
+        await expect(sheet).toContainText('Asks you first 1')
+        await expect(sheet).toContainText('Stays where it is 4')
+        await expect(sheet).toContainText('forge doesn’t have Claude Opus 4.7')
+        // Each row names its thread as the window does, with where it is now, its provider and project.
+        await expect(sheet.locator('.move-sheet__name')).toHaveText(['Grok voice previews', 'Thread routing', 'Benchmark rerun', 'Visual gate flake', 'Footer links', 'Notes cleanup', 'Watcher'])
+        await expect(sheet.locator('.move-sheet__where').first()).toHaveText('This computer')
+        // From the keyboard: Tab passes the Move it cannot press yet, to the lists and their first box; Space ticks it.
+        await page.keyboard.press('Tab')
+        await expect(sheet.getByRole('region', { name: 'What moves and what stays' })).toBeFocused()
+        await page.keyboard.press('Tab')
+        await expect(sheet.getByRole('checkbox', { name: 'Grok voice previews' })).toBeFocused()
+        await page.keyboard.press('Space')
+        await expect(page.getByRole('dialog', { name: 'Move 1 thread to forge?' })).toBeVisible()
+        await sheet.getByRole('checkbox', { name: 'Thread routing' }).check()
+        await sheet.getByRole('checkbox', { name: 'Benchmark rerun' }).check()
+        await expect(page.getByRole('dialog', { name: 'Move 3 threads to forge?' })).toBeVisible()
+        for (const [width, height] of SIZES) {
+          await resizeContentWindow(launched, width, height)
+          await settle(page)
+          await expect.poll(() => pageBoundProblems(page), { message: `the sheet at ${width}x${height}` }).toEqual([])
+          // The foot stays in reach in a short window; the lists scroll inside the sheet.
+          await expect(sheet.getByRole('button', { name: 'Move 3 threads' })).toBeInViewport()
+          await captureInto(movesEvidence, launched, `moves-sheet-${appearance}-${width}x${height}.png`)
+          await contrastHolds(page, `moves-sheet-${appearance}-${width}x${height}`)
+        }
+        // Escape puts it away with nothing moved, back to Move threads.
+        await page.keyboard.press('Escape')
+        await expect(sheet).toHaveCount(0)
+        await expect(button).toBeFocused()
+        await expect(page.locator('.move-card')).toHaveCount(0)
+        // Confirmed: Sotto runs the moves ticked, and each is a card in Watcher's conversation.
+        await resizeContentWindow(launched, 1280, 800)
+        await button.click()
+        await page.getByRole('dialog', { name: 'Move threads to which machine?' }).getByRole('button', { name: 'forge', exact: true }).click()
+        await expect(page.getByRole('dialog', { name: 'Choose threads to move to forge' })).toBeVisible()
+        for (const name of ['Grok voice previews', 'Thread routing', 'Benchmark rerun']) await page.getByRole('dialog').getByRole('checkbox', { name }).check()
+        await page.getByRole('dialog', { name: 'Move 3 threads to forge?' }).getByRole('button', { name: 'Move 3 threads' }).click()
+        await expect(page.getByRole('dialog')).toHaveCount(0)
+        await expect(page.getByText('You asked to move 3 threads to forge. Sotto reports each move here.')).toBeVisible()
+        await expect(page.locator('.move-card')).toHaveCount(3)
+        await expect(page.locator('.move-card[data-state="source-settled"]')).toContainText('Continued on forge')
+        await expect(page.locator('.move-card[data-state="asks"]')).toContainText('Waits for you')
+        for (const [width, height] of SIZES) {
+          await resizeContentWindow(launched, width, height)
+          await settle(page)
+          await page.locator('.move-card').last().scrollIntoViewIfNeeded()
+          await settle(page)
+          await expect.poll(() => pageBoundProblems(page), { message: `the move cards at ${width}x${height}` }).toEqual([])
+          await captureInto(movesEvidence, launched, `moves-cards-${appearance}-${width}x${height}.png`)
+          await contrastHolds(page, `moves-cards-${appearance}-${width}x${height}`)
+        }
+        // The narrower one moves only on its own press, on the permission it named.
+        await resizeContentWindow(launched, 1280, 800)
+        await page.getByRole('button', { name: 'Move it on Allow edits' }).click()
+        await expect(page.locator('.move-card').nth(2)).toContainText('Holding sends')
+      })
+    })
+  })
+
+  test('Watcher’s proposal from the user’s words is a card with a box per thread, Move and Not now (#1178 part 3, pick A)', async () => {
+    const FORGE = '0b7f4c1e-2a9d-4f61-8c3e-5d2b9a7e4f10'
+    const now = new Date().toISOString()
+    const moves = (hostId: string): NonNullable<WatcherStandInSeed['moves']> => ({
+      machines: [{ hostId: FORGE, name: 'forge', connected: true }],
+      cards: [],
+      proposals: [{ id: randomUUID(), state: 'open', hostId: FORGE, machine: 'forge', at: now, updatedAt: now, threads: [
+        { threadId: hostEntityKey(hostId, 'grok-previews'), outcome: 'moves', model: { name: 'Claude Sonnet 4.6' }, source: { hostId, threadId: 'grok-previews' }, ticked: true },
+        { threadId: hostEntityKey(hostId, 'thread-routing'), outcome: 'moves', model: { name: 'Claude Sonnet 4.6', instead: 'Claude Opus 4.7' }, source: { hostId, threadId: 'thread-routing' }, ticked: true },
+        { threadId: hostEntityKey(hostId, 'footer-links'), outcome: 'stays', words: 'A turn is running. Move it once the turn ends, or stop it.', source: { hostId, threadId: 'footer-links' }, ticked: false }] }],
+      started: [{ id: randomUUID(), state: 'thread-started', source: { hostId, threadId: 'grok-previews' }, hostId: FORGE, machine: 'forge', model: { name: 'Claude Sonnet 4.6' }, at: now, updatedAt: now }],
+    })
+    await onReleaseTrack('owl', async () => {
+      for (const appearance of ['dark', 'light'] as const) await withSotto(launchOptions('t3-code', appearance, 'reduced'), async (launched) => {
+        const { page } = launched
+        await openThreads(page)
+        await seedRoom(page, { current: true, moves })
+        await resizeContentWindow(launched, 1280, 800)
+        await openRoom(page)
+        const card = page.getByRole('region', { name: 'Proposed moves to forge' })
+        await expect(card).toContainText('Watcher proposes moving 2 threads to forge. Nothing moves until you press Move.')
+        // Ticked as Watcher named them; the one that stays has no box and says why.
+        await expect(card.getByRole('checkbox', { name: 'Grok voice previews' })).toBeChecked()
+        await expect(card.getByRole('checkbox', { name: 'Thread routing' })).toBeChecked()
+        await expect(card.getByRole('checkbox')).toHaveCount(2)
+        await expect(card).toContainText('A turn is running.')
+        for (const [width, height] of SIZES) {
+          await resizeContentWindow(launched, width, height)
+          await settle(page)
+          await card.scrollIntoViewIfNeeded()
+          await settle(page)
+          await expect.poll(() => pageBoundProblems(page), { message: `Watcher's proposal at ${width}x${height}` }).toEqual([])
+          await captureInto(movesEvidence, launched, `moves-proposal-${appearance}-${width}x${height}.png`)
+          await contrastHolds(page, `moves-proposal-${appearance}-${width}x${height}`)
+        }
+        // From the keyboard: untick one, and Move moves the other only.
+        await resizeContentWindow(launched, 1280, 800)
+        await card.getByRole('checkbox', { name: 'Thread routing' }).focus()
+        await page.keyboard.press('Space')
+        await expect(card.getByRole('button', { name: 'Move 1 thread' })).toBeVisible()
+        await page.keyboard.press('Tab')
+        await expect(card.getByRole('button', { name: 'Move 1 thread' })).toBeFocused()
+        await page.keyboard.press('Enter')
+        await expect(card.getByText('You chose 1 of the threads Watcher proposed moving to forge.')).toBeVisible()
+        await expect(page.getByText('You asked to move 1 thread to forge. Sotto reports its move here.')).toHaveCount(1)
+        await expect(card.getByRole('checkbox')).toHaveCount(0)
+        await expect(page.locator('.move-card')).toHaveCount(1)
+        await settle(page)
+        await captureInto(movesEvidence, launched, `moves-proposal-moved-${appearance}-1280x800.png`)
+      })
+    })
+  })
+
+  test('a machine short on memory gets a move suggestion under the machines line, from the reading Watcher’s placement took (#1309)', async () => {
+    const FORGE = '0b7f4c1e-2a9d-4f61-8c3e-5d2b9a7e4f10'
+    const now = new Date().toISOString()
+    const GIB = 1024 ** 3
+    const load = (cpu: number, available: number) => ({ observedAt: now, windowMs: 2_000, cpuBusyPercent: cpu, loadAverage: null, availableMemoryBytes: available * GIB,
+      windowStartAvailableMemoryBytes: available * GIB, memoryPressurePercent: null })
+    const facts = (name: string, family: 'windows' | 'linux', cpus: number, total: number) => ({ observedAt: now, os: { family, name, version: null }, architecture: 'x64',
+      totalMemoryBytes: total * GIB, freeMemoryBytes: null, logicalCpuCount: cpus })
+    // This computer reads short on memory; forge has headroom for three more workers.
+    const machines = (hostId: string): NonNullable<WatcherStandInSeed['machines']> => ({ status: 'ok', observedAt: now, newWorkersStart: { choice: 'watcher' }, machines: [
+      { hostId, name: 'This computer', thisComputer: true, connected: true, factsState: 'reported', facts: facts('Windows 11', 'windows', 16, 32), runningThreads: 1, load: load(30, 1.5),
+        placedNotStarted: 0, memoryState: 'short', cpuState: 'not-busy', headroom: 0 },
+      { hostId: FORGE, name: 'forge', thisComputer: false, connected: true, factsState: 'reported', facts: facts('Omarchy', 'linux', 24, 64), runningThreads: 1, load: load(20, 40),
+        placedNotStarted: 0, memoryState: 'enough', cpuState: 'not-busy', headroom: 3 }] })
+    // Watcher placed a start on forge, so the line read the machines once.
+    const more = (hostId: string, requestId: string): Partial<WatcherRoomState> => {
+      const receipt = { id: randomUUID(), requestId, retryKey: randomUUID(), digest: '0'.repeat(64), action: 'start' as const, target: { hostId: FORGE, threadId: 'there' },
+        generation: 0, deliveryState: 'accepted' as const, createdAt: now, updatedAt: now, receiptId: randomUUID(), cardId: randomUUID() }
+      void hostId
+      return { receipts: [receipt], receiptReplies: [{ operationId: receipt.id, messageId: 'watcher-reply' }],
+        receiptPlacements: [{ operationId: receipt.id, placement: { hostId: FORGE, name: 'forge', awayFromDefault: false } }] }
+    }
+    const moves = (hostId: string): NonNullable<WatcherStandInSeed['moves']> => ({
+      machines: [{ hostId: FORGE, name: 'forge', connected: true }], localHostId: hostId, cards: [],
+      preview: { status: 'ok', confirmationId: randomUUID(), expiresAt: now, machine: 'forge', threads: [
+        { threadId: hostEntityKey(hostId, 'grok-previews'), outcome: 'moves', model: { name: 'Claude Sonnet 4.6' } }] },
+      started: [{ id: randomUUID(), state: 'thread-started', source: { hostId, threadId: 'grok-previews' }, hostId: FORGE, machine: 'forge', model: { name: 'Claude Sonnet 4.6' }, at: now, updatedAt: now }],
+    })
+    await onReleaseTrack('owl', async () => {
+      for (const appearance of ['dark', 'light'] as const) await withSotto(launchOptions('t3-code', appearance, 'reduced'), async (launched) => {
+        const { page } = launched
+        await openThreads(page)
+        await seedRoom(page, { current: true, more, machines, moves })
+        await resizeContentWindow(launched, 1280, 800)
+        await openRoom(page)
+        await expect(page.getByRole('group', { name: 'Machines and what works on each' }).locator('.watcher-machines__wide')).toContainText('short on memory')
+        const line = page.locator('.watcher-move-suggestion')
+        await expect(line).toContainText('This computer is short on memory, and forge has room. Move Grok voice previews there?')
+        for (const [width, height] of SIZES) {
+          await resizeContentWindow(launched, width, height)
+          await settle(page)
+          await expect.poll(() => pageBoundProblems(page), { message: `The move suggestion at ${width}x${height}` }).toEqual([])
+          await captureInto(movesEvidence, launched, `moves-suggestion-${appearance}-${width}x${height}.png`)
+          await contrastHolds(page, `moves-suggestion-${appearance}-${width}x${height}`)
+        }
+        await resizeContentWindow(launched, 1280, 800)
+        // From the keyboard: Move, Choose threads… and Not now follow the sentence in order.
+        const moveButton = line.getByRole('button', { name: 'Move to forge', exact: true })
+        await moveButton.focus()
+        await page.keyboard.press('Tab')
+        await expect(line.getByRole('button', { name: 'Choose threads to move to forge' })).toBeFocused()
+        await page.keyboard.press('Tab')
+        await expect(line.getByRole('button', { name: 'Not now, until This computer reads fine again' })).toBeFocused()
+        await page.keyboard.press('Shift+Tab')
+        await page.keyboard.press('Shift+Tab')
+        await page.keyboard.press('Enter')
+        // The move starts, its card reports it in Watcher's conversation, and the line is gone until the next reading.
+        await expect(line).toHaveCount(0)
+        await expect(page.locator('.move-card')).toHaveCount(1)
+        await expect(page.getByRole('group', { name: 'Machines and what works on each' }).getByRole('button', { name: /^This computer/u })).toBeFocused()
+        await settle(page)
+        await captureInto(movesEvidence, launched, `moves-suggestion-moved-${appearance}-1280x800.png`)
+      })
+    })
+  })
+
+  test('Keep it here on a move waiting on its machine asks first on the card, then waits to call the move off (#1178 part 4)', async () => {
+    const FORGE = '0b7f4c1e-2a9d-4f61-8c3e-5d2b9a7e4f10'
+    const now = new Date().toISOString()
+    const moves = (hostId: string): NonNullable<WatcherStandInSeed['moves']> => ({
+      machines: [{ hostId: FORGE, name: 'forge', connected: false }],
+      cards: [{ id: randomUUID(), state: 'thread-started', source: { hostId, threadId: 'grok-previews' }, moved: { hostId: FORGE, threadId: 'previews-there' }, hostId: FORGE,
+        machine: 'forge', model: { name: 'Claude Sonnet 4.6' }, waiting: true, waitingOn: 'forge', keepable: true, at: now, updatedAt: now }],
+    })
+    await onReleaseTrack('owl', async () => {
+      for (const appearance of ['dark', 'light'] as const) await withSotto(launchOptions('t3-code', appearance, 'reduced'), async (launched) => {
+        const { page } = launched
+        await openThreads(page)
+        await seedRoom(page, { current: true, moves })
+        await resizeContentWindow(launched, 1280, 800)
+        await openRoom(page)
+        const card = page.locator('.move-card')
+        await expect(card).toContainText('Waiting for forge')
+        await expect(card).toContainText('This thread is waiting for forge to answer about its move. Nothing was lost.')
+        // Forge made the new thread, so Keep it here asks first, on the card; Cancel takes focus and gives it back.
+        const keep = card.getByRole('button', { name: 'Keep it here' })
+        await keep.focus()
+        await page.keyboard.press('Enter')
+        const question = card.getByRole('group', { name: /Stop the new thread on forge and keep this one here\?/u })
+        await expect(question.getByRole('button', { name: 'Cancel' })).toBeFocused()
+        for (const [width, height] of SIZES) {
+          await resizeContentWindow(launched, width, height)
+          await settle(page)
+          await card.scrollIntoViewIfNeeded()
+          await settle(page)
+          await expect.poll(() => pageBoundProblems(page), { message: `Keep it here's question at ${width}x${height}` }).toEqual([])
+          await captureInto(movesEvidence, launched, `moves-keep-question-${appearance}-${width}x${height}.png`)
+          await contrastHolds(page, `moves-keep-question-${appearance}-${width}x${height}`)
+        }
+        await resizeContentWindow(launched, 1280, 800)
+        await question.getByRole('button', { name: 'Cancel' }).focus()
+        await page.keyboard.press('Escape')
+        await expect(question).toHaveCount(0)
+        await expect(keep).toBeFocused()
+        await page.keyboard.press('Enter')
+        await page.keyboard.press('Shift+Tab')
+        await expect(question.getByRole('button', { name: 'Stop it there and keep this one' })).toBeFocused()
+        await page.keyboard.press('Enter')
+        // Pressed while forge can't be reached: remembered, and the thread waits, fenced, for forge to call the move off.
+        await expect(card).toContainText('Keeping it here')
+        await expect(card).toContainText('You chose to keep this thread here. Sotto asks forge to call the move off')
+        await expect(card.getByRole('button')).toHaveCount(1)
+        await settle(page)
+        await captureInto(movesEvidence, launched, `moves-keeping-${appearance}-1280x800.png`)
+        await contrastHolds(page, `moves-keeping-${appearance}-1280x800`)
+      })
+    })
+  })
+
   test('a watched thread’s permission is answered on its card in Watcher’s conversation, which then says what was chosen', async () => {
     for (const [appearance, motion] of [['dark', 'normal'], ['light', 'reduced']] as const) await onReleaseTrack('owl', () => withSotto(launchOptions('t3-code', appearance, motion), async (launched) => {
       const { page } = launched
@@ -1544,7 +2110,7 @@ test.describe("Watcher's room on the built app", () => {
       await expect(card).toBeVisible()
       await expect(card).toContainText('This computer')
       // The needs-you line goes to the card and focuses it, rather than open the thread.
-      await page.getByRole('button', { name: 'Go to the permission from Visual gate flake in this conversation' }).click()
+      await (await openNeedsYou(page)).getByRole('button', { name: 'Go to the permission from Visual gate flake in this conversation' }).click()
       await expect(card).toBeFocused()
       await expect(beside(page)).toHaveCount(0)
       // The thread's last reply is folded until asked for; Escape folds it again onto its toggle.
@@ -1584,8 +2150,110 @@ test.describe("Watcher's room on the built app", () => {
         await captureInto(answerEvidence, launched, `answer-line-${appearance}-${width}x${height}.png`)
         await contrastHolds(page, `answer-line-${appearance}-${width}x${height}`)
       }
-      // With no card left, the needs-you name opens the thread as before.
-      await expect(page.getByRole('button', { name: /^Go to the permission from Visual gate flake/ })).toHaveCount(0)
+      // The answered request no longer offers a route to its card, even with the remaining requests open.
+      await expect((await openNeedsYou(page)).getByRole('button', { name: /^Go to the permission from Visual gate flake/ })).toHaveCount(0)
+    }))
+  })
+
+  test('Watcher’s own question is a card where it asked that holds nothing, counts in Needs you and gives way to the user’s choice or skip', async () => {
+    const asked = 'Settle Footer links? Its pull request merged and it has nothing left to do.'
+    // Watcher kept working after it asked: news replies came below the question.
+    const news = ['#2240 merged. Sent Council separation to merge next.', 'Owl build asked for computer use on forge. Granted it.',
+      'Council separation is green. Sent GO MERGE.', 'Dictation timing opened #2243. CI is running.', '#2243 is green. Sent GO MERGE to Dictation timing.',
+      '#2243 merged. Dictation timing is done.', 'Owl build finished with computer use on forge. Released it.']
+    const messages: AgentMessage[] = [
+      { id: 'watcher-asks', role: 'assistant', text: '#2236 merged. Footer links has nothing left to do, so I asked you whether to settle it.', createdAt: new Date(Date.UTC(2026, 6, 12, 19, 34)).toISOString() },
+      ...news.map((text, index): AgentMessage => ({ id: `watcher-news-${index}`, role: 'assistant', text, createdAt: new Date(Date.UTC(2026, 6, 12, 19, 36 + index)).toISOString() })),
+    ]
+    // Each news reply is a turn of its own, as main hands them over without the wake-ups that began them.
+    const turn = (turnId: string, minute: number, sequence: number): AgentActivity => ({ id: `turn-${turnId}`, turnId, afterMessageId: turnId, sequence, kind: 'turn', status: 'completed', title: 'Turn',
+      startedAt: new Date(Date.UTC(2026, 6, 12, 19, minute) - 5_000).toISOString(), completedAt: new Date(Date.UTC(2026, 6, 12, 19, minute) + 1_000).toISOString() })
+    const activities = [turn('news-ask', 34, 200), ...news.map((_text, index) => turn(`news-${index}`, 36 + index, 201 + index))]
+    const question = (hostId: string, state: 'open' | 'answered' | 'skipped'): NonNullable<WatcherRoomState['questions']>[number] => ({ id: '3f1a6c2e-5b7d-4e8f-9a0b-1c2d3e4f5a6b', watcherThreadId: CURRENT,
+      question: asked, options: [{ label: 'Settle it', description: 'Stop watching it. The thread stays in All threads.' }, { label: 'Keep watching', description: 'Keep it in view in case more work comes in.' }],
+      settle: { hostId, threadId: 'footer-links' }, state, at: new Date(Date.UTC(2026, 6, 12, 19, 35)).toISOString(), ...state === 'answered' ? { choice: 'Settle it', endedAt: new Date(Date.UTC(2026, 6, 12, 19, 44)).toISOString() }
+        : state === 'skipped' ? { endedAt: new Date(Date.UTC(2026, 6, 12, 19, 44)).toISOString() } : {} })
+    for (const [appearance, motion] of [['dark', 'normal'], ['light', 'reduced']] as const) await onReleaseTrack('owl', () => withSotto(launchOptions('t3-code', appearance, motion), async (launched) => {
+      const { page } = launched
+      await openThreads(page)
+      const pane = watcherPane(page)
+      await seedRoom(page, { current: true, messages, activities, more: hostId => ({ questions: [question(hostId, 'open')] }) })
+      await resizeContentWindow(launched, 1280, 800)
+      await openRoom(page)
+      const card = pane.getByRole('region', { name: 'Question from Watcher' })
+      await expect(card).toBeVisible()
+      await expect(card).toContainText('Watcher asks')
+      await expect(card).toContainText('Watcher keeps working while this waits')
+      // It offers the Skip a thread's card does (#2477).
+      await expect(card.getByRole('button', { name: 'Skip question' })).toBeVisible()
+      // It counts in Needs you beside the two threads that wait.
+      await expect(pane.locator('.watcher-glance__lead')).toHaveText('3 need you')
+      // Where Watcher asked: after its reply that said so, and before the news that came while it waited.
+      expect(await card.evaluate(element => {
+        const before = document.querySelector('[data-message-id="watcher-asks"]'), after = document.querySelector('[data-message-id="watcher-news-0"]')
+        return Boolean(before && after && before.compareDocumentPosition(element) & Node.DOCUMENT_POSITION_FOLLOWING && element.compareDocumentPosition(after) & Node.DOCUMENT_POSITION_FOLLOWING)
+      })).toBe(true)
+      // Nothing of the provider's waits in Watcher's thread, so its composer takes a message as it always does.
+      await expect(pane.locator('.thread-workspace__compose .agent-request')).toHaveCount(0)
+      for (const [width, height] of SIZES) {
+        await resizeContentWindow(launched, width, height)
+        await settle(page)
+        await card.scrollIntoViewIfNeeded()
+        await expect.poll(() => pageBoundProblems(page), { message: `the question at ${width}x${height}` }).toEqual([])
+        await captureInto(questionEvidence, launched, `own-question-card-${appearance}-${width}x${height}.png`)
+        await contrastHolds(page, `own-question-card-${appearance}-${width}x${height}`)
+      }
+      await resizeContentWindow(launched, 1280, 800)
+      // The needs-you count counts it; its row says Watcher asks, and goes to the card.
+      await pane.getByRole('button', { name: /^Show (what needs you|the \d+ things that need you)$/ }).click()
+      const list = pane.getByRole('dialog', { name: 'What needs you' })
+      const row = list.getByRole('button', { name: `Go to Watcher’s question in this conversation: ${asked}` })
+      await expect(row).toContainText('Watcher asks')
+      await settle(page)
+      await captureInto(questionEvidence, launched, `own-question-needs-you-${appearance}-1280x800.png`)
+      await contrastHolds(page, `own-question-needs-you-${appearance}-1280x800`)
+      await page.keyboard.press('Escape')
+      await expect(list).toHaveCount(0)
+      // Scrolled to the newest reply, the card is above the view: the quiet mark brings it back.
+      await pane.locator('.thread-workspace__transcript').evaluate(element => { element.scrollTop = element.scrollHeight; element.dispatchEvent(new Event('scroll')) })
+      const mark = pane.getByRole('button', { name: 'Scroll up to Watcher’s question' })
+      await expect(mark).toBeVisible()
+      await expect(mark).toContainText('↑ Watcher’s question')
+      await settle(page)
+      await expect.poll(() => pageBoundProblems(page), { message: 'the mark at 1280x800' }).toEqual([])
+      await captureInto(questionEvidence, launched, `own-question-mark-${appearance}-1280x800.png`)
+      await contrastHolds(page, `own-question-mark-${appearance}-1280x800`)
+      await mark.click()
+      await expect(card).toBeFocused()
+      // Answered: the card gives way to one line with the user's choice.
+      await seedRoom(page, { current: true, messages, activities, more: hostId => ({ questions: [question(hostId, 'answered')] }) })
+      await openRoom(page)
+      await expect(pane.getByRole('region', { name: 'Question from Watcher' })).toHaveCount(0)
+      const line = pane.locator('[data-watcher-question] .watcher-ask-receipt__words')
+      await expect(line).toHaveText('You answered: Settle it.')
+      await expect(pane.locator('.watcher-glance__lead')).toHaveText('2 need you')
+      for (const [width, height] of SIZES) {
+        await resizeContentWindow(launched, width, height)
+        await settle(page)
+        await line.scrollIntoViewIfNeeded()
+        await expect.poll(() => pageBoundProblems(page), { message: `the answered line at ${width}x${height}` }).toEqual([])
+        await captureInto(questionEvidence, launched, `own-question-answered-${appearance}-${width}x${height}.png`)
+        await contrastHolds(page, `own-question-answered-${appearance}-${width}x${height}`)
+      }
+      // Skipped (#2477): the card gives way to one line that says so, and names no choice.
+      await seedRoom(page, { current: true, messages, activities, more: hostId => ({ questions: [question(hostId, 'skipped')] }) })
+      await openRoom(page)
+      await expect(pane.getByRole('region', { name: 'Question from Watcher' })).toHaveCount(0)
+      await expect(line).toHaveText('You skipped this question.')
+      await expect(pane.locator('.watcher-glance__lead')).toHaveText('2 need you')
+      for (const [width, height] of SIZES) {
+        await resizeContentWindow(launched, width, height)
+        await settle(page)
+        await line.scrollIntoViewIfNeeded()
+        await expect.poll(() => pageBoundProblems(page), { message: `the skipped line at ${width}x${height}` }).toEqual([])
+        await captureInto(questionEvidence, launched, `own-question-skipped-${appearance}-${width}x${height}.png`)
+        await contrastHolds(page, `own-question-skipped-${appearance}-${width}x${height}`)
+      }
     }))
   })
 
@@ -1619,16 +2287,16 @@ test.describe("Watcher's room on the built app", () => {
   })
 
   test('Watcher’s header keeps every control apart and whole at every pane width beside a thread, with and without Stop all', async () => {
-    // The header off macOS: the tile, the name, All threads, the way off the page (the room switch, the pages and the
-    // update control), then Stop all while it shows, on one row. On macOS the header starts past the traffic lights, which its own journey checks.
+    // The header off macOS: the tile, the name, All threads and Stop all. Navigation is in the footer.
+    // On macOS the row starts past the traffic lights, which its own journey checks.
     test.skip(process.platform === 'darwin', 'The macOS header has its own journey')
     const read = (page: Page) => page.locator('.watcher-pane .watcher-head').evaluate(head => {
       const rect = (node: Element) => { const box = node.getBoundingClientRect(); return { left: box.left, right: box.right, top: box.top, bottom: box.bottom } }
       const named = (node: Element) => node.getAttribute('aria-label') ?? node.textContent?.trim() ?? node.className
       // Shown, and not only to assistive technology (the name, in a narrow pane).
       const shown = (node: Element) => node.getBoundingClientRect().width > 1 && getComputedStyle(node).display !== 'none' && getComputedStyle(node).clipPath === 'none'
-      const parts = [head.querySelector('.watcher-head__tile'), head.querySelector('h1'), head.querySelector('.watcher-head__list'),
-        ...head.querySelectorAll('.watcher-head__way :is([role="tab"], a, button)'), ...head.querySelectorAll('.thread-workspace__actions > * > button')].filter((node): node is Element => node !== null && shown(node))
+      const parts = [head.querySelector('.watcher-head__tile'), head.querySelector('h1'), ...head.querySelectorAll('.watcher-head__tabs button'), head.querySelector('.watcher-head__list'),
+        ...head.querySelectorAll('.thread-workspace__actions > * > button')].filter((node): node is Element => node !== null && shown(node))
       const style = getComputedStyle(head)
       const box = head.getBoundingClientRect()
       const present = (selector: string) => { const node = head.querySelector(selector); return node !== null && shown(node) }
@@ -1638,19 +2306,18 @@ test.describe("Watcher's room on the built app", () => {
         head: { left: box.left + parseFloat(style.paddingLeft), right: box.right - parseFloat(style.paddingRight), top: box.top, bottom: box.bottom, height: box.height },
         parts: parts.map(node => ({ name: named(node), ...rect(node) })),
         labels: labels.map(node => node.textContent ?? ''),
+        hasTeams: head.querySelector('.watcher-head__tabs') !== null,
         present: { tile: present('.watcher-head__tile'), name: present('h1'), list: present('.watcher-head__list'), stopAll: present('.watcher-stop-all__button') },
         // A label or count cut off by its own control, or the name cut to an ellipsis.
-        clipped: [...head.querySelectorAll('.watcher-head__list, .thread-workspace__actions button, h1')].filter(shown)
+        clipped: [...head.querySelectorAll('.watcher-head__list, .thread-workspace__actions button, h1, .watcher-head__tab')].filter(shown)
           .filter(node => node.scrollWidth > node.clientWidth + 0.5).map(named),
       }
     })
     const apart = (a: { left: number; right: number; top: number; bottom: number }, b: typeof a) =>
       a.right <= b.left + 0.5 || b.right <= a.left + 0.5 || a.bottom <= b.top + 0.5 || b.bottom <= a.top + 0.5
     const round = (value: number) => Math.round(value * 10) / 10
-    // watcher.css: while Stop all shows, Watcher's name gives way below this width.
-    const NAME_FROM = 500
-    // The narrowest pane that shows All threads' label beside Stop all, captured with three-digit counts.
-    const CAPTURE_100 = 570
+    // All threads' label returns at this width, captured with three-digit counts.
+    const CAPTURE_100 = 600
     const evidence = evidenceDirectory('artifacts/watcher-header-overlap')
     await mkdir(evidence, { recursive: true })
     const readings: Record<string, unknown> = {}
@@ -1667,9 +2334,12 @@ test.describe("Watcher's room on the built app", () => {
           }) }) } })
           await resizeContentWindow(launched, 1280, 800)
           await openRoom(page)
-          await page.getByRole('button', { name: 'Open Visual gate flake to answer its permission' }).click()
+          await (await openNeedsYou(page)).getByRole('button', { name: 'Open Visual gate flake to answer its permission' }).click()
           await expect(beside(page)).toBeVisible()
-          await expect(page.locator('.watcher-head .watcher-stop-all')).toHaveCount(stopAll ? 1 : 0)
+          // Stop all keeps its place once Watcher runs; with nothing of Watcher's running it is there, unavailable (November 6, 2026).
+          await expect(page.locator('.watcher-head .watcher-stop-all')).toHaveCount(1)
+          if (stopAll) await expect(page.locator('.watcher-head .watcher-stop-all__button')).not.toHaveAttribute('aria-disabled')
+          else await expect(page.locator('.watcher-head .watcher-stop-all__button')).toHaveAttribute('aria-disabled', 'true')
           for (const counts of ['seeded', 'three-digit'] as const) {
             // All threads' count is uncapped. The second pass draws it as 100, at the window sizes whose panes span the sweep.
             if (counts === 'three-digit') await page.locator('.watcher-head').evaluate(head => {
@@ -1699,12 +2369,13 @@ test.describe("Watcher's room on the built app", () => {
                 const where = `${Math.round(reading.pane)}px pane at ${width}x${height}, ${appearance}, ${stopAll ? 'with' : 'without'} Stop all, ${counts} counts`
                 expect(Math.abs(reading.pane - target), `the divider moved to ${target}px, ${where}`).toBeLessThanOrEqual(1)
                 // Nothing is measured by leaving it out: every control is there at every width, and the name wherever the
-                // styles keep it (from NAME_FROM pixels with Stop all, 450 without).
+                // styles keep it: always without Teams, and never with Teams, whose lit Watcher tab names the room (the
+                // owner's pick of November 6, 2026).
                 const { name, ...always } = reading.present
-                // More Watcher actions went with the Threads in flight limit (#1183), and the tabs with Watched and Watcher's
-                // picture (October 27, 2026).
-                expect.soft(always, where).toEqual({ tile: true, list: true, stopAll })
-                if (reading.pane >= (stopAll ? NAME_FROM : 450) + 1) expect.soft(name, `the name shown, ${where}`).toBe(true)
+                // More Watcher actions went with the Threads in flight limit (#1183); the remaining controls stay present,
+                // Stop all too, unavailable while nothing of Watcher's runs (November 6, 2026).
+                expect.soft(always, where).toEqual({ tile: true, list: true, stopAll: true })
+                expect.soft(name, `the name shown, ${where}`).toBe(!reading.hasTeams)
                 for (const [index, part] of reading.parts.entries()) {
                   for (const other of reading.parts.slice(index + 1)) expect.soft(apart(part, other), `${part.name} over ${other.name}, ${where}`).toBe(true)
                   expect.soft(part.left, `${part.name} inside the header, ${where}`).toBeGreaterThanOrEqual(reading.head.left - 0.5)
@@ -1790,13 +2461,18 @@ test.describe("Watcher's room on the built app", () => {
         await expect(rowOwl).toHaveAttribute('aria-pressed', 'false')
         await holdOwlSky(page)
         await captureWindow(launched.app, resolve(permissionEvidence, `threads-row-owl-${appearance}-1280x800.png`))
-        // From the keyboard: Tab from the row goes through its actions, Rename and Regenerate title, to the owl.
+        // From the keyboard: the row's actions are its menu's (ADR-0164). Shift+F10 opens it, and Watch is a row of it,
+        // ticked while Watcher watches; Enter presses it and the focus goes back to the row.
         await threads.getByRole('button', { name: 'Weekly note', exact: true }).focus()
-        for (const name of ['Rename Weekly note', 'Regenerate title for Weekly note', 'Watch Weekly note']) {
-          await page.keyboard.press('Tab')
-          expect(await focusedName(page)).toBe(name)
-        }
+        await page.keyboard.press('Shift+F10')
+        const rowMenu = threads.getByRole('menu', { name: 'Actions for Weekly note' })
+        await expect(rowMenu).toBeVisible()
+        const watchRow = rowMenu.getByRole('menuitemcheckbox', { name: 'Watch' })
+        await expect(watchRow).toHaveAttribute('aria-checked', 'false')
+        while (await page.evaluate(() => document.activeElement?.textContent?.trim()) !== 'Watch') await page.keyboard.press('ArrowDown')
         await page.keyboard.press('Enter')
+        await expect(rowMenu).toHaveCount(0)
+        expect(await focusedName(page)).toBe('Weekly note')
         await expect(watch).toHaveAttribute('aria-pressed', 'true')
         await watch.click()
         await expect(watch).toHaveAttribute('aria-pressed', 'false')
@@ -2132,7 +2808,7 @@ test.describe("Watcher's room on the built app", () => {
     }, ['codex', 'claude'])
   })
 
-  test('New Watcher: first in the composer, unavailable while Watcher works, and a press brings the new Watcher with the handover', async () => {
+  test('New Watcher: beside Send in the composer, unavailable while Watcher works, and a press brings the new Watcher with the handover', async () => {
     await onReleaseTrack('owl', () => withSotto(launchOptions('t3-code', 'dark'), async (launched) => {
       const { page } = launched
       const captureNew = (name: string): Promise<void> => captureInto(newWatcherEvidence, launched, name)
@@ -2149,16 +2825,19 @@ test.describe("Watcher's room on the built app", () => {
       await expect(button).not.toHaveAttribute('aria-disabled', 'true')
       // Watcher always runs on this computer, so its composer does not say so.
       await expect(pane.locator('.thread-host-chip')).toHaveCount(0)
-      // The keyboard reaches it after the message and the paperclip, which is off for a model that takes no images, and
-      // before the model.
-      const paperclip = pane.getByRole('button', { name: 'Attach screenshots' })
+      // The quiet pill keeps it beside Send, so the keyboard reaches it as the eye does: after the message, the paperclip,
+      // which is off for a model that takes no images, Watcher's permissions and the model.
+      // Named for what it takes: any file where Owl's any-file attachments are on, otherwise screenshots.
+      const paperclip = pane.getByRole('button', { name: /^Attach (files|screenshots)$/u })
       expect(await paperclip.evaluate((clip, chip) => Boolean(clip.compareDocumentPosition(chip!) & Node.DOCUMENT_POSITION_FOLLOWING), await button.elementHandle())).toBe(true)
       await pane.getByRole('textbox', { name: 'Watcher message' }).focus()
       await page.keyboard.press('Tab')
       if (await paperclip.isEnabled()) await page.keyboard.press('Tab')
-      await expect(button).toBeFocused()
+      await expect(pane.getByRole('combobox', { name: 'Watcher’s permissions' })).toBeFocused()
       await page.keyboard.press('Tab')
       await expect(pane.getByRole('combobox', { name: 'Thread model' })).toBeFocused()
+      await page.keyboard.press('Tab')
+      await expect(button).toBeFocused()
       // The captures show the chip at rest, with the composer focused as the room opens.
       await pane.getByRole('textbox', { name: 'Watcher message' }).focus()
       for (const appearance of ['dark', 'light'] as const) {
@@ -2179,8 +2858,8 @@ test.describe("Watcher's room on the built app", () => {
       // While Watcher works, it stays in the Tab order, says why, and a press does nothing.
       await page.evaluate(async threadId => window.sottoE2E!.agentEvent!({ type: 'stream', threadId, messageId: 'watcher-working', text: 'Checking the release.', status: 'running' }), CURRENT)
       await expect(button).toHaveAttribute('aria-disabled', 'true')
-      await expect(button).toHaveAttribute('title', 'Wait for Watcher to finish before starting a new one.')
-      await expect(button).toHaveAccessibleDescription('Wait for Watcher to finish before starting a new one.')
+      await expect(button).toHaveAttribute('title', 'Watcher is working. Stop its turn to start a new one.')
+      await expect(button).toHaveAccessibleDescription('Watcher is working. Stop its turn to start a new one.')
       await button.focus()
       await page.keyboard.press('Enter')
       await expect(pane.getByRole('region', { name: 'Handover of the last Watcher' })).toHaveCount(0)
@@ -2256,23 +2935,104 @@ test.describe("Watcher's room on the built app", () => {
     })
   })
 
-  test('stable shows nothing of Watcher, even with a projection seeded', async () => {
+  test('against main’s own Watcher, a reader above the end keeps their place as news moves main’s window on, and the end is followed from the end', async () => {
+    test.setTimeout(6 * 60_000)
+    // Main holds a thread on screen as its newest ten turns (the history window) and reads them again at every publish.
+    // Each piece of news begins a turn of Watcher's, whose wake-up the conversation leaves out, so the oldest turn left the
+    // window with every piece of news: the rows above a reader went, and then the row they were reading (November 13, 2026).
+    const reply = Array.from({ length: 5 }, (_, n) => `Reply, paragraph ${n + 1}. ${'Watcher read the thread and says what changed. '.repeat(4)}`).join('\n\n')
+    await withMainWatcher('sotto-e2e-watcher-window-', { reply }, async (launched, root) => {
+      const { page } = launched
+      await resizeContentWindow(launched, 1280, 800)
+      await openRoom(page)
+      await page.getByRole('textbox', { name: 'Watcher message' }).click()
+      await page.keyboard.type('Message 0 for Watcher.')
+      await page.getByRole('button', { name: 'Start Watcher and send' }).click()
+      const pane = watcherPane(page)
+      await expect(pane.locator('[data-role="assistant"]')).toHaveCount(1)
+      const log = pane.getByRole('log', { name: 'Thread transcript' })
+      /** Main's window of Watcher's conversation, as the detail hands it to the window. */
+      const held = () => page.evaluate(async () => {
+        const state = await window.sotto!.agents!.get()
+        const watcher = state.host.threads.find(thread => thread.kind === 'watcher')
+        const messages = (watcher ? await window.sotto!.agents!.threadDetail!(watcher.id) : null)?.messages ?? []
+        return { idle: watcher?.status === 'idle', count: messages.length, first: messages[0]?.id, newest: messages.at(-1)?.id, newestRole: messages.at(-1)?.role,
+          lastSent: messages.findLast(message => message.role === 'user')?.text }
+      })
+      // More turns than the window holds, so the next one moves it.
+      const box = pane.getByRole('textbox', { name: 'Watcher message' })
+      for (let turn = 1; turn < 12; turn++) {
+        await box.click()
+        await page.keyboard.type(`Message ${turn} for Watcher.`)
+        await page.keyboard.press('Enter')
+        await expect.poll(async () => { const now = await held(); return now.idle && now.newestRole === 'assistant' && now.lastSent === `Message ${turn} for Watcher.` }, { timeout: 30_000 }).toBe(true)
+      }
+      await settle(page)
+      /** What the transcript draws: its rows, the first one reaching the top of the view and where it starts, and how far the end is. */
+      const drawn = () => log.evaluate(element => {
+        const top = element.getBoundingClientRect().top
+        const rows = [...element.querySelectorAll<HTMLElement>('.thread-message[data-message-id]')]
+        const first = rows.find(row => row.getBoundingClientRect().bottom > top + 1)
+        return { rows: rows.length, reading: first?.dataset.messageId, offset: first ? Math.round(first.getBoundingClientRect().top - top) : null,
+          fromEnd: Math.round(element.scrollHeight - element.scrollTop - element.clientHeight) }
+      })
+      expect((await drawn()).rows, 'the transcript draws main’s window').toBe((await held()).count)
+      // A watched thread, whose finished turn is news for Watcher.
+      const worker = await createWorker(page, join(root, 'worker'), 'Window worker')
+      expect(await page.evaluate(async target => window.sotto!.watcher!.watchThread!({ target }), worker.target)).toMatchObject({ status: 'ok' })
+      const news = async (part: number): Promise<void> => {
+        const before = await held()
+        await page.evaluate(async ({ threadId, text }) => window.sotto!.agents!.command({ type: 'send', draft: { threadId, text } }), { threadId: worker.id, text: `Do part ${part}.` })
+        // Watcher's reply to the news is in, and the window has moved on past its oldest turn.
+        await expect.poll(async () => { const now = await held(); return now.idle && now.newestRole === 'assistant' && now.newest !== before.newest && now.first !== before.first }, { timeout: 90_000 }).toBe(true)
+        await settle(page)
+      }
+      // Reading the oldest reply the window holds, the first to leave it.
+      await pane.locator('.thread-message[data-role="assistant"]').first().evaluate(element => element.scrollIntoView({ block: 'start' }))
+      const toLatest = pane.getByRole('button', { name: /^(Jump to latest|New messages|Jump to \d+ new messages?)$/u })
+      await expect(toLatest).toBeVisible()
+      await settle(page)
+      const read = await drawn()
+      expect(read.offset, 'the reply being read starts at the top of the view').toBe(0)
+      expect(read.fromEnd, 'the reader is away from the end').toBeGreaterThan(400)
+      await captureInto(readerPlaceEvidence, launched, 'reading-before-news-dark-1280x800.png')
+      expect(await drawn(), 'the capture moved nothing').toEqual(read)
+      for (const part of [1, 2]) {
+        await news(part)
+        const now = await drawn()
+        // The row being read is still drawn, at the pixel it stood on, with the turns the window let go above the end.
+        expect({ reading: now.reading, offset: now.offset }, `reading after news ${part}`).toEqual({ reading: read.reading, offset: read.offset })
+        expect(now.rows, `rows kept after news ${part}`).toBeGreaterThan((await held()).count)
+      }
+      await captureInto(readerPlaceEvidence, launched, 'reading-after-two-news-dark-1280x800.png')
+      // Back at the end, the transcript is main's window again, and follows what arrives.
+      await toLatest.click()
+      await expect(toLatest).toHaveCount(0)
+      await expect.poll(async () => (await drawn()).rows).toBe((await held()).count)
+      await expect.poll(async () => (await drawn()).fromEnd).toBeLessThanOrEqual(1)
+      await news(3)
+      await expect.poll(async () => (await drawn()).fromEnd).toBeLessThanOrEqual(1)
+      expect((await drawn()).rows).toBe((await held()).count)
+    })
+  })
+
+  // Watcher was sent to stable on October 23, 2026 (8c0999071, ADR-0072), so stable shows the room Owl does.
+  test('stable shows Watcher, sent to stable, and keeps Watcher’s thread out of Threads', async () => {
     await onReleaseTrack('stable', () => withSotto(launchOptions('t3-code', 'dark'), async (launched) => {
       const { page } = launched
       await openThreads(page)
       await seedRoom(page, { current: true })
-      await expect(page.getByRole('tablist', { name: 'Page' }).getByRole('tab')).toHaveCount(2)
-      await expect(switchTab(page, 'Watcher')).toHaveCount(0)
-      await expect(page.getByRole('img', { name: 'Watched by Watcher' })).toHaveCount(0)
-      await expect(page.getByText(/Watched by Watcher/)).toHaveCount(0)
-      await expect(page.getByRole('button', { name: /^Watch |^Stop watching/ })).toHaveCount(0)
-      await expect(page.getByRole('combobox', { name: 'Watcher’s permissions' })).toHaveCount(0)
-      await expect(page.locator('.watcher-head__rooms')).toHaveCount(0)
-      await expect(page.getByRole('button', { name: 'New Watcher' })).toHaveCount(0)
-      // Stable lists the thread the projection names as Watcher, since stable has no Watcher to give it to.
+      await expect(page.getByRole('tablist', { name: 'Page' }).getByRole('tab')).toHaveCount(3)
+      await expect(switchTab(page, 'Watcher')).toHaveCount(1)
       const threads = page.getByRole('complementary', { name: 'Thread sidebar' })
+      await expect(threads.getByRole('button', { name: 'Footer links', exact: true }).getByRole('img', { name: 'Watched by Watcher' })).toBeVisible()
+      // The thread the projection names as Watcher is Watcher's, so Threads does not list it.
       await threads.getByRole('button', { name: /^Settled/ }).click()
-      await expect(threads.getByRole('button', { name: 'Release notes 1.4', exact: true })).toHaveCount(1)
+      await expect(threads.getByRole('button', { name: 'Benchmark rerun', exact: true })).toBeVisible()
+      await expect(threads.getByRole('button', { name: 'Release notes 1.4', exact: true })).toHaveCount(0)
+      await threads.getByRole('button', { name: /^Settled/ }).click()
+      await openRoom(page)
+      await expect(watcherPane(page).getByRole('textbox', { name: 'Watcher message' })).toBeVisible()
     }))
   })
 })

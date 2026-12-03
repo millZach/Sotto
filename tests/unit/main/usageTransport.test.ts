@@ -48,7 +48,7 @@ describe('Usage routing', () => {
     held.add(first); open.add(second)
     try {
       await held.usageRead({ timeZone: 'UTC' })
-      expect(first.service.usageRead).toHaveBeenLastCalledWith({ timeZone: 'UTC', providerIds: ['codex', 'claude', 'grok', 'devin', 'opencode'] })
+      expect(first.service.usageRead).toHaveBeenLastCalledWith({ timeZone: 'UTC', providerIds: ['codex', 'claude', 'grok', 'devin', 'opencode', 'antigravity'] })
       await held.usageRead({ providerIds: ['muse'] })
       expect(first.service.usageRead).toHaveBeenLastCalledWith({ providerIds: [] })
       await held.usageRefresh({ providerIds: ['muse', 'codex'] })
@@ -210,7 +210,7 @@ describe('Usage transport boundary', () => {
     expect(hostRequestSchema.safeParse({ ...base, op: 'shell' }).success).toBe(true)
     expect(hostRequestSchema.safeParse({ ...base, op: 'usage-read', query: { timeZone: 'UTC', providerIds: ['codex'] } }).success).toBe(true)
     expect(hostRequestSchema.safeParse({ ...base, op: 'usage-read', query: { hostIds: [LOCAL] } }).success).toBe(false)
-    expect(hostRequestSchema.safeParse({ ...base, op: 'usage-refresh', providerIds: Array(7).fill('codex') }).success).toBe(false)
+    expect(hostRequestSchema.safeParse({ ...base, op: 'usage-refresh', providerIds: Array(8).fill('codex') }).success).toBe(false)
     expect(hostRequestSchema.safeParse({ ...base, op: 'usage-clear', request: { expectedRevision: 1, approved: true } }).success).toBe(false)
   })
   it('registers nothing on stable and authorizes bounded main-window requests before invoking the service', async () => {
@@ -228,5 +228,29 @@ describe('Usage transport boundary', () => {
     }
     expect(bridge.read).toHaveBeenCalledOnce(); expect(bridge.refresh).toHaveBeenCalledOnce(); expect(bridge.clear).toHaveBeenCalledOnce()
     close(); expect(handlers.size).toBe(0)
+  })
+  it('excludes Antigravity from ordinary usage reads on older November 21 Owl hosts without usage-antigravity-no-limits, while preserving current hosts and stripping limits from refresh', async () => {
+    const client = new SocketHostService({ url: 'http://127.0.0.1:4319', token: 'paired' }), call = vi.fn(async () => result)
+    // Older November 21 Owl host: advertises usage-antigravity, lacks usage-antigravity-no-limits.
+    Object.assign(client, { features: ['usage-dashboard', 'usage-history', 'usage-muse-opencode', 'usage-antigravity'], call })
+    await client.usageRead({ timeZone: 'UTC' })
+    expect(call).toHaveBeenLastCalledWith({ op: 'usage-read', query: { timeZone: 'UTC', providerIds: ['codex', 'claude', 'grok', 'devin', 'muse', 'opencode'] } }, undefined, undefined, 15000)
+    await client.usageRead({ providerIds: ['antigravity', 'codex'] })
+    expect(call).toHaveBeenLastCalledWith({ op: 'usage-read', query: { providerIds: ['codex'] } }, undefined, undefined, 15000)
+    await client.usageRead({ providerIds: ['antigravity'] })
+    expect(call).toHaveBeenLastCalledWith({ op: 'usage-read', query: { providerIds: [] } }, undefined, undefined, 15000)
+    await client.usageRefresh(['antigravity', 'codex'])
+    expect(call).toHaveBeenLastCalledWith({ op: 'usage-refresh', providerIds: ['codex'] }, undefined, undefined, 15000)
+    await client.usageRefresh(['antigravity'])
+    expect(call).toHaveBeenLastCalledWith({ op: 'usage-refresh', providerIds: [] }, undefined, undefined, 15000)
+
+    // Current host: attests usage-antigravity-no-limits so ordinary usage reads include Antigravity token counts unfiltered.
+    Object.assign(client, { features: ['usage-dashboard', 'usage-history', 'usage-muse-opencode', 'usage-antigravity', 'usage-antigravity-no-limits'], call })
+    await client.usageRead({ timeZone: 'UTC' })
+    expect(call).toHaveBeenLastCalledWith({ op: 'usage-read', query: { timeZone: 'UTC' } }, undefined, undefined, 15000)
+    await client.usageRead({ providerIds: ['antigravity'] })
+    expect(call).toHaveBeenLastCalledWith({ op: 'usage-read', query: { providerIds: ['antigravity'] } }, undefined, undefined, 15000)
+    await client.usageRefresh(['antigravity', 'codex'])
+    expect(call).toHaveBeenLastCalledWith({ op: 'usage-refresh', providerIds: ['codex'] }, undefined, undefined, 15000)
   })
 })

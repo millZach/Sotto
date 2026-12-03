@@ -3,7 +3,9 @@ import { randomBytes } from 'node:crypto'
 import { z } from 'zod'
 
 export interface ThreadToolDefinition { name: string; description: string; inputSchema: Record<string, unknown>; outputSchema?: Record<string, unknown>;
-  annotations?: { readOnlyHint: boolean; destructiveHint: boolean; idempotentHint: boolean; openWorldHint: boolean } }
+  annotations?: { readOnlyHint: boolean; destructiveHint: boolean; idempotentHint: boolean; openWorldHint: boolean }
+  /** MCP's own metadata, sent as it is: `anthropic/alwaysLoad` keeps Claude Code from hiding a tool behind its tool search. */
+  _meta?: Record<string, unknown> }
 export interface ThreadToolResult {
   content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[]
   isError?: boolean
@@ -15,8 +17,12 @@ export interface ThreadToolResult {
  * for an answer returns before it, saying the request is still open. It can only shorten a wait, never lengthen one.
  */
 export const TOOL_WAIT_HEADER = 'Sotto-Tool-Wait'
-/** What one call knows about its caller beyond the thread: how long the client will wait for it, when it says. */
-export interface ThreadToolCallContext { readonly waitMs?: number }
+/**
+ * What one call knows about its caller beyond the thread: how long the client will wait for it, when it says, and a
+ * signal that aborts when the client goes away before the call is answered, as it does when a turn is stopped. A tool
+ * that waits for the user stops waiting then, so nothing is done for a call nobody will hear the result of.
+ */
+export interface ThreadToolCallContext { readonly waitMs?: number; readonly signal?: AbortSignal }
 /** How a native client reaches one of Sotto's tool servers for one thread: loopback HTTP and a bearer token. */
 export interface ThreadMcpServer { name: string; type: 'http'; url: string; headers: { name: string; value: string }[] }
 /**
@@ -30,7 +36,35 @@ export interface ThreadToolServerIdentity {
 /** The largest request body a server reads unless it says otherwise: enough for every browser and host setup call. */
 export const DEFAULT_MAX_REQUEST_BYTES = 128 * 1024
 const frameSchema = z.object({ jsonrpc: z.literal('2.0'), id: z.union([z.string().max(256), z.number().int().safe()]).optional(), method: z.string().max(128), params: z.unknown().optional() })
+const initializeSchema = z.object({ protocolVersion: z.string() })
 const toolCallSchema = z.object({ name: z.string().max(128), arguments: z.unknown().optional() })
+
+/** The `pattern` zod writes beside every `format: "uuid"`, about 170 characters each time. */
+const ZOD_UUID_PATTERN = (z.toJSONSchema(z.uuid()) as { pattern?: string }).pattern
+/** A JSON Schema as a client is sent it: no `$schema` line, and no UUID regex where `format: "uuid"` already says it. */
+function compactSchema(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(compactSchema)
+  if (!value || typeof value !== 'object') return value
+  const uuid = (value as Record<string, unknown>).format === 'uuid'
+  return Object.fromEntries(Object.entries(value).filter(([key, entry]) => key !== '$schema' && !(uuid && key === 'pattern' && entry === ZOD_UUID_PATTERN))
+    .map(([key, entry]) => [key, compactSchema(entry)]))
+}
+const listed = new WeakMap<ThreadToolDefinition, ThreadToolDefinition>()
+/**
+ * A tool as `tools/list` sends it, schemas compacted. Every Sotto tool checks its own arguments with zod, so nothing a
+ * call may carry changes. Antigravity's `agy` (1.5.17) silently drops the largest tool once a session's declarations
+ * pass about 58 KB, and those two were 4.7 KB of the 62 KB an ordinary thread is offered: enough to lose `delegate`.
+ * `antigravityToolBudget.test.ts` holds the total under that.
+ */
+export function listedTool(tool: ThreadToolDefinition): ThreadToolDefinition {
+  let compact = listed.get(tool)
+  if (!compact) {
+    compact = { ...tool, inputSchema: compactSchema(tool.inputSchema) as Record<string, unknown>,
+      ...(tool.outputSchema ? { outputSchema: compactSchema(tool.outputSchema) as Record<string, unknown> } : {}) }
+    listed.set(tool, compact)
+  }
+  return compact
+}
 
 /**
  * A thread-bound local MCP transport: `127.0.0.1` only, one bearer token per Sotto thread, no browser origin,
@@ -112,18 +146,21 @@ export class ThreadToolServer {
       if (id === undefined) { response.writeHead(202).end(); return }
       const reply = (result: unknown) => response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id, result }))
       if (method === 'initialize') {
-        const version = z.object({ protocolVersion: z.string() }).safeParse(params)
+        const version = initializeSchema.safeParse(params)
         const protocolVersion = version.success && ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'].includes(version.data.protocolVersion) ? version.data.protocolVersion : '2025-06-18'
         reply({ protocolVersion, capabilities: { tools: { listChanged: false } }, serverInfo: { name: this.identity.serverName, version: '1.0.0' }, instructions: this.identity.instructions }); return
       }
       if (method === 'ping') { reply({}); return }
-      if (method === 'tools/list') { reply({ tools: this.listFor?.(threadId) ?? this.definitions }); return }
+      if (method === 'tools/list') { reply({ tools: (this.listFor?.(threadId) ?? this.definitions).map(listedTool) }); return }
       if (method === 'tools/call') {
         const call = toolCallSchema.safeParse(params)
         if (!call.success) { response.writeHead(400).end(); return }
         // Recheck admission after receiving the body; revoked clients cannot dispatch queued calls.
         if (this.tokens.get(authorization!.slice(7)) !== threadId) { response.writeHead(401).end(); return }
-        reply(await this.call(threadId, call.data.name, call.data.arguments ?? {}, callContext(request))); return
+        // The connection closing before the answer is written is the client giving up on this call.
+        const gone = new AbortController()
+        response.once('close', () => { if (!response.writableEnded) gone.abort() })
+        reply(await this.call(threadId, call.data.name, call.data.arguments ?? {}, { ...callContext(request), signal: gone.signal })); return
       }
       response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32601, message: 'This method is unavailable.' } }))
     } finally { this.running-- }
@@ -145,6 +182,8 @@ function callContext(request: IncomingMessage): ThreadToolCallContext {
 export interface ScopedThreadTools {
   readonly name: string
   readonly definitions: readonly ThreadToolDefinition[]
+  /** The definitions returned by tools/list when this server offers a thread only part of its catalog. */
+  definitionsFor?(threadId: string): readonly ThreadToolDefinition[]
   /** How long one call may take before the client gives up, when that is longer than the client's own default. */
   readonly timeoutMs?: number
   mcpServer(threadId: string): Promise<ThreadMcpServer | undefined>

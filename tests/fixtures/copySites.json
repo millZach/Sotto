@@ -3,29 +3,21 @@
     "shell()": 7
   },
   "src/main/agents/activitySnapshots.ts": {
-    "cloneHostSnapshot(": 1,
+    "cloneHostSnapshot(": 2,
     "cloneActivitySnapshot(": 2,
     "copyUnshared(": 1,
     "copyOver(": 1
   },
-  "src/main/agents/claude.ts": {
-    "structuredClone(": 3,
+  "src/main/agents/antigravity.ts": {
     "cloneHostSnapshot(": 1,
     "cloneActivitySnapshot(": 1
   },
   "src/main/agents/cloneHostSnapshot.ts": {
     "cloneHostSnapshot(": 1
   },
-  "src/main/agents/codex.ts": {
-    "structuredClone(": 3,
-    "cloneHostSnapshot(": 1,
-    "cloneActivitySnapshot(": 1
-  },
   "src/main/agents/control.ts": {
-    "structuredClone(": 21,
-    "shell()": 40,
-    "watcherRecord()": 2,
-    "clonePlainData(": 2
+    "structuredClone(": 17,
+    "clonePlainData(": 1
   },
   "src/main/agents/cursor.ts": {
     "cloneHostSnapshot(": 1,
@@ -35,10 +27,17 @@
     "cloneHostSnapshot(": 1,
     "cloneActivitySnapshot(": 1
   },
+  "src/main/agents/detailSends.ts": {
+    "structuredClone(": 1,
+    "clonePlainData(": 2
+  },
   "src/main/agents/devin.ts": {
     "structuredClone(": 1,
     "cloneHostSnapshot(": 1,
     "cloneActivitySnapshot(": 1
+  },
+  "src/main/agents/devinThinking.ts": {
+    "structuredClone(": 1
   },
   "src/main/agents/followups.ts": {
     "structuredClone(": 3
@@ -51,10 +50,14 @@
   "src/main/agents/heldProviderGate.ts": {
     "structuredClone(": 2
   },
-  "src/main/agents/hostService.ts": {
-    "shell()": 4
+  "src/main/agents/hermes.ts": {
+    "cloneHostSnapshot(": 1,
+    "cloneActivitySnapshot(": 1
   },
-  "src/main/agents/ipc.ts": {
+  "src/main/agents/hostService.ts": {
+    "shell()": 3
+  },
+  "src/main/agents/ipcCore.ts": {
     "shell()": 1
   },
   "src/main/agents/muse.ts": {
@@ -72,8 +75,18 @@
   },
   "src/main/agents/providerSwitch.ts": {
     "structuredClone(": 2,
-    "cloneHostSnapshot(": 5,
+    "cloneHostSnapshot(": 1,
     "clonePlainData(": 1
+  },
+  "src/main/agents/providers/claude/claude.ts": {
+    "structuredClone(": 1,
+    "cloneHostSnapshot(": 1,
+    "cloneActivitySnapshot(": 1
+  },
+  "src/main/agents/providers/codex/codex.ts": {
+    "structuredClone(": 3,
+    "cloneHostSnapshot(": 1,
+    "cloneActivitySnapshot(": 1
   },
   "src/main/agents/questionPages.ts": {
     "structuredClone(": 1
@@ -89,7 +102,7 @@
   },
   "src/main/agents/socketHostService.ts": {
     "structuredClone(": 9,
-    "shell()": 10
+    "shell()": 2
   },
   "src/main/agents/sottoRequests.ts": {
     "structuredClone(": 1
@@ -109,7 +122,11 @@
   "src/main/agents/watcher.ts": {
     "structuredClone(": 1,
     "shell()": 1,
-    "watcherRecord()": 1
+    "WatcherRecords.copy()": 1
+  },
+  "src/main/agents/watcherRecords.ts": {
+    "WatcherRecords.copy()": 1,
+    "clonePlainData(": 1
   },
   "src/main/agents/workspace.ts": {
     "structuredClone(": 6,
@@ -120,11 +137,10 @@
   },
   "src/main/hosts/desktopHostRouter.ts": {
     "structuredClone(": 1,
-    "shell()": 31
+    "shell()": 10
   },
   "src/main/hosts/desktopHosts.ts": {
-    "structuredClone(": 1,
-    "shell()": 3
+    "structuredClone(": 1
   },
   "src/main/hosts/hostSetupThreads.ts": {
     "shell()": 2
@@ -135,10 +151,13 @@
   "src/main/hosts/tailnetStore.ts": {
     "structuredClone(": 1
   },
+  "src/main/mods/mods.ts": {
+    "shell()": 2
+  },
   "src/main/omarchy/setup.ts": {
     "structuredClone(": 3
   },
-  "src/main/tools/browser.ts": {
+  "src/main/tools/browserTasks.ts": {
     "structuredClone(": 3
   },
   "src/main/tools/cloudIphone/service.ts": {

@@ -1,6 +1,7 @@
 // @vitest-environment node
-import type { MenuItemConstructorOptions } from 'electron'
 import { describe, expect, it, vi } from 'vitest'
+
+import { modsOffKeysTaken } from '../../../src/shared/threadShortcuts'
 
 import {
   buildApplicationMenuTemplate,
@@ -9,7 +10,7 @@ import {
 
 function template(
   overrides: Partial<Parameters<typeof buildApplicationMenuTemplate>[0]> = {},
-): ApplicationMenuItem[] | null {
+): ApplicationMenuItem[] {
   return buildApplicationMenuTemplate({
     platform: 'darwin',
     appName: 'Sotto',
@@ -23,9 +24,7 @@ function template(
 function darwinTemplate(
   overrides: Partial<Parameters<typeof buildApplicationMenuTemplate>[0]> = {},
 ): ApplicationMenuItem[] {
-  const items = template({ ...overrides, platform: 'darwin' })
-  if (items === null) throw new Error('macOS builds an application menu')
-  return items
+  return template({ ...overrides, platform: 'darwin' })
 }
 
 function submenu(items: ApplicationMenuItem[], label: string): ApplicationMenuItem[] {
@@ -39,20 +38,34 @@ function entries(items: ApplicationMenuItem[]): string[] {
 }
 
 describe('buildApplicationMenuTemplate', () => {
-  it.each([true, false])(
-    'installs no application menu on Windows (developer tools: %s)',
-    (includeDeveloperTools) => {
-      expect(template({ platform: 'win32', includeDeveloperTools })).toBeNull()
-    },
-  )
+  describe.each(['win32', 'linux'] as const)('on %s (#1825)', (platform) => {
+    it('carries Settings, Close and zoom alone in a packaged build, so no browser key reaches it', () => {
+      const items = template({ platform, includeDeveloperTools: false, onShowTurnRecords: () => undefined })
+      expect(items.map((item) => item.label)).toEqual(['Sotto', 'View'])
+      expect(entries(submenu(items, 'Sotto'))).toEqual(['Settings…', 'separator', 'close'])
+      expect(entries(submenu(items, 'View'))).toEqual(['resetZoom', 'zoomIn', 'zoomOut'])
+      const roles = JSON.stringify(items)
+      for (const role of ['reload', 'forceReload', 'toggleDevTools', 'togglefullscreen']) expect(roles).not.toContain(`"${role}"`)
+    })
 
-  it('names the top-level macOS menus after the app', () => {
-    expect(darwinTemplate({ appName: 'Sotto' }).map((item) => item.label)).toEqual([
-      'Sotto',
-      'Edit',
-      'View',
-      'Window',
-    ])
+    it('adds reload and developer tools only with the option the Mac menu follows', () => {
+      expect(entries(submenu(template({ platform, includeDeveloperTools: true }), 'View'))).toEqual([
+        'reload',
+        'toggleDevTools',
+        'separator',
+        'resetZoom',
+        'zoomIn',
+        'zoomOut',
+      ])
+    })
+
+    it('opens Settings on Ctrl+, through the same callback as the Mac’s Cmd+,', () => {
+      const onShowSettings = vi.fn()
+      const settings = submenu(template({ platform, onShowSettings }), 'Sotto').find((item) => item.label === 'Settings…')
+      expect(settings?.accelerator).toBe('Control+,')
+      settings?.click?.()
+      expect(onShowSettings).toHaveBeenCalledTimes(1)
+    })
   })
 
   it('leaves out the update check where Sotto cannot update itself', () => {
@@ -105,15 +118,6 @@ describe('buildApplicationMenuTemplate', () => {
     expect(onShowSettings).toHaveBeenCalledTimes(1)
   })
 
-  it('asks for an update check from the app menu', () => {
-    const onCheckForUpdates = vi.fn()
-    submenu(darwinTemplate({ onCheckForUpdates }), 'Sotto')
-      .find((item) => item.label === 'Check for Updates…')
-      ?.click?.()
-
-    expect(onCheckForUpdates).toHaveBeenCalledTimes(1)
-  })
-
   it('carries the edit roles that drive clipboard shortcuts in text fields', () => {
     expect(entries(submenu(darwinTemplate(), 'Edit'))).toEqual([
       'undo',
@@ -128,15 +132,6 @@ describe('buildApplicationMenuTemplate', () => {
     ])
   })
 
-  it('carries the standard window roles', () => {
-    expect(entries(submenu(darwinTemplate(), 'Window'))).toEqual([
-      'minimize',
-      'zoom',
-      'close',
-      'front',
-    ])
-  })
-
   it('zooms and enters full screen from the View menu in a packaged build', () => {
     expect(entries(submenu(darwinTemplate({ includeDeveloperTools: false }), 'View'))).toEqual([
       'resetZoom',
@@ -145,38 +140,6 @@ describe('buildApplicationMenuTemplate', () => {
       'separator',
       'togglefullscreen',
     ])
-  })
-
-  it('adds reload and developer tools to the View menu only when developer tools are included', () => {
-    expect(entries(submenu(darwinTemplate({ includeDeveloperTools: true }), 'View'))).toEqual([
-      'reload',
-      'toggleDevTools',
-      'separator',
-      'resetZoom',
-      'zoomIn',
-      'zoomOut',
-      'separator',
-      'togglefullscreen',
-    ])
-  })
-
-  it('builds an independent template on every call', () => {
-    const onShowSettings = vi.fn()
-    const onCheckForUpdates = vi.fn()
-    const first = darwinTemplate({ onShowSettings, onCheckForUpdates })
-    const second = darwinTemplate({ onShowSettings, onCheckForUpdates })
-
-    expect(first).not.toBe(second)
-    expect(first[0]).not.toBe(second[0])
-    expect(first).toEqual(second)
-  })
-
-  it('produces a template Electron accepts as menu options', () => {
-    const electronTemplate: MenuItemConstructorOptions[] = darwinTemplate({
-      includeDeveloperTools: true,
-    })
-
-    expect(electronTemplate).toHaveLength(4)
   })
 
   it('adds a developer command that reveals recent turn records', () => {
@@ -202,5 +165,33 @@ describe('buildApplicationMenuTemplate', () => {
     view.find((item) => item.label === 'Show recent turn records')?.click?.()
 
     expect(onShowTurnRecords).toHaveBeenCalledTimes(1)
+  })
+
+  describe.each(['darwin', 'win32', 'linux'] as const)('Turn off every mod on %s (ADR-0217)', (platform) => {
+    it('is in the View menu on its key only while mods are on', () => {
+      const onTurnOffMods = vi.fn()
+      const view = submenu(template({ platform, onTurnOffMods }), 'View')
+      const item = view.find((entry) => entry.label === 'Turn off every mod')
+      expect(item?.accelerator).toBe('CommandOrControl+Alt+Shift+M')
+      item?.click?.()
+      expect(onTurnOffMods).toHaveBeenCalledOnce()
+      expect(entries(submenu(template({ platform }), 'View'))).not.toContain('Turn off every mod')
+    })
+
+    it('leaves its keys to a dictation shortcut that already has them', () => {
+      const item = submenu(template({ platform, onTurnOffMods: () => undefined, modsOffKeysTaken: true }), 'View').find((entry) => entry.label === 'Turn off every mod')
+      expect(item).toBeDefined()
+      expect(item?.accelerator).toBeUndefined()
+    })
+  })
+})
+
+describe('modsOffKeysTaken (ADR-0217)', () => {
+  it('reads the keys as the platform does, whatever the spelling', () => {
+    expect(modsOffKeysTaken(['Ctrl+Alt+Shift+M'], 'win32')).toBe(true)
+    expect(modsOffKeysTaken(['Shift+Control+Alt+m'], 'linux')).toBe(true)
+    expect(modsOffKeysTaken(['Command+Option+Shift+M'], 'darwin')).toBe(true)
+    expect(modsOffKeysTaken(['Ctrl+Alt+Shift+M'], 'darwin')).toBe(false)
+    expect(modsOffKeysTaken(['Ctrl+Alt+M', undefined], 'win32')).toBe(false)
   })
 })

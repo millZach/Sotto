@@ -11,7 +11,7 @@ import { BrowserStore } from '../../../../src/renderer/src/tools/browserStore'
 import { BROWSER_PLAYER_MIN_WIDTH, BROWSER_PLAYER_MOVE_STEP, BROWSER_PLAYER_MOVE_STEP_LARGE, BrowserPlayerStore } from '../../../../src/renderer/src/tools/browserPlayerStore'
 import { appendBrowserFeedback, BrowserFeedback } from '../../../../src/renderer/src/tools/BrowserFeedback'
 import { ToolsPanelStore } from '../../../../src/renderer/src/tools/toolsPanelStore'
-import { ToolsPanelToggle } from '../../../../src/renderer/src/tools/ToolsPanel'
+import { ToolsToggle } from '../../../../src/renderer/src/tools/ToolsToggle'
 import { ThreadDraftStore } from '../../../../src/renderer/src/agents/threadDraftStore'
 import { threadsStateFixture } from '../../../fixtures/renderer/liveAgentState'
 import { handleOf } from '../../../fixtures/stagedImages'
@@ -115,7 +115,7 @@ describe('the browser player', () => {
     expect(asked).toContain('visual-gate')
     expect(asked).not.toContain(remoteId)
   })
-  it('keeps listing the other threads when one browser subscription throws', () => {
+  it('keeps listing the other threads when one browser subscription throws', async () => {
     const store = new BrowserStore()
     const tasks = vi.fn((request: { threadId: string }) => {
       if (request.threadId === 'foreign') throw new Error('This action belongs to another host. Select that host before trying again.')
@@ -125,8 +125,9 @@ describe('the browser player', () => {
     expect(() => store.watchTasks(bridge, ['foreign', 'local'])).not.toThrow()
     expect(tasks.mock.calls.map(call => call[0].threadId)).toEqual(['foreign', 'local'])
     tasks.mockClear()
+    // Reads go one thread at a time, so the refused thread is asked again once the read ahead of it has answered.
     store.watchTasks(bridge, ['foreign', 'local'])
-    expect(tasks.mock.calls.map(call => call[0].threadId)).toEqual(['foreign'])
+    await waitFor(() => expect(tasks.mock.calls.map(call => call[0].threadId)).toEqual(['foreign']))
   })
   it('shows its own live page rather than "steps aside", even though its own root carries data-covers-native-view', async () => {
     // Regression: the player marks its own <aside> so a page docked elsewhere steps aside for it (browserOverlay.ts).
@@ -165,23 +166,24 @@ describe('the browser player', () => {
   it('never lights the pane dot for a thread it is only pinned to (#331)', async () => {
     const browser = fake(); const store = new ToolsPanelStore(); const playerStore = new BrowserPlayerStore(); const state = threadsStateFixture()
     render(<>
-      <section className="thread-pane" data-thread-id="visual-gate"><ToolsPanelToggle store={store} state={state} /></section>
-      <section className="thread-pane" data-thread-id="grok-previews"><ToolsPanelToggle store={store} state={state} /></section>
+      <section className="thread-pane" data-thread-id="visual-gate"><ToolsToggle threadId="visual-gate" focused store={store} state={state} /></section>
+      <section className="thread-pane" data-thread-id="grok-previews"><ToolsToggle threadId="grok-previews" focused={false} store={store} state={state} /></section>
       <BrowserPlayer state={state} focusedThreadId="grok-previews" bridge={browser.bridge} store={store} autoShow={false} playerStore={playerStore} />
     </>)
     await waitFor(() => expect(store.browser.taskSnapshot()).toHaveLength(1))
+    // The dot and its words are on each pane's own Tools symbol (ADR-0182).
     const [waitingPane, otherPane] = screen.getAllByRole('button', { name: 'Tools' })
     expect(waitingPane).not.toHaveAccessibleDescription(/browser request/)
     act(() => browser.emit({ type: 'task', task: task({ updatedAt: 3, pendingAction: { id: '44444444-4444-4444-8444-444444444444', action: { type: 'navigate', url: 'http://localhost:5173/about' }, description: 'Go to /about', expiresAt: Date.now() + 1000 } }) }))
     expect(waitingPane).toHaveAccessibleDescription('A browser request is waiting for your answer')
-    expect(waitingPane!.querySelector('.tools-toggle__agents-dot')).not.toBeNull()
+    expect(waitingPane!.querySelector('.tools-dot')).not.toBeNull()
     expect(otherPane).not.toHaveAccessibleDescription(/browser request/)
-    expect(otherPane!.querySelector('.tools-toggle__agents-dot')).toBeNull()
+    expect(otherPane!.querySelector('.tools-dot')).toBeNull()
     // Pinning Tools to visual-gate (the waiting task's thread) from the other pane must not light that pane's own dot.
     act(() => store.pin('visual-gate'))
-    expect(otherPane!.querySelector('.tools-toggle__agents-dot')).toBeNull()
+    expect(otherPane!.querySelector('.tools-dot')).toBeNull()
     act(() => browser.emit({ type: 'task', task: task({ updatedAt: 4 }) }))
-    expect(waitingPane!.querySelector('.tools-toggle__agents-dot')).toBeNull()
+    expect(waitingPane!.querySelector('.tools-dot')).toBeNull()
   })
   it('moves the task’s page into Tools > Browser without pinning', async () => {
     const browser = fake(); const store = new ToolsPanelStore(); const playerStore = new BrowserPlayerStore()
@@ -426,6 +428,35 @@ describe('browser feedback', () => {
       drafts.edit('visual-gate', { requestId: 'question' })
       expect(await appendBrowserFeedback(drafts, 'visual-gate', capture, 'Other', true)).toContain('answers a question')
       expect(staged).toHaveLength(1)
+    } finally { vi.unstubAllGlobals() }
+  })
+  it('adds a pointed-at element as one draft item that carries its comment and context, leaving the text alone (ADR-0154)', async () => {
+    const staged: AgentAttachmentStageRequest[] = []
+    vi.stubGlobal('sotto', { agents: { stageAttachment: vi.fn(async (request: AgentAttachmentStageRequest) => { staged.push(request); return handleOf(request.bytes, 'pointed', request.name) }) } })
+    try {
+      const drafts = new ThreadDraftStore(vi.fn(async () => null), 60_000)
+      drafts.edit('visual-gate', { text: 'Keep this thought' })
+      const pointed = { ...capture, element: { tag: 'button', role: 'button', name: 'Sign in', text: 'Sign in', selector: '#sign-in' } }
+      expect(await appendBrowserFeedback(drafts, 'visual-gate', pointed, ' Match the header ', true, { pointed: { label: 'button · Sign in', box: { x: 10.4, y: 20, width: 120, height: 39.6 } } })).toBeNull()
+      expect(staged).toEqual([expect.objectContaining({ name: 'button · Sign in' })])
+      // The composer's text is the user's alone; the item carries the rest, so removing it removes all of it.
+      expect(drafts.draft('visual-gate').text).toBe('Keep this thought')
+      const [item] = drafts.draft('visual-gate').attachments
+      expect(item).toMatchObject({ id: 'pointed', name: 'button · Sign in', browserFeedback: { label: 'button · Sign in', comment: 'Match the header' } })
+      expect(item!.browserFeedback!.context).toContain('Selected element: button (button) - Sign in\nSelector: #sign-in\nOutlined in the screenshot at 10, 20, 120 x 40\n')
+      expect(item!.browserFeedback!.context).not.toContain('Match the header')
+    } finally { vi.unstubAllGlobals() }
+  })
+  it('adds a drawing on the page as one draft item that says the user drew on it (ADR-0222)', async () => {
+    vi.stubGlobal('sotto', { agents: { stageAttachment: vi.fn(async (request: AgentAttachmentStageRequest) => handleOf(request.bytes, 'drawn', request.name)) } })
+    try {
+      const drafts = new ThreadDraftStore(vi.fn(async () => null), 60_000)
+      expect(await appendBrowserFeedback(drafts, 'visual-gate', capture, 'Move this up', true, { pointed: { label: 'Drawing on Preview', box: null, drawn: true } })).toBeNull()
+      expect(drafts.draft('visual-gate').text).toBe('')
+      const [item] = drafts.draft('visual-gate').attachments
+      expect(item).toMatchObject({ name: 'Drawing on Preview', browserFeedback: { label: 'Drawing on Preview', comment: 'Move this up' } })
+      expect(item!.browserFeedback!.context).toContain('The user drew on this screenshot to show what they mean.')
+      expect(item!.browserFeedback!.context).not.toContain('Selected element')
     } finally { vi.unstubAllGlobals() }
   })
   it('shows a staging refusal in its own words, without the channel Electron names', async () => {

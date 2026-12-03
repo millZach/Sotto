@@ -3,7 +3,7 @@ import { readdir, readFile } from 'node:fs/promises'
 import { resolve, join, relative, sep } from 'node:path'
 import process from 'node:process'
 import { pathToFileURL } from 'node:url'
-import { verifyHostExternalDependencies } from './release-external-dependencies.mjs'
+import { HOST_BUNDLED_PACKAGES, verifyHostExternalDependencies } from './release-external-dependencies.mjs'
 
 export const sha256 = value => createHash('sha256').update(value).digest('hex')
 export async function inventoryFiles(root, directory = root) {
@@ -31,7 +31,7 @@ export async function verifyHostArchive(directory, { expectedVersion, expectedSo
   verifyHostExternalDependencies(await json('host/external-dependencies.json'), pkg.dependencies)
   if (JSON.stringify(manifest.dependencies) !== JSON.stringify(pkg.dependencies)) throw new Error('Host dependencies differ from runtime manifest')
   const bundled = await json('host/bundled-dependencies.json')
-  if (bundled.version !== 1 || JSON.stringify(bundled.packages) !== '[]') throw new Error('Unexpected bundled host dependency')
+  if (bundled.version !== 1 || JSON.stringify(bundled.packages) !== JSON.stringify(HOST_BUNDLED_PACKAGES)) throw new Error('Unexpected bundled host dependency')
   const modules = await readdir(join(root, 'node_modules'))
   if (JSON.stringify(modules.sort()) !== '["zod"]') throw new Error('Unexpected host runtime package')
   const dependency = await json('node_modules/zod/package.json')
@@ -45,7 +45,17 @@ export async function verifyHostArchive(directory, { expectedVersion, expectedSo
       JSON.stringify(provenance.artifacts) !== JSON.stringify(artifacts) || provenance.buildSha256 !== sha256(JSON.stringify(artifacts))) {
     throw new Error('Host archive provenance or artifact hashes do not match')
   }
-  if (artifacts.some(file => /\.(?:node|dll|exe|so|dylib)$/iu.test(file.path))) throw new Error('Unreviewed native binary in host archive')
+  const expectedRust = manifest.platform === 'win32' ? 'host/sotto-host.exe' : 'host/sotto-host'
+  if (manifest.rustBinary !== undefined) {
+    if (manifest.rustBinary !== expectedRust || !artifacts.some(file => file.path === expectedRust)) {
+      throw new Error('Invalid Rust host binary declaration in host archive')
+    }
+  } else if (artifacts.some(file => file.path === 'host/sotto-host' || file.path === 'host/sotto-host.exe')) {
+    throw new Error('Unreviewed native binary in host archive')
+  }
+  if (artifacts.some(file => file.path !== manifest.rustBinary && /\.(?:node|dll|exe|so|dylib)$/iu.test(file.path))) {
+    throw new Error('Unreviewed native binary in host archive')
+  }
   for (const path of ['LICENSE.md', 'THIRD_PARTY_NOTICES.md', 'node_modules/zod/LICENSE']) {
     if (!(await readFile(join(root, path), 'utf8')).trim()) throw new Error('Host archive is missing license text')
   }

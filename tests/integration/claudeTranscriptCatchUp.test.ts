@@ -1,12 +1,17 @@
 // @vitest-environment node
 import { randomUUID } from 'node:crypto'
-import { appendFile, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, mkdtemp, readFile, rename, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { claudeFixture } from '../fixtures/claudeFixture'
+import { ClaudeSessionLog } from '../../src/main/agents/providers/claude/claudeSessionLog'
+import type { AgentActivity } from '../../src/shared/agentActivity'
+import type { AgentThread } from '../../src/shared/agents'
+import { claudeFixture, savedClaudeThreads } from '../fixtures/claudeFixture'
 import { SottoThreadHost, ThreadRegistry } from '../../src/main/agents/threads'
 import { ThreadStore } from '../../src/main/agents/threadStore'
 import { WorkspaceHost } from '../../src/main/agents/workspace'
+import { heldProvidersOf } from '../../src/shared/heldProviders'
 
 // A thread's Claude transcript used to be read from its first byte on every connect. Each authored entry
 // also published a whole snapshot of its own, so a long transcript cost thousands of snapshot clones and
@@ -81,7 +86,7 @@ describe('Claude transcript catch-up', () => {
     const sottoId = randomUUID()
     registry.reserve(sottoId, 'claude', id, f.projectId)
     await registry.flush()
-    const workspace = new WorkspaceHost(new SottoThreadHost('claude', f.host, registry), join(f.root, 'workspace'), () => true, undefined, false, false, true)
+    const workspace = new WorkspaceHost(new SottoThreadHost('claude', f.host, registry), join(f.root, 'workspace'), { historyEnabled: () => true, watcherEnabled: false, heldProviders: heldProvidersOf({ muse: false }), streamingPublishCostEnabled: true })
     await workspace.connect()
     try {
       const failing = vi.spyOn(ThreadStore.prototype, 'appendBatches')
@@ -236,6 +241,51 @@ describe('Claude transcript catch-up', () => {
     expect(reads).toBe(1)
   })
 
+  it('owns the stored records a frame reads rather than copying them, so the frame copies only what changed (#2619)', async () => {
+    const session = await f.realId(id)
+    const folder = join(f.root, 'home', 'projects', f.root.replace(/[^a-zA-Z0-9]/gu, '-'))
+    await mkdir(folder, { recursive: true })
+    const path = join(folder, `${session}.jsonl`)
+    const append = async (frames: Record<string, unknown>[]) => {
+      await appendFile(path, frames.map(frame => JSON.stringify({ ...frame, sessionId: session, timestamp: new Date().toISOString() })).join('\n') + '\n')
+      await f.adapter.pollSessionLogs()
+    }
+    await append([
+      { type: 'user', uuid: randomUUID(), message: { role: 'user', content: 'Cursor anchor' } },
+      { type: 'system', subtype: 'task_started', task_id: 'stored-task', task_type: 'local_agent', description: 'Stored task' },
+    ])
+    const before = (await f.host.snapshot()).threads.find(thread => thread.id === id)!
+    f.adapter.disconnect(); await f.adapter.closed(); f = await claudeFixture(f.root)
+    // A long thread's stored records, as the workspace's read builds them for the adapter: fresh, and kept by nobody else.
+    const stored = before.activities!.find(row => row.id === 'claude-task-stored-task')!
+    const older = Array.from({ length: 1_999 }, (_, index) => ({ ...structuredClone(stored), id: `claude-stored-${index}`, title: `Stored step ${index}`, sequence: index }))
+    let handed: AgentActivity[] = []
+    f.adapter.useThreadHistory({
+      messageIdentities: () => before.messages.map(({ id: messageId, role }) => ({ id: messageId, role })),
+      hasActivities: (_threadId, epoch) => epoch === before.historyEpoch,
+      activities: () => (handed = [...structuredClone(older), structuredClone(stored)]),
+    })
+    await f.host.connect()
+    // The thread changes the window's layers take, so the frame publishes and certifies the thread's list, as on the
+    // stream path the laptop's 12.5 s stop was in: `AdapterThreadChanges.build` → `activityThread` → `certifyActivityView`.
+    let published: readonly AgentActivity[] | undefined
+    const unsubscribe = f.adapter.subscribeActivityChanges(changes => {
+      const thread = changes.upserts.find(item => item.id === id)
+      if (thread?.activities) published = thread.activities
+    })
+    try {
+      await append([{ type: 'system', subtype: 'task_notification', task_id: 'stored-task', status: 'completed', summary: 'Finished after the restart' }])
+    } finally { unsubscribe() }
+    expect(handed).toHaveLength(2_000)
+    expect(published).toBeDefined()
+    expect(published!.find(row => row.id === 'claude-task-stored-task')).toMatchObject({ status: 'completed', text: 'Finished after the restart' })
+    // Every record the frame did not change is published as the very record the read handed over: the certify copied none.
+    const kept = new Set<unknown>(handed)
+    const unchanged = published!.filter(row => row.id !== 'claude-task-stored-task')
+    expect(unchanged).toHaveLength(1_999)
+    expect(unchanged.filter(row => !kept.has(row))).toHaveLength(0)
+  })
+
   it.each(['messages-only restore', 'messages-only source', 'old history epoch'] as const)('replays task classification when given %s', async mode => {
     const session = await f.realId(id)
     const folder = join(f.root, 'home', 'projects', f.root.replace(/[^a-zA-Z0-9]/gu, '-'))
@@ -378,5 +428,87 @@ describe('Claude transcript catch-up', () => {
     // The first block alone is not a change to the reply the store holds whole, so nothing is said again.
     expect(events).toEqual([])
     expect((await f.host.snapshot()).threads.find(thread => thread.id === id)!.messages.map(message => message.text)).toEqual(words)
+  })
+})
+
+// Every saved thread's transcript was opened and read every second, whether anyone used the thread or not (#992). The
+// poll now reads only the threads a window or Watcher looks at, or that are working, and every other thread catches up
+// when it is opened or sent to, from its cursor.
+describe('Claude transcript poll', () => {
+  let f: Awaited<ReturnType<typeof claudeFixture>> | undefined
+  afterEach(async () => { await f?.cleanup(); f = undefined })
+
+  it('reads each tick only the threads looked at or working, once more after, and the rest when opened from their cursor', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'sotto-claude-poll-'))
+    const entry = (session: string, text: string): string => JSON.stringify({ type: 'user', uuid: randomUUID(), sessionId: session, timestamp: new Date().toISOString(), message: { role: 'user', content: text } })
+    // Six saved threads, as an earlier run left them.
+    const { folder, sessions } = await savedClaudeThreads(root, 6, (session, index) => `${[0, 1, 2, 3].map(line => entry(session, `Saved ${index} line ${line}`)).join('\n')}\n`)
+    // The poll's own timer, held here so the test says when it ticks.
+    const intervals = vi.spyOn(globalThis, 'setInterval')
+    f = await claudeFixture(root, 2000, undefined, { pollIntervalMs: 3_600_000 })
+    await f.host.connect()
+    const timer = intervals.mock.calls.find(([, ms]) => ms === 3_600_000)![0] as () => void
+    intervals.mockRestore()
+    const adapter = f.adapter as unknown as { logs: Map<string, ClaudeSessionLog>; threads: Map<string, AgentThread>; polling: Promise<void> | undefined
+      messageLog: { summary(id: string): { messageCount: number } }; observeCompaction(id: string, ...rest: unknown[]): void }
+    const [shown, working, sent, outside] = [...sessions.keys()] as [string, string, string, string]
+    const read: string[] = []
+    let failNext: string | undefined, failAlways: string | undefined, unopenedNext: string | undefined
+    const nativePoll = ClaudeSessionLog.prototype.poll
+    vi.spyOn(ClaudeSessionLog.prototype, 'poll').mockImplementation(function (this: ClaudeSessionLog) {
+      const id = [...adapter.logs].find(([, log]) => log === this)![0]
+      read.push(id)
+      if (failNext === id || failAlways === id) { failNext = undefined; return Promise.reject(new Error('Synthetic unreadable transcript')) }
+      // As a read that found the transcript and could not open it, which the reader answers without an error.
+      if (unopenedNext === id) { unopenedNext = undefined; return nativePoll.call(this).then(() => { this.unopened = true }) }
+      return nativePoll.call(this)
+    })
+    const tick = async (): Promise<string[]> => { read.length = 0; timer(); await adapter.polling?.catch(() => undefined); return [...read].sort() }
+    const count = (id: string): number => adapter.messageLog.summary(id).messageCount
+    f.adapter.observeThreads([shown])
+    expect(await tick()).toEqual([shown])
+    // A thread working out of view is read while it works, and once more after, so its turn's last lines land; a read
+    // that fails is tried again on the next tick.
+    adapter.threads.get(working)!.status = 'running'
+    expect(await tick()).toEqual([shown, working].sort())
+    adapter.threads.get(working)!.status = 'idle'
+    failNext = working
+    expect(await tick()).toEqual([shown, working].sort())
+    expect(await tick()).toEqual([shown, working].sort())
+    expect(await tick()).toEqual([shown])
+    adapter.threads.get(working)!.status = 'running'
+    expect(await tick()).toEqual([shown, working].sort())
+    adapter.threads.get(working)!.status = 'idle'
+    unopenedNext = working
+    expect(await tick()).toEqual([shown, working].sort())
+    expect(await tick()).toEqual([shown, working].sort())
+    expect(await tick()).toEqual([shown])
+    // A transcript that fails every time holds up no other thread's read.
+    failAlways = shown
+    adapter.threads.get(working)!.status = 'running'
+    expect(await tick()).toEqual([shown, working].sort())
+    expect(await tick()).toEqual([shown, working].sort())
+    failAlways = undefined
+    adapter.threads.get(working)!.status = 'idle'
+    expect(await tick()).toEqual([shown, working].sort())
+    expect(await tick()).toEqual([shown])
+    // A turn begun and ended between two ticks is read on the next.
+    expect(await f.host.execute({ type: 'send', threadId: sent, commandId: randomUUID(), messageId: randomUUID(), text: 'Plan the trip' })).toMatchObject({ accepted: true })
+    await f.driver.completeTurn(sent, 'Here is the plan.')
+    await vi.waitFor(() => { expect(adapter.threads.get(sent)!.status).toBe('idle') })
+    expect(await tick()).toEqual([sent, shown].sort())
+    expect(await tick()).toEqual([sent, shown].sort())
+    expect(await tick()).toEqual([shown])
+    // Work typed in Claude Code outside Sotto on a thread nobody looks at waits for the thread to come into view.
+    await appendFile(join(folder, `${sessions.get(outside)}.jsonl`), `${entry(sessions.get(outside)!, 'Typed in Claude while away')}\n`)
+    expect(await tick()).toEqual([shown])
+    expect(await tick()).toEqual([shown])
+    expect(count(outside)).toBe(4)
+    // A pane opening it reads the one entry added since its cursor at once, before any tick, not its transcript from the
+    // first byte, and nothing is lost. Each entry read from the transcript passes here once, marked as from it.
+    const entries = vi.spyOn(adapter, 'observeCompaction')
+    f.adapter.observeThreads([shown, outside])
+    await vi.waitFor(() => { expect(count(outside)).toBe(5) })
+    expect(entries.mock.calls.filter(([id, , fromLog]) => id === outside && fromLog === true)).toHaveLength(1)
   })
 })

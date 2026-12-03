@@ -32,7 +32,7 @@ The next step is not a bigger cache. Sotto is heading for threads that run on a 
 
 **Adapters append; they do not rebuild.** Each adapter publishes deltas through one append path — `message-added` and `message-text-appended` — rather than handing up a rebuilt `messages` array: Claude from its transcript tail behind the cursor of ADR-0015, Codex from the app-server stream and from rollouts, Grok from its update cursor. Takeover detection is unchanged and is one of the sources these events come from. The snapshot the renderer draws is derived by the projection, and no adapter holds a full `messages` array for a thread outside the watched set. This supersedes the part of ADR-0015 that made `WorkspaceHost`'s cache the history of record between runs: the store is, and `restoreThreadHistory` is served from it. The cursor's own rule is untouched — it is trusted only beside the history it accounts for, and with Keep local history off there is no history to hand back, so the transcript is read whole.
 
-**Provider sessions start when something needs them.** Connect starts no per-thread provider session. A session starts on the first command for a thread, or when the thread enters the watched set; this is ADR-0005's "resume a thread when it is opened" extended to Claude and Grok, and the exception ADR-0005 records stands, because a personal chat owns its own native request channel and has no other opening step. A session reaper sweeps every five minutes and stops a session idle for thirty minutes. It never stops one with a running turn, one with a pending request, one with a confirmed live monitoring task or confirmed background work (ADR-0023), or one in the watched set. Monitoring observations are ephemeral: keeping the session alive does not persist the watch or grant authority. The resume cursor is host state, kept where the adapter already keeps its alias, so a stopped session costs a resume and never a re-read.
+**Provider sessions start when something needs them.** Connect starts no per-thread provider session. A session starts on the first command for a thread, or when the thread enters the watched set; this is ADR-0005's "resume a thread when it is opened" extended to Claude and Grok, and the exception ADR-0005 records stands, because a personal chat owns its own native request channel and has no other opening step. A session reaper sweeps every five minutes and stops a session idle for thirty minutes. It never stops one with a running turn, one with a pending request, one with a confirmed live monitoring task or confirmed background work (ADR-0023), or one in the watched set. Monitoring observations are ephemeral: keeping the session alive does not persist the watch or grant authority. The resume cursor is host state, kept where the adapter already keeps its alias, so a stopped session costs a resume and never a re-read. (November 1, 2026: for Claude Code, a thread entering the watched set no longer starts a session, and the reaper's exception is the live-session set; see the amendment of that date below.)
 
 **An answer says who gave it.** Every `answer-given` event carries `{ clientId, user, transport }`, where `transport` is `ipc` for the desktop window on this machine or `socket` for a paired remote client. This is attribution, which is evidence of who answered and never authority in itself: policy records decide whether an answer counts as a grant (ADR-0004), and the local desktop window always may answer. The rule that the user answers every permission is unchanged; recording which client the user answered from is how that rule survives a second client.
 
@@ -303,6 +303,8 @@ What does not change:
 
 An adapter must know which threads changed. Every path that changes a thread's state marks the thread. Until an adapter marks its own, a shim at its boundary works the changes out by comparing each thread's record with the one it published last. That costs one check per thread, as option 1 would, and only that adapter's threads pay it.
 
+By November 9, 2026, every adapter supplies its marked thread and rest readers. The temporary comparison shim is removed. First publications and recovery after a gap still use whole snapshots.
+
 **What it means for #1457.** Zach asked for #925 first, and option 2 is close to what #1457 needs:
 - **The workspace already holds the change.** Each publish tells it exactly which threads changed, so its saves and event batch look only at those.
 - **A store worker gets the changes as they are.** #1457 moves the thread store's writes off main, and the workspace can post it the upserts, removals and events unchanged. Moving the store off main then costs in proportion to the change.
@@ -339,3 +341,166 @@ The October 23 amendment took the log's checkpoints off main and left two parts 
 - **Closing waits for a list on its way,** within closing's minute, so what the provider published behind it is in the last save.
 - **The provider is told once for a batch.** It takes the whole observation each time, so it is told when no thread the window looks at has a list on its way: a window opening many stored threads tells it as it looks and once more when the last list is in, rather than once for each.
 - **What stays on main.** A record the provider publishes for a stored thread no window is looking at, with no read on its way, still reads the list back on main, as do the adapters' handoff and the start's read of a profile whose subagent words have not moved.
+
+## Amendment: the provider switch's reads share certified activity (October 30, 2026, #1645)
+
+The October 24 amendment kept `snapshot` and every other whole result independently writable. The provider switch's
+are the exception now. Its `connect`, `snapshot`, `refreshThread` and confirmed settings results share the activity lists
+and the model catalog it holds certified, frozen, as its subscribers are handed them. Every thread record and every
+other part is still the caller's own copy.
+
+The read before every send went through `refreshThread`, and its deep copy of every thread's activity records reached
+the workspace uncertified. The workspace then merged every record of every thread again and kept the result
+uncertified, and the thread store's worker was sent those lists whole: with three long threads on screen, 76.6 MB for one
+send (`docs/perf/2026-10-30-send-read-copies.md`). A caller that would change a returned activity list or catalog in place
+now throws, as a subscriber always has. The only production caller, the workspace, builds new lists when it merges.
+`snapshot` and `workspaceSnapshot` of the workspace, ordinary `subscribe` and command replies stay writable copies.
+
+The workspace still reconciles every record a read brings, as it did when reads came as copies. Only a publication may
+take the merge it gave last time for the same certified list; at the record limit that would keep a different set of the
+oldest records. A read's record that comes out the same as the record held is the record held.
+
+## Amendment: a background turn reads its thread's records on the worker (October 30, 2026, #1645)
+
+This changes step 3's "What stays on main" above. A record a provider publishes for a stored thread no window looks at
+now reads the thread's list back on the store worker, as a window's read does. The record waits, and is merged onto the
+list once it arrives, in the order it came. Each merges as it did when the list was read on main at once: a record a read
+brought reconciles whole, as a read's does, and only the same certified list published again counts once. A window's
+read keeps its own rule, the same array counting once whatever brought it. Before, the list was read on main at once. That was every turn of a thread
+run out of view: worker swarms, delegated threads, Watcher's workers and babysat threads. At the owner's scale it held
+main about 12 ms a turn for a thread of 2,000 records (`docs/perf/2026-10-30-background-turn-readback.md`), and 0.61 s
+in the owner's recording of one such read. Nothing about the thread waits on the list but its records, which no pane
+shows. The other fields of what the provider published are taken in at once. While closing, and wherever the worker cannot
+read, the list is still read on main at once, so the last save keeps what was published.
+
+The worker keeps the list it read as the one it last holds for the thread. The thread's next save is sent as what
+changed since then, rather than whole. A merge onto a list just read back gives each record that comes out the same as
+the record read that record, as a read's merge does. A list saved, released or forgotten while a read is on its way
+replaces what the worker keeps, so main does not send changes against that read. What the store keeps is unchanged:
+each save still writes the list the workspace holds. The adapters' handoff, Watcher's recent activity and a start whose
+subagent words have not moved still read on main.
+
+## Amendment: Claude reads a transcript each second only while its thread is in use (October 30, 2026, #992)
+
+Zach decided on October 29, 2026: check every second only threads open in a pane, working, or watched by Watcher. Every
+other thread, settled or not, catches up when it is opened or sent to, with no slower sweep. A thread he comes back to
+must not open slower.
+
+Claude's adapter opened and read every saved thread's transcript every second, whether anyone used the thread or not.
+At 132 saved threads that was 3.4 to 3.8 ms of main's CPU a second on forge, at 264 it was 7.1 to 7.6 ms, and #992
+measured 18.8 ms at 132 on Windows (`docs/perf/2026-10-30-claude-transcript-poll.md`).
+
+**The poll reads only the threads in use.** Each second it reads the transcript of each thread the coordinator observes,
+which covers a pane, the active thread, a draft, Watcher's watched threads, a delegation, the follow-up queue and the
+outbox. It also reads each thread that is working: a turn, a request waiting, a live watch, background work, a
+compaction or a command mid-dispatch. And it reads each thread whose CLI did anything since the last tick, so a turn begun
+and ended between two ticks is read too. A thread that leaves those is read once more on the next tick, so the last
+lines of its turn land. A read that fails, or that finds the transcript and cannot open it, is tried again on the next
+tick, as every read was, and one that keeps failing holds up no other thread's read. A transcript nothing was written to
+since its last read is not opened: one stat says so.
+
+**Every other thread catches up from its cursor.** Its transcript is read as soon as the thread comes into view, when it
+is sent to, since a send reads the thread before anything else, and at connect, which still reads every saved thread
+once. That connect read keeps each thread's transcript cursor current, so opening a thread reads only what was written
+since. An untouched thread opens as before, reading nothing. One with work done in Claude Code outside Sotto reads that
+work as it comes into view, and shows twenty such entries 2 to 4 ms later.
+
+**What this changes for the user.** Work done in Claude Code outside Sotto on a thread nobody looks at, that Watcher does
+not watch and that is not working, shows when the thread is opened or sent to, or at the next start, rather than within
+a second. Sidebar rows of such threads show it then too. Nothing of it is lost. A send still reads the thread before it writes, so takeover refusal is unchanged. A
+whole read of the adapter, which a send's read after the prompt asks for, still reads every transcript, as before. A
+subagent's model, read from its own transcript, is read when its thread's transcript is. Codex's rollouts follow the same
+rule, read on from a saved position (ADR-0005, October 30 amendment).
+
+## Amendment: Claude Code starts when you type, send, or Watcher watches the thread (November 1, 2026, #992)
+
+Zach approved this in the plan for the second performance round: "Claude Code starts when you start typing, send, or
+Watcher watches the thread", with this ADR and ADR-0038 amended.
+
+Putting a Claude thread on screen started its Claude Code CLI, because the decision above starts a session when the
+thread enters the watched set, and a pane, the active thread and a draft are all in it. The reaper never stops a session
+in the watched set, so a CLI behind a pane stayed for as long as the pane was open. Each Claude Code CLI is 104 to 308 MB
+resident on forge (ps, October 31, 2026) and 270 to 295 MB on Windows (#992), so browsing ten saved threads held 1 to
+3 GB (`docs/perf/2026-11-01-claude-start-on-demand.md`).
+
+**A thread on screen is read, not started.** For Claude Code the watched set now decides only what it decides for memory
+and reading: the thread's transcript is read as it comes into view and each second while it is observed (the October 30
+amendment above), and its messages are held. It starts no CLI. A thread's CLI starts on any command for it (a send, an
+answer, an interrupt, a settings change, a compaction, a rewind), on a read made before acting on it (a send's, a
+review's, Watcher's), and when the user starts typing in its composer (ADR-0057's early start). One process is not a
+session and may still run for a thread on screen: a composer restored with skills chosen asks for the skills catalog, and
+Claude Code lists them in a process of its own with no session (`--no-session-persistence`), which exits once it has.
+
+**The live-session set keeps a session running.** The threads Sotto sends to unasked or waits on keep a CLI, as the whole
+watched set did: Watcher's watched threads, the threads a delegation follows, threads with a queued follow-up of the
+user's (a waiting wake-up alone still keeps none, ADR-0061), threads with an outbox entry, and a send's own thread while
+it is sent. (November 14, 2026: and a thread with a prompt of the user's on its way, from Send until it settles. A send
+that waited on its thread's lane while the user opened another thread lost its thread from the watched set before its
+outbox entry existed, so its echo was not among the messages held and the send read as unconfirmed although the provider
+took it.) `CONTEXT.md` has the term. The coordinator names the set to its host (`keepSessionsLive`) each time it names
+the watched set, just before it, and each layer passes it on the way it passes the watched set, by its own IDs; the
+workspace holds back a thread whose stored records are still on their way, as it holds back its observation. Claude
+Code's adapter starts a CLI for each thread in the set, starts only these at connect, four at a time as before, starts
+only these again after a client update (ADR-0038), and its reaper never stops one of them. Every thread in the set is
+also observed, so its transcript is read as before.
+
+**Other providers are unchanged.** Codex, Grok Build, Devin and the rest do not take the set and start a session for
+every observed thread, as before. A Claude adapter that has not been told a live-session set, such as one a test drives
+directly, keeps the old rule too.
+
+**What this changes for the user.** Opening a Claude thread shows its messages as before and starts nothing. A CLI behind
+a pane, started by typing or a send, stops after thirty idle minutes like any idle session; nothing on screen changes,
+and typing starts it again. The cost is the first send to a thread that was opened and sent to without typing: it pays
+the CLI's start inside the send, 1.0 to 1.5 s on Claude Code 2.1.289 (`docs/perf/2026-10-06-early-start.md`). Typing,
+pasting and dictating into the composer all start the CLI early, because each is an edit of the composer; dictation does
+so when its words land, so a send pressed straight after still waits for most of the start. A next prompt taken with Tab,
+and words that Screenshot to message puts in the composer, are not edits and start nothing early. What the CLI says as
+it starts now comes when the user types or sends rather than when the thread is opened: the user's own Claude Code hooks
+and MCP servers start then, Claude Code's question about compacting an old session it resumes is asked then, and whether
+the client offers manual compaction is learnt then; until it is, the pane offers Compact context, as it always did for a
+thread nobody had opened.
+
+Measured in `docs/perf/2026-11-01-claude-start-on-demand.md` and guarded by `tests/integration/claudeStartOnDemand.test.ts`.
+
+## Amendment: the workspace leaves out a record its own list has cut (November 8, 2026, #2330)
+
+A provider and the workspace each keep a thread's newest 2,000 records, and the workspace merges the provider's list onto
+its own. A record the workspace does not hold is new to it and takes a sequence past every record held. Once the two
+lists differ by one record, as when Claude takes back a thinking row it read as narration, which the workspace's merge
+keeps, the workspace cuts an old record the provider still lists first. The next merge took that record for new and
+numbered it past the newest, which cut a newer one the provider still held, and the next merge did the same with more,
+until a thread on forge held 1,119 steps from hours earlier numbered past its real newest. The cap then cuts the real
+newest steps first, and the iPhone opened that thread on one message (#2328).
+
+Once its list has cut records, the workspace now leaves out of a merge every record the provider lists before the first
+record it holds: those are older than every record it keeps, so it has already cut them. A list has cut records when it
+is at the limit or its first record is marked cut, as it stays when a record is later taken out of it. One the provider
+lists first that is known to have started after that held record is new, as when a provider merges history under a
+record it streamed, and merges as before. A list that has cut nothing merges as before. A thread whose order was
+scrambled before this keeps that order: this change repairs none.
+
+## Amendment: what Show earlier messages brings from the store shows above the reader (November 9, 2026, #214)
+
+Once a pane shows every message it holds, **Show earlier messages** asks the store for the window before them. That press let go of the first row the pane kept, so when the older messages arrived the pane fell back to its newest 80: none of what arrived showed, and rows the reader had were taken away. Zach chose, from the prototype kept at the tag `prototype/show-earlier-messages`, that the press shows what arrived ("B. Show what arrived"), over keeping the rows as they were with the arrivals hidden above and counted on the button. The pane now keeps its rows while the store answers, shows every message that arrives above the oldest one it held, and holds the reader on the message they were reading.
+
+## Amendment: the message scrubber's read runs on the worker (November 17, 2026)
+
+This changes the October 26 amendment's "A read whose caller can wait waits until the worker has committed what was
+posted for that thread, then reads" for one read: the prompts the message scrubber marks above a pane's window
+(ADR-0109). It still waits for what was posted for its thread, then goes to the store worker behind every write sent
+before it, and the worker runs the query and answers with the prompts. On November 17, 2026 the owner's main stopped for
+4.3 s while a pane opened, and the stop ended inside this query on main: a read that takes a few milliseconds on a copy
+of the owner's 1.5 GB store held main at least 1.8 s on the live file. Off main, a store that answers slowly holds the
+worker and the scrubber's marks, not the window. While writes wait unsent, or where the worker cannot run, it reads on
+main as before; a worker that goes before answering is waited out, and main reads behind what it finishes.
+
+Main's other reads of the store stay on main. Each query main's connection runs once the store is open (a prepared
+statement's `get` or `all`) that takes 250 ms or more is noted, by its query and how long it took, in `store-read-diagnostics.jsonl` in Sotto's data folder, since main's log reaches no file in a packaged
+build and a hang recording cannot see inside a native call. The query is Sotto's own, with every value a parameter, so a
+line holds nothing a thread said. The numbers are in `docs/perf/2026-11-17-store-reads-off-main.md`.
+
+## Amendment: subagent classifications keep placement and timing (December 1, 2026)
+
+The September 20, 2026 retained-subagent amendment stripped every field outside the classification skeleton when writing subagent activity to `threads.sqlite`, `workspace.json` fallback and `subagent_classifications`, including `afterMessageId`, `startedAt`, `completedAt`, `timingSource` and `durationMs`. Without an anchor or timestamps, persisted subagent records lost their place in the transcript on reload and read `Time not recorded`.
+
+Text-free subagent classifications (`subagentActivityClassification`) now retain those five structural fields (`afterMessageId`, `startedAt`, `completedAt`, `timingSource` and `durationMs`) alongside the observational identities and parent link. All provider-authored words (`title`, `text`, `command`, `cwd`, `output`, `error`, `changes`, `steps`, and child `title`, `description`, `prompt`, `message` and `model`) remain exclusively in `subagents.sqlite` as before, subject to the October 19, 2026 recovery exception when the sub-agent roster cannot take or flush them and the ordinary store keeps the unstripped records until a later start moves them.

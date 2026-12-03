@@ -9,7 +9,8 @@ export function blockSpellcheckDictionaryDownloads(
   session.setSpellCheckerDictionaryDownloadURL('data:,')
 }
 
-export type RendererRole = 'main' | 'widget'
+/** The popup's window (ADR-0181) is its own role: it may call only the channels that name it. */
+export type RendererRole = 'main' | 'widget' | 'popup'
 
 export type RendererSource =
   | Readonly<{ kind: 'url'; value: string }>
@@ -23,6 +24,20 @@ export interface CommandLineAdapter {
 export function disableDnsPrefetching(commandLine: CommandLineAdapter & { getSwitchValue(key: string): string }): void {
   const existing = commandLine.getSwitchValue('blink-settings')
   commandLine.appendSwitch('blink-settings', `${existing ? `${existing},` : ''}dnsPrefetchingEnabled=false`)
+}
+
+/**
+ * The Chromium features Sotto turns off, before the app is ready, keeping any the caller turned off already: one
+ * `disable-features` switch, as Chromium takes only the last. Hidden browser captures need a native surface on
+ * Windows (ADR-0020). The back-forward cache is off everywhere: a document it gives back keeps its script and its
+ * fields, and the browser takes every document its `did-navigate` reports as a new one, which a typed secret's rules
+ * hold only while that is so (ADR-0222, decision 12).
+ */
+export function disableChromiumFeatures(commandLine: CommandLineAdapter & { getSwitchValue(key: string): string }, platform: NodeJS.Platform): void {
+  const disabled = new Set(commandLine.getSwitchValue('disable-features').split(',').filter(Boolean))
+  if (platform === 'win32') disabled.add('CalculateNativeWinOcclusion')
+  disabled.add('BackForwardCache')
+  commandLine.appendSwitch('disable-features', [...disabled].join(','))
 }
 
 /**
@@ -64,7 +79,7 @@ function isTrustedDevelopmentRenderer(url: URL): boolean {
     hostname === '[::1]' ||
     hostname === '::1'
   const isKnownDocument =
-    url.pathname === '/index.html' || url.pathname === '/widget.html'
+    url.pathname === '/index.html' || url.pathname === '/widget.html' || url.pathname === '/popup.html'
 
   return (
     (url.protocol === 'http:' || url.protocol === 'https:') &&

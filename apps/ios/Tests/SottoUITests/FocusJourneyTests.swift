@@ -1,4 +1,5 @@
 import XCTest
+import UIKit
 
 /// Runs the real SwiftUI hierarchy with isolated, in-memory host data. No host or account is used.
 @MainActor final class FocusJourneyTests: XCTestCase {
@@ -25,16 +26,20 @@ import XCTest
     }
 
     /// Starts a fresh copy of Sotto with these arguments once any earlier copy has stopped, and waits for Threads.
-    private func launch(_ arguments: [String]) {
+    private func launch(_ arguments: [String], opensOnThreads: Bool = true) {
         if appIsRunning {
             app.terminate()
             XCTAssertTrue(app.wait(for: .notRunning, timeout: 20), "The earlier copy of Sotto must stop before the next launch")
         }
         // The journeys read English labels, so Sotto runs in English whatever the simulator's language (ADR-0123).
         app.launchArguments = arguments + ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        // No copy of the app's log lines on its stderr. XCTest answers each look from inside the app and logs every
+        // attribute it reads there; with Xcode's copy to stderr on, each line was a write the app's main thread waited on,
+        // and on CI's loaded runners one look took 10 to 30 seconds and failed a different journey each run (#2067).
+        app.launchEnvironment["OS_ACTIVITY_DT_MODE"] = "NO"
         app.launch()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 30), "Sotto must come to the foreground after launch")
-        XCTAssertTrue(app.textFields["thread-search"].waitForExistence(timeout: 20))
+        if opensOnThreads { XCTAssertTrue(app.textFields["thread-search"].waitForExistence(timeout: 20)) }
         waitForRenderedOrientation(landscape: false)
     }
 
@@ -69,15 +74,15 @@ import XCTest
         for attempt in 0..<40 {
             if element.exists && element.isHittable && !fullyVisible { return }
             // A full-window fling can skip a whole card. Keep each drag inside the foreground
-            // scroll view, clear of the pinned search/header and the floating system tab bar.
+            // scroll view, clear of the pinned search/header and the tabs' bar.
             guard let scroll = app.scrollViews.allElementsBoundByIndex.last(where: { $0.isHittable }) else {
                 steps.append("No hittable scroll view on attempt \(attempt)")
                 break
             }
             let window = app.windows.firstMatch
             var visible = scroll.frame.intersection(window.frame)
-            let tab = app.tabBars.firstMatch
-            if tab.exists && tab.isHittable && tab.frame.minY > visible.minY {
+            let tab = app.tab("Threads")
+            if tab.exists && tab.frame.minY > visible.minY {
                 visible.size.height = min(visible.maxY, tab.frame.minY) - visible.minY
             }
             guard !visible.isNull, visible.width > 20, visible.height > 40 else {
@@ -104,7 +109,10 @@ import XCTest
             let distance = min(120, visible.height * 0.3)
             let direction: CGFloat = down ? 1 : -1
             let origin = window.coordinate(withNormalizedOffset: .zero)
-            let x = visible.midX - window.frame.minX
+            // Drag in the page's leading margin, where no control sits: a drag that starts on a slider moves the slider,
+            // not the page. Settings' Glow slider came to sit under the viewport's middle once Glass added a third row of
+            // theme tiles, and forty drags in a row moved only the slider (#1752).
+            let x = visible.minX + 10 - window.frame.minX
             let y = visible.midY - window.frame.minY
             let start = origin.withOffset(CGVector(dx: x, dy: y - direction * distance / 2))
             let end = origin.withOffset(CGVector(dx: x, dy: y + direction * distance / 2))
@@ -175,9 +183,9 @@ import XCTest
     }
     private func back() {
         let button = app.navigationBars.buttons.element(boundBy: 0)
-        XCTAssertTrue(button.waitForExistence(timeout: 5))
+        XCTAssertTrue(button.waitForExistence(timeout: 30))
         let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in button.isHittable }, object: nil)
-        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 5), .completed,
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 30), .completed,
                        "Back must be hittable after a request sheet closes")
         button.tap()
     }
@@ -185,19 +193,49 @@ import XCTest
     /// the tap reports success and the app never sees it (#1320). So when nothing has happened after a first look and
     /// `untouched` says the control still reads as it did before the press, it is pressed once more; `untouched` keeps a
     /// press that only landed late from being undone by the second.
+    ///
+    /// The first wait running out doesn't say the press was lost. Just after a sheet or menu opens, one look at the app can
+    /// take 7 to 30 seconds on CI, so the eight seconds can end inside the one look the wait made (#2107). Pressing again
+    /// then shut the menu the first press had opened, or failed on a control the new sheet now covered (#2090). So before
+    /// pressing again, `done` is looked at once more, and the control must still be there to press, not covered.
     @discardableResult
     private func press(_ control: XCUIElement, until done: NSPredicate, timeout: TimeInterval = 20,
                        untouched: () -> Bool = { true }) -> XCTWaiter.Result {
         control.tap()
         let first = XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: done, object: nil)], timeout: min(8, timeout))
-        if first == .completed { return first }
-        if untouched() { control.tap() }
+        if first == .completed || done.evaluate(with: nil) { return .completed }
+        if untouched() && control.exists && control.isHittable { control.tap() }
         return XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: done, object: nil)], timeout: timeout)
+    }
+    /// Presses one of a question's answers and waits for it to read as chosen. The app marks it on its next update, and with
+    /// Watcher writing above the card that update can come after a look made straight after the tap: twice on CI the answer
+    /// read unchosen 0.01 seconds after the app went idle (#1948).
+    private func choose(_ answer: XCUIElement, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(press(answer, until: NSPredicate { _, _ in answer.isSelected }), .completed, "The chosen answer is marked",
+                       file: file, line: line)
     }
     /// Generous on purpose: it ends as soon as the element goes, and a loaded CI simulator can take seconds just to look.
     private func waitUntilGone(_ element: XCUIElement, timeout: TimeInterval = 20) -> Bool {
         let gone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: element)
         return XCTWaiter.wait(for: [gone], timeout: timeout) == .completed
+    }
+
+    /// Whether the box has come to the shape asked for: small with its words in the row of buttons, full with them over it.
+    /// The pill only fades (it keeps its place, and its sheet), so XCUITest finds it either way and can't say which.
+    /// Generous on purpose: on CI's SE one look at the two frames took over four seconds, and a five second deadline ran
+    /// out during the first look with the box already small. It is never reached when the box is right.
+    private func waitForReplyBox(small: Bool, words: XCUIElement, timeout: TimeInterval = 30) -> Bool {
+        let mic = byID("dictate")
+        var seen = "nothing read"
+        let shaped = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            let wordsFrame = words.frame, micFrame = mic.frame
+            seen = "words \(wordsFrame), mic \(micFrame)"
+            guard !wordsFrame.isEmpty, !micFrame.isEmpty else { return false }
+            return small ? wordsFrame.minY >= micFrame.minY : wordsFrame.maxY <= micFrame.minY + 1
+        }, object: nil)
+        let reached = XCTWaiter.wait(for: [shaped], timeout: timeout) == .completed
+        if !reached { explain(small ? "reply-box-not-small" : "reply-box-not-full", seen) }
+        return reached
     }
 
     // MARK: The open thread
@@ -278,24 +316,38 @@ import XCTest
     // MARK: Journeys
 
     func testCreateThreadInAKnownProject() {
-        launch(Self.fixture)
+        launch(Self.fixture + ["--ui-thread-settings"])
         app.buttons["new-thread"].tap()
+        // With only the laptop online, New thread starts on its projects (#1856); the computer's chip still opens the list.
+        let project = app.buttons["new-thread-project-sotto"]
+        XCTAssertTrue(project.waitForExistence(timeout: 5), "With one computer online, New thread opens on its projects")
+        app.buttons["new-thread-change-computer"].tap()
         let offline = app.buttons["new-thread-computer-22222222-2222-4222-8222-222222222222"]
         XCTAssertTrue(offline.waitForExistence(timeout: 5))
         XCTAssertFalse(offline.isEnabled)
         capture("new-thread-computers-dark")
         app.buttons["new-thread-computer-\(laptop)"].tap()
-        let project = app.buttons["new-thread-project-sotto"]
         XCTAssertTrue(project.waitForExistence(timeout: 5))
         project.tap()
         let open = app.buttons["open-new-thread"]
         XCTAssertTrue(open.waitForExistence(timeout: 5))
         XCTAssertTrue(open.isEnabled)
+        let speed = app.buttons["new-thread-speed"]
+        reveal(speed)
+        XCTAssertEqual(speed.value as? String, "Standard")
+        speed.tap()
+        let ultra = menuItem("Ultra fast")
+        XCTAssertTrue(ultra.waitForExistence(timeout: 5))
+        XCTAssertTrue(menuItem("Fast").exists)
+        capture("new-thread-speed-menu")
+        ultra.tap()
+        XCTAssertEqual(waitForValue(speed, "Ultra fast"), .completed)
         capture("new-thread-options-dark")
         open.tap()
         let title = byID("thread-title")
         XCTAssertTrue(title.waitForExistence(timeout: 5))
         XCTAssertEqual(title.label, "New thread")
+        XCTAssertEqual(waitForValue(byID("thread-settings"), containing: "Ultra fast"), .completed)
         capture("new-thread-conversation-dark")
     }
 
@@ -310,6 +362,9 @@ import XCTest
         XCTAssertTrue(search.waitForExistence(timeout: 5))
         search.tap()
         let keyboard = app.keyboards.firstMatch
+        // On CI's large simulator a tap once left the field without the keyboard (PR #1657). This journey is about Return,
+        // so the field is tapped once more; the scroll journey still holds a single tap to opening it.
+        if !keyboard.waitForExistence(timeout: 5) { search.tap() }
         XCTAssertTrue(keyboard.waitForExistence(timeout: 5), "Search opens the keyboard")
         search.typeText("Sim")
         search.typeText("\n")
@@ -317,12 +372,12 @@ import XCTest
     }
 
     private func browseANewFolder() {
-        app.tabBars.buttons["Settings"].tap()
+        app.tab("Settings").tap()
         app.buttons["setting-light"].tap()
-        app.tabBars.buttons["Threads"].tap()
+        app.tab("Threads").tap()
         app.buttons["new-thread"].tap()
-        app.buttons["new-thread-computer-\(laptop)"].tap()
         let browse = app.buttons["browse-project-folder"]
+        XCTAssertTrue(browse.waitForExistence(timeout: 5), "With one computer online, New thread opens on its projects")
         reveal(browse); browse.tap()
         let filter = app.textFields["folder-filter"]
         XCTAssertTrue(filter.waitForExistence(timeout: 5))
@@ -366,10 +421,10 @@ import XCTest
 
     func testFocusSearchAndNavigation() {
         launch(Self.fixture)
-        XCTAssertTrue(app.tabBars.buttons["Threads"].isSelected)
-        XCTAssertFalse(app.tabBars.buttons["Needs you"].exists)
-        XCTAssertTrue(app.tabBars.buttons["Computers"].exists)
-        XCTAssertTrue(app.tabBars.buttons["Settings"].exists)
+        XCTAssertTrue(app.tab("Threads").isSelected)
+        XCTAssertFalse(app.tabButtons["Needs you"].exists)
+        XCTAssertTrue(app.tab("Computers").exists)
+        XCTAssertTrue(app.tab("Settings").exists)
         XCTAssertTrue(row("release").exists)
         let search = app.textFields["thread-search"]
         let restingTop = search.frame.minY
@@ -387,16 +442,16 @@ import XCTest
         reveal(settled)
         XCTAssertTrue(!search.exists || search.frame.minY < restingTop - 40, "Search scrolls away with the list, as one sheet")
 
-        // Search's keyboard closes on a tap outside the field, and on scrolling the list. The summary above search is
-        // somewhere to tap that does nothing else.
-        let counts = byID("thread-counts")
-        reveal(counts, swipingDown: true)
+        // Search's keyboard closes on a tap outside the field, and on scrolling the list. The Needs you heading under
+        // search is somewhere to tap that does nothing else.
+        let heading = byID("threads-heading-needs")
+        reveal(heading, swipingDown: true)
         reveal(search)
         let keyboard = app.keyboards.firstMatch
         search.tap()
         XCTAssertTrue(keyboard.waitForExistence(timeout: 5), "Search opens the keyboard")
-        XCTAssertTrue(counts.isHittable)
-        counts.tap()
+        XCTAssertTrue(heading.isHittable)
+        heading.tap()
         XCTAssertTrue(waitUntilGone(keyboard), "A tap outside search closes its keyboard")
         search.tap()
         XCTAssertTrue(keyboard.waitForExistence(timeout: 5), "Search opens the keyboard again")
@@ -477,7 +532,7 @@ import XCTest
         reveal(app.buttons["Not now"])
         app.buttons["Not now"].tap()
         back()
-        let computers = app.tabBars.buttons["Computers"]
+        let computers = app.tab("Computers")
         XCTAssertTrue(computers.waitForExistence(timeout: 5), "Back restores the main tabs")
         computers.tap()
         XCTAssertTrue(app.buttons["Try reaching Studio Mac again"].waitForExistence(timeout: 5))
@@ -486,7 +541,9 @@ import XCTest
 
     /// A long thread whose messages arrive a moment after it opens shows its end at once. On the phone a thread sometimes
     /// opened black until scrolled; a lazy list landing over rows it had not drawn is the likely cause. The simulator did
-    /// not reproduce it, so this journey guards the end of a long thread rather than proving the fix.
+    /// not reproduce it, so this journey guards the end of a long thread rather than proving the fix. The page lays out
+    /// only the latest ten turns whole and makes the thirty before them as they scroll into view (#1702), so the first
+    /// turn is not made yet.
     func testALongThreadShowsItsEndWithoutAScroll() {
         launch(["--ui-fixture", "--reset-ui-preferences", "--ui-long-thread", "--ui-slow-detail"])
         let thread = row("drives")
@@ -498,13 +555,320 @@ import XCTest
         let end = byID("steps-run-long-final")
         // The last reply is taller than the screen, so its heading sits above the view at the end; its closing command
         // is what must be on screen.
-        let last = threadText("python compare_drives.py --option 12 --report")
+        let last = threadText("python compare_drives.py --option 40 --report")
         waitForEnd(end, last: last, above: reply, "A long thread opens showing its end, with no scroll needed")
+        XCTAssertFalse(threadText("python compare_drives.py --option 1 --report").exists,
+                       "The turns before the latest ten are made as they scroll into view, not when the thread opens")
         capture("thread-long-open")
     }
 
-    /// Thread page B: the conversation opens at its end and stays there while the reply keyboard opens and closes; the
-    /// title block and Git chips scroll away with it; messages read as Markdown blocks.
+    /// Show earlier messages in a step window shows the messages it brings (ADR-0194). The computer answers at the revision
+    /// the phone already holds, and the page kept its rows by revision, so on the phone a press took the count under the
+    /// button down and brought nothing new into view until the thread next changed (Zach, November 12, 2026). The fixture
+    /// opens the long thread on its newest ten turns and answers the press with the whole thread at the same revision.
+    func testShowEarlierMessagesShowsWhatItBrings() {
+        launch(Self.fixture + ["--ui-long-thread", "--ui-step-window"])
+        let thread = row("drives")
+        reveal(thread)
+        thread.tap()
+        XCTAssertTrue(byID("thread-reply").waitForExistence(timeout: 5))
+        let show = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Show earlier messages")).firstMatch
+        XCTAssertTrue(show.waitForExistence(timeout: 10), "A thread opened on a step window offers Show earlier messages")
+        // The window's ten turns stand about 15,000 points tall on the large iPhone, more than the slow drags below cover,
+        // so quick flicks bring the button near first (run 43370485698).
+        let conversation = app.scrollViews.containing(.staticText, identifier: "thread-title").firstMatch
+        for _ in 0..<30 where show.frame.maxY < threadTop - 600 { conversation.swipeDown(velocity: .fast) }
+        scrollThread(to: show, towardStart: true)
+        XCTAssertTrue(show.isHittable, "Show earlier messages can be pressed at the top of the thread")
+        // The questions above the window, the thread's first thirty: the press brings them. The page now opens on them
+        // from the oldest, at the top where the reader pressed, so which of them is made depends on where it lands.
+        let brought = conversation.descendants(matching: .any)
+            .matching(NSPredicate(format: "label MATCHES %@", "Compare drive option ([1-9]|[12][0-9]|30) with .*")).firstMatch
+        XCTAssertFalse(brought.exists, "The window opens without the turns above it")
+        let pressed = Date()
+        show.tap()
+        let shown = brought.waitForExistence(timeout: 20)
+        print("show-earlier-journey: \(shown ? "shown" : "not shown") \(String(format: "%.1f", Date().timeIntervalSince(pressed))) s after the press")
+        if !shown { explain("show-earlier-not-shown", "No question from above the window came into the page") }
+        XCTAssertTrue(shown, "Show earlier messages shows the turns it brought above the window")
+        XCTAssertTrue(waitUntilGone(show, timeout: 10), "With the whole thread here, nothing more is offered")
+        capture("thread-show-earlier")
+    }
+
+    /// A row's long press offers Settle, as a thread's ••• does; it acts at once, and its confirmation offers Undo (#1859).
+    func testARowsLongPressOffersSettle() {
+        launch(Self.fixture)
+        let recent = row("shortcuts")
+        reveal(recent)
+        recent.press(forDuration: 1.0)
+        XCTAssertTrue(app.buttons["Settle"].waitForExistence(timeout: 5), "A Recent row's long press offers Settle")
+        capture("row-menu-settle")
+    }
+
+    /// The Settled shelf draws its rows itself, so its long press is checked on its own: Restore, for a thread the user settled.
+    func testASettledRowsLongPressOffersRestore() {
+        launch(Self.fixture)
+        let settled = app.buttons["settled-threads"]
+        reveal(settled)
+        settled.tap()
+        let notes = row("notes")
+        reveal(notes)
+        notes.press(forDuration: 1.0)
+        XCTAssertTrue(app.buttons["Restore"].waitForExistence(timeout: 5), "A settled row's long press offers Restore")
+        capture("row-menu-restore")
+    }
+
+    /// A thread whose turns carry pictures keeps a reader at its end once they are there: while its pictures and photos
+    /// load, after reading back up past turns whose tiles let go of their pictures and dragging down again, and while a
+    /// reply streams. On the phone such a thread kept snapping back up to one spot and would not let the reader reach its
+    /// end (Zach, November 1, 2026). Its messages arrive a moment after it opens, as from a computer.
+    ///
+    /// Where the end sits is read from the page's own layout (`--ui-end-probe`): in this long page an element's
+    /// accessibility frame lagged its layout by up to thousands of points.
+    func testAThreadWithPicturesStaysAtItsEnd() { picturesStayAtTheEnd(streaming: false) }
+    func testAThreadWithPicturesStaysAtItsEndWhileAReplyStreams() { picturesStayAtTheEnd(streaming: true) }
+
+    /// A reader up among a picture thread's runs stays where they are while the thread works, and the page holds to their
+    /// finger while they drag it. On the phone such a thread threw its reader to another picture and would not let them
+    /// scroll (Zach, November 2026): each update handed every run's grid its steps again, and a grid given them laid its
+    /// unmade rows out afresh, so the page above the reader grew by thousands of points in one frame while its offset
+    /// stood still. No element here would show that, as an offset alone does not, so the app walks the thread itself
+    /// (`Bench.swift`) and reports the page's offset and height each frame and what the screen shows each second; this
+    /// journey reads that report and is the finger. A picture landing adds one row, under 200 points on any phone.
+    func testAPictureThreadStaysStillUnderItsReader() throws {
+        continueAfterFailure = true
+        let report = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("picture-page-\(UUID().uuidString).json")
+        app.launchEnvironment["SOTTO_BENCH_FILE"] = report.path
+        launch(Self.fixture + ["--ui-pictures", "--bench-threads", "30", "--bench-turns", "4", "--bench-chunks", "1",
+                               "--bench-journey", "pictures", "--bench-pictures", "full", "--bench-row-frames"], opensOnThreads: false)
+        let window = app.windows.firstMatch
+        let size = window.frame.size
+        let read = { () -> [String: Any]? in
+            (try? Data(contentsOf: report)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        }
+        let reached = { (phase: String) -> Bool in
+            let deadline = Date().addingTimeInterval(420)
+            while Date() < deadline {
+                if read()?["phase"] as? String == phase { return true }
+                Thread.sleep(forTimeInterval: 0.25)
+            }
+            return false
+        }
+        guard reached("finger") else { return XCTFail("The journey never reached the finger's turn; it stood at \(read()?["phase"] ?? "no report")") }
+
+        // Three drags up the page and three back as the thread goes on working. The app reads what each did.
+        let distance: CGFloat = 180
+        // Stay in the page's empty margin. A press over reply text can select words and open Add to prompt instead of
+        // scrolling (run 42170206822, attempt 2); then the five remaining drags are compared with six directions.
+        let x = size.width - 8, middle = size.height * 0.45
+        let origin = window.coordinate(withNormalizedOffset: .zero)
+        let towardEnd = [false, false, false, true, true, true]
+        for down in towardEnd {
+            Thread.sleep(forTimeInterval: 1)
+            let direction: CGFloat = down ? -1 : 1
+            origin.withOffset(CGVector(dx: x, dy: middle - direction * distance / 2))
+                .press(forDuration: 0.05, thenDragTo: origin.withOffset(CGVector(dx: x, dy: middle + direction * distance / 2)),
+                       withVelocity: .slow, thenHoldForDuration: 0.15)
+        }
+        Thread.sleep(forTimeInterval: 1.2)
+        FileManager.default.createFile(atPath: report.path + ".done", contents: nil)
+        XCTAssertTrue(reached("finished"), "The journey must finish")
+
+        let phases = read()?["phases"] as? [String: [String: Any]] ?? [:]
+        func page(_ phase: String, _ name: String) -> Double { (phases[phase]?["page"] as? [String: Any])?[name] as? Double ?? -1 }
+        func note(_ phase: String, _ name: String) -> Double { phases[phase]?[name] as? Double ?? -1 }
+        for (phase, what) in [("hold-mid", "held still in the thread's middle"), ("working-mid", "held among older runs while the thread works"),
+                              ("working-live", "held inside the growing run while the thread works")] {
+            let pixels = note(phase, "pixelsChangedFromFirstPct"), step = page(phase, "biggestHeightStep"), moved = page(phase, "biggestOffsetStep")
+            let looks = note(phase, "looks")
+            print("[picture page] \(phase): pixels \(pixels)% over \(Int(looks)) looks, height step \(step) offset step \(moved) height changes \(page(phase, "heightChanges"))")
+            XCTAssert(looks >= 3, "A reader \(what) must be looked at; \(Int(looks)) looks were set against the first")
+            XCTAssert((0...5).contains(pixels), "A reader \(what) must see the same screen; \(pixels)% of its pixels changed")
+            XCTAssert((0...200).contains(step), "A reader \(what) must not have the page swing; its height stepped \(step) points in a frame")
+            XCTAssert((0...1).contains(moved), "A reader \(what) must not be moved; the offset stepped \(moved) points in a frame")
+        }
+        let fingerPage = phases["finger"]?["page"] as? [String: Any]
+        let drags = fingerPage?["drags"] as? [[String: Double]] ?? []
+        for big in fingerPage?["swings"] as? [[String: Double]] ?? [] { print("[picture page] finger swing \(big)") }
+        // A drag must move the page its way, and while the finger drags, the row under it must stay under it: a row above
+        // measured late, or the page swinging, would slide it against the finger. How far the page goes is not the measure
+        // (#2211). The scroll view follows from the first touch the main thread hands it, and with the thread working, a
+        // Debug build on a runner sits 200 to 400 ms on a frame, so the page took up drags of 180 points only once the
+        // finger was as much as 57 points along, then followed it to the point. A third of the drag is the least it must follow.
+        XCTAssertEqual(drags.count, towardEnd.count, "Every drag must move the page; it followed \(drags.count) of \(towardEnd.count)")
+        for (drag, down) in zip(drags, towardEnd) {
+            let moved = (drag["moved"] ?? 0) * (down ? 1 : -1)
+            print("[picture page] drag \(down ? "down" : "up") moved \(Int(moved))")
+            XCTAssert(moved > Double(distance) / 3, "A drag of \(Int(distance)) points must move the page its way; it moved \(Int(moved))")
+        }
+        // Each drag frame by frame (`PageWatch.dragFrames`): how far the row under the finger slid against the finger while
+        // it dragged, and how far rows above it changing height moved it in the page. Eight points is the most a drag
+        // slid in thirty; a row measured late or a picture landing above moves one by 120 or more.
+        let watched = fingerPage?["dragFrames"] as? [[[Double]]] ?? []
+        XCTAssertEqual(watched.count, towardEnd.count, "Every drag must be watched frame by frame; \(watched.count) of \(towardEnd.count) were")
+        for (index, frames) in watched.enumerated() {
+            var slid = 0.0, worst = 0.0, above = 0.0, held = 0
+            for (a, b) in zip(frames, frames.dropFirst()) where a[5] >= 0 && b[5] >= 0 {
+                above += b[5] - a[5]
+                // From a frame with the finger on the glass to the next, the lift's included and a coast after it not, as
+                // no finger moves it. A lift late in a busy frame can leave the page coasting 130 points (#2211).
+                guard a[1] == 1, b[1] != 2 else { continue }
+                let slide = (b[5] - a[5]) - (b[2] - a[2]) - (b[4] - a[4])
+                slid += slide; worst = max(worst, abs(slide)); held += 1
+            }
+            print("[picture page] drag \(index + 1) frames: slid \(Int(slid.rounded())) against the finger (worst frame \(Int(worst.rounded()))), "
+                  + "row moved \(Int(above.rounded())) in the page, over \(held) frames")
+            let stayed = held > 0 && abs(slid) <= 40 && worst <= 40
+            XCTAssert(stayed, "Under a dragging finger the page must stay put; over \(held) frames the row under the finger slid "
+                      + "\(Int(slid.rounded())) points against it, \(Int(worst.rounded())) in one frame")
+            if !stayed {
+                for frame in frames {
+                    print("[picture page] drag \(index + 1) frame " + frame.map { String(format: "%.1f", $0) }.joined(separator: " "))
+                }
+            }
+        }
+        let swing = page("finger", "biggestHeightStep")
+        print("[picture page] finger: height step \(swing) height changes \(page("finger", "heightChanges"))")
+        XCTAssert((0...200).contains(swing), "Under a finger the page must not swing; its height stepped \(swing) points in a frame")
+
+        if let data = try? Data(contentsOf: report) {
+            let attachment = XCTAttachment(data: data, uniformTypeIdentifier: "public.json")
+            attachment.name = "picture-page-report"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+        try? FileManager.default.removeItem(at: report)
+        try? FileManager.default.removeItem(atPath: report.path + ".done")
+    }
+
+    private func picturesStayAtTheEnd(streaming: Bool) {
+        launch(Self.fixture + ["--ui-long-thread", "--ui-pictures", "--ui-slow-detail", "--ui-end-probe"] + (streaming ? ["--ui-streaming"] : []))
+        let thread = row("drives")
+        reveal(thread)
+        thread.tap()
+        let reply = byID("thread-reply")
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        XCTAssertTrue(byID("steps-run-long-final").waitForExistence(timeout: 10), "The long thread's messages arrive")
+        holdsTheEnd("pictures-open", "Opened at its end, the thread stays there while the pictures and photos near it load")
+
+        // Back up past the latest turns' pictures, so the tiles at the end let go of theirs, then down again by dragging,
+        // as a reader does, until the end is in view, and once more against it so the page rests there.
+        for _ in 0..<12 { dragThread(towardEnd: false, above: reply) }
+        capture("thread-pictures-read-back")
+        XCTAssertTrue(endProbe().away, "Reading back up leaves the end, and nothing pulls the reader down (" + endProbe().words + ")")
+        var drags = 0
+        while !endProbe().atEnd && drags < 40 { dragThread(towardEnd: true, above: reply); drags += 1 }
+        XCTAssertTrue(endProbe().atEnd, "Dragging down reaches the thread's end (" + endProbe().words + ")")
+        dragThread(towardEnd: true, above: reply)
+        holdsTheEnd("pictures-returned", "Back at its end, the thread stays there while its pictures load again")
+    }
+
+    /// Where the conversation's end, the reply box's top and the bar's bottom sit, as the page lays them out, and whether
+    /// the end is whole on screen above the reply box, or well below it, where reading back up leaves it.
+    private func endProbe() -> (atEnd: Bool, away: Bool, words: String) {
+        let probe = byID("thread-end-probe")
+        guard probe.exists else { return (false, false, "no probe") }
+        let words = probe.label
+        let numbers = words.split(separator: " ").compactMap { Double($0) }
+        guard numbers.count == 3 else { return (false, false, words) }
+        let end = numbers[0], dock = numbers[1], bar = numbers[2]
+        return (end <= dock + 1 && end > bar, end > dock + 400, "end \(Int(end)), dock top \(Int(dock)), bar bottom \(Int(bar))")
+    }
+
+    /// Drags the thread once from the middle of the conversation, slowly enough not to fling: toward its end, or back
+    /// toward its start.
+    private func dragThread(towardEnd: Bool, above dock: XCUIElement) {
+        let window = app.windows.firstMatch
+        let origin = window.coordinate(withNormalizedOffset: .zero)
+        let top = threadTop + 16, bottom = dock.frame.minY - 32
+        let distance = min(220, (bottom - top) * 0.45)
+        let x = window.frame.width - 32, middle = (top + bottom) / 2 - window.frame.minY
+        let direction: CGFloat = towardEnd ? -1 : 1
+        origin.withOffset(CGVector(dx: x, dy: middle - direction * distance / 2))
+            .press(forDuration: 0.05, thenDragTo: origin.withOffset(CGVector(dx: x, dy: middle + direction * distance / 2)),
+                   withVelocity: .slow, thenHoldForDuration: 0.15)
+    }
+
+    /// Waits for the conversation's end to come into view above the reply box, then reads it for six seconds more: every
+    /// reading must find it there. A page pulled back up leaves the end under the box or off the screen.
+    private func holdsTheEnd(_ name: String, _ message: String) {
+        var readings: [String] = []
+        let started = Date()
+        func shown() -> Bool {
+            let probe = endProbe()
+            readings.append(String(format: "%.1f s: ", Date().timeIntervalSince(started)) + probe.words)
+            return probe.atEnd
+        }
+        var inARow = 0
+        while inARow < 2 && Date().timeIntervalSince(started) < 30 {
+            inARow = shown() ? inARow + 1 : 0
+            if inARow < 2 { Thread.sleep(forTimeInterval: 0.2) }
+        }
+        guard inARow >= 2 else {
+            explain("thread-\(name)-end-never-shown", readings.joined(separator: "\n"))
+            XCTFail(message + ": the end never came into view\n" + readings.suffix(8).joined(separator: "\n"))
+            return
+        }
+        var away = 0
+        let held = Date()
+        while Date().timeIntervalSince(held) < 6 {
+            if !shown() { away += 1 }
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+        capture("thread-\(name)")
+        if away > 0 { explain("thread-\(name)-left-the-end", readings.joined(separator: "\n")) }
+        XCTAssertEqual(away, 0, message + "\n" + readings.joined(separator: "\n"))
+    }
+
+    /// The compact attachment list clears the draft, then hands the presentation to the system picker.
+    func testAttachmentListAboveTheDraftOpensFiles() {
+        launch(Self.fixture + ["--ui-open-thread", "iphone", "--ui-files"], opensOnThreads: false)
+        let reply = byID("thread-reply")
+        XCTAssertTrue(reply.waitForExistence(timeout: 15))
+        reply.tap()
+        reply.typeText("Keep this draft")
+        let draftTop = reply.frame.minY
+        byID("thread-attach-photos").tap()
+        let library = app.buttons["Photos and videos"], files = app.buttons["Files"]
+        XCTAssertTrue(files.waitForExistence(timeout: 10))
+        XCTAssertLessThan(library.frame.maxY, files.frame.minY)
+        XCTAssertLessThanOrEqual(files.frame.maxY, draftTop)
+        files.tap()
+        let cancel = app.buttons["Cancel"].firstMatch
+        XCTAssertTrue(cancel.waitForExistence(timeout: 15), "Files opens after the list closes")
+        cancel.tap()
+        XCTAssertTrue(reply.waitForValue("Keep this draft"))
+    }
+
+    /// A paste into the reply box attaches a copied file as a pill, as if chosen in Files, and copied words still paste as words.
+    func testPastingACopiedFileAttachesItAndWordsStayWords() {
+        launch(Self.fixture + ["--ui-files"])
+        let thread = row("iphone")
+        reveal(thread)
+        thread.tap()
+        let reply = byID("thread-reply")
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        let pdf = Data("%PDF-1.4\n1 0 obj << >> endobj\ntrailer << >>\n%%EOF\n".utf8)
+        UIPasteboard.general.setItems([["com.adobe.pdf": pdf]])
+        paste(into: reply)
+        XCTAssertTrue(text("Pasted file.pdf").waitForExistence(timeout: 5), "A copied PDF goes into the box as a file")
+        XCTAssertTrue(["", "Reply while it works", "Reply to this thread"].contains(reply.value as? String ?? ""), "None of it is pasted as words")
+        capture("thread-pasted-file")
+        UIPasteboard.general.string = "Synthetic copied words"
+        paste(into: reply)
+        XCTAssertTrue(reply.waitForValue("Synthetic copied words"), "Copied words paste as words")
+    }
+    private func paste(into field: XCUIElement) {
+        field.tap()
+        field.press(forDuration: 1.2)
+        let paste = app.menuItems["Paste"].exists ? app.menuItems["Paste"] : app.buttons["Paste"]
+        XCTAssertTrue(paste.waitForExistence(timeout: 5), "Paste is offered for what was copied")
+        paste.tap()
+    }
+
+    /// Thread page B: the conversation opens at its end and stays there while the reply keyboard opens, and dragging it
+    /// down into the keyboard puts the keyboard away; the title block and Git chips scroll away with it; messages read as
+    /// Markdown blocks.
     func testThreadPageKeepsItsPlaceAndReadsMarkdown() {
         launch(Self.fixture)
         let thread = row("iphone")
@@ -513,6 +877,7 @@ import XCTest
         let title = byID("thread-title")
         XCTAssertTrue(title.waitForExistence(timeout: 5))
         XCTAssertEqual(title.label, "Refine the iPhone thread view")
+        XCTAssertTrue(threadText("Codex · Sotto · Laptop").exists, "The line under the title reads provider · project · computer (#1861)")
         let reply = byID("thread-reply")
         XCTAssertTrue(reply.waitForExistence(timeout: 5))
         let running = byID("steps-run-drawer-test")
@@ -529,6 +894,18 @@ import XCTest
         capture("thread-glow-keyboard")
         let opening = text("Review the frosted window branch")
         XCTAssertFalse(opening.exists && opening.isHittable, "The page stays away from the thread's first message")
+        // Put the keyboard away before reading on. With it up, every reading of the squeezed page took seconds, and the
+        // Markdown, table and title checks below took 2 to 7 minutes of a run on CI (November 4, 2026).
+        let window = app.windows.firstMatch
+        let origin = window.coordinate(withNormalizedOffset: .zero)
+        for _ in 0..<3 where keyboard.exists {
+            let middle = (threadTop + reply.frame.minY) / 2
+            origin.withOffset(CGVector(dx: 8, dy: middle - window.frame.minY))
+                .press(forDuration: 0.05, thenDragTo: origin.withOffset(CGVector(dx: 8, dy: window.frame.height - 24)),
+                       withVelocity: .default, thenHoldForDuration: 0)
+            if keyboard.waitForNonExistence(timeout: 5) { break }
+        }
+        XCTAssertTrue(waitUntilGone(keyboard), "Dragging the conversation down into the keyboard puts it away")
 
         // The review reads as blocks: headings, separate list items, a code block, and no Markdown marks left over. The
         // whole message is one row of the conversation, so once its heading is on screen every block of it exists.
@@ -570,6 +947,43 @@ import XCTest
         XCTAssertTrue(chips.label.contains("7 files changed, 212 lines added, 48 removed"))
         XCTAssertTrue(chips.label.contains("Pull request 721, draft"))
         capture("thread-glow-top")
+    }
+
+    /// At the largest text sizes a thread stays inside the screen. On a small iPhone the Git chips wrap onto another line
+    /// rather than widen the page, which cut the first letters off every line of the thread (#1848).
+    func testAThreadStaysInsideTheScreenAtTheLargestTextSizes() throws {
+        // The narrow phone is where #1848 cut words off; the large phone, which runs at the accessibility sizes, has the
+        // room. The small phone's job checks it (November 4, 2026).
+        try XCTSkipIf(UIApplication.shared.preferredContentSizeCategory.isAccessibilityCategory, "The small phone checks this")
+        launch(Self.fixture + ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityL"])
+        let thread = row("iphone")
+        reveal(thread)
+        thread.tap()
+        XCTAssertTrue(byID("thread-reply").waitForExistence(timeout: 5))
+        let chips = text("Branch feat/frosted-window-and-pane-terminal")
+        scrollThread(to: chips, towardStart: true)
+        let screen = app.windows.firstMatch.frame
+        for (name, element) in [("The title", app.staticTexts["thread-title"]), ("The branch and changes", chips), ("The reply box", byID("thread-reply"))] {
+            XCTAssertTrue(element.exists, "\(name) shows")
+            XCTAssertGreaterThanOrEqual(element.frame.minX, screen.minX - 1, "\(name) starts inside the screen")
+            XCTAssertLessThanOrEqual(element.frame.maxX, screen.maxX + 1, "\(name) ends inside the screen")
+        }
+        capture("thread-largest-text-top")
+    }
+
+    /// A press on the tab already chosen scrolls its page back to the top, as the system's tab bar does.
+    func testPressingTheChosenTabAgainScrollsItsPageToTheTop() {
+        launch(Self.fixture)
+        let tab = byID("tab-settings")
+        tab.tap()
+        let heading = app.staticTexts["Settings"].firstMatch
+        XCTAssertTrue(heading.waitForExistence(timeout: 5))
+        for _ in 0..<3 { app.swipeUp() }
+        XCTAssertFalse(heading.isHittable, "Scrolled down, the page's heading has left the screen")
+        capture("settings-scrolled-status-bar")
+        tab.tap()
+        expectation(for: NSPredicate(format: "isHittable == true"), evaluatedWith: heading)
+        waitForExpectations(timeout: 5)
     }
 
     /// A thread's pull request on an Owl computer (ADR-0102): the chip opens a sheet that reads it from GitHub, shows where
@@ -616,7 +1030,11 @@ import XCTest
         stop.tap()
         XCTAssertTrue(babysit.waitForExistence(timeout: 5), "Stopping offers Babysit pull request again")
 
-        app.buttons["pull-request-close"].tap()
+        // Done closes it, trailing, as every sheet that only shows things closes (#1860).
+        let done = app.buttons["pull-request-done"]
+        XCTAssertEqual(done.label, "Done")
+        XCTAssertTrue(app.buttons["pull-request-github"].exists, "Open on GitHub stays beside Done")
+        done.tap()
         XCTAssertTrue(chip.waitForExistence(timeout: 5))
         let read = NSPredicate(format: "label == %@", "Show pull request 721, draft. Checks: 1 failing, 1 running, 2 passed")
         XCTAssertEqual(XCTWaiter.wait(for: [expectation(for: read, evaluatedWith: chip)], timeout: 5), .completed, "Once read, the chip says its checks")
@@ -666,6 +1084,26 @@ import XCTest
         XCTAssertTrue(working.exists, "Folding a run leaves the working run's line in place")
     }
 
+    /// A request sheet leads with what it asks, under one quiet line that says who asks and in which thread, the same on
+    /// a question and a permission (#1855).
+    func testARequestSheetLeadsWithWhatItAsks() {
+        launch(Self.fixture)
+        let release = row("release")
+        reveal(release)
+        release.tap()
+        XCTAssertTrue(app.staticTexts["Which release should I prepare?"].waitForExistence(timeout: 5), "A waiting question opens with its thread")
+        let line = labelled("Claude Code · Choose the release target")
+        XCTAssertTrue(line.exists, "Who asks and where is one short line over the question")
+        reveal(app.buttons["Not now"])
+        app.buttons["Not now"].tap()
+        let permission = "Allow reading the release checklist?"
+        let headline = app.staticTexts.matching(NSPredicate(format: "identifier == %@ AND label == %@", "request-headline", permission)).firstMatch
+        XCTAssertTrue(headline.waitForExistence(timeout: 5), "The permission's headline is what it asks")
+        XCTAssertTrue(line.exists, "Under the same short line as the question")
+        XCTAssertFalse(labelled("Claude Code is asking permission").exists, "The headline never only says who asks")
+        capture("request-permission-headline")
+    }
+
     /// A question answered from its sheet leaves the conversation where the user was reading: at its end.
     func testAnsweringAQuestionKeepsTheConversationAtItsEnd() {
         launch(Self.fixture + ["--ui-question-while-reading"])
@@ -690,8 +1128,7 @@ import XCTest
         let option = app.buttons["request-option-j"]
         XCTAssertTrue(option.waitForExistence(timeout: 5))
         reveal(option)
-        option.tap()
-        XCTAssertTrue(option.isSelected, "The chosen answer is marked")
+        choose(option)
         XCTAssertTrue(send.isEnabled)
         capture("question-glow-sheet")
         send.tap()
@@ -705,22 +1142,19 @@ import XCTest
         capture("question-glow-after")
     }
 
-    /// A question with a few choices is answered on its Threads card: the chip chosen there is the question's answer.
-    func testAOneTapQuestionIsAnsweredOnItsCard() {
+    /// Needs you is a row like the others, with nothing to answer on the Threads page itself: the row opens its thread,
+    /// and the question opens there (ADR-0151, amended October 30, 2026, Zach's pick A).
+    func testANeedsYouRowOpensItsThreadOnTheQuestion() {
         launch(Self.fixture + ["--ui-question-while-reading"])
-        let chip = app.buttons["Ctrl+J"]
-        // Whole and clear of the floating tab bar. At the largest text on the Pro Max, a chip mostly under the bar is
-        // hittable to XCTest only at its top corner, outside its capsule, and on CI the press there opened the thread.
-        reveal(chip, fullyVisible: true)
-        chip.tap()
-        XCTAssertTrue(chip.isSelected, "The pressed chip is chosen on its card")
-        // Another card on Threads has its own Send answer, which stays off until one of its chips is chosen.
-        let send = app.buttons.matching(NSPredicate(format: "label == %@ AND enabled == true", "Send answer")).firstMatch
-        XCTAssertTrue(send.waitForExistence(timeout: 5), "Choosing a chip readies its card's Send answer")
-        reveal(send, fullyVisible: true)
-        send.tap()
-        XCTAssertTrue(labelled("Answer sent.").waitForExistence(timeout: 10), "The chosen chip goes as the question's answer")
-        capture("threads-glow-card-answered")
+        let thread = row("iphone")
+        reveal(thread)
+        XCTAssertTrue(thread.label.contains("Refine the iPhone thread view"))
+        XCTAssertFalse(app.buttons["Send answer"].exists, "The Threads page answers nothing in place")
+        XCTAssertFalse(app.buttons["Ctrl+J"].exists, "A Needs you row shows no choices")
+        capture("threads-list-needs-you")
+        thread.tap()
+        XCTAssertTrue(app.buttons["request-send-answer"].waitForExistence(timeout: 5), "The row opens its thread on the question")
+        XCTAssertTrue(app.buttons["request-option-j"].exists)
     }
 
     // MARK: Watcher (ADR-0073, amended October 11, 2026)
@@ -729,11 +1163,21 @@ import XCTest
 
     /// Opens the Watcher tab, which only a computer that runs Watcher gives this iPhone.
     @discardableResult private func openWatcher() -> XCUIElement {
-        let tab = app.tabBars.buttons["Watcher"]
+        let tab = app.tab("Watcher")
         XCTAssertTrue(tab.waitForExistence(timeout: 10), "A computer that runs Watcher gives it a tab")
-        tab.tap()
-        XCTAssertTrue(byID("watcher-state").waitForExistence(timeout: 10), "Watcher's page opens with its state")
+        let state = byID("watcher-state")
+        press(tab, until: NSPredicate { _, _ in state.exists }, timeout: 30, untouched: { !state.exists })
+        XCTAssertTrue(state.waitForExistence(timeout: 10), "Watcher's page opens with its state")
         return tab
+    }
+    /// Something shared to Sotto opens the Watcher tab with its file in the box and its link in the field (ADR-0157).
+    func testASharedFileAndLinkLandInWatchersBox() {
+        launch(Self.watcher + ["--ui-files", "--ui-shared"], opensOnThreads: false)
+        XCTAssertTrue(byID("watcher-state").waitForExistence(timeout: 15), "A share opens the Watcher tab")
+        XCTAssertTrue(text("Quarterly report.pdf").waitForExistence(timeout: 10), "The shared PDF waits in Watcher's box")
+        XCTAssertTrue(byID("watcher-reply").waitForValue("https://example.com/release-notes"), "The shared link is in the field")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5), "The caret is in the field, ready for words")
+        capture("watcher-shared")
     }
     /// Where every drag on Watcher's page runs: down its leading margin, clear of bubbles, cards and rows. Not the trailing
     /// margin, where iOS draws the page's scroll indicator: a touch that lands on the indicator while it shows takes hold
@@ -760,7 +1204,7 @@ import XCTest
     }
     /// Turns this iPhone to light in Settings and comes back to the Watcher tab.
     private func watcherInLight() {
-        app.tabBars.buttons["Settings"].tap()
+        app.tab("Settings").tap()
         let light = app.buttons["setting-light"]
         XCTAssertTrue(light.waitForExistence(timeout: 5))
         reveal(light, swipingDown: true)
@@ -781,9 +1225,8 @@ import XCTest
         collect(try app.snapshot())
         return elements
     }
-    /// The part of Watcher's conversation a press reaches: below its pinned glass bar and above its reply box, with
-    /// anything the box carries over it. XCTest calls a row under the bar hittable, but a press there lands on the bar
-    /// (on CI it opened Watched instead of a card's Review question).
+    /// The part of Watcher's conversation a press reaches: below the status bar and the page's fade under it, and above
+    /// its reply box, with anything the box carries over it. Watcher's page has no bar of its own (November 1, 2026).
     private var watcherBand: (top: CGFloat, bottom: CGFloat) {
         // Read the whole hierarchy once. Separate queries for every present and absent dock element repeatedly ask
         // XCTest to walk the same accessibility tree; on CI those queries grew until an absent held line timed out.
@@ -794,6 +1237,14 @@ import XCTest
             XCTFail("Watcher's visible bounds must provide a snapshot: \(error)")
             return (.infinity, -.infinity)
         }
+        guard let band = watcherBand(in: elements) else {
+            XCTFail("Watcher's visible bounds must include its window")
+            return (.infinity, -.infinity)
+        }
+        return band
+    }
+    /// The band from one reading of the hierarchy (`everyElement`), or nil without the app's window.
+    private func watcherBand(in elements: [any XCUIElementSnapshot]) -> (top: CGFloat, bottom: CGFloat)? {
         func element(_ identifier: String, type: XCUIElement.ElementType = .any) -> (any XCUIElementSnapshot)? {
             // Like matching(identifier:), keep the first descendant of the requested type whose identifying
             // attributes match. All of these attributes belong to the captured snapshot, with no further UI query.
@@ -803,139 +1254,68 @@ import XCTest
                  ($0.value as? String) == identifier || $0.placeholderValue == identifier)
             }
         }
-        guard let window = elements.first(where: { $0.elementType == .window }) else {
-            XCTFail("Watcher's visible bounds must include its window")
-            return (.infinity, -.infinity)
-        }
-        let header = element("watcher-section-conversation")
-        // The bar's glass ends the switch's own padding and the bar's bottom padding below Conversation | Watched. While
-        // the bar is away (#1278), the page shows from under the status bar's glass, which no iPhone draws taller than 60
-        // points.
-        let top = max(header?.frame.maxY ?? window.frame.minY, window.frame.minY + 44) + 16
-        let tabs = elements.first { $0.elementType == .tabBar }
+        guard let window = elements.first(where: { $0.elementType == .window }) else { return nil }
+        // The page shows from under the status bar, which no iPhone draws taller than 62 points, and the page's ground
+        // fades in over the 10 points under it once the page moves.
+        let top = window.frame.minY + 62 + 10 + 8
+        let tabs = elements.first { $0.identifier == "tab-threads" }
         var bottom = tabs?.frame.minY ?? window.frame.maxY
-        // The box's glass starts above its text; a held line or a message sits above the box, and on Watched, what a
-        // Stop watching press did sits over the tab bar. Watcher's permissions are in the hero, which scrolls (#1276).
+        // The box's glass starts above its text; a held line or a message sits above the box.
         let dock: [((any XCUIElementSnapshot)?, CGFloat)] = [(element("watcher-reply"), 20), (element("watcher-send-held"), 8),
-                                                             (element("Dismiss message", type: .button), 8),
-                                                             (element("watch-toast"), 8)]
+                                                             (element("Dismiss message", type: .button), 8)]
         // Presence and frame come from the same instant, including a toast that may leave between separate queries.
         for (element, gap) in dock {
             if let element { bottom = min(bottom, element.frame.minY - gap) }
         }
         return (top, bottom)
     }
-    /// One slow drag of Watcher's page down its leading margin (`watcherDragX`): `down` reads down the page, toward its
-    /// end, by dragging it up. Slow, and held at its end, so the page moves no farther than the finger.
-    private func dragWatcher(down: Bool, by distance: CGFloat = 160) {
-        let window = app.windows.firstMatch
-        let origin = window.coordinate(withNormalizedOffset: .zero)
-        let band = watcherBand
-        let middle = (band.top + band.bottom) / 2 - window.frame.minY
-        let direction: CGFloat = down ? -1 : 1
-        let start = origin.withOffset(CGVector(dx: watcherDragX, dy: middle - direction * distance / 2))
-        let end = origin.withOffset(CGVector(dx: watcherDragX, dy: middle + direction * distance / 2))
-        start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.15)
-    }
-    /// Waits for Watcher's bar to be in its place, `away` or not: away, Conversation | Watched has slid up past the top of
-    /// the screen, where VoiceOver no longer finds it; back, it sits whole below the status bar where it can be pressed.
-    private func waitForWatcherBar(away: Bool, _ message: String) {
-        let window = app.windows.firstMatch.frame
-        var seen = "no look found the bar"
-        // One snapshot per look, so the frame and whether the bar is there come from the same instant: on CI's slower
-        // phone, separate queries took long enough that a bar already back read as not yet in its place.
-        let placed = NSPredicate { [app] _, _ in
-            guard let snapshot = try? app.snapshot() else { seen = "no snapshot of the page"; return false }
-            var stack: [any XCUIElementSnapshot] = [snapshot]
-            var conversation: (any XCUIElementSnapshot)?
-            while let next = stack.popLast(), conversation == nil {
-                if next.identifier == "watcher-section-conversation" { conversation = next } else { stack.append(contentsOf: next.children) }
-            }
-            guard let conversation else { seen = "Conversation is missing"; return away }
-            let frame = conversation.frame
-            seen = "Conversation \(frame)"
-            return away ? frame.maxY <= window.minY + 1
-                : frame.minY >= window.minY + 20 && frame.maxY <= window.maxY && conversation.isEnabled
-        }
-        let result = XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: placed, object: nil)], timeout: 30)
-        if result != .completed { explain(away ? "watcher-bar-not-away" : "watcher-bar-not-back", seen) }
-        XCTAssertEqual(result, .completed, message + " (" + seen + ")")
-    }
-    /// Drags Watcher's page as `dragWatcher` does, which slides the bar `away` or brings it back, and checks the page under
-    /// the bar moves with the finger and by nothing else, during the slide or after it. `marker` picks an element on the
-    /// page. Its top is read before the drag and then, from one snapshot per look, until the bar is in its place and two
-    /// looks in a row agree. Every look after the drag must find it moved by the drag's distance, less no more than the
-    /// touch's slop before the page starts to follow, and none may differ from another: a page that jumped as the bar
-    /// went or came, by the bar's height or any part of it, fails either way, whether the jump is still running when the
-    /// drag ends or long over.
-    private func dragWatcherKeepingThePage(down: Bool, by distance: CGFloat, away: Bool, marker: String,
-                                           _ matches: @escaping (any XCUIElementSnapshot) -> Bool, _ message: String) {
-        // The touch moves this far before the page follows it.
-        let slop: CGFloat = 30
-        func look() -> (bar: CGRect?, top: CGFloat, marker: CGFloat?)? {
-            guard let elements = try? everyElement(),
-                  let window = elements.first(where: { $0.elementType == .window }) else { return nil }
-            let bar = elements.first { $0.elementType == .button && $0.identifier == "watcher-section-conversation" }
-            return (bar?.frame, window.frame.minY, elements.first(where: matches)?.frame.minY)
-        }
-        guard let start = look()?.marker else {
-            XCTFail("\(marker) must be on Watcher's page before the drag")
-            return
-        }
-        dragWatcher(down: down, by: distance)
-        var seen: [CGFloat] = []
-        var placedLooks = 0
-        var last = "no look after the drag"
-        let settled = NSPredicate { _, _ in
-            guard let now = look(), let top = now.marker else { last = "\(marker) is missing"; return false }
-            seen.append(top)
-            let placed = away ? (now.bar.map { $0.maxY <= now.top + 1 } ?? true) : (now.bar.map { $0.minY >= now.top + 20 } ?? false)
-            last = "bar \(now.bar.map { "\($0)" } ?? "missing"), \(marker) at \(top)"
-            placedLooks = placed ? placedLooks + 1 : 0
-            return placedLooks >= 2 && seen.count >= 2 && abs(seen[seen.count - 1] - seen[seen.count - 2]) <= 0.5
-        }
-        let result = XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: settled, object: nil)], timeout: 30)
-        let moved = seen.map { (down ? start - $0 : $0 - start) }
-        let frames = "\(marker) at \(start) before the drag of \(distance), then \(seen); \(last)"
-        if result != .completed || moved.contains(where: { $0 < distance - slop || $0 > distance + 2 })
-            || (seen.max() ?? 0) - (seen.min() ?? 0) > 1 {
-            explain(away ? "watcher-bar-away-page-moved" : "watcher-bar-back-page-moved", frames)
-        }
-        XCTAssertEqual(result, .completed, message + ": the bar must settle in its place (" + frames + ")")
-        XCTAssertFalse(moved.contains { $0 < distance - slop || $0 > distance + 2 },
-                       message + ": the page moves with the finger and no farther (" + frames + ")")
-        XCTAssertLessThanOrEqual((seen.max() ?? 0) - (seen.min() ?? 0), 1,
-                                 message + ": nothing moves the page once the finger lifts (" + frames + ")")
-        waitForWatcherBar(away: away, message)
-    }
-    /// Brings Watcher's bar back if reading down the page slid it away: a short drag back up the page.
-    private func showWatcherBar() {
-        let conversation = app.buttons["watcher-section-conversation"]
-        let top = app.windows.firstMatch.frame.minY
-        if conversation.exists, conversation.frame.minY >= top + 20 { return }
-        dragWatcher(down: false, by: 80)
-        waitForWatcherBar(away: false, "Going back up the page brings the bar back")
-    }
-    /// Presses the bar's owl, and waits for the hero at the top of Watcher's page to bring Watcher's permissions into view.
-    @discardableResult private func toWatcherHero() -> XCUIElement {
-        let owl = app.buttons["watcher-to-top"]
-        XCTAssertTrue(owl.waitForExistence(timeout: 5), "The bar carries the owl")
-        showWatcherBar()
-        let permissions = app.buttons["watcher-permissions"]
-        // The bar and the box don't move; where the band begins and ends is read once.
-        let band = watcherBand
-        var seen = "no look found Watcher's permissions"
+    /// Presses the Watcher tab while Watcher's page shows, and waits for the page's top, where Watcher's hero is, to bring
+    /// Watcher's state into view between the status bar and the box, two looks in a row. Each look reads the state and
+    /// the band from one snapshot. On CI's large iPhone, separate queries took up to eleven seconds a look.
+    @discardableResult private func toWatcherHero(_ message: String = "A press on the Watcher tab brings Watcher's state into view") -> XCUIElement {
+        let tab = app.tab("Watcher")
+        XCTAssertTrue(tab.waitForExistence(timeout: 5), "The Watcher tab is there to press")
+        var seen = "no look found Watcher's state"
+        var matches = 0
         let shown = NSPredicate { _, _ in
-            guard permissions.exists else { seen = "Watcher's permissions are missing"; return false }
-            let frame = permissions.frame
-            seen = "permissions \(frame), between \(band.top) and \(band.bottom)"
-            return frame.minY >= band.top && frame.maxY <= band.bottom && permissions.isHittable
+            guard let elements = try? self.everyElement(), let band = self.watcherBand(in: elements),
+                  let window = elements.first(where: { $0.elementType == .window }) else {
+                seen = "no snapshot of the page"; matches = 0; return false
+            }
+            guard let frame = elements.first(where: { $0.identifier == "watcher-state" })?.frame, !frame.isEmpty else {
+                seen = "Watcher's state is missing"; matches = 0; return false
+            }
+            seen = "state \(frame), under the window's top at \(window.frame.minY), above \(band.bottom)"
+            // The smallest status bar is 20 points; at the page's top the hero sits its own margin under the status bar.
+            matches = frame.minY >= window.frame.minY + 20 && frame.maxY <= band.bottom ? matches + 1 : 0
+            return matches >= 2
         }
         // Going to the top again does nothing more, so a dropped press is simply pressed again.
-        let result = press(owl, until: shown)
-        if result != .completed { explain("watcher-hero-permissions-not-shown", seen) }
-        XCTAssertEqual(result, .completed, "The owl brings Watcher's permissions into view (\(seen))")
-        return permissions
+        let result = press(tab, until: shown, timeout: 30)
+        if result != .completed { explain("watcher-hero-state-not-shown", seen) }
+        XCTAssertEqual(result, .completed, "\(message) (\(seen))")
+        return byID("watcher-state")
+    }
+    /// Watcher's settings pill in its box's row, whose menu holds Watcher's permissions (ADR-0166, amended November 1, 2026).
+    private func watcherPill() -> XCUIElement {
+        let pill = byID("watcher-settings")
+        XCTAssertTrue(pill.waitForExistence(timeout: 10), "Watcher's box carries its settings pill")
+        return pill
+    }
+    /// Opens what Watcher may do without asking from its pill's menu, and waits for the list.
+    private func openWatcherPermissions(_ pill: XCUIElement) {
+        let entry = menuItem("Permissions")
+        press(pill, until: NSPredicate { _, _ in entry.exists })
+        XCTAssertTrue(entry.waitForExistence(timeout: 5), "The pill's menu offers Permissions")
+        XCTAssertTrue(entry.isEnabled, "Watcher waits between turns, so its permissions can change")
+        entry.tap()
+        XCTAssertTrue(text("What Watcher may do without asking").waitForExistence(timeout: 10), "Permissions opens the four modes")
+    }
+    /// Whether the pill's value ends on this permission mode, within `timeout`. One look at the large iPhone's page can
+    /// outlast five seconds on a loaded runner, so the deadline is generous; it is never reached when the pill is right.
+    private func watcherPill(_ pill: XCUIElement, says mode: String, timeout: TimeInterval = 20) -> Bool {
+        let says = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value ENDSWITH %@", mode), object: pill)
+        return XCTWaiter.wait(for: [says], timeout: timeout) == .completed
     }
     /// Scrolls Watcher's conversation until `target` sits whole in `watcherBand`, or for one taller than the band, until
     /// its top does. Each drag runs down the page's leading margin (`watcherDragX`), clear of cards, rows and the scroll
@@ -992,9 +1372,49 @@ import XCTest
     /// The Watcher tab sits between Threads and Computers, with a dot while Watcher works that VoiceOver reads; its page
     /// shows Watcher's model and computer, its conversation and one card of what it did for each reply. A message the
     /// user writes goes to Watcher and its answer arrives under it.
+    /// Words selected in a reply offer Add to prompt, which quotes them after what the box already holds, in the
+    /// desktop's words, and puts the caret in the box (ADR-0129): on Watcher's page and on a thread's.
+    func testWordsSelectedInAReplyAreAddedToThePrompt() {
+        launch(Self.watcher)
+        openWatcher()
+        let box = byID("watcher-reply")
+        XCTAssertTrue(box.waitForExistence(timeout: 5))
+        box.tap()
+        box.typeText("Why?")
+        dismissKeyboard()
+        let words = text("Started it.")
+        XCTAssertTrue(words.waitForExistence(timeout: 5))
+        revealInWatcher(words)
+        words.doubleTap()
+        let add = labelled("Add to prompt")
+        XCTAssertTrue(add.waitForExistence(timeout: 5), "A selection in Watcher's reply offers Add to prompt")
+        capture("reply-quote-menu-watcher")
+        add.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5), "The box takes focus")
+        let watcherDraft = box.value as? String ?? ""
+        XCTAssertTrue(watcherDraft.hasPrefix("Why?\n\nFrom your earlier reply:\n> "), "The quote follows the draft: \(watcherDraft)")
+        capture("reply-quote-added-watcher")
+
+        launch(Self.fixture)
+        let thread = row("iphone")
+        reveal(thread)
+        thread.tap()
+        let reply = byID("thread-reply")
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        let update = threadText("Still working through the review fixes")
+        XCTAssertTrue(update.waitForExistence(timeout: 5))
+        update.doubleTap()
+        let addHere = labelled("Add to prompt")
+        XCTAssertTrue(addHere.waitForExistence(timeout: 5), "A selection in a thread's reply offers Add to prompt")
+        addHere.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5), "The reply box takes focus")
+        let threadDraft = reply.value as? String ?? ""
+        XCTAssertTrue(threadDraft.hasPrefix("From your earlier reply:\n> "), "The quote is the draft: \(threadDraft)")
+    }
+
     func testTheWatcherTabOpensAndTakesAMessage() {
         launch(Self.watcher)
-        let labels = app.tabBars.buttons.allElementsBoundByIndex.map(\.label)
+        let labels = app.tabButtons.allElementsBoundByIndex.map(\.label)
         XCTAssertEqual(labels, ["Threads", "Watcher", "Computers", "Settings"], "Watcher's tab sits between Threads and Computers")
         let tab = openWatcher()
         XCTAssertEqual(byID("watcher-state").label, "Watcher, Working")
@@ -1072,142 +1492,75 @@ import XCTest
         XCTAssertEqual(XCTWaiter.wait(for: [working], timeout: 10), .completed, "VoiceOver hears the working dot as Working")
     }
 
-    /// Watcher's name, state and computer head its page and scroll away with the conversation, as a thread's title does
-    /// (#1275, Zach's pick A). The slim bar stays, with Conversation | Watched, which still switches, and its owl, which
-    /// carries Watcher's state, brings the hero back.
-    func testWatchersHeroScrollsAwayUnderItsSlimBar() {
+    /// Watcher opens straight on its conversation, full screen, as any thread does, with no bar over it (Zach, November 1,
+    /// 2026). Watcher's name, state and computer head its page and scroll away with the conversation, as a thread's title
+    /// does (#1275, Zach's pick A), and a press on the Watcher tab while Watcher shows brings them back.
+    func testWatchersHeroScrollsAwayAndTheWatcherTabBringsItBack() {
         launch(Self.watcher)
         openWatcher()
-        let owl = app.buttons["watcher-to-top"]
-        XCTAssertTrue(owl.waitForExistence(timeout: 5), "The bar carries the owl")
-        XCTAssertEqual(owl.label, "Go to the top, where Watcher’s state and permissions are")
-        XCTAssertEqual(owl.value as? String, "Working", "The owl says Watcher's state once the hero has scrolled off")
-        let conversation = app.buttons["watcher-section-conversation"]
-        let watched = app.buttons["watcher-section-watched"]
-        XCTAssertTrue(conversation.isHittable && watched.isHittable, "Conversation | Watched sit in the bar")
-        let bar = conversation.frame.maxY
+        XCTAssertFalse(byID("watcher-bar").exists, "No bar over Watcher's page")
+        XCTAssertFalse(byID("watcher-to-top").exists, "No owl button: the tab goes to the top")
+        XCTAssertFalse(app.buttons["watcher-section-watched"].exists, "No Watched pane to switch to")
         let state = byID("watcher-state")
-        // Reading at the conversation's end, the hero has scrolled off under the bar.
+        // Reading at the conversation's end, the hero has scrolled off under the status bar.
         revealInWatcher(app.buttons["watcher-card-review"])
-        XCTAssertLessThanOrEqual(state.frame.maxY, bar, "Watcher's state scrolls away with the conversation (\(state.frame), bar at \(bar))")
-        XCTAssertEqual(conversation.frame.maxY, bar, accuracy: 1, "The bar stays")
+        let band = watcherBand
+        XCTAssertLessThanOrEqual(state.frame.maxY, band.top, "Watcher's state scrolls away with the conversation (\(state.frame), band from \(band.top))")
         capture("watcher-hero-away-dark")
-        // The switch still works from the bar, and Watched has the hero at its top too.
-        watched.tap()
-        XCTAssertTrue(byID("watcher-watched-lead").waitForExistence(timeout: 5), "Watched opens from the bar")
-        XCTAssertGreaterThanOrEqual(state.frame.minY, bar, "Watched opens at its top, with Watcher's hero")
+        toWatcherHero()
         XCTAssertTrue(text("Codex · GPT-6.1 Sol on Laptop").isHittable, "With Watcher's model and computer")
-        capture("watcher-hero-watched-dark")
-        conversation.tap()
-        XCTAssertTrue(byID("watcher-reply").waitForExistence(timeout: 5), "Conversation opens from the bar")
-        // The owl goes to the top of the conversation, where the hero is. Each look reads Watcher's state and the box from
-        // one snapshot. On CI's large iPhone, separate queries for them took up to eleven seconds a look, so twenty seconds
-        // held one whole look, and the deadline cut the second one's queries off, which read every frame as zero while the
-        // hero sat between the bar and the box.
-        var seen = "no look found Watcher's state"
-        var matches = 0
-        let atTop = NSPredicate { _, _ in
-            guard let elements = try? self.everyElement() else { seen = "no snapshot of the page"; matches = 0; return false }
-            guard let frame = elements.first(where: { $0.identifier == "watcher-state" })?.frame,
-                  let box = elements.first(where: { $0.identifier == "watcher-reply" })?.frame.minY else {
-                seen = "Watcher's state or the box is missing"; matches = 0; return false
-            }
-            seen = "state \(frame), bar at \(bar), the box at \(box)"
-            matches = frame.minY >= bar && frame.maxY <= box ? matches + 1 : 0
-            return matches >= 2
-        }
-        owl.tap()
-        let shown = XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: atTop, object: nil)], timeout: 30)
-        if shown != .completed { explain("watcher-hero-not-shown", seen) }
-        XCTAssertEqual(shown, .completed, "The owl brings Watcher's hero back into view (\(seen))")
+        XCTAssertTrue(byID("watcher-reply").exists, "And the box, where it always is")
         capture("watcher-hero-dark")
         watcherInLight()
-        // Counted again from here, so the hero must be seen in light on two looks of its own.
-        matches = 0
-        owl.tap()
-        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: atTop, object: nil)], timeout: 30), .completed,
-                       "The owl brings Watcher's hero back into view in light (\(seen))")
+        revealInWatcher(app.buttons["watcher-card-review"])
+        toWatcherHero("A press on the Watcher tab brings Watcher's state into view in light")
         capture("watcher-hero-light")
     }
 
-    /// Watcher's bar slides away as the user reads down the conversation, and comes back as they go up, as Safari's does
-    /// (#1278, pick A), and so it does on Watched, which measures its own page. The page under it moves with the finger
-    /// and by nothing else as the bar goes and comes back, and the box and the tab bar stay. No card waits, as one keeps
-    /// the bar (#1288). Ten of the user's follow-ups wait at the conversation's end and Watcher watches six more threads,
-    /// so both panes have a page to read down on the largest iPhone too.
-    func testWatchersBarSlidesAwayOnTheWayDownAndBackOnTheWayUp() {
-        launch(Self.watcher + ["--ui-watcher-nothing-waits", "--ui-watcher-queued-below", "--ui-watcher-many-watched"])
+    /// "Watcher is working" and what follows it stay whole above the box, the box's own gap clear of it, however tall the
+    /// box grows: the page follows its end, not just Watcher's newest words, which sit above the working line (Zach's iPhone Duo, November 1, 2026).
+    func testWatcherIsWorkingStaysAboveATallBox() {
+        launch(Self.watcher + ["--ui-watcher-nothing-waits"])
         openWatcher()
-        toWatcherHero()
+        let working = byID("watcher-working")
+        XCTAssertTrue(working.waitForExistence(timeout: 10), "Watcher works, and its page says so at its end")
+        XCTAssertEqual(working.label, "Watcher is working")
         let reply = byID("watcher-reply")
-        let firstWords = "The login test fails about one run in five"
-        XCTAssertTrue(text(firstWords).waitForExistence(timeout: 5))
-        let first: (any XCUIElementSnapshot) -> Bool = { $0.label.hasPrefix(firstWords) }
-        // Reading down the page from its top slides the bar away, and the page moves only with the finger.
-        dragWatcherKeepingThePage(down: true, by: 160, away: true, marker: "The first message", first,
-                                  "Reading down the conversation slides the bar away")
-        XCTAssertTrue(reply.isHittable, "The box stays")
-        XCTAssertTrue(app.tabBars.buttons["Watcher"].isHittable, "The tab bar stays")
-        capture("watcher-bar-away-dark")
-        // Going back up a little brings it back, and it works.
-        dragWatcherKeepingThePage(down: false, by: 80, away: false, marker: "The first message", first,
-                                  "Going back up the conversation brings the bar back")
-        capture("watcher-bar-back-dark")
-        app.buttons["watcher-section-watched"].tap()
-        XCTAssertTrue(byID("watcher-watched-lead").waitForExistence(timeout: 5), "Watched opens from the bar that came back")
-        // Watched slides the bar the same way, from its own page.
-        let lead: (any XCUIElementSnapshot) -> Bool = { $0.identifier == "watcher-watched-lead" }
-        dragWatcherKeepingThePage(down: true, by: 160, away: true, marker: "Watched's lead", lead,
-                                  "Reading down Watched slides the bar away")
-        XCTAssertTrue(app.tabBars.buttons["Watcher"].isHittable, "The tab bar stays on Watched")
-        capture("watcher-bar-away-watched-dark")
-        dragWatcherKeepingThePage(down: false, by: 80, away: false, marker: "Watched's lead", lead,
-                                  "Going back up Watched brings the bar back")
-        app.buttons["watcher-section-conversation"].tap()
-        XCTAssertTrue(reply.waitForExistence(timeout: 5), "Conversation opens from the bar")
-    }
-
-    /// While a card waits on the user in Watcher's conversation, the bar stays where it is however they move the page
-    /// (#1288, Zach's call on October 22, 2026): the page keeps a card the reader is on where they left it, and a bar that
-    /// slides would move the edge it keeps the card clear of. Once the card is answered and no card waits, reading down
-    /// slides the bar away again. Ten of the user's follow-ups wait at the page's end, so there is page enough to read
-    /// down once the card has gone.
-    func testTheBarStaysWhileACardWaitsAndSlidesOnceItIsAnswered() {
-        launch(Self.watcher + ["--ui-watcher-can-answer", "--ui-watcher-queued-below"])
-        openWatcher()
-        XCTAssertTrue(text("The thread’s own card. Your answer goes to Fix login test, not to Watcher.").waitForExistence(timeout: 5))
-        toWatcherHero()
-        // Reading down the page, twice, with Fix login test's question waiting, leaves the bar where it is.
-        let conversation = app.buttons["watcher-section-conversation"]
-        let top = app.windows.firstMatch.frame.minY
-        for _ in 0..<2 {
-            dragWatcher(down: true)
-            _ = XCTWaiter.wait(for: [XCTestExpectation(description: "The page settles")], timeout: 1)
-            let shown = conversation.exists && conversation.frame.minY >= top + 20 && conversation.isHittable
-            if !shown { explain("watcher-bar-slid-while-a-card-waits", "Conversation \(conversation.frame)") }
-            XCTAssertTrue(shown, "With a card waiting, reading down leaves the bar where it is (\(conversation.frame))")
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        let oneLine = reply.frame.height
+        reply.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        reply.typeText("Look at the release notes thread and tell me what it is waiting on, then check the login test, "
+                       + "the wiring schedule and the iPhone thread view, and say which of them need me before lunch today.")
+        // Each look reads the working line and the box from one snapshot, as the band does.
+        var seen = "no look found the working line"
+        var matches = 0
+        let above = NSPredicate { _, _ in
+            guard let elements = try? self.everyElement(), let band = self.watcherBand(in: elements) else {
+                seen = "no snapshot of the page"; matches = 0; return false
+            }
+            guard let line = elements.first(where: { $0.identifier == "watcher-working" })?.frame, !line.isEmpty,
+                  let box = elements.first(where: { $0.identifier == "watcher-reply" })?.frame else {
+                seen = "the working line or the box is missing"; matches = 0; return false
+            }
+            seen = "working line \(line), box \(box), band from \(band.top) to \(band.bottom)"
+            let tall = box.height > oneLine * 2
+            matches = tall && line.minY >= band.top && line.maxY <= band.bottom + 1 && line.maxY <= box.minY ? matches + 1 : 0
+            return matches >= 2
         }
-        capture("watcher-bar-stays-card-waits-dark")
-        // The question is answered here, and leaves the page.
-        let choice = app.buttons["A fresh account for each run"]
-        revealInWatcher(choice)
-        choice.tap()
-        XCTAssertTrue(choice.isSelected, "The chosen answer is marked")
-        let send = app.buttons["watcher-card-send"]
-        revealInWatcher(send)
-        XCTAssertTrue(send.isEnabled)
-        send.tap()
-        XCTAssertTrue(labelled("Answer sent.").waitForExistence(timeout: 10), "The answer reached its thread")
-        XCTAssertTrue(waitUntilGone(send), "The card leaves Watcher's page once answered")
-        // With no card waiting, reading down from the top slides the bar away.
-        toWatcherHero()
-        dragWatcher(down: true)
-        waitForWatcherBar(away: true, "With no card waiting, reading down slides the bar away")
-        capture("watcher-bar-away-card-answered-dark")
+        let result = XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: above, object: nil)], timeout: 30)
+        if result != .completed { explain("watcher-working-under-the-box", seen) }
+        XCTAssertEqual(result, .completed, "With several lines in the box, Watcher is working ends above the box's top (\(seen))")
+        capture("watcher-working-tall-box-dark")
     }
 
-    /// A row in what Watcher did opens its thread, with the provider's logo and the owl under its title, Watch on, and
-    /// the line saying what watching means in its reply box.
+    /// Whether a line over a thread's reply box says it is watched, as one did until October 31, 2026, in any wording.
+    private func watchedLineShows() -> Bool {
+        app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@", "Watched by Watcher.")).firstMatch.exists
+    }
+
+    /// A row in what Watcher did opens its thread, with the provider's logo and the owl under its title and Watch on,
+    /// and no line over its reply box: the lit owl says the thread is watched (ADR-0073, October 31 amendment).
     func testAReceiptRowOpensItsThread() {
         launch(Self.watcher)
         for appearance in ["dark", "light"] {
@@ -1215,16 +1568,14 @@ import XCTest
             let row = app.buttons["watcher-receipt-\(laptop)/notes845"]
             revealInWatcher(row)
             XCTAssertTrue(row.label.contains("watched by Watcher"), "The row says Watcher works with the thread")
+            XCTAssertTrue(row.label.contains("Codex · Sotto · Laptop"), "and where it runs, as every thread's line does (#1861)")
             row.tap()
             let title = byID("thread-title")
             XCTAssertTrue(title.waitForExistence(timeout: 10), "The row opens its thread")
             XCTAssertEqual(title.label, "Babysit #845 release notes")
-            XCTAssertTrue(text("Codex on Laptop · Sotto, watched by Watcher").exists, "The owl follows the provider's logo")
-            let watched = byID("watched-takeover")
-            XCTAssertTrue(watched.waitForExistence(timeout: 5))
-            XCTAssertEqual(watched.label, "Watched by Watcher. It keeps this thread going and brings you its questions and permissions.",
-                           "Watcher keeps a watched thread going until the user stops it; a send here doesn't end that")
+            XCTAssertTrue(text("Codex · Sotto · Laptop, watched by Watcher").exists, "The owl follows the provider's logo")
             XCTAssertEqual(app.buttons["thread-watch"].value as? String, "On", "Its Watch is on")
+            XCTAssertFalse(watchedLineShows(), "Nothing over the reply box says what the lit owl says")
             capture("watcher-receipt-thread-" + appearance)
             back()
             XCTAssertTrue(byID("watcher-state").waitForExistence(timeout: 10), "Back returns to Watcher's page")
@@ -1293,8 +1644,7 @@ import XCTest
         let choice = app.buttons["A fresh account for each run"]
         revealInWatcher(choice)
         capture("watcher-card-dark")
-        choice.tap()
-        XCTAssertTrue(choice.isSelected, "The chosen answer is marked")
+        choose(choice)
         let send = app.buttons["watcher-card-send"]
         revealInWatcher(send)
         XCTAssertTrue(send.isEnabled)
@@ -1308,13 +1658,15 @@ import XCTest
         capture("watcher-card-light")
     }
 
+    /// The first words of the reply the fixture's Watcher goes on writing (`--ui-watcher-keeps-writing`).
+    private static let writingStart = "Checking the threads I watch."
     /// A worker's question that arrives while Watcher writes stays where the reader scrolls to it: Watcher's words go on
     /// growing above it and never push it under the box, so it is answered there. Once it is answered, the page follows
     /// Watcher's words again (#1277).
     func testAWaitingCardStaysAboveTheBoxWhileWatcherKeepsWriting() {
         launch(Self.watcher + ["--ui-watcher-can-answer", "--ui-watcher-keeps-writing"])
         openWatcher()
-        let writing = text("Checking the threads I watch.")
+        let writing = text(Self.writingStart)
         XCTAssertTrue(writing.waitForExistence(timeout: 10), "Watcher is writing")
         XCTAssertTrue(text("The thread’s own card. Your answer goes to Fix login test, not to Watcher.").waitForExistence(timeout: 15),
                       "Fix login test's question arrives while Watcher writes")
@@ -1331,8 +1683,7 @@ import XCTest
         XCTAssertEqual(XCTWaiter.wait(for: [more], timeout: 20), .completed, "Watcher keeps writing")
         stays(choice, "The card's answer")
         capture("watcher-card-held-dark")
-        choice.tap()
-        XCTAssertTrue(choice.isSelected, "The chosen answer is marked")
+        choose(choice)
         // Send answer sits at the card's foot; the card is kept whole above the box without the reader scrolling to it.
         let send = app.buttons["watcher-card-send"]
         stays(send, "Send answer")
@@ -1341,11 +1692,20 @@ import XCTest
         XCTAssertTrue(labelled("Answer sent.").waitForExistence(timeout: 10), "The answer reached its thread")
         XCTAssertTrue(waitUntilGone(send), "The card leaves Watcher's page once answered")
         // With the card answered, the page follows Watcher's words again: the end of its reply comes into view above the box.
-        let band = watcherBand
+        // Each look reads the band again: Answer sent. stays a few seconds over the page, and the band ends above it. The
+        // band and the reply come from one reading of the hierarchy, the same instant, and the reply is found by its first
+        // words in that reading: queries of their own for a reply growing a line twice a second took a look a second on
+        // CI, and the wait cut the last one off before it could say where the reply was.
         var seen = "no look found the reply's frame"
         let following = NSPredicate { _, _ in
-            guard writing.exists else { seen = "the reply is missing"; return false }
-            let frame = writing.frame
+            let elements: [any XCUIElementSnapshot]
+            // A reading the wait cuts off leaves the last look's report standing.
+            do { elements = try self.everyElement() } catch { return false }
+            guard let band = self.watcherBand(in: elements) else { seen = "no window"; return false }
+            guard let reply = elements.first(where: { $0.label.hasPrefix(Self.writingStart) }) else {
+                seen = "the reply is missing"; return false
+            }
+            let frame = reply.frame
             guard !frame.isEmpty else { return false }
             seen = "reply \(frame), between \(band.top) and \(band.bottom)"
             return frame.maxY > band.top && frame.maxY <= band.bottom + 1
@@ -1382,8 +1742,7 @@ import XCTest
         XCTAssertTrue(waitUntilGone(permission), "The permission leaves Watcher's page once the laptop answers it")
         stays(choice, "The question's answer, once the permission under it has gone,")
         capture("watcher-two-cards-held-dark")
-        choice.tap()
-        XCTAssertTrue(choice.isSelected, "The chosen answer is marked")
+        choose(choice)
         let send = app.buttons["watcher-card-send"]
         stays(send, "Send answer")
         send.tap()
@@ -1413,54 +1772,14 @@ import XCTest
         XCTAssertEqual(result, .completed, "\(what) stays whole above the box while Watcher writes (\(seen))")
     }
 
-    /// A phone without Can answer on the computer that runs Watcher reads the cards in its page and answers none of them,
-    /// and says so, as it does on Threads. Watcher's own request badges its tab.
-    func testAPhoneWithoutCanAnswerSaysSoInWatchersPage() {
-        launch(Self.watcher + ["--ui-watcher-asks"])
-        let tab = openWatcher()
-        XCTAssertEqual(byID("watcher-state").label, "Watcher, Needs you")
-        let note = text("This iPhone can’t answer on Laptop yet.")
-        revealInWatcher(note)
-        XCTAssertFalse(app.buttons["watcher-card-send"].exists, "Nothing can be sent from a card")
-        XCTAssertFalse(app.buttons["Allow once"].exists)
-        let own = byID("watcher-own-card")
-        revealInWatcher(own)
-        XCTAssertTrue(own.label.contains("Watcher asks each time. It can’t be given lasting permission."))
-        XCTAssertTrue(byID("watcher-send-held").exists, "Watcher waits for its own request before it takes more")
-        capture("watcher-cannot-answer-dark")
-        // While Watcher's own request waits on the user, its permissions are fixed, as on the desktop, and the chip says so.
-        let permissions = app.buttons["watcher-permissions"]
-        XCTAssertTrue(permissions.waitForExistence(timeout: 5))
-        XCTAssertEqual(permissions.value as? String, "Ask before actions")
-        XCTAssertFalse(permissions.isEnabled, "Fixed while Watcher waits on the user")
-        XCTAssertEqual(byID("watcher-permissions-fixed").label, "Fixed while Watcher works.")
-        let review = app.buttons["watcher-card-review"].firstMatch
-        revealInWatcher(review)
-        review.tap()
-        XCTAssertTrue(text("This iPhone can’t answer on Laptop yet. Turn on Can answer for it in Sotto on Laptop").waitForExistence(timeout: 5),
-                      "Review opens the card's own sheet, which says why it can't be answered here")
-        capture("watcher-cannot-answer-sheet-dark")
-        let notNow = app.buttons["Not now"]
-        reveal(notNow)
-        notNow.tap()
-        XCTAssertTrue(waitUntilGone(notNow))
-        watcherInLight()
-        revealInWatcher(byID("watcher-own-card"))
-        capture("watcher-cannot-answer-light")
-        // Last, so the rest of the journey reports first if the tab bar doesn't carry it.
-        let badged = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value CONTAINS %@", "1 needs you"), object: tab)
-        XCTAssertEqual(XCTWaiter.wait(for: [badged], timeout: 10), .completed, "VoiceOver hears Watcher's own request on its tab")
-    }
-
     /// Watcher's permissions can only stay asking first from a phone that can't answer on Watcher's computer, and the list
     /// says why.
-    func testAPhoneWithoutCanAnswerCanOnlyKeepWatcherAskingFirst() {
-        launch(Self.watcher)
+    func testAPhoneThatCantAnswerCanOnlyKeepWatcherAskingFirst() {
+        launch(Self.watcher + ["--ui-reply-box-stays-full"])
         openWatcher()
-        let permissions = toWatcherHero()
-        XCTAssertEqual(permissions.value as? String, "Ask before actions")
-        XCTAssertTrue(permissions.isEnabled, "Watcher waits between turns, so its permissions can change")
-        permissions.tap()
+        let pill = watcherPill()
+        XCTAssertTrue(watcherPill(pill, says: "Ask before actions"), "The pill says Watcher asks first (\(String(describing: pill.value)))")
+        openWatcherPermissions(pill)
         XCTAssertTrue(byID("watcher-permissions-asks-only").waitForExistence(timeout: 5), "The list says why")
         XCTAssertEqual(byID("watcher-permissions-asks-only").label, "This iPhone can’t answer on Laptop, so it can only keep Watcher asking first.")
         // The list runs past half the SE's screen, so the sheet is grown to read every mode in it.
@@ -1478,31 +1797,33 @@ import XCTest
         // Pressing the chosen mode closes the list and changes nothing.
         asking.tap()
         XCTAssertTrue(waitUntilGone(asking))
-        XCTAssertEqual(permissions.value as? String, "Ask before actions")
+        XCTAssertTrue(watcherPill(pill, says: "Ask before actions"))
     }
 
-    /// Watched says what watching means, with a card for each watched thread and no count to fill, and Stop all asks
-    /// first: cancelling stops nothing, and confirming stops only the threads Watcher started.
+    /// The threads Watcher watches carry its owl in Threads, and Stop Watcher’s threads, in Watcher's settings sheet above
+    /// New Watcher (Zach, November 1, 2026), asks first: cancelling stops nothing, and confirming stops only the threads
+    /// Watcher started.
     func testStopAllAsksFirst() {
-        launch(Self.watcher)
+        launch(Self.watcher + ["--ui-reply-box-stays-full"])
+        let login = row("login")
+        reveal(login)
+        XCTAssertTrue(login.label.contains("watched by Watcher"), "A watched thread says so in Threads (\(login.label))")
         openWatcher()
-        app.buttons["watcher-section-watched"].tap()
-        let lead = byID("watcher-watched-lead")
-        XCTAssertTrue(lead.waitForExistence(timeout: 5))
-        let three = "Watcher keeps these 3 threads going on its own and brings you their questions and permissions. Each stays watched until you stop it."
-        XCTAssertEqual(lead.label, three)
-        XCTAssertFalse(byID("watcher-meter").exists, "Watching has no limit, so there is no count of how many it may")
-        XCTAssertTrue(app.buttons["watched-\(laptop)/login"].exists, "Each watched thread opens from its card")
-        XCTAssertTrue(app.buttons["watched-stop-\(laptop)/login"].exists, "And has Stop watching")
-        XCTAssertTrue(text("No longer watched").exists)
-        capture("watcher-watched-dark")
-        let stopAll = app.buttons["watcher-stop-all"]
-        revealInWatcher(stopAll)
+        let settings = watcherPill()
+        let stopAll = app.buttons["watcher-stop-all"], new = menuItem("New Watcher")
+        press(settings, until: NSPredicate { _, _ in stopAll.exists })
+        XCTAssertTrue(stopAll.waitForExistence(timeout: 5), "The settings sheet offers Stop Watcher’s threads while Watcher watches any")
+        XCTAssertEqual(stopAll.label, "Stop Watcher’s threads")
+        XCTAssertTrue(stopAll.isEnabled)
+        XCTAssertTrue(new.exists)
+        XCTAssertLessThan(stopAll.frame.minY, new.frame.minY, "Above New Watcher, the sheet's last row")
+        capture("watcher-stop-row-dark")
         stopAll.tap()
         // An alert, named by its question, so its Cancel is always there to press (iOS 26 leaves a confirmation
-        // dialog's out).
+        // dialog's out). It comes once the sheet has gone.
         let question = app.alerts["Stop the 3 threads Watcher started?"]
-        XCTAssertTrue(question.waitForExistence(timeout: 5), "Stop all asks first")
+        XCTAssertTrue(question.waitForExistence(timeout: 10), "Stop Watcher’s threads asks first")
+        XCTAssertFalse(stopAll.exists, "The sheet has gone")
         let confirm = question.buttons["Stop 3 threads"]
         XCTAssertTrue(confirm.exists)
         let named = question.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Add Android share sheet, Claude Code on Studio Mac")).firstMatch
@@ -1510,69 +1831,83 @@ import XCTest
         capture("watcher-stop-all-dark")
         question.buttons["Cancel"].tap()
         XCTAssertTrue(waitUntilGone(question))
-        XCTAssertEqual(lead.label, three, "Cancelling stops nothing")
+        press(settings, until: NSPredicate { _, _ in stopAll.exists })
+        XCTAssertTrue(stopAll.waitForExistence(timeout: 5), "Cancelling stops nothing: Watcher still has threads to stop")
         stopAll.tap()
-        XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+        XCTAssertTrue(confirm.waitForExistence(timeout: 10))
         confirm.tap()
         XCTAssertTrue(labelled("Stopped 3 threads Watcher started.").waitForExistence(timeout: 10))
-        let none = "Watcher watches no threads yet. Watch one here or from its page, and Watcher keeps it going until you stop it."
-        let stopped = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", none), object: lead)
-        XCTAssertEqual(XCTWaiter.wait(for: [stopped], timeout: 5), .completed)
+        // With nothing watched, the sheet offers nothing to stop.
+        press(settings, until: NSPredicate { _, _ in new.exists })
+        XCTAssertTrue(new.waitForExistence(timeout: 5))
         XCTAssertFalse(stopAll.exists, "With nothing watched, there is nothing to stop")
         capture("watcher-stopped-dark")
+        dismissMenu()
+        XCTAssertTrue(waitUntilGone(new), "The sheet goes")
         watcherInLight()
-        app.buttons["watcher-section-watched"].tap()
-        XCTAssertTrue(lead.waitForExistence(timeout: 5))
         capture("watcher-stopped-light")
     }
 
-    /// Watcher's permissions sit in its hero, at the top of its page, in this iPhone's own words (control A, #1276): the
-    /// owl brings them into view, the chip opens the four modes, a choice shows at once, and until Watcher's provider
-    /// confirms it the chip says what is still in force. Nothing of them sits over the box.
-    func testWatchersPermissionsChangeFromItsHero() {
-        launch(Self.watcher + ["--ui-watcher-can-answer"])
+    /// Watcher's permissions are Permissions in its box's settings pill (ADR-0166, amended November 1, 2026), in this
+    /// iPhone's own words (control A, #1276): it opens the four modes, a choice shows on the pill at once, and until
+    /// Watcher's provider confirms it the line over the box says what is still in force.
+    ///
+    /// The fixture's Codex confirms fifteen seconds after the choice, and on a loaded CI simulator one look on this page has
+    /// taken over twenty, so the line could go before the journey saw it (#2067). So Codex waits here until the journey has
+    /// read the line, and only the second launch lets it confirm, where nothing has to catch the line.
+    func testWatchersPermissionsChangeFromItsBox() {
+        let arguments = Self.watcher + ["--ui-watcher-can-answer", "--ui-reply-box-stays-full"]
+        launch(arguments + ["--ui-watcher-permission-unconfirmed"])
         openWatcher()
         let reply = byID("watcher-reply")
         XCTAssertTrue(reply.waitForExistence(timeout: 5))
-        let permissions = toWatcherHero()
-        XCTAssertGreaterThan(permissions.frame.minY, byID("watcher-state").frame.maxY, "Watcher's permissions sit in the hero, under its state")
-        XCTAssertGreaterThan(reply.frame.minY - permissions.frame.maxY, 100, "Nothing of them sits over the box")
-        XCTAssertEqual(permissions.label, "Watcher’s permissions")
-        XCTAssertEqual(permissions.value as? String, "Ask before actions")
+        let pill = watcherPill()
+        XCTAssertGreaterThanOrEqual(pill.frame.minY, reply.frame.maxY - 1, "The pill sits under the words, in the box")
+        XCTAssertEqual(pill.label, "Watcher’s settings")
+        XCTAssertTrue(watcherPill(pill, says: "Ask before actions"), "The pill says Watcher asks first (\(String(describing: pill.value)))")
         capture("watcher-permissions-dark")
-        permissions.tap()
+        openWatcherPermissions(pill)
         XCTAssertTrue(text("What Watcher may do without asking").waitForExistence(timeout: 5))
         let asking = app.buttons["watcher-permission-approval-required"]
         XCTAssertTrue(asking.isSelected, "The mode in force is ticked")
-        XCTAssertTrue(asking.label.contains("Asks you before it edits a file or runs a command that changes something."),
+        XCTAssertTrue(asking.label.contains("Codex asks before every edit, and before every command your Codex rules don’t already allow, even one that only reads."),
                       "Each mode says what Watcher does under it")
         let edits = app.buttons["watcher-permission-auto-accept-edits"]
         reveal(edits)
-        XCTAssertTrue(edits.isEnabled, "With Can answer, a wider mode can be chosen")
+        XCTAssertTrue(edits.isEnabled, "Where this iPhone can answer, a wider mode can be chosen")
         XCTAssertFalse(byID("watcher-permissions-asks-only").exists)
         capture("watcher-permissions-sheet-dark")
         edits.tap()
         XCTAssertTrue(waitUntilGone(edits), "Choosing closes the list")
-        let chosen = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "Allow edits"), object: permissions)
-        XCTAssertEqual(XCTWaiter.wait(for: [chosen], timeout: 5), .completed, "The chip says the choice at once")
+        XCTAssertTrue(watcherPill(pill, says: "Allow edits"), "The pill says the choice at once")
         let inForce = byID("watcher-permissions-in-force")
-        XCTAssertTrue(inForce.waitForExistence(timeout: 5), "Until Codex confirms it, the chip says what is still in force")
+        XCTAssertTrue(inForce.waitForExistence(timeout: 30), "Until Codex confirms it, the line over the box says what is still in force")
         XCTAssertEqual(inForce.label, "Codex stays on Ask before actions until it confirms.")
+        XCTAssertLessThanOrEqual(inForce.frame.maxY, reply.frame.minY, "Over the box")
         capture("watcher-permissions-pending-dark")
-        // The fixture's Codex confirms fifteen seconds after the choice. On CI's SE each look for the caption on Watcher's
-        // long page took eight seconds or more, so twenty seconds held only three looks, and once ran out with the caption
-        // already gone from the screen. A deadline that is never reached costs nothing.
-        XCTAssertTrue(waitUntilGone(inForce, timeout: 60), "Once Codex confirms it, nothing more is said")
-        XCTAssertEqual(permissions.value as? String, "Allow edits")
-        // Writing in the box leaves the chip where it is, in the hero.
+
+        // With nothing holding it, Codex confirms and the line goes. On CI one look for it has taken 31 seconds, so sixty
+        // seconds held only three looks and once ran out with the line already gone from the screen. A deadline that is
+        // never reached costs nothing.
+        launch(arguments)
+        openWatcher()
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        openWatcherPermissions(pill)
+        XCTAssertTrue(edits.waitForExistence(timeout: 5))
+        reveal(edits)
+        edits.tap()
+        XCTAssertTrue(waitUntilGone(edits), "Choosing closes the list")
+        XCTAssertTrue(watcherPill(pill, says: "Allow edits"), "The choice is made before the line can go")
+        XCTAssertTrue(waitUntilGone(inForce, timeout: 120), "Once Codex confirms it, nothing more is said")
+        XCTAssertTrue(watcherPill(pill, says: "Allow edits"))
+        // Writing in the box leaves the pill where it is.
         reply.tap()
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
-        XCTAssertTrue(permissions.exists, "The chip stays in the hero while the box is written in")
+        XCTAssertTrue(pill.exists, "The pill stays in the box while the box is written in")
         dismissKeyboard()
         watcherInLight()
-        toWatcherHero()
         capture("watcher-permissions-light")
-        permissions.tap()
+        openWatcherPermissions(watcherPill())
         let picked = app.buttons["watcher-permission-auto-accept-edits"]
         XCTAssertTrue(picked.waitForExistence(timeout: 5))
         reveal(picked)
@@ -1581,7 +1916,157 @@ import XCTest
         // Pressing the chosen mode closes the list and changes nothing.
         picked.tap()
         XCTAssertTrue(waitUntilGone(picked))
-        XCTAssertEqual(permissions.value as? String, "Allow edits")
+        XCTAssertTrue(watcherPill(pill, says: "Allow edits"))
+        // Done closes it too: a sheet that can be dragged away has a button that closes it (#1860).
+        openWatcherPermissions(watcherPill())
+        let done = app.buttons["watcher-permissions-done"]
+        XCTAssertTrue(done.waitForExistence(timeout: 5), "The list closes with Done")
+        XCTAssertEqual(done.label, "Done")
+        done.tap()
+        XCTAssertTrue(waitUntilGone(done), "Done closes the list")
+        XCTAssertTrue(watcherPill(pill, says: "Allow edits"), "and changes nothing")
+    }
+
+    /// Watcher's box takes a thread box's pill (ADR-0166, amended November 1, 2026): Watcher's model and effort on it, and
+    /// one sheet holding the models of every provider Watcher runs on, Effort, Speed, Permissions and, last, New Watcher,
+    /// which starts one at once, whose empty conversation says so, with the last one's handover offered over the box until
+    /// X puts it away.
+    func testWatchersBoxChangesItsModelAndStartsANewWatcher() {
+        launch(Self.watcher + ["--ui-watcher-box", "--ui-reply-box-stays-full", "--ui-watcher-can-answer", "--ui-watcher-nothing-waits"])
+        openWatcher()
+        let reply = byID("watcher-reply")
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        let settings = byID("watcher-settings")
+        XCTAssertTrue(settings.waitForExistence(timeout: 5))
+        XCTAssertEqual(settings.label, "Watcher’s settings")
+        XCTAssertTrue((settings.value as? String)?.hasPrefix("GPT-6.1 Sol, High") == true, "The pill says Watcher's model and effort (\(String(describing: settings.value)))")
+        XCTAssertGreaterThanOrEqual(settings.frame.minY, reply.frame.maxY - 1, "Under the words, in the box")
+        XCTAssertFalse(app.buttons["watcher-permissions"].exists, "Watcher's permissions are in the pill's menu")
+        capture("watcher-box-dark")
+        // Watcher's effort, from its box.
+        let low = menuItem("Low")
+        open(settings, then: "Effort", until: low)
+        low.tap()
+        XCTAssertEqual(waitForValue(settings, containing: "Low"), .completed, "The pill says the choice")
+        // The sheet lists Claude Code too, closed until pressed, and says what its model does.
+        let claude = byID("model-provider-claude"), opus = menuItem("Opus 5.5")
+        press(settings, until: NSPredicate { _, _ in claude.exists })
+        XCTAssertTrue(claude.waitForExistence(timeout: 5), "Another provider Watcher runs on is listed")
+        claude.tap()
+        XCTAssertTrue(opus.waitForExistence(timeout: 5), "Opened, it lists its models")
+        XCTAssertTrue(text("Another provider’s model starts a new Watcher.").exists, "And the sheet says what its model does")
+        capture("watcher-box-models-dark")
+        // The model Watcher is on closes the sheet and changes nothing.
+        byID("model-current").tap()
+        XCTAssertEqual(waitForValue(settings, containing: "GPT-6.1 Sol"), .completed)
+        // New Watcher, the menu's last item: an empty conversation that says so, and the handover offered over the box.
+        let new = menuItem("New Watcher")
+        press(settings, until: NSPredicate { _, _ in new.exists })
+        XCTAssertTrue(new.isEnabled)
+        new.tap()
+        let note = byID("watcher-new-note")
+        XCTAssertTrue(note.waitForExistence(timeout: 10), "The new Watcher's conversation says what happened")
+        XCTAssertTrue(note.label.contains("New Watcher on GPT-6.1 Sol."))
+        XCTAssertTrue(note.label.contains("The last conversation is in Watcher history on Laptop."))
+        let strip = byID("watcher-handover")
+        XCTAssertTrue(strip.waitForExistence(timeout: 5))
+        XCTAssertTrue(labelled("Sending starts the new Watcher with a handover of the last one.").exists)
+        press(settings, until: NSPredicate { _, _ in new.exists })
+        XCTAssertFalse(new.isEnabled, "A Watcher that has said nothing has nothing to hand over")
+        dismissMenu()
+        XCTAssertTrue(waitUntilGone(new), "The menu goes")
+        capture("watcher-new-handover-dark")
+        app.buttons["watcher-handover-dismiss"].tap()
+        XCTAssertTrue(waitUntilGone(strip), "X puts the handover away")
+        watcherInLight()
+        capture("watcher-new-light")
+    }
+
+    /// While Watcher's own turn runs, its box offers Stop where Send was, a solid disc the size of Send, and New Watcher
+    /// waits for it.
+    func testWatchersOwnTurnStopsFromItsBox() {
+        launch(Self.watcher + ["--ui-watcher-box", "--ui-reply-box-stays-full", "--ui-watcher-turn", "--ui-watcher-nothing-waits"])
+        openWatcher()
+        let stop = app.buttons["watcher-stop"], settings = byID("watcher-settings"), new = menuItem("New Watcher")
+        XCTAssertTrue(stop.waitForExistence(timeout: 10), "Watcher's turn runs, so its box offers Stop")
+        XCTAssertEqual(stop.label, "Stop Watcher’s turn")
+        XCTAssertGreaterThanOrEqual(stop.frame.width, 30, "At least as large as Send")
+        XCTAssertFalse(app.buttons["watcher-send"].exists, "With nothing written, Stop stands where Send was")
+        press(settings, until: NSPredicate { _, _ in new.exists })
+        XCTAssertFalse(new.isEnabled, "New Watcher waits for Watcher's turn")
+        dismissMenu()
+        XCTAssertTrue(waitUntilGone(new), "The menu goes")
+        capture("watcher-turn-stop-dark")
+        stop.tap()
+        XCTAssertTrue(waitUntilGone(stop), "Stopped, Stop leaves the box")
+        XCTAssertTrue(app.buttons["watcher-send"].waitForExistence(timeout: 5), "And Send is back in its place")
+        XCTAssertTrue(becomesEnabled(new, in: settings), "New Watcher can start one once the turn has stopped")
+    }
+
+    /// The settings pill opens a sheet at its top (ADR-0166, amended November 1, 2026): the model in use, then the models
+    /// starred on this iPhone, then every provider closed, the one in use too. Opening one provider closes the other, its
+    /// older models wait closed under Legacy, and put away and opened again the sheet is back at its top with every
+    /// provider closed and its stars kept.
+    func testTheSettingsSheetOpensAtTheTopWithEveryProviderClosed() {
+        launch(Self.watcher + ["--ui-watcher-box", "--ui-reply-box-stays-full", "--ui-watcher-can-answer", "--ui-watcher-nothing-waits"])
+        openWatcher()
+        let settings = watcherPill()
+        let current = byID("model-current"), codex = byID("model-provider-codex"), claude = byID("model-provider-claude")
+        let sol = byID("model-codex/fixture-model"), opus = byID("model-claude/fixture-opus")
+        let legacy = byID("model-legacy-claude"), opus5 = byID("model-claude/fixture-opus-5")
+        let favorite = byID("model-favorite-claude/fixture-opus")
+        press(settings, until: NSPredicate { _, _ in current.exists })
+        XCTAssertTrue(current.waitForExistence(timeout: 5), "The pill opens the settings sheet")
+        XCTAssertTrue(current.isHittable, "It opens at its top, on the model in use")
+        XCTAssertTrue(current.label.hasPrefix("GPT-6.1 Sol"), "The model in use leads (\(current.label))")
+        XCTAssertFalse(favorite.exists, "Nothing is starred yet")
+        XCTAssertEqual(codex.value as? String, "Closed", "Every provider starts closed, the one in use too")
+        XCTAssertEqual(claude.value as? String, "Closed")
+        XCTAssertFalse(sol.exists || opus.exists || legacy.exists, "Closed providers show none of their models")
+        capture("settings-sheet-closed-dark")
+
+        // Each press goes through `press`, which presses again only while the row still reads Closed: twice on CI the
+        // simulator dropped the press on Claude, on target and seconds after the sheet had settled, and Claude stayed
+        // closed (#1320).
+        let closed: (XCUIElement) -> () -> Bool = { row in { (row.value as? String) == "Closed" } }
+        press(codex, until: NSPredicate { _, _ in sol.exists }, untouched: closed(codex))
+        XCTAssertTrue(sol.waitForExistence(timeout: 5), "A press opens a provider")
+        XCTAssertEqual(codex.value as? String, "Open")
+        press(claude, until: NSPredicate { _, _ in opus.exists }, untouched: closed(claude))
+        XCTAssertTrue(opus.waitForExistence(timeout: 5), "A press on another opens it")
+        XCTAssertTrue(waitUntilGone(sol), "and closes the first: one open at a time")
+        XCTAssertEqual(codex.value as? String, "Closed")
+        XCTAssertEqual(claude.value as? String, "Open")
+        XCTAssertTrue(legacy.exists, "Its older models wait under Legacy")
+        XCTAssertFalse(opus5.exists, "closed")
+        press(legacy, until: NSPredicate { _, _ in opus5.exists }, untouched: closed(legacy))
+        XCTAssertTrue(opus5.waitForExistence(timeout: 5), "Legacy opens inside its provider")
+        XCTAssertEqual(legacy.value as? String, "Open")
+        capture("settings-sheet-legacy-dark")
+        press(codex, until: NSPredicate { _, _ in !opus5.exists && !opus.exists }, untouched: closed(codex))
+        XCTAssertTrue(waitUntilGone(opus5), "Opening another provider closes Legacy with its own")
+        XCTAssertTrue(waitUntilGone(opus))
+        press(claude, until: NSPredicate { _, _ in opus.exists }, untouched: closed(claude))
+        XCTAssertTrue(opus.waitForExistence(timeout: 5))
+        XCTAssertFalse(opus5.exists, "and Legacy opens closed again")
+
+        // A star keeps a model under Favorites, over the providers.
+        byID("model-claude/fixture-opus-star").tap()
+        XCTAssertTrue(favorite.waitForExistence(timeout: 5), "A starred model is listed under Favorites")
+        XCTAssertLessThan(favorite.frame.minY, codex.frame.minY, "over the providers")
+        capture("settings-sheet-favorite-dark")
+
+        // Put away and opened again, the sheet is at its top with every provider closed, and the star kept.
+        dismissMenu()
+        XCTAssertTrue(waitUntilGone(current), "The sheet goes")
+        press(settings, until: NSPredicate { _, _ in current.exists })
+        XCTAssertTrue(current.waitForExistence(timeout: 5))
+        XCTAssertTrue(current.isHittable, "Opened again at its top")
+        XCTAssertEqual(claude.value as? String, "Closed", "with every provider closed again")
+        XCTAssertFalse(opus.exists)
+        XCTAssertTrue(favorite.exists, "and the star kept")
+        dismissMenu()
+        XCTAssertTrue(waitUntilGone(current), "The sheet goes")
     }
 
     /// A reply in which Watcher changed files itself carries one quiet line under it (mark B): how many, its reason or that
@@ -1618,90 +2103,80 @@ import XCTest
         capture("watcher-own-change-no-reason-dark")
     }
 
-    /// Watch on a thread's page watches it at once, with Undo, and the owl follows its logo (watch B). Stop watching on
-    /// Watched stops it, and Watch a thread watches it again.
-    func testWatchAThreadFromItsPageAndStopWatchingFromWatched() {
-        launch(Self.watcher)
+    /// Watch on a thread's page watches it at once, with Undo, and the owl follows its logo (watch B). Threads shows the
+    /// thread watched, and its own Watch stops watching it.
+    ///
+    /// What a press did is said for eight seconds, and on a loaded CI simulator one look on this page has taken 25, so the
+    /// toast could go before the journey saw it (#1308). So the toast waits here until the journey has read it, and only the
+    /// second launch lets it go on its own, where nothing has to catch it.
+    func testWatchAThreadFromItsPageAndStopWatchingFromItsPage() {
+        launch(Self.watcher + ["--ui-watch-notice-stays"])
         let thread = row("shortcuts")
-        reveal(thread)
-        thread.tap()
         let title = byID("thread-title")
-        XCTAssertTrue(title.waitForExistence(timeout: 10))
-        XCTAssertEqual(title.label, "Add keyboard shortcuts")
         let watch = app.buttons["thread-watch"]
-        XCTAssertTrue(watch.waitForExistence(timeout: 5), "A thread's page offers Watch where a computer runs Watcher")
-        XCTAssertEqual(watch.label, "Watch")
-        XCTAssertEqual(watch.value as? String, "Off")
-        XCTAssertFalse(byID("watched-takeover").exists)
+        func openThread() {
+            reveal(thread)
+            thread.tap()
+            XCTAssertTrue(title.waitForExistence(timeout: 30))
+            XCTAssertTrue(watch.waitForExistence(timeout: 30), "A thread's page offers Watch where a computer runs Watcher")
+        }
         // XCTest lets an expectation be waited on only once, so each wait for Watch's value makes its own.
         func watchReads(_ value: String) -> XCTWaiter.Result {
             let reads = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", value), object: watch)
-            return XCTWaiter.wait(for: [reads], timeout: 5)
+            return XCTWaiter.wait(for: [reads], timeout: 30)
         }
+        let watchOn = NSPredicate { _, _ in watch.value as? String == "On" }
+        let watchOff = NSPredicate { _, _ in watch.value as? String == "Off" }
+        openThread()
+        XCTAssertEqual(title.label, "Add keyboard shortcuts")
+        XCTAssertEqual(watch.label, "Watch")
+        XCTAssertEqual(watch.value as? String, "Off")
         watch.tap()
         let toast = byID("watch-toast")
-        XCTAssertTrue(toast.waitForExistence(timeout: 5), "What the press did is said at once")
+        XCTAssertTrue(toast.waitForExistence(timeout: 30), "What the press did is said at once")
         XCTAssertTrue(text("Watcher is watching Add keyboard shortcuts.").exists)
         XCTAssertEqual(watchReads("On"), .completed, "Watch is on")
-        XCTAssertTrue(text("Codex on Laptop · Sotto, watched by Watcher").exists, "The owl follows the provider's logo")
+        XCTAssertTrue(text("Codex · Sotto · Laptop, watched by Watcher").exists, "The owl follows the provider's logo")
         capture("watch-thread-page-dark")
         // Undo takes it back.
         let undo = app.buttons["watch-undo"]
         XCTAssertEqual(undo.label, "Undo: stop watching Add keyboard shortcuts")
         undo.tap()
         XCTAssertEqual(watchReads("Off"), .completed, "Undo stops watching it")
-        XCTAssertTrue(text("Watcher stopped watching Add keyboard shortcuts.").waitForExistence(timeout: 5))
-        watch.tap()
-        XCTAssertEqual(watchReads("On"), .completed, "Watch watches it again")
-        // Once the toast goes, the box says what watching means.
-        let line = byID("watched-takeover")
-        XCTAssertTrue(line.waitForExistence(timeout: 20))
-        XCTAssertEqual(line.label, "Watched by Watcher. It keeps this thread going and brings you its questions and permissions.")
+        XCTAssertTrue(text("Watcher stopped watching Add keyboard shortcuts.").waitForExistence(timeout: 30))
+        XCTAssertEqual(press(watch, until: watchOn, untouched: { watch.value as? String == "Off" }), .completed, "Watch watches it again")
+        // Its own Watch stops watching it, with Undo.
+        XCTAssertEqual(press(watch, until: watchOff, untouched: { watch.value as? String == "On" }), .completed, "Watch stops watching it")
+        XCTAssertTrue(text("Watcher stopped watching Add keyboard shortcuts.").waitForExistence(timeout: 30))
+        XCTAssertTrue(undo.waitForExistence(timeout: 30), "With Undo")
+        capture("watch-thread-page-stopped-dark")
+        back()
+        let unwatchedRow = XCTNSPredicateExpectation(predicate: NSPredicate(format: "NOT (label CONTAINS %@)", "watched by Watcher"), object: thread)
+        XCTAssertEqual(XCTWaiter.wait(for: [unwatchedRow], timeout: 30), .completed, "Threads no longer says Watcher watches it (\(thread.label))")
+
+        // With nothing holding it, the toast goes, and nothing over the reply box takes its place: the lit owl says the
+        // thread is watched.
+        launch(Self.watcher)
+        openThread()
+        XCTAssertEqual(press(watch, until: watchOn, untouched: { watch.value as? String == "Off" }), .completed, "Watch watches it")
+        let gone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: toast)
+        XCTAssertEqual(XCTWaiter.wait(for: [gone], timeout: 30), .completed, "The toast goes")
+        XCTAssertFalse(watchedLineShows(), "No line says what watching means")
         capture("watch-thread-page-watched-dark")
         back()
-
-        openWatcher()
-        app.buttons["watcher-section-watched"].tap()
-        let card = app.buttons["watched-\(laptop)/shortcuts"]
-        XCTAssertTrue(card.waitForExistence(timeout: 5), "The thread has a card on Watched")
-        XCTAssertTrue(card.label.contains("Watching since"), "With how long Watcher has watched it with nothing sent")
-        let stop = app.buttons["watched-stop-\(laptop)/shortcuts"]
-        revealInWatcher(stop)
-        XCTAssertEqual(stop.label, "Stop watching Add keyboard shortcuts")
-        capture("watcher-watched-card-dark")
-        stop.tap()
-        // What a press did is said for eight seconds, so it is read straight after the press: on a loaded simulator the
-        // waits that follow it have outlasted it.
-        XCTAssertTrue(text("Watcher stopped watching Add keyboard shortcuts.").waitForExistence(timeout: 8))
-        XCTAssertTrue(app.buttons["watch-undo"].waitForExistence(timeout: 8), "With Undo")
-        capture("watcher-watched-stopped-dark")
-        XCTAssertTrue(waitUntilGone(stop), "Stop watching takes its card off Watched")
-        // Watch a thread offers it again.
-        let add = app.buttons["watcher-watch-a-thread"]
-        revealInWatcher(add)
-        add.tap()
-        let pick = app.buttons["watch-pick-\(laptop)/shortcuts"]
-        XCTAssertTrue(pick.waitForExistence(timeout: 5), "Watch a thread lists the threads Watcher could watch")
-        XCTAssertFalse(app.buttons["watch-pick-\(laptop)/login"].exists, "Not one it watches already")
-        // Add keyboard shortcuts comes after the release, iPhone and wiring threads, at the half-height sheet's foot on the SE.
-        expandSheet()
-        reveal(pick)
-        XCTAssertEqual(pick.label, "Watch Add keyboard shortcuts")
-        capture("watcher-watch-a-thread-dark")
-        pick.tap()
-        XCTAssertTrue(text("Watcher is watching Add keyboard shortcuts.").waitForExistence(timeout: 8), "What the press did is said at once")
-        XCTAssertTrue(waitUntilGone(pick), "Choosing one closes the list")
-        XCTAssertTrue(card.waitForExistence(timeout: 5), "And Watcher watches it")
-        watcherInLight()
-        app.buttons["watcher-section-watched"].tap()
-        revealInWatcher(app.buttons["watched-stop-\(laptop)/shortcuts"])
-        capture("watcher-watched-card-light")
+        // Threads shows it watched, with the owl after its logo, where Watched used to list it (November 1, 2026).
+        let watchedRow = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", "watched by Watcher"), object: thread)
+        XCTAssertEqual(XCTWaiter.wait(for: [watchedRow], timeout: 30), .completed, "Threads says Watcher watches it (\(thread.label))")
+        capture("threads-watched-row-dark")
+        // Opened again, Watch still reads on.
+        openThread()
+        XCTAssertEqual(watchReads("On"), .completed, "Watch is on")
     }
 
     /// Settings on this iPhone: the look, alerts off until turned on, another theme, light, compact and larger text.
     func testSettingsThemeAppearanceDensityAndAlerts() {
         launch(Self.fixture)
-        app.tabBars.buttons["Settings"].tap()
+        app.tab("Settings").tap()
         let dark = app.buttons["setting-dark"]
         XCTAssertTrue(dark.waitForExistence(timeout: 5))
         XCTAssertEqual(dark.value as? String, "Selected", "Dark is the default")
@@ -1722,20 +2197,20 @@ import XCTest
         reveal(sotto, swipingDown: true)
         XCTAssertTrue(sotto.exists, "The other themes stay listed after a new one paints")
         XCTAssertEqual(sotto.value as? String, "Not selected")
-        app.tabBars.buttons["Threads"].tap()
+        app.tab("Threads").tap()
         XCTAssertTrue(app.textFields["thread-search"].waitForExistence(timeout: 5))
         capture("threads-glow-fern")
 
-        app.tabBars.buttons["Settings"].tap()
+        app.tab("Settings").tap()
         let light = app.buttons["setting-light"]
         reveal(light, swipingDown: true)
         light.tap()
         XCTAssertEqual(light.value as? String, "Selected")
-        app.tabBars.buttons["Threads"].tap()
+        app.tab("Threads").tap()
         XCTAssertTrue(app.textFields["thread-search"].waitForExistence(timeout: 5))
         capture("threads-glow-fern-light")
 
-        app.tabBars.buttons["Settings"].tap()
+        app.tab("Settings").tap()
         let compact = app.buttons["setting-density-compact"]
         reveal(compact)
         compact.tap()
@@ -1744,7 +2219,7 @@ import XCTest
         reveal(larger)
         larger.tap()
         XCTAssertEqual(larger.value as? String, "Selected")
-        app.tabBars.buttons["Threads"].tap()
+        app.tab("Threads").tap()
         let thread = row("iphone")
         reveal(thread)
         thread.tap()
@@ -1754,12 +2229,270 @@ import XCTest
     }
 
     /// New thread's fields open from anywhere in their box, and New worktree can be chosen.
+    /// A thread's model, effort, speed and permissions change from the reply box's settings pill (ADR-0166, amended
+    /// November 1, 2026, pick A): the pill shows the model and effort and opens one menu, the models first, then Effort,
+    /// Speed and Permissions as submenus; a permission change is marked until the agent confirms it. The row around it is
+    /// Claude's: the + and the pill on the left, the mic and Send on the right. While a turn runs the pill is held, as on
+    /// the desktop.
+    /// The small reply box (ADR-0184): in a thread with content or running, one row of the +, the prompt, the mic and Send
+    /// or Stop; a press brings it back full with the settings, a tap on the conversation puts an empty one away again, and
+    /// a draft keeps it full. The dock never changes height, which is what would move the conversation. The accessibility
+    /// text sizes (the large iPhone's run) stay full, since one row can't hold the prompt.
+    func testTheReplyBoxGoesSmallInAThreadAndComesBackToWrite() {
+        launch(Self.fixture + ["--ui-thread-settings", "--ui-end-probe"])
+        let thread = row("shortcuts")
+        reveal(thread)
+        thread.tap()
+        let reply = byID("thread-reply"), settings = byID("thread-settings"), plus = byID("thread-attach-photos")
+        let mic = byID("dictate"), send = byID("thread-send"), keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(reply.waitForExistence(timeout: 20))
+        if UIApplication.shared.preferredContentSizeCategory.isAccessibilityCategory {
+            XCTAssertTrue(waitForReplyBox(small: false, words: reply), "At the accessibility sizes the box stays full")
+            capture("reply-box-accessibility-size")
+            return
+        }
+        XCTAssertTrue(waitForReplyBox(small: true, words: reply), "A thread with content opens with the box small")
+        // The + disc is drawn 34 points tall from its top; its 44-point press area reaches 10 points down (`rowPressArea`).
+        XCTAssertLessThan(abs(reply.frame.midY - (plus.frame.minY + 17)), 2, "The prompt shares the row with the +")
+        XCTAssertLessThanOrEqual(plus.frame.maxX, reply.frame.minX + 1, "The + leads the row")
+        XCTAssertLessThanOrEqual(reply.frame.maxX, mic.frame.minX + 1, "The prompt stops short of the mic")
+        XCTAssertLessThan(mic.frame.maxX, send.frame.minX + 1, "Then Send")
+        XCTAssertFalse(send.isEnabled, "With nothing written Send waits")
+        let dockTop = { (self.byID("thread-end-probe").label.split(separator: " ").compactMap { Double($0) } + [0, 0])[1] }
+        let smallTop = dockTop()
+        capture("reply-box-small-dark")
+
+        // A press brings it back full, with the settings, and the row's buttons where they were over the keyboard.
+        reply.tap()
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 20), "A press on the small box types in it")
+        XCTAssertTrue(waitForReplyBox(small: false, words: reply), "Full again")
+        XCTAssertTrue(settings.isHittable, "With the settings")
+        XCTAssertGreaterThanOrEqual(settings.frame.minY, reply.frame.maxY - 1, "The words are back over the row")
+        capture("reply-box-full-dark")
+
+        // A tap on the conversation puts an empty box away.
+        let words = threadText("I have the context")
+        XCTAssertTrue(words.waitForExistence(timeout: 20))
+        words.tap()
+        XCTAssertTrue(waitUntilGone(keyboard), "A tap on the conversation puts the keyboard away")
+        XCTAssertTrue(waitForReplyBox(small: true, words: reply), "Empty, the box goes small again")
+
+        // Words keep it full: a tap on the conversation leaves them alone, and so does opening the thread again.
+        reply.tap()
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 20))
+        reply.typeText("Fix")
+        words.tap()
+        XCTAssertTrue(keyboard.exists, "With words in the box a tap on the conversation leaves the keyboard up")
+        back()
+        thread.tap()
+        XCTAssertTrue(reply.waitForExistence(timeout: 20))
+        XCTAssertTrue(waitForReplyBox(small: false, words: reply), "A draft keeps the box full")
+        XCTAssertFalse(keyboard.exists, "Even with the keyboard away")
+        // Read once the page has settled on the probe's next tick. The full box took no more room than the small one.
+        let settled = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in abs(dockTop() - smallTop) < 0.6 }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [settled], timeout: 30), .completed, "The dock keeps its height, so the conversation stays put (\(dockTop()), was \(smallTop))")
+        capture("reply-box-draft-dark")
+    }
+
+    /// While a turn runs the small box offers Stop, and a new empty thread keeps the box full. At the top effort the light
+    /// goes round whichever shape the box has.
+    func testTheSmallReplyBoxOffersStopAndANewEmptyThreadStaysFull() throws {
+        try XCTSkipIf(UIApplication.shared.preferredContentSizeCategory.isAccessibilityCategory, "The accessibility sizes stay full")
+        launch(Self.fixture + ["--ui-thread-settings", "--ui-still", "--ui-can-stop"])
+        openWorkingThread()
+        let reply = byID("thread-reply")
+        let stop = app.buttons["Stop this turn"]
+        XCTAssertTrue(stop.waitForExistence(timeout: 20), "A running thread's small box offers Stop")
+        XCTAssertTrue(waitForReplyBox(small: true, words: reply), "With its words in the row, and no settings")
+        XCTAssertFalse(byID("thread-send").exists, "With nothing written, Stop stands where Send was")
+        capture("reply-box-small-running-dark")
+
+        launch(Self.fixture + ["--ui-thread-settings", "--ui-still", "--ui-empty-thread"])
+        var thread = row("shortcuts")
+        reveal(thread)
+        thread.tap()
+        XCTAssertTrue(reply.waitForExistence(timeout: 20))
+        XCTAssertTrue(waitForReplyBox(small: false, words: reply), "A new empty thread keeps the box full")
+        capture("reply-box-empty-thread-dark")
+
+        launch(Self.fixture + ["--ui-thread-settings", "--ui-still", "--ui-top-effort"])
+        thread = row("shortcuts")
+        reveal(thread)
+        thread.tap()
+        XCTAssertTrue(reply.waitForExistence(timeout: 20))
+        XCTAssertTrue(waitForReplyBox(small: true, words: reply), "Small at the top effort too")
+        capture("reply-box-small-top-effort-dark")
+        reply.tap()
+        XCTAssertTrue(waitForReplyBox(small: false, words: reply))
+        capture("reply-box-full-top-effort-dark")
+
+        launch(Self.fixture + ["--ui-thread-settings", "--ui-still", "--ui-top-effort", "--ui-light"])
+        thread = row("shortcuts")
+        reveal(thread)
+        thread.tap()
+        XCTAssertTrue(reply.waitForExistence(timeout: 20))
+        XCTAssertTrue(waitForReplyBox(small: true, words: reply), "In the light theme too")
+        capture("reply-box-small-top-effort-light")
+    }
+
+    /// Watcher's box goes small by a thread's box's rule, and comes back full for its pill (ADR-0184).
+    func testWatchersBoxGoesSmallAndComesBackToWrite() throws {
+        try XCTSkipIf(UIApplication.shared.preferredContentSizeCategory.isAccessibilityCategory, "The accessibility sizes stay full")
+        launch(Self.watcher + ["--ui-watcher-box"])
+        openWatcher()
+        let reply = byID("watcher-reply"), settings = byID("watcher-settings"), keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(reply.waitForExistence(timeout: 20))
+        XCTAssertTrue(waitForReplyBox(small: true, words: reply), "Watcher has a conversation, so its box is small")
+        capture("watcher-box-small-dark")
+        reply.tap()
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 20))
+        XCTAssertTrue(waitForReplyBox(small: false, words: reply), "A press on the small box brings it back full")
+        XCTAssertTrue(settings.isHittable, "With its pill")
+        capture("watcher-box-full-dark")
+    }
+
+    func testAThreadsSettingsChangeFromItsReplyBox() {
+        launch(Self.fixture + ["--ui-thread-settings", "--ui-reply-box-stays-full"])
+        let thread = row("shortcuts")
+        reveal(thread)
+        thread.tap()
+        let reply = byID("thread-reply")
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        let settings = byID("thread-settings"), plus = byID("thread-attach-photos"), mic = byID("dictate"), send = byID("thread-send")
+        XCTAssertTrue(settings.waitForExistence(timeout: 5), "The thread's settings are a pill in the reply box's row")
+        XCTAssertEqual(settings.label, "Thread settings")
+        XCTAssertEqual(settings.value as? String, "GPT-6.1 Sol, High, Standard, Ask before actions")
+        XCTAssertGreaterThanOrEqual(settings.frame.minY, reply.frame.maxY - 1, "Under the words, inside the box")
+        // At the accessibility text sizes (the large iPhone's run) the pill takes a line of its own over the buttons.
+        let size = UIApplication.shared.preferredContentSizeCategory
+        if size.isAccessibilityCategory {
+            XCTAssertLessThanOrEqual(settings.frame.maxY, plus.frame.minY + 1, "At \(size.rawValue) the pill sits over the buttons")
+            XCTAssertLessThan(plus.frame.maxX, mic.frame.minX, "The + leads the buttons, the mic on the right")
+        } else {
+            XCTAssertLessThan(plus.frame.maxX, settings.frame.minX + 1, "The + leads the row, then the pill (\(size.rawValue))")
+            XCTAssertLessThan(settings.frame.maxX, mic.frame.minX, "The mic is on the right")
+        }
+        XCTAssertLessThan(mic.frame.maxX, send.frame.minX + 1, "Then Send")
+        // Their tops, since each is drawn from the row's top and only some report the 44 points their press area reaches down.
+        XCTAssertLessThan(abs(plus.frame.minY - send.frame.minY), 1, "All on one line")
+        XCTAssertEqual(mic.label, "Dictate")
+        XCTAssertFalse(send.isEnabled, "Send is there with nothing to send, and waits")
+        XCTAssertTrue(settings.isEnabled, "An idle thread's settings can be changed")
+        capture("thread-settings-dark")
+
+        // The pill opens the settings sheet, the thread's own provider closed until pressed.
+        let codex = byID("model-provider-codex"), astra = menuItem("GPT-6 Astra")
+        press(settings, until: NSPredicate { _, _ in codex.exists })
+        XCTAssertTrue(codex.waitForExistence(timeout: 5), "The pill opens the settings sheet with the thread's provider")
+        XCTAssertEqual(codex.value as? String, "Closed", "Its provider starts closed")
+        XCTAssertFalse(byID("model-provider-claude").exists, "A thread's sheet offers only its own provider")
+        XCTAssertFalse(astra.exists, "Closed, it shows none of its models")
+        if size.isAccessibilityCategory {
+            // Stacked at the accessibility sizes, each setting row keeps space above and below its name and value.
+            let effort = menuItem("Effort"), speed = menuItem("Speed"), permissions = menuItem("Permissions")
+            reveal(permissions, fullyVisible: true)
+            XCTAssertTrue(effort.isHittable && speed.isHittable && permissions.isHittable, "All three rows show")
+            XCTAssertLessThanOrEqual(effort.frame.maxY, speed.frame.minY + 1, "Effort ends before Speed starts")
+            XCTAssertLessThanOrEqual(speed.frame.maxY, permissions.frame.minY + 1, "Speed ends before Permissions starts")
+            capture("thread-settings-rows-large-dark")
+            reveal(codex)
+        }
+        codex.tap()
+        XCTAssertTrue(astra.waitForExistence(timeout: 5), "Opened, it lists the thread's own provider's models")
+        XCTAssertFalse(menuItem("GPT-6.1 Luna").exists, "A model that isn't ready is left out")
+        XCTAssertTrue(menuItem("Effort").exists && menuItem("Speed").exists && menuItem("Permissions").exists, "Then the thread's other settings")
+        capture("thread-settings-model-menu-dark")
+        astra.tap()
+        XCTAssertEqual(waitForValue(settings, containing: "GPT-6 Astra"), .completed, "The pill says the choice at once")
+
+        let low = menuItem("Low")
+        open(settings, then: "Effort", until: low)
+        XCTAssertFalse(menuItem("XHigh").exists, "Astra offers no XHigh")
+        capture("thread-settings-effort-menu-dark")
+        low.tap()
+        XCTAssertEqual(waitForValue(settings, containing: "Low"), .completed)
+
+        let fast = menuItem("Fast")
+        open(settings, then: "Speed", until: fast)
+        fast.tap()
+        XCTAssertEqual(waitForValue(settings, containing: "Fast"), .completed, "Speed is a choice in the same menu")
+
+        let full = menuItem("Full access")
+        open(settings, then: "Permissions", until: full)
+        capture("thread-settings-permissions-menu-dark")
+        full.tap()
+        XCTAssertEqual(waitForValue(settings, containing: "Full access"), .completed, "The pill says the choice at once")
+        let inForce = byID("thread-settings-in-force")
+        XCTAssertTrue(inForce.waitForExistence(timeout: 5), "Until Codex confirms it, a line says what is still in force")
+        XCTAssertEqual(inForce.label, "Codex still asks before acting until it confirms.")
+        capture("thread-settings-pending-dark")
+        // The fixture's Codex confirms eight seconds after the choice. A deadline that is never reached costs nothing.
+        XCTAssertTrue(waitUntilGone(inForce, timeout: 60), "Once Codex confirms it, nothing more is said")
+        XCTAssertEqual(waitForValue(settings, containing: "Full access"), .completed)
+
+        // In light, and on the working thread, whose pill waits for its turn to end.
+        launch(Self.fixture + ["--ui-thread-settings", "--ui-light", "--ui-reply-box-stays-full"])
+        let idle = row("shortcuts")
+        reveal(idle)
+        idle.tap()
+        XCTAssertTrue(byID("thread-settings").waitForExistence(timeout: 5))
+        capture("thread-settings-light")
+        let medium = menuItem("Medium")
+        open(byID("thread-settings"), then: "Effort", until: medium)
+        capture("thread-settings-effort-menu-light")
+        medium.tap()
+        back()
+        let working = row("iphone")
+        reveal(working)
+        working.tap()
+        let held = byID("thread-settings")
+        XCTAssertTrue(held.waitForExistence(timeout: 5))
+        XCTAssertFalse(held.isEnabled, "While the turn runs the agent would refuse a change, so the pill waits")
+        capture("thread-settings-working-light")
+    }
+    /// Opens a settings pill's menu, then its submenu, until `item` shows.
+    private func open(_ pill: XCUIElement, then submenu: String, until item: XCUIElement) {
+        let entry = menuItem(submenu)
+        press(pill, until: NSPredicate { _, _ in entry.exists })
+        XCTAssertTrue(entry.waitForExistence(timeout: 5), "The pill's menu offers \(submenu)")
+        press(entry, until: NSPredicate { _, _ in item.exists })
+        XCTAssertTrue(item.waitForExistence(timeout: 5), "\(submenu) opens its choices")
+    }
+    /// Puts an open menu away with a press above it, clear of the box; an open settings sheet with its Done.
+    private func dismissMenu() {
+        let done = byID("settings-sheet-done")
+        if done.exists && done.isHittable { done.tap(); return }
+        app.windows.firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.12)).tap()
+    }
+    /// Whether a pill's menu item reads enabled within `timeout`. An open menu keeps the state it opened with, so it is
+    /// put away and opened again until the item reads enabled.
+    private func becomesEnabled(_ item: XCUIElement, in pill: XCUIElement, timeout: TimeInterval = 20) -> Bool {
+        let end = Date().addingTimeInterval(timeout)
+        repeat {
+            press(pill, until: NSPredicate { _, _ in item.exists })
+            if item.exists && item.isEnabled { return true }
+            dismissMenu()
+            _ = waitUntilGone(item, timeout: 5)
+        } while Date() < end
+        return false
+    }
+    /// A menu's item whose words start with these, wherever iOS draws the menu.
+    private func menuItem(_ start: String) -> XCUIElement {
+        let kinds = [XCUIElement.ElementType.button.rawValue, XCUIElement.ElementType.switch.rawValue]
+        return app.descendants(matching: .any).matching(NSPredicate(format: "elementType IN %@ AND label BEGINSWITH %@", kinds, start)).firstMatch
+    }
+    /// Waits for an element to read this value: a chip settling on a choice.
+    private func waitForValue(_ element: XCUIElement, _ value: String, timeout: TimeInterval = 10) -> XCTWaiter.Result {
+        XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", value), object: element)], timeout: timeout)
+    }
+    /// Waits for an element's value to hold these words: a settings pill settling on a choice.
+    private func waitForValue(_ element: XCUIElement, containing part: String, timeout: TimeInterval = 10) -> XCTWaiter.Result {
+        XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "value CONTAINS %@", part), object: element)], timeout: timeout)
+    }
+
     func testNewThreadFieldsOpenFromTheirWholeBox() {
         launch(Self.fixture)
         app.buttons["new-thread"].tap()
-        let computer = app.buttons["new-thread-computer-\(laptop)"]
-        XCTAssertTrue(computer.waitForExistence(timeout: 5))
-        computer.tap()
         let project = app.buttons["new-thread-project-sotto"]
         XCTAssertTrue(project.waitForExistence(timeout: 5))
         project.tap()
@@ -1789,6 +2522,71 @@ import XCTest
         XCTAssertTrue(text("Its own folder on a new branch").exists, "The note under the field says what New worktree does")
         XCTAssertTrue(app.buttons["open-new-thread"].isEnabled)
         capture("new-thread-glow-options")
+    }
+
+    /// Owlets (ADR-0213): the tab after Threads while the laptop makes owlets, the owlets with the one asking under Needs you
+    /// and none of them on Threads, an owlet's thread with its role and folder, Edit owlet in its •••, and New owlet, which
+    /// opens the new owlet's thread (Zach's picks, November 21, 2026).
+    func testTheOwletsTabListsOwletsEditsOneAndMakesOne() {
+        launch(Self.fixture + ["--ui-owlets"])
+        XCTAssertFalse(row("owlet-tawny").exists, "Threads never lists an owlet")
+        let tab = app.buttons["tab-owlets"]
+        XCTAssertTrue(tab.waitForExistence(timeout: 10), "The Owlets tab shows while the laptop makes owlets")
+        XCTAssertLessThan(tab.frame.minX, app.buttons["tab-computers"].frame.minX, "The Owlets tab stands before Computers")
+        XCTAssertGreaterThan(tab.frame.minX, app.buttons["tab-threads"].frame.minX, "The Owlets tab stands after Threads")
+        tab.tap()
+        let tawny = app.buttons["owlet-\(laptop)/owlet-tawny"]
+        XCTAssertTrue(tawny.waitForExistence(timeout: 10), "The owlets list on their own tab")
+        XCTAssertTrue(byID("threads-heading-owlets-needs").exists, "Tawny, asking to send an email, leads under Needs you")
+        XCTAssertTrue(app.buttons["owlet-\(laptop)/owlet-barn"].exists, "An owlet that never ran lists too")
+        capture("owlets-list")
+
+        tawny.tap()
+        XCTAssertTrue(byID("thread-owlet-role").waitForExistence(timeout: 10), "An owlet's thread shows its role under its name")
+        if app.buttons["Not now"].waitForExistence(timeout: 5) {
+            capture("owlets-card")
+            reveal(app.buttons["Not now"])
+            app.buttons["Not now"].tap()
+        }
+        let place = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "Owlets/Tawny")).firstMatch
+        XCTAssertTrue(place.waitForExistence(timeout: 5), "Its place line names its folder")
+        capture("owlets-thread")
+        let actions = app.buttons["thread-actions"]
+        XCTAssertTrue(actions.waitForExistence(timeout: 5), "An owlet's thread always has •••")
+        actions.tap()
+        let edit = app.buttons["thread-edit-owlet"]
+        XCTAssertTrue(edit.waitForExistence(timeout: 5), "An owlet's ••• has Edit owlet")
+        capture("owlets-menu")
+        edit.tap()
+        let name = app.textFields["owlet-name"]
+        XCTAssertTrue(name.waitForExistence(timeout: 5), "Edit owlet opens on its name")
+        XCTAssertEqual(name.value as? String, "Tawny")
+        XCTAssertFalse(app.buttons["owlet-model"].exists, "Edit owlet leaves the model to the thread")
+        capture("owlets-edit")
+        app.buttons["owlet-setup-cancel"].tap()
+        XCTAssertTrue(waitUntilGone(name), "Cancel closes Edit owlet")
+        back()
+
+        let new = app.buttons["new-owlet"]
+        XCTAssertTrue(new.waitForExistence(timeout: 5))
+        new.tap()
+        let newName = app.textFields["owlet-name"]
+        XCTAssertTrue(newName.waitForExistence(timeout: 5), "New owlet opens on its name")
+        newName.tap()
+        newName.typeText("Kestrel")
+        let role = byID("owlet-role")
+        role.tap()
+        role.typeText("Watches the build")
+        XCTAssertTrue(app.buttons["owlet-model"].exists, "New owlet asks for a model")
+        XCTAssertTrue(text("Its folder: Owlets/Kestrel").exists, "New owlet names the folder it makes")
+        capture("owlets-new")
+        let save = app.buttons["owlet-setup-save"]
+        XCTAssertTrue(save.isEnabled, "A name and a ready model are enough to make an owlet")
+        save.tap()
+        let title = app.staticTexts["thread-title"]
+        XCTAssertTrue(title.waitForExistence(timeout: 10), "Making an owlet opens its thread")
+        XCTAssertEqual(title.label, "Kestrel")
+        capture("owlets-made")
     }
 
     /// The app's CPU while a page sits still, three seconds at a time. A page that keeps itself busy spends CPU with nothing
@@ -1838,7 +2636,7 @@ import XCTest
         if openThread {
             openWorkingThread()
         } else {
-            XCTAssertTrue(byID("thread-counts").waitForExistence(timeout: 5))
+            XCTAssertTrue(byID("threads-heading-working").waitForExistence(timeout: 5))
         }
         measureCPUForThreeSeconds()
     }
@@ -1884,7 +2682,7 @@ import XCTest
         app.launchArguments = Self.fixture + ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         measure(metrics: [XCTApplicationLaunchMetric()], options: options) {
             app.launch()
-            XCTAssertTrue(byID("thread-counts").waitForExistence(timeout: 20))
+            XCTAssertTrue(byID("threads-heading-working").waitForExistence(timeout: 20))
         }
     }
 
@@ -1892,7 +2690,7 @@ import XCTest
     func testScrollingCPUOnThreads() throws {
         try skipUnlessMeasuring()
         launch(Self.fixture)
-        XCTAssertTrue(byID("thread-counts").waitForExistence(timeout: 5))
+        XCTAssertTrue(byID("threads-heading-working").waitForExistence(timeout: 5))
         let options = XCTMeasureOptions()
         options.iterationCount = 3
         measure(metrics: [XCTCPUMetric(application: app), XCTOSSignpostMetric.scrollingAndDecelerationMetric], options: options) {
@@ -1920,32 +2718,33 @@ import XCTest
     func testStreamingCPUOnWatcher() throws {
         try skipUnlessMeasuring()
         launch(Self.watcher + ["--ui-watcher-can-answer", "--ui-watcher-keeps-writing", "--ui-open-watcher"])
-        XCTAssertTrue(byID("watcher-bar").waitForExistence(timeout: 5))
+        XCTAssertTrue(byID("watcher-state").waitForExistence(timeout: 5))
         measureCPUForThreeSeconds()
     }
 
     /// Threads and Computers at the top in the Glow look, dark then light.
     func testThreadsAndComputersInTheGlowLook() {
         launch(Self.fixture)
-        let counts = byID("thread-counts")
-        XCTAssertTrue(counts.exists)
-        XCTAssertTrue(counts.label.contains("2 working"), "The summary counts the threads at work")
+        let working = byID("threads-heading-working")
+        XCTAssertTrue(working.exists)
+        XCTAssertTrue(working.label.contains("2"), "Working now counts the threads at work")
+        XCTAssertFalse(byID("thread-counts").exists, "The sections count their threads; there is no counts line (#1849)")
         XCTAssertTrue(app.buttons["Try reaching Studio Mac again"].exists, "A computer that can't be reached offers Try again")
-        XCTAssertFalse(app.tabBars.buttons["Watcher"].exists, "A computer that doesn't run Watcher gives it no tab")
+        XCTAssertFalse(app.tab("Watcher").exists, "A computer that doesn't run Watcher gives it no tab")
         capture("threads-glow-dark")
-        app.tabBars.buttons["Computers"].tap()
+        app.tab("Computers").tap()
         XCTAssertTrue(app.buttons["Add computer"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["Try reaching Studio Mac again"].waitForExistence(timeout: 5))
         capture("computers-glow")
-        app.tabBars.buttons["Settings"].tap()
+        app.tab("Settings").tap()
         let light = app.buttons["setting-light"]
         XCTAssertTrue(light.waitForExistence(timeout: 5))
         light.tap()
         XCTAssertEqual(light.value as? String, "Selected")
-        app.tabBars.buttons["Threads"].tap()
+        app.tab("Threads").tap()
         XCTAssertTrue(app.textFields["thread-search"].waitForExistence(timeout: 5))
         capture("threads-glow-light")
-        app.tabBars.buttons["Computers"].tap()
+        app.tab("Computers").tap()
         XCTAssertTrue(app.buttons["Add computer"].waitForExistence(timeout: 5))
         capture("computers-glow-light")
     }
@@ -1963,13 +2762,13 @@ import XCTest
             reveal(message)
             XCTAssertFalse(app.staticTexts["Answer sent."].exists)
             capture("feedback-" + scenario + "-dark")
-            app.tabBars.buttons["Settings"].tap()
+            app.tab("Settings").tap()
             XCTAssertTrue(app.buttons["setting-light"].waitForExistence(timeout: 5))
             app.buttons["setting-light"].tap()
             let larger = app.buttons["setting-larger-text"]
             reveal(larger)
             larger.tap()
-            app.tabBars.buttons["Threads"].tap()
+            app.tab("Threads").tap()
             reveal(message, swipingDown: true)
             capture("feedback-" + scenario + "-light-larger-text")
             let dismiss = app.buttons["Dismiss message"]
@@ -1998,20 +2797,21 @@ import XCTest
         launch(Self.fixture + ["--ui-folder-timeout"])
         for appearance in ["dark", "light"] {
             if appearance == "light" {
-                app.tabBars.buttons["Settings"].tap()
+                app.tab("Settings").tap()
                 app.buttons["setting-light"].tap()
                 let larger = app.buttons["setting-larger-text"]
                 reveal(larger); larger.tap()
-                app.tabBars.buttons["Threads"].tap()
+                app.tab("Threads").tap()
             }
             app.buttons["new-thread"].tap()
-            app.buttons["new-thread-computer-\(laptop)"].tap()
             let browse = app.buttons["browse-project-folder"]
+            XCTAssertTrue(browse.waitForExistence(timeout: 5))
             reveal(browse); browse.tap()
             let problem = app.staticTexts["Sotto did not answer in time. Try again."]
             XCTAssertTrue(problem.waitForExistence(timeout: 5))
             reveal(problem)
             XCTAssertFalse(app.staticTexts["Delivery is unconfirmed. Check the thread before sending again."].exists)
+            XCTAssertTrue(app.buttons["folders-try-again"].exists, "A read that timed out has a Try again button")
             capture("folder-read-timeout-" + appearance)
             app.buttons["Home"].tap()
             XCTAssertTrue(problem.waitForExistence(timeout: 5))
@@ -2022,7 +2822,7 @@ import XCTest
 
     func testAppearanceAndLargerTextPersist() {
         launch(Self.fixture)
-        app.tabBars.buttons["Settings"].tap()
+        app.tab("Settings").tap()
         let light = app.buttons["setting-light"]
         XCTAssertTrue(light.waitForExistence(timeout: 5))
         light.tap()
@@ -2036,7 +2836,7 @@ import XCTest
 
         launch(["--ui-fixture"])
         capture("focus-light-larger-text")
-        app.tabBars.buttons["Settings"].tap()
+        app.tab("Settings").tap()
         XCTAssertTrue(light.waitForExistence(timeout: 5))
         XCTAssertEqual(light.value as? String, "Selected", "Appearance persists across launch")
         reveal(larger)
@@ -2044,7 +2844,7 @@ import XCTest
         reveal(app.buttons["setting-dark"], swipingDown: true)
         app.buttons["setting-dark"].tap()
         XCTAssertEqual(app.buttons["setting-dark"].value as? String, "Selected")
-        app.tabBars.buttons["Threads"].tap()
+        app.tab("Threads").tap()
         capture("focus-dark-larger-text")
     }
 
@@ -2055,7 +2855,18 @@ import XCTest
         launch(Self.fixture + ["--ui-agents"])
         let thread = row("iphone")
         reveal(thread)
+        // Its delegated review waits on the user, so the row stands in Needs you and opens the review on its question,
+        // with Back returning to the thread that delegated it (ADR-0151's second October 30 amendment).
+        XCTAssertTrue(thread.label.contains("Review the drawer fix"), "The row says which delegated thread asks")
         thread.tap()
+        XCTAssertTrue(app.staticTexts["Run npm test -- terminalDrawer?"].waitForExistence(timeout: 5),
+                      "A Needs you row for a delegated thread opens that thread on its question")
+        let notNow = app.buttons["Not now"]
+        reveal(notNow)
+        // The journey runs first on a freshly booted simulator, where a synthesized tap is now and then dropped (#1984).
+        XCTAssertEqual(press(notNow, until: NSPredicate { _, _ in !notNow.exists }, untouched: { notNow.exists }), .completed,
+                       "Not now closes the delegated thread's question")
+        back()
         let agents = app.buttons["thread-agents"]
         XCTAssertTrue(agents.waitForExistence(timeout: 5), "A thread with delegated threads and agents has Agents in its top bar")
         XCTAssertEqual(agents.value as? String, "4 agents, 1 needs you")
@@ -2066,8 +2877,9 @@ import XCTest
         XCTAssertTrue(app.buttons["agents-answer-thread:review-fix"].exists, "A delegated thread that waits on you opens to answer")
         // The outcome and the order come with the computer's reads, a moment after the sheet opens.
         let answered = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label BEGINSWITH %@", "Check the drawer docs, delegated thread on Codex, Answered"), object: docs)
-        XCTAssertEqual(XCTWaiter.wait(for: [answered], timeout: 5), .completed, "A delegated thread's row says its outcome")
-        XCTAssertTrue(app.buttons["agents-row-agent:waits"].waitForExistence(timeout: 5))
+        // A deadline that is never reached costs nothing; on a cold simulator those reads can take longer than 5 s (#1984).
+        XCTAssertEqual(XCTWaiter.wait(for: [answered], timeout: 30), .completed, "A delegated thread's row says its outcome")
+        XCTAssertTrue(app.buttons["agents-row-agent:waits"].waitForExistence(timeout: 30))
         // Newest start first: the running agent, the review, the docs, then the finished agent.
         let order = ["agents-row-agent:suite", "agents-row-thread:review-fix", "agents-row-thread:drawer-docs", "agents-row-agent:waits"]
             .map { app.buttons[$0].frame.minY }
@@ -2128,8 +2940,177 @@ import XCTest
         XCUIDevice.shared.orientation = .landscapeLeft
         waitForRenderedOrientation(landscape: true)
         capture("focus-landscape")
-        XCTAssertTrue(app.tabBars.buttons["Settings"].isHittable)
+        XCTAssertTrue(app.tab("Settings").isHittable)
         XCUIDevice.shared.orientation = .portrait
         waitForRenderedOrientation(landscape: false)
     }
+
+    /// At the accessibility text sizes New thread's title takes its own line, clear of its buttons, and Settings' New
+    /// thread defaults put each value under its name rather than cut it in the middle (#1857).
+    func testSheetHeadersAndDefaultsStackAtTheLargestTextSizes() throws {
+        // The narrow phone is where #1857 cut words off; the large phone, which runs at the accessibility sizes, has the
+        // room. The small phone's job checks it (November 4, 2026).
+        try XCTSkipIf(UIApplication.shared.preferredContentSizeCategory.isAccessibilityCategory, "The small phone checks this")
+        launch(Self.fixture + ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityL"])
+        app.buttons["new-thread"].tap()
+        let cancel = app.buttons["Cancel"]
+        XCTAssertTrue(cancel.waitForExistence(timeout: 5))
+        let title = app.staticTexts["New thread"].firstMatch
+        XCTAssertTrue(title.exists)
+        XCTAssertFalse(title.frame.intersects(cancel.frame), "New thread's title doesn't run into Cancel")
+        capture("new-thread-largest-text")
+        cancel.tap()
+        XCTAssertTrue(waitUntilGone(cancel))
+        app.tab("Settings").tap()
+        let modelDefault = byID("setting-default-model")
+        // Plain swipes rather than `reveal`, whose drags no longer move Settings on main (#1752).
+        for _ in 0..<20 where !(modelDefault.exists && modelDefault.isHittable) { app.swipeUp() }
+        XCTAssertTrue(modelDefault.isHittable, "Settings scrolls to its New thread defaults")
+        XCTAssertGreaterThan(modelDefault.frame.height, 70, "At the largest sizes the default's value sits under its name")
+        capture("settings-defaults-largest-text")
+    }
+}
+
+extension XCUIApplication {
+    /// The tabs' bar's buttons, by identifier: the system's hidden tab bar keeps buttons of the same names in the tree.
+    var tabButtons: XCUIElementQuery { buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'tab-'")) }
+    /// One tab's button, by its English name: `tab("Settings")`.
+    func tab(_ name: String) -> XCUIElement { buttons["tab-\(name.lowercased())"] }
+}
+
+private extension XCUIElement {
+    func waitForValue(_ value: String, timeout: TimeInterval = 5) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if (self.value as? String) == value { return true }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        }
+        return false
+    }
+}
+
+// MARK: - A send keeps the reader at the end
+
+/// What the send journeys write: a line, and words that wrap to three.
+private let sendOneLine = "Please check the wiring notes again."
+private let sendThreeLines = "Please check the wiring notes again, then say which of the panels still needs a second look before the release goes out this week."
+
+extension FocusJourneyTests {
+
+    /// What a send does to a reader at the end of the conversation (Zach, November 4, 2026: "the thread jumps up then back
+    /// down after the send"). The app reads the page's scroll view and the top of its box each frame, as drawn (`SendWatch`),
+    /// from before the press until after the answer has arrived; no element would show it, as a look at the page takes
+    /// longer than the jump lasts. At no frame may the words already on the page move down toward the box: new words push
+    /// them up, and the box going down with the keyboard takes them down with it, but never more than that. Once the answer
+    /// is in, the page's end sits where it sat over the box before the press.
+    private func sendKeepsTheEnd(_ name: String, _ arguments: [String], open: () -> Void, box boxID: String, send sendID: String,
+                                 words: String?, file: StaticString = #filePath, line: UInt = #line) {
+        let report = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("send-watch-\(UUID().uuidString).json")
+        app.launchEnvironment["SOTTO_SEND_WATCH_FILE"] = report.path
+        launch(arguments, opensOnThreads: !arguments.contains("--ui-watcher"))
+        open()
+        let box = byID(boxID)
+        XCTAssertTrue(box.waitForExistence(timeout: 30), "The box is there", file: file, line: line)
+        if let words {
+            box.tap()
+            XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 30), "The box opens the keyboard", file: file, line: line)
+            box.typeText(words)
+        }
+        // Everything the opening and the typing moved has settled.
+        Thread.sleep(forTimeInterval: 2.5)
+        if words != nil {
+            // The simulator can report its keyboard while the box still sits at the foot of the screen, and raise it seconds
+            // later; a press then measures the keyboard coming up rather than the send (run 41979301768). Wait until the box
+            // sits on the keyboard.
+            let keyboard = app.keyboards.firstMatch
+            let deadline = Date().addingTimeInterval(15)
+            func boxOnKeyboard() -> Bool { keyboard.exists && keyboard.frame.minY < app.frame.maxY && box.frame.maxY <= keyboard.frame.minY + 1 }
+            while !boxOnKeyboard() && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.25)) }
+            XCTAssertTrue(boxOnKeyboard(), "The box sits on the keyboard before the press", file: file, line: line)
+            Thread.sleep(forTimeInterval: 1)
+        }
+        let send = app.buttons[sendID]
+        XCTAssertTrue(send.waitForExistence(timeout: 10) && send.isEnabled, "Send is ready", file: file, line: line)
+        send.tap()
+        let written = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in FileManager.default.fileExists(atPath: report.path) }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [written], timeout: 60), .completed, "The page's report must be written", file: file, line: line)
+        guard let data = try? Data(contentsOf: report),
+              let whole = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let press = whole["press"] as? Double, let rows = whole["rows"] as? [[Double]], !rows.isEmpty else {
+            return XCTFail("The page's report must be readable", file: file, line: line)
+        }
+        let attachment = XCTAttachment(data: data, uniformTypeIdentifier: "public.json")
+        attachment.name = "send-watch-" + name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        try? FileManager.default.removeItem(at: report)
+
+        // Where the page's words are drawn against the top of the box: the scroll view's top, less how far it has scrolled,
+        // less the box's top. It grows as the words move down toward the box.
+        func wordsTop(_ row: [Double]) -> Double { row[7] - row[2] - row[8] }
+        // How far the page's end is drawn below the top of the box.
+        func endBelowBox(_ row: [Double]) -> Double { row[7] - row[2] + row[3] - row[8] }
+        guard let before = rows.last(where: { $0[0] < press }) else { return XCTFail("The report must hold frames from before the press", file: file, line: line) }
+        let after = rows.filter { $0[0] >= press }
+        guard let last = after.last else { return XCTFail("The report must hold frames from after the press", file: file, line: line) }
+        var highest = wordsTop(before), back = 0.0, backAt = 0.0, framesBack = 0
+        for row in after {
+            highest = min(highest, wordsTop(row))
+            let moved = wordsTop(row) - highest
+            if moved > 1 { framesBack += 1 }
+            if moved > back { back = moved; backAt = row[0] - press }
+        }
+        let endMoved = endBelowBox(last) - endBelowBox(before)
+        print(String(format: "[send watch] %@: frames %d, words back toward the box %.1f at %.0f ms over %d frames, end %.1f then %.1f, height %.0f to %.0f",
+                     name, after.count, back, backAt * 1000, framesBack, endBelowBox(before), endBelowBox(last), before[3], last[3]))
+        // Every frame where anything moved, and what the page was told, in time order, for the run's log.
+        let marks = (whole["marks"] as? [[String: Any]] ?? []).compactMap { mark -> (Double, String)? in
+            guard let at = mark["t"] as? Double, let words = mark["name"] as? String else { return nil }
+            return (at - press, words)
+        }
+        let happened = Set(marks.map(\.1))
+        XCTAssertTrue(happened.contains("message-joined") && happened.contains("answer"),
+                      "The send must finish while the page is watched: its words join the page and the answer comes", file: file, line: line)
+        var lines: [(Double, String)] = marks.map { ($0.0, "  * " + $0.1) }
+        var previous: [Double]?
+        for row in after {
+            defer { previous = row }
+            if let previous, zip(previous[1...], row[1...]).allSatisfy({ abs($0 - $1) < 0.25 }) { continue }
+            lines.append((row[0] - press, String(format: "offset %.1f drawn %.1f height %.1f view %.1f inset %.1f box %.1f words %.1f end %.1f",
+                                                 row[1], row[2], row[3], row[4], row[5], row[8], wordsTop(row), endBelowBox(row))))
+        }
+        for entry in lines.sorted(by: { $0.0 < $1.0 }).prefix(200) {
+            print(String(format: "[send watch] %@ %6.0f ms %@", name, entry.0 * 1000, entry.1))
+        }
+        XCTAssertLessThanOrEqual(back, 1, String(format: "The words on the page must not move down toward the box during a send: they went %.1f points back, %.0f ms after the press, over %d frames", back, backAt * 1000, framesBack), file: file, line: line)
+        XCTAssertEqual(endMoved, 0, accuracy: 2, String(format: "The page's end must come back to where it sat over the box: %.1f points then, %.1f now", endBelowBox(before), endBelowBox(last)), file: file, line: line)
+    }
+
+    private func sendArguments(_ order: String, draft: Bool = false, extra: [String] = []) -> [String] {
+        Self.fixture + ["--ui-send-order", order, "--ui-can-stop", "--ui-still"] + (draft ? ["--ui-send-draft", sendOneLine] : []) + extra
+    }
+    private func openRow(_ id: String) -> () -> Void {
+        { [self] in
+            let thread = row(id)
+            reveal(thread)
+            thread.tap()
+        }
+    }
+    private func openWatcherPage() -> () -> Void { { [self] in openWatcher() } }
+    private func threadSend(_ name: String, _ id: String, order: String = "message-first", words: String? = sendOneLine, draft: Bool = false, extra: [String] = []) {
+        sendKeepsTheEnd(name, sendArguments(order, draft: draft, extra: extra), open: openRow(id), box: "thread-reply", send: "thread-send", words: words)
+    }
+    private func watcherSend(_ name: String, idle: Bool = false, words: String? = sendOneLine, draft: Bool = false) {
+        let page = ["--ui-watcher", "--ui-watcher-box", "--ui-watcher-can-answer", "--ui-watcher-nothing-waits"] + (idle ? ["--ui-send-watcher-idle"] : [])
+        sendKeepsTheEnd(name, sendArguments("message-first", draft: draft, extra: page), open: openWatcherPage(), box: "watcher-reply", send: "watcher-send", words: words)
+    }
+
+    func testSendMediumThreadMessageFirst() { threadSend("medium-message-first", "iphone") }
+    func testSendMediumThreadConfirmFirst() { threadSend("medium-confirm-first", "iphone", order: "confirm-first") }
+    func testSendMediumThreadTogether() { threadSend("medium-together", "iphone", order: "together") }
+    func testSendMediumThreadThreeLines() { threadSend("medium-three-lines", "iphone", words: sendThreeLines) }
+    func testSendMediumThreadNoKeyboard() { threadSend("medium-no-keyboard", "iphone", words: nil, draft: true) }
+    func testSendWatcherIdle() { watcherSend("watcher-idle", idle: true) }
+    func testSendWatcherWorking() { watcherSend("watcher-working") }
+    func testSendWatcherNoKeyboard() { watcherSend("watcher-no-keyboard", idle: true, words: nil, draft: true) }
 }

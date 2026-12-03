@@ -1,4 +1,5 @@
 import { setPromptText, promptText } from './helpers/promptEditor'
+import { ResponseStreamingProvider } from '../../../src/renderer/src/agents/responseStreaming'
 import { deferred } from '../../fixtures/deferred'
 import React from 'react'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
@@ -8,7 +9,7 @@ import type { AgentCapabilities, AgentCommand, AgentState } from '../../../src/s
 import { E2E_THREADS_NOW } from '../../../src/shared/e2e'
 import { useAgents } from '../../../src/renderer/src/agents/AgentContext'
 import { composerEnterIntent } from '../../../src/renderer/src/agents/composerKeys'
-import { sendThreadRevision } from '../../../src/renderer/src/agents/ThreadComposer'
+import { sendThreadRevision } from '../../../src/renderer/src/agents/threadSubmission'
 import { ThreadDraftStore, submissionStatus } from '../../../src/renderer/src/agents/threadDraftStore'
 import { ThreadsView } from '../../../src/renderer/src/agents/ThreadsView'
 import { MessageRows } from '../../../src/renderer/src/agents/readingPlace'
@@ -430,13 +431,29 @@ describe('Threads manual composer', () => {
 
   it('keeps the draft while the thread\'s host restarts for an update, and says that is why it cannot send (ADR-0040)', () => {
     const state = manualState()
-    state.host.threads = state.host.threads.map(thread => ({ ...thread, clientConnected: false, clientReconnecting: true }))
+    state.host.threads = state.host.threads.map(thread => ({ ...thread, clientConnected: false, clientReconnecting: true, clientRestartingForUpdate: true }))
     const { prompt } = mount(state)
     setPromptText(prompt(), 'After the update')
     expect(prompt()).toBeEnabled()
     expect(promptText(prompt())).toBe('After the update')
     expect(screen.getByRole('button', { name: 'Send prompt' })).toBeDisabled()
     expect(screen.getByText('Its host is restarting after an update. Your draft stays here.')).toBeVisible()
+    expect(screen.getByText('Reconnecting')).toBeVisible()
+    expect(screen.queryByText('Claude disconnected')).not.toBeInTheDocument()
+  })
+
+  it('says Reconnecting to its host instead of restarting after an update on a transient host drop', () => {
+    const state = manualState()
+    state.host.threads = state.host.threads.map(thread => ({ ...thread, clientConnected: false, clientReconnecting: true }))
+    const { prompt } = mount(state)
+    setPromptText(prompt(), 'After the drop')
+    expect(prompt()).toBeEnabled()
+    expect(promptText(prompt())).toBe('After the drop')
+    expect(screen.getByRole('button', { name: 'Send prompt' })).toBeDisabled()
+    expect(screen.getByText('Reconnecting to its host. Your draft stays here.')).toBeVisible()
+    expect(screen.getByText('Reconnecting')).toBeVisible()
+    expect(screen.queryByText('Claude disconnected')).not.toBeInTheDocument()
+    expect(screen.queryByText(/restarting after an update/i)).not.toBeInTheDocument()
   })
 })
 
@@ -605,6 +622,65 @@ describe('Thread transcript scrolling', () => {
     expect(screen.queryByRole('button', { name: /Jump to latest|New messages/ })).not.toBeInTheDocument()
   })
 
+  it('keeps the turns main’s window lets go of while the reader is above the end, and lets them go at the end', () => {
+    // Main holds a thread on screen as a window of its newest turns, so a message that begins a turn takes the oldest turn
+    // off the top: in Watcher's conversation, every piece of news. The reader was thrown off the row they were reading.
+    const state = manualState()
+    const at = new Date(NOW).toISOString()
+    const thread = state.host.threads.find(item => item.id === 'grok-previews')!
+    thread.messages = Array.from({ length: 20 }, (_, index) => ({ id: `m${index}`, role: 'assistant' as const, text: `History ${index}`, createdAt: at }))
+    thread.earlierAvailable = true
+    const { live } = mount(state)
+    const transcript = screen.getByRole('log', { name: 'Thread transcript' })
+    const rows = (): number => transcript.querySelectorAll('.thread-message').length
+    // The window moves on by a turn: its oldest two messages go and a reply arrives at the end.
+    const news = (id: string): void => act(() => { live.publish({ host: { ...live.state.host, threads: live.state.host.threads.map(item => item.id === 'grok-previews'
+      ? { ...item, messages: [...item.messages.slice(2), { id, role: 'assistant' as const, text: id, createdAt: at }] } : item) } }) })
+    // At the end, the window is followed as it moves: nothing is held for a reader who is not reading back.
+    news('news-at-the-end')
+    expect(rows()).toBe(19)
+    expect(transcript.scrollTop).toBe(transcript.scrollHeight - VIEW)
+    // Reading the oldest message drawn, the reader keeps it, and every row above the end, through each piece of news.
+    transcript.scrollTop = 0
+    fireEvent.scroll(transcript)
+    news('news-1')
+    news('news-2')
+    expect(screen.getByText('History 2', { exact: true })).toBeInTheDocument()
+    expect(rows()).toBe(21)
+    expect(transcript.scrollTop).toBe(0)
+    expect(live.state.host.threads.find(item => item.id === 'grok-previews')!.messages[0]!.id).toBe('m6')
+    // Back at the end, what the window let go is let go, and the end is followed again.
+    fireEvent.click(screen.getByRole('button', { name: 'New messages' }))
+    expect(screen.queryByText('History 2', { exact: true })).not.toBeInTheDocument()
+    expect(rows()).toBe(17)
+    expect(transcript.scrollTop).toBe(transcript.scrollHeight - VIEW)
+    news('news-3')
+    expect(rows()).toBe(16)
+    expect(transcript.scrollTop).toBe(transcript.scrollHeight - VIEW)
+  })
+
+  it('brings main’s window back to the oldest turn held before asking it for earlier messages', async () => {
+    // Main widens its own window by twenty turns from the newest. Once it has moved on from the turns held here, those
+    // twenty could all be on screen already, and the press would show nothing new.
+    const state = manualState()
+    const at = new Date(NOW).toISOString()
+    const thread = state.host.threads.find(item => item.id === 'grok-previews')!
+    thread.messages = Array.from({ length: 20 }, (_, index) => ({ id: `m${index}`, role: 'assistant' as const, text: `History ${index}`, createdAt: at }))
+    thread.earlierAvailable = true
+    const { live } = mount(state)
+    const transcript = screen.getByRole('log', { name: 'Thread transcript' })
+    transcript.scrollTop = 0
+    fireEvent.scroll(transcript)
+    act(() => { live.publish({ host: { ...live.state.host, threads: live.state.host.threads.map(item => item.id === 'grok-previews'
+      ? { ...item, messages: [...item.messages.slice(2), { id: 'news', role: 'assistant' as const, text: 'news', createdAt: at }] } : item) } }) })
+    expect(screen.getByText('History 0', { exact: true })).toBeInTheDocument()
+    vi.mocked(live.command).mockClear()
+    fireEvent.click(screen.getByRole('button', { name: 'Show earlier messages' }))
+    await waitFor(() => { expect(vi.mocked(live.command).mock.calls.map(([request]) => request)).toEqual([
+      { type: 'load-earlier-messages', threadId: 'grok-previews', throughMessageId: 'm0' },
+      { type: 'load-earlier-messages', threadId: 'grok-previews' }]) })
+  })
+
   it('keeps a reader above the end where they are when they send, and follows a send from the end', async () => {
     const state = manualState()
     const at = new Date(NOW).toISOString()
@@ -646,6 +722,15 @@ describe('Thread transcript scrolling', () => {
       visits = 0
       vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockImplementation(function (this: HTMLElement) { return height(this) })
       vi.spyOn(HTMLElement.prototype, 'scrollTop', 'set').mockImplementation(function (this: HTMLElement, value: number) { tops.set(this, Math.max(0, Math.min(value, height(this) - VIEW))) })
+      // As a browser does, content that got shorter than the scroll position moves the position to its end, and it stays
+      // there when the content grows again.
+      vi.spyOn(HTMLElement.prototype, 'scrollTop', 'get').mockImplementation(function (this: HTMLElement) {
+        const top = tops.get(this) ?? 0
+        if (top === 0) return 0
+        const clamped = Math.max(0, Math.min(top, this.scrollHeight - VIEW))
+        if (clamped !== top) tops.set(this, clamped)
+        return clamped
+      })
       vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
         const log = this.closest<HTMLElement>('.thread-workspace__transcript')
         const drawn = log === null ? [] : drawnIn(log)
@@ -713,7 +798,8 @@ describe('Thread transcript scrolling', () => {
       const live = liveAgentState(state)
       vi.mocked(useAgents).mockImplementation(() => ({ ...live.useLive(), responseStreaming }))
       const conversation = { receipts: new Map(keptInView.map(id => [id, []])), takeovers: new Map() } as unknown as WatcherConversation
-      render(keptInView.length ? <WatcherConversationContext.Provider value={conversation}><ThreadsView now={NOW} /></WatcherConversationContext.Provider> : <ThreadsView now={NOW} />)
+      const page = keptInView.length ? <WatcherConversationContext.Provider value={conversation}><ThreadsView now={NOW} /></WatcherConversationContext.Provider> : <ThreadsView now={NOW} />
+      render(<ResponseStreamingProvider value={responseStreaming}>{page}</ResponseStreamingProvider>)
       const transcript = screen.getByRole('log', { name: 'Thread transcript' })
       const update = (change: (thread: Thread) => Partial<Thread>): void => act(() => {
         live.publish({ host: { ...live.state.host, threads: live.state.host.threads.map(item => item.id === 'grok-previews' ? { ...item, ...change(item) } : item) } })
@@ -721,6 +807,45 @@ describe('Thread transcript scrolling', () => {
       const scrollTo = (top: number): void => { transcript.scrollTop = top; fireEvent.scroll(transcript) }
       return { transcript, update, scrollTo }
     }
+
+    it('stays on the answer they are reading when news moves main’s window past its turn, which stays folded as it was', () => {
+      // The answered turn, then four short ones: main's window is its newest turns, and each piece of news moves it on.
+      const state = answered()
+      const thread = state.host.threads.find(item => item.id === 'grok-previews')!
+      thread.messages = [...thread.messages, ...Array.from({ length: 4 }, (_, index) => [
+        { id: `later-${index}`, role: 'user' as const, text: `Later ${index}.`, createdAt: at(6 + index) },
+        { id: `reply-${index}`, role: 'assistant' as const, text: `Reply ${index}.`, createdAt: at(6 + index) }]).flat()]
+      const { transcript, update, scrollTo } = mountWith(state)
+      const answer = (): Element | null => transcript.querySelector('[data-message-id="answer"]')
+      const folds = (): number => within(transcript).queryAllByRole('button', { name: /^Worked for/u }).length
+      // What begins a turn moves the window on: here a message of the user's, in Watcher's conversation Sotto's own news.
+      const news = (index: number) => [{ id: `wake-${index}`, role: 'user' as const, text: `Wake ${index}.`, createdAt: at(20 + index) },
+        { id: `news-${index}`, role: 'assistant' as const, text: `News ${index}.`, createdAt: at(20 + index) }]
+      expect(folds()).toBe(1)
+      // Reading the answer's third paragraph: the answer begins two rows above the view's top.
+      scrollTo(3 * ROW)
+      expect(answer()!.getBoundingClientRect().top).toBe(-2 * ROW)
+      // News: the window lets go of the answered turn, its five messages and its work, and a turn arrives at the end.
+      update(item => ({ messages: [...item.messages.slice(5), ...news(1)], activities: [], earlierAvailable: true }))
+      expect(answer(), 'the answer being read is still drawn').not.toBeNull()
+      expect(answer()!.getBoundingClientRect().top).toBe(-2 * ROW)
+      expect(transcript.scrollTop).toBe(3 * ROW)
+      // Its turn is drawn as it was: folded under its line, its replies on the way not laid open above the reader.
+      expect(folds()).toBe(1)
+      expect(transcript.querySelector('[data-message-id="step-1"]')).toBeNull()
+      // More news, and the next turn goes from the window too.
+      update(item => ({ messages: [...item.messages.slice(2), ...news(2)] }))
+      expect(answer()!.getBoundingClientRect().top).toBe(-2 * ROW)
+      expect(transcript.querySelector('[data-message-id="later-0"]')).not.toBeNull()
+      // Back at the end, the transcript is main's window again, and follows it.
+      scrollTo(transcript.scrollHeight - VIEW)
+      update(item => ({ messages: [...item.messages.slice(2), ...news(3)] }))
+      expect(answer()).toBeNull()
+      expect(transcript.querySelector('[data-message-id="later-0"]')).toBeNull()
+      expect(transcript.querySelector('[data-message-id="later-1"]')).toBeNull()
+      expect(folds()).toBe(0)
+      expect(transcript.scrollTop).toBe(transcript.scrollHeight - VIEW)
+    })
 
     it('stays where they are reading while the turn above opens and folds again, and the end is still followed', () => {
       const { transcript, update, scrollTo } = mountWith(answered())
@@ -769,20 +894,46 @@ describe('Thread transcript scrolling', () => {
       vi.unstubAllGlobals()
     })
 
+    it('keeps a reader at the end there when the composer grows under the transcript and nothing in it changes (#1820)', () => {
+      // The composer's room is the transcript's bottom padding: a draft of several lines grows it, and only the transcript's
+      // own box hears of it, since its content keeps its size. jsdom has no ResizeObserver, so the test says what fires.
+      const observers: { readonly callback: () => void; readonly observed: Element[] }[] = []
+      vi.stubGlobal('ResizeObserver', class {
+        private readonly observed: Element[] = []
+        constructor(callback: () => void) { observers.push({ callback, observed: this.observed }) }
+        observe(element: Element): void { this.observed.push(element) }
+        disconnect(): void {}
+      })
+      const { transcript } = mountWith(answered())
+      let room = 0
+      const end = (): number => transcript.scrollHeight - VIEW
+      vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockImplementation(function (this: HTMLElement) { return height(this) + (this === transcript ? room : 0) })
+      vi.spyOn(HTMLElement.prototype, 'scrollTop', 'set').mockImplementation(function (this: HTMLElement, value: number) { tops.set(this, Math.max(0, Math.min(value, height(this) + (this === transcript ? room : 0) - VIEW))) })
+      expect(transcript.scrollTop).toBe(end())
+      room = 2 * ROW
+      act(() => { for (const { callback, observed } of observers) if (observed.includes(transcript)) callback() })
+      expect(transcript.scrollTop).toBe(end())
+      // The transcript's own move to the end, heard only after the end moved on again, as a draft restored on opening a
+      // thread does before the move is heard, is followed there too rather than taken for the reader leaving the end.
+      room = 3 * ROW
+      fireEvent.scroll(transcript)
+      expect(transcript.scrollTop).toBe(end())
+      vi.unstubAllGlobals()
+    })
+
     it('comes back to where they were reading when the answer is held back while written and then shown whole', () => {
-      // With replies shown once complete, the reopened turn's answer reads "Writing a reply…": the transcript grows too short
+      // With replies shown once complete, the reopened turn's answer is held back while written: the transcript grows too short
       // to keep the place, and the window can only scroll to its top. When the answer is whole again, so is the place.
       const { transcript, update, scrollTo } = mountWith(answered(), 'complete')
       const answer = (): Element => transcript.querySelector('[data-message-id="answer"]')!
       scrollTo(3 * ROW)
       expect(answer().getBoundingClientRect().top).toBe(-2 * ROW)
       update(() => ({ status: 'running' }))
-      expect(screen.getByText('Writing a reply…')).toBeInTheDocument()
+      expect(transcript.querySelector('[data-message-id="answer"]')).toBeNull()
       expect(transcript.scrollTop).toBe(0)
       // The window says it scrolled, to the end the transcript was cut to: that is neither the reader's scroll nor following.
       fireEvent.scroll(transcript)
       update(() => ({ status: 'idle' }))
-      expect(screen.queryByText('Writing a reply…')).not.toBeInTheDocument()
       expect(answer().getBoundingClientRect().top).toBe(-2 * ROW)
     })
 
@@ -793,7 +944,7 @@ describe('Thread transcript scrolling', () => {
       scrollTo(11 * ROW)
       expect(answer().getBoundingClientRect().top).toBe(-2 * ROW)
       update(() => ({ status: 'running' }))
-      expect(transcript.scrollTop).toBe(8 * ROW)
+      expect(transcript.scrollTop).toBe(7 * ROW)
       // The reader scrolls up before their scroll is heard; the answer comes back with the next update.
       tops.set(transcript, 6 * ROW)
       update(() => ({ status: 'idle' }))
@@ -892,6 +1043,70 @@ describe('Thread transcript scrolling', () => {
       const many = visitsForAnUpdate()
       expect(many - few).toBeLessThanOrEqual(8)
     })
+  })
+
+  /** Lays each drawn message out one row tall, in order, so the reader's place can measure where they read. */
+  function layOutRows(): void {
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      const log = this.closest('[role="log"]') as HTMLElement | null
+      if (this.getAttribute('role') === 'log') return DOMRect.fromRect({ x: 0, y: 0, width: 800, height: VIEW })
+      if (!log || !this.matches('.thread-message[data-message-id]')) return DOMRect.fromRect({ x: 0, y: 0, width: 0, height: 0 })
+      const index = [...log.querySelectorAll('.thread-message[data-message-id]')].indexOf(this)
+      return DOMRect.fromRect({ x: 0, y: index * ROW - log.scrollTop, width: 800, height: ROW })
+    })
+  }
+  const storeMessage = (index: number) => ({ id: `m${index}`, role: 'assistant' as const, text: `History ${index}`, createdAt: new Date(NOW).toISOString() })
+  /** A thread holding its newest 100 messages, numbered 300–399, with the 300 before them in the store, shown to its oldest. */
+  async function heldToItsOldest() {
+    const state = manualState()
+    const thread = state.host.threads.find(item => item.id === 'grok-previews')!
+    thread.messages = Array.from({ length: 100 }, (_, index) => storeMessage(300 + index))
+    thread.earlierAvailable = true
+    const mounted = mount(state)
+    layOutRows()
+    const transcript = screen.getByRole('log', { name: 'Thread transcript' })
+    fireEvent.click(screen.getByRole('button', { name: 'Show earlier messages (20)' }))
+    expect(screen.getByText('History 300', { exact: true })).toBeInTheDocument()
+    // The reader is at the top of what the pane holds, by the button, as they are to press it.
+    transcript.scrollTop = 0
+    fireEvent.scroll(transcript)
+    return { ...mounted, transcript }
+  }
+  /** The store answers with the `count` messages before the oldest the thread holds. */
+  function storeAnswers(live: ReturnType<typeof mount>['live'], count: number): void {
+    act(() => { live.publish({ host: { ...live.state.host, threads: live.state.host.threads.map(item => {
+      if (item.id !== 'grok-previews') return item
+      const oldest = Number(item.messages[0]!.id.slice(1))
+      return { ...item, messages: [...Array.from({ length: count }, (_, index) => storeMessage(oldest - count + index)), ...item.messages] }
+    }) } }) })
+  }
+
+  it('shows the messages the store sends for Show earlier messages above the reader, who stays where they were (#214)', async () => {
+    const { live, transcript } = await heldToItsOldest()
+    fireEvent.click(screen.getByRole('button', { name: 'Show earlier messages' }))
+    await waitFor(() => { expect(live.command).toHaveBeenCalledWith({ type: 'load-earlier-messages', threadId: 'grok-previews' }) })
+    storeAnswers(live, 200)
+    expect(transcript.querySelectorAll('.thread-message')).toHaveLength(300)
+    expect(screen.getByText('History 100', { exact: true })).toBeInTheDocument()
+    // Every row the reader had is still there, and they are where they were: 200 rows arrived above them.
+    expect(screen.getByText('History 300', { exact: true })).toBeInTheDocument()
+    expect(transcript.scrollTop).toBe(200 * ROW)
+    // Going back to the end keeps all of them.
+    transcript.scrollTop = 0
+    fireEvent.scroll(transcript)
+    fireEvent.click(screen.getByRole('button', { name: 'Jump to latest' }))
+    expect(transcript.querySelectorAll('.thread-message')).toHaveLength(300)
+  })
+
+  it('shows what each of two presses brings, when the second comes before the first is answered (#214)', async () => {
+    const { live, transcript } = await heldToItsOldest()
+    fireEvent.click(screen.getByRole('button', { name: 'Show earlier messages' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Show earlier messages' }))
+    storeAnswers(live, 100)
+    storeAnswers(live, 100)
+    expect(transcript.querySelectorAll('.thread-message')).toHaveLength(300)
+    expect(screen.getByText('History 100', { exact: true })).toBeInTheDocument()
+    expect(transcript.scrollTop).toBe(200 * ROW)
   })
 
   it('asks main for earlier messages when the window holds all it was given and the store has more', async () => {

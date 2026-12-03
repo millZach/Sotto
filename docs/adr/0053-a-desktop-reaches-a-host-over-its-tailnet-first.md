@@ -65,6 +65,10 @@ The owner decided on October 16, 2026 that Sotto leans on Tailscale and that a h
 - **Tailscale's approval no longer gates Update** on the tailnet connection: the owner's Update press is the consent.
 - **After a restart over the tailnet, the tailnet alone for the restart's budget.** For the retries after a restart Update sent over the socket, step 6's first minute is `HOST_UPDATE_RESTART_BUDGET_MS` from when it was sent, as `connectOrder`'s `tailnetOnlyMs` (ADR-0088, October 16 amendment, as built). In that time only a tailnet that does not answer is tried again with no SSH, as in the first minute; afterwards the normal rules apply. A restart over SSH, and a start at boot change, keep the first minute.
 
+## October 28 amendment: a stolen desktop token and the confirmation receipt
+
+A merge, a close or turning on auto-merge from a paired client now needs the host's own confirmation receipt for that press ([ADR-0027, October 28 amendment](0027-git-the-way-t3-code-does-it.md#amendment-october-28-2026-a-paired-clients-merge-close-and-auto-merge-take-the-hosts-confirmation-receipt-1691), #1691). The host's two listeners share their receipts, as they share command receipts, so a desktop that moves between its SSH and tailnet connections between asking for one and using it is not refused. The first consequence below is otherwise unchanged: the receipt adds a step the client must take, not a grant, and whoever holds a stolen desktop token can ask for a receipt and use it as the desktop would. `--deny-answers` does not take it away, since a receipt reads no `remote-answer` policy; revoking the token does.
+
 ## Context
 
 A desktop reaches a remote host only through an SSH port forward (ADR-0025). Every connect is an `ssh` sign-in, and on a tailnet whose policy holds Tailscale SSH in `check` mode, every connect after the check period has lapsed waits for the owner to approve it in a browser. On October 5 forge, the owner's headless host, asked for an approval on every relaunch of Sotto, and a host Sotto started does not come back after its machine restarts until a desktop connects over SSH and starts it.
@@ -131,3 +135,11 @@ Each surface is checked at 1600×1000, 1280×800 and 820×560, in light and dark
 - On Linux, Serve needs the SSH account to be Tailscale's operator. Until it is, the desktop stays on SSH and the row says why, with `sudo tailscale set --operator=$USER` for the owner to run there. Sotto never runs it.
 - Real TLS and MagicDNS cannot run in CI. The tests stand a loopback proxy in front of the host's tailnet listener, and only a check on a real host, recorded in `docs/verification/`, proves the certificate path.
 - `docs/host-protocol.md` changes with the host side: the tailnet listener carries desktops, hello reports `tailnetAddress`, `startedBy` and a desktop's phone access, and features are per client.
+
+## Amendment: a team link is not a paired client (November 3, 2026)
+
+[ADR-0186](0186-a-team-link-joins-two-owners-computers-over-a-closed-list.md) admits another owner's computer by a code on a listener of its own. Its token never opens a host session, and this record's client kinds do not cover it.
+
+## Amendment: composer and pane header wording while reconnecting (December 1, 2026)
+
+When a dropped host keeps its threads on the Threads page reading Reconnecting, the composer keeps the draft and says "Reconnecting to its host. Your draft stays here.", and the thread pane's header tag reads "Reconnecting" rather than "<Provider> disconnected". "Its host is restarting after an update. Your draft stays here." (ADR-0040) is shown only when the desktop asked the host to restart for an update.

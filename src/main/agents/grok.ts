@@ -1,3 +1,4 @@
+import { homedir } from 'node:os'
 import { preserveLegacyAliases } from './legacyAliases'
 import { ProviderUnavailable } from './providerProblem'
 import { BROWSER_MCP_SERVER, type BrowserAgentTools } from './browserAgentServer'
@@ -5,6 +6,7 @@ import { scopedThreadServers, type ScopedThreadTools } from './threadToolServer'
 import { existingWorkingDirectory } from './threadWorktrees'
 import { adapterItemCount, ProviderSnapshotPublisher } from './providerSnapshotPublisher'
 import { AdapterThreadChanges, restOf } from './adapterThreadChanges'
+import type { MediaCapture } from './threadMedia'
 import type { ActivityChangesListener, ActivityChangesSubscription } from './threadChanges'
 import { NativeUsage, type NativeUsageContext } from './nativeUsage'
 import type { UsageQuotaRead, UsageTokenObservation } from '../../shared/usageDashboard'
@@ -15,14 +17,15 @@ import { isAbsolute, join } from 'node:path'
 import { z } from 'zod'
 import { attachmentReferences, agentAttachmentReferenceSchema, agentProjectSchema, type AgentHostSnapshot, type AgentThread, type AgentMessage, type AgentRuntimeMode, type ProviderId } from '../../shared/agents'
 import { orderReasoningEfforts } from '../../shared/reasoningEfforts'
-import { AtomicJsonStore } from '../storage/atomicJsonStore'
-import type { ActivitySubscriptionOptions, AgentHost, AgentHostCommand, AgentHostResult, AgentSkillScope, WatcherLaunchProfile, ShortTextPrompt, ThreadHistorySource, ThreadHostEvent, ThreadLaunchProfiles, ThreadReadPurpose, ThreadSessionDraft, WorkerRoleSource } from './host'
+import { AtomicJsonStore, parseEntries } from '../storage/atomicJsonStore'
+import type { ActivitySubscriptionOptions, ProviderHost, AgentHostCommand, AgentHostResult, AgentSkillScope, WatcherLaunchProfile, ShortTextPrompt, ShortTextTarget, ThreadHistorySource, ThreadHostEvent, ThreadLaunchProfiles, ThreadReadPurpose, ThreadSessionDraft, WorkerRoleSource } from './host'
+import { watcherMayWrite } from './host'
 import { subagentRoleInstructions } from '../../shared/workerRoles'
 import { DELEGATE_MCP_SERVER } from '../../shared/delegation'
-import { WatcherProfileRefusal, validateWatcherProfile } from './watcherProfile'
+import { WatcherHistoryRefusal, WatcherProfileRefusal, validateWatcherProfile } from './watcherProfile'
 import { WATCHER_SYSTEM_PROMPT } from './watcherPrompt'
 import { watcherRequestLine } from './watcherRequestNote'
-import { questionInstructions } from './questionInstructions'
+import { MARKDOWN_LINK_INSTRUCTIONS, questionInstructions } from './questionInstructions'
 import { assertWatcherPermission, assertWatcherPermissionChoice, watcherThreadTools } from './watcherProviderTools'
 import { SIDE_WRITING_TIMEOUT_MS } from './sideWriting'
 import { GrokSubscriptionClient, sweepLeftoverSessions } from './subscriptionGrok'
@@ -35,14 +38,17 @@ import { verifyFileMentions } from './promptFiles'
 import { deliverAttachments, readBackUserText, withAttachedFilesNote } from './attachedFiles'
 import { effortAfterChange, validatePromptAttachments, validateThreadOptions } from './threadOptions'
 import { cutThinking, grokActivities, keepStreamedThinking } from './grokActivity'
+import { GrokBackgroundWork } from './grokBackgroundWork'
 import { markTurnActivity } from './turnActivity'
 import { grokToolAdmission, grokPending, grokAnswer, type GrokPending } from './grokRequests'
 import { needsPerson, unreadableRequest } from './nativeRequests'
-import { object } from './claudeProtocol'
+import { markThreadRunningAfterAnswer } from './postAnswerRunning'
+import { object } from './providers/claude/claudeProtocol'
 import { mergeAgentActivities, type AgentActivity } from '../../shared/agentActivity'
 import { compareClientVersions } from './clientVersions'
 import { findGrokExecutable, grokEnvironment, GROK_ACP_VERSION, GROK_CLI_VERSION, GrokRpc, GrokRejected, GrokSignedOut, GrokTooOld, GrokUncertain, GrokUnsupported, type GrokFrame } from './grokRpc'
-import { SessionReaper } from './sessionReaper'
+import { launchInteractiveProcess } from './git/gitLauncher'
+import { SessionReaper, busyHolds, type HeldSession } from './sessionReaper'
 import { OpenSessions } from './openSessions'
 import { ReadsBeforeSend } from './readsBeforeSend'
 import { sameSnapshot } from './sameSnapshot'
@@ -103,6 +109,8 @@ const THREAD_PROCESS_LOST = 'Grok Build stopped before this reply finished, so i
 const originSchema = z.object({ messageId: z.string(), commandId: z.string(), digest: z.string(), createdAt: z.string(), entryKey: z.string().optional(), attachments: z.array(agentAttachmentReferenceSchema).optional() })
 const aliasSchema = z.object({ grokSessionId: z.string().uuid().optional(), projectId: z.string().optional(), kind: z.literal('personal').optional(), cwd: z.string(), title: z.string(), modelId: z.string(), nativeModelId: z.string().optional(), settingsConfirmed: z.boolean().default(false), createdAt: z.string(), origins: z.array(originSchema), reasoningEffort: z.string().optional(), runtimeMode: grokRuntimeModeSchema.optional(), pendingRuntimeMode: grokRuntimeModeSchema.optional(), answeredRequestIds: z.array(z.string()).default([]), endedTurn: z.object({ id: z.string(), outcome: z.enum(['failed', 'interrupted']) }).optional() }).refine(alias => alias.kind === 'personal' ? alias.projectId === undefined : !!alias.projectId, 'A personal chat cannot have a project; a project thread requires one.')
 type Alias = z.infer<typeof aliasSchema>
+/** Reads `grok-threads.json`. Exported for the cross-engine rollback test, which proves a Rust host's save of it reads here (ADR-0214). */
+export const parseGrokThreadStore = preserveLegacyAliases(parseEntries(aliasSchema))
 const catalogSchema = z.object({ currentModelId: z.string(), availableModels: z.array(z.object({ modelId: z.string(), name: z.string(), _meta: z.object({ reasoningEffort: z.string().optional(), supportsReasoningEffort: z.boolean().optional(), reasoningEfforts: z.array(z.object({ id: z.string(), value: z.string().optional(), default: z.boolean().optional() })).optional() }).optional() })).min(1) })
 const initializeSchema = z.object({ protocolVersion: z.number(), agentCapabilities: z.object({ loadSession: z.literal(true), mcpCapabilities: z.object({ http: z.boolean().optional() }).optional() }), authMethods: z.array(z.object({ id: z.string() })), _meta: z.object({ agentVersion: z.string().min(1).max(64), modelState: catalogSchema }) })
 type GrokClient = z.infer<typeof initializeSchema>
@@ -118,6 +126,14 @@ function clientRefusal(client: GrokClient): GrokUnsupported | undefined {
   return undefined
 }
 const updateSchema = z.object({ sessionId: z.string(), _meta: z.object({ eventId: z.string().optional(), agentTimestampMs: z.number().optional(), promptId: z.string().optional(), streamStartMs: z.number().optional() }).optional(), update: z.object({ sessionUpdate: z.string(), content: z.unknown().optional(), stop_reason: z.string().optional(), stopReason: z.string().optional(), tool_call_id: z.string().optional() }).passthrough() })
+/** The live updates that start or end a thread's background work, or end its turn (#2633). */
+const BACKGROUND_UPDATES = new Set(['subagent_spawned', 'subagent_finished', 'turn_completed', 'background_tasks', 'user_message_chunk'])
+const emptyResponse = z.object({})
+const closeSessionResponse = z.object({ result: z.object({ success: z.literal(true), outcome: z.enum(['closed', 'notResident']) }) })
+const newSessionResponse = z.object({ sessionId: z.string().uuid(), models: catalogSchema })
+const promptResponse = z.object({ stopReason: z.enum(['end_turn', 'max_tokens', 'max_turn_requests', 'refusal', 'cancelled']) })
+/** An extension method's frame, which carries the method and its params inside. */
+const wrappedFrameSchema = z.object({ method: z.string(), params: z.unknown() })
 const historySchema = z.object({ updates: z.array(z.object({ timestamp: z.union([z.number(), z.string()]), method: z.string(), params: z.unknown() })), totalCount: z.number().int().nonnegative(), hasMore: z.boolean() })
 // Grok 1.0.5 restarts its event counter on CLI resume. eventId alone is not a message identity.
 function eventKey(params: z.infer<typeof updateSchema>, fallback: string | number): string {
@@ -153,10 +169,13 @@ const HISTORY_PAGE_SIZE = 100
 // One poll reads at most this much of a session's durable history. A longer backlog keeps its place
 // and continues on the next poll, so the cost of a poll never grows with the length of the thread.
 const HISTORY_PAGES_PER_POLL = 4
+// A full read also yields if Grok keeps rewriting its history; the next read starts from a fresh cursor.
+const HISTORY_RESTARTS_PER_READ = 2
 /** What Sotto has already read of one session's durable history, and where to read on from. */
 interface HistoryRead {
   offset: number
   total: number
+  tailDigest?: string
   messages: AgentMessage[]
   activities: AgentActivity[]
   events: Set<string>
@@ -169,12 +188,14 @@ function freshHistory(history?: HistoryRead): HistoryRead {
   const read = history ?? { offset: 0, total: 0, messages: [], activities: [], events: new Set<string>(), statusEvents: new Set<string>(), status: 'idle' as AgentThread['status'] }
   read.offset = 0; read.total = 0; read.messages = []; read.activities = []
   read.events.clear(); read.statusEvents.clear(); read.status = 'idle'
-  delete read.lastTurn; delete read.assistant
+  delete read.lastTurn; delete read.assistant; delete read.tailDigest
   return read
 }
 
 export interface GrokAcpOptions {
   usageEnabled?: boolean
+  /** Linked Markdown files in the side panel (ADR-0120, November 3 amendment), the Owl answer read once at start: the thread is told to link them. */
+  markdownLinks?: boolean
   /** Restart stopped threads (ADR-0144), the Owl answer read once at start: a prompt refused at a usage limit says so on its `lastTurn`. */
   limitStops?: boolean
   executable?: string; args?: string[]; environment?: NodeJS.ProcessEnv; requestTimeoutMs?: number; pollIntervalMs?: number
@@ -183,10 +204,12 @@ export interface GrokAcpOptions {
   /** How long a running thread's process has to answer a limits read; tests whose answer is held shorten it. */
   liveBillingTimeoutMs?: number
   /** Test-only admission injection; desktop and host production wiring never supplies it. */
+  /** The thread media store's capture (ADR-0170), given only with the Owl feature `inline-media` on: a tool's pictures become handles on its step. */
+  captureMedia?: MediaCapture
 }
 
 /** Grok owns credentials, tools and durable sessions. Only alias/origin metadata belongs to Sotto. */
-export class GrokAcpHost implements AgentHost {
+export class GrokAcpHost implements ProviderHost {
   readonly subscribeUsage?: (listener: (record: UsageTokenObservation) => void) => () => void
   readonly visitUsage?: (id: string, visitor: (record: UsageTokenObservation) => void) => void
   readonly readProviderQuota?: (providerId: ProviderId, refresh: boolean, background?: boolean) => Promise<UsageQuotaRead>
@@ -250,7 +273,7 @@ export class GrokAcpHost implements AgentHost {
   }
   /** A profile failure ends the process even if native close/cancel would refuse or time out. */
   private revokeProfile(id: string, profile: WatcherLaunchProfile | undefined, reason: string): void {
-    this.endTurn(id, 'failed')
+    this.endTurn(id, 'failed'); this.backgroundGone(id)
     const entry = this.processes.get(id)
     this.processes.delete(id); this.loaded.delete(id); this.outdated.delete(id); this.histories.delete(id); this.reaper.forget(id)
     this.activePrompts.delete(id); this.log.release(id)
@@ -276,7 +299,8 @@ export class GrokAcpHost implements AgentHost {
   private sessionRules(mcpServers: readonly { readonly name: string }[]): string {
     const table = this.workerRoles?.table()
     const roles = table ? subagentRoleInstructions(table, { provider: 'grok', agents: new Set(), canDelegate: mcpServers.some(server => server.name === DELEGATE_MCP_SERVER) }) : undefined
-    return roles ? `${GROK_QUESTIONS}\n\n${roles}` : GROK_QUESTIONS
+    const questions = this.options.markdownLinks === true ? `${GROK_QUESTIONS}\n\n${MARKDOWN_LINK_INSTRUCTIONS}` : GROK_QUESTIONS
+    return roles ? `${questions}\n\n${roles}` : questions
   }
   /**
    * Sotto's own tool servers for this thread: the browser's, the host setup tools while its setup runs (ADR-0035), and
@@ -372,6 +396,8 @@ export class GrokAcpHost implements AgentHost {
   private readonly outdated = new Set<string>()
   /** Creates and sends still between their awaits, by thread: neither shows in the thread until it reaches Grok. */
   private readonly holds = new Map<string, number>()
+  /** Each thread's background work, from its own process's live stream (#2633). */
+  private readonly background = new Map<string, GrokBackgroundWork>()
   /** Every Grok process still running, so the shutdown barrier waits for them all. */
   private readonly exits = new Set<Promise<void>>()
   /** The client new processes start from, found again when the client is updated. */
@@ -406,7 +432,7 @@ export class GrokAcpHost implements AgentHost {
       this.readProviderQuota = async (providerId, refresh, background = false) => {
         if (providerId !== 'grok') return unavailableProviderQuota(providerId, 'unsupported')
         if (!this.state.connected || !this.executable) return unavailableProviderQuota('grok', 'not-connected')
-        if (!refresh) return this.quota ?? unavailableProviderQuota('grok', 'not-read', true)
+        if (!refresh) return this.quotaLatest?.read ?? this.quota ?? unavailableProviderQuota('grok', 'not-read', true)
         const reading = this.quotaReading
         if (reading && (background || !reading.background)) return reading.read
         const read: Promise<UsageQuotaRead> = this.readQuota(background).finally(() => { if (this.quotaReading?.read === read) this.quotaReading = undefined })
@@ -414,25 +440,20 @@ export class GrokAcpHost implements AgentHost {
         return read
       }
     }
-    this.aliasStore = new AtomicJsonStore(join(userDataDirectory, 'grok-threads.json'), preserveLegacyAliases(z.record(z.string(), aliasSchema).parse), () => ({}))
+    this.aliasStore = new AtomicJsonStore(join(userDataDirectory, 'grok-threads.json'), parseGrokThreadStore, () => ({}))
     this.projectStore = new AtomicJsonStore(join(userDataDirectory, 'grok-projects.json'), z.array(agentProjectSchema).parse, () => [])
     this.reaper = new SessionReaper({
       ...(options.reaperSweepMs !== undefined ? { sweepEveryMs: options.reaperSweepMs } : {}),
       ...(options.sessionIdleMs !== undefined ? { idleAfterMs: options.sessionIdleMs } : {}),
       isWatched: id => this.observed.has(id),
       isBusy: id => this.busy(id),
+      whyBusy: id => busyHolds({ busy: this.working(id), request: this.asking(id) }),
       isReading: id => this.historyReads.has(id),
       stop: id => this.stopSession(id),
     })
   }
-  /**
-   * Read the signed-in account's limits. A thread's process that is already running and signed in is asked first, so
-   * a refresh starts no process while one is there (#1456). `_x.ai/billing` names no session, and Grok already answers
-   * history reads on a process beside its running prompt, so asking one disturbs no turn on it. Only when there is
-   * none to ask may a refresh Usage made on its own take a good reading from the last few minutes; a live read that
-   * failed is never covered by an earlier reading. Otherwise a process is started for the one question. No
-   * session/new, load or prompt is sent on any of them.
-   */
+  /** The sessions the reaper tracks, why each is held, and each one's process (#2398). */
+  heldSessions(): HeldSession[] { return this.reaper.held(id => this.processes.get(id)?.rpc.pid) }
   /**
    * A refused prompt's usage-limit stop (ADR-0144), while restarting stopped threads is on: only when Grok Build's refusal
    * says it was its usage limit, with the reset of the allowance its last limits reading showed used up.
@@ -442,6 +463,16 @@ export class GrokAcpHost implements AgentHost {
     const resetsAt = exhaustedQuotaReset(this.quota)
     return { limitStop: resetsAt ? { resetsAt } : {} }
   }
+  /**
+   * Read the signed-in account's limits. A thread's process that is already running and signed in is asked first, so
+   * a refresh starts no process while one is there (#1456). `_x.ai/billing` names no session, and Grok already answers
+   * history reads on a process beside its running prompt, so asking one disturbs no turn on it. Only when there is
+   * none to ask may a refresh Usage made on its own take a good reading from the last few minutes; a live read that
+   * failed is never covered by an earlier reading. Otherwise a process is started for the one question, on the Git
+   * launcher's worker thread: on Windows a start runs on the thread that asks, and the first start of Grok Build's
+   * unsigned 176 MB binary in a while held main for over a second while Windows scanned it (ADR-0083). No
+   * session/new, load or prompt is sent on any of them.
+   */
   private async readQuota(background: boolean): Promise<UsageQuotaRead> {
     const generation = this.generation, executable = this.executable, start = ++this.quotaStarts
     if (!executable) return unavailableProviderQuota('grok', 'not-connected')
@@ -459,7 +490,7 @@ export class GrokAcpHost implements AgentHost {
     }
     const latest = this.quotaLatest
     if (background && !live && latest && latest.read.status !== 'error' && Date.now() - latest.at < QUOTA_REUSE_MS) return latest.read
-    const probe = this.spawn(executable, () => undefined)
+    const probe = this.spawn(executable, () => undefined, true)
     this.quotaProbes.add(probe)
     try {
       const client = await this.identify(probe)
@@ -530,12 +561,14 @@ export class GrokAcpHost implements AgentHost {
    * A thread being created, a send on its way to Grok, a prompt in flight, a running turn or an unanswered request
    * all hold a session open.
    */
-  private busy(id: string): boolean {
-    const thread = this.threads.get(id)
-    return this.holds.has(id) || this.activePrompts.has(id) || this.loading.has(id)
-      || !!thread && (thread.status === 'running' || thread.requests.length > 0)
+  private busy(id: string): boolean { return this.working(id) || this.asking(id) }
+  /** Everything that holds a session in `busy` but an unanswered request. */
+  private working(id: string): boolean {
+    return this.holds.has(id) || this.activePrompts.has(id) || this.loading.has(id) || this.threads.get(id)?.status === 'running'
+      || !!this.background.get(id)?.holds
       || !!this.aliases[id]?.pendingRuntimeMode
   }
+  private asking(id: string): boolean { return !!this.threads.get(id)?.requests.length }
   /**
    * Load this thread's native session, once. Sotto holds no session until a thread is watched or acted on,
    * so this is where a thread's provider session begins on this connection.
@@ -579,6 +612,7 @@ export class GrokAcpHost implements AgentHost {
     this.histories.delete(id)
     this.log.release(id)
     if (!entry) return
+    this.backgroundGone(id)
     // The slot is free at once: an action that arrives while the close is in flight starts a new process
     // rather than loading its session onto one about to end.
     this.processes.delete(id); this.outdated.delete(id)
@@ -610,10 +644,14 @@ export class GrokAcpHost implements AgentHost {
     if (!entry || this.loaded.has(id) || this.loading.has(id) || this.historyReads.has(id) || this.busy(id)) return
     this.processes.delete(id); this.outdated.delete(id); this.closeProcess(entry)
   }
-  /** Start a Grok process. Its frames come back with the process that sent them. */
-  private spawn(executable: string, lost: () => void): GrokRpc {
+  /**
+   * Start a Grok process. Its frames come back with the process that sent them. `offThread` starts it on the Git
+   * launcher's worker thread (`gitLauncher.ts`) rather than this one; only Usage's limits probe asks for that so far.
+   */
+  private spawn(executable: string, lost: () => void, offThread = false): GrokRpc {
     const rpc: GrokRpc = new GrokRpc(executable, this.options.args ?? grokArguments(), this.userDataDirectory,
-      grokEnvironment(this.options.environment), this.options.requestTimeoutMs ?? 15000, frame => this.frame(frame, rpc), lost)
+      grokEnvironment(this.options.environment), this.options.requestTimeoutMs ?? 15000, frame => this.frame(frame, rpc), lost,
+      offThread ? launchInteractiveProcess : undefined)
     const exit = rpc.closed.finally(() => { this.exits.delete(exit) }); this.exits.add(exit)
     return rpc
   }
@@ -626,7 +664,7 @@ export class GrokAcpHost implements AgentHost {
     return client!
   }
   private authenticate(rpc: GrokRpc): Promise<void> {
-    return rpc.request('authenticate', { methodId: 'cached_token', _meta: { headless: true } }, value => { z.object({}).parse(value) })
+    return rpc.request('authenticate', { methodId: 'cached_token', _meta: { headless: true } }, value => { emptyResponse.parse(value) })
   }
   /** The provider's facts come from the newest client Sotto accepted, never from an older thread process. */
   private applyClient(client: GrokClient): void {
@@ -692,6 +730,7 @@ export class GrokAcpHost implements AgentHost {
     this.processes.delete(id); this.outdated.delete(id)
     this.loaded.delete(id); this.histories.delete(id); this.log.release(id); this.reaper.forget(id)
     for (const pending of [...this.pending.values()]) if (pending.threadId === id) this.pending.delete(pending.request.id)
+    this.backgroundGone(id)
     const thread = this.threads.get(id)
     if (thread) {
       thread.requests = []; this.cutThoughts(id)
@@ -819,7 +858,7 @@ export class GrokAcpHost implements AgentHost {
     const thread = this.thread(id); thread.modelId = alias.nativeModelId; thread.runtimeMode = alias.runtimeMode ?? 'approval-required'
   }
   private closeSession(rpc: GrokRpc, alias: Alias): Promise<void> {
-    return rpc.request('_x.ai/session/close', { sessionId: alias.grokSessionId }, value => { z.object({ result: z.object({ success: z.literal(true), outcome: z.enum(['closed', 'notResident']) }) }).parse(value) })
+    return rpc.request('_x.ai/session/close', { sessionId: alias.grokSessionId }, value => { closeSessionResponse.parse(value) })
   }
   private id(nativeId: string): string | undefined { return Object.keys(this.aliases).find(id => this.aliases[id]!.grokSessionId === nativeId) }
   async connect(): Promise<AgentHostSnapshot> {
@@ -868,7 +907,10 @@ export class GrokAcpHost implements AgentHost {
       this.state.connected = true; delete this.state.error
       // Each watched session loads in a new process of its own, where it is not yet resident, so a pending
       // mode change is applied by the load itself: nothing is left over to close first.
-      await Promise.all(Object.entries(this.aliases).filter(([id, alias]) => alias.kind !== 'personal' && alias.grokSessionId && this.observed.has(id)).map(([id]) => this.loadSession(id, true)))
+      await Promise.all(Object.entries(this.aliases).filter(([id, alias]) => alias.kind !== 'personal' && alias.grokSessionId && this.observed.has(id)).map(([id]) => this.loadSession(id, true).catch((error: unknown) => {
+        // An earlier Watcher conversation in view stays unopened; the rest of Grok Build connects as usual.
+        if (!(error instanceof WatcherHistoryRefusal)) throw error
+      })))
       if (generation !== this.generation) throw new Error('Grok connection was cancelled.')
       this.reaper.start()
       await this.pollHistory()
@@ -915,7 +957,8 @@ export class GrokAcpHost implements AgentHost {
     const refusal = clientRefusal(client)
     if (refusal) throw new Error(`Grok Build was updated, but Sotto cannot run the new version. ${refusal.message} Threads that are working carry on and nothing was lost. Install a Grok Build version Sotto supports, then connect Grok Build again.`, { cause: refusal })
     // Set together with the version, so a process is started either from the old client and counted old, or from the new one.
-    this.executable = executable; this.clientRevision++
+    // The new client's first quota read, not the old one's, is the latest.
+    this.executable = executable; this.clientRevision++; this.quotaLatest = undefined
     this.applyClient(client)
     for (const [id, entry] of this.processes) if (entry.clientRevision < this.clientRevision) this.outdated.add(id)
     this.emit()
@@ -952,8 +995,9 @@ export class GrokAcpHost implements AgentHost {
       // A thread that stays in the set with its session loaded and read is the poll's to keep up to date. Reading
       // it again here put a history read in front of every send, which observes its thread first (#765).
       if (before.has(id) && this.loaded.has(id) && this.histories.has(id)) continue
-      void this.loadSession(id, true).then(() => { if (generation === this.generation) return this.queueRead(id) }).catch(() => {
-        if (generation === this.generation) { this.state.error = 'A Grok thread could not be loaded. Check the native client.'; this.emit() }
+      void this.loadSession(id, true).then(() => { if (generation === this.generation) return this.queueRead(id) }).catch((error: unknown) => {
+        // An earlier Watcher conversation in view is read only history: refusing to open it is not Grok failing.
+        if (generation === this.generation && !(error instanceof WatcherHistoryRefusal)) { this.state.error = 'A Grok thread could not be loaded. Check the native client.'; this.emit() }
       })
     }
   }
@@ -985,16 +1029,24 @@ export class GrokAcpHost implements AgentHost {
     const generation = this.generation
     const profile = await this.checkLaunchProfile(id)
     this.assertGeneration(generation)
-    if (profile) return null
+    if (profile && !watcherMayWrite(prompt.purpose)) return null
     if (this.aliases[id]?.kind === 'personal') return null
     const alias = this.aliases[id]
     if (!this.state.connected || !alias?.grokSessionId) return null
+    return this.writeOn({ modelId: alias.nativeModelId ?? alias.modelId, cwd: alias.cwd }, prompt, generation, signal)
+  }
+  /** A side call for what has no session yet (ADR-0173), on the model chosen. */
+  async writeShortTextOn(target: ShortTextTarget, prompt: ShortTextPrompt, signal?: AbortSignal): Promise<string | null> {
+    if (!this.state.connected) return null
+    return this.writeOn(target, prompt, this.generation, signal)
+  }
+  private async writeOn(target: ShortTextTarget, prompt: ShortTextPrompt, generation: number, signal?: AbortSignal): Promise<string | null> {
     const writer = new GrokSubscriptionClient(join(this.userDataDirectory, 'writing', 'grok'), {
       ...(this.options.executable ? { executable: this.options.executable } : {}), ...(this.options.args ? { prefixArgs: this.options.args } : {}),
       ...(this.options.environment ? { environment: this.options.environment } : {}) })
-    const workingDirectory = await existingWorkingDirectory(alias.cwd)
+    const workingDirectory = await existingWorkingDirectory(target.cwd ?? homedir())
     this.assertGeneration(generation)
-    return writer.write({ ...prompt, model: alias.nativeModelId ?? alias.modelId, workingDirectory, timeoutMs: SIDE_WRITING_TIMEOUT_MS, ...(signal ? { signal } : {}) })
+    return writer.write({ ...prompt, model: target.modelId, workingDirectory, timeoutMs: SIDE_WRITING_TIMEOUT_MS, ...(signal ? { signal } : {}) })
   }
   /**
    * Read a thread back from Grok and hand back the snapshot. The read before a send (`beforeSend`) is the same
@@ -1052,8 +1104,8 @@ export class GrokAcpHost implements AgentHost {
    * Native history query includes CLI-authored input and filters rewound branches. ACP offers no push for
    * durable history (its session/update notifications are live only, and a CLI takeover can be written
    * without one), so Sotto polls; each poll reads on from a cursor rather than the whole session. The
-   * cursor is not persisted: native history is rewritten behind it by rewinds and coalesced chunks, and
-   * Sotto keeps no durable copy of the messages, so a fresh process reads the session once from its start.
+   * cursor overlaps its last two entries to detect rewrites, even when appends hide a shortened history. It is
+   * not persisted, so a fresh process reads the session once from its start.
    */
   pollHistory(): Promise<void> {
     if (this.polling) return this.polling
@@ -1083,20 +1135,26 @@ export class GrokAcpHost implements AgentHost {
     const history = this.histories.get(id) ?? freshHistory()
     this.histories.set(id, history)
     // `changed` is an origin learning its history entry, which is saved; `sawNew` is any history entry not seen before.
-    let more = true; let changed = false; let pages = 0; let restarted = false; let sawNew = false
+    let more = true; let changed = false; let pages = 0; let restarts = 0; let sawNew = false
     while (more && pages < maxPages) {
       pages++
-      await rpc.request('_x.ai/session/updates', { sessionId: alias.grokSessionId, cwd: alias.cwd, offset: history.offset, limit: HISTORY_PAGE_SIZE }, value => {
+      const overlap = Math.min(2, history.offset); const offset = history.offset - overlap
+      await rpc.request('_x.ai/session/updates', { sessionId: alias.grokSessionId, cwd: alias.cwd, offset, limit: HISTORY_PAGE_SIZE }, value => {
         if (!current()) { more = false; return }
         const page = historySchema.parse(value)
         if (page.hasMore && !page.updates.length) throw new Error('Invalid Grok history page.')
         // Grok rewrites history behind the cursor when a turn is rewound or streamed chunks are coalesced.
-        // A history shorter than the one already read is read again from its start, once per read. That
-        // shortening is the one signal that words were taken back, so it is the one place the log resets.
-        if (page.totalCount < history.total && !restarted) { restarted = true; freshHistory(history); this.log.reset(id); more = true; return }
+        // A coalesce followed by an append can leave totalCount unchanged while moving entries behind
+        // the cursor. Check both trailing entries on every page, even after restarting: a shifted
+        // entry can be identical to the last one. Repeated rewrites yield with a fresh cursor.
+        if (page.totalCount < history.total || (overlap > 0 && digest(JSON.stringify(page.updates.slice(0, overlap))) !== history.tailDigest)) {
+          freshHistory(history); this.log.reset(id); more = ++restarts <= HISTORY_RESTARTS_PER_READ; return
+        }
         history.total = page.totalCount
         more = page.hasMore
-        for (const entry of page.updates) {
+        if (page.updates.length) history.tailDigest = digest(JSON.stringify(page.updates.slice(-2)))
+        for (let index = history.offset - offset; index < page.updates.length; index++) {
+          const entry = page.updates[index]!
           const ordinal = history.offset++
           const parsed = updateSchema.safeParse(entry.params); if (!parsed.success || parsed.data.sessionId !== alias.grokSessionId) continue
           const key = eventKey(parsed.data, `${entry.timestamp}-${ordinal}`)
@@ -1109,7 +1167,7 @@ export class GrokAcpHost implements AgentHost {
           if (['tool_call', 'tool_call_update'].includes(update.sessionUpdate)) delete history.assistant
           // A prompt after a turn with no recorded end follows a turn its process cut off, and that cut off its thought too.
           if (update.sessionUpdate === 'user_message_chunk' && history.lastTurn?.status === 'running') history.activities = cutThinking(history.activities, false)
-          history.activities = mergeAgentActivities(history.activities, grokActivities(update, { turnId: history.messages.filter(message => message.role === 'user').at(-1)?.id ?? 'native-history', afterMessageId: history.messages.at(-1)?.id, cwd: alias.cwd }, history.activities, false, parsed.data._meta))
+          history.activities = mergeAgentActivities(history.activities, grokActivities(update, { turnId: history.messages.filter(message => message.role === 'user').at(-1)?.id ?? 'native-history', afterMessageId: history.messages.at(-1)?.id, cwd: alias.cwd }, history.activities, false, parsed.data._meta, this.options.captureMedia))
           if (entry.method === 'session/update' && content?.type === 'text' && typeof content.text === 'string') {
             if (update.sessionUpdate === 'user_message_chunk') {
               history.statusEvents.add(eventKey(parsed.data, 0))
@@ -1156,7 +1214,7 @@ export class GrokAcpHost implements AgentHost {
     this.changed(id)
     // A read that found nothing new and moved no status publishes nothing (#765): every send reads its thread,
     // and a publish is a copy of every thread for each subscriber.
-    if (sawNew || restarted || thread.status !== before.status || !sameSnapshot(thread.lastTurn, before.lastTurn)) this.emit()
+    if (sawNew || restarts > 0 || thread.status !== before.status || !sameSnapshot(thread.lastTurn, before.lastTurn)) this.emit()
   }
   /**
    * Grok's append path. The durable rail stays as Sotto read it; the live tail is merged into a copy of
@@ -1256,7 +1314,7 @@ export class GrokAcpHost implements AgentHost {
           // Rules are appended to Grok's own system text, taken only at creation and kept through every later load
           // (ADR-0080). Watcher's override replaces that text whole, so its launch stays exactly as ADR-0073 pins it.
           await rpc.request('session/new', { cwd: alias.cwd, mcpServers, _meta: 'systemPromptOverride' in meta ? meta : { ...meta, rules: this.sessionRules(mcpServers) } }, async value => {
-            const response = z.object({ sessionId: z.string().uuid(), models: catalogSchema }).parse(value)
+            const response = newSessionResponse.parse(value)
             alias.grokSessionId = response.sessionId; alias.nativeModelId = response.models.currentModelId; await this.persist(); this.thread(command.threadId).status = 'error'; this.emit()
           })
           await rpc.request('session/set_model', { sessionId: alias.grokSessionId, modelId: alias.modelId, ...(alias.reasoningEffort ? { _meta: { reasoningEffort: alias.reasoningEffort } } : {}) }, value => {
@@ -1337,6 +1395,8 @@ export class GrokAcpHost implements AgentHost {
               catch (error) { throw error instanceof GrokUncertain ? new Error('Grok history could not be verified before changing the permission mode.', { cause: error }) : error }
               const thread = this.thread(command.threadId)
               if (this.activePrompts.has(command.threadId) || thread.status === 'running' || thread.requests.length) throw new Error('Wait for this Grok thread to finish and answer its pending requests before changing its permission mode.')
+              // The change reloads the session, which would end what it runs in the background (ADR-0023).
+              if (this.background.get(command.threadId)?.holds) throw new Error('This Grok thread has background work still running. Wait for it to finish before changing its permission mode. Nothing was changed.')
               watcherGuard?.()
               const previousPending = alias.pendingRuntimeMode, previousConfirmed = alias.settingsConfirmed, previousStatus = thread.status
               let modeWritten = false
@@ -1423,7 +1483,7 @@ export class GrokAcpHost implements AgentHost {
           // ACP prompt responds at turn completion. Its authored-message echo acknowledges delivery.
           markSendStage(command.commandId, 'written')
           void entry.rpc.request('session/prompt', { sessionId: alias.grokSessionId, prompt: [{ type: 'text', text: withAttachedFilesNote(nativeText, filesNote) }] }, value => {
-            const completion = z.object({ stopReason: z.enum(['end_turn', 'max_tokens', 'max_turn_requests', 'refusal', 'cancelled']) }).parse(value)
+            const completion = promptResponse.parse(value)
             this.thread(command.threadId).lastTurn = { id: command.messageId, status: turnOutcome(completion.stopReason) }
             this.markTurn(command.threadId, turnOutcome(completion.stopReason), command.messageId)
             this.activePrompts.delete(command.threadId); this.thread(command.threadId).status = 'idle'; this.deliveries.get(command.messageId)?.resolve(); this.emit()
@@ -1452,8 +1512,11 @@ export class GrokAcpHost implements AgentHost {
           delete pending.request.answerRetryReady; this.changed(command.threadId)
           // The answer goes to the process that asked, and only while that process is still the thread's.
           if (pending.rpc !== this.processes.get(command.threadId)?.rpc || !this.state.connected || !this.pending.has(pending.request.id)) return { accepted: false, uncertain: true }
-          try { await pending.rpc.reply(pending.wireId, result); this.removeRequest(pending) }
+          try { await pending.rpc.reply(pending.wireId, result); this.removeRequest(pending, false) }
           catch { pending.request.delivery = 'uncertain'; this.changed(command.threadId); this.emit(); return { accepted: false, uncertain: true } }
+          const activeTurnId = this.activePrompts.has(command.threadId) ? (alias.origins.at(-1)?.messageId ?? this.threads.get(command.threadId)?.lastTurn?.id) : undefined
+          if (markThreadRunningAfterAnswer(this.threads.get(command.threadId), activeTurnId)) this.changed(command.threadId)
+          this.emit()
         } else if (command.type === 'interrupt') {
           if (!watcherGuard) this.activePrompts.delete(command.threadId)
           if (!watcherGuard) await this.decline(command.threadId)
@@ -1480,7 +1543,7 @@ export class GrokAcpHost implements AgentHost {
     let method = frame.method; let params = frame.params
     if (method?.startsWith('_')) {
       method = method.slice(1)
-      const wrapped = z.object({ method: z.string(), params: z.unknown() }).safeParse(params)
+      const wrapped = wrappedFrameSchema.safeParse(params)
       if (wrapped.success) { method = wrapped.data.method; params = wrapped.data.params }
     }
     if (frame.id !== undefined && method) {
@@ -1496,6 +1559,9 @@ export class GrokAcpHost implements AgentHost {
         const watcher = this.processes.get(owner!)?.watcher
         if (watcher) await this.launchProfile(pending.threadId, rpc)
         if (!current()) return
+        // Watcher's own question tool is closed to it (#2228): it would hold Watcher's turn, so Watcher asks with ask_user.
+        // Grok's own outcome for a question no one answers, which carries no words; Watcher's prompt names ask_user.
+        if (watcher && pending.request.kind === 'question') { rpc.reply(pending.wireId, { outcome: 'cancelled' }).catch(() => undefined); return }
         const admission = watcher ? await this.toolAdmission(pending) : this.ordinaryToolAdmission(pending)
         if (!current()) return
         // Only exact names on the scoped Sotto servers are preallowed. All other tools ask normally.
@@ -1530,7 +1596,7 @@ export class GrokAcpHost implements AgentHost {
       }
       const update = parsed.data.update; const content = object(update.content); const thread = this.thread(id)
       this.usage.grok(id, thread.modelId, parsed.data, this.usageEnabled ? this.usageContext(id, parsed.data, false) : undefined); thread.usage = this.usage.get(id)
-      const activities = grokActivities(update, { turnId: this.log.lastUserMessageId(id) ?? 'native-history', afterMessageId: this.log.lastMessageId(id), cwd: this.aliases[id]!.cwd }, thread.activities, true, parsed.data._meta)
+      const activities = grokActivities(update, { turnId: this.log.lastUserMessageId(id) ?? 'native-history', afterMessageId: this.log.lastMessageId(id), cwd: this.aliases[id]!.cwd }, thread.activities, true, parsed.data._meta, this.options.captureMedia)
       if (activities.length) thread.activities = mergeAgentActivities(thread.activities, activities)
       if (update.sessionUpdate === 'model_changed' && typeof update.model_id === 'string') this.selections.set(parsed.data.sessionId, { model: update.model_id, effort: typeof update.reasoning_effort === 'string' ? update.reasoning_effort : undefined })
       if (update.sessionUpdate === 'user_message_chunk' && content?.type === 'text' && typeof content.text === 'string') {
@@ -1567,10 +1633,39 @@ export class GrokAcpHost implements AgentHost {
         this.markTurn(id, turnOutcome(update.stop_reason ?? update.stopReason))
       }
       if (update.sessionUpdate === 'interaction_resolved') for (const pending of this.pending.values()) if (pending.threadId === id && pending.toolCallId === update.tool_call_id) this.removeRequest(pending)
+      if (BACKGROUND_UPDATES.has(update.sessionUpdate)) {
+        let work = this.background.get(id)
+        if (!work) { work = new GrokBackgroundWork(); this.background.set(id, work) }
+        // A user message starts a turn, which holds the thread's subagents as its own until it ends.
+        work.apply(update); this.publishBackground(id)
+      }
       if (!appended || !this.appendLive(id, appended.streamId, appended.text)) this.record(id, thread.status)
       this.changed(id)
       this.emit(!['user_message_chunk', 'turn_completed', 'interaction_resolved'].includes(update.sessionUpdate))
     }
+  }
+  /** The thread's background work as its tracker has it now; a running turn holds its own subagents. */
+  private publishBackground(id: string): void {
+    const thread = this.threads.get(id); if (!thread) return
+    const work = this.background.get(id)?.working(thread.status === 'running') ?? []
+    const before = thread.backgroundWork ?? []
+    if (before.length === work.length && before.every((item, index) => item.id === work[index]!.id && item.label === work[index]!.label)) return
+    if (work.length) thread.backgroundWork = work; else delete thread.backgroundWork
+    this.changed(id)
+  }
+  /**
+   * The thread's process is gone, and what it ran in the background went with it. A subagent Grok never said had
+   * finished has an outcome nobody saw, and its agent is no longer running, so Watcher's roster stops counting it.
+   */
+  private backgroundGone(id: string): void {
+    if (!this.background.delete(id)) return
+    const thread = this.threads.get(id); if (!thread) return
+    // Every subagent the process ran ends with it, a subagent's own included: each runs inside Grok's process.
+    const closed = (thread.activities ?? []).flatMap(row => row.kind === 'subagent' && (row.status === 'running' || row.agents?.some(agent => agent.status === 'running'))
+      ? [{ ...row, status: row.status === 'running' ? 'unknown' as const : row.status, agents: row.agents?.map(agent => agent.status === 'running' ? { ...agent, status: 'interrupted' } : agent) }] : [])
+    if (closed.length) thread.activities = mergeAgentActivities(thread.activities, closed)
+    if (thread.backgroundWork) delete thread.backgroundWork
+    this.changed(id)
   }
   /**
    * A thought still running when its process ended or its prompt failed was cut off. Grok's history never records
@@ -1592,7 +1687,7 @@ export class GrokAcpHost implements AgentHost {
       ...(last === turn ? { afterMessageId: turn } : {}), ...(error !== undefined ? { error } : {}) })
     this.changed(id)
   }
-  private removeRequest(pending: Pending): void { this.pending.delete(pending.request.id); this.thread(pending.threadId).requests = this.thread(pending.threadId).requests.filter(request => request.id !== pending.request.id); this.changed(pending.threadId); this.emit() }
+  private removeRequest(pending: Pending, emit = true): void { this.pending.delete(pending.request.id); this.thread(pending.threadId).requests = this.thread(pending.threadId).requests.filter(request => request.id !== pending.request.id); this.changed(pending.threadId); if (emit) this.emit() }
   private refusal(pending: Pending): unknown { return pending.permission ? { outcome: { outcome: 'cancelled' } } : { outcome: 'cancelled' } }
   private async decline(id: string): Promise<void> { for (const pending of [...this.pending.values()]) if (pending.threadId === id && !pending.answering) { this.removeRequest(pending); await pending.rpc.reply(pending.wireId, this.refusal(pending)) } }
   private disconnecting = false
@@ -1612,7 +1707,7 @@ export class GrokAcpHost implements AgentHost {
     this.deliveries.clear()
     // Each thread's turn ends with its process, and Grok's history will never say so.
     let ended = false
-    for (const id of this.processes.keys()) { this.cutThoughts(id); ended = this.endTurn(id, 'interrupted') || ended }
+    for (const id of this.processes.keys()) { this.cutThoughts(id); this.backgroundGone(id); ended = this.endTurn(id, 'interrupted') || ended }
     if (ended) void this.persist().catch(() => undefined)
     for (const entry of this.processes.values()) this.closeProcess(entry)
     this.processes.clear(); this.outdated.clear(); this.state.connected = false; this.emit()

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { immutableActivities, isImmutableActivities } from '../../../src/main/agents/activitySnapshots'
 import { E2EAgentHost } from '../../../src/main/e2e/agentEffects'
-import { watcherDisplayPrompt, type WatcherMessageDisplay } from '../../../src/main/agents/watcherMessageDisplay'
+import { watcherDisplayPrompt } from '../../../src/main/agents/watcherMessageDisplay'
 import type { AgentActivity } from '../../../src/shared/agentActivity'
 import type { AgentState, AgentThread, AgentThreadDetail, AgentThreadDetailUpdate } from '../../../src/shared/agents'
 import { applyAgentThreadDetailDelta, isAgentThreadDetailDelta } from '../../../src/shared/agentThreadDetail'
@@ -16,7 +16,7 @@ const record = (id: string, output = 'first'): AgentActivity => ({ id, turnId: '
 const thread = (): AgentThread => ({ id: 'thread', projectId: 'project', title: 'Synthetic', modelId: 'fake', status: 'running', messages: [], requests: [], activities: immutableActivities([record('one'), record('two')]) })
 function fixture(enabled: boolean, directory = '', watcherEnabled = true) {
   const control = createAgentControl({ directory, host: new E2EAgentHost(), credentials: { has: () => false, available: () => false } as never, streamingPublishCost: enabled, watcherEnabled })
-  const detail = control as unknown as { detailRevision(thread: AgentThread): number; detailUpdate(thread: AgentThread, revision: number): AgentThreadDetailUpdate; detailSnapshots: Map<string, AgentThreadDetail>; state: AgentState; viewedThreadIds: string[]; broadcastDetail(): void; certifiedDetailRevisions: Map<string, { activities: readonly AgentActivity[] }>; detailRevisions: Map<string, unknown>; certifiedDetailCounters: Map<string, number>; watcherMessageDisplay?: WatcherMessageDisplay }
+  const detail = control as unknown as { detailRevision(thread: AgentThread): number; detailUpdate(thread: AgentThread, revision: number): AgentThreadDetailUpdate; sends: { detailSnapshots: Map<string, AgentThreadDetail> }; state: AgentState; viewedThreadIds: string[]; broadcastDetail(): void; revisions: { certifiedDetailRevisions: Map<string, { activities: readonly AgentActivity[] }>; detailRevisions: Map<string, unknown>; certifiedDetailCounters: Map<string, number> } }
   return { control, detail, publish(value: AgentThread) { const revision = detail.detailRevision(value); return { revision, update: detail.detailUpdate(value, revision) } } }
 }
 
@@ -27,24 +27,24 @@ describe('certified activity detail under the streaming cost gate', () => {
       f.detail.state.host.threads = [value]
       await f.control.commandShell({ type: 'observe-threads', threadIds: [value.id] })
       const cached = f.control.threadDetail(value.id)!
-      expect(f.detail.detailSnapshots.size).toBe(1)
-      expect(isImmutableActivities(f.detail.certifiedDetailRevisions.get(value.id)?.activities)).toBe(true)
+      expect(f.detail.sends.detailSnapshots.size).toBe(1)
+      expect(isImmutableActivities(f.detail.revisions.certifiedDetailRevisions.get(value.id)?.activities)).toBe(true)
       await f.control.commandShell({ type: 'observe-threads', threadIds: [] })
-      expect(f.detail.detailSnapshots.size).toBe(0)
-      expect(f.detail.certifiedDetailRevisions.size).toBe(0)
-      expect(f.detail.detailRevisions.size).toBe(0)
-      expect(f.detail.certifiedDetailCounters.get(value.id)).toBe(cached.revision)
+      expect(f.detail.sends.detailSnapshots.size).toBe(0)
+      expect(f.detail.revisions.certifiedDetailRevisions.size).toBe(0)
+      expect(f.detail.revisions.detailRevisions.size).toBe(0)
+      expect(f.detail.revisions.certifiedDetailCounters.get(value.id)).toBe(cached.revision)
       await f.control.commandShell({ type: 'observe-threads', threadIds: [value.id] })
       expect(f.control.threadDetail(value.id)!.revision).toBeGreaterThan(cached.revision)
       value.activities = structuredClone(value.activities)
       const mutable = f.control.threadDetail(value.id)!
-      expect(f.detail.certifiedDetailRevisions.size).toBe(0)
-      expect(f.detail.detailRevisions.size).toBe(1)
+      expect(f.detail.revisions.certifiedDetailRevisions.size).toBe(0)
+      expect(f.detail.revisions.detailRevisions.size).toBe(1)
       await f.control.commandShell({ type: 'observe-threads', threadIds: [] })
-      expect(f.detail.detailSnapshots.size).toBe(0)
-      expect(f.detail.certifiedDetailRevisions.size).toBe(0)
-      expect(f.detail.detailRevisions.size).toBe(0)
-      expect(f.detail.certifiedDetailCounters.get(value.id)).toBe(mutable.revision)
+      expect(f.detail.sends.detailSnapshots.size).toBe(0)
+      expect(f.detail.revisions.certifiedDetailRevisions.size).toBe(0)
+      expect(f.detail.revisions.detailRevisions.size).toBe(0)
+      expect(f.detail.revisions.certifiedDetailCounters.get(value.id)).toBe(mutable.revision)
       await f.control.commandShell({ type: 'observe-threads', threadIds: [value.id] })
       expect(f.control.threadDetail(value.id)!.revision).toBeGreaterThan(mutable.revision)
     } finally { f.control.dispose() }
@@ -59,12 +59,12 @@ describe('certified activity detail under the streaming cost gate', () => {
     request.displayPrompt = proof
     f.detail.state.host.hostId = request.watcher.hostId
     f.detail.state.host.threads = [value]; f.detail.viewedThreadIds = [value.id]
-    const updateProof = () => f.detail.watcherMessageDisplay!.update(record.requests)
+    const updateProof = () => f.control.watcherRecords.display!.update(record.requests)
     updateProof()
     let held = f.control.threadDetail(value.id)!
     expect(held.messages[0]!.text).toBe(original)
-    expect(f.detail.certifiedDetailRevisions.has(value.id)).toBe(enabled)
-    if (enabled) expect(isImmutableActivities(f.detail.certifiedDetailRevisions.get(value.id)!.activities)).toBe(true)
+    expect(f.detail.revisions.certifiedDetailRevisions.has(value.id)).toBe(enabled)
+    if (enabled) expect(isImmutableActivities(f.detail.revisions.certifiedDetailRevisions.get(value.id)!.activities)).toBe(true)
     const invalid: AgentThreadDetailUpdate[] = []
     const off = f.control.subscribeThreadDetail(update => {
       const next = isAgentThreadDetailDelta(update) ? applyAgentThreadDetailDelta(held, update) : update
@@ -75,7 +75,7 @@ describe('certified activity detail under the streaming cost gate', () => {
       updateProof(); f.detail.broadcastDetail()
       expect(held.revision).toBeGreaterThan(previous)
       expect(held.messages[0]!.text).toBe(expected)
-      expect(f.detail.detailSnapshots.get(value.id)!.messages[0]!.text).toBe(expected)
+      expect(f.detail.sends.detailSnapshots.get(value.id)!.messages[0]!.text).toBe(expected)
     }
     try {
       request.displayPrompt = { ...proof, wireDigest: '0'.repeat(64) }; publish(wire)
@@ -104,9 +104,9 @@ describe('certified activity detail under the streaming cost gate', () => {
         cached = f.publish(value).revision
       }
       f.detail.viewedThreadIds = []; f.detail.broadcastDetail()
-      expect(f.detail.detailSnapshots.size).toBe(0)
-      expect(f.detail.certifiedDetailRevisions.size).toBe(0)
-      expect(f.detail.detailRevisions.size).toBe(0)
+      expect(f.detail.sends.detailSnapshots.size).toBe(0)
+      expect(f.detail.revisions.certifiedDetailRevisions.size).toBe(0)
+      expect(f.detail.revisions.detailRevisions.size).toBe(0)
       value.activities = immutableActivities([{ ...value.activities![0]!, output: 'Changed while closed' }])
       f.detail.viewedThreadIds = [value.id]; f.detail.broadcastDetail()
       expect(updates.at(-1)?.revision).toBeGreaterThan(cached)
@@ -123,8 +123,8 @@ describe('certified activity detail under the streaming cost gate', () => {
       value.activities = immutableActivities([{ ...value.activities![0]!, output: 'longer output' }])
       const cached = f.publish(value).revision
       await f.control.privacyChanged()
-      expect(f.detail.detailSnapshots.size).toBe(0)
-      expect(f.detail.certifiedDetailRevisions.size).toBe(0)
+      expect(f.detail.sends.detailSnapshots.size).toBe(0)
+      expect(f.detail.revisions.certifiedDetailRevisions.size).toBe(0)
       value.activities = immutableActivities([record('new', 'Fresh output after cleanup')])
       const next = f.publish(value)
       expect(next.revision).toBeGreaterThan(cached)
@@ -160,12 +160,12 @@ describe('certified activity detail under the streaming cost gate', () => {
       const whole = f.publish(value).update
       if ('messageDeltas' in whole) throw new Error('Expected whole detail')
       whole.activities![0]!.output = 'caller edits'
-      expect(f.detail.detailSnapshots.get(value.id)?.activities?.[0]?.output).toBe('first')
+      expect(f.detail.sends.detailSnapshots.get(value.id)?.activities?.[0]?.output).toBe('first')
       value.activities = immutableActivities([{ ...value.activities![0]!, output: 'longer' }, value.activities![1]!])
       const delta = f.publish(value).update
       if (!('activityDeltas' in delta) || !('record' in delta.activityDeltas[0]!)) throw new Error('Expected record delta')
       delta.activityDeltas[0].record.output = 'caller edits again'
-      expect(f.detail.detailSnapshots.get(value.id)?.activities?.[0]?.output).toBe('longer')
+      expect(f.detail.sends.detailSnapshots.get(value.id)?.activities?.[0]?.output).toBe('longer')
     } finally { f.control.dispose() }
   })
 

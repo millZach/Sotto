@@ -1,11 +1,13 @@
 import { z } from 'zod'
+import { watcherHoldSchema } from './watcherHold'
 import { watcherIdentitySchema, watcherOperationSchema, watcherParticipantSchema, watcherRefusalSchema,
   watcherRequestSchema, watcherProviderSchema, watcherThreadTargetSchema, watcherEvidenceSchema, watcherToolSchemas } from './watcher'
 import { workerPlacementReceiptSchema } from './workerMachine'
 import { watcherEventSchema } from './watcherNews'
 import { watcherAskSchema } from './watcherAsks'
-import { agentRuntimeModeSchema, handoverCountsSchema, isVisualMessage, type AgentMessage } from './agents'
-import { watcherKeptStateSchema, watcherOwnChangeSchema, watcherStandingWatchSchema, watcherStateThreadSchema, watcherWaitingOnUserSchema, type WatcherThreadTarget } from './watcher'
+import { WATCHER_QUESTIONS_KEPT, watcherQuestionSchema } from './watcherQuestions'
+import { agentRuntimeModeSchema, agentSpeedSchema, handoverCountsSchema, isVisualMessage, type AgentMessage } from './agents'
+import { watcherKeptStateSchema, watcherOwnChangeSchema, watcherStandingWatchSchema, watcherStateThreadSchema, watcherWaitingOnUserSchema, WATCHER_OVERRIDE_REASON_MAX, type WatcherThreadTarget } from './watcher'
 
 /** Private desktop channels. A host may project the same state later without acquiring command authority. */
 export const WATCHER_GET = 'sotto:watcher:get'
@@ -21,6 +23,8 @@ export const WATCHER_CONTINUE_HANDOVER = 'sotto:watcher:continue-handover'
 export const WATCHER_DISMISS_HANDOVER = 'sotto:watcher:dismiss-handover'
 /** New Watcher: a new conversation on the current Watcher's own provider, model, effort and permissions (ADR-0073). */
 export const WATCHER_START_NEW = 'sotto:watcher:start-new'
+/** Try now on the band while Watcher's provider is failing (#2234): what Sotto holds for Watcher goes at once. */
+export const WATCHER_TRY_NOW = 'sotto:watcher:try-now'
 export const WATCHER_RENDERER_ARGUMENT = '--sotto-watcher-enabled'
 /**
  * The machines for the room's machines line and Settings, under Watcher (#1032, Owl `cross-machine-work`): Watcher's own
@@ -35,9 +39,22 @@ export const WATCHER_STOP_ALL_PREVIEW_LIMIT = 16
 const timestamp = z.iso.datetime({ offset: true })
 const pending = z.object({ id: z.string(), kind: z.enum(['question', 'permission']),
   openTarget: watcherThreadTargetSchema }).strict()
+/** Watcher's choice kept for its next turn (`nextTurnOptions`), on Watcher's own provider. */
+export const watcherNextTurnOptionsSchema = z.object({ modelId: z.string().min(1).max(512), reasoningEffort: z.string().min(1).max(64).nullable(),
+  speed: agentSpeedSchema.nullable().optional() }).strict()
+export type WatcherNextTurnOptions = z.infer<typeof watcherNextTurnOptionsSchema>
+/**
+ * What held a GO MERGE that went anyway (#2229): the train pull requests whose checks were running, by number
+ * where it has one and the title of their thread, the base branch when its newest finished checks had failed, and Watcher's reason.
+ */
+export const watcherMergeTurnOverrideSchema = z.object({ operationId: z.uuid(),
+  running: z.array(z.object({ number: z.number().int().positive().optional(), url: z.string().max(2_048).optional(), title: z.string().max(200) }).strict()).max(100),
+  baseFailed: z.object({ branch: z.string().min(1).max(255), head: z.string().min(1).max(64) }).strict().optional(),
+  reason: z.string().min(1).max(WATCHER_OVERRIDE_REASON_MAX) }).strict()
+export type WatcherMergeTurnOverride = z.infer<typeof watcherMergeTurnOverrideSchema>
 export const watcherRoomStateSchema = z.object({
   current: watcherIdentitySchema.nullable(),
-  currentOptions: z.object({ modelId: z.string(), reasoningEffort: z.string().nullable(),
+  currentOptions: z.object({ modelId: z.string(), reasoningEffort: z.string().nullable(), speed: agentSpeedSchema.nullable().optional(),
     runtimeMode: agentRuntimeModeSchema.optional(),
     status: z.enum(['idle', 'running', 'error']), connected: z.boolean() }).strict().nullable(),
   history: z.array(watcherIdentitySchema),
@@ -45,7 +62,7 @@ export const watcherRoomStateSchema = z.object({
   standingWatches: z.array(watcherStandingWatchSchema).optional(), ownChanges: z.array(watcherOwnChangeSchema).optional(),
   requests: z.array(watcherRequestSchema),
   watchedThreads: z.array(z.object({ target: watcherThreadTargetSchema, title: z.string(),
-    watched: z.boolean().optional(), paused: z.boolean().optional(),
+    watched: z.boolean().optional(), paused: z.boolean().optional(), parked: z.boolean().optional(),
     status: z.enum(['idle', 'running', 'error', 'unavailable']), connected: z.boolean(),
     settled: z.boolean(), backgroundWorkCount: z.number().int().nonnegative(),
     waitsOn: z.array(pending), participation: z.array(watcherParticipantSchema),
@@ -70,12 +87,32 @@ export const watcherRoomStateSchema = z.object({
    */
   creationStopped: z.boolean().optional(),
   /**
-   * What New Watcher would answer now, by main's own conditions: unavailable while Watcher or any of its work is busy,
-   * including starts still working and deliveries the window cannot see, or while its conversation has said nothing.
+   * What New Watcher would answer now, by main's own conditions: unavailable while Watcher's own turn runs, unless that turn
+   * waits on a card of Watcher's (#1735), or while its conversation has said nothing.
    * Absent with no Watcher thread, and from older hosts; a press still asks main. A word rather than an object, so a
    * publish makes nothing new for it (ownerScaleWorkBudget).
    */
   newWatcher: z.enum(['available', 'busy', 'empty']).optional(),
+  /**
+   * Watcher's model, effort or speed the user chose while it worked, which its next turn starts on: main takes it the
+   * moment Watcher rests, before anything else goes to it. A null effort is the model's default; an absent speed leaves
+   * Watcher's own. Absent when nothing waits, and from older hosts.
+   */
+  nextTurnOptions: watcherNextTurnOptionsSchema.optional(),
+  /**
+   * While Watcher's own provider is limited or failing (#2234), what holds it and how much news waits for it: the room's
+   * band. Absent while nothing holds Watcher, while Restart stopped threads is off, and from older hosts.
+   */
+  hold: watcherHoldSchema.optional(),
+  /**
+   * What the replacement that made the current Watcher carried over (#1735), for the new Watcher's note while it has said
+   * nothing: whether the last one's card was closed, how many of the user's messages moved to its queue paused, whether the
+   * user's last message to the last one went unconfirmed, whether what the user left in its message box moved to the new
+   * one's, and the threads it cannot direct on a computer whose Sotto is older, by computer, named. Absent when there is nothing to say; made once per replacement, never per publish.
+   */
+  carried: z.object({ questionClosed: z.boolean(), questionOpen: z.literal(true).optional(), moved: z.number().int().min(0).max(100), unconfirmed: z.boolean(), draftMoved: z.boolean().optional(),
+    cannotStop: z.array(z.object({ host: z.string().min(1).max(200), count: z.number().int().min(1).max(1_000),
+      titles: z.array(z.string().min(1).max(200)).max(20).optional() }).strict()).max(100) }).strict().optional(),
   /**
    * Where each of the current Watcher's receipts goes in its conversation (ADR-0073, receipt cards): the message it is
    * shown under, the last reply of the Watcher turn that took the action, or that turn's own message while no reply has
@@ -89,6 +126,12 @@ export const watcherRoomStateSchema = z.object({
    * `placement` is, so a restart has none. Absent while Work across machines is off and from older hosts.
    */
   receiptPlacements: z.array(z.object({ operationId: z.uuid(), placement: workerPlacementReceiptSchema }).strict()).max(1_000).optional(),
+  /**
+   * Each GO MERGE Watcher sent this run while the merge train held its turn (#2229): what held it, as facts the window
+   * words in the interface language, and Watcher's reason, which its receipt card shows. Kept in memory as the send's own
+   * `goMerge` is, so a restart has none.
+   */
+  receiptOverrides: z.array(watcherMergeTurnOverrideSchema).max(1_000).optional(),
   /**
    * Watcher's conversation against the point where Sotto compacts it (#1189): its context in tokens as its provider last
    * reported it, null when unreported, whether its provider can compact it, and whether a compaction is under way.
@@ -110,9 +153,27 @@ export const watcherRoomStateSchema = z.object({
    * user's own answer from that card. A wake-up outside the window main holds places nothing.
    */
   asks: z.array(watcherAskSchema.extend({ messageId: z.string(), wakeUpMessageId: z.string() }).strict()).optional(),
+  /**
+   * The current Watcher's own questions (#2228), open and answered, oldest first: each is a card in its conversation after
+   * the turn that asked, which never holds Watcher's turn, and once answered one line with the user's choice. Absent while
+   * Watcher has asked nothing, and from older hosts.
+   */
+  questions: z.array(watcherQuestionSchema).max(WATCHER_QUESTIONS_KEPT).optional(),
+  /**
+   * The archived work Watcher's conversation, shown back past what the record keeps, read back from Watcher's archive
+   * (#1759): its receipts, where each goes, its requests and where this run placed its starts. Kept apart from the
+   * record's own lists and the same object until another read back, so an update carries none of it again and a room
+   * build copies none of it. Each reader joins the two by its own index, the record's winning: the window in
+   * `watcherConversationWork.ts`, phones in `WatcherPhoneService`. Absent while nothing was read back, and from older
+   * hosts.
+   */
+  recalled: z.object({ receipts: z.array(watcherOperationSchema), receiptReplies: z.array(z.object({ operationId: z.uuid(), messageId: z.string() }).strict()),
+    requests: z.array(watcherRequestSchema), receiptPlacements: z.array(z.object({ operationId: z.uuid(), placement: workerPlacementReceiptSchema }).strict()).optional() }).strict().optional(),
 }).strict()
 export const watcherOpenRequestSchema = z.object({ provider: watcherProviderSchema,
-  modelId: z.string().min(1).max(512), reasoningEffort: z.string().min(1).max(64).optional() }).strict()
+  modelId: z.string().min(1).max(512), reasoningEffort: z.string().min(1).max(64).optional(), speed: agentSpeedSchema.nullable().optional(),
+  // First entry may keep a speed chosen before switching models. Main checks that the source model offered it.
+  speedSourceModelId: z.string().min(1).max(512).optional() }).strict()
 export const watcherRoomResultSchema = z.union([
   z.object({ status: z.literal('ok'), state: watcherRoomStateSchema }).strict(), watcherRefusalSchema,
 ])
@@ -167,9 +228,9 @@ export interface WatcherRoomPatch {
  * only what changed since the room the window was last sent. Without that answer main sends the room itself, as before.
  * `base` names the update the changes are measured from, or is null when `room` is the whole room. Otherwise `room`
  * holds each field that changed other than a list, `lists` each list that changed, and `removed` the fields the room
- * no longer has. Like the room itself, nothing parses this shape: the preload puts the whole room back
- * (`applyWatcherRoomUpdate`) before the page sees it, and a window that holds another base reads `WATCHER_GET`, which
- * also tells main to send the next update whole.
+ * no longer has. Like the room itself, nothing parses this shape: the preload checks its outline and hands it to the
+ * page as it came, the page puts the whole room back (`watcherRoomChanges`, #1759), and a window that holds another
+ * base reads `WATCHER_GET`, which also tells main to send the next update whole.
  */
 export interface WatcherRoomUpdate {
   /** Names this update, for the next one to be measured from. Main's counter only advances. */
@@ -188,6 +249,8 @@ export function newerWatcherRoom(current: WatcherRoomState | null, next: Watcher
   if (current.sequence !== undefined && next.sequence !== undefined) return current.sequence > next.sequence ? current : next
   return Date.parse(current.observedAt) > Date.parse(next.observedAt) ? current : next
 }
+/** What `WATCHER_CHANGED` carries: the room itself, or an update to the room the window was last sent. */
+export type WatcherRoomChange = WatcherRoomState | WatcherRoomUpdate
 /** The room a window holds, with the update it came from. */
 export interface WatcherRoomHeld { readonly revision: number; readonly room: WatcherRoomState }
 
@@ -255,13 +318,19 @@ export function takesPartInActiveRequest(participation: WatcherRoomRow['particip
 export function isWatchedRow(row: WatcherRoomRow, requests: WatcherRoomState['requests']): boolean {
   return row.watched ?? takesPartInActiveRequest(row.participation, new Set(requests.filter(request => request.state === 'active').map(request => request.id)))
 }
+/** Exact single-token reply a Watcher provider that rejects empty turns emits for a no-op news turn. */
+export const WATCHER_SILENT_REPLY = 'NO_REPLY'
+/** Whether a Watcher assistant reply is the silent no-op sentinel and carries nothing for the user. */
+export const isWatcherSilentReply = (text: string): boolean => text.trim() === WATCHER_SILENT_REPLY
+
 /**
  * A Watcher reply the transcript draws: an assistant message with words or attachments, never a visual (the
- * transcript's own rule for what it draws). Main places receipt cards by it and the window places takeover lines by it,
- * so both mean the same reply.
+ * transcript's own rule for what it draws) and never the silent no-op sentinel (`NO_REPLY`). Main places receipt cards by it
+ * and the window places takeover lines by it, so both mean the same reply.
  */
 export function isShownReply(message: Pick<AgentMessage, 'id' | 'role' | 'text' | 'attachments' | 'visual'>): boolean {
-  return message.role === 'assistant' && !isVisualMessage(message) && (message.text.length > 0 || Boolean(message.attachments?.length))
+  return message.role === 'assistant' && !isVisualMessage(message)
+    && ((message.text.length > 0 && !isWatcherSilentReply(message.text)) || Boolean(message.attachments?.length))
 }
 
 /** One takeover line (CONTEXT.md): the user sent in a thread the current Watcher was driving, and when. */
@@ -331,7 +400,13 @@ export interface WatcherBridge {
    * the current Watcher itself, and offers the last one's handover. Older stand-ins omit it; the real Owl preload supplies it.
    */
   startNew?(): Promise<WatcherRoomResult>
+  /** Try now while Watcher's provider is failing (#2234): what Sotto holds goes at once. Older stand-ins omit it. */
+  tryNow?(): Promise<WatcherRoomResult>
   /** Each machine's facts, load and work placed but not started (#1032). Only while Work across machines is on. */
   readMachines?(): Promise<WatcherMachinesRead>
-  onChanged(listener: (state: WatcherRoomState) => void): () => void
+  /**
+   * Each change main sends, as it sent it: a whole room, or only what changed (#1759). Crossing the context bridge copies
+   * all it carries, so the page puts the room together on its own side (`watcherRoomChanges`) and only the change crosses.
+   */
+  onChanged(listener: (change: WatcherRoomChange) => void): () => void
 }

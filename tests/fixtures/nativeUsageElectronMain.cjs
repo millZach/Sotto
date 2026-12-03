@@ -25,8 +25,9 @@ const profile = join(root, 'profile')
 const executable = join(home, '.local', 'bin', process.platform === 'win32' ? 'claude.exe' : 'claude')
 if (fs.realpathSync(executable) !== executable) throw new Error('The placeholder executable must be owned.')
 const record = event => fs.appendFileSync(join(root, 'events.jsonl'), JSON.stringify({ event }) + '\n')
-// No inherited Sotto switches, provider keys, provider homes or Node injection settings.
-const keep = new Set(['systemroot', 'windir', 'comspec', 'temp', 'tmp', 'lang', 'lc_all', 'display', 'xauthority', 'wayland_display', 'xdg_runtime_dir'])
+// No inherited Sotto switches, provider keys, provider homes or Node injection settings. SystemDrive stays: without it
+// Windows writes its caches to a folder named %SystemDrive% in the current directory.
+const keep = new Set(['systemroot', 'systemdrive', 'windir', 'comspec', 'temp', 'tmp', 'lang', 'lc_all', 'display', 'xauthority', 'wayland_display', 'xdg_runtime_dir'])
 for (const key of Object.keys(process.env)) if (!keep.has(key.toLowerCase())) delete process.env[key]
 Object.assign(process.env, { HOME: home, USERPROFILE: home, APPDATA: join(home, 'appdata'), LOCALAPPDATA: join(home, 'localappdata'),
   XDG_CONFIG_HOME: join(home, 'config'), XDG_CACHE_HOME: join(home, 'cache'), XDG_DATA_HOME: join(home, 'data'), PATH: dirname(executable) })
@@ -50,11 +51,12 @@ childProcess.spawn = function (command, args, options) {
     : [resolve(__dirname, 'fakeClaudeThread.mjs'), client, ...args]
   return spawn.call(this, node, nativeArgs, { ...options, env: { ...options?.env, SOTTO_FAKE_CLAUDE_HOME: join(home, '.claude') }, windowsHide: true })
 }
-// Hold only the usage archive's atomic replacement, after its data was synced. The test releases it
-// after quit has begun, proving production's before-quit drain rather than a test-only flush call.
+// Hold only the usage archive's atomic replacements, a thread's ledger file's (#555) or an earlier build's one file, after
+// their data was synced. The test releases them after quit has begun, proving production's before-quit drain rather than a
+// test-only flush call.
 const rename = promises.rename
 promises.rename = async (from, to) => {
-  if (to === join(profile, 'claude-usage.json')) {
+  if (to === join(profile, 'claude-usage.json') || dirname(to) === join(profile, 'claude-usage')) {
     if (fs.existsSync(join(root, 'hold-usage-write'))) {
       fs.writeFileSync(join(root, 'usage-write-waiting'), '')
       while (fs.existsSync(join(root, 'hold-usage-write'))) await delay(10)
