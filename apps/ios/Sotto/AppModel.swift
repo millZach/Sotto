@@ -2606,11 +2606,11 @@ struct RailAsk: Equatable {
                 let delta: [String: Any] = ["threadId": ref.threadID, "baseRevision": detail.revision, "revision": detail.revision + 1,
                                             "messageDeltas": [["id": messageID, "appendText": " " + String(words[sequence % words.count])]],
                                             "activityDeltas": [[String: Any]]()]
-        guard let change = try? JSONDecoder().decode(ThreadDetailDelta.self, from: JSONSerialization.data(withJSONObject: delta)),
-              detailStore.applyDelta(change, change: .appendedLastMessage(threadID: ref.threadID, messageID: "update")) else { continue }
-        publishOnModelIfComparing()
-        syncDetailMeta(activityChanged: false)
-        detailVersion += 1
+                guard let change = try? JSONDecoder().decode(ThreadDetailDelta.self, from: JSONSerialization.data(withJSONObject: delta)),
+                      detailStore.applyDelta(change, change: .appendedLastMessage(threadID: ref.threadID, messageID: messageID)) else { continue }
+                publishOnModelIfComparing()
+                syncDetailMeta(activityChanged: false)
+                detailVersion += 1
             }
         }
     }

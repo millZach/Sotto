@@ -810,8 +810,12 @@ private final class TimelineCache {
     /// The index of the first row of the latest turns, which the page lays out whole; the rows before it are made as
     /// they scroll into view. Set with the rows.
     private(set) var latestTurnsStart = 0
+    /// Whether any row in `cached[latestTurnsStart...]` carries attachments, 3D models or loading step media.
+    private(set) var recentRowsHaveMedia = false
     /// That row's identity, so a split held for a selection can be found again in the next revision's rows.
     private var latestTurnsStartID: String?
+    /// Index of the last `.message` row in `cached`, so streaming text appends stay O(1) even when steps follow it.
+    private var lastMessageRowIndex: Int?
     private var cachedThreadID: String?
     private var cachedMessageCount = 0
     private var cachedActivityCount = 0
@@ -824,13 +828,15 @@ private final class TimelineCache {
     func rows(for detail: ThreadDetail?, held: Bool = false, copy: Int = 0, changeKind: DetailChangeKind = .full,
               structuralRevision: Int = 0) -> [ConversationRow] {
         guard let detail else {
+            if latestTurnsStart > 0 { olderGeneration &+= 1 }
             key = nil
             cached = []
             latestTurnsStart = 0
+            recentRowsHaveMedia = false
             latestTurnsStartID = nil
+            lastMessageRowIndex = nil
             cachedThreadID = nil
             cachedStructuralRevision = nil
-            olderGeneration &+= 1
             return []
         }
         let next = detail.threadId + "#" + String(detail.revision) + "#" + String(copy) + "#" + String(structuralRevision) + (held ? "#held" : "")
@@ -838,7 +844,7 @@ private final class TimelineCache {
         key = next
         // Fast path: a streaming delta appended text to the already-last message with no intervening structural or
         // activity changes (verified via `structuralRevision`; `copy` increments on every accepted delta so it is not
-        // compared here).
+        // compared here). Uses `lastMessageRowIndex` so trailing steps after the last message still hit O(1).
         if !held,
            case .appendedLastMessage(let threadID, let messageID) = changeKind,
            threadID == detail.threadId,
@@ -849,15 +855,17 @@ private final class TimelineCache {
            (detail.earlierAvailable == true) == cachedEarlierAvailable,
            let lastMessage = detail.messages.last,
            lastMessage.id == messageID,
-           let lastRow = cached.last,
-           case .message(let prevMessage) = lastRow.item,
+           let idx = lastMessageRowIndex,
+           idx < cached.count,
+           case .message(let prevMessage) = cached[idx].item,
            prevMessage.id == messageID,
            prevMessage.role == lastMessage.role {
-            cached[cached.count - 1] = ConversationRow(item: .message(lastMessage), showsWho: lastRow.showsWho)
-            if latestTurnsStart >= cached.count { olderGeneration &+= 1 }
+            cached[idx] = ConversationRow(item: .message(lastMessage), showsWho: cached[idx].showsWho)
+            if idx < latestTurnsStart { olderGeneration &+= 1 }
             return cached
         }
         if dates.count > 10_000 { dates = [:] }
+        let prevOlder = cached[..<latestTurnsStart]
         cached = BenchProbe.time("timeline.rows") {
             let items = ThreadTimeline.items(messages: detail.messages, activities: detail.activities ?? [],
                                              earlierAvailable: detail.earlierAvailable == true, date: { self.date($0) })
@@ -877,8 +885,21 @@ private final class TimelineCache {
         cachedActivityCount = detail.activities?.count ?? 0
         cachedEarlierAvailable = detail.earlierAvailable == true
         cachedStructuralRevision = structuralRevision
-        olderGeneration &+= 1
+        lastMessageRowIndex = cached.lastIndex { if case .message = $0.item { return true }; return false }
+        recentRowsHaveMedia = Self.rowsHaveMedia(cached[latestTurnsStart...])
+        let nextOlder = cached[..<latestTurnsStart]
+        if !prevOlder.elementsEqual(nextOlder) { olderGeneration &+= 1 }
         return cached
+    }
+    private static func rowsHaveMedia(_ rows: ArraySlice<ConversationRow>) -> Bool {
+        rows.contains { row in
+            switch row.item {
+            case .message(let message):
+                return !(message.attachments ?? []).isEmpty || message.model3d != nil
+            case .steps(let steps):
+                return steps.contains { !($0.media ?? []).isEmpty || $0.makingImage }
+            }
+        }
     }
     private func date(_ stamp: String) -> Date? {
         if let known = dates[stamp] { return known }
@@ -968,7 +989,7 @@ private struct Conversation: View {
         let pending = model.replyRows(for: ref)
         let tail = Tail(revision: detail?.revision, rows: rows.count, last: rows.last?.id, pending: pending.map(\.id),
                         failed: model.failedReplies[ref.id] != nil)
-        let tailHasMedia = Self.hasMedia(rows.last, pending: pending)
+        let tailHasMedia = !pending.isEmpty || timeline.recentRowsHaveMedia
         ScrollViewReader { proxy in
             ScrollView {
                 page(detail: detail, rows: rows, pending: pending, scroll: proxy).readingWidth()
@@ -1030,12 +1051,6 @@ private struct Conversation: View {
             Button("I checked the thread") { if let item = dismissMarker { model.acknowledgeUnknown(item.id) }; dismissMarker = nil }
             Button("Cancel", role: .cancel) { dismissMarker = nil }
         } message: { Text("It may already have reached \(model.name(ref.hostID)). Nothing is sent again.") }
-    }
-
-    private static func hasMedia(_ tailRow: ConversationRow?, pending: [ReplyRow]) -> Bool {
-        if !pending.isEmpty { return true }
-        guard let tailRow, case .message(let message) = tailRow.item else { return false }
-        return !(message.attachments ?? []).isEmpty
     }
 
     /// The pull request chip's sheet and dot, where the thread's computer offers the sheet (ADR-0102); nil keeps the chip
@@ -1140,15 +1155,17 @@ private struct Conversation: View {
                 // scrolled (#749). The turns before them, from Show earlier messages or a long stay on the thread, are
                 // made as they scroll into view. Laid out whole, every row of a long thread was updated and placed again
                 // for each streamed word, and opening one took seconds (#1702).
-                let split = min(timeline.latestTurnsStart, rows.count)
+                let split = timeline.latestTurnsStart
                 if split > 0 {
-                    let inputs = OlderTurnsInputs(ref: ref, provider: provider, working: working, last: last,
+                    // `rows.last` always lives in `rows[split...]`, so neither `working` nor `last` belongs to
+                    // `rows[..<split]`; keeping them nil keeps `OlderTurns.==` stable as new messages/steps arrive.
+                    let inputs = OlderTurnsInputs(ref: ref, provider: provider, working: nil, last: nil,
                                                   movedAfter: movedAfter, movedWords: moved?.words(provider: provider),
                                                   openRuns: openRuns, showsPictures: model.showsAgentPictures(ref.hostID),
                                                   opensFiles: model.opensSentFiles(ref.hostID),
                                                   spacing: Space.dense(Space.s5, density))
                     OlderTurns(olderGeneration: timeline.olderGeneration, rows: rows[..<split], inputs: inputs) { row in
-                        entry(row, provider: provider, working: working, last: last, moved: moved, movedAfter: movedAfter,
+                        entry(row, provider: provider, working: nil, last: nil, moved: moved, movedAfter: movedAfter,
                               scroll: scroll)
                     }
                     .equatable()
@@ -1328,31 +1345,36 @@ private struct Conversation: View {
     private func toBottom(_ scroll: ScrollViewProxy, settleAfterPhotos: Bool = true, coalesce: Bool = false) {
         let box = follow
         guard !box.userScrolling else { box.missedFollow = true; return }
+        func enqueueScroll() {
+            box.followRequests += 1
+            let request = box.followRequests
+            Task { @MainActor in
+                await Task.yield()
+                guard box.followRequests == request else { return }
+                guard !box.userScrolling else { box.missedFollow = true; return }
+                scroll.scrollTo(Self.end, anchor: .bottom)
+                guard settleAfterPhotos else { return }
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                if box.followRequests == request, box.atBottom, !box.userScrolling { scroll.scrollTo(Self.end, anchor: .bottom) }
+            }
+        }
         if coalesce {
             let scheduledAtBottom = box.atBottom
             let scrollEpoch = box.userScrollEpoch
             let immediate = box.streamScroll.beginOrSchedule {
-                guard scheduledAtBottom, box.userScrollEpoch == scrollEpoch, !box.userScrolling, !box.handOn else {
+                let stillFollowing = box.knowsMoves ? (scheduledAtBottom && box.userScrollEpoch == scrollEpoch) : box.atBottom
+                guard stillFollowing, !box.userScrolling, !box.handOn else {
                     if box.userScrolling || box.handOn { box.missedFollow = true }
                     return false
                 }
-                scroll.scrollTo(Self.end, anchor: .bottom)
+                enqueueScroll()
                 return true
             }
             guard immediate else { return }
+            enqueueScroll()
         } else {
             box.streamScroll.reset()
-        }
-        box.followRequests += 1
-        let request = box.followRequests
-        Task { @MainActor in
-            await Task.yield()
-            guard box.followRequests == request else { return }
-            guard !box.userScrolling else { box.missedFollow = true; return }
-            scroll.scrollTo(Self.end, anchor: .bottom)
-            guard settleAfterPhotos else { return }
-            try? await Task.sleep(nanoseconds: 120_000_000)
-            if box.followRequests == request, box.atBottom, !box.userScrolling { scroll.scrollTo(Self.end, anchor: .bottom) }
+            enqueueScroll()
         }
     }
 }
