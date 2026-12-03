@@ -1627,14 +1627,14 @@ impl ProviderAdapter for CodexAdapter {
             }
             let pending = record.extra.contains_key(PENDING_SETTINGS);
             if runtime_mode.is_none() {
-                // A model or an effort alone goes with the next send, unless it replaces a change Node left, which goes only once
-                // Codex confirms it.
-                if !pending {
+                // A model or an effort alone goes with the next send. A change Node left that holds nothing stays as it is, for
+                // Node to compare with what Codex reports: loading it here at once could race a send that took the old one.
+                if !settings_held(&record) {
                     return Ok(());
                 }
                 // It ends a hold only from Ask for approval, where that drops a widening: a client that may not approve can send
-                // it, and choosing the mode the thread shows sends nothing.
-                if settings_held(&record) && record.runtime_mode.as_deref() != Some("approval-required") {
+                // it, and choosing the mode the thread shows sends nothing. A held thread sends nothing meanwhile.
+                if record.runtime_mode.as_deref() != Some("approval-required") {
                     return Err(MODE_FIRST.into());
                 }
             }
@@ -1642,15 +1642,12 @@ impl ProviderAdapter for CodexAdapter {
                 return Err(CHANGE_WHILE_BUSY.into());
             }
             let loaded = self.thread_procs.lock().await.get(&thread_id).and_then(|proc| proc.session.lock().unwrap().clone());
+            // A new model with no effort named takes that model's default, as the coordinator then shows it (Node's
+            // `effortAfterChange`).
+            let chosen_effort = reasoning_effort.or_else(|| model_id.as_deref().and_then(|chosen| self.default_effort(chosen)));
             let settings = SessionSettings {
                 model: model_id.as_deref().map(raw_codex_model).or_else(|| record.model_id.clone()).unwrap_or_else(|| self.first_model()),
-                // A new model with no effort named takes that model's default, as the coordinator then shows it (Node's
-                // `effortAfterChange`).
-                effort: reasoning_effort
-                    .clone()
-                    .or_else(|| model_id.as_deref().and_then(|chosen| self.default_effort(chosen)))
-                    .or_else(|| record.reasoning_effort.clone())
-                    .unwrap_or_else(|| DEFAULT_EFFORT.into()),
+                effort: chosen_effort.clone().or_else(|| record.reasoning_effort.clone()).unwrap_or_else(|| DEFAULT_EFFORT.into()),
                 // One that names no mode loads the session as a send does, never wider than what a send loaded, or Ask for
                 // approval where none did: a client that may not approve can send it, and the record's mode may be wider than
                 // the thread shows while a change Node left is pending.
@@ -1658,9 +1655,9 @@ impl ProviderAdapter for CodexAdapter {
                 // An owlet's, where this host has loaded it; a send that brings others loads the session again in those.
                 instructions: loaded.as_ref().and_then(|loaded| loaded.instructions.clone()),
             };
-            // Codex's reply confirms the model too, and an effort the change names, as Node's settings check has it. A send's
+            // Codex's reply confirms the model too, and an effort the change chose, as Node's settings check has it. A send's
             // reply confirms only the mode, so one Node left is not replaced on what a send loaded.
-            let (model, effort) = (settings.model.clone(), reasoning_effort);
+            let (model, effort) = (settings.model.clone(), chosen_effort);
             let confirms = move |reply: &Value| reply["model"] == model && effort.as_ref().is_none_or(|effort| reply["reasoningEffort"] == *effort);
             if pending || loaded.as_ref() != Some(&settings) {
                 self.resume_session(&thread_id, &record, &record.cwd, settings.clone(), &confirms).await.map_err(|words| {
@@ -3704,9 +3701,9 @@ mod tests {
         fake.adapter.disconnect().await.unwrap();
     }
 
-    /// A model or an effort that replaces a change Node left goes at once, and only once Codex confirms the whole of it, model
-    /// and named effort too. A mode chosen again where the thread already runs in it is saved, though nothing is asked, and a
-    /// model chosen with no effort takes its own default.
+    /// A model or an effort alone leaves a change Node left that holds nothing as it is and goes with the next send. A mode
+    /// chosen replaces it only once Codex confirms the whole change, its model and effort too, and is saved even where the
+    /// thread already runs in it. A model chosen with no effort takes its own default, which Codex must confirm too.
     #[tokio::test]
     async fn a_change_that_replaces_one_node_left_is_confirmed_before_it_is_saved() {
         let mut fake = OnFake::new(json!({ "reply": "Done" })).await;
@@ -3716,16 +3713,21 @@ mod tests {
         let asked = |fake: &OnFake| fake.asked(&THREAD_CALLS).len();
 
         let before = asked(&fake);
-        fake.script(json!({ "reply": "Done", "threadResumeSettings": { "reasoningEffort": "medium" } }));
-        assert_eq!(fake.configure(None, None, Some("low")).await.unwrap_err(), CHANGE_UNCONFIRMED);
-        fake.script(json!({ "reply": "Done", "threadResumeSettings": { "model": "fixture-model-b" } }));
-        assert_eq!(fake.configure(None, Some("approval-required"), None).await.unwrap_err(), CHANGE_UNCONFIRMED);
+        fake.configure(None, None, Some("low")).await.unwrap();
+        fake.configure(Some("fixture-model"), None, None).await.unwrap();
+        for reply in [json!({ "model": "fixture-model-b" }), json!({ "reasoningEffort": "medium" })] {
+            fake.script(json!({ "reply": "Done", "threadResumeSettings": reply }));
+            assert_eq!(fake.configure(None, Some("approval-required"), Some("low")).await.unwrap_err(), CHANGE_UNCONFIRMED);
+        }
+        // The model's own default effort, low, is the one Codex must confirm.
+        fake.script(json!({ "reply": "Done", "threadResumeSettings": { "reasoningEffort": "high" } }));
+        assert_eq!(fake.configure(Some("fixture-model"), Some("approval-required"), None).await.unwrap_err(), CHANGE_UNCONFIRMED);
         let kept = fake.record().unwrap();
-        assert_eq!((asked(&fake), &kept.extra[PENDING_SETTINGS], kept.runtime_mode.as_deref()), (before + 2, &left, Some("auto-accept-edits")));
+        assert_eq!((asked(&fake), &kept.extra[PENDING_SETTINGS], kept.runtime_mode.as_deref()), (before + 3, &left, Some("auto-accept-edits")));
 
         fake.script(json!({ "reply": "Done" }));
-        fake.configure(None, None, Some("low")).await.unwrap();
-        assert_eq!(asked(&fake), before + 3);
+        fake.configure(None, Some("auto-accept-edits"), Some("low")).await.unwrap();
+        assert_eq!(asked(&fake), before + 4);
         assert_eq!((fake.saved().get(PENDING_SETTINGS), &fake.saved()["reasoningEffort"]), (None, &json!("low")));
 
         // A send confirms only the mode, so a session it loaded in another model is no answer to the change chosen over it.
@@ -3746,11 +3748,13 @@ mod tests {
         assert_eq!((asked(&fake), &fake.saved()["runtimeMode"]), (before, &json!("approval-required")));
 
         // One that names no mode never loads the session wider than a send did, though the record's mode is wider.
-        fake.left_by_node(Some("full-access"), json!({ "modelId": "another-model", "runtimeMode": "full-access" })).await;
+        let wide = json!({ "modelId": "another-model", "runtimeMode": "full-access" });
+        fake.left_by_node(Some("full-access"), wide.clone()).await;
         fake.turn("approval-required").await;
+        let before = asked(&fake);
         fake.configure(None, None, Some("high")).await.unwrap();
-        assert_eq!(fake.session(), json!(["untrusted", "user", "read-only"]));
-        assert_eq!((fake.saved().get(PENDING_SETTINGS), &fake.saved()["runtimeMode"]), (None, &json!("approval-required")));
+        assert_eq!((asked(&fake), fake.session()), (before, json!(["untrusted", "user", "read-only"])));
+        assert_eq!(fake.record().unwrap().extra[PENDING_SETTINGS], wide);
 
         // A model chosen with no effort takes its own default, as the thread then shows it.
         fake.adapter.shared.records.lock().unwrap().get_mut("t").unwrap().reasoning_effort = Some("high".into());
