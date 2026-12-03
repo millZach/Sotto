@@ -302,16 +302,30 @@ fn runtime_of_provider_mode(model: Option<&AgentModel>, provider_mode: &str) -> 
 /// The runtime mode a new thread shows. A Devin thread shows the one its own setting allows, which is the setting its
 /// sends run in: Ask first where it names none or one Sotto does not offer, which its first send then refuses. So a runtime
 /// mode named beside the setting never shows less than the thread runs in, whether or not Devin's catalog is loaded yet.
-/// Another provider's own setting shows what its catalog entry allows, and a thread without one the mode it was given.
-/// The thread is Devin's by the provider it was made on, which a command that names no model takes from its project.
+/// A Cursor thread shows the one of Cursor's own modes its sends run in: Ask for approval for none, or for one Cursor has
+/// not, such as Allow edits (Node's `cursorRuntimeMode`). Another provider's own setting shows what its catalog entry
+/// allows, and a thread without one the mode it was given. The thread is Devin's or Cursor's by the provider it was made
+/// on, which a command that names no model takes from its project.
 fn created_runtime_mode(models: &[AgentModel], provider_id: &str, model_id: &str, provider_mode: Option<&str>, runtime_mode: Option<String>) -> Option<String> {
     let model = resolve_model(models, model_id);
     if provider_id == "devin" || model.is_some_and(|model| model.provider_id == "devin") {
         let mode = crate::providers::devin::mode_of(provider_mode);
         return crate::providers::devin::runtime_of_allowance(mode.allows.id()).map(ToString::to_string);
     }
+    if is_cursor(provider_id, model) {
+        return Some(crate::providers::cursor::runtime_mode(runtime_mode.as_deref()).to_string());
+    }
     provider_mode.and_then(|mode| runtime_of_provider_mode(model, mode)).or(runtime_mode)
 }
+
+/// Whether a thread is Cursor's, by the provider it was made on or its model's.
+fn is_cursor(provider_id: &str, model: Option<&AgentModel>) -> bool {
+    provider_id == "cursor" || model.is_some_and(|model| model.provider_id == "cursor")
+}
+
+/// Where Node's Cursor adapter keeps the line it says once to a thread that came with Allow edits (`requestNotice`); the
+/// thread's next send clears it.
+const REQUEST_NOTICE: &str = "requestNotice";
 
 /// What a settings change says when the provider took it but the host could not save it.
 const SETTINGS_NOT_SAVED: &str = "Sotto could not save this thread\u{2019}s settings. After the host restarts, the thread may come back with its earlier ones. Check access to Sotto\u{2019}s data folder, then choose the settings you wanted again.";
@@ -5400,6 +5414,11 @@ impl CoordinatorActor {
                     if let Some(p) = provider_mode {
                         thread.provider_mode = Some(p);
                     }
+                    // A Cursor thread shows the one of Cursor's modes it runs in, as one made with no model or moved to a
+                    // Cursor model before it started may carry another (Node drops it, and Cursor's adapter starts in Ask).
+                    if thread.provider_id == "cursor" {
+                        thread.runtime_mode = Some(crate::providers::cursor::runtime_mode(thread.runtime_mode.as_deref()).to_string());
+                    }
                     thread.updated_at = now_iso();
                     // The provider has the change; one the host could not save is not reported saved.
                     if self.save_workspace_reporting().is_err() {
@@ -5507,6 +5526,10 @@ impl CoordinatorActor {
                     t.native_session_started = true;
                     t.last_user_message_id = Some(message_id.clone());
                     t.updated_at = now.clone();
+                    // Said once: a message Cursor took clears it, as Node's Cursor adapter deletes it on a send.
+                    if t.provider_id == "cursor" {
+                        t.extra.remove(REQUEST_NOTICE);
+                    }
                 }
                 self.refresh_thread_summary(&thread_id);
 
@@ -6761,6 +6784,8 @@ impl CoordinatorActor {
         }
         // A thread made in a provider's own setting shows the runtime mode that setting allows, whatever runtime mode the
         // command also named, as Node's Devin adapter projects it: a thread never shows narrower than it runs.
+        // A Cursor thread made with Allow edits, which Cursor has not, asks for approval and says so once (ADR-0128).
+        let allow_edits_on_cursor = runtime_mode.as_deref() == Some("auto-accept-edits") && is_cursor(&provider_id, resolve_model(&self.models, &model_id));
         let runtime_mode = created_runtime_mode(&self.models, &provider_id, &model_id, provider_mode.as_deref(), runtime_mode);
 
         let (worktree, working_directory) = if let Some(move_id) = start_from_move {
@@ -6875,7 +6900,11 @@ impl CoordinatorActor {
             activities: Vec::new(),
             summary: summarize_thread(&[], &[], "idle"),
             worktree: Some(worktree),
-            extra: Map::new(),
+            extra: if allow_edits_on_cursor {
+                Map::from_iter([(REQUEST_NOTICE.to_string(), Value::String(crate::providers::cursor::ALLOW_EDITS_NOTICE.into()))])
+            } else {
+                Map::new()
+            },
         };
         self.thread_bindings
             .entry(thread_id.clone())
@@ -15948,6 +15977,112 @@ mod tests {
         assert_eq!(changed["error"], SETTINGS_NOT_SAVED);
         assert_ne!(changed["notice"], "Thread settings saved.");
         std::fs::remove_dir(&workspace).unwrap();
+        coord.shutdown().await;
+    }
+
+    /// A Cursor thread shows the one of Cursor's own modes it runs in, Ask for approval for none and for Allow edits, which
+    /// Cursor has not and says so once, before Cursor's catalog is loaded too, and on a thread made with no model, which is
+    /// Cursor's by its project. A mode change then shows, and the next send's Cursor runs in it (#2973, ADR-0128).
+    #[tokio::test]
+    async fn a_cursor_thread_shows_and_runs_in_one_of_cursors_own_modes() {
+        let dir = tempdir().unwrap();
+        let coord = cursor_host(dir.path());
+        let client = ClientContext { client_id: "c1".into(), user: "Test Desktop".into(), may_answer: true };
+        let run = |command: Value| coord.run_command(client.clone(), command.as_object().unwrap().clone());
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let shell = run(json!({ "type": "create-project", "provider": "cursor", "title": "Repo", "path": project.to_string_lossy(), "useExisting": true })).await.unwrap();
+        let project_id = shell["host"]["projects"][0]["id"].clone();
+        assert!(project_id.is_string(), "{}", shell["error"]);
+        let thread_of = |shell: &Value, thread_id: &str| shell["host"]["threads"].as_array().unwrap().iter().find(|t| t["id"] == thread_id).cloned().unwrap_or_else(|| panic!("{}", shell["error"]));
+        let model = public_provider_entity_id("cursor", "model", "gpt-fixture");
+        let edits = "00000000-0000-4000-8000-000000000031";
+        for (thread_id, given, shown, notice) in [
+            (edits, json!({ "modelId": model, "runtimeMode": "auto-accept-edits" }), "approval-required", true),
+            ("00000000-0000-4000-8000-000000000032", json!({ "runtimeMode": "auto-accept-edits" }), "approval-required", true),
+            ("00000000-0000-4000-8000-000000000033", json!({ "modelId": model }), "approval-required", false),
+            ("00000000-0000-4000-8000-000000000034", json!({ "runtimeMode": "full-access" }), "full-access", false),
+        ] {
+            let mut command = json!({ "type": "create-thread", "threadId": thread_id, "projectId": project_id, "title": "Cursor", "workingCopy": "shared" });
+            command.as_object_mut().unwrap().extend(given.as_object().unwrap().clone());
+            let thread = thread_of(&run(command).await.unwrap(), thread_id);
+            assert_eq!(thread["runtimeMode"], shown, "{given}");
+            assert_eq!(thread["requestNotice"] == crate::providers::cursor::ALLOW_EDITS_NOTICE, notice, "{given}");
+        }
+
+        run(json!({ "type": "connect", "provider": "cursor" })).await.unwrap();
+        let changed = run(json!({ "type": "configure-thread", "threadId": edits, "runtimeMode": "full-access" })).await.unwrap();
+        assert_eq!((&changed["error"], &thread_of(&changed, edits)["runtimeMode"]), (&Value::Null, &json!("full-access")));
+        let sent = run(json!({ "type": "manual-send", "threadId": edits, "text": "Hello" })).await.unwrap();
+        assert_eq!(sent["error"], Value::Null);
+        // Said once: the message Cursor took clears it.
+        assert_eq!(thread_of(&coord.shell(true).await.unwrap(), edits)["requestNotice"], Value::Null);
+        let frames = || -> Vec<Value> {
+            std::fs::read_to_string(dir.path().join("requests.jsonl")).unwrap_or_default().lines().filter_map(|line| serde_json::from_str(line).ok()).collect()
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !frames().iter().any(|frame| frame["method"] == "session/prompt") {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("no prompt reached Cursor");
+        let frames = frames();
+        let prompted = frames.iter().find(|frame| frame["method"] == "session/prompt").unwrap()["process"].clone();
+        let started = frames.iter().find(|frame| frame["method"] == "fixture/process" && frame["process"] == prompted).unwrap();
+        assert_eq!(started["params"]["args"], json!(["--force", "acp"]), "the send did not run in the mode the thread shows");
+        coord.shutdown().await;
+    }
+
+    /// A host on the fake Cursor, whose data folder is the host's own, not yet connected.
+    fn cursor_host(dir: &Path) -> CoordinatorHandle {
+        use crate::providers::acp::{AcpAdapter, AcpAdapterConfig, AcpFlavor};
+        let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/fakeCursorAgent.mjs");
+        let mut config = AcpAdapterConfig::fake(AcpFlavor::Cursor, dir.to_path_buf(), fake.into());
+        config.request_timeout_ms = 30_000;
+        let cursor = Arc::new(AcpAdapter::new(config));
+        let providers: BTreeMap<String, Arc<dyn ProviderAdapter>> = [("cursor".to_string(), cursor as Arc<dyn ProviderAdapter>)].into();
+        CoordinatorHandle::spawn(dir.to_path_buf(), "00000000-0000-4000-8000-000000000001".into(), true, providers).unwrap()
+    }
+
+    /// A Cursor thread an earlier Rust host saved with no mode runs in Ask for approval, and shows it once a setting changes,
+    /// as Node's Cursor adapter shows it.
+    #[tokio::test]
+    async fn a_cursor_thread_saved_with_no_mode_shows_ask_for_approval_once_a_setting_changes() {
+        let dir = tempdir().unwrap();
+        let thread_id = "00000000-0000-4000-8000-000000000035";
+        let client = ClientContext { client_id: "c1".into(), user: "Test Desktop".into(), may_answer: true };
+        let mode_of = |shell: &Value| shell["host"]["threads"].as_array().unwrap().iter().find(|t| t["id"] == thread_id).map(|t| t["runtimeMode"].clone()).unwrap_or_else(|| panic!("{}", shell["error"]));
+        {
+            let coord = cursor_host(dir.path());
+            let run = |command: Value| coord.run_command(client.clone(), command.as_object().unwrap().clone());
+            let project = dir.path().join("project");
+            std::fs::create_dir_all(&project).unwrap();
+            let shell = run(json!({ "type": "create-project", "provider": "cursor", "title": "Repo", "path": project.to_string_lossy(), "useExisting": true })).await.unwrap();
+            let made = run(json!({ "type": "create-thread", "threadId": thread_id, "projectId": shell["host"]["projects"][0]["id"], "title": "Cursor",
+                "modelId": public_provider_entity_id("cursor", "model", "gpt-fixture"), "workingCopy": "shared" })).await.unwrap();
+            assert_eq!(mode_of(&made), "approval-required");
+            coord.shutdown().await;
+        }
+        fn forget_mode(value: &mut Value, id: &str) -> usize {
+            match value {
+                Value::Object(map) => {
+                    let own = usize::from(map.get("id").and_then(Value::as_str) == Some(id) && map.remove("runtimeMode").is_some());
+                    own + map.values_mut().map(|value| forget_mode(value, id)).sum::<usize>()
+                }
+                Value::Array(list) => list.iter_mut().map(|value| forget_mode(value, id)).sum(),
+                _ => 0,
+            }
+        }
+        let workspace = dir.path().join("workspace.json");
+        let mut saved: Value = serde_json::from_str(&std::fs::read_to_string(&workspace).unwrap()).unwrap();
+        assert!(forget_mode(&mut saved, thread_id) > 0, "the thread was saved with no mode");
+        std::fs::write(&workspace, saved.to_string()).unwrap();
+
+        let coord = cursor_host(dir.path());
+        let run = |command: Value| coord.run_command(client.clone(), command.as_object().unwrap().clone());
+        run(json!({ "type": "connect", "provider": "cursor" })).await.unwrap();
+        assert_eq!(mode_of(&coord.shell(true).await.unwrap()), Value::Null);
+        let changed = run(json!({ "type": "configure-thread", "threadId": thread_id, "reasoningEffort": "high" })).await.unwrap();
+        assert_eq!((&changed["error"], mode_of(&changed)), (&Value::Null, json!("approval-required")));
         coord.shutdown().await;
     }
 

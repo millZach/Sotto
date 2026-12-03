@@ -5,6 +5,7 @@ mod claude_side;
 pub mod claude_history;
 pub mod codex;
 mod codex_side;
+pub(crate) mod cursor;
 pub(crate) mod devin;
 pub(crate) mod grok_side;
 pub(crate) mod side_process;
@@ -529,10 +530,14 @@ mod tests {
             // Devin's record keeps the setting its session is opened in, which Node opens it in after a rollback.
             let mode = (flavor == AcpFlavor::Devin).then(|| json!("bypass"));
             assert_eq!(entry.get("providerMode"), mode.as_ref(), "{}", flavor.threads_file());
+            // Cursor's keeps the mode its process is started in, which Node starts it in after a rollback.
+            if flavor == AcpFlavor::Cursor {
+                assert_eq!(entry["runtimeMode"], "approval-required");
+            }
         }
     }
 
-    /// Only Claude Code, Codex, Muse, OpenCode and Devin put a session into a newly chosen permission mode (#2973). The others
+    /// Only Claude Code, Codex, Muse, OpenCode, Devin and Cursor put a session into a newly chosen permission mode (#2973). The others
     /// keep a session's for good, and count one their own record names though Sotto never saw it start, as a first send that
     /// failed leaves. A new thread is offered only on Grok Build, whose first start uses the mode.
     #[test]
@@ -545,12 +550,14 @@ mod tests {
         store("codex-threads.json", "codexThreadId");
         store("opencode-threads.json", "sessionId");
         let mut keeping: Vec<Box<dyn ProviderAdapter>> = Vec::new();
-        for flavor in [Grok, Cursor, Antigravity, Hermes] {
+        for flavor in [Grok, Antigravity, Hermes] {
             store(flavor.threads_file(), flavor.session_id_field());
             keeping.push(Box::new(acp::AcpAdapter::new(acp::AcpAdapterConfig::native(flavor, data.clone()))));
         }
         store(Devin.threads_file(), Devin.session_id_field());
         let devin = acp::AcpAdapter::new(acp::AcpAdapterConfig::native(Devin, data.clone()));
+        store(Cursor.threads_file(), Cursor.session_id_field());
+        let cursor = acp::AcpAdapter::new(acp::AcpAdapterConfig::native(Cursor, data.clone()));
         for adapter in keeping {
             // A session made in no chosen mode runs in what its adapter asks for then; the rest are never given one.
             let (runs_in, instead) = match adapter.id() {
@@ -576,7 +583,9 @@ mod tests {
         assert_eq!(opencode.session_mode("begun", false, None), Follows);
         // A Devin session's next action opens it on the profile and in the mode its thread shows.
         assert_eq!((devin.session_mode("begun", false, None), devin.session_mode("begun", true, Some("full-access"))), (Follows, Follows));
-        for adapter in [&claude as &dyn ProviderAdapter, &codex, &muse, &opencode, &devin] {
+        // A Cursor session's next action starts its process in the mode its thread shows.
+        assert_eq!((cursor.session_mode("begun", false, None), cursor.session_mode("begun", true, Some("full-access"))), (Follows, Follows));
+        for adapter in [&claude as &dyn ProviderAdapter, &codex, &muse, &opencode, &devin, &cursor] {
             assert_eq!((adapter.session_mode("new", false, None), adapter.session_mode("new", true, None)), (NoSession, Follows), "{}", adapter.id());
         }
     }

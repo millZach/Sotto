@@ -5,10 +5,22 @@ import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect } from 'vitest'
 
+interface Frame { readonly method?: string; readonly process?: number; readonly params?: { readonly args?: unknown } }
+
+/** Whether the turn after a change ran on a Cursor process started in Ask for approval, which takes no mode flag: Cursor
+ *  takes its approval mode when its process starts, so a change stops the old one and the next send starts another. */
+function cursorPromptedAsking(frames: readonly Frame[]): boolean {
+  const prompts = frames.filter(frame => frame.method === 'session/prompt')
+  if (prompts.length < 2) return false
+  const started = frames.find(frame => frame.method === 'fixture/process' && frame.process === prompts.at(-1)!.process)
+  return JSON.stringify(started?.params?.args) === JSON.stringify(['acp'])
+}
+
 /** What the fake was asked that shows its session took Ask for approval, for each provider whose Rust adapter applies a change. */
-const APPLIED: Readonly<Record<string, RegExp>> = {
+const APPLIED: Readonly<Record<string, RegExp | ((frames: readonly Frame[]) => boolean)>> = {
   claude: /"method":"resume".*"--permission-mode","default"/u,
   codex: /"method":"thread\/resume".*"approvalPolicy":"untrusted".*"sandbox":"read-only"/u,
+  cursor: cursorPromptedAsking,
   // Ask first runs on Devin's Accept edits mode under the profile that allows nothing, as Node runs it.
   devin: /"method":"session\/set_config_option".*"configId":"mode".*"value":"accept-edits"/u,
   muse: /"method":"session\/setApprovalMode".*"mode":"promptUnmatched"/u,
@@ -57,8 +69,17 @@ export async function expectStartedNarrows(thread: PermissionThread): Promise<vo
   expect(await asked(thread)).toBe(before)
 }
 
-/** Once the next turn runs: a provider that took the change was told of it. */
+/** Once the next turn runs: a provider that took the change was told of it. Cursor's is read once its prompt is there,
+ *  which also keeps the test's next control from reaching the fake before the turn it acts on. */
 export async function expectNextTurnFollows(thread: PermissionThread): Promise<void> {
   const applied = APPLIED[thread.provider]
-  if (applied) expect((await asked(thread)).split('\n').some(line => applied.test(line)), `${thread.provider} never took the mode`).toBe(true)
+  if (!applied) return
+  if (applied instanceof RegExp) {
+    expect((await asked(thread)).split('\n').some(line => applied.test(line)), `${thread.provider} never took the mode`).toBe(true)
+    return
+  }
+  const frames = async (): Promise<Frame[]> => (await asked(thread)).split('\n').filter(Boolean).map(line => JSON.parse(line) as Frame)
+  const prompted = async (): Promise<boolean> => (await frames()).filter(frame => frame.method === 'session/prompt').length >= 2
+  for (const deadline = Date.now() + 10_000; !(await prompted()) && Date.now() < deadline;) await new Promise(done => setTimeout(done, 20))
+  expect(applied(await frames()), `${thread.provider} never took the mode`).toBe(true)
 }

@@ -5,7 +5,9 @@
 // script.json may name `models` (Cursor's own list shape) and `commands` (the skills a session lists), and `httpMcp: false`
 // says the client takes no HTTP MCP servers. The `mcp-call` action calls one tool on one of a session's servers over HTTP,
 // as Cursor's model would, and records `fixture/mcp-call` with what the server answered. `dropPromptAck` loses the next prompt's
-// acknowledgement. oneshot.json scripts a side call: its `text`, `fail`, or `tool` for a model that reads a file first.
+// acknowledgement. `holdInitialize` holds the next start's `initialize` answer until the test writes `release-initialize`,
+// and `ignoreModel` answers a model change without making it. oneshot.json scripts a side call: its `text`, `fail`, or
+// `tool` for a model that reads a file first.
 // `background-task` starts a subagent and moves it to the background, the way Cursor 2026.11 does (#2631): a client that
 // said it takes `subagents` hears it spawned, keeps its prompt open while it runs and hears it end on `background-task-end`;
 // any other client has its prompt answered at once and hears nothing more of it.
@@ -164,7 +166,11 @@ createInterface({ input: process.stdin }).on('line', line => {
     const ready = () => send({ id: frame.id, result: { protocolVersion: script.protocolVersion ?? 1, agentCapabilities: { loadSession: true, mcpCapabilities: { http: script.httpMcp !== false, sse: true },
       promptCapabilities: { audio: false, embeddedContext: false, image: true }, sessionCapabilities: { list: {}, ...(takesSubagents ? { subagents: {} } : {}) } },
       authMethods: [{ id: 'cursor_login', name: 'Cursor Login', description: 'Run agent login first.' }] } })
-    if (script.startDelayMs) setTimeout(ready, script.startDelayMs); else ready()
+    // A hold is spent once, and the script moved into place whole, as `dropPromptAck`'s is.
+    if (script.holdInitialize) {
+      const staged = path(`script.json.${process.pid}.tmp`); writeFileSync(staged, JSON.stringify({ ...script, holdInitialize: undefined })); renameSync(staged, path('script.json'))
+      const timer = setInterval(() => { if (existsSync(path('release-initialize'))) { clearInterval(timer); ready() } }, 10)
+    } else if (script.startDelayMs) setTimeout(ready, script.startDelayMs); else ready()
   } else if (frame.method === 'cursor/list_available_models') {
     send({ id: frame.id, result: { models: script.signedOutModels ? [] : CATALOG } })
   } else if (frame.method === 'session/new') {
@@ -189,7 +195,7 @@ createInterface({ input: process.stdin }).on('line', line => {
     if (script.rejectSettings) { send({ id: frame.id, error: { code: -32602, message: 'Rejected' } }); return }
     if (p.configId === 'model') {
       if (!modelOf(p.value)) { send({ id: frame.id, error: { code: -32602, message: 'Unknown model' } }); return }
-      session.model = p.value; session.effort = undefined
+      if (!script.ignoreModel) { session.model = p.value; session.effort = undefined }
     } else if (p.configId === 'mode') {
       session.mode = p.value
       send({ method: 'session/update', params: { sessionId: p.sessionId, update: { sessionUpdate: 'current_mode_update', currentModeId: p.value } } })
