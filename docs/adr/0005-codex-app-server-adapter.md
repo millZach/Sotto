@@ -389,9 +389,12 @@ restart where a narrower mode has to reach its role files (`releaseNarrowedRoles
 - **A change Node left unconfirmed** holds the thread as Node's `settingsHold` does, until a permission mode is chosen and Codex
   confirms it. A change that names no mode is refused meanwhile, since a paired client that may not approve can send one and it
   would undo a narrowing. From Ask for approval it drops a widening, and choosing the mode shown sends nothing, so there it
-  ends the hold too, once Codex confirms Ask. As on Node, a change taken here replaces all of `pendingSettings`. Nothing else
-  touches it: Node compares it with what Codex reports after a rollback. A send may run narrower than its record, so the
-  record's mode stays too while a change is pending, or Node would see a hold nobody made.
+  ends the hold too, once Codex confirms Ask. As on Node, a change taken here replaces all of `pendingSettings`, and only once
+  Codex's reply names its mode, its model and any effort it names, as Node's settings check has it. So a model or an effort
+  alone that replaces one goes at once rather than with the next send, and a session a send loaded, whose reply confirms only
+  the mode, is loaded again first. Nothing else touches `pendingSettings`: Node compares it with what Codex reports after a
+  rollback. A send may run narrower than its record, so the record's mode stays too while a change is pending, or Node would
+  see a hold nobody made. A mode Codex confirmed is saved on the record even where the session already ran in it.
 - **A session whose first message Codex refused** has no rollout to load again, so its record goes and the next send starts
   another.
 - **Letting an app-server go closes its input too**, as Node's `end` does, since a kill ends only a launcher, as npm's `codex`
