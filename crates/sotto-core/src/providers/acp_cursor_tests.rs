@@ -776,3 +776,44 @@ async fn a_subagent_under_another_threads_session_id_asks_its_own_thread() {
     assert_eq!(requests("b"), 0, "the subagent's request reached another thread");
     let _ = adapter.disconnect().await;
 }
+
+/// Whether `events` withdrew a card from `thread`, as Node's `processLost` withdraws one with `clearRequests`.
+fn withdrew(events: &mut mpsc::UnboundedReceiver<ProviderEvent>, thread: &str) -> bool {
+    std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(event, ProviderEvent::RequestCleared { thread_id, .. } if thread_id == thread))
+}
+
+/// A card waiting on the user when its Cursor process ends is withdrawn with it, since nothing can take its answer, so it
+/// holds the thread from no send and no change, as Node's `processLost` settles it.
+#[tokio::test]
+async fn a_card_whose_process_ends_is_withdrawn_and_holds_the_thread_from_nothing() {
+    let fixture = Fixture::new();
+    let (adapter, mut events) = fixture.adapter().await;
+    ok(adapter.send_message(fixture.sending("t", "m-1", Some("full-access"))).await, "the send");
+    prompt_taken(&fixture, "m-1").await;
+    fixture.control(&session_of(&adapter, "t"), json!({ "type": "permission", "text": "Run it?" }));
+    eventually(|| adapter.shared.has_request("t"), "Cursor's request never arrived").await;
+
+    // Cursor ends under the thread on its own, as a crash ends it.
+    let ended = process_of(&adapter, "t").await.unwrap();
+    ended.child.lock().unwrap().as_mut().unwrap().start_kill().unwrap();
+    eventually(|| !adapter.shared.turn_or_request("t"), "the ended process's card or turn still holds the thread").await;
+    assert!(withdrew(&mut events, "t"), "the card was never withdrawn");
+    ok(adapter.configure_thread("t".into(), None, Some("approval-required".into()), None, None).await, "the change");
+    assert_eq!(mode_of(&adapter, "t"), Some(cursor::Mode::Ask));
+    let _ = adapter.disconnect().await;
+}
+
+/// A disconnect withdraws the cards of the processes it stops before it returns, so a connect right after finds none.
+#[tokio::test]
+async fn a_disconnect_withdraws_the_cards_of_what_it_stops() {
+    let fixture = Fixture::new();
+    let (adapter, mut events) = fixture.adapter().await;
+    ok(adapter.send_message(fixture.sending("t", "m-1", Some("auto"))).await, "the send");
+    prompt_taken(&fixture, "m-1").await;
+    fixture.control(&session_of(&adapter, "t"), json!({ "type": "permission", "text": "Run it?" }));
+    eventually(|| adapter.shared.has_request("t"), "Cursor's request never arrived").await;
+
+    ok(adapter.disconnect().await, "disconnecting");
+    assert!(!adapter.shared.has_request("t"), "the stopped process's card was kept");
+    assert!(withdrew(&mut events, "t"), "the card was never withdrawn");
+}

@@ -218,6 +218,8 @@ struct InboundAcpRequest {
     sotto_thread_id: String,
     params: Value,
     stdin_tx: mpsc::UnboundedSender<String>,
+    /// The process that asked, which alone can take the answer: its requests are withdrawn when it ends.
+    process: u64,
 }
 
 type PendingAcpMap = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, String>>>>>;
@@ -591,6 +593,8 @@ impl AcpProcess {
                 }
             }
             reader_closed.store(true, Ordering::SeqCst);
+            // An ended process can take no answer, so what it asked is withdrawn and holds no thread.
+            reader_shared.withdraw_requests(process);
             // An ended process's subagents ended with it.
             reader_shared.subagents.lock().unwrap().retain(|(owner, _), _| *owner != process);
             // Marked stopped before what waits is answered, so a prompt queued before the mark is answered here and none
@@ -1075,6 +1079,22 @@ impl AcpSharedState {
         self.finish_turn(sotto_tid, "error");
     }
 
+    /// A process that ended, as Node's `processLost` settles it with `clearRequests`: the requests it asked can no longer
+    /// be answered, so each is withdrawn and no longer holds its thread.
+    fn withdraw_requests(&self, process: u64) {
+        let mut withdrawn = Vec::new();
+        self.pending_requests.lock().unwrap().retain(|request_id, request| {
+            let ended = request.process == process;
+            if ended {
+                withdrawn.push((request.sotto_thread_id.clone(), request_id.clone()));
+            }
+            !ended
+        });
+        for (thread_id, request_id) in withdrawn {
+            self.emit(ProviderEvent::RequestCleared { thread_id, request_id });
+        }
+    }
+
     /// Whether a Devin or Cursor thread is working: a turn running, a request waiting, or a send under way.
     fn working(&self, sotto_tid: &str) -> bool {
         self.turn_or_request(sotto_tid) || self.sending.lock().unwrap().contains(sotto_tid)
@@ -1390,6 +1410,7 @@ impl AcpSharedState {
                 sotto_thread_id: sotto_tid.clone(),
                 params,
                 stdin_tx,
+                process,
             },
         );
         self.emit(ProviderEvent::RequestOpened {
@@ -2805,6 +2826,8 @@ impl ProviderAdapter for AcpAdapter {
             };
             for (_, p) in procs {
                 p.shutdown().await;
+                // Withdrawn here as well as when its output ends, so a connect right after finds no card left behind.
+                self.shared.withdraw_requests(p.number);
             }
             let mut status = self.shared.status.lock().unwrap().clone();
             status.connection = "disconnected".into();
