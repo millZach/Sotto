@@ -94,8 +94,9 @@ impl StoreKeys {
         };
         let registry = match std::fs::read_to_string(path.with_file_name("threads.json")) {
             Ok(raw) => match serde_json::from_str::<Value>(&raw) {
-                Ok(registry @ Value::Object(_)) => registry,
-                _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "thread bindings are not an object")),
+                // Node's registry schema requires a `bindings` array; anything else is a file it can't read either.
+                Ok(registry @ Value::Object(_)) if registry.get("bindings").is_some_and(Value::is_array) => registry,
+                _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "thread bindings are not a list")),
             },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(keys),
             Err(error) => return Err(error),
@@ -683,12 +684,14 @@ mod tests {
         // A Node record under Node's own key, bound to Sotto thread "t" in threads.json.
         let store = json!({ "native-1": { "codexThreadId": "native-1", "cwd": "/w" } }).to_string();
         std::fs::write(&path, &store).unwrap();
-        std::fs::write(dir.path().join("threads.json"), "{ not json").unwrap();
         let records = std::collections::HashMap::from([("u".to_string(), json!({ "codexThreadId": "native-2", "cwd": "/w" }))]);
-        assert!(write_thread_records(&path, &records, parse_serde_record::<Value>, encode_serde_record).is_err());
-        assert!(put_back_thread_record(&path, "t", None).is_err());
-        forget_thread_record(&path, "native-1");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), store, "a save changed a store whose bindings it could not read");
+        for bindings in ["{ not json", r#"{ "bindings": null }"#, "{}"] {
+            std::fs::write(dir.path().join("threads.json"), bindings).unwrap();
+            assert!(write_thread_records(&path, &records, parse_serde_record::<Value>, encode_serde_record).is_err(), "{bindings}");
+            assert!(put_back_thread_record(&path, "t", None).is_err(), "{bindings}");
+            forget_thread_record(&path, "native-1");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), store, "a save changed a store whose bindings it could not read: {bindings}");
+        }
     }
 
     #[test]
