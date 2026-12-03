@@ -1801,7 +1801,7 @@ final class WatcherModelTests: XCTestCase {
             let modesJSON = modes.map { "\"\($0)\"" }.joined(separator: ",")
             let raw = """
             {"hostId":"\(laptop)","host":{"hostId":"\(laptop)","name":"Laptop","threads":[],"projects":[],
-            "models":[{"id":"model","name":"\(modelName)","provider":"Codex","providerId":"codex","ready":true,"runtimeModes":[\(modesJSON)]},
+            "models":[{"id":"m","name":"\(modelName)","provider":"Codex","providerId":"codex","ready":true,"runtimeModes":[\(modesJSON)]},
                       {"id":"other","name":"Other","provider":"Codex","providerId":"codex","ready":true,"runtimeModes":["approval-required"]}],
             "modelsRevision":1,
             "capabilities":{"submit":true,"interrupt":true,"questions":true,"permissions":true}},
