@@ -617,7 +617,8 @@ describe('thirty days', () => {
 
   it('answers no ask from a teammate whose copy of the link says it is still good', async () => {
     let zachAt = Date.parse('2026-11-03T10:00:00Z')
-    const net = new Tailnet(), zach = await computer(net, 'zach', { now: () => zachAt }), drake = await computer(net, 'drake')
+    const drakeAt = zachAt
+    const net = new Tailnet(), zach = await computer(net, 'zach', { now: () => zachAt }), drake = await computer(net, 'drake', { now: () => drakeAt })
     await linked(net, zach, drake)
     zachAt += TEAM_LINK_LIFETIME_MS + 1
     const row = await settled(drake.service, asked(drake.service.ask({ ask: 'working-on', words: '' }, 'd1')))
