@@ -386,7 +386,11 @@ restart where a narrower mode has to reach its role files (`releaseNarrowedRoles
 - **Starts and forks** are checked as Node checks them: the mode, the model and any chosen effort. Node does not check the
   policy a plain resume answers with; this host does. A fork that comes back in other settings, or is not answered, is told as
   a copy Codex may have kept; only one Codex refused is told as nothing made.
-- **A change Node left unconfirmed** holds the thread as Node's `settingsHold` does, until its settings are chosen again.
+- **A change Node left unconfirmed** holds the thread as Node's `settingsHold` does, until a permission mode is chosen and Codex
+  confirms it. A change that names no mode is refused meanwhile: a paired client that may not approve can send one, and the
+  grant is checked only where a mode is named, so letting it end the hold would undo a narrowing. Of the model, effort and
+  speed the change names, what Codex's reply does not name and no choice replaced stays in `pendingSettings` for Node to
+  settle after a rollback. The speed always does, since this host asks for none.
 - **A session whose first message Codex refused** has no rollout to load again, so its record goes and the next send starts
   another.
 - **Letting an app-server go closes its input too**, as Node's `end` does, since a kill ends only a launcher, as npm's `codex`

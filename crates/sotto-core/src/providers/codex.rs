@@ -40,6 +40,8 @@ const SESSION_MISSING: &str = "Codex could not find this thread’s saved sessio
 const TURN_IN_ANOTHER_MODE: &str = "This turn does not run in the thread’s permission mode, so your message was not sent. Send it again when the turn ends.";
 /// What a settings change says when Codex did not confirm it.
 const CHANGE_UNCONFIRMED: &str = "Codex did not confirm this change, so this thread keeps the settings it shows. Nothing was lost. Choose them again to retry.";
+/// What a change that names no permission mode says where Node left one of the mode unconfirmed.
+const MODE_FIRST: &str = "Codex did not confirm this thread’s permission mode, so nothing was changed. Choose the permission mode first.";
 /// What a settings change says under a turn or an open request, in Node's words.
 const CHANGE_WHILE_BUSY: &str = "Wait for the thread and resolve pending requests before changing settings.";
 
@@ -637,6 +639,15 @@ impl CodexSharedState {
         crate::providers::save_thread_records(&path, &*snapshot, crate::providers::parse_serde_record::<CodexThreadRecord>, crate::providers::encode_serde_record);
     }
 
+    /// Saves what `record`, a copy of the thread's, has of the change Node left unconfirmed, where it has one.
+    fn replace_pending(&self, thread_id: &str, record: &CodexThreadRecord) {
+        let Some(pending) = record.extra.get(PENDING_SETTINGS) else { return };
+        if let Some(stored) = self.records.lock().unwrap().get_mut(thread_id) {
+            keep_unconfirmed(stored, Some(pending), None);
+        }
+        self.save_records();
+    }
+
     fn resolve_sotto_thread(&self, native_thread_id: &str) -> Option<String> {
         self.native_to_sotto
             .lock()
@@ -1191,23 +1202,25 @@ impl CodexAdapter {
             settings.instructions.as_deref(),
             &scoped,
         );
-        let refusal = match proc.call("thread/resume", params, self.config.request_timeout_ms).await {
-            Ok(reply) if confirms_mode(&reply, &settings.mode) => None,
-            Ok(_) => Some(SETTINGS_UNCONFIRMED),
-            Err(err) if err.starts_with("no rollout found for thread id ") => Some(SESSION_MISSING),
-            Err(err) if err.starts_with("invalid paginated history lineage for ") => Some(FORKED_THREAD_SOURCE_MISSING),
-            Err(_) => Some(SESSION_UNAVAILABLE),
+        let confirmed = match proc.call("thread/resume", params, self.config.request_timeout_ms).await {
+            Ok(reply) if confirms_mode(&reply, &settings.mode) => Ok(reply),
+            Ok(_) => Err(SETTINGS_UNCONFIRMED),
+            Err(err) if err.starts_with("no rollout found for thread id ") => Err(SESSION_MISSING),
+            Err(err) if err.starts_with("invalid paginated history lineage for ") => Err(FORKED_THREAD_SOURCE_MISSING),
+            Err(_) => Err(SESSION_UNAVAILABLE),
         };
-        if let Some(words) = refusal {
-            self.stop_thread_process(thread_id).await;
-            return Err(words.into());
-        }
+        let reply = match confirmed {
+            Ok(reply) => reply,
+            Err(words) => {
+                self.stop_thread_process(thread_id).await;
+                return Err(words.into());
+            }
+        };
         if let Some(stored) = self.shared.records.lock().unwrap().get_mut(thread_id) {
             stored.model_id = Some(settings.model.clone());
             stored.reasoning_effort = Some(settings.effort.clone());
             stored.runtime_mode = Some(settings.mode.clone());
-            // Codex has said what the session runs in, so no change Node left is unconfirmed any more.
-            stored.extra.remove(PENDING_SETTINGS);
+            keep_unconfirmed(stored, record.extra.get(PENDING_SETTINGS), Some(&reply));
         }
         self.shared.save_records();
         *proc.session.lock().unwrap() = Some(settings);
@@ -1586,14 +1599,25 @@ impl ProviderAdapter for CodexAdapter {
     ) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
             // A thread with no session yet starts its first one as the coordinator then has it.
-            let Some(record) = self.shared.records.lock().unwrap().get(&thread_id).cloned() else {
+            let Some(mut record) = self.shared.records.lock().unwrap().get(&thread_id).cloned() else {
                 return Ok(());
             };
             if record.extra.get("councilJudge") == Some(&Value::Bool(true)) {
                 return Err("Climb judge settings cannot be changed.".into());
             }
-            // A model or an effort alone goes with the next send, unless it settles a change that holds the thread.
-            if runtime_mode.is_none() && !settings_held(&record) {
+            let model = model_id.as_deref().map(raw_codex_model);
+            // What is chosen here replaces the same choice Node left unconfirmed, once this change is taken.
+            if let Some(Value::Object(pending)) = record.extra.get_mut(PENDING_SETTINGS) {
+                pending.extend(model.iter().map(|model| ("modelId".to_string(), json!(model))));
+                pending.extend(reasoning_effort.iter().map(|effort| ("reasoningEffort".to_string(), json!(effort))));
+            }
+            // A model or an effort alone goes with the next send. A client that may not approve can choose one, so it never
+            // ends a hold on the permission mode.
+            if runtime_mode.is_none() {
+                if settings_held(&record) {
+                    return Err(MODE_FIRST.into());
+                }
+                self.shared.replace_pending(&thread_id, &record);
                 return Ok(());
             }
             if self.thread_is_busy(&thread_id) {
@@ -1601,13 +1625,14 @@ impl ProviderAdapter for CodexAdapter {
             }
             let loaded = self.thread_procs.lock().await.get(&thread_id).and_then(|proc| proc.session.lock().unwrap().clone());
             let settings = SessionSettings {
-                model: model_id.as_deref().map(raw_codex_model).or_else(|| record.model_id.clone()).unwrap_or_else(|| self.first_model()),
+                model: model.or_else(|| record.model_id.clone()).unwrap_or_else(|| self.first_model()),
                 effort: reasoning_effort.or_else(|| record.reasoning_effort.clone()).unwrap_or_else(|| DEFAULT_EFFORT.into()),
                 mode: runtime_mode.or_else(|| record.runtime_mode.clone()).unwrap_or_else(|| DEFAULT_RUNTIME_MODE.into()),
                 // An owlet's, where this host has loaded it; a send that brings others loads the session again in those.
                 instructions: loaded.as_ref().and_then(|loaded| loaded.instructions.clone()),
             };
             if loaded.as_ref() == Some(&settings) {
+                self.shared.replace_pending(&thread_id, &record);
                 return Ok(());
             }
             match self.resume_session(&thread_id, &record, &record.cwd, settings).await {
@@ -2613,6 +2638,33 @@ fn settings_held(record: &CodexThreadRecord) -> bool {
     record.extra.get(PENDING_SETTINGS).is_some_and(|pending| pending.get("runtimeMode").and_then(Value::as_str) != Some(confirmed))
 }
 
+/// Keeps in `stored` what is still unconfirmed of a change Node left: all of it while it names a model, an effort or a speed
+/// that is not the record's own, or that Codex's reply, where there is one, does not name. Its permission mode is the
+/// record's by now, since only a chosen one Codex confirmed ends a hold. The speed is Node's alone to settle: this host asks
+/// for none. Node's schema wants the model and the mode, so what is kept is kept whole.
+fn keep_unconfirmed(stored: &mut CodexThreadRecord, pending: Option<&Value>, reply: Option<&Value>) {
+    stored.extra.remove(PENDING_SETTINGS);
+    let Some(Value::Object(mut pending)) = pending.cloned() else { return };
+    let settled = |field: &str, kept: Option<&str>, said: &str| {
+        pending.get(field).is_none_or(|wanted| wanted.as_str() == kept && reply.is_none_or(|reply| reply[said] == *wanted))
+    };
+    let speed = |fields: &Map<String, Value>| match fields.get("speed") {
+        Some(speed) => speed.as_str().map(str::to_string),
+        None => (fields.get("fastMode") == Some(&Value::Bool(true))).then(|| "fast".to_string()),
+    };
+    let names_speed = pending.contains_key("speed") || pending.contains_key("fastMode");
+    if settled("modelId", stored.model_id.as_deref(), "model")
+        && settled("reasoningEffort", stored.reasoning_effort.as_deref(), "reasoningEffort")
+        && (!names_speed || speed(&pending) == speed(&stored.extra))
+    {
+        return;
+    }
+    if let Some(mode) = &stored.runtime_mode {
+        pending.insert("runtimeMode".into(), json!(mode));
+    }
+    stored.extra.insert(PENDING_SETTINGS.into(), Value::Object(pending));
+}
+
 /// Whether Codex's answer to a start, resume or fork names this mode's whole policy as the one the session has, checked as
 /// Node's `thread/start` checks it.
 fn confirms_mode(reply: &Value, mode: &str) -> bool {
@@ -3375,7 +3427,21 @@ mod tests {
         }
 
         async fn choose(&self, mode: &str) -> Result<(), String> {
-            self.adapter.configure_thread("t".into(), None, Some(mode.into()), None).await
+            self.configure(None, Some(mode), None).await
+        }
+
+        /// Puts the thread's record as Node leaves one of a change Codex did not confirm, on a host that has just started.
+        async fn left_by_node(&self, confirmed: Option<&str>, pending: Value) {
+            self.adapter.stop_thread_process("t").await;
+            let mut records = self.adapter.shared.records.lock().unwrap();
+            let record = records.get_mut("t").unwrap();
+            record.runtime_mode = confirmed.map(str::to_string);
+            record.extra.insert(PENDING_SETTINGS.into(), pending);
+        }
+
+        async fn configure(&self, model: Option<&str>, mode: Option<&str>, effort: Option<&str>) -> Result<(), String> {
+            let [model, mode, effort] = [model, mode, effort].map(|choice| choice.map(str::to_string));
+            self.adapter.configure_thread("t".into(), model, mode, effort).await
         }
 
         /// Each request of these methods in order, with the policy it names.
@@ -3597,41 +3663,69 @@ mod tests {
         fake.adapter.disconnect().await.unwrap();
     }
 
-    /// A change of mode Node left unconfirmed holds the thread: nothing is asked of Codex until its settings are chosen again,
-    /// and Codex confirming them ends the hold. One of only a model holds nothing, as Node's `settingsHold` has it.
+    /// A change of mode Node left unconfirmed holds the thread: nothing is asked of Codex until a permission mode is chosen,
+    /// and Codex confirming it ends the hold. A change that names none is refused and changes nothing, since a client that may
+    /// not approve can send one. A change of only a model holds nothing, as Node's `settingsHold` has it.
     #[tokio::test]
-    async fn a_change_node_left_unconfirmed_holds_the_thread_until_it_is_chosen_again() {
+    async fn a_change_node_left_unconfirmed_holds_the_thread_until_its_mode_is_chosen_again() {
         let mut fake = OnFake::new(json!({ "reply": "Done" })).await;
         fake.turn("full-access").await;
-        let leave = |adapter: &CodexAdapter, confirmed: Option<&str>, wanted: &str| {
-            let mut records = adapter.shared.records.lock().unwrap();
-            let record = records.get_mut("t").unwrap();
-            record.runtime_mode = confirmed.map(str::to_string);
-            record.extra.insert(PENDING_SETTINGS.into(), json!({ "modelId": "another-model", "runtimeMode": wanted }));
-        };
-        let held = [
-            // What was chosen, and the mode Codex is then asked for.
-            (Some("full-access"), Some("approval-required"), json!(["thread/resume", "untrusted", "user", "read-only"])),
-            (Some("full-access"), None, json!(["thread/resume", "never", "user", "danger-full-access"])),
-            (None, Some("approval-required"), json!(["thread/resume", "untrusted", "user", "read-only"])),
-        ];
-        for (confirmed, chosen, asked) in held {
-            fake.adapter.stop_thread_process("t").await;
-            leave(&fake.adapter, confirmed, "approval-required");
-            let before = fake.asked(&THREAD_CALLS).len();
+        let pending = json!({ "modelId": "fixture-model", "runtimeMode": "approval-required" });
+        for confirmed in [Some("full-access"), None] {
+            fake.left_by_node(confirmed, pending.clone()).await;
+            let before = (fake.asked(&THREAD_CALLS).len(), fake.saved());
             assert_eq!(fake.send("full-access").await.unwrap_err(), SETTINGS_UNCONFIRMED);
-            assert!(fake.asked(&THREAD_CALLS).len() == before && !fake.has_app_server().await);
+            for (model, effort) in [(Some("fixture-model"), None), (None, Some("low")), (None, None)] {
+                assert_eq!(fake.configure(model, None, effort).await.unwrap_err(), MODE_FIRST);
+            }
+            assert_eq!((fake.asked(&THREAD_CALLS).len(), fake.saved()), before);
+            assert!(fake.record().unwrap().extra[PENDING_SETTINGS] == pending && !fake.has_app_server().await);
 
-            fake.adapter.configure_thread("t".into(), None, chosen.map(str::to_string), Some("low".into())).await.unwrap();
-            assert_eq!(fake.asked(&THREAD_CALLS)[before..], [asked]);
+            fake.choose("approval-required").await.unwrap();
+            assert_eq!(fake.asked(&THREAD_CALLS)[before.0..], [json!(["thread/resume", "untrusted", "user", "read-only"])]);
             assert_eq!(fake.saved().get(PENDING_SETTINGS), None);
-            fake.turn(chosen.unwrap_or("full-access")).await;
+            fake.turn("approval-required").await;
         }
+        fake.adapter.disconnect().await.unwrap();
+    }
 
-        fake.adapter.stop_thread_process("t").await;
-        leave(&fake.adapter, Some("approval-required"), "approval-required");
+    /// Of a change Node left unconfirmed, what Codex's reply does not name and no choice replaced stays in the record, for Node
+    /// to settle after a rollback. A replacement Codex refuses takes nothing out of it.
+    #[tokio::test]
+    async fn what_codex_did_not_confirm_of_a_change_node_left_stays_for_node() {
+        let mut fake = OnFake::new(json!({ "reply": "Done" })).await;
         fake.turn("approval-required").await;
-        assert_eq!(fake.saved().get(PENDING_SETTINGS), None);
+        let pending = |model: &str, effort: &str, mode: &str| json!({ "modelId": model, "reasoningEffort": effort, "runtimeMode": mode, "speed": null, "fastMode": false });
+        let left = |fake: &OnFake| fake.saved().get(PENDING_SETTINGS).cloned();
+        fake.left_by_node(Some("approval-required"), pending("another-model", "high", "approval-required")).await;
+        fake.turn("approval-required").await;
+        assert_eq!(left(&fake), Some(pending("another-model", "high", "approval-required")));
+        assert_eq!(fake.saved()["modelId"], "fixture-model");
+
+        fake.configure(None, None, Some("medium")).await.unwrap();
+        assert_eq!(left(&fake), Some(pending("another-model", "medium", "approval-required")));
+        fake.script(json!({ "reject": "thread/resume" }));
+        assert_eq!(fake.configure(Some("a-third-model"), Some("auto"), None).await.unwrap_err(), CHANGE_UNCONFIRMED);
+        assert_eq!(left(&fake), Some(pending("another-model", "medium", "approval-required")));
+        fake.choose("auto-accept-edits").await.unwrap();
+        assert_eq!(left(&fake), Some(pending("another-model", "medium", "auto-accept-edits")));
+
+        // A reply that names another model than the one asked for confirms none.
+        fake.script(json!({ "threadResumeSettings": { "model": "fixture-model" } }));
+        fake.configure(Some("another-model"), Some("auto"), Some("medium")).await.unwrap();
+        assert_eq!(left(&fake), Some(pending("another-model", "medium", "auto")));
+        fake.script(json!({}));
+        fake.choose("auto-accept-edits").await.unwrap();
+        assert_eq!((left(&fake), &fake.saved()["modelId"], &fake.saved()["reasoningEffort"]), (None, &json!("another-model"), &json!("medium")));
+
+        // The confirmed model chosen over the pending one leaves nothing to confirm, and a speed is Node's to settle.
+        fake.left_by_node(Some("auto-accept-edits"), pending("fixture-model", "medium", "auto-accept-edits")).await;
+        fake.configure(Some("another-model"), None, None).await.unwrap();
+        assert_eq!(left(&fake), None);
+        let fast = json!({ "modelId": "another-model", "runtimeMode": "auto-accept-edits", "speed": "fast", "fastMode": true, "serviceTier": "priority" });
+        fake.left_by_node(Some("auto-accept-edits"), fast.clone()).await;
+        fake.choose("auto-accept-edits").await.unwrap();
+        assert_eq!(left(&fake), Some(fast));
         fake.adapter.disconnect().await.unwrap();
     }
 
