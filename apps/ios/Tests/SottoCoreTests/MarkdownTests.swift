@@ -359,14 +359,21 @@ final class MarkdownTests: XCTestCase {
             let inline = MarkdownInline(plain)
             XCTAssertEqual(inline.attributed(), (try? AttributedString(markdown: plain, options: options)) ?? AttributedString(plain), plain)
         }
-        for autolink in ["See https://example.com/docs for details.", "Check www.example.com now.", "Check WWW.Example.com now.", "Email dev@example.com for access."] {
-            XCTAssertTrue(MarkdownInline.hasInlineSyntax(autolink), autolink)
-            let actual = MarkdownInline(autolink).attributed()
-            let expected = (try? AttributedString(markdown: autolink, options: options)) ?? AttributedString(autolink)
-            XCTAssertEqual(actual, expected, autolink)
-            XCTAssertEqual(actual.runs.compactMap(\.link), expected.runs.compactMap(\.link), autolink)
+        let autolinks: [(String, [URL])] = [
+            ("See https://example.com/docs for details.", [URL(string: "https://example.com/docs")!]),
+            ("Open http://example.org/docs now.", [URL(string: "http://example.org/docs")!]),
+            ("Check www.example.com now.", [URL(string: "http://www.example.com")!]),
+            ("Email dev@example.com for access.", [URL(string: "mailto:dev@example.com")!]),
+        ]
+        for (sample, expectedLinks) in autolinks {
+            XCTAssertTrue(MarkdownInline.hasInlineSyntax(sample), sample)
+            let actual = MarkdownInline(sample).attributed()
+            let expected = (try? AttributedString(markdown: sample, options: options)) ?? AttributedString(sample)
+            XCTAssertEqual(actual, expected, sample)
+            XCTAssertEqual(actual.runs.compactMap(\.link), expectedLinks, sample)
         }
-        let bareHTTPS = MarkdownInline("See https://example.com/docs for details.").attributed()
-        XCTAssertEqual(bareHTTPS.runs.compactMap(\.link), [URL(string: "https://example.com/docs")!])
+        let upperWWW = "Check WWW.Example.com now."
+        XCTAssertTrue(MarkdownInline.hasInlineSyntax(upperWWW), upperWWW)
+        XCTAssertEqual(MarkdownInline(upperWWW).attributed(), (try? AttributedString(markdown: upperWWW, options: options)) ?? AttributedString(upperWWW))
     }
 }

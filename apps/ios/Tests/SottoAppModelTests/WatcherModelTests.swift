@@ -1785,13 +1785,14 @@ final class WatcherModelTests: XCTestCase {
         XCTAssertEqual(model.watcherMetaStore.meta(for: laptop)?.working, false)
     }
 
-    @MainActor func testWatcherStoreCachedConversationMatchesDirectHelper() async throws {
+    @MainActor func testWatcherConversationCacheMatchesDirectHelperAcrossUpdates() async throws {
         let model = try await fixture(spec: Spec(standing: true))
+        let cache = WatcherConversationCache()
         let page = try XCTUnwrap(model.watcherPage(laptop))
-        XCTAssertEqual(model.watcherStore.conversationItems(for: laptop), WatcherConversation.items(page))
+        XCTAssertEqual(cache.items(for: page, hostID: laptop), WatcherConversation.items(page))
         try push(Spec(observedAt: "2026-10-11T09:02:00.000Z", answer: "Updated reply", standing: true))
         let next = try XCTUnwrap(model.watcherPage(laptop))
-        XCTAssertEqual(model.watcherStore.conversationItems(for: laptop), WatcherConversation.items(next))
+        XCTAssertEqual(cache.items(for: next, hostID: laptop), WatcherConversation.items(next))
         model.phase(.background)
     }
 
@@ -1815,10 +1816,15 @@ final class WatcherModelTests: XCTestCase {
         XCTAssertEqual(model.watcherPermissionModes(laptop), ["approval-required"])
 
         // Host restarts and sends a fresh catalog with the SAME modelsRevision (1) and SAME count (2), but new model name & modes.
+        // Also simulate a pre-hello lookup during connect() while the previous shell is still shown, verifying it cannot poison the new catalog cache.
         HostConnection.shells[laptop] = try shellWithCatalog(modelName: "New Sol", modes: ["approval-required", "full-access"], observedAt: "2026-10-11T09:02:00.000Z")
+        var preHelloModel: String?
+        HostConnection.afterGreeting = { _ in preHelloModel = model.watcherModel(self.laptop) }
+        defer { HostConnection.afterGreeting = nil }
         try connection.onDisconnect?()
         await model.connect(laptop)
-        XCTAssertEqual(model.watcherModel(laptop), "Codex · New Sol", "Model index must invalidate across connection generations even when revision and count match")
+        XCTAssertEqual(preHelloModel, "Codex · Old Sol", "Pre-hello lookup during reconnect reads the held previous shell")
+        XCTAssertEqual(model.watcherModel(laptop), "Codex · New Sol", "Model index must invalidate when the new hello shell is applied even after a pre-hello lookup")
         XCTAssertEqual(model.watcherPermissionModes(laptop), ["approval-required", "full-access"])
         model.phase(.background)
     }

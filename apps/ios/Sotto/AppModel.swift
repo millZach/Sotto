@@ -118,18 +118,17 @@ extension AppModel {
     }
     /// The name a thread's computer goes by here, or nil for a computer this iPhone isn't paired with.
     func computerName(_ hostID: String) -> String? { computer(hostID)?.name }
-    /// O(1) model lookup in a computer's catalog, scoped to the current connection generation and catalog revision.
+    /// O(1) model lookup in a computer's catalog, scoped to the applied shell's catalog version and revision.
     private func catalogModel(_ modelID: String, on hostID: String) -> ThreadModel? {
         guard let host = live[hostID]?.shell?.host, let models = host.models else { return nil }
-        if let revision = host.modelsRevision {
-            let generation = generations[hostID]
-            if let kept = modelsByHost[hostID], kept.generation == generation, kept.revision == revision, kept.count == models.count {
+        if let revision = host.modelsRevision, let version = shellCatalogVersion[hostID] {
+            if let kept = modelsByHost[hostID], kept.version == version, kept.revision == revision, kept.count == models.count {
                 return kept.map[modelID]
             }
             var map: [String: ThreadModel] = [:]
             map.reserveCapacity(models.count)
             for model in models where map[model.id] == nil { map[model.id] = model }
-            modelsByHost[hostID] = (generation: generation, revision: revision, count: models.count, map: map)
+            modelsByHost[hostID] = (version: version, revision: revision, count: models.count, map: map)
             return map[modelID]
         }
         if let map = listed.modelsByHost[hostID] { return map[modelID] }
@@ -1590,25 +1589,22 @@ enum DetailChangeKind: Equatable {
 @MainActor final class WatcherStore: ObservableObject {
     private var _pages: [String: WatcherPage] = [:]
     private var observedDates: [String: Date] = [:]
-    private var conversationCache: [String: [WatcherItem]] = [:]
 
     var pages: [String: WatcherPage] {
         get { _pages }
         set {
-            var changedKeys: [String] = []
+            var changed = false
             for key in Set(_pages.keys).union(newValue.keys) {
                 let old = _pages[key], next = newValue[key]
-                let changed: Bool
                 switch (old, next) {
-                case (nil, nil): changed = false
-                case (let a?, let b?): changed = !a.hasSameContent(as: b)
+                case (nil, nil): break
+                case (let a?, let b?): if !a.hasSameContent(as: b) { changed = true }
                 default: changed = true
                 }
-                if changed { changedKeys.append(key) }
+                if changed { break }
             }
-            if !changedKeys.isEmpty { objectWillChange.send() }
+            if changed { objectWillChange.send() }
             _pages = newValue
-            for key in changedKeys { conversationCache[key] = nil }
             for (key, page) in newValue { observedDates[key] = Stamp.date(page.observedAt) }
             for key in observedDates.keys where newValue[key] == nil { observedDates[key] = nil }
             refreshStartReceipts()
@@ -1632,19 +1628,10 @@ enum DetailChangeKind: Equatable {
         } else {
             observedDates[hostID] = nil
         }
-        if changed { conversationCache[hostID] = nil }
         if changed || (page == nil) != (startReceiptsKey[hostID] == nil) {
             refreshStartReceipts(for: hostID)
         }
         return changed
-    }
-
-    func conversationItems(for hostID: String) -> [WatcherItem] {
-        if let kept = conversationCache[hostID] { return kept }
-        guard let page = _pages[hostID] else { return [] }
-        let items = WatcherConversation.items(page)
-        conversationCache[hostID] = items
-        return items
     }
 
     private var _sending: [String: WatcherSending] = [:]
@@ -1855,8 +1842,12 @@ struct RailAsk: Equatable {
     }
     /// Incremented whenever `draftPresenceStore`, `draftPhotos`, `draftFiles`, `failedReplies` or `pending` change.
     private var holdingVersion = 0
-    /// Model catalogs indexed by model ID, scoped to `(connectionGeneration, modelsRevision, count)`.
-    private var modelsByHost: [String: (generation: UUID?, revision: Int, count: Int, map: [String: ThreadModel])] = [:]
+    /// Model catalogs indexed by model ID, scoped to `(shellCatalogVersion, modelsRevision, count)`.
+    private var modelsByHost: [String: (version: UInt64, revision: Int, count: Int, map: [String: ThreadModel])] = [:]
+    /// Monotonic version of the model catalog currently stored in `live[hostID]?.shell`, bumped only when `applyShell`
+    /// accepts a new catalog so pre-`hello` lookups during reconnect can never poison the new connection's cache.
+    private var nextCatalogVersion: UInt64 = 0
+    private var shellCatalogVersion: [String: UInt64] = [:]
     /// Last applied `(connectionGeneration, modelsRevision)` per computer, for O(1) catalog equality on repeat shells.
     private var catalogRevisions: [String: (generation: UUID?, revision: Int)] = [:]
     @Published private(set) var pending: [PendingOperation] = [] { didSet { holdingVersion += 1 } }
@@ -3898,7 +3889,7 @@ struct RailAsk: Equatable {
             cancelDetailReload()
             retries.values.forEach { $0.cancel() }; retries.removeAll(); retryAttempts.removeAll(); retryingSince.removeAll()
             active = false; pairGeneration = UUID(); if working { working = false }
-            modelsByHost.removeAll(); catalogRevisions.removeAll()
+            modelsByHost.removeAll(); catalogRevisions.removeAll(); shellCatalogVersion.removeAll()
             holdDetail()
             for (hostID, connection) in connections { generations[hostID] = UUID(); connection.disconnect() }
             connecting.removeAll(); watches.removeAll(); watcherWatches.removeAll()
@@ -3955,7 +3946,7 @@ struct RailAsk: Equatable {
         retries.removeValue(forKey: hostID)?.cancel()
         let current = UUID(); generations[hostID] = current; connecting.insert(hostID)
         shellSequences[hostID] = 0; watches[hostID] = nil; watcherWatches[hostID] = nil
-        modelsByHost[hostID] = nil; catalogRevisions[hostID] = nil
+        modelsByHost[hostID] = nil; catalogRevisions[hostID] = nil; shellCatalogVersion[hostID] = nil
         defer { if generations[hostID] == current { connecting.remove(hostID) } }
         update(hostID, sameCatalog: true) { $0.status = .connecting; $0.mayAnswer = false; $0.problem = nil }
         if selected?.hostID == hostID { cancelDetailReload(); holdDetail(); if detailProblem != nil { detailProblem = nil } }
@@ -4062,7 +4053,7 @@ struct RailAsk: Equatable {
         made.onDisconnect = { [weak self] in
             guard let self else { return }
             generations[hostID] = UUID(); connecting.remove(hostID); watches[hostID] = nil; watcherWatches[hostID] = nil
-            modelsByHost[hostID] = nil; catalogRevisions[hostID] = nil
+            modelsByHost[hostID] = nil; catalogRevisions[hostID] = nil; shellCatalogVersion[hostID] = nil
             if selected?.hostID == hostID { cancelDetailReload(); holdDetail() }
             connectionEnded(hostID, problem: ClientError.disconnected.localizedDescription, retrying: true)
         }
@@ -4191,7 +4182,7 @@ struct RailAsk: Equatable {
         computers = rest; live[hostID] = nil; if pending != markers { pending = markers }
         watches[hostID] = nil; watcherWatches[hostID] = nil; watcherStore.setPage(nil, for: hostID)
         watcherMetaStore.set(nil, for: hostID)
-        modelsByHost[hostID] = nil; catalogRevisions[hostID] = nil
+        modelsByHost[hostID] = nil; catalogRevisions[hostID] = nil; shellCatalogVersion[hostID] = nil
         if chosenWatcherHost == hostID { chosenWatcherHost = nil }
         watcherDrafts[hostID] = nil; watcherSending[hostID] = nil; watcherSendingPhotos[hostID] = nil; watcherSendingFiles[hostID] = nil
         watcherPermissionPicks[hostID] = nil; watcherSettingPicks[hostID] = nil
@@ -5899,9 +5890,16 @@ struct RailAsk: Equatable {
             let prior = catalogRevisions[hostID]
             sameCatalog = prior?.generation == generation && prior?.revision == revision
                 && live[hostID]?.shell?.host.models?.count == kept.host.models?.count
-            if !sameCatalog { catalogRevisions[hostID] = (generation: generation, revision: revision) }
+            if !sameCatalog {
+                catalogRevisions[hostID] = (generation: generation, revision: revision)
+                nextCatalogVersion &+= 1
+                shellCatalogVersion[hostID] = nextCatalogVersion
+                modelsByHost[hostID] = nil
+            }
         } else {
             sameCatalog = false
+            shellCatalogVersion[hostID] = nil
+            modelsByHost[hostID] = nil
         }
         let changed = update(hostID, sameCatalog: sameCatalog) {
             $0.shell = kept

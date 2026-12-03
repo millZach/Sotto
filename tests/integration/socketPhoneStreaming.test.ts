@@ -287,7 +287,7 @@ describe('a phone while threads stream', () => {
     expect(applied!.activities![0]!.status).toBe('completed')
   })
 
-  it('tracks folded remove plus identical re-add sequentially so a subsequent genuine removal is never suppressed', async () => {
+  it('suppresses a folded remove plus identical re-add with no net summary change and delivers a subsequent genuine removal with contiguous baseRevision', async () => {
     fixture.native.event({ type: 'stream', threadId: 'workshop', messageId: 'workshop-seed-3', text: 'Seed', status: 'idle' })
     await expect.poll(() => fixture.host.service.shell().host.threads.length).toBeGreaterThan(0)
     const base = fixture.host.service.shell()
@@ -317,26 +317,27 @@ describe('a phone while threads stream', () => {
     expect(initialPush.detail.revision).toBe(1)
 
     // Folded delta (ADR-0025:300): removes `cmd-fold` and re-adds an identical summary for `cmd-fold` in the same delta.
+    // Net summary state is unchanged, so rev 2 is suppressed; rev 3's genuine removal then arrives with baseRevision 1.
     currentDetail = { ...currentDetail, revision: 2, activities: [act] }
     detailListener!({
       threadId, baseRevision: 1, revision: 2, messageDeltas: [],
       activityDeltas: [{ id: 'cmd-fold', removed: true }, { record: act }],
     })
-    const deltas = () => handset.messages.filter(message => message.event === 'detail-delta') as Array<{ delta: AgentThreadDetailDelta }>
-    await expect.poll(() => deltas().some(item => item.delta.revision === 2)).toBe(true)
-
-    // Genuine removal afterward must still be pushed (not elided as already absent).
     currentDetail = { ...currentDetail, revision: 3, activities: [] }
     detailListener!({
       threadId, baseRevision: 2, revision: 3, messageDeltas: [],
       activityDeltas: [{ id: 'cmd-fold', removed: true }],
     })
+    const deltas = () => handset.messages.filter(message => message.event === 'detail-delta') as Array<{ delta: AgentThreadDetailDelta }>
     await expect.poll(() => deltas().some(item => item.delta.revision === 3)).toBe(true)
+    expect(deltas()).toHaveLength(1)
+    expect(deltas()[0]!.delta.baseRevision).toBe(1)
+    expect(deltas()[0]!.delta.revision).toBe(3)
 
-    let state = initialPush.detail
-    for (const item of deltas()) state = applyAgentThreadDetailDelta(state, item.delta)!
-    expect(state.revision).toBe(3)
-    expect(state.activities).toEqual([])
+    const applied = applyAgentThreadDetailDelta(initialPush.detail, deltas()[0]!.delta)
+    expect(applied).not.toBeNull()
+    expect(applied!.revision).toBe(3)
+    expect(applied!.activities).toEqual([])
   })
 
   it('re-reads answer policy after hello observe() so revocation during handshake is reflected immediately', async () => {

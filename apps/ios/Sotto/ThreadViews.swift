@@ -813,7 +813,6 @@ private final class TimelineCache {
     /// That row's identity, so a split held for a selection can be found again in the next revision's rows.
     private var latestTurnsStartID: String?
     private var cachedThreadID: String?
-    private var cachedCopy = 0
     private var cachedMessageCount = 0
     private var cachedActivityCount = 0
     private var cachedEarlierAvailable = false
@@ -838,12 +837,12 @@ private final class TimelineCache {
         if next == key { return cached }
         key = next
         // Fast path: a streaming delta appended text to the already-last message with no intervening structural or
-        // activity changes (verified via `structuralRevision`).
+        // activity changes (verified via `structuralRevision`; `copy` increments on every accepted delta so it is not
+        // compared here).
         if !held,
            case .appendedLastMessage(let threadID, let messageID) = changeKind,
            threadID == detail.threadId,
            cachedThreadID == detail.threadId,
-           cachedCopy == copy,
            cachedStructuralRevision == structuralRevision,
            detail.messages.count == cachedMessageCount,
            (detail.activities?.count ?? 0) == cachedActivityCount,
@@ -874,7 +873,6 @@ private final class TimelineCache {
             return ConversationRow.make(items, date: { self.date($0) })
         }
         cachedThreadID = detail.threadId
-        cachedCopy = copy
         cachedMessageCount = detail.messages.count
         cachedActivityCount = detail.activities?.count ?? 0
         cachedEarlierAvailable = detail.earlierAvailable == true

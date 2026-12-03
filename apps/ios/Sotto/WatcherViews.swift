@@ -107,7 +107,7 @@ private struct WatcherHero: View {
                     WatcherStatePill(hostID: hostID)
                 }
             }
-            if model.watcherHostIDs.count > 1 { computerMenu } else { subtitleText }
+            if model.watcherHostIDs.count > 1 { computerMenu } else { WatcherSubtitle(hostID: hostID) }
             WatcherMachinesLine(hostID: hostID)
             Rectangle().fill(Palette.hairline).frame(height: 1).padding(.top, Space.s2)
         }
@@ -129,9 +129,6 @@ private struct WatcherHero: View {
                 .accessibilityAddTraits(.isHeader)
         }
     }
-    private var subtitleText: some View {
-        Text(subtitle).font(.sotto(.small)).foregroundStyle(Palette.muted).fixedSize(horizontal: false, vertical: true)
-    }
     /// With Watcher on more than one paired computer, the line naming the computer opens a menu of them.
     private var computerMenu: some View {
         Menu {
@@ -142,7 +139,7 @@ private struct WatcherHero: View {
             }
         } label: {
             HStack(alignment: .firstTextBaseline, spacing: 4) {
-                subtitleText
+                WatcherSubtitle(hostID: hostID)
                 Image(systemName: "chevron.up.chevron.down").iconFont(9, weight: .semibold).foregroundStyle(Palette.muted)
                     .accessibilityHidden(true)
             }
@@ -151,7 +148,18 @@ private struct WatcherHero: View {
         .accessibilityValue(model.name(hostID))
         .accessibilityIdentifier("watcher-computer-menu")
     }
-    /// "Codex · GPT-6.1 Sol on Laptop".
+}
+
+/// "Codex · GPT-6.1 Sol on Laptop", watching `WatcherMetaStore` so model-only Watcher updates refresh immediately
+/// while conversation streaming stays at 0 Hz.
+private struct WatcherSubtitle: View {
+    @EnvironmentObject var model: AppModel
+    @EnvironmentObject var watcherMetaStore: WatcherMetaStore
+    let hostID: String
+    var body: some View {
+        let _ = watcherMetaStore.meta(for: hostID)?.current
+        Text(subtitle).font(.sotto(.small)).foregroundStyle(Palette.muted).fixedSize(horizontal: false, vertical: true)
+    }
     private var subtitle: String {
         let computer = model.name(hostID)
         guard let running = model.watcherModel(hostID) else { return String(localized: "On \(computer)", comment: "Where Watcher runs. %@ is the computer's name") }

@@ -1460,8 +1460,8 @@ private struct ThreadRow: View, Equatable {
                         PlaceLine(providerID: row.thread.providerId, watched: watched, text: line,
                                   tone: failed ? Palette.dangerText : Palette.muted)
                         Spacer(minLength: 0)
-                        if let ago = Words.agoShort(row.thread.summary?.runningTurnStartedAt ?? row.thread.summary?.lastMessageAt) {
-                            Text(ago).font(.sotto(.caption)).foregroundStyle(Palette.muted).lineLimit(1).fixedSize()
+                        if let iso = row.thread.summary?.runningTurnStartedAt ?? row.thread.summary?.lastMessageAt {
+                            ShortAgoText(iso: iso).equatable()
                         }
                     }
                 }
@@ -1495,5 +1495,17 @@ private struct ThreadRow: View, Equatable {
         if !row.reachable { return "\(row.thread.title), \(row.status.words), \(Words.place(row))" }
         if failed { return "\(row.thread.title), \(state.words), \(Words.place(row))" }
         return "\(row.thread.title), \(Words.place(row))"
+    }
+}
+
+/// Short relative age ("2m", "3h") that advances every minute on its own without redrawing its parent `Equatable` row.
+private struct ShortAgoText: View, Equatable {
+    let iso: String
+    var body: some View {
+        TimelineView(.periodic(from: Date(), by: 60)) { _ in
+            if let ago = Words.agoShort(iso) {
+                Text(ago).font(.sotto(.caption)).foregroundStyle(Palette.muted).lineLimit(1).fixedSize()
+            }
+        }
     }
 }

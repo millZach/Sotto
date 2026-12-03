@@ -380,6 +380,11 @@ private struct RowElapsed: View, Equatable {
     }
 }
 
+/// Whether a row in the Agents sheet takes the Duo's sectioned layout: in a section, below the accessibility text sizes.
+private func agentsRowSectioned(_ inSection: Bool?, _ typeSize: DynamicTypeSize) -> Bool {
+    inSection != nil && !typeSize.isAccessibilitySize
+}
+
 /// What every row shows: its mark, its title with Thread or Agent and its time, who delegated it, its brief or
 /// description, where it runs and its status.
 private struct RowBody<Mark: View>: View {
@@ -393,10 +398,8 @@ private struct RowBody<Mark: View>: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.agentsInSection) private var inSection
     var body: some View {
-        if RowBody.sectioned(inSection, typeSize) { sectioned } else { listed }
+        if agentsRowSectioned(inSection, typeSize) { sectioned } else { listed }
     }
-    /// Whether a row takes the Duo's sectioned layout: in a section, below the accessibility text sizes.
-    static func sectioned(_ inSection: Bool?, _ typeSize: DynamicTypeSize) -> Bool { inSection != nil && !typeSize.isAccessibilitySize }
     /// In the Duo's sections the mark sits beside the name, so the words below take the row's whole width; the kind, the
     /// time and the clock share a line, and where it runs is one line cut at its end (Zach's pick B, November 9, 2026).
     private var sectioned: some View {
@@ -538,7 +541,7 @@ private struct AgentsThreadRow: View, Equatable {
     @State private var answerWidth: CGFloat = 0
     /// In the Duo's sections Open to answer ends the name's line in the chevron's place, so the brief gets the room
     /// below (Zach's pick B, November 9, 2026, round 4).
-    private var answerBesideName: Bool { row.waitingFor != nil && RowBody.sectioned(inSection, typeSize) }
+    private var answerBesideName: Bool { row.waitingFor != nil && agentsRowSectioned(inSection, typeSize) }
     static func == (a: Self, b: Self) -> Bool { a.row == b.row && a.sheetWatched == b.sheetWatched }
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {

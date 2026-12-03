@@ -165,7 +165,9 @@ const READ_AHEAD_LIMIT = 16
 function sentDigest(detail: AgentThreadDetail): string {
   return createHash('sha256').update(JSON.stringify({ ...detail, revision: 0 })).digest('base64')
 }
-interface Peer { owlets?: boolean | undefined; browserWatches?: Map<string, { ticket: number; stop?: () => void }> | undefined; unknownProviders: HeldProviders; unknownKey: string; hostUpdate: boolean; delegationViews: boolean; coordinationViews: boolean; checkQueueViews?: boolean; runsElsewhere?: boolean; meshySpending?: boolean; meshySpendingAsked?: boolean; elevenLabsSpending?: boolean; elevenLabsSpendingAsked?: boolean; meshyModels?: boolean; meshyModelsAsked?: boolean; meshyPhone?: boolean; elevenLabsSounds?: boolean; elevenLabsSoundsAsked?: boolean; nextPrompts?: { wanted: boolean } | undefined; delegationRelay?: RelayDesktop | undefined; tellWatcher?: TellWatcherDesktop | undefined; delegationRemote?: RemoteDesktop | undefined; coordinationRelay?: CoordinationRelayDesktop | undefined; retiredTerminals: boolean; gone: AbortController; usageHistory: boolean; usageMuseOpenCode: boolean; usageAntigravity: boolean; watcherPhone: boolean; watcherPhoneStop: boolean; watcherPhoneManage: boolean; watcherPhoneSteer: boolean; watcherPhoneMachines: boolean; watcherPhoneMachinesRead: boolean; watcherPhoneComposer: boolean; watcherPhoneParts: boolean; watcherPhoneReceiptDeltas: boolean; watcherReads: boolean; desktop: boolean; frames: SocketFrames; client: ClientIdentity; session: string; observed: Set<string>; shown: boolean; held: Map<string, number>; clientHeld: Map<string, number>; heldActivitySummaries: Map<string, Map<string, string>>; readHeld: boolean; readAhead: Map<string, ReadAhead>; opening: Set<string>; sentAhead: WeakSet<AgentThreadDetail>; inFlight: number; window: number; count: number; pageWindow: number; pages: number; preview: boolean; ready: boolean; afterSeq: number; selectedThreadId: string | null; selectedProjectId: string | null; editingThreadId: string | null; deltas: boolean; messageAliases: boolean; clientUpdates: boolean; clientUpdateNotListed: boolean; activitySummaries: boolean; activityBodies: boolean; catalogRevisions: boolean; catalogSent: number | null; shellSent: string | null; lastPushedShell: HostWireShell | null; answerReceipts: boolean; answerWatches: Map<string, HostAnswerTarget>
+/** Per-thread detail revision state held for a peer, kept together so disconnects/failures clear all three atomically. */
+interface HeldThreadDetail { revision: number; clientRevision: number; summaries?: Map<string, string> }
+interface Peer { owlets?: boolean | undefined; browserWatches?: Map<string, { ticket: number; stop?: () => void }> | undefined; unknownProviders: HeldProviders; unknownKey: string; hostUpdate: boolean; delegationViews: boolean; coordinationViews: boolean; checkQueueViews?: boolean; runsElsewhere?: boolean; meshySpending?: boolean; meshySpendingAsked?: boolean; elevenLabsSpending?: boolean; elevenLabsSpendingAsked?: boolean; meshyModels?: boolean; meshyModelsAsked?: boolean; meshyPhone?: boolean; elevenLabsSounds?: boolean; elevenLabsSoundsAsked?: boolean; nextPrompts?: { wanted: boolean } | undefined; delegationRelay?: RelayDesktop | undefined; tellWatcher?: TellWatcherDesktop | undefined; delegationRemote?: RemoteDesktop | undefined; coordinationRelay?: CoordinationRelayDesktop | undefined; retiredTerminals: boolean; gone: AbortController; usageHistory: boolean; usageMuseOpenCode: boolean; usageAntigravity: boolean; watcherPhone: boolean; watcherPhoneStop: boolean; watcherPhoneManage: boolean; watcherPhoneSteer: boolean; watcherPhoneMachines: boolean; watcherPhoneMachinesRead: boolean; watcherPhoneComposer: boolean; watcherPhoneParts: boolean; watcherPhoneReceiptDeltas: boolean; watcherReads: boolean; desktop: boolean; frames: SocketFrames; client: ClientIdentity; session: string; observed: Set<string>; shown: boolean; held: Map<string, HeldThreadDetail>; readHeld: boolean; readAhead: Map<string, ReadAhead>; opening: Set<string>; sentAhead: WeakSet<AgentThreadDetail>; inFlight: number; window: number; count: number; pageWindow: number; pages: number; preview: boolean; ready: boolean; afterSeq: number; selectedThreadId: string | null; selectedProjectId: string | null; editingThreadId: string | null; deltas: boolean; messageAliases: boolean; clientUpdates: boolean; clientUpdateNotListed: boolean; activitySummaries: boolean; activityBodies: boolean; catalogRevisions: boolean; catalogSent: number | null; shellSent: string | null; lastPushedShell: HostWireShell | null; answerReceipts: boolean; answerWatches: Map<string, HostAnswerTarget>
   /** The thread records this connection's shell pushes last carried, for a client that accepted `changed-thread-records` (#996). */
   threadRecords?: ThreadRecordsBroadcast | undefined
   /**
@@ -269,6 +271,18 @@ const PHONE_OMITTED_PROVIDER_KEYS = ['verifiedVersion', 'sandboxDisabled', 'prob
 const PHONE_OMITTED_THREAD_KEYS = ['workingDirectory', 'pullRequests', 'wakeUpMessageIds', 'hiddenWakeUpMessageIds', 'continuedFrom', 'continuedIn', 'startedFrom', 'gitAction', 'bringBack', 'broughtBack', 'scheduledRestart', 'providerSessionOpen', 'sottoToolsWithheld', 'sottoToolsGiven', 'titledFromFirstMessage', 'prototypeReady', 'failureId', 'failureReason', 'failureSince', 'lastUserMessageId', 'usage', 'resumeCompactionDismissed', 'lastTurn', 'historyStatus', 'historyError', 'historySaveNotice', 'requestNotice', 'historyEpoch', 'hostLabel', 'remoteHost', 'clientConnected', 'clientReconnecting'] as const
 const PHONE_OMITTED_WORKTREE_KEYS = ['path', 'repositoryRoot', 'baseCommit', 'error', 'dirty', 'projectRelativePath', 'baseBranch', 'startFromOrigin', 'originBase', 'existingWorktreePath', 'reused', 'temporaryBranch', 'sentBranch', 'reclaimedAt', 'detachedCommit', 'checkoutBranch', 'incomingRef', 'madeFrom', 'check'] as const
 
+function sameStringList(left: readonly string[], right: readonly string[]): boolean {
+  if (left === right) return true
+  if (left.length !== right.length) return false
+  for (let index = 0; index < left.length; index++) if (left[index] !== right[index]) return false
+  return true
+}
+function sameStringSet(left: ReadonlySet<string>, right: ReadonlySet<string>): boolean {
+  if (left === right) return true
+  if (left.size !== right.size) return false
+  for (const item of left) if (!right.has(item)) return false
+  return true
+}
 function hasAnyKey(value: object, keys: readonly string[]): boolean {
   for (let index = 0; index < keys.length; index++) if (keys[index]! in value) return true
   return false
@@ -970,20 +984,46 @@ export async function startSocketServer(options: SocketServerOptions) {
     shells.set(state, made = hostChanged ? { ...state, host } : state)
     return made
   }
-  const phoneVisibleCache = new WeakMap<AgentState, Map<string, AgentState>>()
-  const phoneVisible = (original: AgentState, saidPhone: boolean, allowOwlets: boolean): AgentState => {
+  let exclusionVersion = 0
+  let lastExcludedThreads: readonly string[] = []
+  let lastExcludedProjects: readonly string[] = []
+  let lastExcludedThreadSet: ReadonlySet<string> | undefined
+  const currentExclusions = (): { version: number; threadSet: ReadonlySet<string> | undefined; projectIds: readonly string[] } => {
     const exclusions = service.watcherPhoneExclusions?.()
-    const owlets = allowOwlets ? NO_OWLETS : owletIds()
-    const key = (saidPhone ? '1' : '0') + (allowOwlets ? '1' : '0')
-      + (exclusions ? exclusions.threadIds.join('\0') + '\x01' + exclusions.projectIds.join('\0') : '')
-      + (owlets.size > 0 ? '\x02' + [...owlets].join('\0') : '')
-    let byKey = phoneVisibleCache.get(original)
-    const cached = byKey?.get(key)
-    if (cached) return cached
+    const threadIds = exclusions?.threadIds ?? []
+    const projectIds = exclusions?.projectIds ?? []
+    if (!sameStringList(threadIds, lastExcludedThreads) || !sameStringList(projectIds, lastExcludedProjects)) {
+      exclusionVersion++
+      lastExcludedThreads = threadIds.length ? [...threadIds] : []
+      lastExcludedProjects = projectIds.length ? [...projectIds] : []
+      lastExcludedThreadSet = threadIds.length ? new Set(threadIds) : undefined
+    }
+    return { version: exclusionVersion, threadSet: lastExcludedThreadSet, projectIds: lastExcludedProjects }
+  }
+  let owletVersion = 0
+  let lastOwlets: ReadonlySet<string> = NO_OWLETS
+  const currentOwlets = (allowOwlets: boolean): { version: number; set: ReadonlySet<string> } => {
+    if (allowOwlets) return { version: 0, set: NO_OWLETS }
+    const ids = owletIds()
+    if (!sameStringSet(ids, lastOwlets)) {
+      owletVersion++
+      lastOwlets = ids.size ? new Set(ids) : NO_OWLETS
+    }
+    return { version: owletVersion, set: lastOwlets }
+  }
+  const phoneVisibleCache = new WeakMap<AgentState, Array<{ exVersion: number; owVersion: number; state: AgentState } | undefined>>()
+  const phoneVisible = (original: AgentState, saidPhone: boolean, allowOwlets: boolean): AgentState => {
+    const ex = currentExclusions()
+    const ow = currentOwlets(allowOwlets)
+    const slot = (saidPhone ? 2 : 0) | (allowOwlets ? 1 : 0)
+    let slots = phoneVisibleCache.get(original)
+    const cached = slots?.[slot]
+    if (cached && cached.exVersion === ex.version && cached.owVersion === ow.version) return cached.state
     const phoneFiltered = visibleWatcherState(forPhone(original, saidPhone), false)
     const visible = allowOwlets ? phoneFiltered : withoutOwletsForPhone(phoneFiltered)
-    const excludedThreads = exclusions && exclusions.threadIds.length > 0 ? new Set(exclusions.threadIds) : undefined
-    const hiddenProjects = new Set<string>(exclusions?.projectIds ?? [])
+    const excludedThreads = ex.threadSet
+    const owlets = ow.set
+    const hiddenProjects = new Set<string>(ex.projectIds)
     for (let index = 0; index < original.host.threads.length; index++) {
       const thread = original.host.threads[index]!
       const kind = thread.kind ?? service.threadKind?.(thread.id)
@@ -1000,8 +1040,8 @@ export async function startSocketServer(options: SocketServerOptions) {
         result = { ...visible, host: { ...visible.host, projects: filteredProjects } }
       }
     }
-    if (!byKey) phoneVisibleCache.set(original, byKey = new Map())
-    byKey.set(key, result)
+    if (!slots) phoneVisibleCache.set(original, slots = [undefined, undefined, undefined, undefined])
+    slots[slot] = { exVersion: ex.version, owVersion: ow.version, state: result }
     return result
   }
   /**
@@ -1249,7 +1289,7 @@ export async function startSocketServer(options: SocketServerOptions) {
   /** A thread let go is no longer kept current for this client, so it starts over when it is observed again. */
   const setObserved = (peer: Peer, threadIds: readonly string[]): void => {
     peer.observed = new Set(threadIds.filter(id => !hiddenThread(peer, id)))
-    for (const id of peer.held.keys()) if (!peer.observed.has(id)) { peer.held.delete(id); peer.clientHeld.delete(id); peer.heldActivitySummaries.delete(id) }
+    for (const id of peer.held.keys()) if (!peer.observed.has(id)) peer.held.delete(id)
     for (const id of peer.opening) if (!peer.observed.has(id)) peer.opening.delete(id)
     for (const id of peer.stepWindows?.keys() ?? []) if (!peer.observed.has(id)) peer.stepWindows!.delete(id)
     for (const id of backlogs.get(peer)?.keys() ?? []) if (!peer.observed.has(id)) backlogs.get(peer)!.delete(id)
@@ -1316,16 +1356,14 @@ export async function startSocketServer(options: SocketServerOptions) {
     peer.stepWindows.set(threadId, cut)
     return windowed
   }
+  const setHeld = (peer: Peer, threadId: string, revision: number, activities?: readonly AgentActivity[]): void => {
+    peer.held.set(threadId, { revision, clientRevision: revision, ...(peer.activitySummaries ? { summaries: activitySummaryMap(activities) } : {}) })
+  }
   const sendWhole = (peer: Peer, threadId: string, detail: AgentThreadDetail | null): void => {
     peer.opening.delete(threadId)
     const sent = windowedFor(peer, threadId, detail)
-    if (push(peer, { v: 1, event: 'detail', threadId, detail: sent }) && detail) {
-      peer.held.set(threadId, detail.revision)
-      peer.clientHeld.set(threadId, detail.revision)
-      if (peer.activitySummaries) peer.heldActivitySummaries.set(threadId, activitySummaryMap(sent?.activities))
-    } else {
-      peer.held.delete(threadId); peer.clientHeld.delete(threadId); peer.heldActivitySummaries.delete(threadId)
-    }
+    if (push(peer, { v: 1, event: 'detail', threadId, detail: sent }) && detail) setHeld(peer, threadId, detail.revision, sent?.activities)
+    else peer.held.delete(threadId)
   }
   const detail = (peer: Peer, threadId: string): void => { sendWhole(peer, threadId, service.threadDetail(threadId)) }
   /** Remembers a thread a desktop read whole while not following it (`detail-read-held`, #1990), the newest last. */
@@ -1350,7 +1388,7 @@ export async function startSocketServer(options: SocketServerOptions) {
     if (whole.revision !== read.revision && !push(peer, { v: 1, event: 'detail-delta', threadId,
       delta: { threadId, baseRevision: read.revision, revision: whole.revision, messageDeltas: [], activityDeltas: [] } })) return false
     peer.opening.delete(threadId)
-    peer.held.set(threadId, whole.revision)
+    setHeld(peer, threadId, whole.revision, sent.activities)
     return true
   }
   /**
@@ -1507,7 +1545,7 @@ export async function startSocketServer(options: SocketServerOptions) {
   }
   const sendUpdate = (peer: Peer, update: AgentThreadDetailUpdate, made: UpdateFor): void => {
     const threadId = update.threadId
-    const held = peer.held.get(threadId)
+    const heldEntry = peer.held.get(threadId), held = heldEntry?.revision
     // A whole no newer than what the client holds is what it holds already, since a revision names what the thread holds,
     // and goes no second time (#2699): one the service published again, as a read made while recovering from a delta can.
     if (!isAgentThreadDetailDelta(update)) {
@@ -1533,48 +1571,45 @@ export async function startSocketServer(options: SocketServerOptions) {
     if (cut) { const grown = stepWindowAfterDelta(cut, delta); if (grown !== cut) peer.stepWindows!.set(threadId, grown) }
     if (peer.unknownProviders.size) delta = deltaWithoutProviders(delta, peer.unknownProviders)
     // For peers reading activity summaries (phones), command output growth changes no field of `activitySummary`.
-    // Elide no-op summary deltas and keep `clientHeld` so the next meaningful delta remaps `baseRevision` contiguously.
-    if (peer.activitySummaries && held !== undefined && held === update.baseRevision) {
-      const summaries = peer.heldActivitySummaries.get(threadId)
-      if (summaries) {
-        // Apply activityDeltas sequentially against a per-delta overlay so folded remove+re-add pairs (ADR-0025:300)
-        // leave `summaries` in the exact final state the phone applies.
-        const overlay = new Map<string, string | null>()
-        const currentSig = (id: string): string | undefined => overlay.has(id) ? (overlay.get(id) ?? undefined) : summaries.get(id)
-        let activityChanged = false
-        for (let index = 0; index < delta.activityDeltas.length; index++) {
-          const item = delta.activityDeltas[index]!
-          if ('removed' in item) {
-            if (currentSig(item.id) !== undefined) { activityChanged = true; overlay.set(item.id, null) }
-          } else if ('record' in item) {
-            const sig = JSON.stringify(item.record)
-            if (currentSig(item.record.id) !== sig) { activityChanged = true; overlay.set(item.record.id, sig) }
-          }
-        }
-        if (delta.messageDeltas.length === 0 && !activityChanged) {
-          peer.held.set(threadId, update.revision)
-          return
-        }
-        const clientBase = peer.clientHeld.get(threadId) ?? delta.baseRevision
-        const outgoing = clientBase !== delta.baseRevision ? { ...delta, baseRevision: clientBase } : delta
-        if (push(peer, { v: 1, event: 'detail-delta', threadId, delta: outgoing })) {
-          for (const [id, sig] of overlay) {
-            if (sig === null) summaries.delete(id)
-            else summaries.set(id, sig)
-          }
-          peer.held.set(threadId, update.revision)
-          peer.clientHeld.set(threadId, update.revision)
-        } else {
-          peer.held.delete(threadId); peer.clientHeld.delete(threadId); peer.heldActivitySummaries.delete(threadId)
-        }
+    // Elide no-op summary deltas and keep `clientRevision` so the next meaningful delta remaps `baseRevision` contiguously.
+    if (peer.activitySummaries && heldEntry?.summaries && held === update.baseRevision) {
+      const summaries = heldEntry.summaries
+      // Apply activityDeltas sequentially into an overlay so folded remove+re-add pairs (ADR-0025:300) resolve to
+      // their net final state, then compare only final entries against `summaries` (docs/host-protocol.md).
+      const overlay = new Map<string, string | null>()
+      for (let index = 0; index < delta.activityDeltas.length; index++) {
+        const item = delta.activityDeltas[index]!
+        if ('removed' in item) overlay.set(item.id, null)
+        else if ('record' in item) overlay.set(item.record.id, JSON.stringify(item.record))
+      }
+      let activityChanged = false
+      for (const [id, finalSig] of overlay) {
+        const before = summaries.get(id)
+        if (finalSig === null ? before !== undefined : before !== finalSig) { activityChanged = true; break }
+      }
+      if (delta.messageDeltas.length === 0 && !activityChanged) {
+        heldEntry.revision = update.revision
         return
       }
+      const clientBase = heldEntry.clientRevision
+      const outgoing = clientBase !== delta.baseRevision ? { ...delta, baseRevision: clientBase } : delta
+      if (push(peer, { v: 1, event: 'detail-delta', threadId, delta: outgoing })) {
+        for (const [id, sig] of overlay) {
+          if (sig === null) summaries.delete(id)
+          else summaries.set(id, sig)
+        }
+        heldEntry.revision = update.revision
+        heldEntry.clientRevision = update.revision
+      } else {
+        peer.held.delete(threadId)
+      }
+      return
     }
-    if (push(peer, { v: 1, event: 'detail-delta', threadId, delta }) && held === update.baseRevision) {
-      peer.held.set(threadId, update.revision)
-      peer.clientHeld.set(threadId, update.revision)
+    if (push(peer, { v: 1, event: 'detail-delta', threadId, delta }) && heldEntry && held === update.baseRevision) {
+      heldEntry.revision = update.revision
+      heldEntry.clientRevision = update.revision
     } else {
-      peer.held.delete(threadId); peer.clientHeld.delete(threadId); peer.heldActivitySummaries.delete(threadId)
+      peer.held.delete(threadId)
     }
   }
   // A thread's pushes wait for a client whose socket is still backed up, as its shell does (#1089). Each thread holds one
@@ -1611,7 +1646,7 @@ export async function startSocketServer(options: SocketServerOptions) {
       if (peer.frames.backlogged) { void track(peer.frames.drained().then(() => release(peer))); return }
       threads.delete(threadId)
       if (!peer.observed.has(threadId)) continue
-      const held = peer.held.get(threadId)
+      const held = peer.held.get(threadId)?.revision
       // A whole sent since, such as the one a new observe sends, already carries what this update would.
       if (queued !== CURRENT && held !== undefined && queued.revision <= held) continue
       // A whole read answered since, which no held push waits behind, can land partway through a held delta: the client
@@ -2235,7 +2270,7 @@ export async function startSocketServer(options: SocketServerOptions) {
         // A provider is sent to this client only once its hello says it knows the provider (#1107).
         peer.unknownProviders = providersUnknownTo(request.accepts)
         peer.unknownKey = [...peer.unknownProviders].sort().join(',')
-        for (const id of [...peer.observed]) if (hiddenThread(peer, id)) { peer.observed.delete(id); peer.held.delete(id); peer.clientHeld.delete(id); peer.heldActivitySummaries.delete(id); peer.opening.delete(id); peer.stepWindows?.delete(id) }
+        for (const id of [...peer.observed]) if (hiddenThread(peer, id)) { peer.observed.delete(id); peer.held.delete(id); peer.opening.delete(id); peer.stepWindows?.delete(id) }
         if (peer.selectedThreadId && hiddenThread(peer, peer.selectedThreadId)) { peer.selectedThreadId = null; peer.editingThreadId = null }
         if (peer.watcherPhone) await observe()
         // Read answer policy after any async `observe()` so a policy change during handshake is reflected immediately (ADR-0025:158).
@@ -3017,11 +3052,8 @@ export async function startSocketServer(options: SocketServerOptions) {
         if (request.op === 'detail' || request.op === 'earlier-steps') {
           // A thread read whole is held at that revision, and the deltas that follow it apply.
           const read = response.result as AgentThreadDetail | null
-          if (read && peer.observed.has(request.threadId) && !peer.opening.has(request.threadId)) {
-            peer.held.set(request.threadId, read.revision)
-            peer.clientHeld.set(request.threadId, read.revision)
-            if (peer.activitySummaries) peer.heldActivitySummaries.set(request.threadId, activitySummaryMap(read.activities))
-          } else if (read && request.op === 'detail' && peer.readHeld && !peer.stepWindows) readAheadOf(peer, request.threadId, read)
+          if (read && peer.observed.has(request.threadId) && !peer.opening.has(request.threadId)) setHeld(peer, request.threadId, read.revision, read.activities)
+          else if (read && request.op === 'detail' && peer.readHeld && !peer.stepWindows) readAheadOf(peer, request.threadId, read)
         } else if (request.op === 'hello' || (request.op === 'events' && !request.threadId)) {
           if (request.op === 'hello') peer.ready = true
           // The queue as it stands follows the hello's answer; each change follows it.
@@ -3162,7 +3194,7 @@ export async function startSocketServer(options: SocketServerOptions) {
     stream.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + accept + '\r\n' + (deflate ? 'Sec-WebSocket-Extensions: ' + DEFLATE_RESPONSE + '\r\n' : '') + '\r\n')
     const frames = new SocketFrames(stream, false, text => onMessage(peer, text), { deflate })
     const initialUnknown = providersUnknownTo(undefined)
-    const peer: Peer = { unknownProviders: initialUnknown, unknownKey: [...initialUnknown].sort().join(','), hostUpdate: false, delegationViews: false, coordinationViews: false, retiredTerminals: false, gone: new AbortController(), usageHistory: false, usageMuseOpenCode: false, usageAntigravity: false, watcherPhone: false, watcherPhoneStop: false, watcherPhoneManage: false, watcherPhoneSteer: false, watcherPhoneMachines: false, watcherPhoneMachinesRead: false, watcherPhoneComposer: false, watcherPhoneParts: false, watcherPhoneReceiptDeltas: false, watcherReads: false, desktop: isDesktop(clientId), frames, client: identity(clientId), session, observed: new Set(), shown: true, held: new Map(), clientHeld: new Map(), heldActivitySummaries: new Map(), readHeld: false, readAhead: new Map(), opening: new Set(), sentAhead: new WeakSet<AgentThreadDetail>(), inFlight: 0, window: Date.now(), count: 0, pageWindow: 0, pages: 0, preview: false, ready: false, afterSeq: Number.MAX_SAFE_INTEGER, selectedThreadId: null, selectedProjectId: null, editingThreadId: null, messageAliases: false, deltas: false, clientUpdates: false, clientUpdateNotListed: false, activitySummaries: false, activityBodies: false, catalogRevisions: false, catalogSent: null, shellSent: null, lastPushedShell: null, answerReceipts: false, answerWatches: new Map(), threadRecords: undefined }
+    const peer: Peer = { unknownProviders: initialUnknown, unknownKey: [...initialUnknown].sort().join(','), hostUpdate: false, delegationViews: false, coordinationViews: false, retiredTerminals: false, gone: new AbortController(), usageHistory: false, usageMuseOpenCode: false, usageAntigravity: false, watcherPhone: false, watcherPhoneStop: false, watcherPhoneManage: false, watcherPhoneSteer: false, watcherPhoneMachines: false, watcherPhoneMachinesRead: false, watcherPhoneComposer: false, watcherPhoneParts: false, watcherPhoneReceiptDeltas: false, watcherReads: false, desktop: isDesktop(clientId), frames, client: identity(clientId), session, observed: new Set(), shown: true, held: new Map(), readHeld: false, readAhead: new Map(), opening: new Set(), sentAhead: new WeakSet<AgentThreadDetail>(), inFlight: 0, window: Date.now(), count: 0, pageWindow: 0, pages: 0, preview: false, ready: false, afterSeq: Number.MAX_SAFE_INTEGER, selectedThreadId: null, selectedProjectId: null, editingThreadId: null, messageAliases: false, deltas: false, clientUpdates: false, clientUpdateNotListed: false, activitySummaries: false, activityBodies: false, catalogRevisions: false, catalogSent: null, shellSent: null, lastPushedShell: null, answerReceipts: false, answerWatches: new Map(), threadRecords: undefined }
     peers.add(peer)
     frames.startHeartbeat()
     frames.onClose(() => {
