@@ -592,6 +592,8 @@ struct OpenCodeSharedState {
     models: Mutex<Vec<AgentModel>>,
     client_update: Mutex<Option<ClientUpdateRow>>,
     records: Mutex<HashMap<String, OpenCodeThreadRecord>>,
+    /// Whether the last save of `records` failed, so the file is behind them.
+    unsaved: AtomicBool,
     native_to_sotto: Mutex<HashMap<String, String>>,
     active_turns: Mutex<HashMap<String, (String, Value)>>,
     last_user_msg: Mutex<HashMap<String, String>>,
@@ -641,6 +643,7 @@ impl OpenCodeSharedState {
             models: Mutex::new(Vec::new()),
             client_update: Mutex::new(None),
             records: Mutex::new(records),
+            unsaved: AtomicBool::new(false),
             native_to_sotto: Mutex::new(native_to_sotto),
             active_turns: Mutex::new(HashMap::new()),
             last_user_msg: Mutex::new(HashMap::new()),
@@ -879,7 +882,8 @@ impl OpenCodeSharedState {
         // Held while the file is written, so a record `forget_thread` let go is never written back from an earlier copy.
         let snapshot = self.records.lock().unwrap();
         let path = self.data_directory.join(OPENCODE_THREADS_FILE);
-        crate::providers::save_thread_records(&path, &*snapshot, crate::providers::parse_serde_record::<OpenCodeThreadRecord>, crate::providers::encode_serde_record);
+        let written = crate::providers::write_thread_records(&path, &snapshot, crate::providers::parse_serde_record::<OpenCodeThreadRecord>, crate::providers::encode_serde_record);
+        self.unsaved.store(written.is_err(), Ordering::SeqCst);
     }
 
     fn resolve_sotto(&self, native_sid: &str) -> Option<String> {
@@ -1314,7 +1318,8 @@ impl OpenCodeAdapter {
         let changed = self.shared.records.lock().unwrap().get_mut(thread_id).is_some_and(|record| {
             record.extra.insert(RECORD_MODE.into(), json!(mode)).is_none_or(|before| before != json!(mode))
         });
-        if changed {
+        // OpenCode has the mode whether or not the file could be written, and the next send writes it again where not.
+        if changed || self.shared.unsaved.load(Ordering::SeqCst) {
             self.shared.save_records();
         }
         Ok(())
@@ -3037,6 +3042,27 @@ mod tests {
         adapter.send_message(send_in("full-access", "m-3", &fake.folder())).await.unwrap();
         assert_ne!(port_of(&adapter, "a"), Some(server.handle.port));
         assert!(std::net::TcpStream::connect(("127.0.0.1", server.handle.port)).is_err(), "the old one had ended");
+        adapter.disconnect().await.unwrap();
+    }
+
+    /// A mode OpenCode took is a success though its record could not be saved, and the next send saves it.
+    #[tokio::test]
+    async fn a_mode_whose_record_could_not_be_saved_is_saved_by_the_next_send() {
+        let fake = Fake::new(json!({ "migrationMs": 1 }));
+        let adapter = OpenCodeAdapter::new(fake.config());
+        adapter.connect(mpsc::unbounded_channel().0).await.unwrap();
+        adapter.send_message(send_in("full-access", "m-1", &fake.folder())).await.unwrap();
+        end_turn(&fake, &adapter, "a").await;
+        let (store, aside) = (fake.data.join(OPENCODE_THREADS_FILE), fake.data.join("set-aside.json"));
+        fs::rename(&store, &aside).unwrap();
+        fs::create_dir(&store).unwrap();
+        adapter.configure_thread("a".into(), None, Some("approval-required".into()), None).await.unwrap();
+        fs::remove_dir(&store).unwrap();
+        fs::rename(&aside, &store).unwrap();
+        let saved = || serde_json::from_slice::<Value>(&fs::read(&store).unwrap()).unwrap()["a"]["runtimeMode"].clone();
+        assert_eq!(saved(), "full-access");
+        adapter.send_message(send_in("approval-required", "m-2", &fake.folder())).await.unwrap();
+        assert_eq!(saved(), "approval-required");
         adapter.disconnect().await.unwrap();
     }
 
