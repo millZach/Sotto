@@ -5,9 +5,11 @@
 // script.json may name `models` (Cursor's own list shape) and `commands` (the skills a session lists), and `httpMcp: false`
 // says the client takes no HTTP MCP servers. The `mcp-call` action calls one tool on one of a session's servers over HTTP,
 // as Cursor's model would, and records `fixture/mcp-call` with what the server answered. `dropPromptAck` loses the next prompt's
-// acknowledgement. `holdInitialize` holds the next start's `initialize` answer until the test writes `release-initialize`,
-// and `ignoreModel` answers a model change without making it. oneshot.json scripts a side call: its `text`, `fail`, or
-// `tool` for a model that reads a file first.
+// acknowledgement. `holdInitialize` holds the next start's `initialize` answer until the test writes `release-initialize`.
+// `ignoreModel` answers a model change without making it, `ignoreEffort` answers an effort change with nothing and without
+// making it, and `longSessionId` makes sessions with IDs longer than Node keeps. Each process records the rules file it
+// started on (`rules`, the text of `cli-config.json` in CURSOR_CONFIG_DIR, or null). oneshot.json scripts a side call:
+// its `text`, `fail`, or `tool` for a model that reads a file first.
 // `background-task` starts a subagent and moves it to the background, the way Cursor 2026.11 does (#2631): a client that
 // said it takes `subagents` hears it spawned, keeps its prompt open while it runs and hears it end on `background-task-end`;
 // any other client has its prompt answered at once and hears nothing more of it.
@@ -48,7 +50,8 @@ if (args[0] === 'login') {
 
 const send = frame => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n')
 const record = frame => appendFileSync(path('requests.jsonl'), JSON.stringify({ ...frame, process: process.pid }) + '\n')
-record({ method: 'fixture/process', params: { pid: process.pid, version, args, cwd: process.cwd(), environment: {
+const rulesAtStart = (() => { try { return process.env.CURSOR_CONFIG_DIR ? readFileSync(join(process.env.CURSOR_CONFIG_DIR, 'cli-config.json'), 'utf8') : null } catch { return null } })()
+record({ method: 'fixture/process', params: { pid: process.pid, version, args, cwd: process.cwd(), rules: rulesAtStart, environment: {
   CURSOR_CONFIG_DIR: process.env.CURSOR_CONFIG_DIR, NO_OPEN_BROWSER: process.env.NO_OPEN_BROWSER, CURSOR_INVOKED_AS: process.env.CURSOR_INVOKED_AS,
   CURSOR_API_KEY: process.env.CURSOR_API_KEY, CURSOR_AUTH_TOKEN: process.env.CURSOR_AUTH_TOKEN, OPENAI_API_KEY: process.env.OPENAI_API_KEY } } })
 
@@ -174,9 +177,11 @@ createInterface({ input: process.stdin }).on('line', line => {
   } else if (frame.method === 'cursor/list_available_models') {
     send({ id: frame.id, result: { models: script.signedOutModels ? [] : CATALOG } })
   } else if (frame.method === 'session/new') {
-    const sessionId = randomUUID()
+    // `longSessionId` names a session longer than Node's record keeps, which is never saved to a file.
+    const sessionId = script.longSessionId ? randomUUID().repeat(8) : randomUUID()
     sessions.set(sessionId, { cwd: p.cwd, model: 'default', effort: undefined, mode: 'agent', history: [], mcpServers: (p.mcpServers ?? []).map(server => server.name) })
-    save(sessionId); resident.add(sessionId); keepServers(sessionId, p.mcpServers)
+    if (!script.longSessionId) save(sessionId)
+    resident.add(sessionId); keepServers(sessionId, p.mcpServers)
     record({ method: 'fixture/session-resident', params: { sessionId, resident: true } })
     send({ id: frame.id, result: { sessionId, ...answer(sessions.get(sessionId)) } })
     commands(sessionId)
@@ -202,6 +207,7 @@ createInterface({ input: process.stdin }).on('line', line => {
     } else {
       const option = effortOf(modelOf(session.model))
       if (!option || option.id !== p.configId || !option.options.some(entry => entry.value === p.value)) { send({ id: frame.id, error: { code: -32602, message: 'Unknown option' } }); return }
+      if (script.ignoreEffort) { send({ id: frame.id, result: {} }); return }
       session.effort = p.value
     }
     save(p.sessionId)

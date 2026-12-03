@@ -478,7 +478,8 @@ async fn a_send_never_saves_where_it_cannot_read_the_bindings() {
     fs::write(&path, &records).unwrap();
     fs::write(fixture.data().join("threads.json"), b"\xff\xfe not text").unwrap();
     let (adapter, _events) = fixture.adapter();
-    assert_eq!(adapter.send_message(fixture.sending("m-1", "ask-first", "Hello")).await.unwrap_err(), devin::THREAD_NOT_SAVED);
+    // Unreadable when the host started, so the send is refused before anything starts.
+    assert_eq!(adapter.send_message(fixture.sending("m-1", "ask-first", "Hello")).await.unwrap_err(), devin::STORE_UNREADABLE);
     assert!(!fixture.frames().iter().any(method("session/prompt")), "a prompt was sent");
     assert_eq!(fs::read_to_string(&path).unwrap(), records, "the records file was written");
     let _ = adapter.disconnect().await;
@@ -850,4 +851,18 @@ async fn refused_with_its_record_not_put_back(fixture: &Fixture) -> (Arc<AcpAdap
     fs::remove_file(fixture.data().join(format!("control-{session}.json"))).unwrap();
     assert!(!fixture.frames().iter().any(method("session/prompt")), "a prompt was sent");
     (adapter, node_record)
+}
+
+/// Saved Devin threads this host could not read at start are not taken for none: a setting change or a send is refused
+/// rather than reported done for a thread it never loaded, as a Cursor thread's is.
+#[tokio::test]
+async fn saved_devin_threads_that_cannot_be_read_are_never_taken_for_none() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.data().join("devin-threads.json")).unwrap();
+    let (adapter, _events) = fixture.adapter();
+    let refused = adapter.configure_thread("t".into(), None, None, Some("plan".into()), None).await;
+    assert!(matches!(&refused, Err(words) if words == devin::STORE_UNREADABLE), "the change was not refused");
+    let refused = adapter.send_message(fixture.sending("m-1", "plan", "Hello")).await;
+    assert!(matches!(&refused, Err(words) if words == devin::STORE_UNREADABLE), "the send was not refused");
+    assert!(!fixture.frames().iter().any(|frame| frame["method"] == "session/new"), "a session was made");
 }

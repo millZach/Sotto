@@ -313,7 +313,7 @@ fn created_runtime_mode(models: &[AgentModel], provider_id: &str, model_id: &str
         return crate::providers::devin::runtime_of_allowance(mode.allows.id()).map(ToString::to_string);
     }
     if is_cursor(provider_id, model) {
-        return Some(crate::providers::cursor::runtime_mode(runtime_mode.as_deref()).to_string());
+        return Some(crate::providers::cursor::Mode::of(runtime_mode.as_deref()).id().to_string());
     }
     provider_mode.and_then(|mode| runtime_of_provider_mode(model, mode)).or(runtime_mode)
 }
@@ -5417,7 +5417,7 @@ impl CoordinatorActor {
                     // A Cursor thread shows the one of Cursor's modes it runs in, as one made with no model or moved to a
                     // Cursor model before it started may carry another (Node drops it, and Cursor's adapter starts in Ask).
                     if thread.provider_id == "cursor" {
-                        thread.runtime_mode = Some(crate::providers::cursor::runtime_mode(thread.runtime_mode.as_deref()).to_string());
+                        thread.runtime_mode = Some(crate::providers::cursor::Mode::of(thread.runtime_mode.as_deref()).id().to_string());
                     }
                     thread.updated_at = now_iso();
                     // The provider has the change; one the host could not save is not reported saved.
@@ -6588,6 +6588,22 @@ impl CoordinatorActor {
             return Err("Choose a model from this thread provider. Existing sessions cannot move between providers.".into());
         }
         let Some(model) = model.filter(|m| m.ready) else {
+            // A Cursor thread made with no model runs on Cursor's own, and a permission mode alone needs none (#2973).
+            let permission_only = ["modelId", "reasoningEffort", "providerMode", "speed", "fastMode"].iter().all(|key| given(key).is_none());
+            if model.is_none() && thread.provider_id == "cursor" && permission_only {
+                if let Some(mode) = given("runtimeMode").and_then(Value::as_str) {
+                    if !crate::providers::cursor::Mode::ALL.iter().any(|own| own.id() == mode) {
+                        return Err("That permission mode is not supported by this provider.".into());
+                    }
+                    if mode != "approval-required" && !client.may_answer {
+                        return Err(REMOTE_PERMISSION_DENIED.into());
+                    }
+                }
+                if self.in_flight_sends.contains_key(thread_id) {
+                    return Err(EARLIER_ACTION_UNKNOWN.into());
+                }
+                return Ok(());
+            }
             return Err("That model or account is unavailable. Choose a ready model; Sotto will not switch your account.".into());
         };
         if crate::owlets::is_owlet_thread(&thread.extra)
@@ -16083,6 +16099,29 @@ mod tests {
         assert_eq!(mode_of(&coord.shell(true).await.unwrap()), Value::Null);
         let changed = run(json!({ "type": "configure-thread", "threadId": thread_id, "reasoningEffort": "high" })).await.unwrap();
         assert_eq!((&changed["error"], mode_of(&changed)), (&Value::Null, json!("approval-required")));
+        coord.shutdown().await;
+    }
+
+    /// A Cursor thread made with no model runs on Cursor's own, and a permission mode alone needs no model to change it.
+    #[tokio::test]
+    async fn a_cursor_thread_with_no_model_changes_its_permission_mode() {
+        let dir = tempdir().unwrap();
+        let coord = cursor_host(dir.path());
+        let client = ClientContext { client_id: "c1".into(), user: "Test Desktop".into(), may_answer: true };
+        let run = |command: Value| coord.run_command(client.clone(), command.as_object().unwrap().clone());
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let shell = run(json!({ "type": "create-project", "provider": "cursor", "title": "Repo", "path": project.to_string_lossy(), "useExisting": true })).await.unwrap();
+        let thread_id = "00000000-0000-4000-8000-000000000036";
+        run(json!({ "type": "create-thread", "threadId": thread_id, "projectId": shell["host"]["projects"][0]["id"], "title": "Cursor", "workingCopy": "shared" })).await.unwrap();
+        run(json!({ "type": "connect", "provider": "cursor" })).await.unwrap();
+        let changed = run(json!({ "type": "configure-thread", "threadId": thread_id, "runtimeMode": "full-access" })).await.unwrap();
+        let thread = changed["host"]["threads"].as_array().unwrap().iter().find(|t| t["id"] == thread_id).cloned().unwrap();
+        assert!(changed["error"].is_null(), "the change was refused");
+        assert_eq!((&thread["modelId"], &thread["runtimeMode"]), (&json!(""), &json!("full-access")));
+        // A mode Cursor has not is still refused.
+        let refused = run(json!({ "type": "configure-thread", "threadId": thread_id, "runtimeMode": "auto-accept-edits" })).await.unwrap();
+        assert_eq!(refused["error"], "That permission mode is not supported by this provider.");
         coord.shutdown().await;
     }
 

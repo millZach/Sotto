@@ -212,7 +212,7 @@ fn cursor_send_message_applies_per_model_effort_option_and_rejects_unknown_effor
         attachments: Vec::new(),
         owlet_instructions: None,
     };
-    runtime.block_on(adapter.send_message(send.clone())).unwrap();
+    assert!(runtime.block_on(adapter.send_message(send.clone())).is_ok(), "the first send was refused");
     // Settle the in-flight prompt so fakeCursorAgent finishes saving sessions/{sid}.json before we inspect it.
     runtime.block_on(adapter.interrupt("t-effort".into())).unwrap();
     runtime.block_on(async {
@@ -234,7 +234,8 @@ fn cursor_send_message_applies_per_model_effort_option_and_rejects_unknown_effor
     let effort_call = frames
         .iter()
         .find(|f| f["method"] == "session/set_config_option" && f["params"]["configId"] == "reasoning");
-    assert!(effort_call.is_some(), "expected configId=reasoning in {frames:?}");
+    let asked: Vec<&str> = frames.iter().filter_map(|f| f["method"].as_str()).collect();
+    assert!(effort_call.is_some(), "expected configId=reasoning; Cursor was asked {asked:?}");
     assert_eq!(effort_call.unwrap()["params"]["value"], json!("high"));
     assert!(!frames.iter().any(|f| f["params"]["configId"] == "reasoning_effort"));
 
@@ -247,15 +248,14 @@ fn cursor_send_message_applies_per_model_effort_option_and_rejects_unknown_effor
 
     // Switching to `claude-fixture` is kept for the next prompt, as Node's `configure-thread` keeps it, and that prompt sets
     // it with the model's own per-model option ID (`effort`) rather than `reasoning`.
-    runtime
-        .block_on(adapter.configure_thread(
-            "t-effort".into(),
-            Some("native:cursor:model:claude-fixture".into()),
-            None,
-            None,
-            Some("max".into()),
-        ))
-        .unwrap();
+    let changed = runtime.block_on(adapter.configure_thread(
+        "t-effort".into(),
+        Some("native:cursor:model:claude-fixture".into()),
+        None,
+        None,
+        Some("max".into()),
+    ));
+    assert!(changed.is_ok(), "the change was refused");
     let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(fixture.data().join("cursor-threads.json")).unwrap()).unwrap();
     assert_eq!((&saved["t-effort"]["modelId"], &saved["t-effort"]["reasoningEffort"]), (&json!("claude-fixture"), &json!("max")));
     let mut next = send.clone();
@@ -263,7 +263,7 @@ fn cursor_send_message_applies_per_model_effort_option_and_rejects_unknown_effor
     next.command_id = "c-2".into();
     next.model_id = Some("native:cursor:model:claude-fixture".into());
     next.reasoning_effort = Some("max".into());
-    runtime.block_on(adapter.send_message(next)).unwrap();
+    assert!(runtime.block_on(adapter.send_message(next)).is_ok(), "the second send was refused");
     runtime.block_on(adapter.interrupt("t-effort".into())).unwrap();
     let frames_after = jsonl(&fixture.data().join("requests.jsonl"));
     assert!(
@@ -284,7 +284,7 @@ fn cursor_send_message_applies_per_model_effort_option_and_rejects_unknown_effor
         None,
         Some("ultra".into()),
     ));
-    assert_eq!(err, Err(crate::providers::cursor::EFFORT_UNOFFERED.to_string()));
+    assert!(err == Err(crate::providers::cursor::EFFORT_UNOFFERED.to_string()), "an effort the model does not offer was not refused in Sotto's words");
     let saved_after: serde_json::Value = serde_json::from_str(&fs::read_to_string(fixture.data().join("cursor-threads.json")).unwrap()).unwrap();
     assert_eq!(saved_after["t-effort"]["reasoningEffort"], json!("max"));
 

@@ -12,7 +12,7 @@ import { ClientFold, FOLDED_PUSHES } from '../referee/fold'
 import { drive, nativeSession, type RefereeProvider } from '../referee/providers'
 import { CLIENTS, PROFILES, THREAD, type ClientName } from '../referee/scenario'
 import { expectNodeReadsRustRecord } from './rustHostNodeStores'
-import { expectNextTurnFollows, expectStartedNarrows, expectUnstartedTakesMode, permissionCommand, type PermissionThread } from './rustHostPermissionChange'
+import { expectNextTurnFollows, expectStartedNarrows, expectUnstartedTakesMode, permissionCommand, promptTaken, type PermissionThread } from './rustHostPermissionChange'
 import { openSocket, pairClient, startHost, type Socket } from '../referee/wire'
 
 const RUN_RUST_HOST = process.env.SOTTO_TEST_RUST_HOST === '1'
@@ -228,6 +228,7 @@ describe.skipIf(!RUN_RUST_HOST)('Rust sotto-host Phase 3.4a all remaining provid
         if (provider !== 'antigravity') {
           expect((await nativeSession(dataDir, provider, THREAD, 10_000)).length).toBeGreaterThan(0)
         }
+        await promptTaken(dataDir, provider, 1)
         await driveProvider(dataDir, provider, { type: 'complete', text: 'Reply one' })
         await waitFor(clients, () => clients.every(c => threadOf(c)?.status === 'idle' && messagesText(c).includes('Reply one')), 'reply one completed')
         await expectStartedNarrows(permission)
@@ -239,6 +240,7 @@ describe.skipIf(!RUN_RUST_HOST)('Rust sotto-host Phase 3.4a all remaining provid
         })).ok).toBe(true)
         await waitFor(clients, () => clients.every(c => threadOf(c)?.status === 'running'), 'turn two running')
         await expectNextTurnFollows(permission)
+        await promptTaken(dataDir, provider, 2)
         await driveProvider(dataDir, provider, { type: 'question', text: 'Which colour?' })
         await waitFor(clients, () => clients.every(c => (threadOf(c)?.requests?.length ?? 0) === 1), 'question visible')
         const qId = threadOf(iphone)!.requests![0]!.id
@@ -257,6 +259,7 @@ describe.skipIf(!RUN_RUST_HOST)('Rust sotto-host Phase 3.4a all remaining provid
           command: { type: 'manual-send', threadId: THREAD, text: 'Prompt three' },
         })).ok).toBe(true)
         await waitFor(clients, () => clients.every(c => threadOf(c)?.status === 'running'), 'turn three running')
+        await promptTaken(dataDir, provider, 3)
         await driveProvider(dataDir, provider, { type: 'permission', text: 'Run build?' })
         await waitFor(clients, () => clients.every(c => (threadOf(c)?.requests?.length ?? 0) === 1), 'permission visible')
         const pId = threadOf(plain)!.requests![0]!.id

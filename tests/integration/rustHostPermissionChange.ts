@@ -69,8 +69,24 @@ export async function expectStartedNarrows(thread: PermissionThread): Promise<vo
   expect(await asked(thread)).toBe(before)
 }
 
-/** Once the next turn runs: a provider that took the change was told of it. Cursor's is read once its prompt is there,
- *  which also keeps the test's next control from reaching the fake before the turn it acts on. */
+/** The fakes that record every ACP frame they are sent, prompts included, in `requests.jsonl`. */
+const RECORDS_PROMPTS: ReadonlySet<string> = new Set(['cursor', 'devin', 'grok'])
+
+const recorded = async (dataDir: string): Promise<Frame[]> =>
+  (await readFile(join(dataDir, 'requests.jsonl'), 'utf8').catch(() => '')).split('\n').filter(Boolean).map(line => JSON.parse(line) as Frame)
+
+/**
+ * Waits until the fake has taken its `count`th prompt, where it records them, so a control the test writes next acts on a
+ * turn the fake has rather than on none (docs/ci.md): a running thread says only that its prompt was queued.
+ */
+export async function promptTaken(dataDir: string, provider: string, count: number): Promise<void> {
+  if (!RECORDS_PROMPTS.has(provider)) return
+  const taken = async (): Promise<boolean> => (await recorded(dataDir)).filter(frame => frame.method === 'session/prompt').length >= count
+  for (const deadline = Date.now() + 10_000; !(await taken()) && Date.now() < deadline;) await new Promise(done => setTimeout(done, 20))
+  expect(await taken(), `${provider} never took prompt ${count}`).toBe(true)
+}
+
+/** Once the next turn runs: a provider that took the change was told of it. Cursor's is read once its prompt is there. */
 export async function expectNextTurnFollows(thread: PermissionThread): Promise<void> {
   const applied = APPLIED[thread.provider]
   if (!applied) return
@@ -78,8 +94,6 @@ export async function expectNextTurnFollows(thread: PermissionThread): Promise<v
     expect((await asked(thread)).split('\n').some(line => applied.test(line)), `${thread.provider} never took the mode`).toBe(true)
     return
   }
-  const frames = async (): Promise<Frame[]> => (await asked(thread)).split('\n').filter(Boolean).map(line => JSON.parse(line) as Frame)
-  const prompted = async (): Promise<boolean> => (await frames()).filter(frame => frame.method === 'session/prompt').length >= 2
-  for (const deadline = Date.now() + 10_000; !(await prompted()) && Date.now() < deadline;) await new Promise(done => setTimeout(done, 20))
-  expect(applied(await frames()), `${thread.provider} never took the mode`).toBe(true)
+  await promptTaken(thread.dataDir, thread.provider, 2)
+  expect(applied(await recorded(thread.dataDir)), `${thread.provider} never took the mode`).toBe(true)
 }

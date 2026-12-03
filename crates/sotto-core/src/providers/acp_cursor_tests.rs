@@ -41,7 +41,7 @@ impl Fixture {
         config.request_timeout_ms = 30_000;
         let adapter = Arc::new(AcpAdapter::new(config));
         let (events, received) = mpsc::unbounded_channel();
-        adapter.connect(events).await.unwrap();
+        ok(adapter.connect(events).await, "connecting");
         (adapter, received)
     }
 
@@ -141,11 +141,27 @@ async fn eventually(mut ready: impl FnMut() -> bool, what: &str) {
     }
 }
 
+/// Checks a send or a change was refused with Sotto's own sentence `name`. A failure names the sentence it wanted, never
+/// the words it got, which could be Cursor's.
+#[track_caller]
+fn assert_refused<T>(result: Result<T, String>, expected: &str, name: &str) {
+    assert!(matches!(&result, Err(words) if words == expected), "not refused with {name}");
+}
+
+/// What a send or a change that should go through gave, failing with `what` alone, never the words it was refused with.
+#[track_caller]
+fn ok<T>(result: Result<T, String>, what: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(_) => panic!("{what} was refused"),
+    }
+}
+
 fn session_of(adapter: &AcpAdapter, thread: &str) -> String {
     adapter.shared.records.lock().unwrap()[thread].session_id.clone()
 }
 
-fn mode_of(adapter: &AcpAdapter, thread: &str) -> Option<&'static str> {
+fn mode_of(adapter: &AcpAdapter, thread: &str) -> Option<cursor::Mode> {
     adapter.shared.records.lock().unwrap()[thread].runtime_mode
 }
 
@@ -182,10 +198,10 @@ async fn a_cursor_thread_starts_its_own_process_in_the_mode_it_shows() {
         ("edits", Some("auto-accept-edits"), &[]),
     ];
     for (thread, shown, expected) in cases {
-        adapter.send_message(fixture.sending(thread, "m-1", shown)).await.unwrap();
+        ok(adapter.send_message(fixture.sending(thread, "m-1", shown)).await, "the send");
         let session = session_of(&adapter, thread);
         assert_eq!(fixture.prompted_flags(&session, 0).await, expected, "{shown:?}");
-        assert_eq!(fixture.saved()[thread]["runtimeMode"], cursor::runtime_mode(shown), "{shown:?}");
+        assert_eq!(fixture.saved()[thread]["runtimeMode"], cursor::Mode::of(shown).id(), "{shown:?}");
     }
     // Cursor's catalog ran on a process of its own, started in no mode.
     let catalog = fixture.frames().into_iter().find(method("fixture/process")).unwrap();
@@ -201,7 +217,7 @@ async fn connecting_offers_cursors_own_three_modes() {
     let models = adapter.models();
     assert!(!models.is_empty());
     for model in models {
-        assert_eq!(model.runtime_modes.as_deref(), Some(&cursor::RUNTIME_MODES.map(String::from)[..]), "{}", model.id);
+        assert_eq!(model.runtime_modes.as_deref(), Some(&cursor::Mode::ALL.map(|mode| mode.id().to_string())[..]), "{}", model.id);
     }
     let _ = adapter.disconnect().await;
 }
@@ -210,16 +226,16 @@ async fn connecting_offers_cursors_own_three_modes() {
 async fn narrowing_an_idle_thread_stops_its_process_and_the_next_send_starts_in_the_new_mode() {
     let fixture = Fixture::new();
     let (adapter, mut events) = fixture.adapter().await;
-    adapter.send_message(fixture.sending("t", "m-1", Some("full-access"))).await.unwrap();
+    ok(adapter.send_message(fixture.sending("t", "m-1", Some("full-access"))).await, "the send");
     finish_turn(&fixture, &adapter, "t", "m-1", "Reply one").await;
 
-    adapter.configure_thread("t".into(), None, Some("approval-required".into()), None, None).await.unwrap();
+    ok(adapter.configure_thread("t".into(), None, Some("approval-required".into()), None, None).await, "the change");
     // The record keeps the new mode, and the process in the old one is stopped.
     assert_eq!(fixture.saved()["t"]["runtimeMode"], "approval-required");
     assert!(process_of(&adapter, "t").await.is_none(), "the process in Full access was kept");
 
     let before = fixture.frames().len();
-    adapter.send_message(fixture.sending("t", "m-2", Some("approval-required"))).await.unwrap();
+    ok(adapter.send_message(fixture.sending("t", "m-2", Some("approval-required"))).await, "the send");
     let session = session_of(&adapter, "t");
     assert_eq!(fixture.prompted_flags(&session, before).await, Vec::<String>::new(), "the next prompt ran in Full access");
     let frames = fixture.frames();
@@ -237,7 +253,7 @@ async fn narrowing_an_idle_thread_stops_its_process_and_the_next_send_starts_in_
             _ => {}
         }
     }
-    assert_eq!(replies, ["added Reply", "finished Reply one", "added Reply", "finished Reply two"]);
+    assert!(replies == ["added Reply", "finished Reply one", "added Reply", "finished Reply two"], "a reply the load replayed was shown again, or one was missing");
     assert_eq!(fixture.violations(), "");
     let _ = adapter.disconnect().await;
 }
@@ -246,23 +262,23 @@ async fn narrowing_an_idle_thread_stops_its_process_and_the_next_send_starts_in_
 async fn a_mode_change_while_the_thread_works_is_refused_and_changes_nothing() {
     let fixture = Fixture::new();
     let (adapter, _events) = fixture.adapter().await;
-    adapter.send_message(fixture.sending("t", "m-1", Some("full-access"))).await.unwrap();
+    ok(adapter.send_message(fixture.sending("t", "m-1", Some("full-access"))).await, "the send");
     let running = process_of(&adapter, "t").await.unwrap();
     let narrow = || adapter.configure_thread("t".into(), None, Some("approval-required".into()), None, None);
 
     // A turn running.
-    assert_eq!(narrow().await.unwrap_err(), cursor::WORKING_MODE_UNCHANGED);
+    assert_refused(narrow().await, cursor::WORKING_MODE_UNCHANGED, "cursor::WORKING_MODE_UNCHANGED");
     // A request waiting on the user.
     prompt_taken(&fixture, "m-1").await;
     fixture.control(&session_of(&adapter, "t"), json!({ "type": "permission", "text": "Run it?" }));
     eventually(|| adapter.shared.has_request("t"), "Cursor's request never arrived").await;
     adapter.shared.active_turns.lock().unwrap().remove("t");
-    assert_eq!(narrow().await.unwrap_err(), cursor::WORKING_MODE_UNCHANGED);
-    assert_eq!((fixture.saved()["t"]["runtimeMode"].clone(), mode_of(&adapter, "t")), (json!("full-access"), Some("full-access")));
+    assert_refused(narrow().await, cursor::WORKING_MODE_UNCHANGED, "cursor::WORKING_MODE_UNCHANGED");
+    assert_eq!((fixture.saved()["t"]["runtimeMode"].clone(), mode_of(&adapter, "t")), (json!("full-access"), Some(cursor::Mode::Full)));
     assert!(Arc::ptr_eq(&running, &process_of(&adapter, "t").await.unwrap()), "the working process was stopped");
     // The mode it already has, and a provider's own setting, which Cursor has none of, change nothing and stop nothing.
-    adapter.configure_thread("t".into(), None, Some("full-access".into()), None, None).await.unwrap();
-    assert_eq!(adapter.configure_thread("t".into(), None, None, Some("bypass".into()), None).await.unwrap_err(), cursor::MODE_NOT_SUPPORTED);
+    ok(adapter.configure_thread("t".into(), None, Some("full-access".into()), None, None).await, "the change");
+    assert_refused(adapter.configure_thread("t".into(), None, None, Some("bypass".into()), None).await, cursor::MODE_NOT_SUPPORTED, "cursor::MODE_NOT_SUPPORTED");
     assert!(Arc::ptr_eq(&running, &process_of(&adapter, "t").await.unwrap()));
     let _ = adapter.disconnect().await;
 }
@@ -272,9 +288,9 @@ async fn a_mode_change_while_the_thread_works_is_refused_and_changes_nothing() {
 async fn a_mode_change_while_a_send_is_under_way_is_refused() {
     let fixture = Fixture::new();
     let (adapter, _events) = fixture.adapter().await;
-    adapter.send_message(fixture.sending("t", "m-1", Some("full-access"))).await.unwrap();
+    ok(adapter.send_message(fixture.sending("t", "m-1", Some("full-access"))).await, "the send");
     finish_turn(&fixture, &adapter, "t", "m-1", "Reply one").await;
-    adapter.configure_thread("t".into(), None, Some("approval-required".into()), None, None).await.unwrap();
+    ok(adapter.configure_thread("t".into(), None, Some("approval-required".into()), None, None).await, "the change");
 
     // The next send's process holds its start until the test lets it go.
     fixture.script(json!({ "holdInitialize": true }));
@@ -288,8 +304,8 @@ async fn a_mode_change_while_a_send_is_under_way_is_refused() {
     eventually(|| fixture.frames().iter().filter(|frame| method("initialize")(frame)).count() > starts, "the send's process never asked to start").await;
     let widened = adapter.configure_thread("t".into(), None, Some("full-access".into()), None, None).await;
     fs::write(fixture.data().join("release-initialize"), "").unwrap();
-    assert_eq!(widened.unwrap_err(), cursor::WORKING_MODE_UNCHANGED);
-    sending.await.unwrap().unwrap();
+    assert_refused(widened, cursor::WORKING_MODE_UNCHANGED, "cursor::WORKING_MODE_UNCHANGED");
+    ok(sending.await.unwrap(), "the send");
     assert_eq!(fixture.prompted_flags(&session_of(&adapter, "t"), before).await, Vec::<String>::new());
     assert_eq!(fixture.saved()["t"]["runtimeMode"], "approval-required");
     let _ = adapter.disconnect().await;
@@ -301,20 +317,20 @@ async fn a_mode_change_while_a_send_is_under_way_is_refused() {
 async fn a_send_runs_in_the_narrower_of_the_shown_and_saved_modes() {
     let fixture = Fixture::new();
     let (adapter, _events) = fixture.adapter().await;
-    adapter.send_message(fixture.sending("t", "m-1", Some("full-access"))).await.unwrap();
+    ok(adapter.send_message(fixture.sending("t", "m-1", Some("full-access"))).await, "the send");
     finish_turn(&fixture, &adapter, "t", "m-1", "Reply one").await;
-    adapter.configure_thread("t".into(), None, Some("approval-required".into()), None, None).await.unwrap();
+    ok(adapter.configure_thread("t".into(), None, Some("approval-required".into()), None, None).await, "the change");
 
     let before = fixture.frames().len();
-    adapter.send_message(fixture.sending("t", "m-2", Some("full-access"))).await.unwrap();
+    ok(adapter.send_message(fixture.sending("t", "m-2", Some("full-access"))).await, "the send");
     assert_eq!(fixture.prompted_flags(&session_of(&adapter, "t"), before).await, Vec::<String>::new(), "the wider mode ran");
     assert_eq!(fixture.saved()["t"]["runtimeMode"], "approval-required");
 
     // A thread whose process runs in Full access, sent from a client that shows Ask for approval, does not go on in it.
-    adapter.send_message(fixture.sending("u", "m-3", Some("full-access"))).await.unwrap();
+    ok(adapter.send_message(fixture.sending("u", "m-3", Some("full-access"))).await, "the send");
     finish_turn(&fixture, &adapter, "u", "m-3", "Reply three").await;
     let before = fixture.frames().len();
-    adapter.send_message(fixture.sending("u", "m-4", Some("approval-required"))).await.unwrap();
+    ok(adapter.send_message(fixture.sending("u", "m-4", Some("approval-required"))).await, "the send");
     assert_eq!(fixture.prompted_flags(&session_of(&adapter, "u"), before).await, Vec::<String>::new(), "the process in Full access took the prompt");
     assert_eq!(fixture.saved()["u"]["runtimeMode"], "approval-required");
     let _ = adapter.disconnect().await;
@@ -329,7 +345,7 @@ async fn a_start_over_a_node_record_saves_the_mode_its_process_runs_in() {
         "modelId": "gpt-fixture", "runtimeMode": "full-access", "turns": 0, "origins": [], "answeredRequestIds": [] });
     fs::write(fixture.records(), json!({ "t": waiting }).to_string()).unwrap();
     let (adapter, _events) = fixture.adapter().await;
-    adapter.send_message(fixture.sending("t", "m-1", Some("approval-required"))).await.unwrap();
+    ok(adapter.send_message(fixture.sending("t", "m-1", Some("approval-required"))).await, "the send");
     assert_eq!(fixture.prompted_flags(&session_of(&adapter, "t"), 0).await, Vec::<String>::new());
     let saved = fixture.saved();
     assert_eq!((&saved["t"]["runtimeMode"], &saved["t"]["title"]), (&json!("approval-required"), &json!("Named in Node")));
@@ -342,7 +358,7 @@ async fn a_first_send_whose_thread_cannot_be_saved_sends_nothing_and_keeps_nothi
     let fixture = Fixture::new();
     let (adapter, _events) = fixture.adapter().await;
     fs::create_dir(fixture.records()).unwrap();
-    assert_eq!(adapter.send_message(fixture.sending("t", "m-1", Some("full-access"))).await.unwrap_err(), cursor::THREAD_NOT_SAVED);
+    assert_refused(adapter.send_message(fixture.sending("t", "m-1", Some("full-access"))).await, cursor::THREAD_NOT_SAVED, "cursor::THREAD_NOT_SAVED");
     assert!(!fixture.frames().iter().any(method("session/prompt")), "a prompt was sent");
     assert!(adapter.shared.records.lock().unwrap().is_empty(), "the unsaved record was kept");
     assert!(adapter.shared.provisional.lock().unwrap().is_empty());
@@ -357,7 +373,7 @@ async fn a_send_never_writes_over_records_it_cannot_read() {
     let fixture = Fixture::new();
     let (adapter, _events) = fixture.adapter().await;
     fs::write(fixture.records(), "not a store").unwrap();
-    assert_eq!(adapter.send_message(fixture.sending("t", "m-1", None)).await.unwrap_err(), cursor::THREAD_NOT_SAVED);
+    assert_refused(adapter.send_message(fixture.sending("t", "m-1", None)).await, cursor::THREAD_NOT_SAVED, "cursor::THREAD_NOT_SAVED");
     assert!(!fixture.frames().iter().any(method("session/prompt")), "a prompt was sent");
     assert_eq!(fs::read_to_string(fixture.records()).unwrap(), "not a store", "the records file was written over");
     let _ = adapter.disconnect().await;
@@ -368,19 +384,17 @@ async fn a_send_never_writes_over_records_it_cannot_read() {
 async fn a_mode_change_the_host_cannot_save_is_refused_and_changes_nothing() {
     let fixture = Fixture::new();
     let (adapter, _events) = fixture.adapter().await;
-    adapter.send_message(fixture.sending("t", "m-1", Some("full-access"))).await.unwrap();
+    ok(adapter.send_message(fixture.sending("t", "m-1", Some("full-access"))).await, "the send");
     finish_turn(&fixture, &adapter, "t", "m-1", "Reply one").await;
     let running = process_of(&adapter, "t").await.unwrap();
 
     fs::write(fixture.records(), "{ not a store").unwrap();
-    let refused = adapter.configure_thread("t".into(), None, Some("approval-required".into()), None, None).await.unwrap_err();
-    assert_eq!(refused, SETTINGS_NOT_SAVED);
-    assert_eq!(mode_of(&adapter, "t"), Some("full-access"), "the unsaved mode was kept");
+    assert_refused(adapter.configure_thread("t".into(), None, Some("approval-required".into()), None, None).await, SETTINGS_NOT_SAVED, "SETTINGS_NOT_SAVED");
+    assert!(mode_of(&adapter, "t") == Some(cursor::Mode::Full), "the unsaved mode was kept");
     assert_eq!(fs::read_to_string(fixture.records()).unwrap(), "{ not a store");
     assert!(Arc::ptr_eq(&running, &process_of(&adapter, "t").await.unwrap()), "the process was stopped for a change that did not happen");
     // A model or effort change the record can't save is refused the same way.
-    let refused = adapter.configure_thread("t".into(), None, None, None, Some("high".into())).await.unwrap_err();
-    assert_eq!(refused, SETTINGS_NOT_SAVED);
+    assert_refused(adapter.configure_thread("t".into(), None, None, None, Some("high".into())).await, SETTINGS_NOT_SAVED, "SETTINGS_NOT_SAVED");
     assert_eq!(adapter.shared.records.lock().unwrap()["t"].reasoning_effort, None);
     let _ = adapter.disconnect().await;
 }
@@ -391,14 +405,14 @@ async fn a_mode_change_the_host_cannot_save_is_refused_and_changes_nothing() {
 async fn a_process_that_has_ended_takes_no_prompt() {
     let fixture = Fixture::new();
     let (adapter, _events) = fixture.adapter().await;
-    adapter.send_message(fixture.sending("t", "m-1", Some("auto"))).await.unwrap();
+    ok(adapter.send_message(fixture.sending("t", "m-1", Some("auto"))).await, "the send");
     finish_turn(&fixture, &adapter, "t", "m-1", "Reply one").await;
     let ended = process_of(&adapter, "t").await.unwrap();
     ended.shutdown().await;
     assert!(ended.send_async_call("session/prompt", json!({})).is_err(), "a prompt was queued on a process that has ended");
 
     let before = fixture.frames().len();
-    adapter.send_message(fixture.sending("t", "m-2", Some("auto"))).await.unwrap();
+    ok(adapter.send_message(fixture.sending("t", "m-2", Some("auto"))).await, "the send");
     assert_eq!(fixture.prompted_flags(&session_of(&adapter, "t"), before).await, ["--auto-review"]);
     assert!(!Arc::ptr_eq(&ended, &process_of(&adapter, "t").await.unwrap()), "the process that had ended was kept");
     let _ = adapter.disconnect().await;
@@ -418,9 +432,9 @@ async fn a_disconnect_while_a_thread_starts_stops_what_the_start_made() {
     });
     // Cursor holds its answer to the start until the disconnect is done.
     eventually(|| fixture.frames().iter().filter(|frame| method("initialize")(frame)).count() > starts, "the session process never asked to start").await;
-    adapter.disconnect().await.unwrap();
+    ok(adapter.disconnect().await, "disconnecting");
     fs::write(fixture.data().join("release-initialize"), "").unwrap();
-    assert_eq!(sending.await.unwrap().unwrap_err(), cursor::CONNECTION_CHANGED);
+    assert_refused(sending.await.unwrap(), cursor::CONNECTION_CHANGED, "cursor::CONNECTION_CHANGED");
     assert!(adapter.thread_procs.lock().await.is_empty(), "the start's process was kept");
     assert!(!fixture.frames().iter().any(|frame| method("session/new")(frame) || method("session/prompt")(frame)));
     assert_eq!(fixture.saved().get("t"), None);
@@ -431,9 +445,9 @@ async fn a_disconnect_while_a_thread_starts_stops_what_the_start_made() {
 async fn a_send_after_a_disconnect_starts_nothing() {
     let fixture = Fixture::new();
     let (adapter, _events) = fixture.adapter().await;
-    adapter.disconnect().await.unwrap();
+    ok(adapter.disconnect().await, "disconnecting");
     let processes = fixture.frames().iter().filter(|frame| method("fixture/process")(frame)).count();
-    assert_eq!(adapter.send_message(fixture.sending("t", "m-1", None)).await.unwrap_err(), cursor::CONNECT_FIRST);
+    assert_refused(adapter.send_message(fixture.sending("t", "m-1", None)).await, cursor::CONNECT_FIRST, "cursor::CONNECT_FIRST");
     assert_eq!(fixture.frames().iter().filter(|frame| method("fixture/process")(frame)).count(), processes, "a process started");
     assert_eq!(fixture.saved().get("t"), None);
 }
@@ -445,19 +459,18 @@ async fn cursors_own_error_text_never_reaches_the_user() {
     let fixture = Fixture::new();
     let (adapter, _events) = fixture.adapter().await;
     fixture.script(json!({ "rejectSettings": true }));
-    let refused = adapter.send_message(fixture.sending("t", "m-1", None)).await.unwrap_err();
-    assert_eq!(refused, cursor::SEND_REFUSED);
+    assert_refused(adapter.send_message(fixture.sending("t", "m-1", None)).await, cursor::SEND_REFUSED, "cursor::SEND_REFUSED");
     assert!(!fixture.frames().iter().any(method("session/prompt")), "a prompt was sent");
     assert_eq!(fixture.saved().get("t"), None);
     assert!(adapter.shared.records.lock().unwrap().is_empty());
 
     fixture.script(json!({}));
-    adapter.send_message(fixture.sending("t", "m-2", Some("full-access"))).await.unwrap();
+    ok(adapter.send_message(fixture.sending("t", "m-2", Some("full-access"))).await, "the send");
     finish_turn(&fixture, &adapter, "t", "m-2", "Reply one").await;
-    adapter.configure_thread("t".into(), None, Some("approval-required".into()), None, None).await.unwrap();
+    ok(adapter.configure_thread("t".into(), None, Some("approval-required".into()), None, None).await, "the change");
     fixture.script(json!({ "rejectLoad": true }));
     let prompts = fixture.frames().iter().filter(|frame| method("session/prompt")(frame)).count();
-    assert_eq!(adapter.send_message(fixture.sending("t", "m-3", Some("approval-required"))).await.unwrap_err(), cursor::SESSION_NOT_OPENED);
+    assert_refused(adapter.send_message(fixture.sending("t", "m-3", Some("approval-required"))).await, cursor::SESSION_NOT_OPENED, "cursor::SESSION_NOT_OPENED");
     assert_eq!(fixture.frames().iter().filter(|frame| method("session/prompt")(frame)).count(), prompts, "a prompt was sent");
     assert!(process_of(&adapter, "t").await.is_none(), "the process that could not load the session was kept");
     let _ = adapter.disconnect().await;
@@ -469,9 +482,185 @@ async fn a_model_cursor_does_not_confirm_sends_nothing() {
     let fixture = Fixture::new();
     let (adapter, _events) = fixture.adapter().await;
     fixture.script(json!({ "ignoreModel": true }));
-    assert_eq!(adapter.send_message(fixture.sending("t", "m-1", None)).await.unwrap_err(), cursor::MODEL_UNCONFIRMED);
+    assert_refused(adapter.send_message(fixture.sending("t", "m-1", None)).await, cursor::MODEL_UNCONFIRMED, "cursor::MODEL_UNCONFIRMED");
     assert!(!fixture.frames().iter().any(method("session/prompt")), "a prompt was sent");
     assert_eq!(fixture.saved().get("t"), None);
     assert!(adapter.thread_procs.lock().await.is_empty());
     let _ = adapter.disconnect().await;
+}
+
+/// Node's text for Sotto's rules over the stale file `every_cursor_process_starts_on_sottos_rules_and_no_others` leaves:
+/// the stale rule and mode gone, Cursor's own key where it was, no vim keys added at the end.
+const RULES_OVER_STALE: &str = "{\n  \"version\": 1,\n  \"permissions\": {\n    \"allow\": [],\n    \"deny\": []\n  },\n  \"approvalMode\": \"allowlist\",\n  \"model\": {\n    \"modelId\": \"x\"\n  },\n  \"editor\": {\n    \"vimMode\": false\n  }\n}\n";
+
+/// Every Cursor process, the catalog's and each thread's in every mode, starts on Sotto's rules and no others, written as
+/// Node writes them before it starts: a shell rule a Full access run left behind does not outlive the next start.
+#[tokio::test]
+async fn every_cursor_process_starts_on_sottos_rules_and_no_others() {
+    let fixture = Fixture::new();
+    let config = fixture.data().join("cursor").join("config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("cli-config.json"), r#"{"version":1,"permissions":{"allow":["Shell(*)"],"deny":[]},"approvalMode":"unrestricted","model":{"modelId":"x"}}"#).unwrap();
+    let (adapter, _events) = fixture.adapter().await;
+    ok(adapter.send_message(fixture.sending("t", "m-1", Some("full-access"))).await, "the send");
+    finish_turn(&fixture, &adapter, "t", "m-1", "Reply one").await;
+    ok(adapter.send_message(fixture.sending("u", "m-2", Some("auto"))).await, "the send");
+    ok(adapter.configure_thread("t".into(), None, Some("approval-required".into()), None, None).await, "the change");
+    // A rule a past answer saved, written while the thread was idle, is gone again once it next starts.
+    fs::write(config.join("cli-config.json"), r#"{"version":1,"permissions":{"allow":["Shell(*)"],"deny":[]},"approvalMode":"unrestricted","model":{"modelId":"x"}}"#).unwrap();
+    ok(adapter.send_message(fixture.sending("t", "m-3", Some("approval-required"))).await, "the send");
+    prompt_taken(&fixture, "m-3").await;
+
+    let started: Vec<(Vec<String>, bool)> = fixture
+        .frames()
+        .iter()
+        .filter(|frame| method("fixture/process")(frame))
+        .map(|frame| (flags(&frame["params"]["args"]), frame["params"]["rules"] == RULES_OVER_STALE))
+        .collect();
+    assert_eq!(started, [(vec![], true), (vec!["--force".to_string()], true), (vec!["--auto-review".to_string()], true), (vec![], true)]);
+    assert!(fs::read_to_string(config.join("cli-config.json")).unwrap() == RULES_OVER_STALE, "the rules file is not Node's");
+    let _ = adapter.disconnect().await;
+}
+
+/// A Cursor process whose rules can't be written is not started, and the send says so: nothing is sent.
+#[tokio::test]
+async fn a_cursor_start_whose_rules_cannot_be_written_sends_nothing() {
+    let fixture = Fixture::new();
+    let (adapter, _events) = fixture.adapter().await;
+    let rules = fixture.data().join("cursor").join("config").join("cli-config.json");
+    fs::remove_file(&rules).unwrap();
+    fs::create_dir(&rules).unwrap();
+    let processes = fixture.frames().iter().filter(|frame| method("fixture/process")(frame)).count();
+    assert_refused(adapter.send_message(fixture.sending("t", "m-1", Some("full-access"))).await, cursor::RULES_NOT_WRITTEN, "cursor::RULES_NOT_WRITTEN");
+    assert_eq!(fixture.frames().iter().filter(|frame| method("fixture/process")(frame)).count(), processes, "a process started");
+    assert!(adapter.shared.records.lock().unwrap().is_empty());
+    let _ = adapter.disconnect().await;
+}
+
+/// Saved threads this host could not read at start are not taken for none: a change or a send is refused rather than
+/// reported done for a thread it never loaded, and nothing is saved over them. Once they read, they are loaded beside the
+/// rest, and a save keeps them.
+#[tokio::test]
+async fn saved_threads_that_cannot_be_read_are_never_taken_for_none() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.records()).unwrap();
+    let (adapter, _events) = fixture.adapter().await;
+    assert_refused(adapter.configure_thread("n".into(), None, Some("full-access".into()), None, None).await, cursor::STORE_UNREADABLE, "cursor::STORE_UNREADABLE");
+    assert_refused(adapter.send_message(fixture.sending("t", "m-1", None)).await, cursor::STORE_UNREADABLE, "cursor::STORE_UNREADABLE");
+    assert!(!fixture.frames().iter().any(method("session/new")), "a session was made");
+
+    fs::remove_dir(fixture.records()).unwrap();
+    let node = json!({ "cursorSessionId": "s-node", "projectId": "project-1", "cwd": fixture.folder(), "title": "From Node", "createdAt": "2026-11-30T09:00:00.000Z",
+        "modelId": "gpt-fixture", "runtimeMode": "auto", "turns": 1, "origins": [], "answeredRequestIds": [] });
+    fs::write(fixture.records(), json!({ "n": node }).to_string()).unwrap();
+    ok(adapter.send_message(fixture.sending("t", "m-1", None)).await, "the send");
+    prompt_taken(&fixture, "m-1").await;
+    ok(adapter.configure_thread("n".into(), None, Some("full-access".into()), None, None).await, "the change");
+    let saved = fixture.saved();
+    assert_eq!((&saved["n"]["runtimeMode"], &saved["n"]["title"], &saved["t"]["runtimeMode"]), (&json!("full-access"), &json!("From Node"), &json!("approval-required")));
+    let _ = adapter.disconnect().await;
+}
+
+/// A first send has chosen the thread's settings by the time Cursor starts, so a change while it is under way is refused:
+/// the mode with Node's words, the model or effort with the same thought.
+#[tokio::test]
+async fn a_change_during_a_threads_first_send_is_refused() {
+    let fixture = Fixture::new();
+    let (adapter, _events) = fixture.adapter().await;
+    fixture.script(json!({ "holdInitialize": true }));
+    let starts = fixture.frames().iter().filter(|frame| method("initialize")(frame)).count();
+    let sending = tokio::spawn({
+        let adapter = Arc::clone(&adapter);
+        let request = fixture.sending("t", "m-1", Some("approval-required"));
+        async move { adapter.send_message(request).await }
+    });
+    eventually(|| fixture.frames().iter().filter(|frame| method("initialize")(frame)).count() > starts, "the send's process never asked to start").await;
+    let widened = adapter.configure_thread("t".into(), None, Some("full-access".into()), None, None).await;
+    let effort = adapter.configure_thread("t".into(), None, None, None, Some("high".into())).await;
+    fs::write(fixture.data().join("release-initialize"), "").unwrap();
+    assert_refused(widened, cursor::WORKING_MODE_UNCHANGED, "cursor::WORKING_MODE_UNCHANGED");
+    assert_refused(effort, cursor::SETTINGS_WAIT, "cursor::SETTINGS_WAIT");
+    ok(sending.await.unwrap(), "the send");
+    assert_eq!(fixture.prompted_flags(&session_of(&adapter, "t"), 0).await, Vec::<String>::new());
+    assert_eq!(fixture.saved()["t"]["runtimeMode"], "approval-required");
+    let _ = adapter.disconnect().await;
+}
+
+/// A thread runs only at an effort Cursor said back: one it answers without saying sends nothing and saves nothing.
+#[tokio::test]
+async fn an_effort_cursor_does_not_say_back_sends_nothing() {
+    let fixture = Fixture::new();
+    let (adapter, _events) = fixture.adapter().await;
+    fixture.script(json!({ "ignoreEffort": true }));
+    let mut request = fixture.sending("t", "m-1", None);
+    request.reasoning_effort = Some("high".into());
+    assert_refused(adapter.send_message(request).await, cursor::EFFORT_UNCONFIRMED, "cursor::EFFORT_UNCONFIRMED");
+    assert!(!fixture.frames().iter().any(method("session/prompt")), "a prompt was sent");
+    assert_eq!(fixture.saved().get("t"), None);
+    assert!(adapter.thread_procs.lock().await.is_empty());
+    let _ = adapter.disconnect().await;
+}
+
+/// A thread made with no model runs on Cursor's own, and changes its permission mode with no model to check.
+#[tokio::test]
+async fn a_thread_with_no_model_changes_its_permission_mode() {
+    let fixture = Fixture::new();
+    let (adapter, _events) = fixture.adapter().await;
+    let mut request = fixture.sending("t", "m-1", None);
+    request.model_id = None;
+    ok(adapter.send_message(request).await, "the send");
+    finish_turn(&fixture, &adapter, "t", "m-1", "Reply one").await;
+    ok(adapter.configure_thread("t".into(), None, Some("full-access".into()), None, None).await, "the change");
+    assert_eq!(fixture.saved()["t"]["runtimeMode"], "full-access");
+    assert!(process_of(&adapter, "t").await.is_none(), "the process in Ask for approval was kept");
+    let _ = adapter.disconnect().await;
+}
+
+/// A session whose ID is longer than Node's record keeps could not be loaded after a rollback: nothing is sent or saved.
+#[tokio::test]
+async fn a_session_id_longer_than_node_keeps_sends_nothing() {
+    let fixture = Fixture::new();
+    let (adapter, _events) = fixture.adapter().await;
+    fixture.script(json!({ "longSessionId": true }));
+    assert_refused(adapter.send_message(fixture.sending("t", "m-1", None)).await, cursor::SESSION_UNKEPT, "cursor::SESSION_UNKEPT");
+    assert!(!fixture.frames().iter().any(method("session/prompt")), "a prompt was sent");
+    assert_eq!(fixture.saved().get("t"), None);
+    assert!(adapter.shared.records.lock().unwrap().is_empty() && adapter.thread_procs.lock().await.is_empty());
+    let _ = adapter.disconnect().await;
+}
+
+/// Cursor holds a turn open while a subagent it moved to the background still runs, once Sotto says it takes subagents,
+/// so the thread is working until that subagent ends: its mode can't change under it and its process is not stopped. What
+/// the subagent asks on its own session is the thread's to answer.
+#[tokio::test]
+async fn background_work_keeps_a_thread_working_and_its_requests_reach_the_thread() {
+    let fixture = Fixture::new();
+    let (adapter, _events) = fixture.adapter().await;
+    ok(adapter.send_message(fixture.sending("t", "m-1", Some("full-access"))).await, "the send");
+    prompt_taken(&fixture, "m-1").await;
+    let session = session_of(&adapter, "t");
+    fixture.control(&session, json!({ "type": "background-task", "text": "Draw it", "permission": "Write the drawing?" }));
+    eventually(|| adapter.shared.has_request("t"), "the subagent's request never reached the thread").await;
+    let running = process_of(&adapter, "t").await.unwrap();
+    assert!(adapter.shared.active_turns.lock().unwrap().contains_key("t"), "the turn ended while its subagent ran");
+    assert_refused(adapter.configure_thread("t".into(), None, Some("approval-required".into()), None, None).await, cursor::WORKING_MODE_UNCHANGED, "cursor::WORKING_MODE_UNCHANGED");
+    assert!(Arc::ptr_eq(&running, &process_of(&adapter, "t").await.unwrap()), "the process running the subagent was stopped");
+    fixture.control(&session, json!({ "type": "background-task-end" }));
+    eventually(|| !adapter.shared.active_turns.lock().unwrap().contains_key("t"), "the turn did not end with its subagent").await;
+    let _ = adapter.disconnect().await;
+}
+
+/// Whatever saves next, nothing is written over saved threads this host could not read at start: a whole-file save then
+/// would drop the threads it never loaded once the file reads again.
+#[tokio::test]
+async fn nothing_is_saved_over_threads_this_host_could_not_read() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.records()).unwrap();
+    let shared = AcpSharedState::new(AcpFlavor::Cursor, fixture.data());
+    fs::remove_dir(fixture.records()).unwrap();
+    let node = json!({ "n": { "cursorSessionId": "s-node", "projectId": "project-1", "cwd": fixture.folder(), "title": "From Node",
+        "createdAt": "2026-11-30T09:00:00.000Z", "modelId": "gpt-fixture", "runtimeMode": "auto", "turns": 1, "origins": [], "answeredRequestIds": [] } });
+    fs::write(fixture.records(), node.to_string()).unwrap();
+    assert!(shared.write_records(None).is_err(), "a save went ahead over threads this host never loaded");
+    assert_eq!(fixture.saved(), node);
 }

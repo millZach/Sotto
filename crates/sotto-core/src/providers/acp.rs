@@ -18,6 +18,8 @@ use uuid::Uuid;
 /// What a model or effort change on a thread with no running process says when its record can't be saved. It is put back,
 /// so the thread keeps the settings it had.
 const SETTINGS_NOT_SAVED: &str = "Sotto could not save this thread\u{2019}s settings, so they are unchanged. Check access to Sotto\u{2019}s data folder, then try again.";
+/// What a prompt for a process that has ended or was stopped says: it was never queued, and the next send starts another.
+pub(crate) const PROCESS_ENDED: &str = "The agent stopped before it took this message. Nothing was sent. Your draft is kept. Try again.";
 
 use super::cursor;
 use super::devin;
@@ -370,9 +372,8 @@ struct AcpProcess {
     http_tool_servers: Arc<AtomicBool>,
     /// A Devin process's profile, mode and what it has confirmed; none for the other flavours.
     devin: Option<Arc<DevinProcessState>>,
-    /// The mode a Cursor thread's process was started in (`cursor::mode_arguments`); none for a catalog process and for
-    /// the other flavours.
-    cursor_mode: Option<&'static str>,
+    /// The mode a Cursor thread's process was started in; none for a catalog process and for the other flavours.
+    cursor_mode: Option<cursor::Mode>,
     /// Set once the process's output has ended, or it was stopped: it answers nothing more.
     closed: Arc<AtomicBool>,
     /// A saved session is loading, and the conversation it streams is its history, not new work. Only Cursor's start sets it.
@@ -383,14 +384,14 @@ struct AcpProcess {
 
 impl AcpProcess {
     /// Starts the provider's client in `cwd`. A Devin process is started with the owned profile `devin` names, and only
-    /// with one: Node's `--config <profile> acp`. A Cursor thread's process is started in `cursor_mode`, by its flags ahead
-    /// of `acp`, as Node's `startProcess` starts it.
+    /// with one: Node's `--config <profile> acp`. Every Cursor process starts on Sotto's rules, written first, and a thread's
+    /// in `cursor_mode`, by its flags ahead of `acp`, as Node's `startProcess` starts it.
     fn spawn(
         config: &AcpAdapterConfig,
         shared: Arc<AcpSharedState>,
         cwd: &Path,
         devin: Option<Arc<DevinProcessState>>,
-        cursor_mode: Option<&'static str>,
+        cursor_mode: Option<cursor::Mode>,
     ) -> Result<Arc<Self>, String> {
         let cursor_mode = cursor_mode.filter(|_| config.flavor == AcpFlavor::Cursor);
         if (config.flavor == AcpFlavor::Devin) != devin.is_some() {
@@ -407,8 +408,11 @@ impl AcpProcess {
         match config.flavor {
             AcpFlavor::Grok => super::grok_side::session_environment(&mut cmd),
             AcpFlavor::Cursor => {
+                // Sotto's rules and no others, before every Cursor process, as Node's `writeCursorConfig` writes them: what
+                // a past process left there, such as a rule an answer saved, never outlives the next start (ADR-0128).
                 let cfg_dir = config.data_directory.join("cursor").join("config");
-                let _ = fs::create_dir_all(&cfg_dir);
+                let servers: Vec<String> = shared.thread_tools.lock().unwrap().tool_names().into_iter().map(|(server, _)| server).collect();
+                super::acp_side::write_cursor_config(&cfg_dir, &servers).map_err(|_| cursor::RULES_NOT_WRITTEN.to_string())?;
                 super::acp_side::cursor_environment(&mut cmd, &cfg_dir);
             }
             AcpFlavor::Antigravity => {
@@ -420,7 +424,7 @@ impl AcpProcess {
         }
         cmd.args(&launch.prefix_args);
         launch.apply_tokio(&mut cmd);
-        cmd.args(&config.prefix_args).args(cursor_mode.map_or(&[][..], cursor::mode_arguments)).args(&config.args);
+        cmd.args(&config.prefix_args).args(cursor_mode.map_or(&[][..], cursor::Mode::arguments)).args(&config.args);
         if let Some(state) = &devin {
             cmd.arg("--config").arg(&state.profile.path).arg("acp");
         }
@@ -687,7 +691,7 @@ impl AcpProcess {
             // that will not answer it.
             let mut pending = self.pending_outbound.lock().unwrap();
             if self.closed() {
-                return Err("ACP process is not running.".into());
+                return Err(PROCESS_ENDED.into());
             }
             pending.insert(id, tx);
         }
@@ -700,7 +704,7 @@ impl AcpProcess {
         let encoded = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
         if self.stdin_tx.send(encoded).is_err() {
             self.pending_outbound.lock().unwrap().remove(&id);
-            return Err("ACP process is not running.".into());
+            return Err(PROCESS_ENDED.into());
         }
         Ok(rx)
     }
@@ -711,9 +715,11 @@ impl AcpProcess {
             "terminal": false,
         });
         if flavor == AcpFlavor::Cursor {
+            // `subagents`, as Node's `handshake` says it: Cursor then holds a turn's prompt open while a subagent it moved to
+            // the background still runs, so the thread is working until that subagent ends (#2631).
             caps.as_object_mut()
                 .unwrap()
-                .insert("_meta".into(), json!({ "parameterizedModelPicker": true }));
+                .insert("_meta".into(), json!({ "parameterizedModelPicker": true, "subagents": true }));
         } else if flavor == AcpFlavor::Antigravity {
             caps.as_object_mut()
                 .unwrap()
@@ -776,7 +782,7 @@ pub(crate) struct AcpThreadRecord {
     provider_mode: Option<String>,
     /// Cursor's `runtimeMode`: the mode the thread's process was last started in, or chosen for it while idle, always one
     /// Cursor has (`cursor::runtime_mode`), so Node's schema, which allows no other, reads the record. None for the others.
-    runtime_mode: Option<&'static str>,
+    runtime_mode: Option<cursor::Mode>,
     /// The whole record as Node wrote it (`projectId`, `title`, `createdAt`, `origins` and the rest), which a save
     /// writes back with the fields above set, so a rollback to Node finds its record whole (ADR-0214).
     extra: Map<String, Value>,
@@ -795,7 +801,7 @@ impl AcpThreadRecord {
             reasoning_effort: text("reasoningEffort"),
             provider_mode: text("providerMode").filter(|_| flavor == AcpFlavor::Devin),
             // Node's schema reads a missing one as Ask for approval.
-            runtime_mode: (flavor == AcpFlavor::Cursor).then(|| cursor::runtime_mode(text("runtimeMode").as_deref())),
+            runtime_mode: (flavor == AcpFlavor::Cursor).then(|| cursor::Mode::of(text("runtimeMode").as_deref())),
             extra: obj.clone(),
         })
     }
@@ -833,7 +839,7 @@ impl AcpThreadRecord {
         // The setting the session is opened in, set over whatever an earlier record on disk said: the session runs in it.
         let provider_mode = (flavor == AcpFlavor::Devin).then(|| devin::mode_of(req.provider_mode.as_deref()).id.to_string());
         // Cursor's the same: the mode its process starts in, written over an earlier record's.
-        let runtime_mode = (flavor == AcpFlavor::Cursor).then(|| cursor::runtime_mode(req.runtime_mode.as_deref()));
+        let runtime_mode = (flavor == AcpFlavor::Cursor).then(|| cursor::Mode::of(req.runtime_mode.as_deref()));
         Self { session_id, cwd: req.cwd.clone(), model_id: None, reasoning_effort: None, provider_mode, runtime_mode, extra }
     }
 
@@ -851,7 +857,7 @@ impl AcpThreadRecord {
             entry.insert("providerMode".into(), Value::String(mode.clone()));
         }
         if let Some(mode) = self.runtime_mode.filter(|_| flavor == AcpFlavor::Cursor) {
-            entry.insert("runtimeMode".into(), Value::String(mode.into()));
+            entry.insert("runtimeMode".into(), Value::String(mode.id().into()));
         }
         Value::Object(entry)
     }
@@ -898,11 +904,20 @@ struct AcpSharedState {
     /// (none for `None`), which the next save that writes puts back, so a whole-file save never drops a Node record this
     /// host could read only as the refused send left it.
     put_backs: Mutex<HashMap<String, Option<Value>>>,
+    /// The provider's saved threads could not be read when this host started, so `records` may lack threads that are
+    /// on disk. Nothing is saved over them meanwhile; Devin and Cursor read the file again before a send or a change.
+    store_unreadable: AtomicBool,
+    /// Each running Cursor subagent's own session and the thread whose session started it, as Cursor announces them to a
+    /// client that takes `subagents` (Node's `CursorSubagents`): what one asks on its own session is that thread's to answer.
+    subagents: Mutex<HashMap<String, String>>,
 }
+
+/// More running Cursor subagents than this are not tracked, and what they ask is not shown, as Node's `MAX_TRACKED`.
+const MAX_SUBAGENTS: usize = 256;
 
 impl AcpSharedState {
     fn new(flavor: AcpFlavor, data_directory: PathBuf) -> Self {
-        let records = load_acp_records(&data_directory, flavor);
+        let (records, readable) = load_acp_records(&data_directory, flavor);
         let mut native_to_sotto = HashMap::new();
         for (sotto_id, rec) in &records {
             native_to_sotto.insert(rec.session_id.clone(), sotto_id.clone());
@@ -933,7 +948,55 @@ impl AcpSharedState {
             sending: Mutex::new(HashSet::new()),
             provisional: Mutex::new(HashSet::new()),
             put_backs: Mutex::new(HashMap::new()),
+            store_unreadable: AtomicBool::new(!readable),
+            subagents: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// A Cursor subagent started or ended on a session this host knows, the thread's own or a running subagent's: one
+    /// started is tracked under that thread until its own ending. Says whether `update` was one of these.
+    fn subagent_changed(&self, native_sid: &str, update: &Value) -> bool {
+        let kind = update.get("sessionUpdate").and_then(Value::as_str);
+        if self.flavor != AcpFlavor::Cursor || !matches!(kind, Some("subagent_spawned" | "subagent_state_update")) {
+            return false;
+        }
+        let Some(child) = update.get("subagentSessionId").and_then(Value::as_str).filter(|child| !child.is_empty() && child.len() <= 512) else {
+            return true;
+        };
+        let owner = self.resolve_sotto_thread(native_sid).or_else(|| self.subagents.lock().unwrap().get(native_sid).cloned());
+        let mut subagents = self.subagents.lock().unwrap();
+        if kind == Some("subagent_spawned") {
+            if let Some(owner) = owner.filter(|_| subagents.len() < MAX_SUBAGENTS) {
+                subagents.entry(child.to_string()).or_insert(owner);
+            }
+        } else if matches!(update.get("state").and_then(Value::as_str), Some("completed" | "failed" | "cancelled" | "disconnected")) {
+            subagents.remove(child);
+        }
+        true
+    }
+
+
+    /// Whether this host holds every thread the provider's saved threads file has. One that could not be read at start is
+    /// read again here, and the threads it holds join the ones in memory, which win; while it still can't be read, a
+    /// change or a send for any thread could report success for a thread this host never loaded, so none is made.
+    fn store_readable(&self) -> bool {
+        if !self.store_unreadable.load(Ordering::SeqCst) {
+            return true;
+        }
+        let (loaded, readable) = load_acp_records(&self.data_directory, self.flavor);
+        if !readable {
+            return false;
+        }
+        let mut records = self.records.lock().unwrap();
+        let mut native_to_sotto = self.native_to_sotto.lock().unwrap();
+        for (thread, record) in loaded {
+            if let std::collections::hash_map::Entry::Vacant(slot) = records.entry(thread.clone()) {
+                native_to_sotto.entry(record.session_id.clone()).or_insert(thread);
+                slot.insert(record);
+            }
+        }
+        self.store_unreadable.store(false, Ordering::SeqCst);
+        true
     }
 
     /// A thread whose process stopped under it, as Node's `lost` settles it: its requests can no longer be answered and
@@ -993,6 +1056,10 @@ impl AcpSharedState {
     /// `write_records` for a caller already holding the records, so it can change one, write it and put it back if the
     /// write fails, with no other save in between.
     fn write_held(&self, records: &HashMap<String, AcpThreadRecord>, confirmed: Option<&str>) -> std::io::Result<()> {
+        // A store this host could not read holds threads it never loaded, which a whole-file save would drop.
+        if self.store_unreadable.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("the saved threads could not be read"));
+        }
         let flavor = self.flavor;
         let path = self.data_directory.join(flavor.threads_file());
         let parse = |value: &Value| AcpThreadRecord::parse(flavor, value);
@@ -1038,6 +1105,8 @@ impl AcpSharedState {
     }
 
     fn finish_turn(&self, sotto_tid: &str, stop_reason: &str) {
+        // A turn that ended took its subagents with it, as Node's does.
+        self.subagents.lock().unwrap().retain(|_, thread| thread != sotto_tid);
         let status = match stop_reason {
             "cancelled" => "interrupted",
             "error" => "failed",
@@ -1093,6 +1162,9 @@ impl AcpSharedState {
             .get("sessionId")
             .and_then(Value::as_str)
             .unwrap_or("");
+        if params.get("update").is_some_and(|update| self.subagent_changed(native_sid, update)) {
+            return;
+        }
         let Some(sotto_tid) = self.resolve_sotto_thread(native_sid) else {
             return;
         };
@@ -1225,7 +1297,8 @@ impl AcpSharedState {
             .or_else(|| params.get("params").and_then(|p| p.get("sessionId")))
             .and_then(Value::as_str)
             .unwrap_or("");
-        let Some(sotto_tid) = self.resolve_sotto_thread(native_sid) else {
+        // A running Cursor subagent asks on its own session, and the thread whose session started it answers.
+        let Some(sotto_tid) = self.resolve_sotto_thread(native_sid).or_else(|| self.subagents.lock().unwrap().get(native_sid).cloned()) else {
             return;
         };
 
@@ -1308,7 +1381,8 @@ impl AcpAdapter {
         cwd: &Path,
     ) -> Result<Arc<AcpProcess>, String> {
         let mut map = self.thread_procs.lock().await;
-        if let Some(existing) = map.get(sotto_thread_id) {
+        // One that has ended takes nothing more, so the thread's next send starts another, which loads its session.
+        if let Some(existing) = map.get(sotto_thread_id).filter(|existing| !existing.closed()) {
             return Ok(Arc::clone(existing));
         }
         let proc = AcpProcess::spawn(&self.config, Arc::clone(&self.shared), cwd, None, None)?;
@@ -1448,10 +1522,14 @@ impl AcpAdapter {
                                 proc.record_session_config(session_id, &res);
                                 let mut map = proc.session_state.lock().unwrap();
                                 let state = map.entry(session_id.to_string()).or_default();
-                                if matches!(flavor, AcpFlavor::Cursor | AcpFlavor::Antigravity)
-                                    && res.get("configOptions").is_some()
-                                    && state.effort.as_deref() != Some(eff.as_str())
-                                {
+                                // Cursor's answer must say the effort back, as Node's `applySettings` reads it, so an
+                                // answer that says nothing of it confirms nothing.
+                                let unconfirmed = state.effort.as_deref() != Some(eff.as_str())
+                                    && (flavor == AcpFlavor::Cursor || (flavor == AcpFlavor::Antigravity && res.get("configOptions").is_some()));
+                                if unconfirmed && flavor == AcpFlavor::Cursor {
+                                    return Err(cursor::EFFORT_UNCONFIRMED.into());
+                                }
+                                if unconfirmed {
                                     return Err(format!(
                                         "{} did not confirm this thread’s effort. Your thread and draft are kept. Choose the effort again, then send.",
                                         flavor.name()
@@ -1566,22 +1644,7 @@ impl AcpAdapter {
         let proc = self.start_devin(cwd, mode.allows, Some(mode)).await?;
         // Judged under the lock a disconnect takes, as OpenCode's start is: one that came before this start began, as while
         // the coordinator prepared the thread's folder, leaves the generation as read but Devin disconnected.
-        let replaced = {
-            let mut procs = self.thread_procs.lock().await;
-            if generation != self.generation.load(Ordering::SeqCst) || !self.connected() {
-                None
-            } else {
-                Some(procs.insert(thread_id.to_string(), Arc::clone(&proc)))
-            }
-        };
-        let Some(replaced) = replaced else {
-            // A disconnect overtook this start, or came before it: the process it started is stopped, not kept.
-            proc.shutdown().await;
-            return Err(devin::CONNECTION_CHANGED.into());
-        };
-        if let Some(replaced) = replaced {
-            replaced.shutdown().await;
-        }
+        self.keep_started(thread_id, &proc, generation, devin::CONNECTION_CHANGED).await?;
         Ok((proc, true))
     }
 
@@ -1696,6 +1759,9 @@ impl AcpAdapter {
     async fn send_devin(&self, req: SendMessageRequest) -> Result<SendMessageAck, String> {
         let started = Instant::now();
         let _sending = SendHold::hold(&self.shared, &req.thread_id).ok_or_else(|| devin::STILL_WORKING.to_string())?;
+        if !self.shared.store_readable() {
+            return Err(devin::STORE_UNREADABLE.into());
+        }
         // The setting the thread shows, refused where Sotto does not offer it rather than read as another one.
         let shown = match req.provider_mode.as_deref() {
             Some(id) => devin::find_mode(id).ok_or_else(|| devin::MODE_UNKNOWN.to_string())?,
@@ -1825,6 +1891,10 @@ impl AcpAdapter {
         provider_mode: Option<String>,
         reasoning_effort: Option<String>,
     ) -> Result<(), String> {
+        // A thread whose record this host could not read is not one with no session yet.
+        if !self.shared.store_readable() {
+            return Err(devin::STORE_UNREADABLE.into());
+        }
         // A thread with no session yet starts its first one in the setting it then shows.
         let Some(record) = self.shared.records.lock().unwrap().get(&thread_id).cloned() else {
             return Ok(());
@@ -2062,15 +2132,12 @@ impl AcpAdapter {
                 publish();
                 prompt_rx
             }
-            // A Cursor prompt the same, so one whose process has ended publishes no turn that would never end.
-            None if flavor == AcpFlavor::Cursor => {
+            // Every other flavour's the same, so a prompt its process has ended before taking publishes no turn that would
+            // never end, and the send says so.
+            None => {
                 let prompt_rx = proc.send_async_call("session/prompt", prompt_params)?;
                 publish();
                 prompt_rx
-            }
-            None => {
-                publish();
-                proc.send_async_call("session/prompt", prompt_params)?
             }
         };
         let shared_done = Arc::clone(&self.shared);
@@ -2099,12 +2166,70 @@ impl AcpAdapter {
     }
 }
 
+/// What a Cursor send or change reads of a thread's record, and puts back when it goes no further: the fields they change
+/// and the few they read, never the whole record, which carries the thread's history.
+#[derive(Debug, Clone, PartialEq)]
+struct CursorSettings {
+    session_id: String,
+    personal: bool,
+    runtime_mode: Option<cursor::Mode>,
+    model_id: Option<String>,
+    /// The model a record Node made before its thread had a session names, where the record has none of its own.
+    saved_model: Option<String>,
+    reasoning_effort: Option<String>,
+}
+
+impl CursorSettings {
+    fn of(record: &AcpThreadRecord) -> Self {
+        Self {
+            session_id: record.session_id.clone(),
+            personal: record.extra.get("kind").and_then(Value::as_str) == Some("personal"),
+            runtime_mode: record.runtime_mode,
+            model_id: record.model_id.clone(),
+            saved_model: record.extra.get("modelId").and_then(Value::as_str).map(ToString::to_string),
+            reasoning_effort: record.reasoning_effort.clone(),
+        }
+    }
+
+    /// Whether `record` says what these did of what a send or a change sets.
+    fn same(&self, record: &AcpThreadRecord) -> bool {
+        self.runtime_mode == record.runtime_mode && self.model_id == record.model_id && self.reasoning_effort == record.reasoning_effort
+    }
+
+    fn put_back(&self, record: &mut AcpThreadRecord) {
+        record.runtime_mode = self.runtime_mode;
+        record.model_id = self.model_id.clone();
+        record.reasoning_effort = self.reasoning_effort.clone();
+    }
+}
+
 impl AcpAdapter {
+    /// Keeps a thread's newly started process, unless a disconnect came before this start or while it ran, judged under
+    /// the lock a disconnect takes: then the process is stopped and the start fails with `changed`. A process it replaces
+    /// is stopped.
+    async fn keep_started(&self, thread_id: &str, proc: &Arc<AcpProcess>, generation: u64, changed: &str) -> Result<(), String> {
+        let replaced = {
+            let mut procs = self.thread_procs.lock().await;
+            if generation != self.generation.load(Ordering::SeqCst) || !self.connected() {
+                None
+            } else {
+                Some(procs.insert(thread_id.to_string(), Arc::clone(proc)))
+            }
+        };
+        let Some(replaced) = replaced else {
+            proc.shutdown().await;
+            return Err(changed.into());
+        };
+        if let Some(replaced) = replaced {
+            replaced.shutdown().await;
+        }
+        Ok(())
+    }
+
     /// The thread's own Cursor process, started in `mode` and holding `session`, the thread's saved session, where it has
     /// one. One started in another mode, holding another session, or that has ended is stopped and replaced, since Cursor
-    /// takes its approval mode when it starts (Node's `startProcess`, ADR-0128). Kept only where no disconnect came before
-    /// or while it started, judged under the lock a disconnect takes.
-    async fn cursor_process(&self, thread_id: &str, cwd: &Path, mode: &'static str, session: Option<&str>, generation: u64) -> Result<Arc<AcpProcess>, String> {
+    /// takes its approval mode when it starts (Node's `startProcess`, ADR-0128).
+    async fn cursor_process(&self, thread_id: &str, cwd: &Path, mode: cursor::Mode, session: Option<&str>, generation: u64) -> Result<Arc<AcpProcess>, String> {
         let stale = {
             let mut procs = self.thread_procs.lock().await;
             let fits = |proc: &Arc<AcpProcess>| {
@@ -2127,30 +2252,16 @@ impl AcpAdapter {
             }
         };
         proc.http_tool_servers.store(acp_takes_http_servers(AcpFlavor::Cursor, &initialized), Ordering::SeqCst);
-        let replaced = {
-            let mut procs = self.thread_procs.lock().await;
-            if generation != self.generation.load(Ordering::SeqCst) || !self.connected() {
-                None
-            } else {
-                Some(procs.insert(thread_id.to_string(), Arc::clone(&proc)))
-            }
-        };
-        let Some(replaced) = replaced else {
-            proc.shutdown().await;
-            return Err(cursor::CONNECTION_CHANGED.into());
-        };
-        if let Some(replaced) = replaced {
-            replaced.shutdown().await;
-        }
+        self.keep_started(thread_id, &proc, generation, cursor::CONNECTION_CHANGED).await?;
         Ok(proc)
     }
 
     /// Node's `load`, and the session half of its `create-thread`: the thread's session made or loaded on its process. A
     /// session made here is kept for this host only, never written by another thread's save, until the send saves it.
     /// Nothing is saved here, and nothing is sent.
-    async fn cursor_open(&self, proc: &AcpProcess, req: &SendMessageRequest, mode: &'static str, record: Option<&AcpThreadRecord>) -> Result<String, String> {
+    async fn cursor_open(&self, proc: &AcpProcess, req: &SendMessageRequest, mode: cursor::Mode, saved: Option<&CursorSettings>) -> Result<String, String> {
         let timeout = self.config.request_timeout_ms;
-        let session_id = match record {
+        let session_id = match saved {
             None => {
                 let mut record = AcpThreadRecord::created(AcpFlavor::Cursor, &self.shared.data_directory, req, String::new());
                 record.runtime_mode = Some(mode);
@@ -2162,6 +2273,10 @@ impl AcpAdapter {
                     .filter(|sid| !sid.is_empty())
                     .ok_or_else(|| cursor::SESSION_NOT_MADE.to_string())?
                     .to_string();
+                // Node's record keeps no longer an ID, so a session with one could never be loaded after a rollback.
+                if sid.encode_utf16().count() > cursor::MAX_SESSION_ID {
+                    return Err(cursor::SESSION_UNKEPT.into());
+                }
                 proc.record_session_config(&sid, &created);
                 record.session_id = sid.clone();
                 self.shared.provisional.lock().unwrap().insert(req.thread_id.clone());
@@ -2169,31 +2284,32 @@ impl AcpAdapter {
                 self.shared.native_to_sotto.lock().unwrap().insert(sid.clone(), req.thread_id.clone());
                 sid
             }
-            Some(record) => {
-                let personal = record.extra.get("kind").and_then(Value::as_str) == Some("personal");
-                let servers = self.tool_servers(proc, &req.thread_id, personal).await?;
+            Some(saved) => {
+                let servers = self.tool_servers(proc, &req.thread_id, saved.personal).await?;
                 // Loading replays the session's history, which was shown when it was new.
                 proc.replaying.store(true, Ordering::SeqCst);
                 let loaded = proc
-                    .call("session/load", json!({ "sessionId": record.session_id, "cwd": req.cwd, "mcpServers": servers }), timeout)
+                    .call("session/load", json!({ "sessionId": saved.session_id, "cwd": req.cwd, "mcpServers": servers }), timeout)
                     .await;
                 proc.replaying.store(false, Ordering::SeqCst);
                 let loaded = loaded.map_err(|words| if words == cursor::REFUSED { cursor::SESSION_NOT_OPENED.to_string() } else { words })?;
-                proc.record_session_config(&record.session_id, &loaded);
-                record.session_id.clone()
+                proc.record_session_config(&saved.session_id, &loaded);
+                saved.session_id.clone()
             }
         };
         *proc.opened.lock().unwrap() = Some(session_id.clone());
         Ok(session_id)
     }
 
-    /// Stops a Cursor send that went no further: its process stops, and the thread's record is as it was before the send,
-    /// here and on disk, which a session the send made has none of.
-    async fn cursor_abandon(&self, thread_id: &str, proc: &Arc<AcpProcess>, before: Option<&AcpThreadRecord>) {
-        if let Some(before) = before {
-            self.shared.records.lock().unwrap().insert(thread_id.to_string(), before.clone());
+    /// Stops a Cursor send that went no further: its process stops, and the thread's record says what it did before the
+    /// send, here and on disk, which a session the send made has none of.
+    async fn cursor_abandon(&self, thread_id: &str, proc: &Arc<AcpProcess>, saved: Option<&CursorSettings>) {
+        if let Some(saved) = saved {
+            if let Some(record) = self.shared.records.lock().unwrap().get_mut(thread_id) {
+                saved.put_back(record);
+            }
         }
-        self.abandon_start(thread_id, proc, before.is_none()).await;
+        self.abandon_start(thread_id, proc, saved.is_none()).await;
     }
 
     /// A Cursor send, as Node's `open` and `send` make it: the thread's own process started in the mode the thread shows,
@@ -2211,22 +2327,26 @@ impl AcpAdapter {
         if !self.connected() {
             return Err(cursor::CONNECT_FIRST.into());
         }
+        // A thread this host could not read has a session it would not know of, and would start another.
+        if !self.shared.store_readable() {
+            return Err(cursor::STORE_UNREADABLE.into());
+        }
         let generation = self.generation.load(Ordering::SeqCst);
-        let record = self.shared.records.lock().unwrap().get(&req.thread_id).cloned();
+        let saved = self.shared.records.lock().unwrap().get(&req.thread_id).map(CursorSettings::of);
         // The mode the thread shows, or Ask for approval for one Cursor has not. Where the record kept another, as a change
         // whose host save failed leaves the two, the one that lets Cursor do less runs.
-        let shown = cursor::runtime_mode(req.runtime_mode.as_deref());
-        let mode = record.as_ref().map_or(shown, |record| cursor::narrower(shown, cursor::runtime_mode(record.runtime_mode)));
-        let session = record.as_ref().map(|record| record.session_id.as_str());
+        let shown = cursor::Mode::of(req.runtime_mode.as_deref());
+        let mode = saved.as_ref().map_or(shown, |saved| shown.min(saved.runtime_mode.unwrap_or(cursor::Mode::Ask)));
+        let session = saved.as_ref().map(|saved| saved.session_id.as_str());
         let proc = self.cursor_process(&req.thread_id, Path::new(&req.cwd), mode, session, generation).await?;
         let opened = match proc.opened_session() {
             Some(session) => Ok(session),
-            None => self.cursor_open(&proc, &req, mode, record.as_ref()).await,
+            None => self.cursor_open(&proc, &req, mode, saved.as_ref()).await,
         };
         let session_id = match opened {
             Ok(session) => session,
             Err(words) => {
-                self.cursor_abandon(&req.thread_id, &proc, record.as_ref()).await;
+                self.cursor_abandon(&req.thread_id, &proc, saved.as_ref()).await;
                 return Err(words);
             }
         };
@@ -2234,21 +2354,21 @@ impl AcpAdapter {
             .apply_session_settings(&proc, &req.thread_id, &session_id, req.model_id.as_deref(), req.reasoning_effort.as_deref(), false)
             .await;
         if let Err(words) = applied {
-            self.cursor_abandon(&req.thread_id, &proc, record.as_ref()).await;
+            self.cursor_abandon(&req.thread_id, &proc, saved.as_ref()).await;
             return Err(words);
         }
         if generation != self.generation.load(Ordering::SeqCst) || !self.connected() {
-            self.cursor_abandon(&req.thread_id, &proc, record.as_ref()).await;
+            self.cursor_abandon(&req.thread_id, &proc, saved.as_ref()).await;
             return Err(cursor::CONNECTION_CHANGED.into());
         }
         // The record says the mode the process runs in and the model and effort its session is on, so a Node host after this
         // one starts it the same way. It is saved before the prompt goes, and a save that fails sends nothing. Changed,
         // written and put back under one hold of the records, so no other save writes it first.
-        let saved = {
+        let saved_now = {
             let mut records = self.shared.records.lock().unwrap();
             let changed = records.get_mut(&req.thread_id).map(|entry| {
                 entry.runtime_mode = Some(mode);
-                record.as_ref().is_none_or(|before| before.encode(AcpFlavor::Cursor) != entry.encode(AcpFlavor::Cursor))
+                saved.as_ref().is_none_or(|saved| !saved.same(entry))
             });
             match changed {
                 // Forgotten while it started.
@@ -2256,8 +2376,8 @@ impl AcpAdapter {
                 Some(changed) => !changed || self.shared.write_held(&records, Some(&req.thread_id)).is_ok(),
             }
         };
-        if !saved {
-            self.cursor_abandon(&req.thread_id, &proc, record.as_ref()).await;
+        if !saved_now {
+            self.cursor_abandon(&req.thread_id, &proc, saved.as_ref()).await;
             return Err(cursor::THREAD_NOT_SAVED.into());
         }
         // The record is saved from here: it names a session Cursor made, in the mode the thread shows or a narrower one, and
@@ -2272,9 +2392,10 @@ impl AcpAdapter {
     }
 
     /// Node's `configure-thread` for Cursor: the thread's record takes the model, effort and permission mode, checked against
-    /// Cursor's catalog, and the model and effort reach Cursor before the next prompt that needs them. A new mode stops the
-    /// thread's process, since a process takes its approval mode when it starts, so the next send starts one in it; never
-    /// while the thread works. A change the record cannot save is put back and changes nothing.
+    /// Cursor's catalog, and the model and effort reach Cursor before the next prompt that needs them. A permission mode
+    /// alone needs no model. A new mode stops the thread's process, since a process takes its approval mode when it starts,
+    /// so the next send starts one in it; never while the thread works. A change the record cannot save is put back and
+    /// changes nothing.
     async fn configure_cursor(
         &self,
         thread_id: String,
@@ -2286,29 +2407,44 @@ impl AcpAdapter {
         if provider_mode.is_some() {
             return Err(cursor::MODE_NOT_SUPPORTED.into());
         }
-        // A thread with no session yet starts its first one in the mode it then shows.
-        let Some(record) = self.shared.records.lock().unwrap().get(&thread_id).cloned() else {
+        // A thread whose record this host could not read is not one with no session yet.
+        if !self.shared.store_readable() {
+            return Err(cursor::STORE_UNREADABLE.into());
+        }
+        let mode = runtime_mode.as_deref().map(|mode| cursor::Mode::of(Some(mode)));
+        let saved = {
+            let records = self.shared.records.lock().unwrap();
+            records.get(&thread_id).filter(|_| !self.shared.provisional.lock().unwrap().contains(&thread_id)).map(CursorSettings::of)
+        };
+        let Some(saved) = saved else {
+            // A thread with no saved session starts its first one in the settings it then shows. A first send under way has
+            // chosen them already, so a change waits until it is done.
+            let _quiet = SendHold::hold(&self.shared, &thread_id)
+                .ok_or_else(|| if mode.is_some() { cursor::WORKING_MODE_UNCHANGED } else { cursor::SETTINGS_WAIT }.to_string())?;
             return Ok(());
         };
         if !self.connected() {
             return Err(cursor::CONNECT_FIRST.into());
         }
-        let named = model_id.is_some();
-        let recorded = record.model_id.clone().or_else(|| record.extra.get("modelId").and_then(Value::as_str).map(ToString::to_string));
-        let wanted = model_id.as_deref().map(raw_model_id).or(recorded);
-        let model = wanted
-            .and_then(|raw| self.shared.models.lock().unwrap().iter().find(|model| raw_model_id(&model.id) == raw).cloned())
-            .filter(|model| model.ready)
-            .ok_or_else(|| cursor::MODEL_UNAVAILABLE.to_string())?;
-        // Node's `effortAfterChange`: the effort named, else a newly named model's default, else the one the thread has.
-        let effort = match reasoning_effort.as_deref().map(str::trim).filter(|effort| !effort.is_empty()) {
-            Some(effort) if model.reasoning_efforts.as_ref().is_some_and(|efforts| efforts.iter().any(|offered| offered == effort)) => Some(effort.to_string()),
-            Some(_) => return Err(cursor::EFFORT_UNOFFERED.into()),
-            None if named => model.default_reasoning_effort.clone(),
-            None => record.reasoning_effort.clone(),
+        let (model_id, effort) = if model_id.is_none() && reasoning_effort.is_none() {
+            (saved.model_id.clone(), saved.reasoning_effort.clone())
+        } else {
+            let named = model_id.is_some();
+            let wanted = model_id.as_deref().map(raw_model_id).or_else(|| saved.model_id.clone().or_else(|| saved.saved_model.clone()));
+            let model = wanted
+                .and_then(|raw| self.shared.models.lock().unwrap().iter().find(|model| raw_model_id(&model.id) == raw).cloned())
+                .filter(|model| model.ready)
+                .ok_or_else(|| cursor::MODEL_UNAVAILABLE.to_string())?;
+            // Node's `effortAfterChange`: the effort named, else a newly named model's default, else the one the thread has.
+            let effort = match reasoning_effort.as_deref().map(str::trim).filter(|effort| !effort.is_empty()) {
+                Some(effort) if model.reasoning_efforts.as_ref().is_some_and(|efforts| efforts.iter().any(|offered| offered == effort)) => Some(effort.to_string()),
+                Some(_) => return Err(cursor::EFFORT_UNOFFERED.into()),
+                None if named => model.default_reasoning_effort.clone(),
+                None => saved.reasoning_effort.clone(),
+            };
+            (Some(raw_model_id(&model.id)), effort)
         };
-        let mode = runtime_mode.as_deref().map(|mode| cursor::runtime_mode(Some(mode)));
-        let changes_mode = mode.is_some_and(|mode| Some(mode) != record.runtime_mode);
+        let changes_mode = mode.is_some_and(|mode| Some(mode) != saved.runtime_mode);
         // A new mode waits until the thread is quiet, and holds off any send until the process in the old one is stopped.
         let _changing = if changes_mode {
             let hold = SendHold::hold(&self.shared, &thread_id).ok_or_else(|| cursor::WORKING_MODE_UNCHANGED.to_string())?;
@@ -2324,15 +2460,17 @@ impl AcpAdapter {
         {
             let mut records = self.shared.records.lock().unwrap();
             let Some(entry) = records.get_mut(&thread_id) else { return Ok(()) };
-            let before = entry.clone();
-            entry.model_id = Some(raw_model_id(&model.id));
+            let before = CursorSettings::of(entry);
+            entry.model_id = model_id;
             entry.reasoning_effort = effort;
             if let Some(mode) = mode {
                 entry.runtime_mode = Some(mode);
             }
-            let changed = before.encode(AcpFlavor::Cursor) != entry.encode(AcpFlavor::Cursor);
+            let changed = !before.same(entry);
             if changed && self.shared.write_held(&records, None).is_err() {
-                records.insert(thread_id.clone(), before);
+                if let Some(entry) = records.get_mut(&thread_id) {
+                    before.put_back(entry);
+                }
                 return Err(SETTINGS_NOT_SAVED.into());
             }
         }
@@ -3070,8 +3208,17 @@ fn acp_activity_id(provider: &str, native_sid: &str, key: &str) -> String {
     format!("{provider}-activity-{}", acp_digest(&format!("{provider}:{native_sid}:{key}")))
 }
 
-fn load_acp_records(data_directory: &Path, flavor: AcpFlavor) -> HashMap<String, AcpThreadRecord> {
-    crate::providers::load_thread_records(&data_directory.join(flavor.threads_file()), |value| AcpThreadRecord::parse(flavor, value))
+/// The provider's saved threads, and whether they could be read: false where the file or the thread bindings beside it
+/// exist but could not be read, which leaves the threads empty rather than what the file holds. A file that reads but is
+/// not a store is set aside as a corrupt copy and starts empty, as Node starts it.
+fn load_acp_records(data_directory: &Path, flavor: AcpFlavor) -> (HashMap<String, AcpThreadRecord>, bool) {
+    let path = data_directory.join(flavor.threads_file());
+    let file_read = match fs::read_to_string(&path) {
+        Ok(_) => true,
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    };
+    let readable = file_read && crate::providers::StoreKeys::read(&path).is_ok();
+    (crate::providers::load_thread_records(&path, |value| AcpThreadRecord::parse(flavor, value)), readable)
 }
 
 fn extract_grok_models(init: &Value) -> Vec<AgentModel> {
@@ -3154,7 +3301,7 @@ fn extract_cursor_models(res: &Value) -> (Vec<AgentModel>, HashMap<String, Strin
                 default_reasoning_effort,
                 reasoning_efforts,
                 // Node's `CURSOR_RUNTIME_MODES`: Allow edits would do on Cursor exactly what Ask for approval does.
-                runtime_modes: Some(cursor::RUNTIME_MODES.map(String::from).to_vec()),
+                runtime_modes: Some(cursor::Mode::ALL.map(|mode| mode.id().to_string()).to_vec()),
                 provider_modes: None,
                 supports_images: Some(true),
             });
@@ -3792,6 +3939,31 @@ mod tests {
         assert_eq!(catalog["skills"][0]["scope"], "user");
         assert_eq!(catalog["skills"][0]["invocation"], "/review");
         assert_eq!(catalog["skills"][1]["scope"], "system");
+    }
+
+    /// A prompt for a process that has ended is never queued, so no turn is announced that would never end, and the send
+    /// says so in Sotto's words; the thread's next send starts another process (#2972, #2973). Every flavour but Devin,
+    /// which had this already, queues its prompt before it announces the turn.
+    #[tokio::test]
+    async fn a_prompt_for_an_ended_process_announces_no_turn_and_the_next_send_starts_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().to_path_buf();
+        let adapter = AcpAdapter::new(AcpAdapterConfig::fake(AcpFlavor::Grok, data.clone(), FAKE_GROK.into()));
+        let (events, mut received) = mpsc::unbounded_channel();
+        *adapter.shared.events_tx.lock().unwrap() = Some(events);
+        adapter.shared.status.lock().unwrap().connection = "connected".into();
+        let ended = adapter.ensure_thread_process("t", &data).await.unwrap();
+        ended.shutdown().await;
+
+        let refused = adapter.dispatch_prompt(&ended, &send("t", "m-1", &data), "s-1", Instant::now());
+        assert!(matches!(&refused, Err(words) if words == PROCESS_ENDED), "the prompt was not refused in Sotto's words");
+        assert!(!adapter.shared.active_turns.lock().unwrap().contains_key("t"), "a turn is shown working");
+        while let Ok(event) = received.try_recv() {
+            assert!(!matches!(event, ProviderEvent::TurnStarted { .. }), "a turn was announced");
+        }
+        let next = adapter.ensure_thread_process("t", &data).await.unwrap();
+        assert!(!Arc::ptr_eq(&ended, &next), "the thread kept its ended process");
+        next.shutdown().await;
     }
 }
 

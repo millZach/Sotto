@@ -125,6 +125,7 @@ pub(crate) const SESSION_NOT_MADE: &str = "Devin did not start a session for thi
 pub(crate) const THREAD_NOT_SAVED: &str = "Sotto could not save this Devin thread. Nothing was sent. Your draft is kept. Check access to Sotto\u{2019}s data folder, then try again.";
 pub(crate) const RECORD_NOT_PUT_BACK: &str = "Devin stopped before this message went, and Sotto could not put this thread\u{2019}s saved Devin record back as it was. Nothing was sent. Your draft is kept. Check access to Sotto\u{2019}s data folder, then send again.";
 pub(crate) const CONNECTION_CHANGED: &str = "The Devin connection changed while this thread was starting. Nothing was sent. Your draft is kept. Try again.";
+pub(crate) const STORE_UNREADABLE: &str = "Sotto could not read its saved Devin threads, so nothing was changed or sent. Your draft is kept. Check access to Sotto\u{2019}s data folder, then try again.";
 pub(crate) const MODE_UNOFFERED: &str = "Devin does not offer that permission setting.";
 pub(crate) const ONLY_EFFORT_AND_PERMISSIONS: &str = "Devin can only change this thread\u{2019}s effort and permissions. Start a new thread to choose a model.";
 pub(crate) const WORKING_SETTING_UNCHANGED: &str = "Devin is working on this thread. Your permission setting is unchanged. Change it once the thread is idle.";
