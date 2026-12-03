@@ -3789,7 +3789,7 @@ mod tests {
         fake.script(json!({ "reply": "Done", "holdReply": "thread/resume" }));
         let (sent, ()) = tokio::join!(fake.send("auto"), async {
             fake.waiting_on_codex().await;
-            fake.configure(None, None, Some("low")).await.unwrap();
+            fake.configure(None, Some("auto"), Some("low")).await.unwrap();
             assert_eq!(fake.saved().get(PENDING_SETTINGS), None);
             std::fs::write(fake.data.path().join("control.json"), json!({ "id": "1", "type": "release-reply", "method": "thread/resume" }).to_string()).unwrap();
         });
